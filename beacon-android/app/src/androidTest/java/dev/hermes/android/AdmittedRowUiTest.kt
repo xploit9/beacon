@@ -14,6 +14,7 @@ import androidx.lifecycle.viewmodel.viewModelFactory
 import androidx.test.core.app.ApplicationProvider
 import dev.hermes.android.core.*
 import dev.hermes.android.data.ChatAttachmentStore
+import dev.hermes.android.data.changeBox
 import dev.hermes.android.ui.ChatScreen
 import dev.hermes.android.ui.NativeLocalization
 import kotlinx.coroutines.CoroutineScope
@@ -109,6 +110,18 @@ class AdmittedRowUiTest {
     }
 
     private fun inTranscript(text: String) = hasText(text) and hasAnyAncestor(hasTestTag("conversation-transcript"))
+
+    /**
+     * The open chat's box as the app saves it (queue-design-129 Part 3, item 4). Since outbox 736146da the saved queue is what a box write, the drain
+     * and a checkpoint read act on ([dev.hermes.android.data.checkpointBox] keeps it), so a row only drawn into the chat is one the app never acts on:
+     * Remove, Undo and Hermes' saved row all read the saved draft.
+     */
+    private fun saveTheBox(vm: BeaconViewModel, row: QueuedMessage) {
+        val scope = BeaconViewModel::class.java.getDeclaredField("sourceScope").apply { isAccessible = true }.get(vm) as dev.hermes.android.core.Scope
+        runBlocking { app.cache.changeBox(scope) { saved -> (saved ?: Draft()).copy(queued = listOf(row)) } }
+        compose.runOnIdle { flow<ChatState>(vm, "_chat").value = vm.chat.value.copy(queued = listOf(row)) }
+    }
+
     private fun savedRows(fixture: NativeExperienceFixture): JSONArray = fixture.sessions.getValue("chat-a").getJSONArray("messages")
     /** What Hermes writes when the admission's turn starts: the user row, with this phone's submission id on it. */
     private fun hermesSavesTheUserRow(fixture: NativeExperienceFixture, rowId: Long, text: String, submission: String) {
@@ -262,13 +275,36 @@ class AdmittedRowUiTest {
         val (file, attachment) = keptFile("Synthetic report.pdf")
         val notSent = QueuedMessage("Synthetic document check", listOf(attachment), state = "settled", outcome = "cancelled", admissionId = "admission-cancelled")
         try {
-            compose.runOnIdle { flow<ChatState>(vm, "_chat").value = vm.chat.value.copy(queued = listOf(notSent)) }
-            runBlocking { vm.checkpointNow() }
+            // A draw-only setup no longer saves (736146da's saved box): checkpointNow keeps the saved queue, so the box is saved first.
+            saveTheBox(vm, notSent)
             compose.waitUntil(15_000) { compose.onAllNodesWithTag("queue-remove:${notSent.id}").fetchSemanticsNodes().isNotEmpty() }
             assertTrue(file.isFile)
             compose.onNodeWithTag("queue-remove:${notSent.id}").performClick()
             compose.waitUntil(15_000) { vm.chat.value.queued.none { it.id == notSent.id } }
-            compose.waitUntil(5_000) { !file.exists() }
+            // queue-design-129: the file stays through the Undo window (6 s), then goes with the message.
+            assertTrue("kept while Undo can still bring the message back", file.isFile)
+            compose.waitUntil(15_000) { !file.exists() }
+        } finally { file.delete() }
+    }
+
+    /** queue-design-129: Undo puts the removed message back whole, and its kept file stays after the Undo window. */
+    @Test fun aKeptFileStaysWhenARemoveIsUndone() = withFixture { vm, _ ->
+        openWatchedChat(vm)
+        val (file, attachment) = keptFile("Synthetic undo report.pdf")
+        val notSent = QueuedMessage("Synthetic undo check", listOf(attachment), state = "settled", outcome = "cancelled", admissionId = "admission-undo")
+        try {
+            // A draw-only setup no longer saves (736146da's saved box): checkpointNow keeps the saved queue, so the box is saved first.
+            saveTheBox(vm, notSent)
+            compose.waitUntil(15_000) { compose.onAllNodesWithTag("queue-remove:${notSent.id}").fetchSemanticsNodes().isNotEmpty() }
+            compose.onNodeWithTag("queue-remove:${notSent.id}").performClick()
+            compose.waitUntil(15_000) { vm.chat.value.queued.none { it.id == notSent.id } }
+            compose.onNodeWithTag("queue-undo-button").performClick()
+            compose.waitUntil(15_000) { vm.chat.value.queued.any { it.id == notSent.id } }
+            // The row comes back from its saved copy, whose attachment entry is a new JSONObject (no equals), so it is compared as written.
+            assertEquals("back exactly as it was", notSent.encode().toString(), vm.chat.value.queued.single { it.id == notSent.id }.encode().toString())
+            Thread.sleep(8_000)
+            assertTrue("the file stays with the message that came back", file.isFile)
+            compose.onNodeWithTag("queue-row:${notSent.id}").assertExists()
         } finally { file.delete() }
     }
 
@@ -283,8 +319,8 @@ class AdmittedRowUiTest {
             afterRowId = "11", admissionStatus = "started")
         try {
             // Hermes admitted it and its turn saved the row (with its note about the document) while this chat was closed.
-            compose.runOnIdle { flow<ChatState>(vm, "_chat").value = vm.chat.value.copy(queued = listOf(copy)) }
-            runBlocking { vm.checkpointNow() }
+            // A draw-only setup no longer saves (736146da's saved box): checkpointNow keeps the saved queue, so the box is saved first.
+            saveTheBox(vm, copy)
             assertTrue(kept.isFile)
             hermesSavesTheUserRow(fixture, 9401, "Synthetic document check\n\n--- Attached Context ---\n\nSynthetic note about a document", "submission-kept")
             compose.runOnIdle { vm.selectSession("chat-a") }

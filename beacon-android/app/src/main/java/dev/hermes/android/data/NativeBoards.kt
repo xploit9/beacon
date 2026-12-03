@@ -54,9 +54,11 @@ internal class NativeBoards(private val client: BeaconClient, private val keep: 
         return nativeBoardCards(document).also { keep(kanbanBoardKey(board), document) }
     }
     suspend fun detail(board: String, id: String): NativeBoardCard = nativeBoardCard(request(board, taskPath(id)).getJSONObject("task"))
-    suspend fun create(board: String, fields: JSONObject, key: String): NativeBoardCard {
+    /** The new task, and Hermes' warning when no dispatcher will start an assigned one (blank otherwise). */
+    suspend fun create(board: String, fields: JSONObject, key: String): Pair<NativeBoardCard, String> {
         require(key.matches(Regex("[a-f0-9-]{36}"))) { "Invalid saved draft identity" }
-        return nativeBoardCard(request(board, "tasks", "POST", fields.copy().put("idempotency_key", "beacon-$key")).getJSONObject("task"))
+        val result = request(board, "tasks", "POST", fields.copy().put("idempotency_key", "beacon-$key"))
+        return nativeBoardCard(result.getJSONObject("task")) to result.string("warning")
     }
     suspend fun update(board: String, id: String, fields: JSONObject): NativeBoardCard = nativeBoardCard(request(board, taskPath(id), "PATCH", fields).getJSONObject("task"))
     suspend fun delete(board: String, id: String) { require(request(board, taskPath(id), "DELETE").optBoolean("deleted")) { "Deletion was not confirmed" } }

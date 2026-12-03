@@ -82,6 +82,21 @@ class SteeredTurnTest {
         assertEquals("shown text", steerRowText(json("role" to "user", "display_text" to "shown text", "content" to "[OUT-OF-BAND USER MESSAGE x] hidden [/OUT-OF-BAND USER MESSAGE]")))
     }
 
+    /** UX review P0-2: a chat opened again after its turn ended has no end event and no display ids; the one send Hermes accepted names the turn. */
+    @Test fun aReopenedChatNamesItsTurnByThePhonesOneAcceptedSend() {
+        val accepted = QueuedMessage("Begin", id = "a", state = "accepted", submissionId = "submission-1", admissionId = "admission-1")
+        val waiting = QueuedMessage("Next", id = "b", submissionId = "submission-2")
+        val (item, identity) = finishedTurnIdentity(listOf(accepted, waiting), null, "", "", alreadyEnded = true)
+        assertSame(accepted, item)
+        assertEquals(TurnIdentity("submission-1", "admission-1"), identity)
+        assertNull("a stream that saw its turn run is not named by an older send", finishedTurnIdentity(listOf(accepted, waiting), null, "", "").first)
+        assertNull("two accepted sends name no turn", finishedTurnIdentity(listOf(accepted, accepted.copy(id = "c", submissionId = "submission-3", admissionId = "admission-3")), null, "", "", true).first)
+        assertNull("a steer never names the turn", finishedTurnIdentity(listOf(accepted.copy(kind = "steer")), null, "", "", true).first)
+        assertNull("a send with no admission names none", finishedTurnIdentity(listOf(accepted.copy(admissionId = "")), null, "", "", true).first)
+        assertNull("an end event names its own turn", finishedTurnIdentity(listOf(accepted), done(json("submission_id" to "submission-9")).put("admission_id", "admission-9"), "", "", true).first)
+        assertNull("the displayed turn is named by its ids", finishedTurnIdentity(listOf(accepted), null, "submission-9", "admission-9", true).first)
+    }
+
     @Test fun aTurnSettledWithoutTheDoneEventStillFindsItsCopyByTheDisplayedIds() {
         val queued = listOf(QueuedMessage("Hello", id = "local-1", state = "accepted", submissionId = "submission-1", admissionId = "admission-1"))
         val (item, identity) = finishedTurnIdentity(queued, completion = null, displaySubmission = "submission-1", displayAdmission = "admission-1")
@@ -118,12 +133,54 @@ class SteeredTurnTest {
     }
 
     @Test fun aSteerHermesDidNotTakeWaitsAsNotSentAndNeverShowsDelivered() {
-        // A stopped turn drops it; an unreadable receipt cannot show Hermes holds it.
-        listOf(json("pending_steer" to ""), null, JSONObject()).forEach { receipt ->
+        // The turn's receipt, as Hermes answered it, holds no leftover and no follow-up, and no saved steer row has its words: Hermes did not take it.
+        listOf(json("pending_steer" to ""), JSONObject()).forEach { receipt ->
             val after = steerAfterTurn(steerCopy(), receipt)
             assertTrue(after.notSent() && after.inBox())
+            assertEquals("proven not sent: Retry", QueueBoxAction.Retry, queueBoxAction(after, replying = false))
         }
         assertTrue(steerAfterTurn(steerCopy(state = "unknown"), json("pending_steer" to "")).notSent())
+    }
+
+    /**
+     * steer-129 part 3 (review MUST 4): the turn's receipt could not be read (it timed out, failed, or the turn's identity is unknown). Hermes may
+     * hold the steer as a follow-up whose row is not saved yet, so it is not "not sent": it stays in the chat, may have arrived (one grey tick), and
+     * nothing offers to send it again, which would run it twice.
+     */
+    @Test fun aSteerWhoseReceiptCouldNotBeReadMayHaveArrivedAndIsNeverOfferedAgain() {
+        for (copy in listOf(steerCopy(), steerCopy(state = "unknown"))) {
+            val after = steerAfterTurn(copy, null)
+            assertEquals("settled" to UNCONFIRMED_OUTCOME, after.state to after.outcome)
+            assertEquals("still the steer, under its own identity", copy.copy(state = after.state, outcome = after.outcome), after)
+            assertFalse("not proven not sent", after.notSent())
+            assertFalse("not back in the box", after.inBox())
+            assertFalse("never settled again by a later turn", after.openSteer())
+            assertEquals("no Retry", QueueBoxAction.None, queueBoxAction(after, replying = false))
+            assertEquals("one grey tick", dev.hermes.android.ui.SendTick.Pending, dev.hermes.android.ui.localSendTick(after, answered = false))
+        }
+        // A saved steer row with its words still wins over an unreadable receipt.
+        val joined = listOf("13450" to "Only reply with the word REDIRECTED")
+        assertEquals("sent" to "13450", steerAfterTurn(steerCopy(), null, joined).let { it.state to it.rowId })
+    }
+
+    /**
+     * steer-129 part 4 (delta3 MUST 5): a steer that may have arrived is settled again once the receipt of the turn it went into can be read, with that
+     * turn's saved steer rows: a handback is one queue row, a saved row is that row, a receipt without either is Not sent, and a follow-up Hermes runs
+     * itself proves nothing, so the copy stays as it was.
+     */
+    @Test fun aSteerThatMayHaveArrivedIsSettledByItsOwnTurnsReceiptOnceItCanBeRead() {
+        val unread = steerAfterTurn(steerCopy(), null).copy(steeredTurn = "admission-a")
+        assertTrue(unread.unconfirmedSteer())
+        val back = recheckedSteer(unread, json("pending_steer" to unread.text), emptyList())
+        assertEquals("queue" to "queued", back.kind to back.state)
+        assertFalse("one row of its own", back.unconfirmedSteer())
+        assertEquals("sent" to "13450", recheckedSteer(unread, json("pending_steer" to ""), listOf("13450" to unread.text)).let { it.state to it.rowId })
+        assertTrue("Hermes answered and holds it nowhere: Not sent", recheckedSteer(unread, json("pending_steer" to ""), emptyList()).notSent())
+        assertSame("Hermes runs it itself", unread, recheckedSteer(unread, json("steer_followup" to true), emptyList()))
+        val unnamed = unread.copy(steeredTurn = "")
+        assertSame("only a steer that names its turn", unnamed, recheckedSteer(unnamed, json("pending_steer" to unread.text), emptyList()))
+        // Saved and read back with the turn it went into.
+        assertEquals("admission-a", QueuedMessage.decode(unread.encode()).steeredTurn)
     }
 
     // Two Send now during one tool step: Hermes saves them as ONE steer row, joined with a newline. Both copies are that row, never Not sent.

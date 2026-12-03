@@ -57,14 +57,30 @@ class CallAdmissionFailureTest {
         }
     }
 
-    @Test fun invalidatedReservationNeverStartsTheServiceOrBecomesFailed() = runBlocking {
-        // A call without a conversation waits for its admission before anything starts.
+    @Test fun anInvalidatedReservationLeavesNoCallAndStopsTheServiceItStarted() = runBlocking {
+        // Parallel admission (1.1.23) starts the service before Hermes answers, so an invalidated call no longer leaves it unstarted. What the
+        // owner must never see of an invalidated reservation is a ring, a call or a failed call, and the service that did start must stop again.
         fixture {
-            onReserve = { app.calls.hangup() }
+            // The owner ends the call as Android takes the start: the reservation is invalidated with the service start already on its way.
+            onStart = { app.calls.hangup() }
             begin(conversationId = null)
-            assertEquals(0, serviceStarts)
+            assertEquals("The parallel admission starts the service before Hermes answers", 1, serviceStarts)
             assertCloses(failed = false)
             assertNull(app.calls.spec)
+            val call = app.calls.state.value
+            assertFalse("An invalidated reservation never rings", call.active)
+            assertEquals("An invalidated reservation never shows a call", "idle", call.state)
+            assertEquals("An invalidated reservation shows no failed call", "", call.callId)
+            assertEquals("An invalidated reservation shows no failure line", "", call.failureReason)
+            assertEquals("An invalidated reservation shows no failure line", "", call.error)
+            assertTrue("An invalidated reservation opens no audio route", call.routes.isEmpty())
+            // Android delivers the start it was given, after the reservation went: the service finds nothing to run and stops itself.
+            val service = newService()
+            withContext(Dispatchers.Main.immediate) { service.onStartCommand(Intent().setAction(BeaconCallService.START), 0, 1) }
+            assertTrue("The service started for an invalidated reservation is stopped: ${stoppedServices}", stoppedServices.isNotEmpty())
+            assertFalse(app.calls.state.value.active)
+            assertNull(app.calls.spec)
+            assertNoMedia(service)
         }
     }
 
@@ -189,6 +205,8 @@ class CallAdmissionFailureTest {
         var onStart: () -> Unit = {}
         var onReserve: () -> Unit = {}
         var serviceStarts = 0
+        /** Every Android stop this call's own service asked for (stopSelf in its start rejects, its end, the controller). */
+        val stoppedServices = CopyOnWriteArrayList<String>()
         var microphoneAllowed = true
         var rejectNextForeground = false
         var foregroundRejections = 0
@@ -211,6 +229,11 @@ class CallAdmissionFailureTest {
                 serviceStarts++
                 onStart()
                 return checkNotNull(service.component)
+            }
+            override fun stopService(service: Intent): Boolean {
+                check(service.component?.className == BeaconCallService::class.java.name)
+                stoppedServices += checkNotNull(service.component).className
+                return true
             }
             override fun getSystemService(name: String): Any? {
                 if (name == Context.NOTIFICATION_SERVICE && rejectNextForeground) {
@@ -257,16 +280,16 @@ class CallAdmissionFailureTest {
             setField(app, "cipher\$delegate", lazyOf(cipher))
         }
 
-        suspend fun begin(conversationId: String? = "synthetic-chat") = withContext(Dispatchers.Main.immediate) {
+        suspend fun begin(conversationId: String? = "synthetic-chat", preparedFresh: dev.hermes.android.data.NativeSessionBinding? = null) = withContext(Dispatchers.Main.immediate) {
             // Exercise the reservation/start catch without consulting the owner's VoiceKeyStore.
             suspendCoroutineUninterceptedOrReturn<Unit> { continuation ->
-                // start(client, incoming, conversationId, voiceSettings, tappedAt, phoneOrigin, continuation)
-                val method = CallController::class.java.declaredMethods.single { it.name == "start" && it.parameterTypes.size == 7 }
+                // start(client, incoming, conversationId, voiceSettings, tappedAt, phoneOrigin, preparedFresh, continuation)
+                val method = CallController::class.java.declaredMethods.single { it.name == "start" && it.parameterTypes.size == 8 }
                 method.isAccessible = true
                 try {
                     method.invoke(app.calls, client, null, conversationId,
                         VoiceSessionCredentials("gemini", "synthetic-unused-provider-key", "synthetic-model", "synthetic-voice", "balanced"),
-                        android.os.SystemClock.elapsedRealtime(), dev.hermes.android.phone.PhoneOrigin.LiveCall, continuation)
+                        android.os.SystemClock.elapsedRealtime(), dev.hermes.android.phone.PhoneOrigin.LiveCall, preparedFresh, continuation)
                 } catch (error: InvocationTargetException) { throw error.targetException }
             }
         }
@@ -279,7 +302,8 @@ class CallAdmissionFailureTest {
             manager.set(it, Proxy.newProxyInstance(manager.type.classLoader, arrayOf(manager.type)) { _, method, _ ->
                 when (method.name) {
                     "setServiceForeground" -> null
-                    "stopServiceToken" -> true
+                    // The real Service's own stopSelf()/stopSelf(startId): Android stops that token; the fixture records it.
+                    "stopServiceToken" -> { stoppedServices += BeaconCallService::class.java.name; true }
                     else -> error("Unexpected platform service operation: ${method.name}")
                 }
             })

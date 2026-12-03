@@ -54,7 +54,7 @@ internal fun redactMcpServers(value: JSONObject): JSONObject {
 
 internal const val CHAT_APPROVAL_PATH = "/api/approval/mode"
 /** Per-chat reads: each family keeps only the newest [ScreenCache.CHAT_PROJECT_ENTRIES], so opening chats never pushes other screens out. */
-private val CHAT_FAMILIES = listOf(CHAT_PROJECT_READ, "$CHAT_APPROVAL_PATH&", "/api/model/current&", "/api/reasoning&", "/api/mobile/beacon/reasoning&", "/api/projects/detail&")
+private val CHAT_FAMILIES = listOf(CHAT_PROJECT_READ, "$CHAT_APPROVAL_PATH&", "/api/model/current&", "/api/reasoning&", "/api/mobile/beacon/reasoning&", "/api/projects/detail&", "/api/session/usage&")
 /** These keys serve multiple requests and must be looked up by their full identity at the point of use. */
 internal val exactScreenKeys = setOf("picker:approvals", "profile-defaults", "picker:model-current", "picker:reasoning", "history-filter")
 
@@ -93,6 +93,8 @@ data class ScreenReadVersion(val account: Int, val family: Long)
 
 /** A write to /api/crons/create touches every cached /api/crons… read; a plural noun and its singular share a family. */
 internal fun readFamily(path: String): String {
+    // A chat's usage is its own family: renaming, pinning or archiving a chat leaves every chat's saved context ring alone.
+    if (path.startsWith("/api/session/usage")) return "session/usage"
     val parts = path.removePrefix("/api/").substringBefore('&').split('/')
     return if (parts.firstOrNull() == "plugins" && parts.size > 3) parts.take(4).joinToString("/") else parts.first().removeSuffix("s")
 }
@@ -194,6 +196,10 @@ class ScreenCache(
     /** Two screens reading one resource under different keys share its newest answer. */
     fun sameRequest(scope: Scope, request: String): Entry? = synchronized(this) {
         rows[account(scope).key]?.values?.filter { it.profile == scope.profile && it.request == request }?.maxByOrNull { it.at }
+    }
+    /** The newest answer under [key] whose request starts with [prefix]: one chat's reads under whichever model it ran. */
+    internal fun newest(scope: Scope, key: String, prefix: String): Entry? = synchronized(this) {
+        rows[account(scope).key]?.values?.filter { it.profile == scope.profile && it.key == key && it.request.startsWith(prefix) }?.maxByOrNull { it.at }
     }
     suspend fun get(scope: Scope, key: String, request: String = ""): JSONObject? = exact(scope, key, request)?.value
     /** Like [put], for a read that finished later: a cleared account stays closed, so a late answer cannot bring it back. */

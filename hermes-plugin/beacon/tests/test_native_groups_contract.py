@@ -15,10 +15,14 @@ def native_source():
     if not location:
         pytest.skip('Set HERMES_AGENT_SOURCE for actual-native-contract coverage')
     root = Path(location)
-    return {name: ast.parse((root / name).read_text(encoding='utf-8-sig')) for name in (
+    sources = {name: ast.parse((root / name).read_text(encoding='utf-8-sig')) for name in (
         'tui_gateway/contracts/common.py', 'tui_gateway/contracts/groups_bot_relay.py',
         'tui_gateway/methods_groups.py', 'tui_gateway/hosted_room_service.py',
         'gateway/hosted_rooms.py', 'gateway/session_group_controls.py')}
+    repository = root / 'persistence/sqlite/gateway/hosted_rooms.py'
+    if repository.is_file():
+        sources['gateway/hosted_rooms.py'] = ast.parse(repository.read_text(encoding='utf-8-sig'))
+    return sources
 
 
 def literal(module, name):

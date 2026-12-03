@@ -186,4 +186,28 @@ class NativeLostTurnTest {
         } finally { f.client.closeNative() }
     }
 
+
+    /** steer-129 part 5: a reopened chat's look ([oneRead]) binds without the messages and reads the chat's status from that same resume. */
+    @Test fun aReopenLookReadsTheStatusFromItsOwnBind() = runBlocking {
+        val f = NativeOperationsTest.Fixture(canonical = true).apply { running = false; pending = JSONArray() }
+        try {
+            assertEquals("idle", f.client.recoveredNativeSession("stored-a", oneRead = true)?.second)
+            val resumes = f.sent("session.resume")
+            assertEquals("one resume", 1, resumes.size)
+            assertTrue("without the messages", resumes.single().optBoolean("omit_messages"))
+            // Already bound here: the status is read again, never taken from an older bind.
+            assertEquals("idle", f.client.recoveredNativeSession("stored-a", oneRead = true)?.second)
+            assertEquals("one more resume, never none", 2, f.sent("session.resume").size)
+        } finally { f.client.closeNative() }
+    }
+
+    /** steer-129 part 5: a reopen look that closes a lone lost turn still reads the chat again after the close. */
+    @Test fun aReopenLookThatClosesALostTurnReadsTheChatAgain() = runBlocking {
+        val f = lostChat(follower = false)
+        try {
+            assertEquals("idle", f.client.recoveredNativeSession("stored-a", oneRead = true)?.second)
+            assertEquals(1, f.sent("prompt.resolve_unknown").size)
+            assertEquals("the bind, then a fresh read after the close", 2, f.sent("session.resume").size)
+        } finally { f.client.closeNative() }
+    }
 }

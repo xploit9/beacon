@@ -1,12 +1,8 @@
 """mobile.settings() re-reads config.yaml only when the file changed."""
 import os
-import sys
 import time
-from pathlib import Path
-from types import SimpleNamespace
 
 import pytest
-import yaml
 
 from test_mobile import harness
 
@@ -24,15 +20,18 @@ CONFIG = """plugins:
 
 @pytest.fixture
 def parsed(harness, monkeypatch):
-    """The real settings(), reading a config.yaml in the test home through a counting stand-in for Hermes' YAML loader."""
+    """The real settings(), with a count of calls to Hermes' public YAML loader."""
+    import hermes_yaml
+
     api, _, _, tmp_path, _ = harness
     calls = []
+    safe_load = hermes_yaml.safe_load
 
-    def load(path):
-        calls.append(str(path))
-        return yaml.safe_load(Path(path).read_text(encoding='utf-8'))
+    def load(source):
+        calls.append(source.name)
+        return safe_load(source)
 
-    monkeypatch.setitem(sys.modules, 'utils', SimpleNamespace(load_yaml_file_readonly=load))
+    monkeypatch.setattr(hermes_yaml, 'safe_load', load)
     path = tmp_path / 'config.yaml'
 
     def write(language, age=10):

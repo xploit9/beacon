@@ -3,19 +3,36 @@ package dev.hermes.android.ui
 import androidx.activity.ComponentActivity
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.width
+import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.geometry.Rect
 import androidx.compose.ui.graphics.asAndroidBitmap
+import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.semantics.SemanticsActions
 import androidx.compose.ui.test.*
 import androidx.compose.ui.test.junit4.createAndroidComposeRule
+import androidx.compose.ui.text.TextLayoutResult
+import androidx.compose.ui.unit.Density
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.IntSize
+import androidx.datastore.preferences.core.Preferences
+import androidx.datastore.preferences.core.edit
+import androidx.datastore.preferences.core.stringPreferencesKey
 import androidx.lifecycle.SavedStateHandle
+import androidx.lifecycle.ViewModelProvider
+import androidx.lifecycle.ViewModelStore
+import androidx.lifecycle.viewmodel.initializer
+import androidx.lifecycle.viewmodel.viewModelFactory
 import androidx.test.core.app.ApplicationProvider
 import dev.hermes.android.BeaconApplication
 import dev.hermes.android.BeaconViewModel
 import dev.hermes.android.BeaconTheme
+import dev.hermes.android.preferences
+import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.runBlocking
+import org.junit.After
 import org.junit.Assert.*
+import org.junit.Before
 import org.junit.Rule
 import org.junit.Test
 import java.io.File
@@ -27,6 +44,20 @@ import java.io.File
 class TableRenderUiTest {
     @get:Rule val compose = createAndroidComposeRule<ComponentActivity>()
     private val app get() = ApplicationProvider.getApplicationContext<BeaconApplication>()
+    private val store = ViewModelStore()
+    private lateinit var prior: Preferences
+
+    @Before fun isolateMarkdownFromSavedSignIn() {
+        runBlocking {
+            prior = app.preferences.data.first()
+            app.preferences.edit { it[stringPreferencesKey("origin")] = "" }
+        }
+    }
+
+    @After fun restoreSavedPreferences() {
+        compose.runOnUiThread { store.clear() }
+        if (::prior.isInitialized) runBlocking { app.preferences.updateData { prior } }
+    }
 
     private val ownerReply = """
         Final state in Overleaf
@@ -52,12 +83,17 @@ class TableRenderUiTest {
         "| " + listOf("paper_" + row, row.toString(), "A note long enough to need more than one phone column, so it has to wrap inside its own cell.").joinToString(" | ") + " |"
     }
 
-    private fun show(source: String, width: Int? = null) {
-        val vm = BeaconViewModel(app, SavedStateHandle())
+    private fun show(source: String, width: Int? = null, fontScale: Float = 1f) {
+        val vm = compose.runOnUiThread {
+            ViewModelProvider(store, viewModelFactory { initializer { BeaconViewModel(app, SavedStateHandle()) } })[BeaconViewModel::class.java]
+        }
         compose.setContent {
-            NativeLocalization("en") {
-                BeaconTheme {
-                    if (width == null) Markdown(source, vm) else Box(Modifier.width(width.dp)) { Markdown(source, vm) }
+            val density = LocalDensity.current
+            CompositionLocalProvider(LocalDensity provides Density(density.density, fontScale)) {
+                NativeLocalization("en") {
+                    BeaconTheme {
+                        if (width == null) Markdown(source, vm) else Box(Modifier.width(width.dp)) { Markdown(source, vm) }
+                    }
                 }
             }
         }
@@ -124,6 +160,23 @@ class TableRenderUiTest {
         val sizes = assertCellsInColumns(3, 3, "long cell")
         val density = compose.density.density
         assertTrue("the long note wraps inside its column", sizes[2].height > 48 * density)
+    }
+
+    @Test fun aFittedTableKeepsSurroundingOnOneLineAtLargeText() {
+        val plan = "Mountains and the surrounding national park"
+        show("""
+            | Plan | Duration | Status |
+            |---|---:|---|
+            | City | 3 days | Ready |
+            | $plan | 5 days | Needs dates |
+        """.trimIndent(), width = 350, fontScale = 1.3f)
+        val layouts = mutableListOf<TextLayoutResult>()
+        compose.onNodeWithText(plan, useUnmergedTree = true)
+            .performSemanticsAction(SemanticsActions.GetTextLayoutResult) { it(layouts) }
+        val layout = layouts.single()
+        val word = "surrounding"
+        val start = plan.indexOf(word)
+        assertEquals(word, layout.getLineForOffset(start), layout.getLineForOffset(start + word.length - 1))
     }
 
     @Test fun aWideTableScrollsSidewaysAndReachesItsLastColumn() {

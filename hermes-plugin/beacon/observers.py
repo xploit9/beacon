@@ -3,6 +3,7 @@ import hashlib
 import json
 import math
 import re
+import threading
 import time
 import unicodedata
 import uuid
@@ -169,10 +170,16 @@ def human_wait_seconds(kind):
     """How long Hermes waits for this answer (its clarify timeout or approvals.timeout), so the phone's alert lasts as long."""
     try:
         if kind == "clarify":
-            from tools.clarify_gateway import get_clarify_timeout
+            try:
+                from approval.clarify_gateway import get_clarify_timeout
+            except ImportError:
+                from tools.clarify_gateway import get_clarify_timeout
             seconds = get_clarify_timeout()
         else:
-            from tools.approval_context import _get_approval_timeout
+            try:
+                from approval.context import _get_approval_timeout
+            except ImportError:
+                from tools.approval_context import _get_approval_timeout
             seconds = _get_approval_timeout()
         seconds = int(seconds)
     except Exception:
@@ -180,12 +187,78 @@ def human_wait_seconds(kind):
     return HUMAN_INPUT_MAX_SECONDS if seconds <= 0 else min(seconds, HUMAN_INPUT_MAX_SECONDS)
 
 
+_waits = {}
+_waits_lock = threading.Lock()
+
+
+def _observe_prompts(mobile, owner, profile, session, principal, kind, hook_id, wait):
+    """Mirror the authority's own pending controls even when the phone's socket is closed."""
+    import sys
+    try:
+        from gateway.session_ingress import viewer_turn
+    except ImportError:
+        return False
+    live = viewer_turn.get()
+    stream = getattr(live, 'event_stream', None)
+    snapshot = getattr(getattr(live, 'controls', None), 'snapshot', None)
+    if not callable(snapshot) or stream is None:
+        return False
+    with stream.lock:
+        stamp = stream.execution.copy()
+    epoch, generation = stamp.get('authority_epoch'), stamp.get('execution_generation')
+    if type(epoch) is not int or type(generation) is not int or not stamp.get('admission_id'):
+        return False
+    done = threading.Event()
+    key = (owner, profile, hook_id)
+    with _waits_lock:
+        if key in _waits: return True
+        _waits[key] = done
+
+    def monitor():
+        seen = set()
+        deadline = time.monotonic() + wait
+        try:
+            while time.monotonic() < deadline:
+                # Snapshot also retires old controls: never call it with a prior execution's generation.
+                with stream.lock:
+                    active = stream.execution == stamp
+                    prompts = snapshot(session, generation) if active else ()
+                current = {p['prompt_id'] for p in prompts if p.get('kind') == kind and
+                           p.get('execution_generation') == generation and isinstance(p.get('prompt_id'), str)
+                           and mobile.ID.fullmatch(p['prompt_id'])}
+                if seen != current:
+                    now = time.time()
+                    with mobile.LOCK, mobile.connect() as conn:
+                        mobile.prune_notices(conn)
+                        for pid in seen ^ current:
+                            event = sys.modules['beacon_activity'].canonical_event(owner, profile, principal, session, kind, pid, epoch, generation)
+                            if pid in current:
+                                if conn.execute('SELECT COUNT(*) FROM notices').fetchone()[0] >= 10000:
+                                    raise ValueError('Notification capacity reached')
+                                conn.execute('INSERT OR IGNORE INTO notices(id,owner,profile,kind,conversation,created,expires,activity_key,runtime,request_id,principal) VALUES(?,?,?,?,?,?,?,?,?,?,?)',
+                                             (event, owner, profile, kind, session, now, now + wait, event, session, pid, principal))
+                            else:
+                                row = conn.execute("SELECT * FROM notices WHERE id=? AND state='pending'", (event,)).fetchone()
+                                if row: ended(mobile, conn, row, now)
+                    seen = current
+                if not active or (done.is_set() and not current): break
+                if done.is_set(): time.sleep(.25)
+                else: done.wait(.25)
+        except Exception as error:
+            import logging
+            logging.getLogger(__name__).warning('Canonical notification unavailable: %s', type(error).__name__)
+        finally:
+            with _waits_lock:
+                _waits.pop(key, None)
+    threading.Thread(target=monitor, name='beacon-pending-prompts', daemon=True).start()
+    return True
+
+
 def human_input(mobile, native, cfg, profile, kind=None, request_id=None, session_id=None, **kwargs):
     """on_human_input_request: a turn in a chat the owner holds through a login waits for the owner's approval or answer.
 
-    That turn runs in Hermes' session authority, where activity.snapshot cannot see it, so the notice is made here, in the
-    turn's own process. It opens the chat, where the owner answers. A turn without a login proof (an owner-stamped chat) and a
-    legacy runtime are left to activity.snapshot, so one request never makes two notices. The prompt text is never stored."""
+    A canonical wait mirrors the authority's individual prompts. A hook without that capability opens the chat.
+    The dashboard handles legacy runtimes. The prompt text is never stored."""
     if kind not in ("approval", "clarify") or not isinstance(request_id, str) or not mobile.ID.fullmatch(request_id):
         return
     owner, provider = cfg.get("owner_id"), cfg.get("owner_provider")
@@ -202,6 +275,8 @@ def human_input(mobile, native, cfg, profile, kind=None, request_id=None, sessio
         return
     native.verify(owner, provider, profile, session_id, None, True, principal)
     event, now, wait = "human-" + request_id, time.time(), human_wait_seconds(kind)
+    if _observe_prompts(mobile, owner, profile, session_id, principal, kind, request_id, wait):
+        return
     with mobile.LOCK, mobile.connect() as conn:
         mobile.prune_notices(conn)
         if conn.execute("SELECT COUNT(*) FROM notices").fetchone()[0] >= 10000:
@@ -222,6 +297,11 @@ def human_input_resolved(mobile, cfg, profile, request_id=None, **kwargs):
     """on_human_input_resolved: the wait ended (answered, denied, timed out or cancelled), so its notice goes, as activity.sync ends one."""
     if not isinstance(request_id, str) or not mobile.ID.fullmatch(request_id):
         return
+    with _waits_lock:
+        done = _waits.get((cfg.get('owner_id'), profile, request_id))
+        if done is not None:
+            done.set()
+            return
     with mobile.LOCK, mobile.connect() as conn:
         row = conn.execute("SELECT * FROM notices WHERE id=? AND owner=? AND profile=? AND state='pending'",
                            ("human-" + request_id, cfg.get("owner_id"), profile)).fetchone()
@@ -233,7 +313,7 @@ def settle_expired(mobile, owner, profile):
     """The dashboard's pass: a wait whose end never came (Hermes stopped mid-wait) is settled once its alert expires."""
     now = time.time()
     with mobile.LOCK, mobile.connect() as conn:
-        for row in conn.execute("SELECT * FROM notices WHERE owner=? AND profile=? AND id LIKE 'human-%' AND state='pending' AND expires<=?",
+        for row in conn.execute("SELECT * FROM notices WHERE owner=? AND profile=? AND (id LIKE 'human-%' OR id LIKE 'prompt-%') AND state='pending' AND expires<=?",
                                 (owner, profile, now)).fetchall():
             ended(mobile, conn, row, now)
 

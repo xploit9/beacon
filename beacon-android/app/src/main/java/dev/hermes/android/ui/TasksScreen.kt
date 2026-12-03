@@ -255,26 +255,36 @@ internal fun scheduleCardClock(schedule: JSONObject?, display: String, hermesZon
     if (reason.isBlank()) SettingsStatusPill(status, word, modifier.testTag("schedule-status:${job.string("id")}"))
     else FlowRow(modifier, horizontalArrangement = Arrangement.spacedBy(8.dp), verticalArrangement = Arrangement.spacedBy(4.dp), itemVerticalAlignment = androidx.compose.ui.Alignment.CenterVertically) {
         SettingsStatusPill(status, word, Modifier.testTag("schedule-status:${job.string("id")}"))
-        Text(reason, Modifier.testTag("schedule-failure:${job.string("id")}"), style = MaterialTheme.typography.bodySmall.contentDirection(), color = MaterialTheme.colorScheme.onSurfaceVariant, maxLines = 2, overflow = TextOverflow.Ellipsis)
+        Text(uiText(reason), Modifier.testTag("schedule-failure:${job.string("id")}"), style = MaterialTheme.typography.bodySmall.contentDirection(), color = MaterialTheme.colorScheme.onSurfaceVariant, maxLines = 2, overflow = TextOverflow.Ellipsis)
     }
 }
 
-/** A bracketed code, a snake_case identifier or a quoted id: words for the logs, not for the owner. */
-private val technicalReason = Regex("""^\[[^\]]*\]|\b[a-z]+_[a-z_]+\b|'[^'\s]+'|"[^"\s]+"""")
+internal const val SCHEDULE_DIDNT_RUN = "Didn't run."
+private val schedulerBeforeStart = Regex(
+    """^(?:Dispatch claim rejected;|Executor dispatch failed:|Dispatch preparation failed:|\[blocked_config(?::silent)?\]|Failed to compute next run for recurring schedule \()"""
+)
+private val schedulerInterrupted = Regex(
+    """^(?:Interrupted by (?:gateway )?shutdown before |Gateway shutdown \([^)]+\) killed the job's tool subprocess before the run finished\.|Stale in-flight claim force-released after )"""
+)
+private val schedulerMissingScript = Regex(
+    """^(?:Script not found: |Interpreter not found: |Cannot run \.sh/\.bash script .+: bash not found on PATH\.)"""
+)
 
-/** The longest reason a failed schedule's chip shows. */
-internal const val FAILURE_REASON_MAX = 60
-
-/**
- * Why a failed schedule failed, short and in Hermes' own words: the first line of its last error. Blank when it did not fail, when Hermes gave no
- * reason, or when the failure is a delivery one (the card already shows that error under the schedule).
- */
+/** Known Hermes reasons get catalog copy. Other details remain in run history when available. */
 internal fun scheduleFailureReason(job: JSONObject): String {
-    if (scheduleState(job) != "Failed" || job.string("last_status") == "delivery_failed") return ""
+    val status = job.string("last_status")
+    if (scheduleState(job) != "Failed" || status == "delivery_failed") return ""
     val line = job.string("last_error").lineSequence().map { it.trim() }.firstOrNull { it.isNotEmpty() }.orEmpty()
-    // "[blocked_config] delivery platform 'phone' is ..." is for the logs: a bracketed code, snake_case or a quoted id leaves only the Failed chip.
-    if (technicalReason.containsMatchIn(line)) return ""
-    return if (line.length > FAILURE_REASON_MAX) line.take(FAILURE_REASON_MAX - 1).trimEnd() + "…" else line
+    return when {
+        status == "blocked_config" || schedulerBeforeStart.containsMatchIn(line) -> SCHEDULE_DIDNT_RUN
+        line.startsWith("live adapter send failed:") || line.startsWith("live adapter delivery to ") -> DELIVERY_FAILED_LINE
+        schedulerInterrupted.containsMatchIn(line) -> "The run was interrupted."
+        line.startsWith("Script timed out after ") -> "The script timed out."
+        schedulerMissingScript.containsMatchIn(line) -> "Check the script settings."
+        line == "Agent completed but produced empty response (model error, timeout, or misconfiguration)" -> "No reply came back."
+        line == "RuntimeError: Every tool call in this run was refused before it ran (by a plugin, guardrail, scope, terminal guard or approval policy); no work was done." -> "Its tools were blocked."
+        else -> ""
+    }
 }
 
 /** Edit, run history, pause or resume, and delete (last, in red) behind one overflow button; each does what its icon button used to. */
@@ -399,7 +409,7 @@ internal val ScheduleRunStrings = listOf("Run now", "Running…", "Pausing…", 
                     // A callback saves its result nowhere the owner picks, so its target is not worth a word.
                     listOfNotNull(profileDisplayLabel(job.string("profile", ui.profile), profileRows, profileLoading), deliveryLabel(job.string("deliver", "local"), deliveryNames(deliveries), deliveryWords).takeUnless { callback }).joinToString(" · ")
                         .takeIf(String::isNotBlank)?.let { Text(it, style = MaterialTheme.typography.bodySmall.contentDirection(), color = MaterialTheme.colorScheme.onSurfaceVariant, maxLines = 1, overflow = TextOverflow.Ellipsis) }
-                    scheduleDeliveryError(job).takeIf { it.isNotBlank() }?.let { ScheduleDeliveryError(it) }
+                    scheduleDeliveryError(job).takeIf { it.isNotBlank() }?.let { ScheduleDeliveryError(uiText(it)) }
                     if (pending == id) LinearProgressIndicator(Modifier.fillMaxWidth())
                 }
                 ScheduleRunNow(id, idle, busy = if (pending == id) busy else ScheduleBusy.None) { pending = id; busy = ScheduleBusy.Run; actionScope.launch { runSchedule(vm, job, refresh).join(); pending = ""; busy = ScheduleBusy.None } }

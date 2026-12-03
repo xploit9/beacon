@@ -8,6 +8,8 @@ internal enum class HeroPrimary(val label: String) {
     /** The app update failed: asks GitHub again or repeats the update, as the failure says. */
     RetryFailed("Try again"),
     Allow("Allow"),
+    /** Restarts Hermes past a running scheduled job: the owner's override of the wait. */
+    UpdateNow("Update now"),
 }
 
 /** The text button beside it. */
@@ -48,7 +50,8 @@ private fun availableActions(state: AppUpdateUi): HeroActions {
         PluginStatus.RestartFailed, PluginStatus.Failed -> HeroActions(primary = HeroPrimary.TryAgain)
         PluginStatus.DashboardFailed -> HeroActions(primary = HeroPrimary.RestartDashboard)
         PluginStatus.Busy -> HeroActions(primary = HeroPrimary.Update)
-        PluginStatus.Waiting, PluginStatus.Newer -> HeroActions()
+        PluginStatus.Waiting -> if (state.plugin.scheduledJob) HeroActions(primary = HeroPrimary.UpdateNow) else HeroActions()
+        PluginStatus.Newer -> HeroActions()
         PluginStatus.DashboardRestart -> HeroActions(secondary = HeroSecondary.How)
         else -> HeroActions(primary = HeroPrimary.Update)
     }

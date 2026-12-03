@@ -43,6 +43,7 @@ class Page:
         self.during_approval = None
         self.asked, self.focused, self.fenced, self.writes, self.reads = [], [], [], [], []
         self.controls = list(CONTROLS)
+        self.channel = object()
 
 
 @pytest.fixture
@@ -65,6 +66,12 @@ def world(hermes, monkeypatch):
     monkeypatch.setattr(vault, '_fenced_page_op', lambda task_id, fn: (page.fenced.append(task_id), fn())[1])
     monkeypatch.setattr(vault, '_focus_bound_origin', lambda task_id, origin, kind: page.focused.append((origin, kind)))
     monkeypatch.setattr(vault, '_current_page_origin', lambda task_id: page.origin)
+    checked_page = getattr(vault, '_CheckedPage', None)
+    if checked_page is not None:
+        monkeypatch.setattr(vault, '_page_backend', lambda task_id: page.channel)
+        monkeypatch.setattr(vault, '_current_page_check',
+                            lambda task_id: checked_page(page.origin, page=page.channel) if page.origin else None)
+        monkeypatch.setattr(vault, '_typing_channel', lambda task_id: (None, None, page.channel))
 
     def confirm(label, origin):
         page.asked.append((label, origin))
@@ -79,17 +86,25 @@ def world(hermes, monkeypatch):
     monkeypatch.setattr(vault, '_eval_js', inspect)
 
     def write(task_id, expression):
-        expected = json.loads(re.search(r'const expectedOrigin = (".*?");', expression).group(1))
-        fills = json.loads(re.search(r'const fills = (\[.*?\]);', expression, re.S).group(1))
+        guard = re.search(r'(?:const expectedOrigin =|window\.location\.origin !==) (".*?")[;)]', expression)
+        assert guard is not None, 'Native fill must still recheck the approved origin inside the page'
+        expected = json.loads(guard.group(1))
         if page.now is not None and page.now != expected:
             return {'success': True, 'result': json.dumps({'refused': 'origin_changed', 'found': page.now})}
+        if 'let landed = 0' in expression:
+            assert page.writes and page.writes[-1]['origin'] == expected
+            return {'success': True, 'result': json.dumps({'landed': len(page.writes[-1]['fills']), 'reverted': 0})}
+        fills = json.loads(re.search(r'const fills = (\[.*?\]);', expression, re.S).group(1))
         page.writes.append({'origin': expected, 'fills': fills})
         return {'success': True, 'result': json.dumps({'filled': len(fills)})}
     monkeypatch.setattr(vault, '_eval_js_secret', write)
 
     def hermes_approval(consent):
         """Hermes' own _confirm_payment_fill again, with only the consent prompt (the phone) answering [consent]."""
-        import tools.approval_prompt as prompt
+        try:
+            from approval import prompt
+        except ImportError:
+            import tools.approval_prompt as prompt
         monkeypatch.setattr(vault, '_confirm_payment_fill', real_confirm)
         monkeypatch.setattr(prompt, 'request_elicitation_consent', consent if callable(consent) else (lambda *a, **k: consent))
     return SimpleNamespace(page=page, vault=vault, store=hermes.store, card=load_card(), hermes_approval=hermes_approval)
@@ -324,6 +339,20 @@ def test_a_page_that_moves_between_the_approval_and_the_write_gets_nothing(world
     assert world.page.asked == [('Test card', SITE)] and nothing_was_written(world)
 
 
+def test_the_native_page_change_check_refuses_before_fill(world):
+    page = world.page
+    if hasattr(world.vault, '_CheckedPage'):
+        # The original origin alone is insufficient when the native channel changes.
+        page.during_approval = lambda: setattr(page, 'channel', object())
+        refusal = 'supervisor_required'
+    else:
+        page.during_approval = lambda: setattr(page, 'now', 'https://other.example')
+        refusal = 'origin_changed'
+    answer = run(world, add_card(world))
+    assert answer['success'] is False and answer['error_type'] == refusal
+    assert page.asked == [('Test card', SITE)] and nothing_was_written(world)
+
+
 def test_a_card_that_gained_a_site_during_the_approval_is_refused(world, monkeypatch):
     handle = add_card(world)
     from agent.vault_backends import backend_for_handle
@@ -442,8 +471,19 @@ def test_no_secret_reaches_a_result_a_log_the_output_or_beacons_files(world, cap
     haystack = '\n'.join(results) + caplog.text + out.out + out.err
     assert not any(secret in haystack for secret in SECRETS)
     home = Path(os.environ['HERMES_HOME'])
-    for path in [p for p in home.rglob('*') if p.is_file()]:
+    # The vault is Fernet ciphertext: a random token can contain the three-character code by chance, so
+    # its write is proven by authenticated decryption instead. Only the vault's own ciphertext and key
+    # are exempt; every other file, including a plaintext file written beside them, stays scanned.
+    store = world.store.get_vault_store()
+    exempt = {store._vault_path, store._key_path}
+    scratch = store._vault_path.parent / 'plaintext-scratch.txt'
+    scratch.write_text('Synthetic scratch file', encoding='utf-8')
+    scanned = [p for p in home.rglob('*') if p.is_file() and p not in exempt]
+    assert scratch in scanned, 'an ordinary file beside the vault must still be scanned'
+    for path in scanned:
         assert not any(secret.encode() in path.read_bytes() for secret in SECRETS), path.name
+    saved = store.resolve_secret(handle)
+    assert (saved.get('card_number'), saved.get('cvc')) == (NUMBER, CODE)
 
 
 def test_the_card_values_are_registered_with_hermes_redaction_before_they_touch_the_page(world, monkeypatch):
@@ -538,9 +578,30 @@ def _compat():
     return module
 
 
+def hermes_text(source, *parts):
+    """A Hermes file at its current module spelling, or the old spelling before Hermes moved it."""
+    compat = _compat()
+    relative = Path(*parts)
+    module = '.'.join(relative.with_suffix('').parts)
+    for candidate in compat.moved(module):
+        path = source.joinpath(*candidate.split('.')).with_suffix('.py')
+        if path.is_file():
+            return path.read_text(encoding='utf-8-sig')
+    return source.joinpath(*parts).read_text(encoding='utf-8-sig')
+
+
+def approval_gate():
+    try:
+        from approval import gate
+    except ImportError:
+        import tools.approval as gate
+    return gate
+
+
 def _functions(path):
     tree = ast.parse(path.read_text(encoding='utf-8-sig'))
-    return {n.name: [a.arg for a in n.args.args] for n in tree.body if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef))}
+    return {n.name: [a.arg for a in n.args.posonlyargs + n.args.args]
+            for n in tree.body if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef))}
 
 
 # module, name, positional parameters the tool passes
@@ -560,7 +621,16 @@ CALLS = (
 
 @pytest.mark.parametrize('path,name,parameters', CALLS)
 def test_hermes_still_has_each_name_the_card_tool_calls_with_the_arguments_it_passes(source, path, name, parameters):
-    assert _functions(source / path).get(name) == parameters, f'{path}: {name} moved or changed its parameters'
+    functions = _functions(source / path)
+    if name == '_fill_bound_page' and '_stamps_removed' in functions:
+        assert functions['_stamps_removed'] == ['task_id', 'nonce']
+        assert functions['_current_page_check'] == ['task_id']
+        assert functions['_pinned_page_session'] == ['task_id', 'checked']
+        parameters = [*parameters, 'nonce', 'with_identifier']
+    allowed = (parameters,)
+    if name == '_focus_bound_origin':
+        allowed += (['task_id', 'origins', 'kind'],)
+    assert functions.get(name) in allowed, f'{path}: {name} moved or changed its parameters'
 
 
 def test_hermes_still_has_the_classes_and_methods_the_card_tool_uses(source):
@@ -579,8 +649,14 @@ def test_hermes_still_asks_for_the_card_the_way_the_phone_shows_it(source):
 def test_hermes_still_rechecks_the_origin_in_the_page_and_redacts_the_card_in_its_own_fill(source):
     text = (source / 'tools/browser_vault_tool.py').read_text(encoding='utf-8-sig')
     fill = re.search(r'def _fill_bound_page\(.*?\n\n\ndef _confirm_payment_fill', text, re.S).group(0)
-    assert 'build_fill_js(fills, expected_origin=page_origin' in fill and 'register_vault_redaction_value(value)' in fill
-    assert 'origin_changed' in fill and 'scrub_secret_from_text' in fill
+    if 'def _stamps_removed(' in text:
+        assert '_js_write(effective_task_id, fills, page_origin, nonce, secret)' in fill
+        assert '_read_back(effective_task_id, fills, nonce, page_origin)' in fill
+        write = re.search(r'def _js_write\(.*?\n\n\ndef ', text, re.S).group(0)
+    else:
+        write = fill
+    assert 'build_fill_js(fills, expected_origin=page_origin' in write and 'register_vault_redaction_value(value)' in fill
+    assert 'origin_changed' in write and 'scrub_secret_from_text' in write
     assert '_fenced_page_op(tid, page_ops[action])' in text, 'Hermes still fences every vault page operation'
 
 
@@ -593,12 +669,13 @@ def test_hermes_still_refuses_a_card_without_a_site_which_is_why_the_tool_exists
 def test_the_startup_check_watches_every_name_the_card_tool_imports(source):
     compat = _compat()
     groups = [g for g in compat.needs() if any(e[3] == 'any_site_card.py' for e in g)]
-    watched = {(e[0], e[1]) for g in groups for e in g}
+    watched = {(compat.documented(e[0]), e[1]) for g in groups for e in g}
     for module, name in (('tools.browser_vault_tool', '_fill_bound_page'), ('tools.browser_vault_tool', '_confirm_payment_fill'),
                          ('tools.browser_vault_tool', '_current_page_origin'), ('tools.browser_vault_tool', '_fenced_page_op'),
                          ('tools.browser_vault_tool', '_focus_bound_origin'), ('tools.browser_vault_tool', 'browser_vault_unlock'),
                          ('agent.vault_backends', 'backend_for_handle'), ('agent.vault_backends', 'UnlockRequired'),
-                         ('tools.browser_vault_context', 'saved_origins')):
+                         ('tools.browser_vault_context', 'saved_origins'),
+                         ('tools.approval', 'list_gateway_approvals')):
         assert (module, name) in watched, (module, name)
     assert compat.missing(groups, source) == []
 
@@ -630,8 +707,11 @@ CARD_COMMAND = "Fill payment card 'Test card' on http://127.0.0.1:8793"
 @pytest.fixture
 def approvals(hermes, monkeypatch):
     """Hermes' own approval queue, emptied, with a way to queue a prompt exactly as _await_gateway_decision does."""
-    import tools.approval as approval
-    from tools.approval_gateway_wait import _ApprovalEntry
+    approval = approval_gate()
+    try:
+        from approval.gateway_wait import _ApprovalEntry
+    except ImportError:
+        from tools.approval_gateway_wait import _ApprovalEntry
     monkeypatch.setattr(approval, '_gateway_queues', {})
 
     def queue(command, key=KEY, description=CARD_WARNING):
@@ -756,7 +836,7 @@ def test_only_a_real_prompt_id_can_name_a_file(approvals):
 
 
 def test_a_hermes_that_cannot_list_its_queue_marks_nothing_and_never_breaks_the_approval(approvals, monkeypatch):
-    import tools.approval as approval
+    approval = approval_gate()
     card, hooks = card_with_hooks()
     prompt = approvals.queue(CARD_COMMAND)
     monkeypatch.delattr(approval, 'list_gateway_approvals')
@@ -775,11 +855,11 @@ def test_an_unwritable_data_folder_marks_nothing_and_never_breaks_the_approval(a
 
 
 def test_hermes_still_announces_the_surface_after_it_queues_the_prompt(source):
-    wait = (source / 'tools/approval_gateway_wait.py').read_text(encoding='utf-8-sig')
+    wait = hermes_text(source, 'tools', 'approval_gateway_wait.py')
     assert '"session_key": session_key, "surface": surface' in wait
     assert wait.index('_enqueue()') < wait.index('_fire_approval_hook("pre_approval_request", **payload)') < wait.index('notify_cb(dict(entry.data))')
     assert 'self.data.setdefault("request_id", uuid.uuid4().hex)' in wait
-    approval = (source / 'tools/approval.py').read_text(encoding='utf-8-sig')
+    approval = hermes_text(source, 'tools', 'approval.py')
     assert re.search(r'def list_gateway_approvals\(session_key: str\) -> list\[dict\]:\n.*\n    with _lock:\n        return \[dict\(entry.data\)', approval, re.S)
     controls = (source / 'gateway/session_pending_controls.py').read_text(encoding='utf-8-sig')
     assert "prompt_id = data['request_id']" in controls and "'surface'" not in controls, 'Hermes still sends no surface on the canonical route'

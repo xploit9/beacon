@@ -46,7 +46,7 @@ class FirstChatCreateTest {
      * stays: a fresh one would be refused the same way, and once access is back it would make a second chat beside the one the kept id may have made.
      */
     @Test fun aKeptIdRefusedForTheConnectionIsKept() {
-        for (refusal in listOf("permission_denied", "profile_mismatch", "runtime_draining")) {
+        for (refusal in listOf("permission_denied", "profile_mismatch", "runtime_draining", "storage_unavailable")) {
             val hermes = Hermes(ApiFailure(4003, refusal))
             val opened = open(hermes, kept = true)
             assertTrue(refusal, opened.isFailure)

@@ -3,9 +3,9 @@ import importlib.util
 import json
 from pathlib import Path
 import sys
-from types import ModuleType, SimpleNamespace
+from types import ModuleType
 import pytest
-from fastapi import HTTPException
+from fastapi import HTTPException, Request
 
 spec = importlib.util.spec_from_file_location('beacon_files_test', Path(__file__).parents[1] / 'files_api.py')
 api = importlib.util.module_from_spec(spec)
@@ -27,13 +27,9 @@ def native_file_adapter(tmp_path, monkeypatch):
             raise HTTPException(400, 'Choose an existing folder')
         return None, target, root
 
-    async def read_text(path):
-        return {'text': Path(path).read_text(encoding='utf-8', errors='replace'), 'binary': False, 'truncated': False}
-
     files = ModuleType('hermes_cli.web_routers.files')
     files._fs_path = lambda path: Path(path)
     files._is_sensitive_path = lambda path: Path(path).name in {'.env', '.env.local', 'credentials.json'}
-    files.fs_read_text = read_text
     web_files = ModuleType('hermes_cli.web_server_files')
     web_files._resolve_managed_path = managed_path
     hermes_cli = ModuleType('hermes_cli'); hermes_cli.__path__ = []
@@ -81,8 +77,19 @@ def file_client(tmp_path, monkeypatch):
         return 'owner', 'basic', 'default', {}
     async def body(request, limit): return await request.json()
     app = FastAPI()
-    native = SimpleNamespace(reserve_conversation=lambda *args: None)
+    native_spec = importlib.util.spec_from_file_location('beacon_native_files_test', Path(__file__).parents[1] / 'native.py')
+    native = importlib.util.module_from_spec(native_spec)
+    native_spec.loader.exec_module(native)
+    native.reserve_conversation = lambda *args: None
     app.state.native = native
+    app.state.preview = lambda request, path: {
+        'text': Path(path).read_text(encoding='utf-8', errors='replace'), 'binary': False, 'truncated': False,
+    }
+
+    @app.get('/api/fs/read-text')
+    async def native_text(request: Request, path: str):
+        return app.state.preview(request, path)
+
     app.include_router(api.build_router(identity, body, native))
     return TestClient(app, headers={'x-owner': 'owner'})
 
@@ -96,6 +103,34 @@ def test_pc_text_editor_requires_no_conversation_and_preserves_stale_draft(file_
     assert Path(path).read_text('utf-8') == 'Reviewed'
     assert file_client.post('/mobile/files/text', json={'path': path, 'expected_content': 'Original', 'content': 'Stale'}).status_code == 409
     assert Path(path).read_text('utf-8') == 'Reviewed'
+
+
+def test_pc_text_preview_uses_the_native_http_route_with_the_callers_authority(file_client, tmp_path):
+    target = tmp_path / 'notes.txt'
+    target.write_text('fixture', encoding='utf-8')
+    seen = []
+
+    def native_text(request, path):
+        seen.append((request.headers.get('authorization'), path))
+        return {'text': 'native preview', 'binary': False, 'truncated': False}
+
+    file_client.app.state.preview = native_text
+    response = file_client.get('/mobile/files/text', params={'path': str(target)},
+                               headers={'authorization': 'Bearer synthetic-fixture'})
+    assert response.status_code == 200 and response.json()['content'] == 'native preview'
+    assert seen == [('Bearer synthetic-fixture', str(target.resolve()))]
+
+
+def test_a_registered_native_file_routes_404_never_retries_the_private_handler(file_client, tmp_path):
+    target = tmp_path / 'notes.txt'
+    target.write_text('synthetic contents', encoding='utf-8')
+
+    def refused(request, path):
+        raise HTTPException(404, 'Native file was unavailable')
+
+    file_client.app.state.preview = refused
+    response = file_client.get('/mobile/files/text', params={'path': str(target)})
+    assert response.status_code == 404 and response.json()['detail'] == 'Native file was unavailable'
 
 
 @pytest.mark.parametrize('failure', [OSError('native store unavailable'), RuntimeError('native store unavailable')])

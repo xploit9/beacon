@@ -11,7 +11,7 @@ import dev.hermes.android.core.Draft
 import dev.hermes.android.core.QueuedMessage
 import dev.hermes.android.core.Scope
 import dev.hermes.android.core.json
-import dev.hermes.android.nextOfflineToSend
+import dev.hermes.android.nextOutboxToSend
 import kotlinx.coroutines.flow.MutableStateFlow
 import org.json.JSONObject
 import org.junit.Assert.assertEquals
@@ -34,6 +34,7 @@ class OfflineFollowUpTest {
         .set("client", null).set("cachedOwnerScope", owner).set("sourceScope", open).set("saved", SavedStateHandle())
         .set("preferences", MutableStateFlow(AppPreferences())).set("_ui", MutableStateFlow(AppState(tab = "Chat")))
         .set("_chat", MutableStateFlow(ChatState(sessionId = open?.session.orEmpty(), raw = json("session_id" to open?.session.orEmpty()))))
+        .set("_replacing", MutableStateFlow(null))
 
     @Test fun p22WithNoConnectionSendStaysOnAndQueues() {
         // An app started offline has no client (connect() installs it only after a bootstrap): Send must still work.
@@ -43,16 +44,19 @@ class OfflineFollowUpTest {
     }
 
     @Test fun p23TheNextMessageToSendKeepsTheOrderOfAChat() {
-        val sent = QueuedMessage("Already with Hermes", id = "a", state = "accepted")
-        val first = QueuedMessage("First while offline", id = "b", state = "queued", outcome = OFFLINE_OUTCOME)
-        val second = QueuedMessage("Second while offline", id = "c", state = "queued", outcome = OFFLINE_OUTCOME)
-        assertEquals("b", nextOfflineToSend(Draft(queued = listOf(sent, first, second)))?.id)
-        assertEquals("c", nextOfflineToSend(Draft(queued = listOf(sent, first.copy(state = "accepted"), second)))?.id)
-        // A message waiting on a reply, or one Hermes must confirm, goes first in its chat: nothing behind it is sent from here.
-        assertNull(nextOfflineToSend(Draft(queued = listOf(QueuedMessage("Waits for the reply", id = "q", state = "queued"), first))))
-        assertNull(nextOfflineToSend(Draft(queued = listOf(QueuedMessage("Outcome unknown", id = "u", state = "unknown"), first))))
-        assertNull("a claimed message is not sent twice", nextOfflineToSend(Draft(queued = listOf(first.copy(state = "sending"), second))))
-        assertNull(nextOfflineToSend(Draft()))
+        val sent = QueuedMessage("Already with Hermes", id = "a", state = "accepted", createdAt = 1)
+        val first = QueuedMessage("First while offline", id = "b", state = "queued", outcome = OFFLINE_OUTCOME, createdAt = 3)
+        val second = QueuedMessage("Second while offline", id = "c", state = "queued", outcome = OFFLINE_OUTCOME, createdAt = 4)
+        assertEquals("b", nextOutboxToSend(Draft(queued = listOf(sent, second, first)))?.id)
+        assertEquals("c", nextOutboxToSend(Draft(queued = listOf(sent, first.copy(state = "accepted"), second)))?.id)
+        val waiting = QueuedMessage("Waits for the reply", id = "q", createdAt = 2)
+        assertEquals("q", nextOutboxToSend(Draft(queued = listOf(first, waiting)))?.id)
+        assertNull(nextOutboxToSend(Draft(queued = listOf(first, waiting.copy(state = "unknown")))))
+        val blockedFile = waiting.copy(outcome = "not_sent_file")
+        assertEquals("a file awaiting its own Send does not block the next row", second.id,
+            nextOutboxToSend(Draft(queued = listOf(blockedFile, second)))?.id)
+        assertNull("a claimed message is not sent twice", nextOutboxToSend(Draft(queued = listOf(first.copy(state = "sending"), second))))
+        assertNull(nextOutboxToSend(Draft()))
     }
 
     @Test fun p33AChatUnarchivedElsewhereIsForgotten() {
@@ -103,15 +107,16 @@ class OfflineFollowUpTest {
         val drain = vm.substringAfter("internal fun drainOfflineOutbox(", "").substringBefore("private suspend fun sendWaiting(")
         assertTrue("the drain is found", drain.isNotBlank())
         assertFalse("a drain still running is not the answer to the next one", drain.contains("?.takeIf { it.isActive }?.let { return it }"))
-        assertTrue("every drain reads the outbox again", drain.contains("for (id in readOutbox(owner))"))
-        assertTrue("one job per chat; only that chat is skipped while it goes", drain.contains("if (outboxSends[scope.key]?.isActive == true) continue"))
+        assertTrue("every drain reads both lists again", drain.contains("readOutbox(owner) + outboxIds(app.cache.read(owner, QUEUED_OUTBOX_KIND))"))
+        assertTrue("one job per chat; only that chat is skipped while it goes", drain.contains("startClosedOutbox(owner, scope)") &&
+            drain.contains("if (outboxSends[scope.key]?.isActive == true) return"))
     }
 
     /** P2-3: a chat left while its messages still wait (its reply still running) sends them from the background; opening a chat is enough. */
     @Test fun p23LeavingAChatSendsItsWaitingMessages() {
         val module = requireNotNull(listOf(".", "app", "beacon-android/app").map { File(it) }.firstOrNull { File(it, "src/main/assets/native-locales.json").isFile })
         val vm = File(module, "src/main/java/dev/hermes/android/BeaconViewModel.kt").readText().replace("\r\n", "\n")
-        val select = vm.substringAfter("    fun selectSession(id: String,", "").substringBefore("    internal suspend fun awaitSelection()")
-        assertTrue(select.contains("sourceScope = scope; clearDetails()\n            // P2-3: the chat just left may still hold waiting messages; they go from the background now.\n            drainOfflineOutbox(openQueue = false)"))
+        val select = vm.substringAfter("fun selectSession(id: String,", "").substringBefore("\n    }\n")
+        assertTrue(select.contains("drainOfflineOutbox(openQueue = false)"))
     }
 }

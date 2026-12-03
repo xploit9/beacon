@@ -16,8 +16,11 @@ import json
 import math
 import os
 import re
+import secrets
 import threading
 import time
+from contextlib import nullcontext
+from inspect import signature
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -104,28 +107,34 @@ def _prune(folder, now):
         _drop(folder, prompt_id)
 
 
-def surface_for(prompt_id):
+def surface_for(prompt_id, markers=None):
     """The surface Hermes announced for this prompt id, or None. Read by the relay for every approval prompt it forwards."""
     if not isinstance(prompt_id, str) or not _PROMPT_ID.fullmatch(prompt_id):
         return None
     folder = _store_dir()
-    marked = _marked(folder).get(prompt_id)
+    marked = (_marked(folder) if markers is None else markers).get(prompt_id)
     if marked is None:
         return None
     if marked[2] <= _wall():
-        _drop(folder, prompt_id)  # it ended with Hermes' wait: gone as soon as it is seen
+        if markers is None:
+            _drop(folder, prompt_id)  # A frame snapshot may predate a replacement on disk.
         return None
     return marked[0]
 
 
-def has_surfaces():
-    folder, now, live = _store_dir(), _wall(), False
-    for prompt_id, (_, _, until) in _marked(folder).items():
-        if until > now:
-            live = True
+def active_markers():
+    folder, now = _store_dir(), _wall()
+    live = {}
+    for prompt_id, marker in _marked(folder).items():
+        if marker[2] > now:
+            live[prompt_id] = marker
         else:
             _drop(folder, prompt_id)
     return live
+
+
+def has_surfaces():
+    return bool(active_markers())
 
 
 def mark_payment_prompt(**announced):
@@ -134,7 +143,10 @@ def mark_payment_prompt(**announced):
         key, command, folder = announced.get('session_key'), announced.get('command'), _store_dir()
         if announced.get('surface') != SURFACE or not isinstance(key, str) or not key or not isinstance(command, str) or folder is None:
             return
-        from tools.approval import list_gateway_approvals
+        try:
+            from approval.gate import list_gateway_approvals
+        except ImportError:
+            from tools.approval import list_gateway_approvals
         queued = list_gateway_approvals(key)
         with _surfaces_lock:
             folder.mkdir(parents=True, exist_ok=True)
@@ -161,7 +173,10 @@ def forget_answered_prompts(**answered):
         key, folder = answered.get('session_key'), _store_dir()
         if not isinstance(key, str) or not key or folder is None:
             return
-        from tools.approval import list_gateway_approvals
+        try:
+            from approval.gate import list_gateway_approvals
+        except ImportError:
+            from tools.approval import list_gateway_approvals
         waiting = {entry.get('request_id') for entry in list_gateway_approvals(key)}
         with _surfaces_lock:
             for prompt_id, (_, owner, _) in _marked(folder).items():
@@ -183,11 +198,19 @@ def _hermes():
         from tools.browser_vault_context import plugin_errors_as_refusal, saved_origins
         from tools.browser_vault_tool import (_confirm_payment_fill, _current_page_origin, _fenced_page_op, _fill_bound_page,
                                               _focus_bound_origin, browser_vault_unlock)
+        check, pin, unstamp = None, None, None
+        if 'nonce' in signature(_fill_bound_page).parameters:
+            try:
+                from tools.browser_vault_tool import _current_page_check, _pinned_page_session, _stamps_removed
+            except ImportError:
+                return None
+            check, pin, unstamp = _current_page_check, _pinned_page_session, _stamps_removed
     except Exception:
         return None
     return SimpleNamespace(UnlockRequired=UnlockRequired, backend_for_handle=backend_for_handle, plugin_errors=plugin_errors_as_refusal,
                            saved_origins=saved_origins, confirm=_confirm_payment_fill, page_origin=_current_page_origin,
-                           fenced=_fenced_page_op, fill=_fill_bound_page, focus=_focus_bound_origin, unlock=browser_vault_unlock)
+                           fenced=_fenced_page_op, fill=_fill_bound_page, focus=_focus_bound_origin, unlock=browser_vault_unlock,
+                           page_check=check, page_pin=pin, unstamp=unstamp)
 
 
 def _pay(hermes, handle, task_id):
@@ -211,7 +234,8 @@ def _pay(hermes, handle, task_id):
                     'site_bound')
     # The tab that holds a card form becomes the page (as browser_vault save_login focuses its login tab), then its origin is read.
     hermes.focus(task_id, '', 'payment')
-    origin = hermes.page_origin(task_id)
+    page = hermes.page_check(task_id) if hermes.page_check else None
+    origin = getattr(page, 'origin', None) if hermes.page_check else hermes.page_origin(task_id)
     if not origin:
         return _say('Could not determine the current page origin. Open the checkout page first.', 'no_page')
     left = _declined.get(task_id, 0) - _now()
@@ -224,12 +248,18 @@ def _pay(hermes, handle, task_id):
             _declined.pop(task, None)
         _declined[task_id] = now + DECLINE_SECONDS
         return _say(DECLINED_LINE, 'payment_declined')
-    with backend.fill_context():
+    with backend.fill_context(), (hermes.page_pin(task_id, page) if page is not None else nullcontext()) as moved:
+        if moved is not None:
+            return json.dumps(moved)
         # No saved site to re-check, so the item is read again here: it must still be this card, still without a site.
         fresh = backend.get_meta(handle)
         if fresh is None or fresh.kind != 'payment' or hermes.saved_origins(fresh):
             return _say('Refused: the saved card changed before the fill. Nothing was resolved or written.', 'item_changed')
-        return hermes.fill(backend, handle, fresh, origin, task_id)
+        if hermes.unstamp is None:
+            return hermes.fill(backend, handle, fresh, origin, task_id)
+        nonce = secrets.token_hex(8)
+        with hermes.unstamp(task_id, nonce):
+            return hermes.fill(backend, handle, fresh, origin, task_id, nonce)
 
 
 def pay_with_card(args, **kwargs):

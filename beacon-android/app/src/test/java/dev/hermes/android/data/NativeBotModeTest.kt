@@ -384,6 +384,14 @@ class NativeBotModeTest {
         assertEquals(BOT_MODE_UNAVAILABLE, botModeFailureText(IndexOutOfBoundsException("Index 3 out of bounds for length 2.")))
         // The app's own sentence from a require passes as written.
         assertEquals("The new name was not confirmed. Refresh before retrying.", botModeFailureText(IllegalArgumentException("The new name was not confirmed. Refresh before retrying.")))
+        // A Kotlin require/check with no message or from the runtime is not this file's own line.
+        assertEquals(BOT_MODE_UNAVAILABLE, botModeFailureText(IllegalArgumentException("Required value was null.")))
+        assertEquals(BOT_MODE_UNAVAILABLE, botModeFailureText(IllegalStateException("Failed requirement.")))
+        assertEquals(BOT_MODE_UNAVAILABLE, botModeFailureText(IllegalArgumentException("Parameter specified as non-null is null: method Room.id")))
+        // Every sentence this file writes for the owner still passes.
+        assertEquals("This action cannot be safely resolved in Beacon. Review the shared space in Hermes.", botModeFailureText(IllegalArgumentException("This action cannot be safely resolved in Beacon. Review the shared space in Hermes.")))
+        assertEquals("Space deletion was not confirmed. Refresh before retrying.", botModeFailureText(IllegalArgumentException("Space deletion was not confirmed. Refresh before retrying.")))
+        assertEquals("Couldn't open this Bot Chat.", botModeFailureText(IllegalStateException("Couldn't open this Bot Chat.")))
     }
 
     @Test fun nativeFailedTurnsShowSanitizedProviderReason() {

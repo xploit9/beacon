@@ -348,7 +348,6 @@ def test_same_screen_retry_and_fresh_verification(driver):
                                          ('pointer', 'unavailable'), ('interrupt', 'cancelled')])
 def test_changes_during_inference_fail_without_input(driver, monkeypatch, change, code):
     from test_agent_phone_tools import FakeGrpc
-    import tools.interrupt
     tools_mod, approvals, world, _, answers, _, _ = driver
     def changed():
         if change == 'tree':
@@ -370,7 +369,7 @@ def test_changes_during_inference_fail_without_input(driver, monkeypatch, change
         elif change == 'pointer':
             monkeypatch.setattr(tools_mod, 'pointer', lambda: None)
         else:
-            monkeypatch.setattr(tools.interrupt, 'is_interrupted', lambda: True)
+            monkeypatch.setattr(sys.modules['beacon_compat'], 'is_interrupted', lambda: True)
         return CLICK
     answers.append(changed)
     if change in ('tree', 'pixels'):

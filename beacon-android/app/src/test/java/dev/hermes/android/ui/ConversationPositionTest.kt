@@ -9,7 +9,8 @@ class ConversationPositionTest {
     private val utc = TimeZone.getTimeZone("UTC")
 
     @Test fun newHistoryMeasuresAtTailInsteadOfFlashingTheFirstMessage() {
-        assertEquals(Int.MAX_VALUE to 0, initialConversationPosition(listOf("a", "b"), "", 0, 0))
+        // P2-11: the bottom of the last row, not its top: a last message taller than the screen opens at its end, as the follow would leave it.
+        assertEquals(1 to END_OF_LAST_ROW, initialConversationPosition(listOf("a", "b"), "", 0, 0))
     }
     @Test fun savedDurableAnchorSurvivesInsertedMessages() {
         assertEquals(2 to 42, initialConversationPosition(listOf("new", "a", "b"), "b", 1, 42))

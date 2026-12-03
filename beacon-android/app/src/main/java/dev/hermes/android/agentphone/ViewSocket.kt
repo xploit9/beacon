@@ -361,6 +361,7 @@ internal interface ViewTransport {
     /** The phone's state, its error line and that line's code (revision 5 §11.1 `error_reason`). */
     suspend fun phoneNow(): PhoneNow = phone().let { PhoneNow(it.first, it.second, null) }
     suspend fun handBack(epoch: Long)
+    suspend fun watchLocalRetirement(close: () -> Unit) {}
 }
 
 /** Decodes frames off the main thread; [done] reports whether the frame is now shown, from any thread. */
@@ -387,6 +388,7 @@ internal class ViewSession(
      * cancels [scope] at once, and a cancelled hand-back would leave the phone the owner's for 5 more minutes).
      */
     private val lasting: CoroutineScope = scope,
+    private val finishFrames: () -> Unit = frames::clear,
 ) {
     private val state = MutableStateFlow(ViewUi())
     val ui: StateFlow<ViewUi> = state.asStateFlow()
@@ -395,6 +397,7 @@ internal class ViewSession(
     private var connection: ViewConnection? = null
     private var generation = 0
     private var job: Job? = null
+    private var localRetirement: Job? = null
     private var bye: String? = null
     private var donePending = false
     private var controlEpoch: Long? = null
@@ -421,6 +424,7 @@ internal class ViewSession(
      */
     fun open() {
         if (phaseNow != ViewPhase.Connecting || connection != null || job != null) return
+        localRetirement = scope.launch { transport.watchLocalRetirement(::close) }
         if (!preflight) { connect(ViewPhase.Connecting); return }
         val gen = generation
         job = scope.launch {
@@ -674,9 +678,13 @@ internal class ViewSession(
     }
 
     fun close() {
+        if (phaseNow == ViewPhase.Closed) return
         job?.cancel()
+        localRetirement?.cancel()
+        reconnectOnForeground = false
         dropSocket()
-        phase(ViewPhase.Closed)
+        finishFrames()
+        state.value = ViewUi(phase = ViewPhase.Closed)
     }
 
     // -- when Hermes is away ------------------------------------------------------------------------------------------------------------------
@@ -739,7 +747,7 @@ internal class ViewSession(
     }
 
     /** The view model is going away: the socket closes without Done, so the lease is kept 5 min (an accidental close can come back). */
-    fun dispose() { job?.cancel(); dropSocket(); frames.clear() }
+    fun dispose() = close()
 }
 
 // -- the app's transport ------------------------------------------------------------------------------------------------------------------
@@ -782,7 +790,7 @@ internal class BeaconViewTransport(private val client: BeaconClient, private val
         // Read by hand: a refused start answers 409 {"phone": "off", "line": "..."}, and the owner should see that line.
         val request = client.request(ViewProtocol.START_PATH, mapOf("beacon_profile" to client.auth.profile), "POST",
             "{}".toRequestBody("application/json; charset=utf-8".toMediaType())).build()
-        return answered { client.nativeResponse(request, 20_000) { response ->
+        return answered { client.nativeResponse(request, 20_000, deviceRemoval = true) { response ->
             val body = runCatching { JSONObject(response.peekBody(16 * 1024L).string()) }.getOrDefault(JSONObject())
             when {
                 response.code == 409 -> StartAnswer.Refused(body.optString("line").ifBlank { "The phone didn't start." }, body.code())

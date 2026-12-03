@@ -40,6 +40,9 @@ import androidx.compose.material3.*
 import androidx.compose.ui.Modifier
 import dev.hermes.android.BeaconActivity
 import dev.hermes.android.voice.BeaconCallService
+import dev.hermes.android.voice.CALL_START_FAILED
+import dev.hermes.android.voice.grantFailureText
+import dev.hermes.android.voice.watchedCallFailure
 import dev.hermes.android.ui.assistantText
 import dev.hermes.android.ui.uiText
 import androidx.lifecycle.AndroidViewModel
@@ -49,9 +52,14 @@ import dev.hermes.android.BeaconApplication
 import dev.hermes.android.BeaconTheme
 import dev.hermes.android.BuildConfig
 import dev.hermes.android.core.Scope
+import dev.hermes.android.core.digest
 import java.lang.ref.WeakReference
 import dev.hermes.android.data.AppPreferences
 import dev.hermes.android.data.BeaconClient
+import dev.hermes.android.data.NativePairing
+import dev.hermes.android.data.NativeSessionBinding
+import dev.hermes.android.data.SignInAdmission
+import dev.hermes.android.data.VoiceKeyStore
 import dev.hermes.android.preferences
 import dev.hermes.android.ui.AgentPhoneViewChecklist
 import dev.hermes.android.ui.LocalAssistantName
@@ -59,11 +67,20 @@ import dev.hermes.android.ui.NativeLocalization
 import dev.hermes.android.ui.nativeLanguageFor
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.awaitCancellation
+import kotlinx.coroutines.channels.awaitClose
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.callbackFlow
+import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.filterNotNull
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
 
 /**
  * The setup view (EMU-DESIGN §4.4): the agent phone, live, for the owner to sign in to accounts and add apps. L4's phone page opens it by
@@ -90,12 +107,17 @@ class AgentPhoneActivity : ComponentActivity() {
             val frame by model.decoder.shown
             val configuration = LocalConfiguration.current
             val dark = when (preferences.theme) { "dark" -> true; "light" -> false; else -> isSystemInDarkTheme() }
-            var returnCall by rememberSaveable { mutableStateOf<String?>(null) }
-            LaunchedEffect(ui.phase) {
+            val call by app.calls.state.collectAsStateWithLifecycle()
+            val callNotice = model.callNotice.ifBlank { call.watchedCallFailure(model.lastCallStartedAt) }
+            var returnStart by rememberSaveable { mutableStateOf<Long?>(null) }
+            LaunchedEffect(ui.phase, call.active, call.startedAt, call.callId) {
                 if (ui.phase == ViewPhase.Closed) {
-                    returnCall?.takeIf { id -> app.calls.state.value.let { it.active && it.callId == id } }?.let { id ->
-                        startActivity(Intent(this@AgentPhoneActivity, BeaconActivity::class.java)
-                            .putExtra(BeaconCallService.EXTRA_CALL_ID, id)
+                    if (returnStart != null && call.active && call.startedAt == returnStart) {
+                        // The owner can tap Return while the outgoing grant is still assigning its id.
+                        if (call.callId.isBlank()) return@LaunchedEffect
+                        if (callingActivity != null) app.calls.requestCallOnResume(call.callId)
+                        else startActivity(Intent(this@AgentPhoneActivity, BeaconActivity::class.java)
+                            .putExtra(BeaconCallService.EXTRA_CALL_ID, call.callId)
                             .addFlags(Intent.FLAG_ACTIVITY_CLEAR_TOP or Intent.FLAG_ACTIVITY_SINGLE_TOP))
                     }
                     finish()
@@ -121,7 +143,6 @@ class AgentPhoneActivity : ComponentActivity() {
             CompositionLocalProvider(LocalAssistantName provides preferences.assistantName) {
                 NativeLocalization(nativeLanguageFor(configuration.locales[0])) {
                     BeaconTheme(dark, preferences.skin) {
-                        val call by app.calls.state.collectAsStateWithLifecycle()
                         Column(Modifier.fillMaxSize()) {
                             val microphone = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
                                 if (granted) model.call() else model.callNotice = "Allow the microphone to talk"
@@ -131,14 +152,22 @@ class AgentPhoneActivity : ComponentActivity() {
                                     if (checkSelfPermission(Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED) model.call()
                                     else microphone.launch(Manifest.permission.RECORD_AUDIO)
                                 }, enabled = ui.phase == ViewPhase.Live && !model.callStarting,
-                                    modifier = Modifier.fillMaxWidth().statusBarsPadding().testTag("agent-phone-call")) { Text(assistantText("Call Beacon")) }
+                                    modifier = Modifier.fillMaxWidth().statusBarsPadding().testTag("agent-phone-call")) {
+                                    Text(when {
+                                        model.callStarting -> uiText("Connecting")
+                                        callNotice.isNotBlank() -> uiText("Try again")
+                                        else -> assistantText("Call Beacon")
+                                    })
+                                }
                             }
-                            if (model.callNotice.isNotBlank()) Text(uiText(model.callNotice))
+                            if (callNotice.isNotBlank()) Text(uiText(callNotice))
                             if (call.active) {
                                 TextButton(onClick = {
-                                    returnCall = call.callId
-                                    model.session.done()
-                                }, modifier = Modifier.fillMaxWidth().statusBarsPadding().testTag("agent-phone-show-call")) { Text(uiText("Return to call")) }
+                                    returnStart = call.startedAt
+                                    if (model.watching) model.session.close() else model.session.done()
+                                }, modifier = Modifier.fillMaxWidth().statusBarsPadding().testTag("agent-phone-show-call")) {
+                                    Text(uiText(if (call.state == "connecting") "Connecting" else "Return to call"))
+                                }
                             }
                             Box(Modifier.weight(1f)) {
                                 AgentPhoneViewScreen(ui, frame, preferences.assistantName, actions,
@@ -195,6 +224,8 @@ class AgentPhoneActivity : ComponentActivity() {
         }
 
         internal const val EXTRA_CONTROL = "dev.hermes.android.extra.CONTROL_AGENT_PHONE"
+        internal const val EXTRA_CONVERSATION = "dev.hermes.android.extra.AGENT_PHONE_CONVERSATION"
+        internal const val EXTRA_SCOPE = "dev.hermes.android.extra.AGENT_PHONE_SCOPE"
 
         /** Set before super.onCreate, so the window is secure from its first frame. */
         const val SECURE_WINDOW_FLAGS = WindowManager.LayoutParams.FLAG_SECURE or WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON
@@ -207,45 +238,131 @@ private val HandBacks = kotlinx.coroutines.CoroutineScope(kotlinx.coroutines.Sup
 /** Holds the view across turns and folds: the socket, the decoder and the session live as long as the view is open. */
 internal class AgentPhoneViewModel(application: Application, state: SavedStateHandle) : AndroidViewModel(application) {
     private val callId = state.get<String>(BeaconCallService.EXTRA_CALL_ID)
+    /** The chat this view was opened from (the Settings page passes it), so its Call Beacon belongs to that chat. */
+    private val openedConversation = state.get<String>(AgentPhoneActivity.EXTRA_CONVERSATION)
+    private val openedScope = state.get<String>(AgentPhoneActivity.EXTRA_SCOPE)
     val watching = state.get<Boolean>(AgentPhoneActivity.EXTRA_CONTROL) != true
     private val app = application as BeaconApplication
     val decoder = FrameDecoder()
-    val session = ViewSession(LazyViewTransport(watching, ::client), decoder, viewModelScope, clock = SystemClock::elapsedRealtime, online = ::online,
-        lasting = HandBacks)
+    val session = ViewSession(LazyViewTransport(app, watching, ::client), decoder, viewModelScope, clock = SystemClock::elapsedRealtime, online = ::online,
+        lasting = HandBacks, finishFrames = decoder::close)
     private val clientLock = kotlinx.coroutines.sync.Mutex()
     @Volatile private var signedIn: BeaconClient? = null
+    private var openedLink: NativePairing.Link? = null
     val signedInScope: Scope? get() = signedIn?.scope?.copy(session = "")
 
-    /** The one sign-in the view and its checklist share, read once. */
-    suspend fun client(): BeaconClient? = clientLock.withLock { signedIn ?: signedInClient()?.also { signedIn = it } }
+    /** Refresh the viewer's REST client on a same-account sign-in, leaving its open socket alone. */
+    suspend fun client(): BeaconClient? = clientLock.withLock {
+        if (openedLink?.isCurrent() == false) throw TicketRefused(403, "Device removed")
+        val current = signedInClient(signedIn) ?: return@withLock null
+        val link = openedLink ?: NativePairing.capture(current.scope)
+        var admitted = false
+        current.signInPermit().invoke {
+            admitted = link.ifCurrent {
+                if (freshConversationAdmission !== current.capturedSignInAdmission()) freshConversation = null
+                signedIn = current
+                openedLink = link
+            }
+        }
+        current.takeIf { admitted }
+    }
 
     var callStarting by mutableStateOf(false)
         private set
     var callNotice by mutableStateOf("")
+    var lastCallStartedAt by mutableStateOf(0L)
+        private set
+    private var freshConversation: NativeSessionBinding? = null
+    private var freshConversationAdmission: SignInAdmission? = null
+    private var usedConversation: NativeSessionBinding? = null
 
     /** An explicit call from Settings keeps the secure viewer in front and uses the account owning its view. */
     fun call() {
         if (callStarting || app.calls.state.value.active) return
+        lastCallStartedAt = 0L
         callStarting = true
         callNotice = ""
         viewModelScope.launch {
-            try { app.calls.start(requireNotNull(client())) }
+            try {
+                val callClient = requireNotNull(client())
+                // This view was opened from a chat: its call belongs to that chat, so Return to call can open the call surface.
+                val conversation = openedConversation?.takeIf { it.isNotBlank() && callClient.scope.session(it).key == openedScope }
+                val admission = callClient.capturedSignInAdmission()
+                val startedUnder = freshConversationAdmission
+                val prepared = if (conversation == null && startedUnder != null && startedUnder !== admission) {
+                    val admitted = callClient.signInPermit()
+                    val link = NativePairing.capture(callClient.scope)
+                    val replacement = app.calls.prepareFreshConversation(callClient)
+                    if (!link.isCurrent() || !admitted {}) {
+                        withContext(NonCancellable) { app.calls.discardFreshConversation(callClient, replacement) }
+                        return@launch
+                    }
+                    replacement
+                } else freshConversation?.takeIf { conversation == null && startedUnder === admission && it.scope == callClient.scope }
+                if (prepared != null) {
+                    usedConversation = prepared
+                    freshConversation = null
+                    freshConversationAdmission = null
+                }
+                app.calls.start(callClient, conversationId = conversation, preparedFresh = prepared)
+                lastCallStartedAt = app.calls.state.value.startedAt
+            }
             catch (cancelled: CancellationException) { throw cancelled }
-            catch (_: Exception) { callNotice = "Couldn't start the call" }
+            catch (error: Exception) {
+                callNotice = if (error is java.io.IOException) grantFailureText(error) else CALL_START_FAILED
+            }
             finally { callStarting = false }
         }
     }
 
-    init { session.open() }
+    init {
+        session.open()
+        if (watching && callId.isNullOrBlank() && openedConversation.isNullOrBlank()) viewModelScope.launch {
+            val owner = try { client() } catch (_: TicketRefused) { null } ?: return@launch
+            val keyReady = withContext(Dispatchers.IO) { VoiceKeyStore(app).let { it.hasKey(it.settings().provider) } }
+            val admitted = owner.signInPermit()
+            val link = NativePairing.capture(owner.scope)
+            if (!keyReady || callStarting || app.calls.state.value.active || !link.isCurrent() || !admitted {}) return@launch
+            freshConversationAdmission = owner.capturedSignInAdmission()
+            var prepared: NativeSessionBinding? = null
+            try {
+                // If the view closes during a create, still collect its identity so the unused chat can be retired.
+                withContext(NonCancellable) {
+                    prepared = withTimeoutOrNull(25_000) { app.calls.prepareFreshConversation(owner) }
+                }
+                if (prepared != null && !callStarting && !app.calls.state.value.active && link.isCurrent() && admitted {}) {
+                    freshConversation = prepared
+                    awaitCancellation()
+                }
+            } catch (cancelled: CancellationException) { throw cancelled }
+            catch (_: Exception) { /* The ordinary cold call stays available. */ }
+            finally {
+                freshConversation = null
+                prepared?.takeUnless { it == usedConversation }?.let { unused ->
+                    withContext(NonCancellable) { app.calls.discardFreshConversation(owner, unused) }
+                }
+            }
+        }
+    }
 
     /** Beacon's own sign-in to Hermes on this phone (the account and profile the app is on), or null when there is none. */
-    private suspend fun signedInClient(): BeaconClient? = withContext(Dispatchers.IO) {
-        if (!callId.isNullOrBlank()) return@withContext runCatching { app.calls.service?.clientForHandoff(callId) }.getOrNull()
-        val origin = runCatching { app.preferences.data.first()[stringPreferencesKey("origin")] }.getOrNull().orEmpty().ifBlank { BuildConfig.DEFAULT_ORIGIN }
+    private suspend fun signedInClient(opened: BeaconClient?): BeaconClient? = withContext(Dispatchers.IO) {
+        val handoff = callId?.takeIf { it.isNotBlank() }?.let { id ->
+            runCatching { app.calls.service?.clientForHandoff(id) }.getOrNull()
+        }
+        if (!callId.isNullOrBlank() && handoff == null && opened == null) return@withContext null
+        val callOrigin = (opened ?: handoff)?.scope?.origin?.takeIf { !callId.isNullOrBlank() }
+        val origin = callOrigin ?: runCatching { app.preferences.data.first()[stringPreferencesKey("origin")] }
+            .getOrNull().orEmpty().ifBlank { BuildConfig.DEFAULT_ORIGIN }
         if (origin.isBlank()) return@withContext null
         val auth = runCatching { app.auth.read(origin) }.getOrNull() ?: return@withContext null
         if (auth.backend != "hermes-dashboard" || auth.owner.isBlank()) return@withContext null
-        BeaconClient(auth, app.auth, persistContext = false)
+        val owner = opened ?: handoff
+        if (owner != null && !owner.scope.sameAccount(auth.scope())) return@withContext null
+        opened?.takeIf { it.capturedSignInAdmission() === auth.signInAdmission }?.let { return@withContext it }
+        handoff?.takeIf { it.capturedSignInAdmission() === auth.signInAdmission }?.let { return@withContext it }
+        val current = BeaconClient(auth, app.auth, persistContext = false)
+        owner?.scope?.profile?.takeIf { it != auth.profile }?.let(current::forAuthorizedProfile) ?: current
     }
 
     private fun online(): Boolean {
@@ -271,18 +388,75 @@ internal class AgentPhoneViewModel(application: Application, state: SavedStateHa
 
     override fun onCleared() {
         session.dispose()
-        decoder.close()
     }
 }
 
 /** The app's transport once Beacon's sign-in is read; no sign-in answers like a refused ticket (401), which the view shows plainly. */
-internal class LazyViewTransport(private val watching: Boolean = false, private val resolve: suspend () -> BeaconClient?) : ViewTransport {
-    private var inner: BeaconViewTransport? = null
-    private suspend fun get(): BeaconViewTransport = inner ?: (resolve()?.let { BeaconViewTransport(it, watching) } ?: throw TicketRefused(401, "signed out")).also { inner = it }
-    override suspend fun ticket(): ViewTicket = get().ticket()
-    override fun open(ticket: ViewTicket, listener: ViewListener): ViewConnection = requireNotNull(inner) { "no ticket yet" }.open(ticket, listener)
-    override suspend fun start(): StartAnswer = get().start()
-    override suspend fun phone(): Pair<String, String> = get().phone()
-    override suspend fun phoneNow(): PhoneNow = get().phoneNow()
-    override suspend fun handBack(epoch: Long) { if (!watching) get().handBack(epoch) }
+internal class LazyViewTransport(private val app: BeaconApplication, private val watching: Boolean = false,
+    private val resolve: suspend () -> BeaconClient?) : ViewTransport {
+    private var reader: Pair<BeaconClient, BeaconViewTransport>? = null
+    private var ticketReader: BeaconViewTransport? = null
+    private val openedLink = MutableStateFlow<NativePairing.Link?>(null)
+
+    override suspend fun watchLocalRetirement(close: () -> Unit) {
+        val link = openedLink.filterNotNull().first()
+        val owner = link.scope
+        val authKey = owner.origin.digest()
+        val deviceKey = NativePairing.accountKey(owner)
+        val removalKey = "unlinked:" + deviceKey.removePrefix("device:")
+        val changes = callbackFlow<Unit> {
+            val auth = app.getSharedPreferences("auth-private", Context.MODE_PRIVATE)
+            val pairing = app.getSharedPreferences("native-pairing", Context.MODE_PRIVATE)
+            val listener = android.content.SharedPreferences.OnSharedPreferenceChangeListener { prefs, key ->
+                if (key == null || prefs === auth && key == authKey || prefs === pairing && (key == deviceKey || key == removalKey)) trySend(Unit)
+            }
+            auth.registerOnSharedPreferenceChangeListener(listener)
+            pairing.registerOnSharedPreferenceChangeListener(listener)
+            trySend(Unit)
+            awaitClose {
+                auth.unregisterOnSharedPreferenceChangeListener(listener)
+                pairing.unregisterOnSharedPreferenceChangeListener(listener)
+            }
+        }
+        val origins = app.preferences.data.map { it[stringPreferencesKey("origin")].orEmpty().ifBlank { BuildConfig.DEFAULT_ORIGIN } }.distinctUntilChanged()
+        combine(changes, origins) { _, origin ->
+            withContext(Dispatchers.IO) {
+                val saved = app.auth.read(owner.origin)
+                !link.isCurrent() || saved.backend != "hermes-dashboard" || !owner.sameAccount(saved.scope()) ||
+                    origin.isNotBlank() && origin != owner.origin
+            }
+        }.first { it }
+        close()
+    }
+
+    private suspend fun <T> read(call: suspend (BeaconViewTransport) -> T): T {
+        val client = resolve() ?: throw TicketRefused(401, "signed out")
+        val current = client.signInPermit()
+        var linked: NativePairing.Link? = null
+        val admitted = current {
+            val link = openedLink.value ?: NativePairing.capture(client.scope)
+            if (link.scope.sameAccount(client.scope) && link.ifCurrent { openedLink.value = link }) linked = link
+        }
+        if (!admitted) throw java.io.IOException("Sign-in changed")
+        val link = linked ?: throw TicketRefused(403, "Device removed")
+        val transport = reader?.takeIf { it.first === client }?.second
+            ?: BeaconViewTransport(client, watching).also { reader = client to it }
+        val result = try { Result.success(call(transport)) }
+            catch (error: CancellationException) { throw error } catch (error: Exception) { Result.failure(error) }
+        var stillLinked = false
+        if (!current { stillLinked = link.isCurrent() }) throw java.io.IOException("Sign-in changed")
+        if (!stillLinked) throw TicketRefused(403, "Device removed")
+        return result.getOrThrow()
+    }
+
+    override suspend fun ticket(): ViewTicket {
+        val (ticket, transport) = read { it.ticket() to it }
+        ticketReader = transport
+        return ticket
+    }
+    override fun open(ticket: ViewTicket, listener: ViewListener): ViewConnection = requireNotNull(ticketReader) { "no ticket yet" }.open(ticket, listener)
+    override suspend fun start(): StartAnswer = read { it.start() }
+    override suspend fun phone(): Pair<String, String> = phoneNow().let { it.phone to it.error }
+    override suspend fun phoneNow(): PhoneNow = read { it.phoneNow() }
+    override suspend fun handBack(epoch: Long) { if (!watching) read { it.handBack(epoch) } }
 }

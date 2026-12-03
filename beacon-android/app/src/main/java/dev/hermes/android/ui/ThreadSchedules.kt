@@ -82,7 +82,7 @@ internal fun threadJobs(jobs: List<JSONObject>, threadId: String): List<JSONObje
                             Column(Modifier.padding(end = 12.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
                                 describeSchedule(job.optJSONObject("schedule"), scheduleDisplay(job), timezone, format).takeIf(String::isNotBlank)?.let { Text(it, style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.primary, maxLines = 2, overflow = TextOverflow.Ellipsis) }
                                 Text(nextTemplate.replace("{0}", scheduleNextRun(job.string("next_run_at"), uiText("Not scheduled"), whenWords, now, phoneZone, format.is24Hour, format.locale)), style = MaterialTheme.typography.bodyMedium)
-                                scheduleDeliveryError(job).takeIf { it.isNotBlank() }?.let { ScheduleDeliveryError(it) }
+                                scheduleDeliveryError(job).takeIf { it.isNotBlank() }?.let { ScheduleDeliveryError(uiText(it)) }
                                 if (pending == id) LinearProgressIndicator(Modifier.fillMaxWidth())
                             }
                             ScheduleRunNow(id, pending.isBlank(), busy = if (pending == id) busy else ScheduleBusy.None) { pending = id; busy = ScheduleBusy.Run; actionScope.launch { runSchedule(vm, job, refresh).join(); pending = ""; busy = ScheduleBusy.None } }

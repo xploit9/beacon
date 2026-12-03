@@ -54,6 +54,7 @@ import androidx.compose.ui.semantics.*
 import androidx.compose.ui.unit.Constraints
 
 import androidx.compose.ui.unit.Dp
+import androidx.compose.ui.unit.DpOffset
 
 import androidx.compose.ui.unit.dp
 
@@ -71,13 +72,16 @@ val LocalPersistentNavigation = staticCompositionLocalOf { false }
     BoxWithConstraints(Modifier.fillMaxSize()) {
         val wide = persistentCallNavigation(maxWidth.value, scale)
         val persistent = wide && showNavigation
+        val entry = if (wide) {
+            Modifier.contentEntry(persistent, from = DpOffset(if (persistent) (-8).dp else 8.dp, 0.dp))
+        } else Modifier
         val closedDrawer = rememberDrawerState(DrawerValue.Closed)
         CompositionLocalProvider(LocalPersistentNavigation provides persistent) {
             // Keep the content at one composition location when navigation changes.
             ModalNavigationDrawer(drawerState = if (wide) closedDrawer else drawer, gesturesEnabled = !wide, drawerContent = {
                 if (!wide) ModalDrawerSheet(Modifier.widthIn(max = 360.dp), drawerContainerColor = MaterialTheme.colorScheme.surfaceContainer) { navigation(false) }
             }) {
-                Row(Modifier.fillMaxSize().testTag("beacon-adaptive-navigation")) {
+                Row(Modifier.fillMaxSize().then(entry).testTag("beacon-adaptive-navigation")) {
                     if (persistent) {
                         Surface(Modifier.width(persistentCallNavigationWidthDp.dp).fillMaxHeight().testTag("beacon-persistent-navigation"), color = MaterialTheme.colorScheme.surfaceContainer) {
                             Box(Modifier.windowInsetsPadding(WindowInsets.safeDrawing)) { navigation(true) }
@@ -206,7 +210,7 @@ internal data class CallUiActions(
             Column(Modifier.padding(24.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
                 Text(reason, Modifier.testTag("beacon-call-failure-reason").semantics { liveRegion = LiveRegionMode.Polite },
                     color = Color(0xffffb4ab), style = MaterialTheme.typography.bodyLarge)
-                Button(onRetry, Modifier.fillMaxWidth().heightIn(min = 52.dp).testTag("beacon-call-failure-retry")) { Text(uiText("Retry")) }
+                Button(onRetry, Modifier.fillMaxWidth().heightIn(min = 52.dp).testTag("beacon-call-failure-retry")) { Text(uiText("Try again")) }
                 OutlinedButton(onClose, Modifier.fillMaxWidth().heightIn(min = 52.dp).testTag("beacon-call-failure-close")) { Text(uiText("Close")) }
             }
         }

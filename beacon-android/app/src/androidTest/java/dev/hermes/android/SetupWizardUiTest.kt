@@ -11,6 +11,7 @@ import androidx.compose.material3.SnackbarHost
 import androidx.compose.material3.SnackbarHostState
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.width
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.test.assertIsDisplayed
@@ -37,6 +38,7 @@ import androidx.compose.ui.text.TextLayoutResult
 import androidx.compose.ui.unit.Density
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.height
+import androidx.compose.ui.unit.width
 import androidx.compose.ui.graphics.asAndroidBitmap
 import androidx.compose.ui.text.input.TextFieldValue
 import androidx.datastore.preferences.core.edit
@@ -88,6 +90,7 @@ import androidx.compose.ui.test.assertIsNotSelected
 import androidx.compose.ui.test.assertIsSelected
 import androidx.compose.ui.test.getUnclippedBoundsInRoot
 import androidx.compose.ui.test.onNodeWithContentDescription
+import androidx.compose.ui.test.onRoot
 import android.net.Uri
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -188,6 +191,84 @@ class SetupWizardUiTest {
         assertTrue("The title wraps instead of clipping", layouts.single().lineCount <= 2)
     }
 
+    /**
+     * Owner, 2 Dec: on a wide screen the last page gives its action column more width, so Keep connected and every action fit on one line.
+     * The phone layouts keep their single column; all four widths stay inside the screen.
+     */
+    @Test fun theDonePageKeepsItsKeepConnectedLineAndActionsOnOneLineAtPhoneAndWideWidths() {
+        var width by mutableStateOf(360.dp)
+        compose.setContent {
+            // One dp per pixel: the phone screen's own density would clamp every width to the device width, so 600/740/900 dp never ran.
+            CompositionLocalProvider(LocalDensity provides Density(1f, 1f)) {
+                NativeLocalization("en") { BeaconTheme(dark = true) {
+                    Box(Modifier.width(width)) {
+                        SetupWizardScreen(AppState(setupStep = "done", authenticated = true), onProbe = {}, onSignIn = {}, onAdvancePermission = {}, onFinish = {}, onReopen = {}, onCancel = {})
+                    }
+                } }
+            }
+        }
+        fun lines(text: String): Int {
+            val layouts = mutableListOf<TextLayoutResult>()
+            compose.onNodeWithText(text).fetchSemanticsNode().config[androidx.compose.ui.semantics.SemanticsActions.GetTextLayoutResult].action?.invoke(layouts)
+            return layouts.single().lineCount
+        }
+        for (screenWidth in listOf(360, 600, 740, 900)) {
+            compose.runOnIdle { width = screenWidth.dp }
+            compose.waitForIdle()
+            assertEquals("Keep connected on one line at $screenWidth dp", 1, lines("Keep connected"))
+            assertEquals("Open chat on one line at $screenWidth dp", 1, lines("Open chat"))
+            if (screenWidth >= 740) {
+                val group = compose.onNodeWithTag("setup-keep-connected-group").getUnclippedBoundsInRoot()
+                assertTrue("the action column has its room at $screenWidth dp: ${group.width}", group.width >= 330.dp)
+                if (compose.onAllNodesWithText("Allow Beacon to run in the background").fetchSemanticsNodes().isNotEmpty()) {
+                    assertEquals("the background action on one line at $screenWidth dp", 1, lines("Allow Beacon to run in the background"))
+                }
+            }
+            if (screenWidth == 360 || screenWidth == 740) {
+                val image = compose.onRoot().captureToImage().asAndroidBitmap()
+                val dir = java.io.File(compose.activity.filesDir, "fixux3c-shots").apply { mkdirs() }
+                java.io.File(dir, "setup-done-$screenWidth-en-dark-1.0.png").outputStream().use { image.compress(android.graphics.Bitmap.CompressFormat.PNG, 100, it) }
+            }
+            for (line in listOf("Keep connected", "Open chat")) {
+                val bounds = compose.onNodeWithText(line).getUnclippedBoundsInRoot()
+                assertTrue("$line stays inside $screenWidth dp", bounds.left >= 0.dp && bounds.right <= screenWidth.dp)
+            }
+        }
+    }
+
+    @Test fun setupDoneFitsTheLastRowAboveOpenChatAtLargeTextInLight() {
+        compose.setContent {
+            CompositionLocalProvider(LocalDensity provides Density(1f, 1.3f)) {
+                NativeLocalization("en") { BeaconTheme(dark = false) {
+                    Box(Modifier.width(411.dp).height(866.dp)) {
+                        SetupWizardScreen(AppState(setupStep = "done", authenticated = true), onProbe = {}, onSignIn = {},
+                            onAdvancePermission = {}, onFinish = {}, onReopen = {}, onCancel = {})
+                    }
+                } }
+            }
+        }
+
+        val row = compose.onNodeWithTag("setup-proactive")
+        row.assertIsDisplayed()
+        val fullRow = row.getUnclippedBoundsInRoot()
+        val openChat = compose.onNodeWithTag("setup-finish").getUnclippedBoundsInRoot()
+        assertTrue("The full row clears the Open chat button: row=$fullRow, button=$openChat", fullRow.bottom < openChat.top)
+        val scrollRange = compose.onNode(androidx.compose.ui.test.hasScrollAction()).fetchSemanticsNode()
+            .config[androidx.compose.ui.semantics.SemanticsProperties.VerticalScrollAxisRange]
+        assertEquals("The final card fits without a bottom fade", 0f, scrollRange.maxValue(), 0f)
+        for (line in listOf("What needs you", "Alerts when something needs you")) {
+            val text = compose.onNodeWithText(line, useUnmergedTree = true).assertIsDisplayed()
+            val layouts = mutableListOf<TextLayoutResult>()
+            text.fetchSemanticsNode().config[androidx.compose.ui.semantics.SemanticsActions.GetTextLayoutResult].action?.invoke(layouts)
+            val layout = layouts.single()
+            val lastLine = layout.lineCount - 1
+            assertEquals("$line reaches its last character without ellipsis", line.length, layout.getLineEnd(lastLine, visibleEnd = true))
+            val bounds = text.getUnclippedBoundsInRoot()
+            assertTrue("$line stays inside the row", bounds.top >= fullRow.top && bounds.bottom <= fullRow.bottom)
+            assertTrue("$line clears the measured text bottom", layout.getLineBottom(lastLine) <= layout.size.height + 1)
+        }
+    }
+
     @Test fun voiceChoicesAreSelectableListsThatKeepTheirOrderAtLargeFontScale() {
         val app = ApplicationProvider.getApplicationContext<BeaconApplication>()
         val store = VoiceKeyStore(app)
@@ -259,7 +340,7 @@ class SetupWizardUiTest {
         }
 
         compose.onNodeWithTag("beacon-call-failure-reason").assertIsDisplayed().assertTextEquals(reason)
-        compose.onNodeWithTag("beacon-call-failure-retry").assertIsDisplayed().performClick()
+        compose.onNodeWithTag("beacon-call-failure-retry").assertIsDisplayed().assertTextEquals("Try again").performClick()
         compose.onNodeWithTag("beacon-call-failure-close").assertIsDisplayed().performClick()
         assertTrue(retried)
         assertTrue(closed)

@@ -29,7 +29,7 @@ def _stale(module):
     seen=getattr(module,'_beacon_mtime',None)
     try: return seen is not None and seen!=Path(module.__file__).stat().st_mtime_ns
     except (OSError,TypeError): return True
-_MODULE_NAMES=('mobile','native','voice_context','voice_models','activity','memory_api','skills_api','admin_api','files_api','call_updates','gateway_tools','gateway_api','bot_mode_api','observers','callbacks','callback_api','call_history_api','proactive','compat','health_api','phone_tools','email_drafts','email_drafts_api','checkups','voice_continuation','canonical_transport','lost_turns_api','agent_phone_api')
+_MODULE_NAMES=('session_store','mobile','native','voice_context','voice_models','activity','memory_api','skills_api','admin_api','files_api','call_updates','gateway_tools','gateway_api','bot_mode_api','observers','callbacks','callback_api','call_history_api','proactive','compat','health_api','phone_tools','email_drafts','email_drafts_api','checkups','voice_continuation','canonical_transport','lost_turns_api','agent_phone_api')
 # Only purge the siblings loaded here; other plugin entry points may still serve live work.
 if any(_stale(sys.modules.get('beacon_'+name)) for name in _MODULE_NAMES):
     for name in _MODULE_NAMES: sys.modules.pop('beacon_'+name,None)
@@ -243,7 +243,7 @@ async def assistant_conversation(request:Request):
 async def pin_legacy_session(request:Request):
     """Pin/unpin a row the canonical authority cannot adopt as writable: a fallback, never a second writer.
 
-    Hermes refuses adoption for a keyed row only: hermes_state_local_migration.validate_legacy_row
+    Hermes refuses adoption for a keyed row only (validate_legacy_row)
     rejects a row carrying session_key, chat_id or origin_json, and answers not_found. An ordinary
     CLI or TUI chat keeps its legacy source but IS adopted history, so this route refuses that row
     (409) and the canonical sidebar mutation stays its only writer, with its revision receipt and
@@ -264,8 +264,7 @@ async def pin_legacy_session(request:Request):
         raise HTTPException(400,'Invalid session id')
     _,_,profile,_=await identity_async(request,value['profile'])
     def write():
-        from tui_gateway import server
-        with server._profile_db({'profile':profile},writer=True) as db:
+        with native.profile_db({'profile':profile},writer=True) as db:
             if db is None: raise RuntimeError('session store unavailable')
             row=db.get_session(session_id)
             if row is None: raise LookupError(session_id)
@@ -273,9 +272,8 @@ async def pin_legacy_session(request:Request):
             if all(not row.get(k) for k in ('session_key','chat_id','origin_json')): raise NotLegacy(session_id)
             # An adopted row carries the canonical creation receipt: session.mutate is its writer.
             # The authority binds a local row through its own id and, when it has one, its chat_id.
-            from hermes_state_local import POLICY_PREFIX
             owners={session_id,row.get('chat_id') or ''}-{''}
-            if any(db.get_meta(POLICY_PREFIX+owner) is not None for owner in owners): raise NotLegacy(session_id)
+            if any(native.session_store().has_creation_receipt(db,owner) for owner in owners): raise NotLegacy(session_id)
             if not db.set_session_pinned(session_id,value['pinned']): raise LookupError(session_id)
         return {'session_id':session_id,'pinned':value['pinned']}
     try:
@@ -314,8 +312,7 @@ def safely(fn,*args):
 _NOT_OWNED_CONVERSATION='This chat is not linked to your Hermes sign-in, so Beacon cannot start a call from it. Start a new chat in Beacon.'
 def reject_unowned_conversation(owner,provider,profile,stored,principal=None):
     try:
-        from tui_gateway import server
-        with server._profile_db({'profile':profile}) as db: row=db.get_session(stored) if db else None
+        with native.profile_db({'profile':profile}) as db: row=db.get_session(stored) if db else None
     except Exception:
         return
     if row is not None and not native.owns_row(owner,provider,profile,stored,row,principal,db):
@@ -407,7 +404,9 @@ def call_capabilities(principal):
     return {'tool_declarations':True,'invoke_wait':True,'call_updates':True,
             'handover':bool(principal) and 'hermes_cli.web_server' in sys.modules,'call_diagnostics':True,
             # A timeline tool receipt may carry cause_class (LINK-121); an older plugin refuses the whole batch on it.
-            'tool_receipt_cause':True}
+            'tool_receipt_cause':True,
+            # A call may report its in-call networks (VPN, Wi-Fi, mobile) as boolean samples; an older plugin refuses the row.
+            'network_diagnostics':True}
 def call_tools(profile):
     """The profile's call tools as the background refresh last built them (TOOLS_REFRESH_SECONDS); a call context never builds
     or scans a list. Nothing built yet declares nothing, and the call finds its tools with discover_tools."""
@@ -1226,7 +1225,7 @@ def notice_wire(row,owner,key=None):
     if row['kind']=='task_result' and row.get('reason'):
         named=mobile.named_files(row['reason'],mark=mobile.FILES_MARK)
         body=named[:240]+('…' if len(named)>240 else '')
-    visible={key:value for key,value in row.items() if key!='principal'}
+    visible={key:value for key,value in row.items() if key not in ('principal','answer_claim')}
     return {**visible,'event_id':row['id'],'callback_id':row['id'],'owner_id':owner,'conversation_id':row['conversation'],'session_id':row['conversation'] if row['kind']!='test' else '', 'expires_at':int(row['expires']),'state':state,'title':title,'body':body,'activity_ref':row.get('activity_key',''),'preview':{'title':title,'body':body},**mobile.refs(owner,row['profile'],row['conversation'],key)}
 @router.get('/mobile/notifications/events/{event_id}')
 async def notice_detail(event_id:str,request:Request):
@@ -1279,11 +1278,18 @@ async def notice_detail(event_id:str,request:Request):
                 if title: result['preview']={'title':str(title)[:120],'body':result['preview']['body']}
             except Exception: pass  # the generic title stays
     if row['request_id'] and result['state']=='pending':
-        frame=await asyncio.to_thread(safely,activity.pending,native,owner,provider,profile,dict(row))
+        frame=await asyncio.to_thread(safely,activity.pending,native,owner,provider,profile,dict(row),request,mobile)
+        if frame is None:
+            result['state']='settled'
+            return result
         result['actions']=activity.request_actions(frame)
         result['preview']=activity.request_preview(frame)
         if not result['preview']['complete']: result['actions']=[a for a in result['actions'] if frame['method']=='approval' and a['value']=='deny']
         params=frame.get('params',{})
+        # Legacy notifications bind a server-request frame. The in-chat approval card uses its queue ID.
+        if row['id'].startswith('native-') and frame['method']=='approval':
+            queue_id=params.get('request_id')
+            if isinstance(queue_id,str) and mobile.ID.fullmatch(queue_id): result['review_request_id']=queue_id
         result['text_reply']=result['preview']['complete'] and frame['method']=='clarify' and not params.get('choices') and not params.get('questions') and not params.get('multi_select')
     return result
 
@@ -1291,7 +1297,7 @@ async def notice_detail(event_id:str,request:Request):
 async def activity_answer(event_id:str,request:Request):
     value=await body(request,4096);owner,provider,profile,_=await identity_async(request)
     principal=voice_principal(request,owner,provider)
-    args=(mobile,native,owner,provider,profile,event_id,value.get('answer'))+((principal,) if principal else ())
+    args=(mobile,native,owner,provider,profile,event_id,value.get('answer'),principal,request,value.get('request_id',...))
     return await asyncio.to_thread(safely,activity.answer,*args)
 
 @router.post('/mobile/callbacks/{invitation_id}/{action}')
@@ -1549,19 +1555,11 @@ async def start_watcher():
             await asyncio.sleep(3)
     _watch_task=asyncio.create_task(loop())
     asyncio.create_task(asyncio.to_thread(check_hermes))
-def check_hermes():
-    """Once per start: name any Hermes function this Beacon uses that this Hermes no longer has, so a feature never just goes quiet."""
-    try:
-        from hermes_cli.web_server import PROJECT_ROOT
-        compat=sys.modules['beacon_compat']
-        gone=compat.missing(compat.needs(),PROJECT_ROOT)+compat.missing_hooks(compat.hooks(),PROJECT_ROOT)
-    except Exception as exc:
-        logging.getLogger(__name__).info('Beacon could not compare itself with this Hermes: %s',type(exc).__name__)
-        return
-    if gone:
-        logging.getLogger(__name__).warning('Beacon uses Hermes names this Hermes lacks; update Beacon: %s','; '.join(gone[:20]))
-        for sentence in compat.stopped(gone): logging.getLogger(__name__).warning(sentence)
-    else: logging.getLogger(__name__).info('Beacon matches this Hermes')
+
+
+check_hermes = sys.modules['beacon_compat'].check_hermes
+
+
 async def stop_watcher():
     global _watch_task
     if _watch_task:
@@ -1800,8 +1798,7 @@ async def handover(call_id:str,request:Request):
             conn.execute("DELETE FROM jobs WHERE id=? AND status='awaiting_admission' AND admission='' AND seq IS NULL",(job['job_id'],))
     def adopt(job):
         # The admission Hermes holds under this request id, when its text is this request with or without the frame notice.
-        from tui_gateway import server
-        with server._profile_db({'profile':row['profile']}) as db:
+        with native.profile_db({'profile':row['profile']}) as db:
             held=native.find_admission(db,owner,provider,row['conversation'],principal,request_id) if db is not None else None
         payload=held.get('payload') if isinstance(held,dict) else None
         if not isinstance(payload,dict) or not continuation.matches_input(payload.get('text'),continuation.digest(text)): return None

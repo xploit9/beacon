@@ -15,12 +15,18 @@ import kotlinx.coroutines.*
 val android.content.Context.preferences by preferencesDataStore(name = "hermes-preferences")
 
 class BeaconApplication : Application() {
+    private val temporaryCacheCutoff = System.currentTimeMillis()
     val cipher by lazy { AppCipher() }
-    val auth by lazy { AuthStore(this, cipher) }
+    val auth by lazy { AuthStore(this, cipher, stalls::retire) }
     val cache by lazy { ProjectionCache(this, cipher) }
     val calls by lazy { CallController(this) }
     val push by lazy { dev.hermes.android.push.PushManager(this) }
     val updates by lazy { dev.hermes.android.updates.UpdateManager(this) }
+    internal val stalls by lazy { dev.hermes.android.data.HermesStallLog(
+        java.io.File(noBackupFilesDir, "hermes-stalls.json"),
+        purgeMarkers = getSharedPreferences("hermes-stall-purges", MODE_PRIVATE),
+        removalMarkers = getSharedPreferences("native-pairing", MODE_PRIVATE),
+    ) }
     private val translations = lazy { runCatching { assets.open("native-locales.json").bufferedReader().use { org.json.JSONObject(it.readText()) } }.getOrDefault(org.json.JSONObject()) }
     val cachedTranslations get() = if (translations.isInitialized()) translations.value else null
     @androidx.annotation.WorkerThread fun readTranslations() = translations.value
@@ -40,13 +46,17 @@ class BeaconApplication : Application() {
                 ).forEach { manager.deleteNotificationChannel(it) }
             }
         }
-        dev.hermes.android.data.NativePairing.attach(this)
+        stalls.replayPurges()
+        dev.hermes.android.data.NativePairing.attach(this, stalls::retryRemovedPhonePurges)
+        // tailnet-129: a stall's start (with the phone's networks then) and end, whichever screen or call saw it.
+        dev.hermes.android.data.HermesReach.recordStall = { permit, out ->
+            if (out) stalls.began(permit, dev.hermes.android.data.readReachNetwork(this)) else stalls.ended(permit)
+        }
         // A secret question reaches the phone while no screen is listening (app away): tell the person, the question itself stays in the app.
         dev.hermes.android.data.NativeGateway.secureAwaiting = { _, method ->
             dev.hermes.android.push.SecurePromptNotice.post(this, method, dev.hermes.android.data.securePromptWindowMs(method))
         }
         updates.schedule()
-        val staleBefore = System.currentTimeMillis()
         CoroutineScope(SupervisorJob() + Dispatchers.IO).launch {
             if (dev.hermes.android.ui.nativeLanguageFor(java.util.Locale.getDefault()) != "en") launch { readTranslations() }
             launch { preferences.data.collect { dev.hermes.android.data.currentAssistantName = dev.hermes.android.data.AppPreferences.read(it).assistantName } }
@@ -56,10 +66,13 @@ class BeaconApplication : Application() {
             runCatching { removeLegacyIncidentJournal(noBackupFilesDir) }
             runCatching { dev.hermes.android.push.KeepConnectedService.startIfEnabled(this@BeaconApplication) }
             runCatching { cache.trim() }
-            runCatching { java.io.File(cacheDir, "camera").listFiles()?.filter { it.isFile && it.lastModified() < staleBefore }?.forEach { it.delete() } }
             // Only temporary content created by this client, within its private cache directory.
-            runCatching { cacheDir.listFiles()?.filter { it.isFile && it.lastModified() < staleBefore && it.name.startsWithAny("preview", "read-aloud", "upload", "pasted", "recorded", "hermes-export-") }?.forEach { it.delete() } }
-                .onFailure { android.util.Log.w("BeaconCache", "Temporary cache cleanup failed", it) }
+            runCatching {
+                cacheDir.listFiles()?.filter { it.isFile && it.lastModified() < temporaryCacheCutoff && it.name.startsWithAny("preview", "read-aloud", "upload", "pasted", "recorded", "hermes-export-") }?.forEach { it.delete() }
+                // A camera result can still be waiting in another task after a process restart.
+                val cameraCutoff = temporaryCacheCutoff - CAMERA_RESERVATION_MAX_AGE_MILLIS
+                cacheDir.resolve("camera").listFiles()?.filter { it.isFile && it.lastModified() < cameraCutoff }?.forEach { it.delete() }
+            }.onFailure { android.util.Log.w("BeaconCache", "Temporary cache cleanup failed", it) }
         }
         if (BuildConfig.FIREBASE_APP_ID.isNotBlank() && BuildConfig.FIREBASE_API_KEY.isNotBlank() && BuildConfig.FIREBASE_PROJECT_ID.isNotBlank() && BuildConfig.FIREBASE_SENDER_ID.isNotBlank()) {
             firebaseConfigured = runCatching { FirebaseApp.initializeApp(this, FirebaseOptions.Builder().setApplicationId(BuildConfig.FIREBASE_APP_ID).setApiKey(BuildConfig.FIREBASE_API_KEY).setProjectId(BuildConfig.FIREBASE_PROJECT_ID).setGcmSenderId(BuildConfig.FIREBASE_SENDER_ID).build()); true }
@@ -68,6 +81,8 @@ class BeaconApplication : Application() {
         dev.hermes.android.push.PushRegistrationJob.schedule(this)
     }
 }
+
+private const val CAMERA_RESERVATION_MAX_AGE_MILLIS = 24L * 60 * 60 * 1000
 
 private fun String.startsWithAny(vararg prefixes: String) = prefixes.any(::startsWith)
 

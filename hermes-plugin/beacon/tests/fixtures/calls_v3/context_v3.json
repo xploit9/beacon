@@ -45,7 +45,8 @@
     "call_updates": true,
     "handover": true,
     "call_diagnostics": true,
-    "tool_receipt_cause": true
+    "tool_receipt_cause": true,
+    "network_diagnostics": true
   },
   "tool_declarations": [
     {

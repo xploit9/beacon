@@ -41,7 +41,7 @@ def test_scheduled_post_notification_names_the_file(harness):
 
 
 def test_a_calls_handover_answer_names_the_file(continuation):
-    from hermes_state_runtime import claim_session_input, settle_session_input
+    from store_fixtures import claim_session_input, settle_session_input
     c = continuation
     intent(c, callback=False)
     admit(c)

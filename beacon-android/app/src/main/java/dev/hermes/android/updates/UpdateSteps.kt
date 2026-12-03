@@ -26,7 +26,8 @@ internal object StepNote {
     const val Busy = "Hermes is busy. It restarts when idle."
     const val HermesBusy = "Hermes is busy"
     const val Call = "End your call before updating Beacon."
-    val all = listOf(Reconnecting, DashboardFailed, DashboardManual, GatewayFailed, PluginFailed, PluginBlocked, Busy, HermesBusy, Call)
+    const val ScheduledJob = "A scheduled job is running. Beacon updates when it ends."
+    val all = listOf(Reconnecting, DashboardFailed, DashboardManual, GatewayFailed, PluginFailed, PluginBlocked, Busy, HermesBusy, Call, ScheduledJob)
 }
 
 /** What TalkBack says after a step's label; each goes through uiText when shown. */

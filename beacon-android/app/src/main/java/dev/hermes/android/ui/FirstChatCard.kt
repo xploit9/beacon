@@ -5,6 +5,7 @@ import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import dev.hermes.android.AppState
 import dev.hermes.android.BeaconViewModel
+import dev.hermes.android.core.Draft
 import dev.hermes.android.core.rows
 import dev.hermes.android.data.BeaconOffLines
 import dev.hermes.android.data.PROFILE_PLUGIN_OFF_ERROR
@@ -22,12 +23,17 @@ import dev.hermes.android.newChatAction
     val assistantProfile = vm.preferences.collectAsState().value.assistantProfile
     val existingChat = existingChatLine.isNotBlank()
     val opening = ui.newChatOpening && !existingChat
-    val error = if (existingChat) existingChatLine else ui.newChatError
+    val composer by vm.composer.collectAsState()
+    val attachments by vm.attachments.collectAsState()
+    val chat by vm.chat.collectAsState()
+    val draft = Draft(composer.text, attachments = attachments, queued = chat.queued)
+    val error = if (existingChat) existingChatLine else vm.firstChatErrorLine(ui.newChatError, draft)
     val title = uiText(if (turningOn) "Turning on Beacon…" else if (existingChat) error else if (opening) "Opening chat…" else "").ifBlank { if (ui.tab == "Beacon") LocalAssistantName.current else profileTitle(ui.profile, data["navigation-profiles"]?.rows("profiles").orEmpty(), LocalAssistantName.current, assistantProfile) }
     val description = when {
         turningOn || existingChat -> ""
         error.isNotBlank() -> uiText(error)
-        else -> if (opening) uiText("Your draft is kept.") else ""
+        opening && vm.hasFirstChatDraft(draft) -> uiText("Your draft is kept.")
+        else -> ""
     }
     EmptyState(title, description, icon = null,
         action = if (turningOn) "" else uiText(newChatAction(error, opening)),

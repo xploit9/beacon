@@ -9,6 +9,7 @@ import dev.hermes.android.data.APP_CONNECTION_ERROR
 import dev.hermes.android.data.ApiFailure
 import dev.hermes.android.voice.CALL_HERMES_NO_ANSWER
 import dev.hermes.android.voice.CALL_SIGN_IN_EXPIRED
+import dev.hermes.android.voice.CALL_START_FAILED
 import dev.hermes.android.voice.GRANT_REACH_MS
 import dev.hermes.android.voice.HermesUnreachable
 import dev.hermes.android.voice.grantFailureText
@@ -143,8 +144,33 @@ class BeaconCallReachTest {
     }
 
     @Test fun theLineIsTheOneTheCallUsesForAHermesItCannotReach() {
-        assertEquals(APP_CONNECTION_ERROR, grantFailureText(HermesUnreachable()))
+        assertEquals(CALL_HERMES_NO_ANSWER, grantFailureText(HermesUnreachable()))
+        assertEquals(APP_CONNECTION_ERROR, grantFailureText(HermesUnreachable(beforeWrite = true)))
         assertEquals(APP_CONNECTION_ERROR, grantFailureText(java.net.ConnectException("Connection refused")))
+    }
+
+    @Test fun aRefusedCallStartIsOneFixedLineAndOnlyAPlainPluginLinePasses() {
+        // The plugin's own sentences are internal words ("principal", "admission") and are not in the catalog.
+        assertEquals(CALL_START_FAILED, grantFailureText(ApiFailure(409, "Invalid call principal")))
+        assertEquals(CALL_START_FAILED, grantFailureText(ApiFailure(409, "Call admission expired")))
+        assertEquals(CALL_START_FAILED, grantFailureText(ApiFailure(409, "Active call limit reached")))
+        assertEquals(CALL_START_FAILED, grantFailureText(ApiFailure(400, "Unknown voice model")))
+        // The plugin's one refusal written for the owner keeps its exact words, and the catalog translates it.
+        val plain = "This chat is not linked to your Hermes sign-in, so Beacon cannot start a call from it. Start a new chat in Beacon."
+        assertEquals(plain, grantFailureText(ApiFailure(404, plain)))
+        assertEquals(CALL_SIGN_IN_EXPIRED, grantFailureText(ApiFailure(401, "Sign in again")))
+        assertEquals(CALL_SIGN_IN_EXPIRED, grantFailureText(ApiFailure(403, "Owner not authorized")))
+        assertEquals(CALL_HERMES_NO_ANSWER, grantFailureText(ApiFailure(429, "Active call limit reached")))
+        assertEquals(CALL_HERMES_NO_ANSWER, grantFailureText(ApiFailure(408, "timeout")))
+    }
+
+    @Test fun everyCallStartLineTheOwnerCanSeeHasArabic() {
+        val catalog = org.json.JSONObject(File(app, "src/main/assets/native-locales.json").readText(Charsets.UTF_8).removePrefix("\uFEFF"))
+        val arabic = catalog.getJSONObject("ar")
+        val plain = "This chat is not linked to your Hermes sign-in, so Beacon cannot start a call from it. Start a new chat in Beacon."
+        listOf(CALL_START_FAILED, CALL_SIGN_IN_EXPIRED, CALL_HERMES_NO_ANSWER, APP_CONNECTION_ERROR, plain).forEach { line ->
+            assertTrue("Arabic for $line", arabic.optString(line.lowercase().replace(Regex("\\s+"), " ")).isNotBlank())
+        }
     }
 
     @Test fun theOverlaySaysItInShortWithCallAgainAndDoesNotTryAgainByItself() {

@@ -48,10 +48,13 @@ internal data class HealthLine(val status: SettingsStatus, val text: String, val
 }
 
 /** What the Beacon plugin section says. A row the plugin could not observe is null and not shown. */
-internal data class PluginHealth(val version: String, val dashboard: HealthLine?, val gateway: HealthLine?, val calls: HealthLine, val notifications: HealthLine) {
+internal data class PluginHealth(
+    val version: String, val dashboard: HealthLine?, val gateway: HealthLine?,
+    val calls: HealthLine, val notifications: HealthLine, val compatibility: HealthLine? = null,
+) {
     /** The worst row decides the pill; a row that is working, or switched off on purpose, does not. */
     val overall: SettingsStatus get() {
-        val all = listOfNotNull(dashboard, gateway, calls, notifications).map { it.status }
+        val all = listOfNotNull(compatibility, dashboard, gateway, calls, notifications).map { it.status }
         return when {
             SettingsStatus.Error in all -> SettingsStatus.Error
             SettingsStatus.Attention in all || version.isEmpty() -> SettingsStatus.Attention
@@ -59,7 +62,7 @@ internal data class PluginHealth(val version: String, val dashboard: HealthLine?
         }
     }
     /** The first row, in the order shown, that asks something of the owner: its English label, which names the cause beside the verdict. */
-    val cause: String? get() = listOf(dashboard to "Hermes dashboard", gateway to "Hermes gateway", calls to "Calls", notifications to "Notifications")
+    val cause: String? get() = listOf(compatibility to "Version", dashboard to "Hermes dashboard", gateway to "Hermes gateway", calls to "Calls", notifications to "Notifications")
         .firstOrNull { it.first?.needsAttention == true }?.second
     val overallText: String get() = when (overall) {
         SettingsStatus.Ok -> "Healthy"
@@ -120,7 +123,10 @@ internal fun pluginHealthOf(answer: JSONObject?, keepConnected: Boolean, voiceKe
         push.optString("reason") == "no_phone" -> HealthLine(SettingsStatus.Attention, "Not set up", HealthTarget.Notifications)
         else -> HealthLine(SettingsStatus.Off, "Keep connected is off", HealthTarget.Notifications)
     }
-    return PluginHealth(version, dashboard, gateway, callsLine, notifications)
+    val compatibility = answer.optJSONObject("compatibility")?.takeIf { it.opt("state") == "incompatible" }?.let {
+        HealthLine(SettingsStatus.Attention, "Update Beacon on your Hermes", HealthTarget.AppUpdates)
+    }
+    return PluginHealth(version, dashboard, gateway, callsLine, notifications, compatibility)
 }
 
 /** The text under Check now once Hermes has answered. */
@@ -156,7 +162,11 @@ internal fun pluginHealthOf(answer: JSONObject?, keepConnected: Boolean, voiceKe
             statusLabel = if (largeText) verdict else "$verdict · $cause", testTag = "plugin-health-status")
     }
     SettingsDivider()
-    SettingsValueRow(uiText("Version"), icon = Icons.Rounded.Tag, value = health.version.ifEmpty { uiText("Unknown") }, testTag = "plugin-health-version")
+    val version = health.version.ifEmpty { uiText("Unknown") }
+    val compatibility = health.compatibility
+    if (compatibility == null) SettingsValueRow(uiText("Version"), icon = Icons.Rounded.Tag, value = version, testTag = "plugin-health-version")
+    else SettingsNavRow(uiText("Version"), { onOpen(compatibility.target) }, mark("Version"), icon = Icons.Rounded.Tag,
+        value = "$version\n${uiText(compatibility.text)}", valueMaxLines = 3, testTag = "plugin-health-version")
     // The dashboard and the gateway only appear when one of them needs the owner; "Healthy" above already says they are fine.
     health.dashboard?.takeIf { it.needsAttention }?.let { SettingsDivider(); HealthRow(uiText("Hermes dashboard"), Icons.Rounded.Dashboard, it, "plugin-health-dashboard", onOpen, mark("Hermes dashboard")) }
     health.gateway?.takeIf { it.needsAttention }?.let { SettingsDivider(); HealthRow(uiText("Hermes gateway"), Icons.Rounded.Router, it, "plugin-health-gateway", onOpen, mark("Hermes gateway")) }

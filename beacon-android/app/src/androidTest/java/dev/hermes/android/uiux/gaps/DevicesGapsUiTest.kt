@@ -70,6 +70,23 @@ class DevicesGapsUiTest {
         compose.onNodeWithTag("settings-device-b").assertIsDisplayed()
     }
 
+    @Test fun phonesOfOneModelAlsoShowWhenEachWasAdded() {
+        val added = 1_760_000_000_000L
+        compose.showPage {
+            DevicesList(listOf(
+                PairedDevice("a", "sdk_gphone64_x86_64", "", added),
+                PairedDevice("b", "sdk_gphone64_x86_64", "", added + 86_400_000L),
+            ), "a") {}
+        }
+        val lines = compose.onAllNodesWithText("Added", substring = true, useUnmergedTree = true).fetchSemanticsNodes()
+        assertTrue("both same-model rows say when each was added", lines.size >= 2)
+    }
+
+    @Test fun aUniquePhoneNameStaysASecondLineWithoutAdded() {
+        compose.showPage { DevicesList(listOf(phone("a", "Pixel 9"), phone("b", "Galaxy Fold")), "a") {} }
+        compose.onAllNodesWithText("Added", substring = true, useUnmergedTree = true).assertCountEquals(0)
+    }
+
     @Test fun aMissingPluginReplacesTheListWithItsOwnState() = withClientlessVm(compose) { vm ->
         compose.showPage { DevicesSettingsSection(vm, pluginAbsent = true) }
         compose.onNodeWithTag("settings-section:Devices").assertIsDisplayed()

@@ -155,7 +155,8 @@ internal fun inlineAnnotations(node: Node, primary: Color, math: Map<MathNode, S
                 else n.children().forEach(::appendNode)
             }
             is Image -> append(n.plain().ifBlank { "Image" })
-            is SoftLineBreak -> append(' ')
+            // The owner's own message ([fileNames] false) keeps every line they typed; Markdown's soft break joins only a reply's lines.
+            is SoftLineBreak -> append(if (fileNames) ' ' else '\n')
             is HardLineBreak -> append('\n')
             else -> n.children().forEach(::appendNode)
         }
@@ -174,8 +175,15 @@ internal fun formattedClipboard(source: String): Pair<String, String> {
     return text to html
 }
 
+internal class ClipboardTextTooLong : IllegalArgumentException()
+
 internal fun ensureClipboardFits(vararg parts: String) {
-    require(parts.sumOf { it.length.toLong() } <= 200_000) { "Too much text to copy at once. Select a smaller section." }
+    if (parts.sumOf { it.length.toLong() } > 200_000) throw ClipboardTextTooLong()
+}
+
+internal fun shareFailureText(error: Throwable, noShareApp: String): String {
+    android.util.Log.w("Beacon", "Sharing failed (${error.javaClass.simpleName})")
+    return if (error is ClipboardTextTooLong) dev.hermes.android.share.ShareStrings.TOO_LONG else noShareApp
 }
 
 internal fun formattedShareIntent(source: String): android.content.Intent {

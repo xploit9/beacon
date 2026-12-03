@@ -1,6 +1,18 @@
 package dev.hermes.android
 
+import dev.hermes.android.core.Draft
+import dev.hermes.android.core.PendingSend
 import dev.hermes.android.core.QueuedMessage
+import dev.hermes.android.core.Scope
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.channels.ReceiveChannel
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withTimeoutOrNull
 import java.util.UUID
 
 /**
@@ -11,7 +23,7 @@ import java.util.UUID
  * The phone has proof Hermes never took a message from one receipt only: outcome `cancelled`. Hermes settles `completed`, `interrupted`,
  * `rejected` and `failed` only for an admission it had started (settle_session_input), so those messages reached the agent, stay in the
  * chat and show two blue ticks. `cancelled` is reached only by cancelling a queued admission that never started (cancel_session_input). A refusal before any admission
- * never gets a settled state on the phone: the send returns to "queued" and waits in the box (BeaconViewModel.send and sendSteer).
+ * can also be marked here when the phone has proof that Hermes refused the message before admission.
  */
 internal val NOT_SENT_OUTCOMES = setOf("cancelled", CHAT_GONE_OUTCOME)
 
@@ -30,19 +42,59 @@ internal val STARTED_OUTCOMES = setOf("completed", "interrupted", "rejected", "f
  */
 internal fun QueuedMessage.notSent(): Boolean = state == "settled" && outcome in NOT_SENT_OUTCOMES && rowId.isBlank()
 
+/**
+ * fixrev-send-129 (REVIEW-5LANES-129 MUST 1): a send Hermes can never name (a legacy route's lost answer), kept in the chat once its turn was over.
+ * It may have arrived, so it keeps one grey tick and nothing offers to send it again; history shows it as its row when its words are found.
+ */
+internal const val UNCONFIRMED_OUTCOME = "unconfirmed"
+
 /** D6: a message that never left the phone (Hermes was out of reach). It waits in the box as "Not sent" and goes by itself once Hermes answers again. */
 internal const val OFFLINE_OUTCOME = "not_sent_offline"
 internal fun QueuedMessage.waitingForConnection(): Boolean = state == "queued" && outcome == OFFLINE_OUTCOME
 /** P2-3: the saved list (per account and profile) of chats holding messages that wait for Hermes. */
 internal const val OFFLINE_OUTBOX_KIND = "offline-outbox"
-/**
- * P2-3: the next message of a chat that is not open to send now that Hermes is back: the first one the phone still holds (Hermes has the
- * accepted ones, in order), and only when it is a "Not sent" one; anything else before it (a message waiting on a reply, or one whose
- * outcome Hermes must confirm) is settled in the chat first, so the order holds. A held one (TURN's or WEDGE's hold, saved on the same
- * message) waits for its Send: the outbox never sends it, nor anything behind it.
- */
-internal fun nextOfflineToSend(draft: dev.hermes.android.core.Draft): QueuedMessage? =
-    draft.queued.firstOrNull { it.kind == "queue" && it.state in setOf("queued", "sending", "unknown") }?.takeIf { it.waitingForConnection() && it.held.isBlank() }
+internal const val QUEUED_OUTBOX_KIND = "queued-outbox"
+internal fun QueuedMessage.waitsBehindTurn(): Boolean = kind == "queue" && state == "queued" && outcome.isBlank()
+internal fun QueuedMessage.sameAttempt(id: String, submission: String): Boolean = this.id == id && submissionId == submission
+internal fun PendingSend.matches(item: QueuedMessage): Boolean = item.sameAttempt(id, submissionId)
+
+internal fun outboxHead(draft: Draft): QueuedMessage? =
+    queueHead(draft.queued.filter { it.state != "accepted" })
+
+internal fun nextOutboxToSend(draft: Draft): QueuedMessage? =
+    outboxHead(draft)?.takeIf { it.held.isBlank() && (it.waitingForConnection() || it.waitsBehindTurn()) }
+
+internal const val OUTBOX_QUIET_STREAM_MS = 60_000L
+
+/** Two quiet reads with backoff, then wait for the conversation's next frame. */
+internal suspend fun awaitOutboxStream(
+    frames: ReceiveChannel<Boolean>,
+    current: () -> Boolean,
+    look: suspend () -> String?,
+): Boolean {
+    var quietReads = 0
+    while (current()) {
+        val next = if (quietReads < 2) withTimeoutOrNull(OUTBOX_QUIET_STREAM_MS * (quietReads + 1)) { frames.receiveCatching() }
+            else frames.receiveCatching()
+        if (!current()) return false
+        if (next?.isClosed == true || next?.getOrNull() == true) {
+            when (look()) {
+                "idle" -> return current()
+                "lost" -> return false
+            }
+            delay(1_000)
+            return current() && look() == "idle" && current()
+        }
+        if (next == null) {
+            quietReads++
+            when (look()) {
+                "idle" -> return current()
+                "lost" -> return false
+            }
+        } else quietReads = 0
+    }
+    return false
+}
 /**
  * CHAT-121 follow-up 9: a waiting message whose file could not get through (AttachmentStalled: its tries failed, or its one text frame lost the socket
  * under it). It stays in the box as "Not sent" with its Send, saved so a restart keeps it, and goes again only on that tap: nothing sends it by itself.
@@ -76,6 +128,112 @@ internal fun QueuedMessage.inBox(): Boolean = state == "queued" || notSent()
 
 /** The box's rows, oldest first. */
 internal fun queueBoxItems(queued: List<QueuedMessage>): List<QueuedMessage> = queued.filter { it.inBox() }.sortedBy { it.createdAt }
+
+/**
+ * queue-design-129: the queue after moving the waiting box message [id] to [toIndex] among the box's rows, or null when it is not a waiting box
+ * message (it left the box meanwhile) or nothing moves. The box rows keep their set of creation times, handed out again in the new order, so every
+ * rule that compares them keeps its meaning; and the list's box slots follow the new order, which is the order the drain sends in.
+ */
+internal fun movedQueue(queued: List<QueuedMessage>, id: String, toIndex: Int): List<QueuedMessage>? {
+    val box = queueBoxItems(queued)
+    val moving = box.firstOrNull { it.id == id }?.takeIf { it.state == "queued" } ?: return null
+    val order = box.filterNot { it.id == id }.toMutableList().apply { add(toIndex.coerceIn(0, size), moving) }
+    if (order.map { it.id } == box.map { it.id }) return null
+    val times = box.map { it.createdAt }.sorted()
+    val next = order.mapIndexed { index, item -> item.copy(createdAt = times[index]) }.iterator()
+    return queued.map { if (it.inBox()) next.next() else it }
+}
+
+/** queue-design-129: Undo of a box Remove: [item] put back exactly as it was, at its place by creation time; null when a copy with its id is there. */
+internal fun restoredQueue(queued: List<QueuedMessage>, item: QueuedMessage): List<QueuedMessage>? {
+    if (queued.any { it.id == item.id }) return null
+    val at = queued.indexOfFirst { it.inBox() && it.createdAt > item.createdAt }.takeIf { it >= 0 } ?: queued.size
+    return queued.toMutableList().apply { add(at, item) }
+}
+
+/** queue-design-129: how long a removed box message keeps its files, so Undo can put it back whole. */
+internal const val QUEUE_UNDO_HOLD_MS = 6_000L
+
+/**
+ * The message the phone's drain sends next (BeaconViewModel.phoneQueueHead): oldest first, as the box shows it. A tap queued while a send was
+ * still on its way sits before that send's own copy in the list (steer-129). An older one Hermes already has (accepted) is the head and blocks.
+ * A file awaiting its own Send stays in the box while the drain delivers the next eligible message.
+ */
+internal fun queueHead(queued: List<QueuedMessage>): QueuedMessage? = queued.filter { it.kind == "queue" && it.state !in setOf("sent", "settled") && !it.fileNotSent() }.minByOrNull { it.createdAt }
+
+/** queue-design-129: a box Remove the composer offers to undo: the message (as the box held it, then as it left the saved queue) and its chat. */
+internal data class QueueUndoOffer(val item: QueuedMessage, val scope: Scope, val removed: Boolean)
+
+/**
+ * fixrev-queue (REVIEW-5LANES-129 MUST 5): one clock for a box Remove, its Undo and the files kept for it.
+ *  - [remove] offers the Undo at the tap, for a message the box holds, before anything suspends; its write then takes the message out of the
+ *    saved queue and confirms the offer with the message as it left, or withdraws it (the drain claimed the message meanwhile).
+ *  - [undo] claims the removal before anything suspends. During the write, the write leaves the message where it is (or, when it had already
+ *    taken it, it goes straight back). After it, the cleanup is cancelled first and re-armed if restoring fails, so a file is never deleted
+ *    under a restore that then commits.
+ *  - The window ends [holdMs] after the write: the offer goes, and [release] drops the message's kept files unless it came back.
+ * Main thread only (the view model's scope), like the draft it guards.
+ */
+internal class QueueUndoBook(
+    private val coroutines: CoroutineScope,
+    private val restore: suspend (QueuedMessage, Scope) -> Boolean,
+    private val release: suspend (QueuedMessage, Scope) -> Unit,
+    private val now: () -> Long = System::currentTimeMillis,
+    private val holdMs: () -> Long = { QUEUE_UNDO_HOLD_MS },
+) {
+    private class Removal(var item: QueuedMessage, val scope: Scope) { var written = false; var undone = false; var until = 0L; var cleanup: Job? = null }
+    private val book = HashMap<String, Removal>()
+    private val shown = MutableStateFlow<QueueUndoOffer?>(null)
+    /** The removal the offer is for (by identity: a removal undone and made again for the same message is another removal). */
+    private var offered: Removal? = null
+    /** The newest Remove the composer offers to undo (one at a time; an older one keeps its own window and cleanup). */
+    val offer: StateFlow<QueueUndoOffer?> = shown.asStateFlow()
+
+    /**
+     * Removes [item] from [scope]'s box. [write] takes it out of the saved queue, unless the `undone` it is given says Undo came first, and
+     * returns the message as it left, or null when it did not take it. False when nothing stays removed.
+     */
+    suspend fun remove(item: QueuedMessage, scope: Scope, write: suspend (undone: () -> Boolean) -> QueuedMessage?): Boolean {
+        if (item.id in book) return false  // its Remove is already under way (a second tap)
+        val removal = Removal(item, scope).also { book[item.id] = it }
+        offered = removal; shown.value = QueueUndoOffer(item, scope, removed = false)
+        val left = try { write { removal.undone } } catch (e: Throwable) { forget(removal); throw e }
+        if (left == null) { forget(removal); return false }
+        removal.item = left; removal.written = true; removal.until = now() + holdMs()
+        if (removal.undone) { putBack(removal); return false }  // Undo came while the write was saving: it goes straight back
+        if (offers(removal)) shown.value = QueueUndoOffer(left, scope, removed = true)
+        arm(removal)
+        return true
+    }
+
+    /** Undo of [id]'s Remove in [scope]: true when it could still be undone (the message is back, or its write will leave it). */
+    suspend fun undo(id: String, scope: Scope): Boolean {
+        val removal = book[id]?.takeIf { it.scope == scope } ?: return false
+        // The claim, before anything suspends: from here the cleanup cannot take this message's files.
+        book.remove(id); removal.cleanup?.cancel(); withdraw(removal)
+        if (!removal.written) { removal.undone = true; return true }
+        return putBack(removal)
+    }
+
+    private suspend fun putBack(removal: Removal): Boolean {
+        val back = try { restore(removal.item, removal.scope) } catch (e: Throwable) { rearm(removal); throw e }
+        if (!back) rearm(removal)
+        return back
+    }
+    /** Restoring failed: it stays a removal, and its files go when its window ends (at once when it already has). */
+    private fun rearm(removal: Removal) { book[removal.item.id] = removal; arm(removal) }
+    private fun arm(removal: Removal) {
+        removal.cleanup = coroutines.launch {
+            delay((removal.until - now()).coerceAtLeast(0))
+            if (book[removal.item.id] !== removal) return@launch
+            book.remove(removal.item.id); withdraw(removal)
+            release(removal.item, removal.scope)
+        }
+    }
+    private fun offers(removal: Removal) = offered === removal
+    private fun forget(removal: Removal) { if (book[removal.item.id] === removal) book.remove(removal.item.id); withdraw(removal) }
+    private fun withdraw(removal: Removal) { if (offers(removal)) { offered = null; shown.value = null } }
+}
 
 /** A queued message can be steered into the reply that is running, if it is plain text. */
 internal fun canSteerQueued(item: QueuedMessage, replying: Boolean): Boolean =
@@ -135,7 +293,7 @@ internal fun claimSteer(item: QueuedMessage, replying: Boolean): QueuedMessage? 
  */
 internal fun queueSendBlockedNotice(callActive: Boolean, approval: Boolean, question: Boolean, uncertain: Boolean, replying: Boolean, headState: String?): String? = when {
     callActive || approval || question -> "Finish the call or answer the request first."
-    uncertain || headState == "unknown" -> "Tap your message to check it."
+    uncertain || headState == "unknown" -> "Wait for your last message first."
     replying || headState == "accepted" || headState == "sending" -> "Wait for the current reply first."
     else -> null
 }

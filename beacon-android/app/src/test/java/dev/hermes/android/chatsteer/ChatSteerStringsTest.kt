@@ -43,8 +43,10 @@ class ChatSteerStringsTest {
         val settings = File(app, "src/main/java/dev/hermes/android/ui/MoreScreen.kt").readText()
         assertTrue("the Settings option reads Steer", settings.contains("optionLabels = mapOf(\"steer\" to \"Steer\", \"queue\" to \"Queue\")"))
         val chat = File(app, "src/main/java/dev/hermes/android/ui/ChatScreen.kt").readText()
-        assertTrue("the queue box action reads Steer", chat.contains("QueueBoxAction.Steer -> TextButton(onClick = { vm.steerQueued(item.id) }") && chat.contains("Text(uiText(\"Steer\"))"))
-        assertTrue("a steer bubble's marker reads Steer", chat.contains("Text(uiText(\"Steer\"), style = nativeMetadataStyle()"))
+        // queue-design-129: the box, its row action and the steer mark live in SteerQueue.kt.
+        val steerQueue = File(app, "src/main/java/dev/hermes/android/ui/SteerQueue.kt").readText()
+        assertTrue("the queue box action reads Steer", steerQueue.contains("QueueBoxAction.Steer -> QueueChip(Icons.AutoMirrored.Rounded.AltRoute, uiText(\"Steer\")") && steerQueue.contains("vm.steerQueued(item.id)"))
+        assertTrue("a steer bubble's marker reads Steer", steerQueue.contains("Text(uiText(\"Steer\"), style = nativeMetadataStyle()") && chat.contains("if (steer) SteerMark(messageId)"))
         assertTrue("the composer label reads Steer", chat.contains("else if (chat.streamId.isNotBlank()) \"Steer\" else \"Send\""))
         assertTrue("search still knows the owner's word", File(app, "src/main/java/dev/hermes/android/ui/SettingsSearch.kt").readText().contains("\"Steer\""))
     }

@@ -109,8 +109,11 @@ internal fun scheduleState(job: JSONObject): String = when {
     job.string("next_run_at").isNotBlank() -> "Waiting"
     else -> "Not confirmed"
 }
-/** Why the last result could not be delivered (for example a thread that was deleted), as Hermes recorded it; blank otherwise. */
-internal fun scheduleDeliveryError(job: JSONObject): String = if (job.string("last_status") == "delivery_failed") job.string("last_delivery_error").take(200) else ""
+/** Root, 2 Dec: the card says one short line; Hermes' raw adapter error stays on Hermes' side. */
+internal const val DELIVERY_FAILED_LINE = "Couldn't deliver this result."
+/** Whether the last result could not be delivered (for example to a thread that was deleted); blank when there is no such error. */
+internal fun scheduleDeliveryError(job: JSONObject): String =
+    if (job.string("last_status") == "delivery_failed" && job.string("last_delivery_error").isNotBlank()) DELIVERY_FAILED_LINE else ""
 /** Hermes' own words for the schedule, from the structured schedule or the job: what a card falls back to when it cannot describe it itself. */
 internal fun scheduleDisplay(job: JSONObject): String = job.optJSONObject("schedule")?.string("display").orEmpty().ifBlank { job.string("schedule_display") }.ifBlank { if (job.optJSONObject("schedule") == null) job.string("schedule") else "" }
 /** A finished one-time job (or one at its repeat limit) whose run went well: it moves out of the active list into "Completed". */

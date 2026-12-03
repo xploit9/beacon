@@ -15,9 +15,7 @@ import threading
 import time
 import unicodedata
 import uuid
-from contextlib import closing, contextmanager
-
-from fastapi import HTTPException
+from contextlib import contextmanager
 
 MAX_ARGUMENTS = 16384
 MAX_RESULT = 24576
@@ -327,7 +325,10 @@ def native_trust_prompts(tool, arguments):
     if not arguments:
         return {head}
     try:
-        from tools.mcp_tool_handlers import _format_trust_gate_arguments
+        try:
+            from tools.mcp_tool_handlers import _format_trust_gate_arguments
+        except ImportError:
+            from tools.mcp.handlers import _format_trust_gate_arguments
     except Exception:
         return set()  # No renderer means no exact proof: fail closed, never accept a weaker prompt.
     return {head + '\n\nArguments:\n' + _format_trust_gate_arguments(arguments)}
@@ -391,8 +392,29 @@ def coerce(schema, value):
     return value
 
 
+VALIDATION_UNAVAILABLE = 'Voice tool validation is unavailable because this Hermes has no jsonschema.'
+
+
+def _validation_schema(schema):
+    from fastapi import HTTPException
+    schema=json.loads(encoded(schema))
+
+    # Do not let either validation or its error formatter retrieve an external schema.
+    def refs(node):
+        if isinstance(node, dict):
+            if any(key in node and not str(node[key]).startswith('#') for key in ('$ref','$dynamicRef','$recursiveRef')):
+                raise HTTPException(409, 'Tool schema has an external reference')
+            if node.get('nullable') is True and isinstance(node.get('type'),str):
+                node['type']=[node['type'],'null']
+            for value in node.values(): refs(value)
+        elif isinstance(node, list):
+            for value in node: refs(value)
+    refs(schema)
+    return schema
+
+
 def validate(schema, arguments):
-    from jsonschema import validators
+    from fastapi import HTTPException
     if not isinstance(arguments, dict):
         raise HTTPException(400, 'Tool arguments must be an object')
     try:
@@ -406,18 +428,11 @@ def validate(schema, arguments):
                     raise HTTPException(400,'Connection overrides are unavailable in voice tools')
                 nodes.extend(node.values())
             elif isinstance(node,list): nodes.extend(node)
-        schema=json.loads(encoded(schema))
-        # Remote schemas cannot cause validator network retrieval.
-        def refs(node):
-            if isinstance(node, dict):
-                if any(key in node and not str(node[key]).startswith('#') for key in ('$ref','$dynamicRef','$recursiveRef')):
-                    raise HTTPException(409, 'Tool schema has an external reference')
-                if node.get('nullable') is True and isinstance(node.get('type'),str):
-                    node['type']=[node['type'],'null']
-                for value in node.values(): refs(value)
-            elif isinstance(node, list):
-                for value in node: refs(value)
-        refs(schema)
+        schema=_validation_schema(schema)
+        try:
+            from jsonschema import validators
+        except ImportError:
+            raise HTTPException(503, VALIDATION_UNAVAILABLE) from None
         checker = validators.validator_for(schema)
         checker.check_schema(schema)
         checker(schema).validate(arguments)
@@ -908,14 +923,29 @@ def seconds(value, default):
     return number if 0<number<float('inf') else float(default)
 
 
+def _mcp_config_helpers():
+    try:
+        from tools.mcp_tool_config import _load_mcp_config
+        from tools.mcp_tool_common import mcp_server_enabled
+    except ImportError:
+        from tools.mcp.config import _load_mcp_config
+        from tools.mcp.common import mcp_server_enabled
+    return _load_mcp_config, mcp_server_enabled
+
+
 def hermes_schema_cache():
     """Hermes' own persisted MCP tool lists and its lazy registration from them, as (cache path, config fingerprint, forget, register)
     functions; None when this Hermes lacks any of them, and the tool list then comes from live discovery alone, as it always did.
     These are private Hermes names: compat.py and the contract test read them from Hermes' source so a release that moves one is named."""
     try:
-        from tools.mcp_schema_cache import _cache_path, config_fingerprint
-        from tools.mcp_tool_discovery import _forget_lazy_server
-        from tools.mcp_tool_registration import _register_from_cache_sync
+        try:
+            from tools.mcp_schema_cache import _cache_path, config_fingerprint
+            from tools.mcp_tool_discovery import _forget_lazy_server
+            from tools.mcp_tool_registration import _register_from_cache_sync
+        except ImportError:
+            from tools.mcp.schema_cache import _cache_path, config_fingerprint
+            from tools.mcp.discovery import _forget_lazy_server
+            from tools.mcp.registration import _register_from_cache_sync
     except Exception:
         return None
     return _cache_path,config_fingerprint,_forget_lazy_server,_register_from_cache_sync
@@ -1001,15 +1031,21 @@ MCP_LOOP_START_POOL = _McpLoopStarter()
 
 def _ready_mcp_loop():
     """Native startup publishes its loop before it runs; admit no connection/tool until a callback proves readiness."""
-    from tools import mcp_tool as core
-    from tools.mcp_tool_loop import _ensure_mcp_loop
+    from fastapi import HTTPException
+    try:
+        from tools import mcp_tool as core
+        from tools.mcp_tool_loop import _ensure_mcp_loop
+    except ImportError:
+        from tools.mcp import client as core
+        from tools.mcp.loop import _ensure_mcp_loop
     deadline=time.monotonic()+MCP_LOOP_START_WAIT
     admitted=False
     generation,owner,native_lock=BOOT,sys.modules.get(__name__),core._lock
+    core_name=getattr(core,'__name__','tools.mcp_tool')
     starter=MCP_LOOP_START_POOL
     def valid():
         return (BOOT==generation and sys.modules.get(__name__) is owner and
-                sys.modules.get('tools.mcp_tool') is core and core._lock is native_lock and
+                sys.modules.get(core_name) is core and core._lock is native_lock and
                 MCP_LOOP_START_POOL is starter and not getattr(starter,'_closed',False))
     def current():
         remaining=deadline-time.monotonic()
@@ -1061,10 +1097,13 @@ class NativeMcp:
             return fn(Path(root) if root else Path(server._hermes_home))
 
     def approval_source(self, tool, arguments, scope, session_id, root,principal=None):
+        from beacon_session_store import read_only
         from hermes_cli.config import load_config_readonly
-        from hermes_cli.web_server_sessions import _open_session_db_at_path
-        from tools.approval_context import _normalize_approval_mode
-        with closing(_open_session_db_at_path(Path(root)/'state.db',read_only=True)) as db:
+        try:
+            from approval.context import _normalize_approval_mode
+        except ImportError:
+            from tools.approval_context import _normalize_approval_mode
+        with read_only(Path(root)/'state.db') as db:
             row=db.get_session(session_id)
             if principal:
                 native=sys.modules['beacon_native']
@@ -1087,7 +1126,10 @@ class NativeMcp:
             command=arguments.get('command')
             if not isinstance(command,str): return None
             from gateway import session_context
-            from tools.approval_smart import _smart_verdict
+            try:
+                from approval.smart import _smart_verdict
+            except ImportError:
+                from tools.approval_smart import _smart_verdict
             key='beacon-call/'+digest(scope)
             tokens=session_context.set_session_vars(platform='api_server',source='beacon',
                 user_id=native.execution_subject(scope[0],scope[1],principal) if principal else scope[1]+':'+scope[0],profile=scope[2],session_key=key,session_id=session_id)
@@ -1102,7 +1144,10 @@ class NativeMcp:
         Generation-only bumps keep a settled list; an added, removed or changed definition invalidates it."""
         try:
             from hermes_cli.config import load_config_readonly
-            from tools.mcp_tool_config import _load_mcp_config
+            try:
+                from tools.mcp_tool_config import _load_mcp_config
+            except ImportError:
+                from tools.mcp.config import _load_mcp_config
             from tools.registry import registry
             usable=hermes_schema_cache() is not None
             definitions=digest(sorted((entry.name,entry.toolset,entry.schema) for entry in registry.get_all_entries()))
@@ -1114,8 +1159,7 @@ class NativeMcp:
 
     def configured_servers(self):
         """The enabled MCP servers in this profile's config, by name only (no connection details)."""
-        from tools.mcp_tool_config import _load_mcp_config
-        from tools.mcp_tool_common import mcp_server_enabled
+        _load_mcp_config, mcp_server_enabled = _mcp_config_helpers()
         return sorted(str(name) for name,cfg in (_load_mcp_config() or {}).items() if isinstance(cfg,dict) and mcp_server_enabled(cfg))
 
     def _register(self, config=None):
@@ -1127,10 +1171,13 @@ class NativeMcp:
         if parts is None: return None
         cache_path,fingerprint_of,forget,register=parts
         try:
-            from tools import mcp_tool as core
-            from tools.mcp_tool_config import _load_mcp_config
-            from tools.mcp_tool_common import mcp_server_enabled
-            from tools.mcp_tool_scope import _resolve_server_key
+            try:
+                from tools import mcp_tool as core
+                from tools.mcp_tool_scope import _resolve_server_key
+            except ImportError:
+                from tools.mcp import client as core
+                from tools.mcp.scope import _resolve_server_key
+            _load_mcp_config, mcp_server_enabled = _mcp_config_helpers()
             from tools.registry import registry
             scope=registry.current_scope_key()
             servers={str(name):cfg for name,cfg in ((_load_mcp_config() if config is None else config) or {}).items()
@@ -1192,7 +1239,10 @@ class NativeMcp:
         """Connects each server whose cached list is out of date, one at a time and off the call path: Hermes rewrites its entry
         when the server answers. The cached list keeps serving until then."""
         try:
-            from tools.mcp_tool_discovery import _ensure_lazy_server_connected
+            try:
+                from tools.mcp_tool_discovery import _ensure_lazy_server_connected
+            except ImportError:
+                from tools.mcp.discovery import _ensure_lazy_server_connected
             from tools.registry import registry
             scope=registry.current_scope_key()
         except Exception:
@@ -1211,13 +1261,24 @@ class NativeMcp:
         except Exception: pass
 
     def catalog(self, discover=True):
-        from tools import mcp_tool as core
-        from tools.mcp_tool_config import _load_mcp_config
-        from tools.mcp_tool_common import mcp_server_enabled
-        from tools.mcp_tool_discovery import discover_mcp_tools
-        from tools.mcp_tool_registration import _same_server_route, _make_tool_filter, _normalize_server_trust
-        from tools.mcp_tool_scope import _resolve_server_key
-        from tools.mcp_tool_handlers import _tool_is_read_only
+        try:
+            try:
+                from tools import mcp_tool as core
+                from tools.mcp_tool_discovery import discover_mcp_tools
+                from tools.mcp_tool_registration import _same_server_route, _make_tool_filter, _normalize_server_trust
+                from tools.mcp_tool_scope import _resolve_server_key
+                from tools.mcp_tool_handlers import _tool_is_read_only
+            except ImportError:
+                from tools.mcp import client as core
+                from tools.mcp.discovery import discover_mcp_tools
+                from tools.mcp.registration import _same_server_route, _make_tool_filter, _normalize_server_trust
+                from tools.mcp.scope import _resolve_server_key
+                from tools.mcp.handlers import _tool_is_read_only
+            _load_mcp_config, mcp_server_enabled = _mcp_config_helpers()
+        except ImportError as error:
+            logger.warning('Beacon could not load the Hermes MCP catalogue (%s)', error.name or 'missing binding')
+            self._seen.settled = False
+            return native_catalog()
         from tools.registry import registry
         # Native discovery loads only operator config; the caller supplies no connection address.
         config = _load_mcp_config()
@@ -1251,7 +1312,11 @@ class NativeMcp:
         def mcp_row(entry):
             if not str(getattr(entry, 'toolset', '') or '').startswith('mcp-'):
                 return None
-            closure = inspect.getclosurevars(entry.handler).nonlocals
+            # getclosurevars disassembles the handler to resolve globals. The catalogue
+            # only needs the MCP identity and timeout captured by the native function.
+            handler = entry.handler.__func__ if inspect.ismethod(entry.handler) else entry.handler
+            closure = dict(zip(handler.__code__.co_freevars,
+                               (cell.cell_contents for cell in handler.__closure__ or ())))
             server, raw = closure.get('server_name'), closure.get('tool_name')
             cfg = config.get(server)
             if not isinstance(server, str) or not isinstance(raw, str) or not server or not raw or not cfg:
@@ -1317,6 +1382,7 @@ class NativeMcp:
         return contextvars.copy_context().run(self._execute,tool,arguments,scope,approved,session_id,principal)
 
     def _execute(self, tool, arguments, scope, approved, session_id=None,principal=None):
+        from fastapi import HTTPException
         from gateway import session_context
         session_id=session_id or scope[3]
         subject=scope[1]+':'+scope[0]
@@ -1341,7 +1407,10 @@ class NativeMcp:
                 if tool.get('_inline'): return inline_tool(tool,arguments,scope,session_id)
                 if terminal:
                     # Only the exact authorized command can satisfy Hermes' one-shot guard.
-                    from tools import approval, approval_context
+                    try:
+                        from approval import context as approval_context, gate as approval
+                    except ImportError:
+                        from tools import approval, approval_context
                     token=approval_context.set_current_session_key(key)
                     used=False
                     once_lock=threading.Lock()
@@ -1367,7 +1436,10 @@ class NativeMcp:
                 session_context.clear_session_vars(session_tokens)
                 if principal_token is not None: native.call_principal.reset(principal_token)
 
-        from tools import approval, approval_context
+        try:
+            from approval import context as approval_context, gate as approval
+        except ImportError:
+            from tools import approval, approval_context
         token = approval_context.set_current_session_key(key)
         # This native gate represents the SAME approved operation, not another grant.
         used = False
@@ -1446,8 +1518,12 @@ def argument_problem(schema, arguments):
     if not isinstance(arguments, dict): return 'arguments: a JSON object is required.'
     try:
         if len(encoded(arguments).encode()) > MAX_ARGUMENTS: return 'arguments: larger than 16384 bytes.'
-        from jsonschema import validators
-        from jsonschema.exceptions import best_match
+        try:
+            from jsonschema import validators
+            from jsonschema.exceptions import best_match
+        except ImportError:
+            return VALIDATION_UNAVAILABLE
+        schema=_validation_schema(schema)
         checker=validators.validator_for(schema)
         error=best_match(checker(schema).iter_errors(arguments))
         if error is None: return 'arguments: not accepted for this tool.'
@@ -1643,6 +1719,7 @@ class Gateway:
         return rows,starting
 
     def discover(self, profile, query='', timer=None):
+        from fastapi import HTTPException
         if not isinstance(query, str) or len(query)>240: raise HTTPException(400, 'Invalid tool query')
         timer=timer or StageTimer()
         with CATALOG_LOCK:
@@ -1725,6 +1802,7 @@ class Gateway:
 
     def _stored(self, scope, request):
         """The stored receipt with its private fields, after the time-based transitions every read applies."""
+        from fastapi import HTTPException
         try: self.mobile.ident(request)
         except ValueError: raise HTTPException(400,'Invalid tool request identity') from None
         with self.db() as conn:
@@ -1779,6 +1857,7 @@ class Gateway:
                 next((t for t in rows if t.get('name')==handle),None))
 
     def invoke(self, scope, value, session_id=None, principal=None):
+        from fastapi import HTTPException
         # approval is the owner's Ask for approval choice in the app: ask (Manual), changes (Auto) or owner (Full access).
         # v2 names the tool by tool_id and answers refusals as HTTP errors; v3 names it by `tool` and answers every tool-level
         # outcome as a receipt (CALLS-CONTRACT.md section 2).
@@ -1814,8 +1893,10 @@ class Gateway:
             if 'method' not in arguments and methods:
                 arguments={**arguments,'method':'GET' if 'GET' in methods else 'HEAD'}
                 validate(tool['parameters'],arguments)
-        except HTTPException:
+        except HTTPException as error:
             if not v3: raise
+            if error.status_code==503:
+                return refused_v3(request,declared,'validation_unavailable',error.detail,tool,declared)
             return refused_v3(request,declared,'invalid_arguments',argument_problem(tool['parameters'],value['arguments']),
                               tool,plain_line(tool['name'],MAX_TOOL_NAME))
         read_only=tool_read_only(tool,arguments)
@@ -1878,6 +1959,7 @@ class Gateway:
         return answer(scope,request)
 
     def decide(self, scope, request, value):
+        from fastapi import HTTPException
         if set(value)!={'proposal_id','decision'} or value['decision'] not in ('approve','approve_call','deny'):
             raise HTTPException(400,'Invalid approval decision')
         current=self.status(scope,request)
@@ -1914,6 +1996,7 @@ class Gateway:
         return self.status(scope,request)
 
     def _start(self, scope, request, tool, approved, allow_call=False, transfer_job=None):
+        from fastapi import HTTPException
         if transfer_job:
             sys.modules['beacon_voice_continuation'].native_binding(self.mobile,transfer_job)
         if not SLOTS.acquire(blocking=False):
@@ -1972,6 +2055,7 @@ class Gateway:
             if not submitted: SLOTS.release()
 
     def _run(self, scope, request, tool, arguments, approved, session_id, queued_at=None):
+        from fastapi import HTTPException
         # monotonic ticks at ~15.6 ms on Windows, so durations use perf_counter.
         started=time.perf_counter()
         queued_at=started if queued_at is None else queued_at

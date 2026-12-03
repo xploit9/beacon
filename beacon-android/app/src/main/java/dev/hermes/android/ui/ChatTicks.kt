@@ -2,6 +2,7 @@ package dev.hermes.android.ui
 
 import dev.hermes.android.Message
 import dev.hermes.android.NOT_SENT_OUTCOMES
+import dev.hermes.android.UNCONFIRMED_OUTCOME
 import dev.hermes.android.core.QueuedMessage
 import dev.hermes.android.queuedBehindAnotherTurn
 
@@ -19,6 +20,9 @@ internal fun sendTickBlue(tick: SendTick): Boolean = tick == SendTick.Answered
 
 private const val BLUE_FOR_DARK_BUBBLES = 0xFF2196F3L
 private const val BLUE_FOR_LIGHT_BUBBLES = 0xFF1565C0L
+/** For a bubble between both blues (the light theme's own bubble is the accent's dark brown; a blue accent is mid-blue): a pale and a navy blue. */
+private const val BLUE_FOR_DEEP_BUBBLES = 0xFF90CAF9L
+private const val BLUE_FOR_BRIGHT_BUBBLES = 0xFF0B2E6BL
 
 /** WCAG relative luminance of an ARGB colour (alpha ignored). */
 internal fun relativeLuminance(argb: Long): Double {
@@ -36,8 +40,10 @@ internal fun contrastRatio(a: Long, b: Long): Double {
 }
 
 /** The blue of the two ticks of an answered message: the one of two blues that reads better on this bubble colour (a light bubble needs the darker blue). */
-internal fun answeredTickBlueArgb(bubbleArgb: Long): Long =
-    if (contrastRatio(BLUE_FOR_LIGHT_BUBBLES, bubbleArgb) > contrastRatio(BLUE_FOR_DARK_BUBBLES, bubbleArgb)) BLUE_FOR_LIGHT_BUBBLES else BLUE_FOR_DARK_BUBBLES
+internal fun answeredTickBlueArgb(bubbleArgb: Long): Long {
+    val pick = if (contrastRatio(BLUE_FOR_LIGHT_BUBBLES, bubbleArgb) > contrastRatio(BLUE_FOR_DARK_BUBBLES, bubbleArgb)) BLUE_FOR_LIGHT_BUBBLES else BLUE_FOR_DARK_BUBBLES
+    return if (contrastRatio(pick, bubbleArgb) >= 3.0) pick else listOf(BLUE_FOR_DEEP_BUBBLES, BLUE_FOR_BRIGHT_BUBBLES).maxBy { contrastRatio(it, bubbleArgb) }
+}
 
 /** The tick of a message Hermes has saved. */
 internal fun historySendTick(answered: Boolean): SendTick = if (answered) SendTick.Answered else SendTick.Delivered
@@ -56,7 +62,7 @@ internal fun localSendTick(message: QueuedMessage, answered: Boolean): SendTick 
     "settled" -> when {
         message.outcome == "completed" -> SendTick.Answered
         // A row id from Hermes means Hermes holds the message, whatever its turn did afterwards.
-        message.outcome in NOT_SENT_OUTCOMES && message.rowId.isBlank() -> SendTick.Pending
+        (message.outcome in NOT_SENT_OUTCOMES || message.outcome == UNCONFIRMED_OUTCOME) && message.rowId.isBlank() -> SendTick.Pending
         else -> historySendTick(answered)
     }
     else -> SendTick.Pending
@@ -103,7 +109,7 @@ internal fun isSteerMessage(message: QueuedMessage): Boolean = message.kind == "
 
 /** The empty composer's hint while a reply runs: what Send will do, in the same words as the pill. */
 internal fun busyComposerPlaceholder(hasFiles: Boolean, busyAction: String): String =
-    if (hasFiles || busyAction == "queue") "Queue a message…" else "Change the reply…"
+    if (hasFiles || busyAction == "queue") "Queue a message…" else "Steer the reply…"
 
 /** The small pill above the composer while a reply runs: what Send will do. */
 internal fun busyComposerCaption(slash: Boolean, hasFiles: Boolean, busyAction: String, explicitQueue: Boolean): String = when {

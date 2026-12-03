@@ -46,11 +46,14 @@ class AgentApprovalDeviceTest {
     private class Fake : AgentPhoneEndpoint {
         val open = CopyOnWriteArrayList<JSONObject>()
         val decisions = CopyOnWriteArrayList<Pair<String, JSONObject>>()
+        /** When the decision reached the fake (before the product closes the dialog): the clock a close is measured from. */
+        @Volatile var decidedAt = 0L
         @Volatile var answer: (String) -> AgentPhoneAnswer = { AgentPhoneAnswer(200, JSONObject().put("approved", true)) }
         override suspend fun call(method: String, route: String, body: JSONObject?, timeoutMillis: Long): AgentPhoneAnswer {
             if (method == "GET") return AgentPhoneAnswer(200, JSONObject().put("approvals", JSONArray(open.toList())))
             val record = route.removePrefix("/approvals/").removeSuffix("/decision")
             decisions += record to JSONObject(body.toString())
+            decidedAt = System.currentTimeMillis()
             val reply = answer(record)
             if (reply.ok) open.removeAll { it.getString("id") == record }
             return reply
@@ -221,16 +224,34 @@ class AgentApprovalDeviceTest {
 
     @Test fun openThePhoneAnswersYesAndTheDialogClosesAtOnce() {
         val fake = Fake().apply { add(id(9), "needs_you", "app" to "Amazon", "line" to "The Amazon login didn't work.") }
-        open(fake).use { scenario ->
-            waitFor("agent-approval-yes")
-            settle()
-            compose.onNodeWithTag("agent-approval-yes").performClick()
-            compose.waitUntil(10_000) { fake.decisions.isNotEmpty() }
-            assertEquals(id(9) to true, fake.decisions.single().let { it.first to it.second.getBoolean("approved") })
-            // It leaves for the setup view (L5's, when installed) without lingering on an answered card.
-            val answered = System.currentTimeMillis()
-            compose.waitUntil(10_000) { scenario.state == androidx.lifecycle.Lifecycle.State.DESTROYED }
-            assertTrue("closed at once", System.currentTimeMillis() - answered < answeredShowMillis(CardPhase.Answered("", true)))
+        // The dialog leaves the screen when the setup view takes it over. Its destroy is scheduled behind that view's first
+        // frame (event log: paused 1 ms after the launch request, destroyed ~1 s later on a cold install), so the owner-visible
+        // close is the pause; the destroy still has to come.
+        val leftAt = java.util.concurrent.atomic.AtomicLong(0)
+        val watch = object : Application.ActivityLifecycleCallbacks {
+            override fun onActivityCreated(activity: Activity, savedInstanceState: Bundle?) = Unit
+            override fun onActivityStarted(activity: Activity) = Unit
+            override fun onActivityResumed(activity: Activity) = Unit
+            override fun onActivityPaused(activity: Activity) { if (activity is AgentApprovalActivity) leftAt.compareAndSet(0, System.currentTimeMillis()) }
+            override fun onActivityStopped(activity: Activity) = Unit
+            override fun onActivitySaveInstanceState(activity: Activity, outState: Bundle) = Unit
+            override fun onActivityDestroyed(activity: Activity) = Unit
+        }
+        app.registerActivityLifecycleCallbacks(watch)
+        try {
+            open(fake).use { scenario ->
+                waitFor("agent-approval-yes")
+                settle()
+                compose.onNodeWithTag("agent-approval-yes").performClick()
+                compose.waitUntil(10_000) { fake.decisions.isNotEmpty() }
+                assertEquals(id(9) to true, fake.decisions.single().let { it.first to it.second.getBoolean("approved") })
+                compose.waitUntil(10_000) { leftAt.get() != 0L }
+                val shown = leftAt.get() - fake.decidedAt
+                assertTrue("closed at once (left the screen $shown ms after the answer)", shown < answeredShowMillis(CardPhase.Answered("", true)))
+                compose.waitUntil(10_000) { scenario.state == androidx.lifecycle.Lifecycle.State.DESTROYED }
+            }
+        } finally {
+            app.unregisterActivityLifecycleCallbacks(watch)
         }
     }
 

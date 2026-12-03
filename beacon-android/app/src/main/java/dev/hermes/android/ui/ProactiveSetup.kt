@@ -219,7 +219,11 @@ internal fun proactiveErrorMessage(error: Throwable, fallback: String): String =
         ?: if ((error as? ApiFailure)?.message in noAssistantChatYet)
             "Send ${dev.hermes.android.data.currentAssistantName} a message first, then turn this on." else null
         ?: if (isMissingBeaconPluginRoute(error)) "Update Beacon on Hermes to use this."
-        else (error as? ApiFailure)?.message?.takeIf(String::isNotBlank) ?: error.message?.takeIf(String::isNotBlank) ?: fallback
+        else {
+            val kind = (error as? ApiFailure)?.status ?: error.javaClass.simpleName
+            android.util.Log.w("Beacon", "Proactive request failed ($kind)")
+            fallback
+        }
 
 internal fun proactiveLearnedNotes(proactive: JSONObject): List<String> {
     val notes = proactive.optJSONArray("learned") ?: return emptyList()
@@ -394,7 +398,7 @@ internal fun openProactiveRuleForm(vm: BeaconViewModel, profile: String, explana
                         onMissingPlugin()
                         return@onResult
                     }
-                    throw IllegalStateException(proactiveErrorMessage(error, "Couldn't add the rule. Try again."))
+                    throw IllegalStateException(proactiveErrorMessage(error, "Couldn't save the rule. Try again."))
                 }
                 vm.notice("Rule added.")
                 onCreated()

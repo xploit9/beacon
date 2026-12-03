@@ -84,6 +84,7 @@ def test_a_server_whose_trust_cannot_be_read_is_untrusted(watch_guard, monkeypat
         monkeypatch.setitem(sys.modules, "tools.mcp_tool_config", SimpleNamespace(_load_mcp_config=lambda: {"api": "oops"}))
     else:
         monkeypatch.setitem(sys.modules, "tools.mcp_tool_registration", None)  # the import fails
+        monkeypatch.setitem(sys.modules, "tools.mcp.registration", None)
     _serve({"cleanup": True, "get_resource": True, "search_inbox": False})
     blocked = {"action": "block", "message": plugin._READ_ONLY_MESSAGE}
 
@@ -230,7 +231,8 @@ def test_hermes_read_utilities_run_in_a_watch_on_a_picked_server(watch_guard, mo
     assert _guard(plugin, "list_resources") == blocked
 
 
-def test_a_connector_batch_passes_to_its_own_calls_and_nothing_else_does(watch_guard, monkeypatch):
+@pytest.mark.parametrize("module", ["tools.tool_search", "tools.deferral"])
+def test_a_connector_batch_passes_to_its_own_calls_and_nothing_else_does(watch_guard, monkeypatch, module):
     plugin, _ = watch_guard
     blocked = {"action": "block", "message": plugin._READ_ONLY_MESSAGE}
 
@@ -238,7 +240,10 @@ def test_a_connector_batch_passes_to_its_own_calls_and_nothing_else_does(watch_g
         calls = args.get("calls")
         return (calls, None) if isinstance(calls, list) and calls else ([], "tool_call needs calls")
 
-    monkeypatch.setitem(sys.modules, "tools.tool_search", SimpleNamespace(
+    # Exercise each Hermes layout independently, including when the other import is unavailable.
+    monkeypatch.setitem(sys.modules, "tools.tool_search", None)
+    monkeypatch.setitem(sys.modules, "tools.deferral", None)
+    monkeypatch.setitem(sys.modules, module, SimpleNamespace(
         normalize_tool_call_entries=entries, is_connector_name=lambda name: isinstance(name, str) and name.startswith("connectors__")))
     # Hermes keeps connector calls out of its registry.
     monkeypatch.setitem(sys.modules, "tools.registry", SimpleNamespace(registry=SimpleNamespace(
@@ -257,7 +262,7 @@ def test_a_connector_batch_passes_to_its_own_calls_and_nothing_else_does(watch_g
     assert guard("tool_call", {"name": "write_file"}) == blocked
     assert guard("tool_call", {"calls": [{"name": "connectors__web__FETCH", "arguments": {"url": "https://example.com"}}]}) == blocked
     # A Hermes without connectors cannot read the batch, so it stays blocked.
-    monkeypatch.setitem(sys.modules, "tools.tool_search", None)
+    monkeypatch.setitem(sys.modules, module, None)
     assert guard("tool_call", {"calls": [jira]}) == blocked
 
 

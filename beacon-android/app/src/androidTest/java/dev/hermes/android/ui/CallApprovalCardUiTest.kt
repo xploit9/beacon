@@ -35,6 +35,17 @@ import org.junit.runner.RunWith
 
 /** Inject through Android's top window at the tagged control, as an owner's touch does. */
 internal fun androidx.compose.ui.test.junit4.ComposeTestRule.touchCallControl(tag: String) {
+    // Let the control stop moving first: a touch at the spot a still-moving card has just left misses it.
+    var spot = ""
+    var since = android.os.SystemClock.uptimeMillis()
+    val limit = since + 5_000
+    while (android.os.SystemClock.uptimeMillis() < limit) {
+        waitForIdle()
+        val now = onNodeWithTag(tag).fetchSemanticsNode().let { "${it.positionOnScreen} ${it.size}" }
+        if (now != spot) { spot = now; since = android.os.SystemClock.uptimeMillis() }
+        else if (android.os.SystemClock.uptimeMillis() - since >= 500) break
+        Thread.sleep(50)
+    }
     val node = onNodeWithTag(tag).fetchSemanticsNode()
     val x = node.positionOnScreen.x + node.size.width / 2f
     val y = node.positionOnScreen.y + node.size.height / 2f

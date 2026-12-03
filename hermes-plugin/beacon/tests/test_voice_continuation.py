@@ -13,6 +13,7 @@ from contextlib import contextmanager
 from types import SimpleNamespace
 
 import pytest
+from store_fixtures import session_authority
 
 from test_mobile import harness, reserve
 
@@ -43,17 +44,17 @@ def continuation(harness, monkeypatch):
         request.state.session=verified
         return await call_next(request)
     monkeypatch.syspath_prepend(str(NATIVE))
-    from hermes_state import SessionDB
-    from hermes_state_runtime import begin_runtime_epoch
+    from store_fixtures import native_handle, open_db
+    from store_fixtures import begin_runtime_epoch
     from gateway.session_identity import authenticated_subject
-    db = SessionDB(tmp / 'synthetic-native.sqlite')
+    db = open_db(tmp / 'state.db')
     db.create_session('native-stored', 'local', user_id='basic:owner')
     epoch = begin_runtime_epoch(db, instance_id='synthetic-instance')
     principal = authenticated_subject({'user_id': 'owner', 'provider': 'basic', 'issuer': ''})
     @contextmanager
     def profile_db(params, **kwargs):
         assert params == {'profile': 'default'}
-        yield db
+        yield native_handle(db)
     server = sys.modules['tui_gateway'].server
     server._profile_db = profile_db
     monkeypatch.setattr(api, 'activate', lambda *args: None)
@@ -73,7 +74,7 @@ def intent(c, **changes):
 
 
 def admit(c, text='Prepare a synthetic draft only', request='voice-request', principal=None, stored='native-stored'):
-    from hermes_state_runtime import admit_session_input
+    from store_fixtures import admit_session_input
     _, _, _, db, epoch, subject, _ = c
     return admit_session_input(db, epoch=epoch, principal_id=principal or subject,
         session_id=stored, request_id=request, payload={'text': text, 'surface': 'voice-live'})
@@ -200,7 +201,7 @@ def test_residency_accepted_unknown_and_legacy_link_reactivate_without_age_settl
     c=continuation;residency_preparations(c)
     module=sys.modules['beacon_voice_continuation'];module.sync(c[0].mobile,c[0].native,'owner','basic','default')
     assert row(c)['parked']==1
-    from hermes_state_runtime import claim_session_input,begin_runtime_epoch,recover_session_inputs,get_session_admission
+    from store_fixtures import claim_session_input,begin_runtime_epoch,recover_session_inputs,get_session_admission
     accepted=admit(c);claim_session_input(c[3],epoch=c[4],session_id='native-stored')
     current=begin_runtime_epoch(c[3],instance_id='residency-restart');recover_session_inputs(c[3],epoch=current)
     module.sync(c[0].mobile,c[0].native,'owner','basic','default')
@@ -215,7 +216,7 @@ def test_residency_accepted_unknown_and_legacy_link_reactivate_without_age_settl
 
 
 def settle(c, outcome='completed', claimed=None):
-    from hermes_state_runtime import claim_session_input, settle_session_input
+    from store_fixtures import claim_session_input, settle_session_input
     db, epoch = c[3:5]
     claimed = claimed or claim_session_input(db, epoch=epoch, session_id='native-stored')
     assert claimed is not None
@@ -247,7 +248,7 @@ def test_intent_delayed_linkage_after_closed_call(continuation):
 
 
 def test_intent_queued_behind_another_native_turn_settles_only_its_own_admission(continuation):
-    from hermes_state_runtime import claim_session_input, get_session_admission
+    from store_fixtures import claim_session_input, get_session_admission
     c = continuation
     first = admit(c, request='earlier-request', text='Earlier native work')
     claimed = claim_session_input(c[3], epoch=c[4], session_id='native-stored')
@@ -275,7 +276,7 @@ def test_intent_closed_call_cannot_admit_new_work(continuation):
 
 
 def test_approval_pending_survives_hangup_without_approval_or_completion(continuation):
-    from hermes_state_runtime import claim_session_input, get_session_admission
+    from store_fixtures import claim_session_input, get_session_admission
     c = continuation
     intent(c)
     accepted = admit(c)
@@ -336,7 +337,7 @@ def test_dedup_reconnect_close_and_restart_never_replay_work_or_callback(continu
     sys.modules['beacon_voice_continuation'] = replacement
     for _ in range(3): c[0].watch('owner', 'basic', 'default')
     assert len(notices(c)) == 1
-    from hermes_state_runtime import list_session_admissions
+    from store_fixtures import list_session_admissions
     assert len(list_session_admissions(c[3], session_id='native-stored', pending_only=False)) == 1
 
 
@@ -352,7 +353,7 @@ def test_dedup_conflicting_payload_or_callback_is_refused(continuation):
 
 
 def test_dedup_queued_native_admission_survives_runtime_epoch_restart(continuation):
-    from hermes_state_runtime import begin_runtime_epoch, recover_session_inputs, list_session_admissions
+    from store_fixtures import begin_runtime_epoch, recover_session_inputs, list_session_admissions
     c = continuation
     intent(c)
     accepted = admit(c)
@@ -395,7 +396,7 @@ def test_terminal_failure_unknown_or_missing_never_callback_or_resubmit(continua
     if outcome != 'missing':
         accepted = admit(c)
         if outcome == 'unknown':
-            from hermes_state_runtime import claim_session_input, get_session_admission, begin_runtime_epoch, recover_session_inputs
+            from store_fixtures import claim_session_input, get_session_admission, begin_runtime_epoch, recover_session_inputs
             claim_session_input(c[3], epoch=c[4], session_id='native-stored')
             new_epoch = begin_runtime_epoch(c[3], instance_id='synthetic-restart')
             recover_session_inputs(c[3], epoch=new_epoch)
@@ -410,7 +411,7 @@ def test_terminal_failure_unknown_or_missing_never_callback_or_resubmit(continua
 
 
 def test_terminal_explicit_cancel_is_separate_from_audio_close(continuation):
-    from hermes_state_runtime import cancel_session_input
+    from store_fixtures import cancel_session_input
     c = continuation
     intent(c)
     accepted = admit(c)
@@ -422,7 +423,7 @@ def test_terminal_explicit_cancel_is_separate_from_audio_close(continuation):
 
 
 def test_terminal_completed_ledger_without_committed_result_is_not_completion_proof(continuation):
-    from hermes_state_runtime import claim_session_input, settle_session_input
+    from store_fixtures import claim_session_input, settle_session_input
     c = continuation
     intent(c)
     admit(c)
@@ -592,7 +593,7 @@ def test_adaptive_follow_running_receipt_survives_hangup_without_dispatch(contin
     for _ in range(3): c[0].watch('owner','basic','default')
     assert row(c)['id']==first['job_id'] and row(c)['status']=='callback_pending'
     assert len(notices(c))==1
-    from hermes_state_runtime import list_session_admissions
+    from store_fixtures import list_session_admissions
     assert list_session_admissions(c[3],session_id='native-stored',pending_only=False)==[]
     with c[3]._read_ctx() as conn:
         notes=conn.execute("SELECT content FROM messages WHERE display_kind='voice_work_receipt'").fetchall()
@@ -648,7 +649,7 @@ def test_adaptive_follow_reconnect_is_exactly_once_and_foreign_session_is_refuse
 def native_contract(tmp_path,monkeypatch):
     monkeypatch.setenv('HERMES_HOME',str(tmp_path))
     monkeypatch.syspath_prepend(str(NATIVE))
-    from gateway.session_authority import SessionAuthority,LiveSession
+    from gateway.session_authority import LiveSession
     from gateway import session_contract
     from gateway.session_contract import SessionRef
     Principal=getattr(session_contract,'SessionActor',None) or session_contract.Principal
@@ -664,7 +665,7 @@ def native_contract(tmp_path,monkeypatch):
 @pytest.fixture
 def transfer_case(native_contract,continuation,monkeypatch):
     c=continuation;n=native_contract
-    authority=n.SessionAuthority(SimpleNamespace(config=SimpleNamespace(multiplex_profiles=False)),
+    authority=session_authority(SimpleNamespace(config=SimpleNamespace(multiplex_profiles=False)),
         profile_id=str(c[0].mobile.home()),instance_id='synthetic-owner',db=c[3],epoch=c[4])
     runner=SimpleNamespace(config=SimpleNamespace(multiplex_profiles=False),session_authority=authority,session_authorities=None,
                            _adapter_for_source=lambda source:None,_draining=False)
@@ -692,7 +693,7 @@ def transfer_case(native_contract,continuation,monkeypatch):
 
 
 def native_claim(t,callback=True):
-    from hermes_state_runtime import admit_session_input,claim_session_input
+    from store_fixtures import admit_session_input,claim_session_input
     prepared=follow(t.c,callback=callback)
     assert prepared['native_transfer'] is True
     row=admit_session_input(t.c[3],epoch=t.c[4],principal_id=t.actor.subject,session_id='native-stored',
@@ -936,7 +937,7 @@ def test_adaptive_native_completion_callback_cannot_be_duplicated_inside_work(tr
     t=transfer_case;c=t.c
     intent(c,callback=consent)
     admit(c)
-    from hermes_state_runtime import claim_session_input
+    from store_fixtures import claim_session_input
     claimed=claim_session_input(c[3],epoch=c[4],session_id='native-stored')
     t.authority.executing['native-stored']=claimed['generation']
     tokens=t.n.viewer_turn.set(t.live),t.n.executing_admission.set(True)
@@ -950,8 +951,8 @@ def test_adaptive_native_completion_callback_cannot_be_duplicated_inside_work(tr
 
 def _owner_followup_server():
     """Separate synthetic owner; real native authority, tickets, approvals and admission ledger."""
-    from hermes_state import SessionDB
-    from gateway.session_authority import SessionAuthority,LiveSession
+    from store_fixtures import native_handle, open_db
+    from gateway.session_authority import LiveSession
     from gateway import session_contract
     from gateway.session_contract import SessionRef
     Principal=getattr(session_contract,'SessionActor',None) or session_contract.Principal
@@ -972,8 +973,8 @@ def _owner_followup_server():
     api,_,owner_cfg,_,app=next(fixture)
     patch.setitem(sys.modules,'agent.redact',native_redaction)
     patch.setitem(sys.modules,'gateway.run',approval_presentation())
-    db=SessionDB(home/'synthetic-native.sqlite')
-    authority=SessionAuthority(SimpleNamespace(config=SimpleNamespace(multiplex_profiles=False)),
+    db=open_db(home/'state.db')
+    authority=session_authority(SimpleNamespace(config=SimpleNamespace(multiplex_profiles=False)),
         profile_id=str(home),instance_id='split-synthetic-owner',db=db,epoch=initial['epoch'])
     runner=SimpleNamespace(config=SimpleNamespace(multiplex_profiles=False),session_authority=authority,
         session_authorities=None,_draining=False,_adapter_for_source=lambda source:None,_cached_agent_for=lambda *a:None,
@@ -1025,7 +1026,7 @@ def _owner_followup_server():
             answer={'ticket':runner.session_ticket_store.mint(profile_id=command.get('profile_id',str(home)),
                 subject=command.get('subject',initial['principal']),purpose=command.get('purpose','native-http'))}
         elif operation=='start':
-            from hermes_state_runtime import admit_session_input,claim_session_input
+            from store_fixtures import admit_session_input,claim_session_input
             with api.mobile.connect() as conn:job=dict(conn.execute('SELECT * FROM jobs WHERE id=?',(command['job_id'],)).fetchone())
             admitted=admit_session_input(db,epoch=authority.epoch,principal_id=actor.subject,session_id='native-stored',
                 request_id=job['request'],payload={'text':module.transfer_prompt(job['id'])})
@@ -1054,11 +1055,11 @@ def _owner_followup_server():
             worker.join(6);answer={'result':result,'calls':len(backend.calls),'alive':worker.is_alive()}
         elif operation=='cancel':
             asyncio.run(authority.interrupt(actor,SessionRef(str(home),'native-stored'),claimed['generation']))
-            from hermes_state_runtime import settle_session_input
+            from store_fixtures import settle_session_input
             settle_session_input(db,epoch=authority.epoch,admission_id=claimed['admission_id'],generation=claimed['generation'],outcome='interrupted')
             worker.join(6);answer={'result':result,'calls':len(backend.calls),'alive':worker.is_alive()}
         elif operation=='settle':
-            from hermes_state_runtime import settle_session_input
+            from store_fixtures import settle_session_input
             answer=settle_session_input(db,epoch=authority.epoch,admission_id=claimed['admission_id'],generation=claimed['generation'],
                 outcome='completed',result={'result':{'completed':True,'final_response':'Synthetic owner work finished'},'usage':{}})
         elif operation=='schema':backend.version=command['version'];answer={'changed':True}
@@ -1072,7 +1073,7 @@ def _owner_followup_server():
         elif operation=='gateway_code':
             sys.modules['beacon_gateway_tools'].Gateway._run=lambda *a,**kw:None;answer={'changed':True}
         elif operation=='epoch':
-            from hermes_state_runtime import begin_runtime_epoch
+            from store_fixtures import begin_runtime_epoch
             authority.epoch=begin_runtime_epoch(db,instance_id=authority.instance_id);answer={'changed':True}
         elif operation=='settings':owner_cfg['owner_id']='revoked-owner';answer={'changed':True}
         elif operation=='detach':live.subscribers.clear();answer={'changed':True}
@@ -1172,7 +1173,7 @@ def test_separated_owner_reconciles_stranded_create_from_verified_readiness(spli
     """The dashboard process has no live runner; the verified owner readiness supplies the epoch."""
     from gateway.session_local import stage_local_session
     from gateway.session_policy import LocalSessionPolicy
-    from hermes_state_local import commit_local_session
+    from store_fixtures import commit_local_session
     peer=split_owner;t=peer.t
     monkeypatch.setattr(sys.modules.get('gateway.run'),'_resolve_gateway_model',
         lambda config:(_ for _ in ()).throw(AssertionError('Creation resolved a model')),raising=False)
@@ -1386,7 +1387,7 @@ def test_owner_followup_lost_admission_link_is_unconfirmed_without_native_or_mut
     close(t.c)
     replay=_owner_followup_admit(peer)
     assert replay['job_id']==first['job_id'] and replay['status']=='submission_unconfirmed' and replay['submit'] is False
-    from hermes_state_runtime import list_session_admissions
+    from store_fixtures import list_session_admissions
     assert list_session_admissions(t.c[3],session_id='native-stored',pending_only=False)==[]
     assert not t.backend.calls and not notices(t.c)
 

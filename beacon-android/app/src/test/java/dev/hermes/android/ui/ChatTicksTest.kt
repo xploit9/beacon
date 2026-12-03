@@ -253,11 +253,12 @@ class ChatTicksTest {
     }
 
     @Test fun theEmptyComposerNamesWhatSendWillDoWhileAReplyRuns() {
-        assertEquals("Change the reply…", busyComposerPlaceholder(hasFiles = false, busyAction = "steer"))
+        assertEquals("Steer the reply…", busyComposerPlaceholder(hasFiles = false, busyAction = "steer"))
         assertEquals("Queue a message…", busyComposerPlaceholder(hasFiles = false, busyAction = "queue"))
         // Files cannot be steered, so they are queued whatever the setting says.
         assertEquals("Queue a message…", busyComposerPlaceholder(hasFiles = true, busyAction = "steer"))
-        assertTrue("Change the reply…" in ChatStrings && "Queue a message…" in ChatStrings)
+        assertTrue("Steer the reply…" in ChatStrings && "Queue a message…" in ChatStrings)
+        assertFalse("Change the reply…" in ChatStrings)
         assertFalse("Correct the response..." in ChatStrings)
     }
 

@@ -20,8 +20,8 @@ spec.loader.exec_module(api)
 
 def _store(path, rows, titles=()):
     """A Hermes state.db with [(chat, admission, status)] admissions and [(chat, title)] sessions; foreign keys are off on this plain connection."""
-    from hermes_state import SessionDB
-    with closing(SessionDB(path)):
+    from store_fixtures import open_db
+    with closing(open_db(path)):
         pass
     with closing(sqlite3.connect(path)) as conn, conn:
         for chat, title in titles:
@@ -75,15 +75,27 @@ def test_a_lost_reply_is_listed_with_what_waits_behind_it(tmp_path):
 def test_the_read_never_writes_the_store_and_opens_it_read_only(tmp_path, monkeypatch):
     db = _store(tmp_path / 'state.db', [('chat-lost-alone', 'b1', 'unknown')])
     before = _digest(db), db.stat().st_mtime_ns
-    import hermes_state
+    from store_fixtures import storage_interface
     opened = []
-    real = hermes_state.SessionDB
+    if storage_interface():
+        import persistence_assembly
+        real = persistence_assembly.open_persistence_reader
 
-    def recording(path=None, read_only=False):
-        opened.append(read_only)
-        return real(path, read_only=read_only)
+        def recording(target, **kwargs):
+            assert target == db
+            opened.append(True)
+            return real(target, **kwargs)
 
-    monkeypatch.setattr(hermes_state, 'SessionDB', recording)
+        monkeypatch.setattr(persistence_assembly, 'open_persistence_reader', recording)
+    else:
+        import hermes_state
+        real = hermes_state.SessionDB
+
+        def recording(path=None, read_only=False):
+            opened.append(read_only)
+            return real(path, read_only=read_only)
+
+        monkeypatch.setattr(hermes_state, 'SessionDB', recording)
     assert _client(db).get('/mobile/lost-turns', params={'ids': 'chat-lost-alone'}).json()['lost']['chat-lost-alone']['waiting'] == 0
     assert opened == [True]
     assert (_digest(db), db.stat().st_mtime_ns) == before
@@ -117,10 +129,10 @@ def test_a_profile_without_a_store_holds_nothing_and_an_unreadable_one_says_so(t
 
 def test_a_bots_lost_reply_is_found_in_its_own_bot_chat(tmp_path):
     """Follow-up 4: a bot row has no chat id on the phone, so the route finds the bot's Bot Chat in the bot's own store the way Hermes does (its exact title)."""
-    main = _store(tmp_path / 'main.db', [])
-    bot_a = _store(tmp_path / 'bot-a.db', [('bot-a-chat', 'x1', 'unknown'), ('bot-a-chat', 'x2', 'queued'), ('bot-a-other', 'x3', 'unknown')],
+    main = _store(tmp_path / 'main' / 'state.db', [])
+    bot_a = _store(tmp_path / 'bot-a' / 'state.db', [('bot-a-chat', 'x1', 'unknown'), ('bot-a-chat', 'x2', 'queued'), ('bot-a-other', 'x3', 'unknown')],
                    titles=[('bot-a-chat', 'Bot Chat'), ('bot-a-other', 'Something else')])
-    bot_b = _store(tmp_path / 'bot-b.db', [('bot-b-chat', 'y1', 'started')], titles=[('bot-b-chat', 'Bot Chat')])
+    bot_b = _store(tmp_path / 'bot-b' / 'state.db', [('bot-b-chat', 'y1', 'started')], titles=[('bot-b-chat', 'Bot Chat')])
     stores = {'synthetic-profile': main, 'bot-a': bot_a, 'bot-b': bot_b}
     before = {name: _digest(path) for name, path in stores.items()}
     answer = _client(main, stores=stores).get('/mobile/lost-turns', params={'bots': 'bot-a,bot-b'})
@@ -131,8 +143,8 @@ def test_a_bots_lost_reply_is_found_in_its_own_bot_chat(tmp_path):
 
 
 def test_a_bot_the_phone_may_not_use_is_never_probed_and_costs_the_others_nothing(tmp_path):
-    main = _store(tmp_path / 'main.db', [])
-    bot_a = _store(tmp_path / 'bot-a.db', [('bot-a-chat', 'x1', 'unknown')], titles=[('bot-a-chat', 'Bot Chat')])
+    main = _store(tmp_path / 'main' / 'state.db', [])
+    bot_a = _store(tmp_path / 'bot-a' / 'state.db', [('bot-a-chat', 'x1', 'unknown')], titles=[('bot-a-chat', 'Bot Chat')])
     asked = []
     answer = _client(main, asked, stores={'synthetic-profile': main, 'bot-a': bot_a}).get('/mobile/lost-turns', params={'bots': 'bot-a,someone-elses-bot'})
     assert answer.status_code == 200

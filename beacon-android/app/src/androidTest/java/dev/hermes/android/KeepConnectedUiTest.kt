@@ -888,13 +888,13 @@ class KeepConnectedUiTest {
             assertTrue(fixture.notificationWaits.contains(25L))
             val answerInvite = app.push.ringingInvitation(answerSource, answerEvent.getString("event_id"))!!
             val answerEventId = answerEvent.getString("event_id")
+            // The ringing card opens the dialer (the product's own content intent), not Beacon: look that intent up, as the notification posts it.
             fun ringingCards() = manager.activeNotifications.filter { card ->
                 val inviteRoute = android.app.PendingIntent.getActivity(
                     app,
-                    "$answerSource:$answerEventId".hashCode(),
-                    android.content.Intent(app, BeaconActivity::class.java)
-                        .setData(android.net.Uri.parse("hermes://activity/${answerInvite.key}"))
-                        .addFlags(android.content.Intent.FLAG_ACTIVITY_CLEAR_TOP or android.content.Intent.FLAG_ACTIVITY_SINGLE_TOP)
+                    0,
+                    android.content.Intent(app, dev.hermes.android.voice.IncomingDialerActivity::class.java)
+                        .setData(android.net.Uri.parse("hermes://incoming/${answerInvite.key}/ring"))
                         .putExtra("push_source", answerSource)
                         .putExtra("push_event", answerEventId),
                     android.app.PendingIntent.FLAG_NO_CREATE or android.app.PendingIntent.FLAG_IMMUTABLE,

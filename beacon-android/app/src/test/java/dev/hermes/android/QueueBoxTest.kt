@@ -2,6 +2,13 @@ package dev.hermes.android
 
 import dev.hermes.android.core.QueuedMessage
 import dev.hermes.android.core.json
+import dev.hermes.android.data.unclaimedDeletedHistoryRetry
+import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.async
+import kotlinx.coroutines.channels.Channel
+import kotlinx.coroutines.test.advanceTimeBy
+import kotlinx.coroutines.test.runCurrent
+import kotlinx.coroutines.test.runTest
 import org.json.JSONObject
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -17,6 +24,57 @@ class QueueBoxTest {
         QueuedMessage("Hello $id", state = state, outcome = outcome, kind = kind, rowId = rowId, id = id, createdAt = createdAt)
     private fun inChat(items: List<QueuedMessage>, rows: List<Message> = history) = chatTimelineMessages(rows, items).map { it.id }
     private fun bubble(item: QueuedMessage) = "queued:${item.id}"
+
+    @Test fun deletedHistoryRetryRequiresAnUnclaimedRow() {
+        val staged = item("queued").copy(deletedRetryChat = "deleted", deletedRetryAdmission = "sign-in-a")
+        assertTrue(staged.unclaimedDeletedHistoryRetry())
+        listOf(staged.copy(state = "sending"), staged.copy(sentAt = 1L), staged.copy(afterRowId = "10"),
+            staged.copy(rowId = "11"), staged.copy(admissionId = "admitted"), staged.copy(admissionStatus = "queued"))
+            .forEach { assertFalse(it.unclaimedDeletedHistoryRetry()) }
+    }
+
+    @OptIn(ExperimentalCoroutinesApi::class)
+    @Test fun anEndAfterAnHourStillWakesTheOutboxAfterTwoQuietReads() = runTest {
+        val frames = Channel<Boolean>(Channel.CONFLATED)
+        var status = "working"
+        var looks = 0
+        val idle = async { awaitOutboxStream(frames, { true }) { looks++; status } }
+        runCurrent()
+        advanceTimeBy(60 * 60_000L + 1)
+        assertFalse(idle.isCompleted)
+        assertEquals(2, looks)
+
+        status = "idle"
+        frames.send(true)
+        assertTrue(idle.await())
+        assertEquals(3, looks)
+        frames.close()
+    }
+
+    @OptIn(ExperimentalCoroutinesApi::class)
+    @Test fun theSecondQuietReadFindsAnEndWhoseFrameWasMissed() = runTest {
+        val frames = Channel<Boolean>(Channel.CONFLATED)
+        var looks = 0
+        val idle = async { awaitOutboxStream(frames, { true }) { if (++looks == 1) "working" else "idle" } }
+        runCurrent()
+        advanceTimeBy(OUTBOX_QUIET_STREAM_MS + 1)
+        assertEquals(1, looks)
+        assertFalse(idle.isCompleted)
+        advanceTimeBy(4 * OUTBOX_QUIET_STREAM_MS)
+        assertTrue("a later bounded read recovers the missed end", idle.isCompleted)
+        assertTrue(idle.await())
+        assertEquals(2, looks)
+        frames.close()
+    }
+
+    @Test fun theTerminalReadGetsOneRetryWhenHermesStillReportsWorking() = runTest {
+        val frames = Channel<Boolean>(Channel.CONFLATED)
+        frames.send(true)
+        frames.close()
+        var looks = 0
+        assertTrue(awaitOutboxStream(frames, { true }) { if (++looks == 1) "working" else "idle" })
+        assertEquals(2, looks)
+    }
 
     @Test fun aQueuedMessageIsInTheBoxAndNotInTheChat() {
         val queued = item("queued")
@@ -168,8 +226,8 @@ class QueueBoxTest {
         // An open request or a call.
         for (blocked in listOf(notice(call = true), notice(approval = true), notice(question = true))) assertEquals("Finish the call or answer the request first.", blocked)
         // An earlier message the phone cannot confirm.
-        assertEquals("Tap your message to check it.", notice(uncertain = true))
-        assertEquals("Tap your message to check it.", notice(head = "unknown"))
+        assertEquals("Wait for your last message first.", notice(uncertain = true))
+        assertEquals("Wait for your last message first.", notice(head = "unknown"))
         // A reply is still running, or the earlier message is still with Hermes.
         assertEquals("Wait for the current reply first.", notice(replying = true))
         assertEquals("Wait for the current reply first.", notice(head = "accepted"))

@@ -27,6 +27,7 @@ import okhttp3.Response
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.ResponseBody.Companion.toResponseBody
 import org.json.JSONObject
+import org.json.JSONArray
 import org.junit.Assert.*
 import org.junit.Rule
 import org.junit.Test
@@ -163,12 +164,19 @@ class ReleaseReviewR11UiTest {
         val clipboard = app.getSystemService(ClipboardManager::class.java)
         val priorClip = clipboard.primaryClip
         try {
-            compose.runOnIdle { flow<ChatState>(vm, "_chat").value = vm.chat.value.copy(messages = listOf(Message("source-message", "user", source, sessionId = "chat-a"))) }
+            compose.runOnIdle {
+                val row = json("id" to "source-message", "role" to "user", "content" to source)
+                val state = vm.chat.value
+                state.raw.put("messages", JSONArray().put(row))
+                flow<ChatState>(vm, "_chat").value = state.copy(messages = listOf(Message.from(row, 0, "chat-a")))
+            }
             compose.setContent { NativeLocalization("en") { BeaconTheme { ChatScreen(vm) } } }
             compose.onNodeWithTag("message-bubble:source-message").performTouchInput { longClick() }
-            compose.onNodeWithTag("copy-source-action").performClick()
+            compose.onNodeWithTag("message-copy:source-message").performClick()
             compose.runOnIdle { assertEquals("Please describe this image.", clipboard.primaryClip?.getItemAt(0)?.text?.toString()) }
+            compose.waitUntil(5_000) { compose.onAllNodesWithTag("message-actions:source-message").fetchSemanticsNodes().isEmpty() }
             compose.onNodeWithTag("message-bubble:source-message").performTouchInput { longClick() }
+            compose.onNodeWithTag("message-actions-more:source-message").performClick()
             compose.onNodeWithText("Edit and branch").performClick()
             compose.waitUntil(10000) { vm.composer.value.text == source }
             assertEquals(source, vm.composer.value.text)

@@ -36,6 +36,7 @@ import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.toArgb
 import androidx.compose.ui.graphics.luminance
 import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.LocalFontFamilyResolver
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
@@ -237,6 +238,11 @@ internal fun showsParagraphText(node: Node, tags: FileTags): Boolean = tags != F
     Text(if(prefix > 0 && annotated.length >= prefix) annotated.subSequence(prefix,annotated.length) else annotated, inlineContent = inline, style = style.contentDirection(), modifier = Modifier.fillMaxWidth(),
         maxLines = maxLines, overflow = if (maxLines == Int.MAX_VALUE) TextOverflow.Clip else TextOverflow.Ellipsis, onTextLayout = { if (it.hasVisualOverflow) cut() })
 }
+private fun richCopyFailureText(error: Throwable): String {
+    android.util.Log.w("Beacon", "Copying rich content failed (${error.javaClass.simpleName})")
+    return "Couldn't copy all of it. Select part of the text and copy that."
+}
+
 /** [vm], when given, lets a copy say "Copied". */
 @Composable fun CodeBlock(language: String, source: String, vm: BeaconViewModel? = null) {
     var expanded by rememberSaveable(source.take(100), language) { mutableStateOf(false) }
@@ -264,7 +270,7 @@ internal fun showsParagraphText(node: Node, tags: FileTags): Boolean = tags != F
                 Text(language.ifBlank { uiText("Code") },Modifier.weight(1f),style=MaterialTheme.typography.labelMedium)
                 if(!showingTree && (wrap || sideScroll.maxValue in 1 until Int.MAX_VALUE)) IconButton(onClick={ wrap=!wrap }) { Icon(Icons.AutoMirrored.Rounded.WrapText,uiText(if(wrap) "No wrap" else "Wrap"),tint=if(wrap) accent else LocalContentColor.current) }
                 if(structured != null) IconButton(onClick={ treeChoice=!tree }) { Icon(if(tree) Icons.Rounded.Code else Icons.Rounded.AccountTree,uiText(if(tree) "Source" else "Tree")) }
-                IconButton(onClick={ runCatching { ensureClipboardFits(source); (context.getSystemService(android.content.Context.CLIPBOARD_SERVICE) as android.content.ClipboardManager).setPrimaryClip(android.content.ClipData.newPlainText("Code",source)) }.onSuccess { vm?.notice(copied) }.onFailure { copyError=it.message.orEmpty() } }) { Icon(Icons.Rounded.ContentCopy,uiText("Copy code")) }
+                IconButton(onClick={ runCatching { ensureClipboardFits(source); (context.getSystemService(android.content.Context.CLIPBOARD_SERVICE) as android.content.ClipboardManager).setPrimaryClip(android.content.ClipData.newPlainText("Code",source)) }.onSuccess { vm?.notice(copied) }.onFailure { copyError=richCopyFailureText(it) } }) { Icon(Icons.Rounded.ContentCopy,uiText("Copy code")) }
             }
             if(copyError.isNotBlank()) Text(uiText(copyError),Modifier.padding(horizontal=12.dp),color=MaterialTheme.colorScheme.error)
             if(showingTree) Column(Modifier.padding(12.dp)) { structured?.let { JsonTree(it) } }
@@ -293,6 +299,7 @@ internal fun Modifier.scrollEdgeFade(state: androidx.compose.foundation.ScrollSt
     val rowLabel=uiText("Row")
     val measurer=rememberTextMeasurer()
     val density=LocalDensity.current
+    val fonts=LocalFontFamilyResolver.current
     val cellStyle=MaterialTheme.typography.bodyMedium.copy(fontWeight=FontWeight.SemiBold)
     // Measured, so amounts and dates stay on one line at any font size; very long lines just take the widest column.
     val widths=remember(rows,cellStyle,density) { tableColumnWidths(rows) { line -> if(line.length>80) 1000 else with(density) { measurer.measure(line,cellStyle,softWrap=false,maxLines=1).size.width.toDp().value.toInt()+4 } } }
@@ -301,6 +308,7 @@ internal fun Modifier.scrollEdgeFade(state: androidx.compose.foundation.ScrollSt
     val order=remember(rows,column,descending) { tableRowOrder(rows,column,descending) }
     val sorted=remember(rows,order) { order.map(rows::get) }
     var visible by remember(rows) { mutableIntStateOf(24) }
+    val shown=remember(sorted,visible) { sorted.take(visible) }
     var copyError by remember(rows) { mutableStateOf("") }
     val horizontal=rememberScrollState()
     val scroller=rememberCoroutineScope()
@@ -312,14 +320,23 @@ internal fun Modifier.scrollEdgeFade(state: androidx.compose.foundation.ScrollSt
                 Text(uiText("More columns"), style=MaterialTheme.typography.labelLarge)
                 Icon(Icons.AutoMirrored.Rounded.KeyboardArrowRight, null, Modifier.size(18.dp))
             }
-            IconButton(onClick={ runCatching { (context.getSystemService(android.content.Context.CLIPBOARD_SERVICE) as android.content.ClipboardManager).setPrimaryClip(android.content.ClipData.newPlainText("Table",tableClipboard(sorted))) }.onSuccess { vm?.notice(copied) }.onFailure { copyError=it.message.orEmpty() } }) { Icon(Icons.Rounded.ContentCopy,uiText("Copy table")) }
+            IconButton(onClick={ runCatching { (context.getSystemService(android.content.Context.CLIPBOARD_SERVICE) as android.content.ClipboardManager).setPrimaryClip(android.content.ClipData.newPlainText("Table",tableClipboard(sorted))) }.onSuccess { vm?.notice(copied) }.onFailure { copyError=richCopyFailureText(it) } }) { Icon(Icons.Rounded.ContentCopy,uiText("Copy table")) }
         }
         if(copyError.isNotBlank()) Text(uiText(copyError),color=MaterialTheme.colorScheme.error)
         BoxWithConstraints {
-        // The border takes 1 dp each side; an unbounded parent leaves the measured widths as they are.
-        val fitted=remember(widths,maxWidth) { if(constraints.hasBoundedWidth) tableFitWidths(widths,maxWidth.value.toInt()-2) else widths }
+        val fitted = remember(widths, maxWidth, shown, cellStyle, density, fonts) {
+            if (!constraints.hasBoundedWidth) widths
+            else tableFitWidths(widths, maxWidth.value.toInt() - 2) { column, width ->
+                val textWidth = with(density) { width.dp.roundToPx() - 2 * 12.dp.roundToPx() }
+                shown.all { row ->
+                    val cell = row.getOrNull(column).orEmpty()
+                    ParagraphIntrinsics(cell, cellStyle, annotations = emptyList(), density = density, fontFamilyResolver = fonts)
+                        .minIntrinsicWidth <= textWidth
+                }
+            }
+        }
         Column(Modifier.scrollEdgeFade(horizontal).horizontalScroll(horizontal).border(1.dp,MaterialTheme.colorScheme.outlineVariant)) {
-            sorted.take(visible).forEachIndexed { index,row ->
+            shown.forEachIndexed { index,row ->
                 Row(Modifier.background(if(index==0) MaterialTheme.colorScheme.surfaceContainerHigh else Color.Transparent)) {
                     widths.indices.forEach { col ->
                         val cell=row.getOrNull(col).orEmpty()

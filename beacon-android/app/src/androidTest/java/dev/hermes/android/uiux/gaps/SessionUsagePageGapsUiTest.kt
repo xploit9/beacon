@@ -301,7 +301,8 @@ class SessionUsagePageGapsUiTest {
         show(vm)
         serve(vm, refused)
         compose.onNodeWithText("Synthetic refusal").assertIsDisplayed()
-        compose.onNodeWithTag("usage-hero").assertDoesNotExist()
+        // fix-ux P1-5: the chat and its model stay above the error, as while the figures load; no figures are invented.
+        compose.onNodeWithTag("usage-hero").assertIsDisplayed()
         compose.onNodeWithTag("usage-figures").assertDoesNotExist()
     }
 

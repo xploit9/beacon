@@ -45,6 +45,32 @@ class CatalogCopyTest {
     // ("Switched to" + a model name) keep theirs where the language reads "label: value".
     private val standalone = listOf("open", "show", "show conversations from")
 
+    @Test fun botAndScheduleReasonsAreTranslatedInEveryCatalog() {
+        val lines = listOf(
+            "This Bot Chat can't be opened right now.",
+            "Bot Chat isn't available right now.",
+            "Couldn't open this Bot Chat.",
+            "This action cannot be safely resolved in Beacon. Review the shared space in Hermes.",
+            "This approval choice is no longer available. Refresh the shared space.",
+            "The new name was not confirmed. Refresh before retrying.",
+            "Space deletion was not confirmed. Refresh before retrying.",
+            "The account changed. Refresh before resolving this action.",
+            "The run was interrupted.",
+            "The script timed out.",
+            "Check the script settings.",
+            "No reply came back.",
+            "Its tools were blocked.",
+        )
+        for (language in dev.hermes.android.ui.NativeLanguages.keys) {
+            val entries = catalog.getJSONObject(language)
+            for (line in lines) {
+                val value = entries.optString(normalized(line))
+                val valid = if (language == "en") value == line else value.isNotBlank() && normalized(value) != normalized(line)
+                assertTrue("$language is missing copy for \"$line\"", valid)
+            }
+        }
+    }
+
     @Test fun aStandaloneLabelNeverEndsInAColon() {
         assertTrue("The catalog has ${languages().size} languages, so the scan is broken.", languages().size >= 15)
         val wrong = languages().flatMap { language ->

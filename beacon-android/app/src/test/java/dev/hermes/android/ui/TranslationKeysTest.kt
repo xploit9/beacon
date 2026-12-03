@@ -156,6 +156,19 @@ class TranslationKeysTest {
         listOf("ja" to "ファイル", "ko" to "파일", "zh" to "文件", "zh-Hant" to "檔案").forEach { (language, value) -> assertTrue(language, writtenInTheRightScript(language, value)) }
     }
 
+    /** 1.2.9 menu strings were written through a non-UTF-8 pipe: every accented or non-Latin letter became '?' (ja "???????????", es "cambi?"). */
+    @Test fun noTranslationLostItsLettersToAnEncodingPipe() {
+        val mangled = Regex("""\?\?|�|\p{L}\?\p{L}""")
+        assertTrue(listOf("???????????", "Int?ntalo", "Odpov?? se", "�").all(mangled::containsMatchIn))
+        assertFalse(listOf("Sind Sie sicher?", "¿En gris? En", "このリンクを無効にしますか? 以前").any(mangled::containsMatchIn))
+        val catalog = JSONObject(File(app, "src/main/assets/native-locales.json").readText())
+        val hits = catalog.keys().asSequence().filter { it != "en" }.flatMap { language ->
+            val strings = catalog.getJSONObject(language)
+            strings.keys().asSequence().filter { mangled.containsMatchIn(strings.optString(it)) }.map { "$language \"$it\": ${strings.optString(it)}" }
+        }.toList()
+        assertTrue("These translations lost their letters to '?'; retranslate them with a UTF-8 file edit:\n" + hits.joinToString("\n"), hits.isEmpty())
+    }
+
     @Test fun everyLiteralPassedToUiTextIsTranslatedInEveryLanguage() {
         val found = literals()
         assertTrue("Found only ${found.size} uiText literals, so the scan is broken.", found.size > 100)

@@ -4,6 +4,8 @@ import dev.hermes.android.data.APP_CONNECTION_ERROR
 import dev.hermes.android.data.AuthContext
 import dev.hermes.android.data.BeaconClient
 import kotlinx.coroutines.*
+import kotlinx.coroutines.test.currentTime
+import kotlinx.coroutines.test.runTest
 import okhttp3.mockwebserver.MockResponse
 import okhttp3.mockwebserver.MockWebServer
 import okhttp3.mockwebserver.SocketPolicy
@@ -15,8 +17,7 @@ import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.TimeUnit
 
 /**
- * A call start that cannot reach Hermes says so within its reach budget (calls contract section 9: the line within 4 s of the tap),
- * through the real HTTP stack: a grant nobody answers, a connection that never opens, and Hermes' own answers, which pass through.
+ * The real HTTP stack distinguishes an unanswered grant, a connection failure and a refusal from Hermes.
  */
 class CallStartReachTest {
     private val server = MockWebServer()
@@ -33,19 +34,22 @@ class CallStartReachTest {
             }
         }.also { clients += it }
 
-    private suspend fun grant(client: BeaconClient, reported: MutableList<Throwable>, reachMs: Long = GRANT_REACH_MS): JSONObject =
-        reachHermes(reachMs, { reported += it }) { client.nativeRequest("/api/plugins/beacon/mobile/calls", "POST", JSONObject().put("profile", "default")) }
+    private suspend fun grant(client: BeaconClient, reported: MutableList<Throwable>): JSONObject =
+        reachCallGrant({ reported += it }) { written ->
+            client.nativeRequest("/api/plugins/beacon/mobile/calls", "POST", JSONObject().put("profile", "default"), onBodyWritten = written)
+        }
 
-    @Test(timeout = 20_000) fun aGrantNobodyAnswersSaysHermesCantBeReachedWithinTheBudget() = runBlocking {
+    @Test(timeout = 25_000) fun anUnansweredGrantReportsNoAnswerAtTheBudget() = runBlocking {
         server.enqueue(MockResponse().setSocketPolicy(SocketPolicy.NO_RESPONSE))
         server.start()
         val reported = CopyOnWriteArrayList<Throwable>()
+        val budget = callStartReachMs(callbackAnswer = false)
         val started = System.nanoTime()
         val error = runCatching { grant(client(), reported) }.exceptionOrNull()
         val elapsed = (System.nanoTime() - started) / 1_000_000
         assertTrue("$error", error is HermesUnreachable)
-        assertTrue("The reach line comes at the budget, not at the 15 s limit: $elapsed ms", elapsed in GRANT_REACH_MS..GRANT_REACH_MS + 900)
-        assertEquals(APP_CONNECTION_ERROR, grantFailureText(error!!))
+        assertTrue("The grant ends at its own budget: $elapsed ms", elapsed in budget..budget + 900)
+        assertEquals(CALL_HERMES_NO_ANSWER, grantFailureText(error!!))
         assertEquals(listOf(error), reported.toList())
         assertEquals("timeout", diagnosticErrorCode(error)); assertEquals("socket_timeout", voiceTransportCause(error))
         assertNotNull("The grant was sent", server.takeRequest(1, TimeUnit.SECONDS))
@@ -65,15 +69,42 @@ class CallStartReachTest {
     }
 
     @Test(timeout = 20_000) fun aSlowButAnsweringGrantIsNotCutShort() = runBlocking {
-        server.enqueue(MockResponse().setHeadersDelay(1_200, TimeUnit.MILLISECONDS).setBody("""{"call_id":"call-synthetic","conversation_id":"stored-synthetic"}"""))
+        server.enqueue(MockResponse().setHeadersDelay(4_500, TimeUnit.MILLISECONDS).setBody("""{"call_id":"call-synthetic","conversation_id":"stored-synthetic"}"""))
         server.start()
         val reported = CopyOnWriteArrayList<Throwable>()
         assertEquals("call-synthetic", grant(client(), reported).getString("call_id"))
         assertTrue(reported.isEmpty())
     }
 
-    // Hermes takes a callback's one-time invitation with its answer: an answer slower than the grant's 3 s is waited for, never given up.
-    @Test(timeout = 20_000) fun aCallbackAnswerSlowerThanTheGrantBudgetIsWaitedFor() = runBlocking {
+    @OptIn(ExperimentalCoroutinesApi::class)
+    @Test fun aGrantStuckBeforeWritingKeepsTheShortReachDeadline() = runTest {
+        val reported = mutableListOf<Throwable>()
+        val error = runCatching { reachCallGrant({ reported += it }) { awaitCancellation() } }.exceptionOrNull()!!
+        assertEquals(GRANT_REACH_MS, currentTime)
+        assertEquals(APP_CONNECTION_ERROR, grantFailureText(error))
+        assertEquals(listOf(error), reported)
+    }
+
+    @OptIn(ExperimentalCoroutinesApi::class)
+    @Test fun aSentGrantHasTimeToAnswerBeyondThePreviousDemoLimit() = runTest {
+        val reply = reachCallGrant({ fail("A sent grant can still answer") }) { written ->
+            written()
+            delay(13_000)
+            JSONObject().put("call_id", "call-synthetic")
+        }
+        assertEquals("call-synthetic", reply.getString("call_id"))
+        assertEquals(13_000L, currentTime)
+    }
+
+    @Test fun watchedCallRetainsOnlyItsOwnDeferredFailureForRetry() {
+        val failed = CallState(startedAt = 17L, failureReason = CALL_HERMES_NO_ANSWER)
+        assertEquals(CALL_HERMES_NO_ANSWER, failed.watchedCallFailure(17L))
+        assertEquals(CALL_SIGN_IN_AND_MIC, failed.copy(failureReason = "", error = CALL_SIGN_IN_AND_MIC).watchedCallFailure(17L))
+        assertEquals("", failed.watchedCallFailure(16L))
+        assertEquals("", failed.copy(active = true).watchedCallFailure(17L))
+    }
+
+    @Test(timeout = 20_000) fun aCallbackAnswerSlowerThanTheReachProbeIsWaitedFor() = runBlocking {
         server.enqueue(MockResponse().setHeadersDelay(3_500, TimeUnit.MILLISECONDS).setBody("""{"call_id":"call-synthetic","conversation_id":"stored-synthetic"}"""))
         server.start()
         val reported = CopyOnWriteArrayList<Throwable>()
@@ -82,7 +113,8 @@ class CallStartReachTest {
         }
         assertEquals("call-synthetic", answer.getString("call_id"))
         assertTrue(reported.isEmpty())
-        assertEquals("The grant keeps its 3 s budget", GRANT_REACH_MS, callStartReachMs(callbackAnswer = false))
+        assertEquals(CALLBACK_ANSWER_REACH_MS, callStartReachMs(callbackAnswer = true))
+        assertTrue(callStartReachMs(callbackAnswer = false) > GRANT_REACH_MS)
     }
 
     @Test(timeout = 20_000) fun hermesOwnAnswersKeepTheirOwnLines() = runBlocking {

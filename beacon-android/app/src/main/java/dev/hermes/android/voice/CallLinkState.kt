@@ -407,6 +407,9 @@ internal class CallLinkState(
         if (back == null) delay(wait) else withTimeoutOrNull(wait) { back.await() }
     }
 
+    /** tailnet-129: returns once the link is up, so a request asked while Hermes is out of reach is never sent into the silence (the probe finds the return). */
+    suspend fun whileLost() { while (true) (synchronized(this) { returned.takeIf { link == Link.LOST } } ?: return).await() }
+
     /** The first link state of an outage is spoken; the rest of that outage's link states only join the model's context (see [open]). */
     private fun outageState(result: JSONObject): JSONObject = result.apply { if (outageSpoken) put(QUIET_STATE, true) else outageSpoken = true }
 
@@ -415,6 +418,8 @@ internal class CallLinkState(
             .put("request_id", call.requestId).put("tool", call.name).put("elapsed_ms", (clock() - call.startedAt).coerceAtLeast(0))
             .put("ran_on_hermes", call.ran ?: JSONObject.NULL).put("retry_safe", call.retrySafe).put("will_update", true)
             .apply { detail?.let { put("detail", it) } }
+            // tailnet-129 (Root msg_2a40bebf7c23): a retry-safe request is kept and goes by itself once Hermes answers again ([request]).
+            .apply { if (status == "hermes_unreachable" && call.retrySafe) put("kept", true) }
 
     // Under the lock. Quiet progress goes at once and alone (SILENT: it never starts a turn). A spoken state waits its settle
     // (SPOKEN_STATE_SETTLE_MS, an approval APPROVAL_STATE_SETTLE_MS) and goes only if nothing newer came for that call meanwhile; an

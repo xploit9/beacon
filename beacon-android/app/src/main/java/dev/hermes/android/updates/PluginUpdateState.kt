@@ -43,7 +43,9 @@ internal enum class PluginStatus {
 }
 
 /** The "Beacon plugin" row of the update screen. [target] is the plugin version the latest release ships with. */
-internal data class PluginRow(val status: PluginStatus = PluginStatus.Hidden, val installed: String = "", val target: String = "") {
+internal data class PluginRow(val status: PluginStatus = PluginStatus.Hidden, val installed: String = "", val target: String = "",
+    /** [PluginStatus.Waiting] because Hermes runs a scheduled job (the plugin answered cron_running): the owner may force past it with Update now. */
+    val scheduledJob: Boolean = false) {
     /** The sentence behind the row's state, shown beside the version. */
     val text: String get() = when (status) {
         PluginStatus.Checking -> "Checking…"
@@ -54,7 +56,7 @@ internal data class PluginRow(val status: PluginStatus = PluginStatus.Hidden, va
         PluginStatus.Restart -> "Restart Hermes"
         PluginStatus.Busy -> "Hermes is busy. Try again later."
         PluginStatus.Failed -> "Beacon on Hermes didn't update"
-        PluginStatus.Waiting -> "Hermes is busy. It restarts when idle."
+        PluginStatus.Waiting -> if (scheduledJob) StepNote.ScheduledJob else "Hermes is busy. It restarts when idle."
         PluginStatus.DashboardRestart -> StepNote.DashboardManual
         PluginStatus.RestartFailed -> StepNote.GatewayFailed
         PluginStatus.DashboardFailed -> "Beacon is updated. The Hermes dashboard didn't restart."
@@ -141,8 +143,11 @@ internal data class RestartMemo(val pid: Int = 0, val at: Long = 0, val complete
     }
 }
 
-/** How a restart request ended. [Pending]: not confirmed yet, the next try polls it. [Waiting]: Hermes is working. [Call]: a call is running. */
-internal enum class RestartResult { Completed, Pending, Waiting, Call, Failed }
+/**
+ * How a restart request ended. [Pending]: not confirmed yet, the next try polls it. [Waiting]: Hermes is working. [Call]: a call is running.
+ * [CronRunning]: Hermes runs a scheduled job a restart would cut; it waits for the job unless the owner forces it.
+ */
+internal enum class RestartResult { Completed, Pending, Waiting, Call, Failed, CronRunning }
 
 /**
  * How a dashboard restart ended. [Unsupported]: this plugin has no such route (it predates it, or runs on a machine that cannot do it),
@@ -161,6 +166,8 @@ internal interface PluginEndpoint {
      * before it is waited on, and when it finishes. No forced restart fallback.
      */
     suspend fun restart(last: RestartMemo = RestartMemo(), remember: (RestartMemo) -> Unit = {}): RestartResult = RestartResult.Failed
+    /** The same restart, past a running scheduled job: the owner tapped Update now. */
+    suspend fun restartPastScheduledJob(last: RestartMemo = RestartMemo(), remember: (RestartMemo) -> Unit = {}): RestartResult = restart(last, remember)
     /**
      * Restarts the Hermes dashboard through the plugin's own helper and waits until the new dashboard answers. [onReconnecting] is told
      * true while the dashboard is down and false when it answers again.
@@ -168,12 +175,13 @@ internal interface PluginEndpoint {
     suspend fun restartDashboard(onReconnecting: (Boolean) -> Unit = {}): DashboardRestartResult = DashboardRestartResult.Unsupported
 }
 
-private suspend fun restartUpdatedPlugin(endpoint: PluginEndpoint, installed: String, target: String, memo: RestartMemo, remember: (RestartMemo) -> Unit, steps: StepTracker, pause: suspend (Long) -> Unit): PluginRow {
+private suspend fun restartUpdatedPlugin(endpoint: PluginEndpoint, installed: String, target: String, memo: RestartMemo, remember: (RestartMemo) -> Unit, steps: StepTracker, pause: suspend (Long) -> Unit, force: Boolean = false): PluginRow {
     fun row(status: PluginStatus, from: String = installed) = PluginRow(status, from, target)
     steps.active(UpdateStep.PluginGateway)
     return try {
-        when (endpoint.restart(memo, remember)) {
+        when (if (force) endpoint.restartPastScheduledJob(memo, remember) else endpoint.restart(memo, remember)) {
             RestartResult.Waiting -> { steps.hold(UpdateStep.PluginGateway, StepNote.Busy); row(PluginStatus.Waiting) }
+            RestartResult.CronRunning -> { steps.hold(UpdateStep.PluginGateway, StepNote.ScheduledJob); row(PluginStatus.Waiting).copy(scheduledJob = true) }
             RestartResult.Call -> { steps.fail(UpdateStep.PluginGateway, StepNote.Call); row(PluginStatus.Busy) }
             RestartResult.Pending -> { steps.fail(UpdateStep.PluginGateway, StepNote.GatewayFailed); row(PluginStatus.Restart) }
             RestartResult.Failed -> { steps.fail(UpdateStep.PluginGateway, StepNote.GatewayFailed); row(PluginStatus.RestartFailed) }
@@ -266,7 +274,8 @@ catch (error: Exception) {
  */
 internal suspend fun runPluginUpdate(
     endpoint: PluginEndpoint, target: String, restartOnly: Boolean = false,
-    memo: RestartMemo = RestartMemo(), remember: (RestartMemo) -> Unit = {}, steps: StepTracker = StepTracker(), pause: suspend (Long) -> Unit = { delay(it) },
+    memo: RestartMemo = RestartMemo(), remember: (RestartMemo) -> Unit = {}, steps: StepTracker = StepTracker(), forceRestart: Boolean = false,
+    pause: suspend (Long) -> Unit = { delay(it) },
 ): PluginRow {
     var before: PluginVersions? = null
     // A plugin that cannot read its own version still installs; the new one is read after the dashboard restarts.
@@ -286,7 +295,7 @@ internal suspend fun runPluginUpdate(
             // A gateway that says it already runs the installed version needs no restart even when an earlier one was left pending.
             if (kind == RestartKind.None && current?.gateway?.isNotBlank() == true) { steps.clear(); return PluginRow(PluginStatus.Updated, current.installed, target) }
             steps.plan(UpdateStep.PluginGateway, UpdateStep.PluginDashboard)
-            return restartUpdatedPlugin(endpoint, current?.installed.orEmpty(), target, memo, remember, steps, pause)
+            return restartUpdatedPlugin(endpoint, current?.installed.orEmpty(), target, memo, remember, steps, pause, forceRestart)
         }
         steps.plan(UpdateStep.PluginDownload, UpdateStep.PluginInstall, UpdateStep.PluginGateway, UpdateStep.PluginDashboard)
         // Hermes downloads the new plugin and puts it in place in this one request: it is the download until it answers.
@@ -313,7 +322,7 @@ internal suspend fun runPluginUpdate(
         val done = latest ?: run { steps.fail(UpdateStep.PluginInstall, StepNote.PluginFailed); return PluginRow(PluginStatus.Failed, before?.installed.orEmpty(), target) }
         if (!olderVersion(done.installed, target)) steps.done(UpdateStep.PluginInstall)
         if (response?.optBoolean("restart_required") == true || done.restartKind() == RestartKind.Gateway)
-            return restartUpdatedPlugin(endpoint, done.installed, target, RestartMemo(), remember, steps, pause)
+            return restartUpdatedPlugin(endpoint, done.installed, target, RestartMemo(), remember, steps, pause, forceRestart)
         steps.skip(UpdateStep.PluginGateway)
         if (olderVersion(done.installed, target)) { steps.fail(UpdateStep.PluginInstall, StepNote.PluginFailed); return PluginRow(PluginStatus.Failed, done.installed, target) }
         if (done.restartKind() == RestartKind.Dashboard) return restartDashboardStep(endpoint, done.installed, target, steps, pause)

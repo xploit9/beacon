@@ -83,7 +83,8 @@ class RepairTest {
     ) : RepairEndpoint {
         private val starts = startScript.toMutableList()
         override suspend fun dashboardStart(): Long? { calls += "start"; return if (starts.size > 1) starts.removeAt(0) else starts.firstOrNull() }
-        val calls = mutableListOf<String>()
+        // The controllers call from Dispatchers.Default while the test thread counts: a plain list threw ConcurrentModificationException.
+        val calls: MutableList<String> = java.util.concurrent.CopyOnWriteArrayList()
         private val script = versionScript.toMutableList()
         override suspend fun published(): PublishedCommit { calls += "published"; return publishedOf() }
         override suspend fun hub(): HubPlugin? { calls += "hub"; return hubOf() }

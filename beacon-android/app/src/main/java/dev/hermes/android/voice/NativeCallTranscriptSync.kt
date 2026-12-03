@@ -65,6 +65,7 @@ internal class NativeCallTranscriptSync(private val request:suspend (String,Stri
     private val path="/api/plugins/beacon/mobile/calls/$callId"
     private val pending=Channel<Pair<String,JSONObject>>(48)
     private val important=Channel<Pair<String,JSONObject>>(16)
+    private val networks=Channel<JSONObject>(48)
     private val partialTranscripts=linkedMapOf<String,JSONObject>()
     private val identitySuffix=Regex("[A-Za-z0-9_-]{1,160}")
     private val statuses=Channel<String>(Channel.CONFLATED)
@@ -81,6 +82,25 @@ internal class NativeCallTranscriptSync(private val request:suspend (String,Stri
             try { status(if((gap||statusFailed)&&value !in setOf("unavailable","failed")) "partial" else value) }
             catch(error:CancellationException) { throw error }
             catch(error:Throwable) { statusFailed=true }
+        }
+    }
+    // The transition to offline cannot be delivered when it happens. Keep the original event id through recovery.
+    // A separate worker leaves transcripts and approvals free to drain even when this diagnostic is refused.
+    private val networkWorker=background.launch {
+        for (body in networks) {
+            var backoff=1000L
+            while (isActive) {
+                val receipt=try { withTimeoutOrNull(4000) { request("$path/events","POST",body) } }
+                    catch (error:CancellationException) { throw error }
+                    catch (error:dev.hermes.android.data.ApiFailure) {
+                        if (error.status in 400..499 && error.status !in setOf(408,429)) break
+                        null
+                    }
+                    catch (_:Exception) { null }
+                if (receipt?.optBoolean("stored")==true) break
+                delay(backoff)
+                backoff=(2*backoff).coerceAtMost(4000L)
+            }
         }
     }
     // Independent text/event receipts may complete out of order.
@@ -148,6 +168,10 @@ internal class NativeCallTranscriptSync(private val request:suspend (String,Stri
             }
             partialTranscripts.remove(key)
         }
+        if (copy.optString("type")=="media_diagnostic" && copy.optString("stage")==NETWORK_SAMPLE_STAGE) {
+            networks.trySend(JSONObject().put("events",JSONArray().put(copy)))
+            return
+        }
         val queue=if(copy.optString("type")=="media_diagnostic") pending else important
         val accepted=queue.trySend("events" to JSONObject().put("events",JSONArray().put(copy))).isSuccess
         // A failed speech render or a failed call start must reach Hermes before the call is released: finish() waits for them.
@@ -163,17 +187,19 @@ internal class NativeCallTranscriptSync(private val request:suspend (String,Stri
                     if(!important.trySend("events" to JSONObject().put("events",JSONArray().put(copy))).isSuccess) { gap=true;report("partial") }
                 }
                 partialTranscripts.clear()
-                pending.close();important.close();true
+                pending.close();important.close();networks.close();true
             }
         }
         if(!first) return finalized.await()
         try {
             val drainStarted=System.nanoTime()
             if(withTimeoutOrNull(15000) { workers.first().join();true }!=true) { gap=true;workers.first().cancel() }
-            if(speechFailurePending) {
-                val remaining=(15000L-(System.nanoTime()-drainStarted)/1_000_000).coerceAtLeast(0)
-                withTimeoutOrNull(remaining) { workers.drop(1).joinAll() }
+            val remaining=(15000L-(System.nanoTime()-drainStarted)/1_000_000).coerceAtLeast(0)
+            withTimeoutOrNull(remaining) {
+                networkWorker.join()
+                if(speechFailurePending) workers.drop(1).joinAll()
             }
+            networkWorker.cancel()
             workers.drop(1).forEach { it.cancel() }
             val receipt=requestReceipt("finalize",JSONObject().put("incomplete",gap).put("failed",failed),15000)
             val state=receipt?.optString("transcript_status","finalizing")?:"unavailable"

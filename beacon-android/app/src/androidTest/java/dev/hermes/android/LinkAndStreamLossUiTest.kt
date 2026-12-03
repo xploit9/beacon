@@ -101,12 +101,16 @@ class LinkAndStreamLossUiTest {
     @Test(timeout = 150_000) fun aSendTheLinkCannotCarryWaitsInTheBoxAndGoesByItselfOnceUnderItsOwnSubmissionId() = withFixture(canonical = true) { vm, fixture ->
         compose.waitUntil(15_000) { vm.preferences.value.busySendLoaded }
         fixture.holdReady.set(Int.MAX_VALUE)
+        // steer-129 part 7: a real drop also ends the sockets already open, as OkHttp reports it (Part 5 keeps the open chat's own).
+        fixture.dropOpenSockets()
         compose.runOnIdle { vm.composer(TextFieldValue("Synthetic link check, held once")); vm.send() }
         compose.waitUntil(45_000) { vm.chat.value.queued.singleOrNull()?.waitingForConnection() == true }
         val waiting = vm.chat.value.queued.single()
+        Thread.sleep(1_000); compose.waitForIdle()
         fixture.holdReady.set(0)
         assertEquals("Never back in the composer", "", composerText(vm))
-        compose.waitUntil(5_000) { vm.ui.value.notice == OFFLINE_SEND_NOTICE }
+        // fixrev-queue2 (UX-REVIEW-FINAL-129 P1-4): its own row says Offline; "Not sent yet" is not said a second time for the open chat.
+        assertNotEquals(OFFLINE_SEND_NOTICE, vm.ui.value.notice)
         assertEquals("Nothing reached Hermes", 0, prompts(fixture))
         compose.waitForIdle()
         compose.onNodeWithTag("queue-text:${waiting.id}").assertExists()
@@ -124,10 +128,14 @@ class LinkAndStreamLossUiTest {
     @Test(timeout = 150_000) fun theNotSentYetNoticeGoesOnceTheWaitingMessageIsTaken() = withFixture(canonical = true) { vm, fixture ->
         compose.waitUntil(15_000) { vm.preferences.value.busySendLoaded }
         fixture.holdReady.set(Int.MAX_VALUE)
+        // steer-129 part 7: a real drop also ends the sockets already open, as OkHttp reports it (Part 5 keeps the open chat's own).
+        fixture.dropOpenSockets()
         compose.runOnIdle { vm.composer(TextFieldValue("Synthetic link check, notice")); vm.send() }
         compose.waitUntil(45_000) { vm.chat.value.queued.singleOrNull()?.waitingForConnection() == true }
         val waiting = vm.chat.value.queued.single()
-        compose.waitUntil(5_000) { vm.ui.value.notice == OFFLINE_SEND_NOTICE }
+        Thread.sleep(1_000); compose.waitForIdle()
+        // fixrev-queue2 (P1-4): kept back while its own row says Offline; nothing else waits, so it is never said and nothing is left to end.
+        assertNotEquals(OFFLINE_SEND_NOTICE, vm.ui.value.notice)
         fixture.holdReady.set(0)
         compose.waitUntil(45_000) { prompts(fixture) == 1 }
         compose.waitUntil(15_000) { vm.chat.value.queued.none { it.id == waiting.id && it.waitingForConnection() } }
@@ -155,9 +163,17 @@ class LinkAndStreamLossUiTest {
                 app.cache.write(owner, dev.hermes.android.OFFLINE_OUTBOX_KIND, org.json.JSONArray(listOf("chat-b")).toString(), true)
             }
             fixture.holdReady.set(Int.MAX_VALUE)
+            // Since steer part 5 (6418f91c) the open chat keeps its own ready socket, so the send goes through it and never meets the link that
+            // holds every new socket: the open chat's connection has to go for this send to wait, as QueueDepartureUiTest does.
+            compose.runOnIdle { vm.client?.closeNative() }
+            // Real Hermes saves the queued message's own row when its turn starts, so the phone learns it was taken and the chat's outbox entry goes.
+            // Without it the row stays queued in the fixture and chat-b never leaves the outbox, however the product behaves.
+            fixture.persistCanonicalUserRows = true
             compose.runOnIdle { vm.composer(TextFieldValue("Synthetic open chat words")); vm.send() }
             compose.waitUntil(45_000) { vm.chat.value.queued.singleOrNull()?.waitingForConnection() == true }
-            compose.waitUntil(5_000) { vm.ui.value.notice == OFFLINE_SEND_NOTICE }
+            Thread.sleep(1_000); compose.waitForIdle()
+            // fixrev-queue2 (P1-4): the open chat's own row says Offline, so the line waits; once that message goes and only the other chat's waits, it is said.
+            assertNotEquals(OFFLINE_SEND_NOTICE, vm.ui.value.notice)
             // The other chat's message goes last: Hermes holds its answer until the open chat's message is in.
             fixture.holdPromptOf = "chat-b"
             fixture.holdReady.set(0)
@@ -192,10 +208,17 @@ class LinkAndStreamLossUiTest {
     @Test(timeout = 200_000) fun theNotSentYetNoticeBelongsToItsProfile() = withFixture(canonical = true) { vm, fixture ->
         compose.waitUntil(15_000) { vm.preferences.value.busySendLoaded }
         fixture.holdReady.set(Int.MAX_VALUE)
+        // steer-129 part 7: a real drop also ends the sockets already open, as OkHttp reports it (Part 5 keeps the open chat's own).
+        fixture.dropOpenSockets()
         compose.runOnIdle { vm.composer(TextFieldValue("Synthetic words of the first profile")); vm.send() }
         compose.waitUntil(45_000) { vm.chat.value.queued.singleOrNull()?.waitingForConnection() == true }
         val waiting = vm.chat.value.queued.single()
-        compose.waitUntil(5_000) { vm.ui.value.notice == OFFLINE_SEND_NOTICE }
+        Thread.sleep(1_000); compose.waitForIdle()
+        // fixrev-queue2 (UX-REVIEW-FINAL-129 P1-4): its own row says Offline, so the line is kept back; with another chat open it is said.
+        assertNotEquals(OFFLINE_SEND_NOTICE, vm.ui.value.notice)
+        compose.runOnIdle { vm.selectSession("chat-b") }
+        compose.waitUntil(15_000) { vm.chat.value.sessionId == "chat-b" }
+        compose.waitUntil(10_000) { vm.ui.value.notice == OFFLINE_SEND_NOTICE }
         compose.runOnIdle { vm.switchProfile("coder") }
         compose.waitUntil(30_000) { vm.ui.value.profile == "coder" && vm.client?.scope?.profile == "coder" }
         runCatching { compose.waitUntil(10_000) { vm.ui.value.notice != OFFLINE_SEND_NOTICE } }
@@ -214,9 +237,17 @@ class LinkAndStreamLossUiTest {
         try {
             compose.waitUntil(15_000) { vm.preferences.value.busySendLoaded }
             fixture.holdReady.set(Int.MAX_VALUE)
+            // steer-129 part 7: a real drop also ends the sockets already open, as OkHttp reports it (Part 5 keeps the open chat's own).
+            fixture.dropOpenSockets()
             compose.runOnIdle { vm.composer(TextFieldValue("Synthetic words of the first account")); vm.send() }
             compose.waitUntil(45_000) { vm.chat.value.queued.singleOrNull()?.waitingForConnection() == true }
-            compose.waitUntil(5_000) { vm.ui.value.notice == OFFLINE_SEND_NOTICE }
+            // The send's failure path says (or keeps back) the notice just after its row reads Offline; leaving before that would skip it.
+            Thread.sleep(1_000); compose.waitForIdle()
+            // fixrev-queue2 (UX-REVIEW-FINAL-129 P1-4): its own row says Offline, so the line is kept back; with another chat open it is said.
+            assertNotEquals(OFFLINE_SEND_NOTICE, vm.ui.value.notice)
+            compose.runOnIdle { vm.selectSession("chat-b") }
+            compose.waitUntil(15_000) { vm.chat.value.sessionId == "chat-b" }
+            compose.waitUntil(10_000) { vm.ui.value.notice == OFFLINE_SEND_NOTICE }
             // The same account connects again; Hermes is still down, so its message still waits.
             val first = vm.client
             compose.runOnIdle { vm.connect(fixture.scope.origin) }
@@ -240,6 +271,8 @@ class LinkAndStreamLossUiTest {
     @Test(timeout = 240_000) fun aSendTheLinkNeverCarriesIsNotSentWithItsSendAfterThreeTriesAndNothingMore() = withFixture(canonical = true) { vm, fixture ->
         compose.waitUntil(15_000) { vm.preferences.value.busySendLoaded }
         fixture.holdReady.set(Int.MAX_VALUE)
+        // steer-129 part 7: a real drop also ends the sockets already open, as OkHttp reports it (Part 5 keeps the open chat's own).
+        fixture.dropOpenSockets()
         compose.runOnIdle { vm.composer(TextFieldValue("Synthetic link check, never carried")); vm.send() }
         compose.waitUntil(45_000) { vm.chat.value.queued.singleOrNull()?.waitingForConnection() == true }
         val item = vm.chat.value.queued.single()
@@ -262,6 +295,8 @@ class LinkAndStreamLossUiTest {
     @Test(timeout = 180_000) fun aMessageSentWhileAnotherWaitsInTheBoxGoesAfterIt() = withFixture(canonical = true) { vm, fixture ->
         compose.waitUntil(15_000) { vm.preferences.value.busySendLoaded }
         fixture.holdReady.set(Int.MAX_VALUE)
+        // steer-129 part 7: a real drop also ends the sockets already open, as OkHttp reports it (Part 5 keeps the open chat's own).
+        fixture.dropOpenSockets()
         compose.runOnIdle { vm.composer(TextFieldValue("Synthetic first in line")); vm.send() }
         compose.waitUntil(45_000) { vm.chat.value.queued.singleOrNull()?.waitingForConnection() == true }
         compose.runOnIdle { vm.composer(TextFieldValue("Synthetic second in line")); vm.send() }
@@ -294,6 +329,40 @@ class LinkAndStreamLossUiTest {
         compose.waitUntil(30_000) { vm.chat.value.streamId.isBlank() && vm.chat.value.messages.any { it.text == "Completed answer" } }
         assertEquals(1, vm.chat.value.messages.count { it.text == "Completed answer" })
         assertNotEquals("Reconnecting…", vm.chat.value.status)
+    }
+
+    private fun networkCallback(vm: BeaconViewModel) =
+        BeaconViewModel::class.java.getDeclaredField("networkCallback").apply { isAccessible = true }.get(vm) as android.net.ConnectivityManager.NetworkCallback
+
+    /**
+     * steer-129 part 7 (Root msg_a67a61dde6d3, C22): the open chat's own socket goes silent unseen and Android then says the network went. The
+     * next Send checks that socket first, so nothing is sent into it: the message waits in the box, never in doubt.
+     */
+    @Test(timeout = 150_000) fun aSendAfterTheNetworkWentNeverGoesIntoTheSocketThatFellSilent() = withFixture(canonical = true) { vm, fixture ->
+        compose.waitUntil(15_000) { vm.preferences.value.busySendLoaded }
+        // The chat's own socket has just heard Hermes, so only the network's word can make the Send check it.
+        runBlocking { requireNotNull(vm.client).nativeSession("chat-a") }
+        fixture.silenceOpenSockets(); fixture.holdReady.set(Int.MAX_VALUE)
+        val network = requireNotNull(app.getSystemService(android.net.ConnectivityManager::class.java).activeNetwork)
+        compose.runOnIdle { networkCallback(vm).onLost(network); vm.composer(TextFieldValue("Synthetic words after the network went")); vm.send() }
+        runCatching { compose.waitUntil(45_000) { prompts(fixture) > 0 || vm.chat.value.queued.singleOrNull()?.waitingForConnection() == true } }
+        assertEquals("nothing went into the silent socket", 0, prompts(fixture))
+        assertTrue("the message waits in the box", vm.chat.value.queued.singleOrNull()?.waitingForConnection() == true)
+    }
+
+    /**
+     * steer-129 part 7 (Root msg_a67a61dde6d3, C22): the open chat's own socket goes silent unseen and nothing on the phone notices (Hermes' host
+     * left its network). A Send after it has heard nothing for longer than the check checks it first: nothing is sent into it, the message waits.
+     */
+    @Test(timeout = 150_000) fun aSendOnASocketSilentLongerThanTheCheckNeverGoesIntoIt() = withFixture(canonical = true) { vm, fixture ->
+        compose.waitUntil(15_000) { vm.preferences.value.busySendLoaded }
+        runBlocking { requireNotNull(vm.client).nativeSession("chat-a") }
+        fixture.silenceOpenSockets(); fixture.holdReady.set(Int.MAX_VALUE)
+        Thread.sleep(6_000) // longer than NATIVE_TURN_CHECK_IDLE_MS (5 s); a literal, so the same test runs on the base for its red
+        compose.runOnIdle { vm.composer(TextFieldValue("Synthetic words after a quiet while")); vm.send() }
+        runCatching { compose.waitUntil(45_000) { prompts(fixture) > 0 || vm.chat.value.queued.singleOrNull()?.waitingForConnection() == true } }
+        assertEquals("nothing went into the silent socket", 0, prompts(fixture))
+        assertTrue("the message waits in the box", vm.chat.value.queued.singleOrNull()?.waitingForConnection() == true)
     }
 
     @Test(timeout = 120_000) fun aReplyWhoseSocketHermesClosesIsFollowedAgainAndEnds() = withFixture(canonical = false) { vm, fixture ->

@@ -20,8 +20,10 @@ def native_home(tmp_path, monkeypatch):
     (tmp_path / 'config.yaml').write_text('skills:\n  disabled: [mail]\n', encoding='utf-8')
     from tools import skills_tool, skill_manager_tool
     for module in (skills_tool, skill_manager_tool):
-        monkeypatch.setattr(module, 'HERMES_HOME', tmp_path)
-        monkeypatch.setattr(module, 'SKILLS_DIR', tmp_path / 'skills')
+        if hasattr(module, 'HERMES_HOME'):
+            monkeypatch.setattr(module, 'HERMES_HOME', tmp_path)
+        if hasattr(module, 'SKILLS_DIR'):
+            monkeypatch.setattr(module, 'SKILLS_DIR', tmp_path / 'skills')
     yield tmp_path
 
 

@@ -5,14 +5,16 @@ keyword or return shape on a Hermes object is not seen here. The plugin tests th
 """
 import ast
 import importlib.util
+import logging
 import sys
+import threading
 from functools import lru_cache
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent
 _IMPORT_ERRORS = {'ImportError', 'ModuleNotFoundError'}
 # Third-party packages the plugin works without (they are only imported inside a fallback).
-OPTIONAL_PACKAGES = {'firebase_admin'}
+OPTIONAL_PACKAGES = {'firebase_admin', 'jsonschema'}
 
 
 def _caught(handler):
@@ -96,11 +98,7 @@ def _scan(body, aliases, path, found, optional=False):
 
 
 def needs(root=ROOT):
-    found = []
-    for source in sorted(root.rglob('*.py')):
-        if 'tests' not in source.relative_to(root).parts:
-            _scan(ast.parse(source.read_text(encoding='utf-8-sig')).body, {}, source.relative_to(root).as_posix(), found)
-    return found
+    return requirements_and_hooks(root, registrations=False)[0]
 
 
 class Source:
@@ -199,7 +197,250 @@ class Source:
         return target is None or self.has(target, attribute) or optional
 
 
-# The one Hermes module the plugin reaches by a private spelling because Hermes has no public route for the job (cron.manage cannot create a
+# Private names the upstream validator still reports. Keep exact names so CI flags new dependencies.
+PRIVATE_HERMES = {
+    # shortcut: the isolated plugin host has no native dashboard routes, remove these imports when Hermes forwards the file preview and action status there.
+    'Isolated dashboard routes': (
+        'hermes_cli.web_routers.files.fs_read_text', 'hermes_cli.web_routers.actions.get_action_status',
+    ),
+    # shortcut: keep native profile binding and distribution metadata, upgrade when the profile API exposes effective config scope and file ownership.
+    'Profiles and runtime scope': (
+        'hermes_cli.profile_distribution.read_manifest', 'hermes_cli.profiles',
+        'hermes_cli.profiles.profile_matches_home', 'hermes_cli.web_server_profiles._config_profile_scope',
+        'hermes_cli.web_server_profiles._profile_scope', 'hermes_cli.web_server_profiles._resolve_profile_dir',
+    ),
+    # shortcut: keep exact owner and admission bindings, upgrade when the session API exposes scoped receipts and execution identity.
+    'Gateway session ownership and admission': (
+        'gateway.owner_identity.principal_subject', 'gateway.session.SessionEntry', 'gateway.session.SessionSource',
+        'gateway.session_authorities.authority_for_home', 'gateway.session_authority.SessionAuthority',
+        'gateway.session_cli_turn.admit_cli_turn', 'gateway.session_contract.SessionRef',
+        'gateway.session_display.admit_display', 'gateway.session_finite.admit_finite',
+        'gateway.session_identity.authenticated_subject', 'gateway.session_identity.parse_authenticated_subject',
+        'gateway.session_ingress.executing_admission', 'gateway.session_ingress.viewer_turn',
+        'gateway.session_managed_worker.managed_policy', 'gateway.session_operator.check_local_input',
+        'gateway.session_operator.is_viewer_input', 'gateway.session_results.admission_result',
+        'gateway.session_surface.admit_surface',
+    ),
+    # shortcut: keep the installed SessionDB receipt and epoch read context, remove when the public persistence reader is the minimum supported Hermes.
+    'Legacy store read transactions': (
+        'checked._read_ctx', 'db._read_ctx',
+    ),
+    # shortcut: keep native background snapshots and replay, upgrade when gateway RPC offers an owner-scoped nonattaching read.
+    'Gateway live state, RPC bridge and replay': (
+        'tui_gateway.event_replay', 'tui_gateway.server', 'tui_gateway.server_requests',
+        'tui_gateway.session_history._history_to_messages',
+    ),
+    # shortcut: keep gateway proof, socket policy and transport limits, upgrade when relay discovery exposes bound credentials and peer limits.
+    'Relay capabilities and handshake': (
+        'hermes_cli.dashboard_auth.ws_tickets.mint_ticket', 'hermes_cli.gateway_client.GatewayClient',
+        'hermes_cli.gateway_client.GatewayClientError', 'hermes_cli.gateway_client.GatewayRPCError',
+        'hermes_cli.gateway_client.NOT_SENT', 'hermes_cli.gateway_client._session_ticket',
+        'hermes_cli.gateway_client.gateway_ws_target', 'hermes_cli.gateway_runtime.discover_gateway_endpoint',
+        'hermes_cli.web_server_boundary._DESKTOP_ATTACHMENT_WS_MAX_BYTES',
+        'hermes_cli.web_server_boundary.ws_client_reason', 'hermes_cli.web_server_boundary.ws_host_origin_reason',
+        'tui_gateway.prompt_attachments._ATTACHMENT_MAX_BYTES',
+        'tui_gateway.prompt_attachments._ATTACH_BYTES_MAX_BYTES',
+    ),
+    # shortcut: keep native consent, origin and local auth, upgrade when dashboard plugins can inspect their listener and admission policy.
+    'Dashboard auth and plugin admission': (
+        'hermes_cli.dashboard_auth.prefix.resolve_public_url', 'hermes_cli.web_server._get_dashboard_plugins',
+        'hermes_cli.web_server._has_valid_session_token', 'hermes_cli.web_server_dashboard._plugin_consent_withheld',
+        'hermes_cli.web_server_plugin_profiles.in_process_router_refused',
+    ),
+    # shortcut: keep native script jobs and notes in requestless hooks, upgrade when cron.plugin_api supports script jobs, mutations and notes.
+    'Cron scripts, job control and per-job notes': (
+        'cron.notepad.delete_note', 'cron.notepad.get_note', 'cron.notepad.set_note',
+        'hermes_cli.web_models.CronJobCreate', 'hermes_cli.web_server_cron._call_cron_for_profile',
+        'hermes_cli.web_server_cron._create_cron_job_sync', 'hermes_cli.web_server_cron._cron_profile_home',
+        'hermes_cli.web_server_cron._mutate_cron_for_profile',
+    ),
+    # shortcut: keep the profile-aware wall clock, upgrade when the public time API exposes routed profile timezone and wall time.
+    'Cron wall clock and timezone': (
+        'hermes_time',
+    ),
+    # shortcut: keep restart work checks, update locks and plugin activation, upgrade when native management APIs publish those operations.
+    'Gateway restart, update and plugin administration': (
+        'gateway.control_socket.query_gateway_control', 'hermes_cli.plugins_cmd',
+        'hermes_cli.update_lock.update_in_progress', 'hermes_cli.web_server',
+        'hermes_cli.web_server_gateway._restart_gateway_after', 'pm.filesystem.lock_path',
+    ),
+    # shortcut: keep exact profile and auxiliary task routing, upgrade when the plugin LLM API exposes the same configured task and strict no-failover route.
+    'Profile model routing and auxiliary inference': (
+        'agent.auxiliary_client', 'agent.auxiliary_client.call_llm',
+        'agent.auxiliary_client.extract_content_or_reasoning', 'agent.image_routing.decide_image_input_mode',
+        'hermes_cli.runtime_provider.resolve_runtime_provider',
+    ),
+    # shortcut: keep managed-path and protected-file checks for revision-safe writes, upgrade when the native file API exposes a nonmutating write preflight.
+    'File editor path policy': (
+        'hermes_cli.web_routers.files._fs_path', 'hermes_cli.web_routers.files._is_sensitive_path',
+        'hermes_cli.web_server_files._resolve_managed_path',
+    ),
+    # shortcut: keep native unlock, origin fencing and consent, upgrade when the public vault API offers verified origin-bound actions.
+    'Vault, browser binding and consent': (
+        'agent.redact.register_vault_redaction_value', 'agent.vault_backends.UnlockRequired',
+        'agent.vault_backends.backend_for_handle', 'agent.vault_backends.enabled_backends',
+        'agent.vault_backends.unlock.can_prompt_here', 'agent.vault_backends.unlock.get_code_prompt_callback',
+        'agent.vault_backends.unlock.get_save_login_prompt_callback', 'agent.vault_store.VaultError',
+        'agent.vault_store.VaultStore', 'agent.vault_store.get_vault_store', 'agent.vault_store.normalize_origin',
+        'agent.vault_store.totp_now', 'tools.approval_prompt.request_elicitation_consent',
+        'tools.browser_vault_context.plugin_errors_as_refusal', 'tools.browser_vault_context.saved_origins',
+        'tools.browser_vault_tool._check_vault_available', 'tools.browser_vault_tool._confirm_payment_fill',
+        'tools.browser_vault_tool._current_page_origin', 'tools.browser_vault_tool._fenced_page_op',
+        'tools.browser_vault_tool._fill_bound_page', 'tools.browser_vault_tool._focus_bound_origin',
+        'tools.browser_vault_tool.browser_vault_unlock',
+    ),
+    # shortcut: keep the native stamped fill's page pin and cleanup, upgrade when the vault exports an origin-bound fill for unbound cards.
+    'Vault stamped page binding': (
+        'tools.browser_vault_tool._current_page_check', 'tools.browser_vault_tool._pinned_page_session',
+        'tools.browser_vault_tool._stamps_removed',
+    ),
+    # shortcut: keep turn-scoped consent queues and cancellation, upgrade when the approval APIs expose the pending dialogue and its execution scope.
+    'Approval, clarification and cancellation': (
+        'gateway.session_context', 'tools.approval', 'tools.approval.list_gateway_approvals', 'tools.approval_context',
+        'tools.approval_context._approval_turn_id', 'tools.approval_context._get_approval_timeout',
+        'tools.approval_context._normalize_approval_mode', 'tools.approval_smart._smart_verdict',
+        'tools.clarify_gateway.get_clarify_timeout', 'tools.context.is_interrupted',
+        'tools.interrupt.is_interrupted',
+    ),
+    # shortcut: keep scoped MCP live cache and trust checks, upgrade when the connector API exposes the same runtime and repair operations.
+    'MCP discovery, trust and live registration': (
+        'tools.mcp_schema_cache._cache_path', 'tools.mcp_schema_cache.config_fingerprint', 'tools.mcp_tool',
+        'tools.mcp_tool_common.mcp_server_enabled', 'tools.mcp_tool_config._load_mcp_config',
+        'tools.mcp_tool_discovery._ensure_lazy_server_connected', 'tools.mcp_tool_discovery._forget_lazy_server',
+        'tools.mcp_tool_discovery.discover_mcp_tools', 'tools.mcp_tool_handlers._format_trust_gate_arguments',
+        'tools.mcp_tool_handlers._tool_is_read_only', 'tools.mcp_tool_loop._ensure_mcp_loop',
+        'tools.mcp_tool_registration._make_tool_filter', 'tools.mcp_tool_registration._normalize_server_trust',
+        'tools.mcp_tool_registration._register_from_cache_sync', 'tools.mcp_tool_registration._same_server_route',
+        'tools.mcp_tool_schema.mcp_prefixed_tool_name', 'tools.mcp_tool_scope._resolve_server_key',
+        'tools.mcp.client', 'tools.mcp.common.mcp_server_enabled', 'tools.mcp.config._load_mcp_config',
+        'tools.mcp.discovery._ensure_lazy_server_connected', 'tools.mcp.discovery._forget_lazy_server',
+        'tools.mcp.discovery.discover_mcp_tools', 'tools.mcp.handlers._format_trust_gate_arguments',
+        'tools.mcp.handlers._tool_is_read_only', 'tools.mcp.loop._ensure_mcp_loop',
+        'tools.mcp.registration._make_tool_filter', 'tools.mcp.registration._normalize_server_trust',
+        'tools.mcp.registration._register_from_cache_sync', 'tools.mcp.registration._same_server_route',
+        'tools.mcp.schema.mcp_prefixed_tool_name', 'tools.mcp.schema_cache._cache_path',
+        'tools.mcp.schema_cache.config_fingerprint', 'tools.mcp.scope._resolve_server_key',
+        'tools.tool_search.is_connector_name', 'tools.tool_search.normalize_tool_call_entries',
+    ),
+    # shortcut: keep profile toolset selection and native tool dispatch, upgrade when the registry API resolves scope and applies the same gates.
+    'Effective toolset catalogue and dispatch': (
+        'agent.skill_utils.parse_config_string_list', 'hermes_cli.tools_config._get_platform_tools',
+        'model_tools.get_tool_definitions', 'model_tools.handle_function_call', 'tools.web_tools.web_search_tool',
+    ),
+    # shortcut: keep hidden skill readiness and revision locking, upgrade when the skill API supplies both with its edit route.
+    'Skill inventory, readiness and atomic editing': (
+        'agent.skill_utils.ESSENTIAL_SKILLS', 'agent.skill_utils.get_all_skills_dirs',
+        'agent.skill_utils.get_project_skills_dirs', 'agent.skill_utils.iter_project_skill_files',
+        'agent.skill_utils.iter_skill_index_files', 'agent.skill_utils.skill_matches_environment',
+        'agent.skill_utils.skill_matches_platform', 'hermes_cli.skills_config.get_disabled_skills',
+        'hermes_cli.web_routers.skills._clear_skills_prompt_cache',
+        'hermes_platform.resolver.availability.availability', 'tools.skill_manager_tool._edit_skill',
+        'tools.skill_manager_tool._find_skill', 'tools.skill_manager_tool._skill_mutation_lock',
+        'tools.skill_manager_tool._validate_name', 'tools.skills_tool',
+        'tools.skills_tool_setup._get_required_environment_variables', 'tools.skills_tool_setup._is_env_var_persisted',
+    ),
+    # shortcut: keep native memory policy and owned recall, upgrade when public memory APIs support safe revisions and owner-filtered search.
+    'Memory settings, guarded text edits and recall': (
+        'agent.prompt_builder._scan_context_content', 'plugins.memory.load_memory_provider',
+        'tools.bot_mode_probe.strip_legacy_protocol', 'tools.memory_tool.MemoryStore',
+        'tools.memory_tool.get_builtin_memory_config', 'tools.memory_tool.get_builtin_memory_store_flags',
+        'tools.memory_tool.load_on_disk_store', 'tools.memory_tool.memory_tool', 'tools.memory_tool_store.MemoryStore',
+        'tools.memory_tool_store._scan_memory_content', 'tools.session_search_tool.session_search',
+        'utils.atomic_write_text',
+    ),
+}
+
+
+def _vault_needs_page_binding(source):
+    path = source.file('tools.browser_vault_tool')
+    if path is None or not path.is_file():
+        return False
+    return any(isinstance(node, ast.FunctionDef) and node.name == '_fill_bound_page'
+               and any(arg.arg == 'nonce' for arg in node.args.posonlyargs + node.args.args + node.args.kwonlyargs)
+               for node in ast.parse(path.read_bytes()).body)
+
+
+# Hermes moved the interrupt check from tools.interrupt to tools.context; either one serves.
+INTERRUPT_BINDINGS = ('tools.context.is_interrupted', 'tools.interrupt.is_interrupted')
+
+# Hermes moved these modules (hermes_agent/compat/moves.py); each name is read at the new spelling first and the old one
+# second. The old spelling is what this plugin documents and what the startup check names when neither is here.
+MOVED_MODULES = {
+    'tools.approval': 'approval.gate',
+    'tools.approval_context': 'approval.context',
+    'tools.approval_prompt': 'approval.prompt',
+    'tools.approval_smart': 'approval.smart',
+    'tools.approval_gateway_wait': 'approval.gateway_wait',
+    'tools.clarify_gateway': 'approval.clarify_gateway',
+    'tools.human_input_hooks': 'approval.human_input_hooks',
+    'tools.bot_mode_probe': 'bots.roster_probe',
+    'tools.tool_search': 'tools.deferral',
+}
+
+
+def moved(binding):
+    """A moved Hermes name at its new spelling first, then the old one that still serves."""
+    for old, new in MOVED_MODULES.items():
+        if binding == old or binding.startswith(old + '.'):
+            return new + binding[len(old):], binding
+    return (binding,)
+
+
+def documented(binding):
+    """The old spelling a moved Hermes name is documented under (unchanged for a name that did not move)."""
+    for old, new in MOVED_MODULES.items():
+        if binding == new or binding.startswith(new + '.'):
+            return old + binding[len(new):]
+    return binding
+
+
+def _binding_here(source, binding):
+    if source.file(binding) is not None:
+        return True
+    module, _, name = binding.rpartition('.')
+    return name in source.defined(module)
+
+
+def _binding_at(source, binding):
+    """The spelling of a moved binding this Hermes has (newest first), or the documented old one when neither is here."""
+    names = moved(binding)
+    return next((name for name in names if _binding_here(source, name)), names[-1])
+
+
+def missing_private(source):
+    """Check the reviewed private bindings, including names guarded by runtime fallbacks."""
+    missing = []
+    packaged_mcp = source.file('tools.mcp') is not None
+    interrupt_at = next((name for name in INTERRUPT_BINDINGS if source.has(*name.rsplit('.', 1))),
+                        INTERRUPT_BINDINGS[0])
+    for feature, bindings in PRIVATE_HERMES.items():
+        if feature == 'Vault stamped page binding' and not _vault_needs_page_binding(source):
+            continue
+        if feature == 'Legacy store read transactions':
+            if not source.has('persistence_assembly', 'open_persistence_reader'):
+                path = source.file('hermes_state')
+                tree = ast.parse(path.read_bytes()) if path and path.is_file() else None
+                if not tree or not any(
+                    isinstance(node, ast.ClassDef) and node.name == 'SessionDB' and any(
+                        isinstance(member, ast.FunctionDef) and member.name == '_read_ctx' for member in node.body)
+                    for node in tree.body
+                ):
+                    missing.append(f'hermes_state.SessionDB._read_ctx ({feature})')
+            continue
+        for binding in bindings:
+            if (packaged_mcp and binding.startswith('tools.mcp_')) or (not packaged_mcp and binding.startswith('tools.mcp.')):
+                continue
+            if binding in INTERRUPT_BINDINGS and binding != interrupt_at:
+                continue
+            if _binding_at(source, binding) != binding:
+                continue
+            # A generic __getattr__ is no proof that a particular private name still resolves.
+            if not _binding_here(source, binding):
+                missing.append(f'{binding} ({feature})')
+    return missing
+
+
+# Hermes has no public route for the job (cron.manage cannot create a
 # script job, change a job's own fields or list the paused ones). A gap in it names the features that stop, not only the Hermes name.
 PRIVATE_MODULE = 'hermes_cli.web_server_cron'
 PRIVATE_STOPS = 'The Watch, check-in calls and scheduled callbacks need a Beacon update for this Hermes'
@@ -237,15 +478,26 @@ def stopped(gone):
 
 def hooks(root=ROOT):
     """Each Hermes lifecycle hook the plugin registers by name, as (name, file)."""
-    found = set()
+    return requirements_and_hooks(root, imports=False)[1]
+
+
+def requirements_and_hooks(root=ROOT, *, imports=True, registrations=True):
+    """Read each included file once, keeping only the current file's syntax tree."""
+    requirements, registered = [], set()
     for source in sorted(root.rglob('*.py')):
-        if 'tests' in source.relative_to(root).parts:
+        relative = source.relative_to(root)
+        if 'tests' in relative.parts:
             continue
-        for node in ast.walk(ast.parse(source.read_text(encoding='utf-8-sig'))):
-            if (isinstance(node, ast.Call) and getattr(node.func, 'attr', getattr(node.func, 'id', None)) == 'register_hook'
-                    and node.args and isinstance(node.args[0], ast.Constant) and isinstance(node.args[0].value, str)):
-                found.add((node.args[0].value, source.relative_to(root).as_posix()))
-    return sorted(found)
+        tree = ast.parse(source.read_text(encoding='utf-8-sig'))
+        path = relative.as_posix()
+        if imports:
+            _scan(tree.body, {}, path, requirements)
+        if registrations:
+            for node in ast.walk(tree):
+                if (isinstance(node, ast.Call) and getattr(node.func, 'attr', getattr(node.func, 'id', None)) == 'register_hook'
+                        and node.args and isinstance(node.args[0], ast.Constant) and isinstance(node.args[0].value, str)):
+                    registered.add((node.args[0].value, path))
+    return requirements, sorted(registered)
 
 
 def missing_hooks(found, hermes_root):
@@ -263,11 +515,139 @@ def missing_hooks(found, hermes_root):
     return sorted(f'hook {name} ({file})' for name, file in found if name not in valid)
 
 
+def missing_routes(source):
+    """Check the native dashboard GET registrations without starting the app."""
+    required = {
+        'files': ('/api/fs/read-text', 'files_api.py'),
+        'actions': ('/api/actions/{name}/status', 'admin_api.py'),
+    }
+    path = source.file('hermes_cli.web_server')
+    server = ast.parse(path.read_bytes()).body if path and path.is_file() else ()
+    modules, mounts = {}, set()
+    for statement in server:
+        match statement:
+            case ast.ImportFrom(module='hermes_cli.web_routers', names=imports):
+                modules.update((item.asname or item.name, item.name) for item in imports)
+            case ast.Expr(value=ast.Call(func=ast.Attribute(value=ast.Name(id='app'), attr='include_router'),
+                                         args=[ast.Attribute(value=ast.Name(id=alias), attr=router), *_],
+                                         keywords=keywords)):
+                if not any(item.arg == 'prefix' for item in keywords):
+                    mounts.add((modules.get(alias), router))
+
+    gaps = []
+    for module, (route, consumer) in required.items():
+        path = source.file(f'hermes_cli.web_routers.{module}')
+        final, routed = _route_objects(ast.parse(path.read_bytes()).body) if path and path.is_file() else ({}, [])
+        mounted_objects = {final[attr] for owner, attr in mounts if owner == module and attr in final}
+        found = any(pattern == route and router in mounted_objects for router, pattern in routed)
+        if not found:
+            gaps.append(f'GET {route} ({consumer})')
+    return gaps
+
+
+def _route_objects(body):
+    """The object each module-level router name holds in source order, and each route with the object its decorator ran on.
+    A name assigned again is a second router: a decorator before the rebind cannot vouch for the router the mount names."""
+    values, routed = {}, []
+    for node in body:
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            for decorator in node.decorator_list:
+                match decorator:
+                    case ast.Call(func=ast.Attribute(value=ast.Name(id=name), attr='get'),
+                                  args=[ast.Constant(value=pattern), *_]):
+                        if name in values:
+                            routed.append((values[name], pattern))
+            continue
+        if isinstance(node, ast.ImportFrom):
+            for item in node.names:
+                if item.name != '*':
+                    values[item.asname or item.name] = ('import', node.module, node.level, item.name)
+            continue
+        if isinstance(node, ast.Import):
+            for item in node.names:
+                values[item.asname or item.name.split('.')[0]] = ('module', item.name)
+            continue
+        targets, value = (node.targets, node.value) if isinstance(node, ast.Assign) else \
+            ([node.target], node.value) if isinstance(node, ast.AnnAssign) and node.value is not None else ((), None)
+        if len(targets) != 1 or not isinstance(targets[0], ast.Name):
+            continue
+        name = targets[0].id
+        if isinstance(value, ast.Call):
+            values[name] = object()  # one APIRouter() call (or any factory) is one object
+        elif isinstance(value, ast.Name) and value.id in values:
+            values[name] = values[value.id]  # an alias holds the same router
+        elif isinstance(value, ast.Attribute):
+            values[name] = ('attribute', ast.unparse(value))
+        else:
+            values.pop(name, None)
+    return values, routed
+
+
 def missing(groups, hermes_root):
     """Each requirement this Hermes source cannot satisfy, as 'module.name.attribute (file)'."""
-    source = Source(hermes_root)
+    return _missing(groups, Source(hermes_root))
+
+
+def _missing(groups, source):
     result = set()
     for group in groups:
         if not any(source.holds(entry) for entry in group):
             result.add(' or '.join('.'.join(p for p in e[:3] if p) + f' ({e[3]})' for e in group))
     return sorted(result)
+
+
+def hermes_source():
+    """Find the Hermes checkout without importing its dashboard or runtime."""
+    spec = importlib.util.find_spec('hermes_cli')
+    if spec is None or not spec.origin:
+        raise FileNotFoundError('Hermes source unavailable')
+    parent = Path(spec.origin).resolve().parents[1]
+    for candidate in (parent, parent.parent):
+        if (candidate / 'hermes_agent' / 'compat').is_dir():
+            return candidate
+    return parent
+
+
+_check_lock = threading.Lock()
+_checked = None
+
+
+def check_hermes():
+    """Check once per loaded plugin, beside startup in either hosting topology."""
+    global _checked
+    log = logging.getLogger(__name__)
+    with _check_lock:
+        if _checked is not None:
+            return
+        try:
+            source = Source(hermes_source())
+            requirements, registered = requirements_and_hooks()
+            gaps = _missing(requirements, source) + missing_private(source) + missing_hooks(registered, source.root) + missing_routes(source)
+        except Exception as exc:
+            log.warning('Beacon could not compare itself with this Hermes: %s', type(exc).__name__)
+            return
+        _checked = tuple(sorted(set(gaps)))
+        if _checked:
+            log.warning('Beacon uses features this Hermes lacks; update Beacon: %s', '; '.join(_checked))
+            for sentence in stopped(_checked):
+                log.warning(sentence)
+        else:
+            log.info('Beacon matches this Hermes')
+
+
+def observed_status():
+    checked = _checked
+    return {'state': 'unknown' if checked is None else 'incompatible' if checked else 'compatible',
+            'missing': list(checked or ())}
+
+
+def is_interrupted():
+    """Whether Hermes asked this tool to stop: tools.context, else the older tools.interrupt; False with neither."""
+    try:
+        from tools.context import is_interrupted as check
+    except ImportError:
+        try:
+            from tools.interrupt import is_interrupted as check
+        except ImportError:
+            return False
+    return check()

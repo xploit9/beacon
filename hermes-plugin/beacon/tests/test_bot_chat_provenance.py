@@ -116,6 +116,16 @@ def test_chat_with_history_and_no_record_is_not_adopted(bound):
     assert bound_to_login(b, 'orphan') is None and seen['create'] == 0
 
 
+def test_chat_with_stored_history_and_a_zero_counter_is_not_adopted(bound):
+    b = bound
+    left_behind(b)
+    b.db.append_message('orphan', 'user', 'Synthetic stored message')
+    b.db._execute_write(lambda conn: conn.execute("UPDATE sessions SET message_count=0 WHERE id='orphan'"))
+    client, seen = serve(b)
+    assert client.post('/mobile/bot-mode/chat', json={'bot': 'default'}).status_code == 409
+    assert bound_to_login(b, 'orphan') is None and seen['create'] == 0
+
+
 def test_another_owners_chat_is_never_adopted(bound):
     b = bound
     left_behind(b, user='basic:someone-else')

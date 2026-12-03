@@ -46,7 +46,9 @@ import dev.hermes.android.voice.BeaconCallService
 import dev.hermes.android.voice.CallController
 import dev.hermes.android.voice.CallState
 import dev.hermes.android.voice.pendingApprovalFor
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 
 /** The call's account, once its service has taken the call: it can still be attaching when the owner taps the phone button. */
@@ -64,11 +66,12 @@ internal suspend fun callHandOffClient(waitMs: Long = 15_000, resolve: suspend (
  */
 internal suspend fun callPhoneClient(app: BeaconApplication, call: CallState, controller: CallController): BeaconClient? {
     val handed = runCatching { controller.service?.clientForHandoff(call.callId) }.getOrNull()
-    if (handed != null) return handed
-    val scope = call.conversationScope ?: return null
-    val auth = runCatching { app.auth.read(scope.origin) }.getOrNull() ?: return null
-    if (auth.owner.isBlank() || !auth.scope().sameAccount(scope)) return null
-    return BeaconClient(auth.copy(profile = scope.profile), app.auth, persistContext = false)
+    val scope = handed?.scope ?: call.conversationScope ?: return null
+    val auth = withContext(Dispatchers.IO) { app.auth.read(scope.origin) }
+    if (auth.backend != "hermes-dashboard" || !auth.scope().sameAccount(scope)) return null
+    if (handed != null && handed.capturedSignInAdmission() === auth.signInAdmission) return handed
+    val client = BeaconClient(auth, app.auth, persistContext = false)
+    return if (scope.profile == auth.profile) client else client.forAuthorizedProfile(scope.profile)
 }
 
 /** Its own secure window keeps the phone out of recordings, including a screen shared during the call. [client] is asked for this
@@ -76,16 +79,19 @@ internal suspend fun callPhoneClient(app: BeaconApplication, call: CallState, co
  *  is still taking it over, instead of going dead for the rest of the call. */
 @Composable internal fun CallPhoneView(client: suspend () -> BeaconClient?, call: CallState, actions: CallController, onDismiss: () -> Unit) {
     val context = LocalContext.current
+    val app = context.applicationContext as BeaconApplication
     val scope = rememberCoroutineScope()
     val decoder = remember { FrameDecoder() }
-    val session = remember { ViewSession(LazyViewTransport(watching = true, client), decoder, scope, preflight = true) }
-    DisposableEffect(session) { onDispose { session.dispose(); decoder.close() } }
+    val session = remember { ViewSession(LazyViewTransport(app, watching = true, resolve = client), decoder, scope,
+        preflight = true, finishFrames = decoder::close) }
+    DisposableEffect(session) { onDispose { session.dispose() } }
     LifecycleStartEffect(session) {
         session.open()
         session.background(false)
         onStopOrDispose { session.background(true) }
     }
     val ui by session.ui.collectAsStateWithLifecycle()
+    LaunchedEffect(ui.phase) { if (ui.phase == ViewPhase.Closed) onDismiss() }
     val frame by decoder.shown
     Dialog(onDismissRequest = onDismiss, properties = DialogProperties(usePlatformDefaultWidth = false, securePolicy = SecureFlagPolicy.SecureOn)) {
         Surface(Modifier.fillMaxSize(), color = CallBackground) {

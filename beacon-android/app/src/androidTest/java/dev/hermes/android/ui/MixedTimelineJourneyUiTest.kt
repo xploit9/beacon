@@ -173,7 +173,7 @@ class MixedTimelineJourneyUiTest {
         val image = json("id" to "image-fixture", "name" to "image.png", "mime" to "image/png", "scope_key" to scope.key,
             "staged_base64" to "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+a2ZkAAAAASUVORK5CYII=")
         val input = QueuedMessage("fix it please", listOf(image), id = "local-image", state = "accepted", afterRowId = "",
-            admissionId = "admission-image", submissionId = "submission-image", createdAt = 1_800_000_010_000L)
+            admissionId = "admission-image", submissionId = "submission-image", createdAt = 1_800_000_000_000L, sentAt = 1_800_000_010_000L)
         val voice = json("call_id" to "call-a", "event_id" to "call-a:user:1", "turn_id" to "1", "session_id" to scope.session,
             "role" to "user", "text" to "Earlier completed call", "final" to true, "created_at" to 1_800_000_001.0)
         val base = json("session_id" to scope.session, "profile" to scope.profile, "messages" to JSONArray(),

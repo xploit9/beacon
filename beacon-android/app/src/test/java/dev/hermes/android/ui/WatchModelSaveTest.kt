@@ -62,7 +62,7 @@ class WatchModelSaveTest {
     @Test fun aRefusedSaveReadsAsItsMessageForTheNotice() {
         val refused = ApiFailure(409, "Choose an owned assistant conversation before enabling Proactive", plugin = true)
         assertEquals("Send Beacon a message first, then turn this on.", proactiveErrorMessage(refused, "Couldn't save. Try again."))
-        assertEquals("Settings change refused", proactiveErrorMessage(ApiFailure(503, "Settings change refused", plugin = true), "fallback"))
+        assertEquals("fallback", proactiveErrorMessage(ApiFailure(503, "Settings change refused", plugin = true), "fallback"))
         assertEquals("Couldn't save. Try again.", proactiveErrorMessage(RuntimeException(), "Couldn't save. Try again."))
     }
 

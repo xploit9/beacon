@@ -29,10 +29,11 @@ class NativeSchedulesTest {
         assertTrue(runCatching { fixedWindowSchedule(body.put("_start_hour",23)) }.isFailure)
         assertTrue(runCatching { fixedWindowSchedule(body.put("_start_hour",10).put("_every_hours",0)) }.isFailure)
     }
-    @Test fun aRefusedDeliveryIsAFailureWithItsReason() {
+    @Test fun aRefusedDeliveryIsAFailureWithOnePlainLine() {
         val refused = JSONObject().put("last_status", "delivery_failed").put("last_delivery_error", "That thread is no longer available").put("next_run_at", "2026-10-27T08:00:00+04:00")
         assertEquals("Failed", scheduleState(refused))
-        assertEquals("That thread is no longer available", scheduleDeliveryError(refused))
+        assertEquals(DELIVERY_FAILED_LINE, scheduleDeliveryError(refused))
+        assertEquals("A delivery failure with no error text shows nothing", "", scheduleDeliveryError(JSONObject().put("last_status", "delivery_failed")))
         assertEquals("An older error is not shown after a good run", "", scheduleDeliveryError(JSONObject(refused.toString()).put("last_status", "ok")))
     }
 

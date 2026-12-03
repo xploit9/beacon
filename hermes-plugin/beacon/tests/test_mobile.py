@@ -19,7 +19,17 @@ ROOT=Path(__file__).resolve().parents[1]
 @pytest.fixture
 def harness(tmp_path,monkeypatch):
     monkeypatch.setenv('HERMES_HOME',str(tmp_path))
-    monkeypatch.setitem(sys.modules,'agent.redact',SimpleNamespace(redact_sensitive_text=lambda value,**kwargs:value))
+    # The app snapshots use synthetic text. Keep the rest of Hermes' real redaction module
+    # available to native imports, including helpers newer Hermes imports from this module.
+    from types import ModuleType
+    redaction = ModuleType('agent.redact')
+    try:
+        redaction.__dict__.update(vars(importlib.import_module('agent.redact')))
+    except ModuleNotFoundError as error:
+        if error.name not in ('agent', 'agent.redact'):
+            raise
+    redaction.redact_sensitive_text = lambda value, **kwargs: value
+    monkeypatch.setitem(sys.modules,'agent.redact',redaction)
     name='test_beacon_plugin_api'
     spec=importlib.util.spec_from_file_location(name,ROOT/'dashboard'/'plugin_api.py')
     api=importlib.util.module_from_spec(spec);sys.modules[name]=api;spec.loader.exec_module(api)
@@ -1455,6 +1465,17 @@ def test_registered_native_completion_and_callback_tools_are_real(harness):
     assert all(callable(handler) for name,handler in hooks)
 
 
+def test_registered_native_tools_do_not_require_jsonschema(harness, monkeypatch):
+    monkeypatch.setitem(sys.modules, 'jsonschema', None)
+    test_registered_native_completion_and_callback_tools_are_real(harness)
+
+
+def test_registered_native_tools_do_not_require_mcp_paths(harness, monkeypatch):
+    for name in ('tools.mcp', 'tools.mcp.config', 'tools.mcp_tool_config'):
+        monkeypatch.setitem(sys.modules, name, None)
+    test_registered_native_completion_and_callback_tools_are_real(harness)
+
+
 def test_missing_sender_file_never_reports_ready(harness):
     api,c,cfg,tmp,app=harness
     cfg['firebase_credentials']=str(tmp/'nonexistent-service-account.json')
@@ -1633,7 +1654,10 @@ def test_phone_delivery_uses_owned_assistant_chat_for_cron_owner_rows(harness, m
         reset_multiplex_context, reset_secret_scope, set_multiplex_context, set_secret_scope)
     from cron import scheduler_delivery
     from cron.scheduler_delivery import _resolve_delivery_targets
-    from tools import send_message_tool
+    try:
+        from gateway.outbound import send as send_message_tool
+    except ImportError:
+        from tools import send_message_tool
     import gateway.config as gateway_config
     import gateway.delivery as native_delivery
     import hermes_cli.plugins as native_plugins
@@ -1645,7 +1669,7 @@ def test_phone_delivery_uses_owned_assistant_chat_for_cron_owner_rows(harness, m
     platform_registry = PlatformRegistry()
     monkeypatch.setattr(registry_module, 'platform_registry', platform_registry)
     monkeypatch.setattr(native_plugins, 'discover_plugins', lambda: None)
-    monkeypatch.setattr(send_message_tool, '_live_adapter', lambda platform: (None, None))
+    monkeypatch.setattr(send_message_tool, '_live_adapter', lambda *args, **kwargs: (None, None))
     monkeypatch.setattr(native_delivery, 'get_hermes_home', lambda: tmp)
     plugin = load_private('__init__')
     phone_plugin = load_private('phone_delivery')
@@ -1713,8 +1737,12 @@ def test_phone_delivery_uses_owned_assistant_chat_for_cron_owner_rows(harness, m
         return asyncio.run(router._deliver_to_platform(target, message, {'job_id': job_id}))
 
     def native_standalone(job_id, message):
-        target = SimpleNamespace(job={'id': job_id}, where='phone:phone', platform=platform,
-                                 pconfig=None, chat_id='phone', thread_id=None)
+        target = scheduler_delivery._TargetDelivery(
+            job={'id': job_id}, platform=platform, platform_name=platform.value, chat_id='phone', thread_id=None,
+            transport=None, pconfig=None, runtime_adapter=None, target_adapters={}, config=None, loop=None,
+            notify_delivery=True, origin={}, origin_target=False, origin_user_id=None, is_dm_target=True,
+            mirror_text='', mirror_this_target=False, in_channel_surface=False, inchannel_continuable=False,
+            opened_thread_id=None)
         sent, error = scheduler_delivery._standalone_send(target, message, [])
         assert error is None
         return sent
@@ -1930,8 +1958,16 @@ def test_task_capabilities_name_only_the_owners_callbacks(harness,monkeypatch):
 def test_a_start_names_hermes_functions_this_hermes_no_longer_has(harness,monkeypatch,caplog):
     import logging
     api,c,cfg,tmp,app=harness
-    monkeypatch.setitem(sys.modules,'hermes_cli.web_server',SimpleNamespace(PROJECT_ROOT=str(tmp)))
-    monkeypatch.setattr(sys.modules['beacon_compat'],'missing',lambda groups,root:['tui_gateway.server._gone (native.py)'])
+    compat = sys.modules['beacon_compat']
+    (tmp / 'tui_gateway').mkdir()
+    (tmp / 'tui_gateway' / 'server.py').write_text('def another_name(): pass\n', encoding='utf-8')
+    requirements = [(('tui_gateway', 'server', '_gone', 'native.py', False),)]
+    monkeypatch.setattr(compat, '_checked', None)
+    monkeypatch.setattr(compat, 'hermes_source', lambda: tmp)
+    monkeypatch.setattr(compat, 'requirements_and_hooks', lambda: (requirements, []))
+    monkeypatch.setattr(compat, 'missing_hooks', lambda hooks, root: [])
+    monkeypatch.setattr(compat, 'missing_routes', lambda source: [])
+    monkeypatch.setattr(compat, 'PRIVATE_HERMES', {})
     with caplog.at_level(logging.INFO):
         api.check_hermes()
     assert 'update Beacon: tui_gateway.server._gone (native.py)' in caplog.text
@@ -1967,9 +2003,9 @@ def test_pin_route_unpins_a_keyed_legacy_row_through_hermes_own_store(harness,mo
 
 def test_pin_route_uses_a_real_session_db_and_leaves_a_missing_row_alone(harness,monkeypatch):
     from contextlib import contextmanager
-    from hermes_state import SessionDB
+    from store_fixtures import native_handle, open_db
     api,c,cfg,tmp,_=harness
-    db=SessionDB(tmp/'state.db')
+    db=open_db(tmp/'state.db')
     try:
         db.create_session('xara_synthetic_pin',source='cli',user_id=None,
                           session_key='xara:synthetic-assistant',profile_name='default')
@@ -1978,7 +2014,7 @@ def test_pin_route_uses_a_real_session_db_and_leaves_a_missing_row_alone(harness
         @contextmanager
         def profile_db(params,*,writer=False):
             assert params=={'profile':'default'} and writer is True
-            yield db
+            yield native_handle(db)
         server=sys.modules['tui_gateway'].server
         monkeypatch.setattr(server,'_profile_db',profile_db,raising=False)
         answer=c.post('/api/plugins/beacon/mobile/session/pin',json={'profile':'default','session_id':'xara_synthetic_pin','pinned':False})

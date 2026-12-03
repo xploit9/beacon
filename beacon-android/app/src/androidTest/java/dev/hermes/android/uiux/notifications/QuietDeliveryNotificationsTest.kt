@@ -4,7 +4,6 @@ import android.Manifest
 import android.app.Notification
 import android.app.NotificationManager
 import android.content.Context
-import android.content.pm.PackageManager
 import androidx.test.core.app.ApplicationProvider
 import androidx.test.platform.app.InstrumentationRegistry
 import dev.hermes.android.BeaconApplication
@@ -41,7 +40,6 @@ class QuietDeliveryNotificationsTest {
         val app = ApplicationProvider.getApplicationContext<BeaconApplication>()
         assumeTrue("The summary text is English", Locale.getDefault().language == "en")
         val uiAutomation = InstrumentationRegistry.getInstrumentation().uiAutomation
-        val hadNotifications = android.os.Build.VERSION.SDK_INT < 33 || app.checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) == PackageManager.PERMISSION_GRANTED
         val manager = app.getSystemService(NotificationManager::class.java)
         val pushPrefs = app.getSharedPreferences("push-binding", Context.MODE_PRIVATE)
         val bindingKey = "source:${source.digest()}"
@@ -92,7 +90,8 @@ class QuietDeliveryNotificationsTest {
             manager.cancel("beacon-quiet-summary", 5)
             if (priorBinding == null) pushPrefs.edit().remove(bindingKey).commit() else pushPrefs.edit().putString(bindingKey, priorBinding).commit()
             if (priorAuth.owner.isBlank() && priorAuth.bearer == null && priorAuth.cookies.isEmpty()) kotlinx.coroutines.runBlocking { app.auth.remove(scope.origin) } else app.auth.write(priorAuth)
-            if (android.os.Build.VERSION.SDK_INT >= 33 && !hadNotifications) runCatching { uiAutomation.revokeRuntimePermission(app.packageName, Manifest.permission.POST_NOTIFICATIONS) }
+            // No revoke here: Android kills the app process when a runtime permission is revoked, which aborts the whole run.
+            // The device runner grants POST_NOTIFICATIONS before the run and restores the baseline after it.
         }
     }
 }

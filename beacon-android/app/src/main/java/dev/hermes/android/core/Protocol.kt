@@ -53,7 +53,7 @@ class ReplayCursor(private val stream: String, last: String = "") {
         val seq = event.id.substringAfterLast(':').toLongOrNull()
         val lastPrefix = lastId.substringBeforeLast(':', "")
         val lastSeq = lastId.substringAfterLast(':').toLongOrNull()
-        if (prefix == stream && lastPrefix == stream && seq != null && lastSeq != null && seq <= lastSeq) return false
+        if (prefix == lastPrefix && (prefix == stream || prefix.startsWith("$stream:")) && seq != null && lastSeq != null && seq <= lastSeq) return false
         if (!seen.add(event.id)) return false
         if (seen.size > 4096) seen.remove(seen.first())
         lastId = event.id
@@ -73,19 +73,34 @@ data class QueuedMessage(
      * passive drain sends it (the open, the watch tick, a stream's end); the owner's Send releases it. Saved with the draft, so a cold start keeps the hold and its reason.
      */
     val held: String = "",
+    val sentAt: Long = 0L,
+    /** steer-129 part 4 (delta3 MUST 5): the admission of the turn a steer went into, so its receipt can be read again later. */
+    val steeredTurn: String = "",
+    val deletedRetryChat: String = "",
+    val deletedRetryAdmission: String = "",
 ) {
     fun encode(): JSONObject = json("text" to text, "attachments" to JSONArray(attachments), "model" to model, "provider" to provider,
-        "id" to id, "created_at" to createdAt, "state" to state, "kind" to kind, "row_id" to rowId, "admission_id" to admissionId, "outcome" to outcome, "submission_id" to submissionId, "after_row_id" to afterRowId, "admission_status" to admissionStatus, "held" to held)
+        "id" to id, "created_at" to createdAt, "state" to state, "kind" to kind, "row_id" to rowId, "admission_id" to admissionId, "outcome" to outcome, "submission_id" to submissionId, "after_row_id" to afterRowId, "admission_status" to admissionStatus, "sent_at" to sentAt).apply {
+        if (held.isNotEmpty()) put("held", held)
+        if (steeredTurn.isNotBlank()) put("steered_turn", steeredTurn)
+        if (deletedRetryChat.isNotBlank()) put("deleted_retry_chat", deletedRetryChat).put("deleted_retry_admission", deletedRetryAdmission)
+    }
     companion object {
-        fun decode(item: Any?): QueuedMessage {
+        fun decode(item: Any?): QueuedMessage = decode(item, keepSending = false)
+
+        internal fun decode(item: Any?, keepSending: Boolean): QueuedMessage {
             if (item !is JSONObject) return QueuedMessage(item?.toString().orEmpty(), createdAt = 0L)
-            val state = item.string("state", "queued").let { if (it in setOf("saving", "sending")) "unknown" else it }
-                .takeIf { it in setOf("queued", "accepted", "unknown", "sent", "settled") } ?: "unknown"
+            val state = when (val saved = item.string("state", "queued")) {
+                "queued", "accepted", "unknown", "sent", "settled" -> saved
+                "sending" -> if (keepSending) saved else "unknown"
+                else -> "unknown"
+            }
             val id = item.string("id").ifBlank { UUID.randomUUID().toString() }
             return QueuedMessage(item.string("text"), item.rows("attachments"), item.string("model"), item.string("provider"),
                 id, item.optLong("created_at").coerceAtLeast(0), state, item.string("kind").takeIf { it in setOf("queue", "steer") } ?: "queue",
                 item.string("row_id"), item.string("admission_id"), item.string("outcome"), item.string("submission_id").ifBlank { id }, item.opt("after_row_id") as? String,
-                item.string("admission_status").takeIf { it == "queued" || it == "started" }.orEmpty(), item.string("held"))
+                item.string("admission_status").takeIf { it == "queued" || it == "started" }.orEmpty(), item.string("held"), item.optLong("sent_at"), item.string("steered_turn"),
+                item.string("deleted_retry_chat"), item.string("deleted_retry_admission"))
         }
     }
 }
@@ -93,7 +108,17 @@ data class Draft(val text: String = "", val selectionStart: Int = 0, val selecti
     fun encode(): String = json("text" to text, "start" to selectionStart, "end" to selectionEnd, "attachments" to JSONArray(attachments), "queue" to JSONArray(queued.map { it.encode() }), "anchor" to anchor, "anchor_offset" to anchorOffset, "anchor_id" to anchorId).toString()
     fun afterAccepted(sent: Draft): Draft = if (text == sent.text && attachments.map { it.toString() } == sent.attachments.map { it.toString() }) copy(text = "", selectionStart = 0, selectionEnd = 0, attachments = emptyList()) else this
     companion object {
-        fun decode(raw: String): Draft { val o = JSONObject(raw); val t = o.string("text"); val queue = o.optJSONArray("queue"); val queued = (0 until (queue?.length() ?: 0)).map { i -> QueuedMessage.decode(queue?.opt(i)) }; return Draft(t, o.optInt("start").coerceIn(0, t.length), o.optInt("end").coerceIn(0, t.length), o.rows("attachments"), queued, o.optInt("anchor").coerceAtLeast(0), o.optInt("anchor_offset").coerceAtLeast(0), o.string("anchor_id")) }
+        fun decode(raw: String): Draft = decode(raw, keepSending = false)
+        internal fun decodeStored(raw: String): Draft = decode(raw, keepSending = true)
+
+        private fun decode(raw: String, keepSending: Boolean): Draft {
+            val o = JSONObject(raw)
+            val text = o.string("text")
+            val queue = o.optJSONArray("queue")
+            val queued = (0 until (queue?.length() ?: 0)).map { i -> QueuedMessage.decode(queue?.opt(i), keepSending) }
+            return Draft(text, o.optInt("start").coerceIn(0, text.length), o.optInt("end").coerceIn(0, text.length), o.rows("attachments"),
+                queued, o.optInt("anchor").coerceAtLeast(0), o.optInt("anchor_offset").coerceAtLeast(0), o.string("anchor_id"))
+        }
     }
 }
 
@@ -111,24 +136,39 @@ sealed interface SendReceipt {
     }
 }
 
+data class ReplacementRewind(val targetRowId: Long, val tailRowId: Long, val editing: Boolean)
+
 data class PendingSend(val id: String, val scope: Scope, val draft: Draft, val state: String = "uncertain",
     val createdAt: Long = System.currentTimeMillis(), val model: String = "", val provider: String = "", val queued: Boolean = false,
     val rowId: String = "", val admissionId: String = "", val submissionId: String = id, val afterRowId: String? = null,
     /** CHATQA-121 follow-up 5: the staged attachments (JSON array) the lost answer's payload carried, so asking again sends them unchanged. */
     val staged: String = "",
     /** Follow-up 5: the record names its submission id (one saved before submission ids were saved does not, and its first request may have used another). */
-    val submissionSaved: Boolean = true) {
+    val submissionSaved: Boolean = true,
+    val sentAt: Long = createdAt,
+    val replacement: ReplacementRewind? = null, val deletedRetryChat: String = "", val deletedRetryAdmission: String = "") {
     fun encode(): String = json("id" to id, "draft" to draft.encode(), "state" to state, "created_at" to createdAt,
         "model" to model, "provider" to provider, "queued" to queued, "row_id" to rowId, "admission_id" to admissionId, "submission_id" to submissionId, "after_row_id" to afterRowId)
-        .apply { if (staged.isNotBlank()) put("staged_attachments", staged) }.toString()
+        .put("sent_at", sentAt).apply {
+            if (!submissionSaved) remove("submission_id")
+            if (staged.isNotBlank()) put("staged_attachments", staged)
+            replacement?.let { put("replacement_rewind", json("target" to it.targetRowId, "tail" to it.tailRowId, "editing" to it.editing)) }
+            if (deletedRetryChat.isNotBlank()) put("deleted_retry_chat", deletedRetryChat).put("deleted_retry_admission", deletedRetryAdmission)
+        }.toString()
     companion object {
         fun create(scope: Scope, draft: Draft, queued: QueuedMessage? = null): PendingSend {
             val id = queued?.id ?: UUID.randomUUID().toString()
-            return PendingSend(id, scope, draft, createdAt = queued?.createdAt ?: System.currentTimeMillis(), model = queued?.model.orEmpty(),
-                provider = queued?.provider.orEmpty(), queued = queued != null, submissionId = queued?.submissionId ?: id)
+            val now = System.currentTimeMillis()
+            return PendingSend(id, scope, draft, createdAt = queued?.createdAt ?: now, model = queued?.model.orEmpty(),
+                provider = queued?.provider.orEmpty(), queued = queued != null, submissionId = queued?.submissionId ?: id,
+                sentAt = queued?.sentAt?.takeIf { it > 0 } ?: now, deletedRetryChat = queued?.deletedRetryChat.orEmpty(),
+                deletedRetryAdmission = queued?.deletedRetryAdmission.orEmpty())
         }
         fun decode(scope: Scope, raw: String): PendingSend = JSONObject(raw).let { o -> PendingSend(o.getString("id"), scope, Draft.decode(o.getString("draft")),
-            o.string("state", "uncertain"), o.optLong("created_at").coerceAtLeast(0), o.string("model"), o.string("provider"), o.optBoolean("queued"), o.string("row_id"), o.string("admission_id"), o.string("submission_id").ifBlank { o.getString("id") }, o.opt("after_row_id") as? String, o.string("staged_attachments"), o.string("submission_id").isNotBlank()) }
+            o.string("state", "uncertain"), o.optLong("created_at").coerceAtLeast(0), o.string("model"), o.string("provider"), o.optBoolean("queued"), o.string("row_id"), o.string("admission_id"), o.string("submission_id").ifBlank { o.getString("id") }, o.opt("after_row_id") as? String, o.string("staged_attachments"), o.string("submission_id").isNotBlank(),
+            o.optLong("sent_at", if (o.optBoolean("queued")) 0L else o.optLong("created_at")),
+            o.optJSONObject("replacement_rewind")?.let { ReplacementRewind(it.optLong("target"), it.optLong("tail"), it.optBoolean("editing")) },
+            o.string("deleted_retry_chat"), o.string("deleted_retry_admission")) }
     }
 }
 

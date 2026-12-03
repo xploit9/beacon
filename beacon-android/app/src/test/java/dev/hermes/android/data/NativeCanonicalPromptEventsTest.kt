@@ -114,6 +114,86 @@ class NativeCanonicalPromptEventsTest {
 
     private val secondId = "11111111111111111111111111111111"
 
+    @Test fun onlyALiveCompletionGetsThePhonesClock() = runBlocking {
+        val before = System.currentTimeMillis()
+        val live = delivered(1, emit = { emitEvent("stored-a", 1, "message.complete", json("status" to "completed")) }).single()
+        assertTrue(live.payload().optLong("_live_completion_ms") in before..System.currentTimeMillis())
+        val f = NativeOperationsTest.Fixture(canonical = true)
+        var requests = 0
+        f.onRpc = { method, _ ->
+            if (method != "session.events.since") null else {
+                val rows = JSONArray()
+                if (++requests > 1) rows.put(json("session_id" to "stored-a", "seq" to 1, "type" to "message.complete", "replay_epoch" to "fixture",
+                    "payload" to json("status" to "completed", "_live_completion_ms" to 1234)))
+                json("epoch" to "fixture", "latest_seq" to rows.length(), "events" to rows, "open_requests" to JSONArray())
+            }
+        }
+        try {
+            val replay = mutableListOf<SseEvent>()
+            withTimeout(5_000) { f.client.nativeStream("/api/chat/stream", mapOf("session_id" to "stored-a")) { replay += it } }
+            assertFalse(replay.single { it.type == "done" }.payload().has("_live_completion_ms"))
+        } finally { f.client.closeNative() }
+    }
+
+    @Test fun canonicalQuestionFromTheStreamDoesNotWaitForAnotherSnapshotBeforeItsAnswer() = runBlocking {
+        val f = NativeOperationsTest.Fixture(canonical = true)
+        val prompt = clarifyPrompt()
+        f.prompts = JSONArray().put(prompt)
+        try {
+            f.client.nativeSession("stored-a")
+            val before = f.methods.size
+            val body = json("session_id" to "stored-a", "scope_key" to f.client.scope.session("stored-a").key,
+                "clarify_id" to prompt.string("prompt_id"), "prompt_id" to prompt.string("prompt_id"),
+                "execution_generation" to 7, "response" to "Large")
+            assertEquals("resolved", f.client.post("/api/clarify/respond", body).string("status"))
+            assertEquals(listOf("clarify.respond"), f.methods.drop(before))
+        } finally { f.client.closeNative() }
+    }
+
+    @Test fun canonicalPollKeepsTheBatchHermesListsAmongOpenServerRequests() = runBlocking {
+        val f = NativeOperationsTest.Fixture(canonical = true)
+        try {
+            f.client.nativeSession("stored-a")
+            val questions = JSONArray().put(json("qid" to "color", "question" to "Which color?")).put(json("qid" to "size", "question" to "Which size?"))
+            val batch = json("id" to "wire-batch", "method" to "clarify", "params" to json("session_id" to "stored-a", "questions" to questions))
+            f.onRpc = { method, _ -> if (method != "session.resume") null else json("session_id" to "stored-a", "stored_session_id" to "stored-a",
+                "prompts" to JSONArray(), "execution_generation" to 7, "open_requests" to JSONArray().put(batch)) }
+            val response = f.client.get("/api/clarify/pending", mapOf("session_id" to "stored-a"))
+            assertEquals("wire-batch", response.optJSONObject("pending")?.string("clarify_id"))
+            assertEquals(listOf("color", "size"), response.getJSONObject("pending").rows("questions").map { it.string("qid") })
+        } finally { f.client.closeNative() }
+    }
+
+    @Test fun aFreshLinkAnswersTheExactRequestHermesReplayedWithADifferentWireId() = runBlocking {
+        val f = NativeOperationsTest.Fixture(canonical = true)
+        val wire = json("id" to "wire-41", "method" to "approval", "params" to json("session_id" to "stored-a",
+            "request_id" to "approval-77", "command" to "Synthetic action", "choices" to JSONArray().put("deny")))
+        f.openRequests = JSONArray().put(wire)
+        try {
+            f.client.nativeSession("stored-a")
+            f.onRpc = { method, _ -> if (method != "session.resume") null else json("session_id" to "stored-a", "stored_session_id" to "stored-a",
+                "prompts" to JSONArray(), "execution_generation" to 7, "open_requests" to f.openRequests) }
+            val body = json("session_id" to "stored-a", "scope_key" to f.client.scope.session("stored-a").key, "approval_id" to "approval-77", "choice" to "deny")
+            val result = f.client.post("/api/approval/respond", body)
+            assertTrue("An open request was wrongly reported as ended: $result", result.optBoolean("ok"))
+            assertEquals(listOf("wire-41"), f.calls.filter { it.has("result") }.map { it.string("id") })
+            assertEquals("deny", f.calls.single { it.has("result") }.getJSONObject("result").getString("choice"))
+        } finally { f.client.closeNative() }
+    }
+
+    @Test fun anOlderGatewayWhichCannotConfirmOpenRequestsNeverReportsAMissingBatchAsEnded() = runBlocking {
+        val f = NativeOperationsTest.Fixture(canonical = true)
+        try {
+            f.client.nativeSession("stored-a")
+            f.onRpc = { method, _ -> if (method != "session.resume") null else json("session_id" to "stored-a", "stored_session_id" to "stored-a",
+                "prompts" to JSONArray(), "execution_generation" to 7) }
+            val body = json("session_id" to "stored-a", "scope_key" to f.client.scope.session("stored-a").key,
+                "clarify_id" to "missing-wire", "answers" to json("color" to "Amber"))
+            assertEquals("unconfirmed", f.client.post("/api/clarify/respond", body).string("status"))
+            assertTrue(f.calls.none { it.has("result") || it.string("method") == "clarify.respond" })
+        } finally { f.client.closeNative() }
+    }
+
     /** Hermes holds both prompts at once (parallel tool calls): both reach the chat as their own card, Hermes lists the second behind the first, and each is answered on its own id. */
     @Test fun twoApprovalsAtOnceBothReachTheChatAndAreAnsweredEachOnItsOwnPromptId() = runBlocking {
         val second = approvalPrompt(secondId, command = "Run ls")

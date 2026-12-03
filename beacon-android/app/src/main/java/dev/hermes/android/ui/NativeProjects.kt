@@ -22,10 +22,9 @@ import androidx.compose.ui.semantics.heading
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
-import androidx.lifecycle.viewModelScope
 import dev.hermes.android.BeaconViewModel
 import dev.hermes.android.core.*
-import kotlinx.coroutines.Job
+import dev.hermes.android.data.projectMembershipKey
 import kotlinx.coroutines.launch
 import org.json.JSONObject
 
@@ -61,37 +60,28 @@ private fun refreshOpenChatProject(vm: BeaconViewModel) {
     vm.chat.value.sessionId.takeIf(String::isNotBlank)?.let { vm.loadConversationProject(it, quiet = true) }
 }
 
-/** After a chat joins or leaves a project: show the new answer at once, then refresh the project views that list it. */
-private fun followProjectChange(vm: BeaconViewModel, job: Job, sessionId: String, project: JSONObject?, touched: List<String>) {
-    // Not the chat's lifetime: the menu or sheet that started this is usually gone by now.
-    val active = vm.client
-    vm.viewModelScope.launch {
-        job.join()
-        if (vm.client !== active) return@launch
-        // The action clears the error when it starts, so one left now is its own.
-        if (vm.ui.value.error.isBlank()) vm.storeData("project-of:$sessionId", json("session_id" to sessionId, "project" to project))
-        // A quiet read: a failure here stays on its key instead of raising an app-wide error.
-        vm.load("native-projects", "/api/projects", force = true, quiet = true)
-        touched.filter { it.isNotBlank() && vm.data.value["native-project:$it"] != null }.forEach { vm.loadNativeProjects(it, force = true) }
-    }
-}
-
-/** Files the chat under [project], first linking [path] to it when [link]; [previous] is the project it leaves, if any. */
-internal fun addChatToProject(vm: BeaconViewModel, sessionId: String, project: JSONObject, path: String, link: Boolean, previous: JSONObject?): Job {
-    val id = project.getString("id")
-    val running = "${vm.client?.scope?.session(sessionId)?.key}|/api/projects/assign" in vm.conversationPending.value
-    val job = vm.conversationAction(sessionId, "/api/projects/assign", json("id" to id, "path" to path).apply { if (link) put("link", true) }, "Added to ${project.string("name")}")
-    if (!running) followProjectChange(vm, job, sessionId, project, listOf(id, previous?.string("id").orEmpty()))
-    return job
-}
+internal fun projectChangePending(vm: BeaconViewModel, id: String, pending: Set<String>): Boolean =
+    vm.client?.scope?.session(id)?.let { projectMembershipKey(it) in pending } == true
 
 /** Takes the chat out of [project] by moving it back to the profile's own folder. */
-internal fun removeChatFromProject(vm: BeaconViewModel, sessionId: String, project: JSONObject): Job {
-    val id = project.string("id")
-    val running = "${vm.client?.scope?.session(sessionId)?.key}|/api/projects/detach" in vm.conversationPending.value
-    val job = vm.conversationAction(sessionId, "/api/projects/detach", json("id" to id), "Removed from ${project.string("name")}")
-    if (!running) followProjectChange(vm, job, sessionId, null, listOf(id))
-    return job
+internal fun removeChatFromProject(vm: BeaconViewModel, sessionId: String, project: JSONObject, notice: String) =
+    vm.conversationAction(sessionId, "/api/projects/detach", json("id" to project.getString("id")), notice.replace("{0}", project.string("name")))
+
+private fun newProjectForm(onResult: (JSONObject) -> Unit) = ActionForm("New project", "/api/projects/create",
+    listOf(Field("name", "Name", required = true), Field("description", "Description", FieldType.MULTILINE)),
+    seed = json("request_id" to java.util.UUID.randomUUID().toString()),
+    onResult = { onResult(it.getJSONObject("project")) })
+
+internal fun projectChatRows(projectId: String, detailAt: Long, data: Map<String, JSONObject>, rows: List<JSONObject>, history: List<JSONObject>, profile: String): List<JSONObject> {
+    val membership = data.asSequence().filter { (key, value) ->
+        key.startsWith("project-of:") && key == "project-of:${value.string("session_id")}" && value.has("project") &&
+            (value.optBoolean("_project_pending") || value.optLong("_cached_at") > detailAt)
+    }.associate { (_, value) -> value.string("session_id") to value.optJSONObject("project")?.string("id").orEmpty() }
+    val kept = rows.filter { membership[sessionRowId(it)]?.let { assigned -> assigned == projectId } != false }
+    val added = history.filter { row ->
+        membership[sessionRowId(row)] == projectId && row.string("profile", profile) == profile && !row.optBoolean("archived")
+    }
+    return (kept + added).distinctBy(::sessionRowId)
 }
 
 private data class ProjectEditDraft(val id: String, val originalName: String, val originalDescription: String, val name: String, val description: String) : java.io.Serializable {
@@ -118,6 +108,7 @@ private data class ProjectEditDraft(val id: String, val originalName: String, va
     val projectUpdated = uiText("Project updated")
     val folderLinked = uiText("Folder linked")
     val deleteConsequence = uiText("Its chats and files stay.")
+    val removedFrom = uiText("Removed from {0}")
     val you = uiText("You"); val oneMessage = uiText("1 message"); val manyMessages = uiText("{0} messages")
     val is24Hour = android.text.format.DateFormat.is24HourFormat(androidx.compose.ui.platform.LocalContext.current)
     LaunchedEffect(ui.origin, ui.owner, ui.profile, ui.connected, vm.client, selected) { vm.loadNativeProjects(selected) }
@@ -125,6 +116,8 @@ private data class ProjectEditDraft(val id: String, val originalName: String, va
     val key = if (selected.isBlank()) "native-projects" else "native-project:$selected"
     val record = data[key]
     val project = record?.optJSONObject("project")?.takeIf { nativeProjectDetailCurrent(selected, it.string("id")) }
+        ?: data.asSequence().filter { it.key.startsWith("project-of:") }.mapNotNull { it.value.optJSONObject("project") }
+            .firstOrNull { nativeProjectDetailCurrent(selected, it.string("id")) }
     val headerName = updatedHeader?.takeIf { it.first == selected }?.second ?: project?.string("name") ?: uiText("Projects")
     LaunchedEffect(selected, project?.string("name"), updatedHeader) {
         val override = updatedHeader
@@ -138,10 +131,7 @@ private data class ProjectEditDraft(val id: String, val originalName: String, va
             editDraft = ProjectEditDraft(id, name, description, name, description)
             return
         }
-        vm.openForm(ActionForm("New project", "/api/projects/create",
-            listOf(Field("name", "Name", required = true), Field("description", "Description", FieldType.MULTILINE)),
-            seed = json("request_id" to java.util.UUID.randomUUID().toString()),
-            onResult = { result -> selected = result.getJSONObject("project").getString("id"); vm.loadNativeProjects(selected) }))
+        vm.openForm(newProjectForm { created -> selected = created.getString("id"); vm.loadNativeProjects(selected) })
     }
     fun requestEditDismiss() {
         if (editSaving) return
@@ -175,9 +165,12 @@ private data class ProjectEditDraft(val id: String, val originalName: String, va
     fun detach(row: JSONObject) {
         val id = row.string("session_id", row.string("id"))
         val owner = vm.client?.scope ?: return
-        vm.openForm(ActionForm("Remove chat from project?", "/api/projects/detach", emptyList(),
-            seed = json("id" to selected, "session_id" to id, "scope_key" to owner.session(id).key, "event_id" to java.util.UUID.randomUUID().toString()),
-            explanation = "The chat stays in your history.", actionLabel = "Remove from project", onResult = { vm.loadNativeProjects(selected); vm.loadConversationProject(id) }))
+        val from = project ?: return
+        vm.openForm(ActionForm("Remove chat from project?", "", emptyList(),
+            explanation = "The chat stays in your history.", actionLabel = "Remove from project", onResult = {
+                require(vm.client?.scope == owner) { "Reconnect before changing this chat." }
+                removeChatFromProject(vm, id, from, removedFrom)
+            }))
     }
     BackHandler(editDraft != null) {
         if (!editSaving) {
@@ -212,10 +205,10 @@ private data class ProjectEditDraft(val id: String, val originalName: String, va
         ) {
             LazyColumn(Modifier.fillMaxSize(), contentPadding = PaddingValues(16.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
                 when {
-                record == null || record.optBoolean("_loading") -> item { Glass(Modifier.testTag("projects-skeleton")) { SettingsSkeletonRows(3) } }
-                record.string("_error").isNotBlank() -> item { Glass { SettingsErrorRow(uiText("Couldn't load projects. Check your connection and try again."), { vm.loadNativeProjects(selected) }, uiText("Retry"), retryTestTag = "projects-retry") } }
+                (record == null || record.optBoolean("_loading")) && project == null -> item { Glass(Modifier.testTag("projects-skeleton")) { SettingsSkeletonRows(3) } }
+                record?.string("_error").orEmpty().isNotBlank() && project == null -> item { Glass { SettingsErrorRow(uiText("Couldn't load projects. Check your connection and try again."), { vm.loadNativeProjects(selected) }, uiText("Retry"), retryTestTag = "projects-retry") } }
                 selected.isBlank() -> {
-                    val projects = record.rows("projects").filterNot { it.optBoolean("archived") }
+                    val projects = record?.rows("projects").orEmpty().filterNot { it.optBoolean("archived") }
                     if (projects.isEmpty()) item {
                         Glass(Modifier.fillMaxWidth()) {
                             Column(Modifier.fillMaxWidth().padding(24.dp), horizontalAlignment = androidx.compose.ui.Alignment.CenterHorizontally, verticalArrangement = Arrangement.spacedBy(12.dp)) {
@@ -253,10 +246,11 @@ private data class ProjectEditDraft(val id: String, val originalName: String, va
                         }
                         SettingsActionRow(uiText("Link computer folder"), { folderPicker = true }, icon = Icons.Rounded.Add, testTag = "project-link-folder-row")
                     } }
-                    val tree = record.optJSONObject("tree")
+                    val tree = record?.optJSONObject("tree")
                     val allowed = tree?.optJSONArray("sessionIds")?.strings().orEmpty().toSet()
-                    val rows = (tree?.rows("repos").orEmpty().flatMap { it.rows("groups").flatMap { group -> group.rows("sessions") } } + tree?.rows("previewSessions").orEmpty())
-                        .filter { nativeProjectSessionAllowed(it.string("id", it.string("session_id")), it.string("profile"), ui.profile, allowed, it.optBoolean("archived")) }.distinctBy { it.string("id", it.string("session_id")) }
+                    val listed = (tree?.rows("repos").orEmpty().flatMap { it.rows("groups").flatMap { group -> group.rows("sessions") } } + tree?.rows("previewSessions").orEmpty())
+                        .filter { nativeProjectSessionAllowed(it.string("id", it.string("session_id")), it.string("profile"), ui.profile, allowed, it.optBoolean("archived")) }
+                    val rows = projectChatRows(selected, record?.optLong("_cached_at") ?: 0, data, listed, ui.sessions, ui.profile)
                     item { SettingsSection(uiText("Chats"), testTag = "project-conversations") {
                         // A project's chat whose reply Hermes lost in a restart gets "Reply cut off", from the same read as the chat list.
                         val ids = rows.map { it.string("id", it.string("session_id")) }
@@ -398,46 +392,59 @@ private data class ProjectEditDraft(val id: String, val originalName: String, va
 @Composable internal fun ChatProjectPicker(vm: BeaconViewModel, sessionId: String, onDismiss: () -> Unit) {
     val ui by vm.ui.collectAsStateWithLifecycle()
     val data by vm.data.collectAsStateWithLifecycle()
+    val form by vm.form.collectAsStateWithLifecycle()
+    val pending by vm.conversationPending.collectAsStateWithLifecycle()
     val scope = vm.client?.scope?.session(sessionId)
-    val coroutine = rememberCoroutineScope()
-    var saving by remember(scope) { mutableStateOf(false) }
-    var attempted by remember(sessionId) { mutableStateOf(false) }
+    val saving = projectChangePending(vm, sessionId, pending)
     var linking by remember(sessionId) { mutableStateOf(false) }
+    var createForm by remember(sessionId) { mutableStateOf("") }
+    var newProject by remember(scope) { mutableStateOf<JSONObject?>(null) }
     var selectedId by remember(ui.origin, ui.owner, ui.profile, sessionId) { mutableStateOf<String?>(null) }
     LaunchedEffect(ui.origin, ui.owner, ui.profile, ui.connected, vm.client) { vm.loadNativeProjects() }
-    LaunchedEffect(sessionId) { vm.loadConversationProject(sessionId) }
+    LaunchedEffect(sessionId) { vm.loadConversationProject(sessionId, force = false, quiet = true) }
     val current = chatProjectOf(data["project-of:$sessionId"], sessionId)
     val record = data["native-projects"]
     // Read from the latest list each time, so a folder linked just now shows.
-    val selected = selectedId?.let { id -> record?.rows("projects")?.firstOrNull { it.string("id") == id } }
+    val selected = selectedId?.let { id -> record?.rows("projects")?.firstOrNull { it.string("id") == id }
+        ?: newProject?.takeIf { it.string("id") == id } }
     val reconnect = uiText("Reconnect to choose a project.")
+    val addedTo = uiText("Added to {0}")
+    val removedFrom = uiText("Removed from {0}")
     fun assign(project: JSONObject, path: String, link: Boolean = false) {
         if (saving) return
         if (scope == null) vm.notice(reconnect) else {
-            saving = true
-            attempted = true
-            val job = addChatToProject(vm, sessionId, project, path, link, current)
-            coroutine.launch {
-                try { job.join(); if (vm.ui.value.error.isBlank()) onDismiss() } finally { saving = false }
-            }
+            vm.conversationAction(sessionId, "/api/projects/assign", json("id" to project.getString("id"), "path" to path, "link" to link),
+                addedTo.replace("{0}", project.string("name")), project = project)
+            onDismiss()
         }
     }
+    if (form?.id == createForm) return
     ModalBottomSheet(onDismissRequest = onDismiss) {
         Column(Modifier.fillMaxWidth().padding(horizontal = 20.dp).heightIn(max = 520.dp)) {
             Text(uiText(if (current != null) "Move to project" else "Add to project"), style = MaterialTheme.typography.titleLarge, modifier = Modifier.padding(bottom = 12.dp).semantics { heading() })
-            if (saving) { LinearProgressIndicator(Modifier.fillMaxWidth()); Text(uiText("Moving chat…"), Modifier.testTag("project-chat-saving")) }
             if (scope == null) Text(reconnect, color = MaterialTheme.colorScheme.error, modifier = Modifier.padding(bottom = 12.dp))
-            // A failed move stays on this sheet, so say why here.
-            if (attempted && !saving && ui.error.isNotBlank()) Text(uiText(ui.error), color = MaterialTheme.colorScheme.error, modifier = Modifier.padding(bottom = 12.dp).testTag("project-chat-error"))
             if (scope != null && current != null) TextButton({
                 onDismiss()
-                removeChatFromProject(vm, sessionId, current)
+                removeChatFromProject(vm, sessionId, current, removedFrom)
             }, enabled = !saving, modifier = Modifier.heightIn(min = 48.dp)) { Icon(Icons.Rounded.FolderOff, null); Text(uiText("Remove from {0}").replace("{0}", current.string("name")), Modifier.padding(start = 8.dp)) }
             LazyColumn(Modifier.weight(1f, fill = false)) {
-                if (record == null || record.optBoolean("_loading")) item { LinearProgressIndicator(Modifier.fillMaxWidth()) }
-                else if (record.has("_error")) item { Text(uiText("Couldn't load projects. Check your connection and try again."), color = MaterialTheme.colorScheme.error); TextButton(onClick = { vm.loadNativeProjects() }, modifier = Modifier.heightIn(min = 48.dp)) { Text(uiText("Retry")) } }
+                if (selected == null && scope != null) item {
+                    ActionRow(uiText("New project")) {
+                        if (!saving) {
+                            val create = newProjectForm { created ->
+                                newProject = created
+                                selectedId = created.getString("id")
+                                vm.load("native-projects", "/api/projects", force = true, quiet = true)
+                            }
+                            createForm = create.id
+                            vm.openForm(create)
+                        }
+                    }
+                }
+                if (selected == null && (record == null || record.optBoolean("_loading"))) item { LinearProgressIndicator(Modifier.fillMaxWidth()) }
+                else if (selected == null && record?.let { it.has("_error") && !it.has("projects") } == true) item { Text(uiText("Couldn't load projects. Check your connection and try again."), color = MaterialTheme.colorScheme.error); TextButton(onClick = { vm.loadNativeProjects() }, modifier = Modifier.heightIn(min = 48.dp)) { Text(uiText("Retry")) } }
                 else if (selected == null) {
-                    val projects = record.rows("projects").filterNot { it.optBoolean("archived") }
+                    val projects = record?.rows("projects").orEmpty().filterNot { it.optBoolean("archived") }
                     if (projects.isEmpty()) item { Text(uiText("No projects yet")) }
                     items(projects, key = { it.getString("id") }) { project ->
                         val here = project.string("id") == current?.string("id")
@@ -453,7 +460,6 @@ private data class ProjectEditDraft(val id: String, val originalName: String, va
                     item { TextButton(onClick = { selectedId = null }, modifier = Modifier.heightIn(min = 48.dp)) { Text(uiText("All projects")) } }
                     val folders = selected.rows("folders")
                     if (folders.isEmpty()) {
-                        item { Text(uiText("Pick a computer folder to link. The chat moves there."), Modifier.padding(vertical = 8.dp)) }
                         item {
                             Button(onClick = { linking = true }, enabled = scope != null && !saving, modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp).testTag("project-link-folder")) {
                                 Icon(Icons.Rounded.CreateNewFolder, null); Text(uiText("Link a computer folder"), Modifier.padding(start = 8.dp))

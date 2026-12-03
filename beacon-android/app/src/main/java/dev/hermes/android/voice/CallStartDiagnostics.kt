@@ -5,6 +5,10 @@ import dev.hermes.android.data.APP_CONNECTION_ERROR
 import dev.hermes.android.data.ApiFailure
 import dev.hermes.android.data.requestNeverSent
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.async
+import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.selects.select
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withTimeoutOrNull
@@ -12,18 +16,18 @@ import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
 
-/**
- * How long a call's grant may go without an answer before the call says Hermes can't be reached. The plugin answers a grant in
- * well under a second and its answer is one small JSON body, so the first byte and the whole answer arrive together.
- */
+/** The short reach probe while the saved sign-in is reconnecting. */
 internal const val GRANT_REACH_MS = 3_000L
+/** The slowest successful fresh grant took 11.338 s on the demo. Leave over three seconds of margin. */
+private const val OUTGOING_ADMISSION_MS = 15_000L
 /** A callback's answer does more than a grant and Hermes takes the one-time invitation with it: a slow answer is waited for, as in 1.2.0. */
 internal const val CALLBACK_ANSWER_REACH_MS = 15_000L
 /** The reach budget of a call's first request: the grant, or the answer to a callback ([callbackAnswer]). */
-internal fun callStartReachMs(callbackAnswer: Boolean): Long = if (callbackAnswer) CALLBACK_ANSWER_REACH_MS else GRANT_REACH_MS
+internal fun callStartReachMs(callbackAnswer: Boolean): Long = if (callbackAnswer) CALLBACK_ANSWER_REACH_MS else OUTGOING_ADMISSION_MS
 
-/** The grant had no answer within [GRANT_REACH_MS]: from this phone, Hermes cannot be reached right now. */
-internal class HermesUnreachable : java.net.SocketTimeoutException("Hermes did not answer the call's grant in time")
+/** Hermes returned no grant within this request's budget. */
+internal class HermesUnreachable(beforeWrite: Boolean = false) : java.net.SocketTimeoutException(
+    if (beforeWrite) "Hermes connect timed out before the call grant" else "Hermes did not answer the call's grant in time")
 
 /**
  * Sends a call's first request to Hermes. No answer within [reachMs], or a connection that never opened, is reported to
@@ -39,11 +43,37 @@ internal suspend fun reachHermes(reachMs: Long = GRANT_REACH_MS, unreachable: (T
     throw failure
 }
 
+/** Give a sent grant the admission budget while preserving the short deadline to reach Hermes. */
+internal suspend fun reachCallGrant(unreachable: (Throwable) -> Unit, request: suspend (() -> Unit) -> JSONObject): JSONObject =
+    reachHermes(callStartReachMs(callbackAnswer = false), unreachable) {
+        coroutineScope {
+            val written = CompletableDeferred<Unit>()
+            val reply = async { request { written.complete(Unit) } }
+            val reached = withTimeoutOrNull(GRANT_REACH_MS) {
+                select<Unit> {
+                    written.onAwait { }
+                    reply.onAwait { }
+                }
+            }
+            if (reached == null && !written.isCompleted && !reply.isCompleted) throw HermesUnreachable(beforeWrite = true)
+            reply.await()
+        }
+    }
+
+/**
+ * The plugin's few call-start refusals already written for the owner. Their exact words are in the catalog, so Arabic reads them
+ * translated; every other refusal, including its internal words ("principal", "admission"), becomes the fixed line.
+ */
+internal val CallStartPlainRefusals = setOf(
+    "This chat is not linked to your Hermes sign-in, so Beacon cannot start a call from it. Start a new chat in Beacon.",
+)
+
 /** What the owner reads when Hermes refuses, never answers, or cannot be reached for a call's admission. */
 internal fun grantFailureText(error: Throwable): String = when {
     error is ApiFailure && error.status in setOf(401, 403) -> CALL_SIGN_IN_EXPIRED
-    error is ApiFailure && error.status in 400..499 && error.status !in setOf(408, 429) && !error.message.isNullOrBlank() -> error.message.orEmpty()
-    error is HermesUnreachable || requestNeverSent(error) -> APP_CONNECTION_ERROR
+    error is ApiFailure && error.status in 400..499 && error.status !in setOf(408, 429) ->
+        error.message.orEmpty().takeIf { it in CallStartPlainRefusals } ?: CALL_START_FAILED
+    requestNeverSent(error) -> APP_CONNECTION_ERROR
     else -> CALL_HERMES_NO_ANSWER
 }
 
@@ -56,7 +86,7 @@ internal val CALL_STAGE_NAMES = listOf("grant_sent", "grant_ok", "context_sent",
 internal val START_DIAGNOSTIC_STAGES = setOf("capture_started", "capture_stopped", "playout_started", "playout_stopped", "capture_error", "playout_error",
     "media_timeout", "timestamp_overlap_corrected", "transport_started", "transport_open", "audio_ready", "transport_timeout", "voice_connecting",
     "context_ready", "token_ready", "token_error", "provider_key_ready", "provider_ready", "provider_error", "voice_error", "provider_setup_sent",
-    "provider_setup_failed", "reach_failed") + CALL_STAGE_NAMES
+    "provider_setup_failed", "reach_failed", NETWORK_SAMPLE_STAGE) + CALL_STAGE_NAMES
 
 private val DIAGNOSTIC_ERROR_CODE = Regex("http_[45][0-9]{2}|timeout|dns|tls|network|invalid_response")
 private val CAUSE_CLASSES = setOf("ssl_handshake", "ssl_peer", "ssl_protocol", "ssl_transport", "socket_timeout", "dns", "connect", "eof", "io", "other")
@@ -97,10 +127,22 @@ internal fun startFailedStage(stages: List<JSONObject>): String? =
 private fun startStage(value: JSONObject): JSONObject? {
     val stage = value.optString("stage").takeIf { it in START_DIAGNOSTIC_STAGES } ?: return null
     val elapsed = value.optLong("elapsed_ms", -1).takeIf { it >= 0 } ?: return null
+    // A network sample carries exactly its five fields; any other stage carries none of them.
+    val network = NETWORK_SAMPLE_FIELDS.any { value.has(it) }
+    if ((stage == NETWORK_SAMPLE_STAGE) != network || network && !validNetworkSample(value)) return null
     return JSONObject().put("stage", stage).put("elapsed_ms", elapsed).apply {
         value.optString("error_code").takeIf { DIAGNOSTIC_ERROR_CODE.matches(it) }?.let { put("error_code", it) }
         value.optString("cause_class").takeIf { it in CAUSE_CLASSES }?.let { put("cause_class", it) }
+        if (network) for (field in NETWORK_SAMPLE_FIELDS) put(field, value.get(field))
     }
+}
+
+private fun validNetworkSample(value: JSONObject): Boolean {
+    if (!NETWORK_SAMPLE_BOOLS.all { value.opt(it) is Boolean }) return false
+    val changes = value.opt("changes")
+    if (changes !is Number) return false
+    val count = changes.toLong()
+    return count in 0..1_000_000 && count.toDouble() == changes.toDouble()
 }
 
 /**
@@ -126,6 +168,14 @@ internal fun callStartRow(eventId: String, callId: String?, tappedAtEpochMs: Lon
 internal fun takesStartDiagnostics(context: JSONObject): Boolean =
     context.optInt("call_contract", 0) >= 3 && context.optJSONObject("call_capabilities")?.optBoolean("call_diagnostics") == true
 
+/** Whether this Hermes takes a call's in-call network samples (a 1.2.8 plugin refuses a row that carries them). */
+internal fun takesNetworkDiagnostics(context: JSONObject): Boolean =
+    context.optInt("call_contract", 0) >= 3 && context.optJSONObject("call_capabilities")?.optBoolean("network_diagnostics") == true
+
+/** A start's stages for a Hermes that does or does not take network samples: an older plugin must get its exact old row. */
+internal fun startStagesFor(stages: List<JSONObject>, network: Boolean): List<JSONObject> =
+    if (network) stages else stages.filterNot { it.optString("stage") == NETWORK_SAMPLE_STAGE }
+
 /**
  * Call-start rows kept on the phone until a Hermes that takes them has them: at most [maxRows] for [maxAgeMs], per account and
  * profile. Rows of a Hermes that never advertised the route wait; nothing probes for it.
@@ -135,6 +185,7 @@ internal class CallStartDiagnostics(private val file: File, private val now: () 
     private val lock = Any()
     private val sending = Mutex()
     private val capable = java.util.concurrent.ConcurrentHashMap<String, Int>()
+    private val networkCapable = java.util.concurrent.ConcurrentHashMap<String, Boolean>()
     private fun key(scope: Scope) = scope.copy(session = "").key
 
     private fun load(): MutableList<JSONObject> {
@@ -162,10 +213,29 @@ internal class CallStartDiagnostics(private val file: File, private val now: () 
     }
 
     /** What a context read from [scope]'s Hermes says about this route; remembered while the app runs. */
-    fun learned(scope: Scope, context: JSONObject) { capable[key(scope)] = if (takesStartDiagnostics(context)) context.optInt("call_contract") else 0 }
+    fun learned(scope: Scope, context: JSONObject) {
+        capable[key(scope)] = if (takesStartDiagnostics(context)) context.optInt("call_contract") else 0
+        networkCapable[key(scope)] = takesNetworkDiagnostics(context)
+    }
     /** The call contract [scope]'s Hermes last advertised; 2 when none is known. */
     fun contract(scope: Scope): Int = capable[key(scope)]?.takeIf { it >= 3 } ?: 2
     fun takes(scope: Scope): Boolean = (capable[key(scope)] ?: 0) >= 3
+    /** Whether [scope]'s Hermes takes in-call network samples; an unread context takes none. */
+    fun takesNetwork(scope: Scope): Boolean = networkCapable[key(scope)] == true
+
+    private fun stripNetworkStages(rows: List<JSONObject>): Boolean {
+        var stripped = false
+        for (row in rows) {
+            val stages = row.optJSONArray("stages") ?: continue
+            for (index in stages.length() - 1 downTo 0) {
+                if (stages.optJSONObject(index)?.optString("stage") == NETWORK_SAMPLE_STAGE) {
+                    stages.remove(index)
+                    stripped = true
+                }
+            }
+        }
+        return stripped
+    }
 
     /**
      * Sends [scope]'s rows in batches of at most 20 rows and 16 KiB. True once none is left; false when Hermes is not known to
@@ -173,14 +243,24 @@ internal class CallStartDiagnostics(private val file: File, private val now: () 
      */
     suspend fun flush(scope: Scope, request: suspend (String, String, JSONObject?) -> JSONObject, timeoutMs: Long = 5_000): Boolean = sending.withLock {
         var sent = true
+        var legacyRetry = false
         while (sent) {
             if (!takes(scope)) return@withLock pending(scope).isEmpty()
-            val batch = batch(pending(scope))
+            val rows = pending(scope)
+            // A plugin may have been rolled back while a newer row waited offline. Preserve the rest of that row and batch.
+            if (legacyRetry || !takesNetwork(scope)) stripNetworkStages(rows)
+            val batch = batch(rows)
             if (batch.isEmpty()) return@withLock true
             sent = try { withTimeoutOrNull(timeoutMs) { request(CALL_DIAGNOSTICS_PATH, "POST", JSONObject().put("diagnostics", JSONArray(batch))) }?.has("stored") == true }
                 catch (error: CancellationException) { throw error }
-                // Refused as invalid: retrying the same rows can never succeed.
-                catch (error: ApiFailure) { error.status in setOf(400, 413, 422) }
+                catch (error: ApiFailure) {
+                    // Old Hermes may be back before the next context refresh. Retry the same IDs once in its schema.
+                    if (!legacyRetry && error.status in setOf(400,422) && stripNetworkStages(batch)) {
+                        legacyRetry = true
+                        continue
+                    }
+                    error.status in setOf(400,413,422)
+                }
                 catch (_: Exception) { false }
             if (sent) remove(scope, batch.map { it.optString("client_event_id") }.toSet())
         }

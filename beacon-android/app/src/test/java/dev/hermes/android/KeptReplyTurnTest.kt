@@ -79,9 +79,8 @@ class KeptReplyTurnTest {
         assertEquals(listOf("10", "unconfirmed:a", "unconfirmed:b", "30"), ids(placeKeptReplies(shown, listOf(kept("a") to "10", kept("b") to "10"))))
     }
 
-    // Owner, 25 Nov: a reply kept in the running turn came back above a newer question with no time, so it drew below every newer message and hid the
-    // new message and its answer. A copy the older build kept with no time must keep its own turn, and it must show a time.
-    @Test fun aKeptReplyWithNoTimeStaysAboveANewerMessageAndShowsThatTurnsTime() {
+    // Owner, 29 Nov: place the reply by its turn and show only the row's own timestamp or its observed completion.
+    @Test fun anUndatedKeptReplyStaysAboveANewerMessage() {
         val shown = listOf(user(10, "First").at(1_700_000_000_000L), assistant(11, "Part").at(1_700_000_020_000L),
             user(30, "Second").at(1_700_000_600_000L), assistant(31, "Answer").at(1_700_000_620_000L))
         // The row Hermes saved was dropped from a partial read, so Beacon kept it as unconfirmed-history:21 with no time (1.2.4 and earlier).
@@ -90,16 +89,16 @@ class KeptReplyTurnTest {
         assertEquals("it stays with its own turn, never under the newer answer",
             listOf("10", "11", "unconfirmed-history:21", "30", "31"), ids(placed))
         val reply = placed.single { it.id == "unconfirmed-history:21" }
-        assertEquals("its bubble shows the time of the message it sits after", 1_700_000_020_000L, reply.recordedAt)
-        assertTrue("never a blank time", messageTimeLabel(reply.recordedAt, java.util.TimeZone.getTimeZone("UTC"), java.util.Locale.US)!!.isNotBlank())
+        assertEquals(0L, reply.recordedAt)
+        assertEquals(null, messageTimeLabel(reply.recordedAt))
     }
 
-    @Test fun aBoundKeptReplyWithNoTimeAlsoGetsTheTimeOfItsTurn() {
+    @Test fun aBoundKeptReplyWithNoClockKeepsItsPlace() {
         val shown = listOf(user(10, "First").at(1_700_000_000_000L), assistant(11, "Part").at(1_700_000_020_000L),
             user(30, "Second").at(1_700_000_600_000L), assistant(31, "Answer").at(1_700_000_620_000L))
         val placed = placeKeptReplies(shown, listOf(kept("Lost reply") to "10"))
         assertEquals(listOf("10", "11", "unconfirmed:Lost reply", "30", "31"), ids(placed))
-        assertEquals(1_700_000_020_000L, placed.single { it.id == "unconfirmed:Lost reply" }.recordedAt)
+        assertEquals(0L, placed.single { it.id == "unconfirmed:Lost reply" }.recordedAt)
     }
 
     @Test fun aKeptReplyRebuiltFromASavedRowWithNoTimeStaysWithThatRowNotAtTheBottom() {
@@ -108,7 +107,7 @@ class KeptReplyTurnTest {
         val history = Message("unconfirmed-history:21", "assistant", "Part", displayKind = "unconfirmed_reply")
         val placed = placeKeptReplies(shown, listOf(history to ""))
         assertEquals("20 is gone from this window, so its saved row sits after 11, never under 31", listOf("10", "11", "unconfirmed-history:21", "30", "31"), ids(placed))
-        assertEquals(1_700_000_020_000L, placed.single { it.id == "unconfirmed-history:21" }.recordedAt)
+        assertEquals(0L, placed.single { it.id == "unconfirmed-history:21" }.recordedAt)
     }
 
     @Test fun timedKeptRepliesKeepTodayOrder() {
@@ -121,45 +120,43 @@ class KeptReplyTurnTest {
 
     private fun Message.at(millis: Long) = copy(recordedAt = millis)
 
-    // The retained reply is a message of its turn: it carries that turn's clock, so Message.from reads a real recordedAt and BubbleMeta draws the time.
-    @Test fun aRetainedReplyIsWrittenWithItsTurnsTime() {
+    @Test fun aRetainedReplyUsesItsObservedCompletionTime() {
         val asked = json("row_id" to 10, "role" to "user", "content" to "First", "timestamp" to 1_700_000_000.0)
         val chat = ChatState(sessionId = "chat", streamId = "runtime-1", liveText = "Streamed answer",
             raw = json("messages" to JSONArray().put(asked)))
-        val kept = retainUnconfirmedReply(chat).raw.getJSONArray("_unconfirmed_replies").getJSONObject(0)
-        assertEquals("the turn's own start", 1_700_000_000_000L, kept.optLong("timestamp"))
-        assertEquals(1_700_000_000_000L, Message.from(kept, 0, "chat").recordedAt)
+        val kept = retainUnconfirmedReply(chat, 1_700_000_020_123L).raw.getJSONArray("_unconfirmed_replies").getJSONObject(0)
+        assertEquals(1_700_000_020_123L, Message.from(kept, 0, "chat").recordedAt)
     }
 
     @Test fun aRetainedReplyKeepsItsOwnTimeWhenKeptAgain() {
         val asked = json("row_id" to 10, "role" to "user", "content" to "First", "timestamp" to 1_700_000_000.0)
         val first = retainUnconfirmedReply(ChatState(sessionId = "chat", streamId = "runtime-1", liveText = "Streamed answer",
-            raw = json("messages" to JSONArray().put(asked))))
-        val keptAt = first.raw.rows("_unconfirmed_replies").single().optLong("timestamp")
+            raw = json("messages" to JSONArray().put(asked))), 1_700_000_020_123L)
+        val keptAt = first.raw.rows("_unconfirmed_replies").single().getLong("_observed_at")
         // A second keep of the same words, with the clock far ahead, leaves that copy's time alone.
         val again = retainUnconfirmedReply(first.copy(liveText = "Streamed answer"))
         val kept = again.raw.rows("_unconfirmed_replies").single()
         assertEquals(1, again.raw.rows("_unconfirmed_replies").size)
-        assertEquals(keptAt, kept.optLong("timestamp"))
+        assertEquals(keptAt, kept.getLong("_observed_at"))
     }
 
-    @Test fun aRetainedReplyKeptBeforeItsQuestionIsARowStillNamesItsTurnForItsTime() {
+    @Test fun anUndatedReplyDoesNotBorrowTheLocalSendTime() {
         // The phone's own send is already accepted but its question is not a held row yet: the send's own boundary keeps the time.
         val chat = ChatState(sessionId = "chat", streamId = "runtime-1", liveText = "Streamed answer",
             queued = listOf(QueuedMessage("First", id = "local", submissionId = "sub-1", createdAt = 1_700_000_500_000L)),
             raw = json("_display_submission_id" to "sub-1"))
         val kept = retainUnconfirmedReply(chat).raw.rows("_unconfirmed_replies").single()
-        assertEquals(1_700_000_500_000L, kept.optLong("timestamp"))
+        assertEquals(0L, Message.from(kept, 0, "chat").recordedAt)
     }
 
-    @Test fun aSavedReplyRowWithNoTimeKeepsTheTurnBoundaryInsteadOfNone() {
+    @Test fun aSavedReplyWithNoTimeKeepsItsIdentityWithoutAcquiringAClock() {
         val asked = json("row_id" to 10, "role" to "user", "content" to "First", "timestamp" to 1_700_000_000.0)
         val reply = json("row_id" to 11, "role" to "assistant", "content" to "Answer")
         val before = json("session_id" to "chat", "profile" to "default", "messages" to JSONArray().put(asked).put(reply))
         val after = mergeChatProjection(before, json("session_id" to "chat", "profile" to "default",
             "messages" to JSONArray().put(asked)))
         val kept = after.rows("_unconfirmed_replies").single()
-        assertTrue("a retained reply always has a clock", kept.optLong("timestamp") > 0L)
+        assertEquals("No clock was recorded for this reply", 0L, kept.optLong("timestamp"))
         assertEquals(Message.from(kept, 0, "chat").recordedAt, kept.optLong("timestamp"))
     }
 }

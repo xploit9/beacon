@@ -15,6 +15,9 @@ import androidx.compose.ui.semantics.SemanticsActions
 import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.assertTextContains
 import androidx.compose.ui.test.junit4.createAndroidComposeRule
+import androidx.compose.ui.test.captureToImage
+import androidx.compose.ui.test.onRoot
+import androidx.compose.ui.graphics.asAndroidBitmap
 import androidx.compose.ui.test.onAllNodesWithTag
 import androidx.compose.ui.test.onAllNodesWithText
 import androidx.compose.ui.test.onFirst
@@ -31,12 +34,16 @@ import androidx.compose.ui.unit.dp
 import androidx.test.platform.app.InstrumentationRegistry
 import dev.hermes.android.BeaconTheme
 import dev.hermes.android.ui.ChatListRow
+import dev.hermes.android.ui.NativeLocalization
 import dev.hermes.android.ui.RowAction
+import dev.hermes.android.ui.ScheduleDeliveryError
 import dev.hermes.android.ui.ScheduleStatusChip
 import dev.hermes.android.ui.SettingsTextFieldRow
 import dev.hermes.android.ui.SpaceListRow
 import dev.hermes.android.ui.UpNextRow
 import dev.hermes.android.ui.nativeMetadataStyle
+import dev.hermes.android.ui.uiText
+import dev.hermes.android.tasks.scheduleDeliveryError
 import org.json.JSONObject
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertTrue
@@ -65,6 +72,12 @@ class VisualFixesV2bUiTest {
 
     /** Where the first line of the text [text] starts and ends, in pixels from the left edge of the screen. */
     private fun box(text: String) = compose.onNodeWithText(text, useUnmergedTree = true).fetchSemanticsNode().boundsInRoot
+
+    private fun saveShot(name: String) {
+        val image = compose.onRoot().captureToImage().asAndroidBitmap()
+        val dir = java.io.File(compose.activity.filesDir, "fixux3c-shots").apply { mkdirs() }
+        java.io.File(dir, "$name.png").outputStream().use { image.compress(android.graphics.Bitmap.CompressFormat.PNG, 100, it) }
+    }
 
     private fun lineSpan(text: String): Pair<Float, Float> {
         val node = compose.onNodeWithText(text, useUnmergedTree = true).fetchSemanticsNode()
@@ -166,23 +179,60 @@ class VisualFixesV2bUiTest {
         .put("last_status", "error").put("last_error", error)
 
     @Test fun aFailedChipShowsItsReasonBesideIt() {
-        show(rtl = false) { ScheduleStatusChip(job("Gateway timed out")) }
+        show(rtl = false) { ScheduleStatusChip(job("Script timed out after 120s: /synthetic/scripts/report.py")) }
         compose.onNodeWithTag("schedule-status:j").assertIsDisplayed()
         compose.onNodeWithText("Failed").assertIsDisplayed()
-        compose.onNodeWithTag("schedule-failure:j").assertIsDisplayed().assertTextContains("Gateway timed out")
+        compose.onNodeWithTag("schedule-failure:j").assertIsDisplayed().assertTextContains("The script timed out.")
     }
 
     @Test fun aFailedChipWithoutAReasonIsJustTheChip() {
-        show(rtl = false) { ScheduleStatusChip(job("")) }
+        show(rtl = false) { ScheduleStatusChip(job("Gateway timed out")) }
         compose.onNodeWithTag("schedule-status:j").assertIsDisplayed()
         compose.onNodeWithText("Failed").assertIsDisplayed()
         compose.onAllNodesWithTag("schedule-failure:j").assertCountEquals(0)
     }
 
     @Test fun aFailedChipAndItsReasonStillShowAtLargeText() {
-        show(rtl = false, fontScale = 1.3f) { ScheduleStatusChip(job("The model returned an empty answer, so nothing was sent to your chat")) }
+        show(rtl = false, fontScale = 1.3f) { ScheduleStatusChip(job("Agent completed but produced empty response (model error, timeout, or misconfiguration)")) }
         compose.onNodeWithTag("schedule-status:j").assertIsDisplayed()
         compose.onNodeWithTag("schedule-failure:j").assertIsDisplayed()
+    }
+
+    @Test fun arabicScheduleInterruptionUsesCatalogCopy() {
+        assertArabicScheduleReason("Interrupted by shutdown before terminal completion.", "توقّف التشغيل قبل اكتماله.")
+    }
+
+    @Test fun arabicScheduleScriptTimeoutUsesCatalogCopy() {
+        assertArabicScheduleReason("Script timed out after 120s: /synthetic/scripts/report.py", "انتهت مهلة تشغيل البرنامج النصي.")
+    }
+
+    private fun assertArabicScheduleReason(reason: String, expected: String) {
+        val app = compose.activity.application as dev.hermes.android.BeaconApplication
+        app.readTranslations()
+        show(rtl = true, fontScale = 1.3f) { NativeLocalization("ar") { ScheduleStatusChip(job(reason)) } }
+        compose.onNodeWithTag("schedule-status:j").assertIsDisplayed()
+        compose.onNodeWithTag("schedule-failure:j").assertIsDisplayed().assertTextContains(expected)
+    }
+
+    /** UX-REVIEW2 P2-7 (Root, 2 Dec): a delivery failure is one short line, never Hermes' adapter sentence. */
+    @Test fun aDeliveryFailureIsOneShortLineNotTheAdapterSentence() {
+        val failed = JSONObject().put("id", "d").put("last_status", "delivery_failed")
+            .put("last_delivery_error", "live adapter send failed: That thread is no longer available; live adapter delivery to phone:20261027_083206_0332e1 failed")
+        show(rtl = false) { ScheduleDeliveryError(uiText(scheduleDeliveryError(failed))) }
+        compose.onNodeWithText("Couldn't deliver this result.").assertIsDisplayed()
+        compose.onAllNodesWithText("live adapter", substring = true).assertCountEquals(0)
+        saveShot("schedule-delivery-en-dark-1.0")
+    }
+
+    @Test fun inArabicAtLargeTextTheDeliveryFailureIsOneShortLine() {
+        val failed = JSONObject().put("id", "d").put("last_status", "delivery_failed")
+            .put("last_delivery_error", "live adapter send failed: That thread is no longer available")
+        show(rtl = true, fontScale = 1.3f) { NativeLocalization("ar") { ScheduleDeliveryError(uiText(scheduleDeliveryError(failed))) } }
+        compose.waitUntil(10_000) { compose.onAllNodesWithText("تعذّر تسليم هذه النتيجة.").fetchSemanticsNodes().isNotEmpty() }
+        val text = compose.onNodeWithText("تعذّر تسليم هذه النتيجة.")
+        text.assertIsDisplayed()
+        compose.onAllNodesWithText("live adapter", substring = true).assertCountEquals(0)
+        saveShot("schedule-delivery-ar-1.3")
     }
 
     // Item 5: "What Beacon calls you" keeps a label, empty or filled.

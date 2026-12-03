@@ -114,6 +114,8 @@ class LostReplyChoiceUiTest {
     @Test fun aWaitingMessageGetsTheChoiceAndSendLetsTheLostReplyGoThenSendsIt() = withFixture { vm, fixture, scope ->
         fixture.lostPending = lost()
         val waiting = QueuedMessage("Send this after the restart")
+        // The send claims this exact attempt in Room, so the displayed queue must have a saved copy.
+        runBlocking { app.cache.write(scope, "draft", Draft(queued = listOf(waiting)).encode(), protected = true) }
         compose.runOnIdle { flow<ChatState>(vm, "_chat").value = vm.chat.value.copy(queued = listOf(waiting)) }
         compose.runOnIdle { look(vm, scope) }
         compose.waitUntil(15_000) { vm.chat.value.lostWaiting }
@@ -133,9 +135,18 @@ class LostReplyChoiceUiTest {
         compose.waitUntil(15_000) { fixture.resolvedLost.toList() == listOf("lost-a") }
         val resolve = fixture.requests.single { it.string("method") == "prompt.resolve_unknown" }.getJSONObject("params")
         assertEquals(5, resolve.getInt("execution_generation"))
-        compose.waitUntil(20_000) { submitted(fixture) == listOf("Send this after the restart") }
+        try { compose.waitUntil(20_000) { submitted(fixture) == listOf(waiting.text) } }
+        catch (timeout: androidx.compose.ui.test.ComposeTimeoutException) {
+            val stored = runBlocking { app.cache.read(scope, "draft")?.let(Draft::decode) }
+            val onScreen = vm.chat.value.queued.any { it.id == waiting.id && it.submissionId == waiting.submissionId }
+            val durable = stored?.queued?.any { it.id == waiting.id && it.submissionId == waiting.submissionId } == true
+            throw AssertionError("Lost reply resolved but waiting message did not submit (onScreen=$onScreen, durable=$durable)", timeout)
+        }
         compose.waitUntil(15_000) { !vm.chat.value.lostWaiting }
         compose.onAllNodesWithTag("lost-reply-choice").assertCountEquals(0)
+        val turnRequests = fixture.requests.filter { it.string("method") in setOf("prompt.resolve_unknown", "prompt.submit") }
+        assertEquals(listOf("prompt.resolve_unknown", "prompt.submit"), turnRequests.map { it.string("method") })
+        assertEquals(waiting.submissionId, turnRequests.last().getJSONObject("params").string("submission_id"))
     }
 
     /**
@@ -982,7 +993,10 @@ class LostReplyChoiceUiTest {
         } finally { recorder.cancel() }
     }
 
-    /** P3-2: asking Hermes what it waits on (here the Refresh question tap) closes the connection the ask opened. */
+    /**
+     * P3-2: asking Hermes what it waits on (here the Refresh question tap) leaves no connection open behind it. steer-129 part 7: since Part 5
+     * the read may ride the open chat's own socket, which stays bound to that chat on screen; that one is fine, and no other may stay.
+     */
     @Test fun aPromptReadClosesTheConnectionItOpened() = withFixture { vm, fixture, _ ->
         fixture.canonicalOpenPrompts += syntheticApproval("prompt-read")
         val mark = fixture.nativeSocketMethods.size
@@ -990,8 +1004,16 @@ class LostReplyChoiceUiTest {
         compose.waitUntil(15_000) { vm.chat.value.approval?.string("approval_id") == "prompt-read" }
         Thread.sleep(2_000); compose.waitForIdle()
         val readers = readSockets(fixture, mark)
-        assertTrue("a prompt read was made: ${fixture.nativeSocketMethods.drop(mark)}", readers.isNotEmpty())
-        assertEquals("every connection that only read is closed: ${fixture.nativeSocketMethods.drop(mark)}", emptySet<Int>(), readers - fixture.closedSockets)
+        val calls = fixture.nativeSocketMethods.drop(mark)
+        assertTrue("a prompt read was made: $calls", readers.isNotEmpty())
+        val open = readers - fixture.closedSockets
+        assertTrue("at most the open chat's own socket stays: $open, $calls", open.size <= 1)
+        if (open.isNotEmpty()) {
+            assertEquals("the one left views the chat on screen and nothing else does: $calls", open.toList(), fixture.viewersOf("chat-a"))
+            assertTrue("it is the app's own, bound to that chat", requireNotNull(vm.client).nativeChatBound("chat-a"))
+        }
+        compose.runOnIdle { vm.client?.closeNative() }
+        assertEquals("closing the app's own leaves no reader open: $calls", emptySet<Int>(), readers - fixture.closedSockets)
     }
 
     /** P3-3: a card from before Hermes restarted does not stay beside the lost reply's choice: Hermes is asked what it still waits on (nothing). */

@@ -1,6 +1,7 @@
 package dev.hermes.android.health
 
 import dev.hermes.android.ui.PLUGIN_HEALTH_PATH
+import dev.hermes.android.ui.HealthTarget
 import dev.hermes.android.ui.PluginHealthStrings
 import dev.hermes.android.ui.SettingsStatus
 import dev.hermes.android.ui.normalized
@@ -43,6 +44,20 @@ class PluginHealthTest {
         assertEquals("Ready", health.notifications.text)
         assertEquals(SettingsStatus.Ok, health.overall)
         assertEquals("Healthy", health.overallText)
+        assertNull(health.compatibility)
+    }
+
+    @Test fun aHermesCompatibilityGapCallsForABeaconUpdate() {
+        val reply = answer().put("compatibility", JSONObject().put("state", "incompatible"))
+        val health = pluginHealthOf(reply, false)!!
+        assertEquals(SettingsStatus.Attention, health.overall)
+        assertEquals("Version", health.cause)
+        assertEquals("Update Beacon on your Hermes", health.compatibility?.text)
+        assertEquals(HealthTarget.AppUpdates, health.compatibility?.target)
+        for (state in listOf("unknown", "compatible")) {
+            reply.put("compatibility", JSONObject().put("state", state))
+            assertNull(pluginHealthOf(reply, false)!!.compatibility)
+        }
     }
 
     @Test fun theVersionShownIsTheInstalledOneAndAnUnreadableVersionHidesTheSection() {

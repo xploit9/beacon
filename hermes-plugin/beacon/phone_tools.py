@@ -182,18 +182,13 @@ def validate(name, args):
 
 
 def _session_row(profile, session_id):
-    from tui_gateway import server
-    with server._profile_db({'profile': profile}) as db:
+    with sys.modules['beacon_native'].profile_db({'profile': profile}) as db:
         return db.get_session(session_id) if db else None
 
 
 def _scheduled_run(row):
     """A scheduled job's own session: Hermes' scheduler principal, which is the owner's cron work, not another user's chat."""
-    try:
-        from hermes_state_keys import CRON_PRINCIPAL_ID
-    except ImportError:
-        CRON_PRINCIPAL_ID = 'cron-owner'
-    return row.get('source') == 'cron' and row.get('user_id') in (None, '', CRON_PRINCIPAL_ID)
+    return row.get('source') == 'cron' and row.get('user_id') in (None, '', sys.modules['beacon_native'].session_store().CRON_PRINCIPAL_ID)
 
 
 def authorize(session_id):

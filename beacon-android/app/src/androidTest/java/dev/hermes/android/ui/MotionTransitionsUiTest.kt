@@ -4,12 +4,14 @@ import androidx.activity.ComponentActivity
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.requiredSize
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.test.*
 import androidx.compose.ui.test.junit4.createAndroidComposeRule
 import androidx.compose.ui.text.input.TextFieldValue
@@ -94,7 +96,7 @@ class MotionTransitionsUiTest {
     }
 
     /** Mounts the real chat (or the real app root) over a projection; no client is attached, so nothing can leave the phone. */
-    private fun host(root: Boolean = false, draft: String = "", connected: Boolean = false, wide: Boolean = false) {
+    private fun host(root: Boolean = false, draft: String = "", connected: Boolean = false, wide: Boolean = false, drawerOnly: Boolean = false, narrowRoot: Boolean = false) {
         check(!app.calls.state.value.active && app.calls.service == null) { "Never replace an active real call" }
         target = scope()
         calls = callFlow()
@@ -107,14 +109,22 @@ class MotionTransitionsUiTest {
             field("sourceScope", target)
             flow<AppState>("_ui").value = AppState(origin = target.origin, authenticated = true, owner = target.owner, profile = target.profile,
                 chatProfile = target.profile, tab = "Chat", connected = connected, loading = false, restoringSession = false, initialChatReady = true)
+            val messages = raw.rows("messages").mapIndexed { index, row -> Message.from(row, index, target.session) }
+            val savedAnchor = root && wide
             flow<ChatState>("_chat").value = ChatState(sessionId = target.session, title = "Motion", raw = raw,
-                messages = raw.rows("messages").mapIndexed { index, row -> Message.from(row, index, target.session) }, projectionReady = true)
+                messages = messages, projectionReady = true, anchorId = if (savedAnchor) messages[3].id else "",
+                anchor = if (savedAnchor) 3 else 0, anchorOffset = if (savedAnchor) 9 else 0)
             if (draft.isNotEmpty()) flow<TextFieldValue>("_composer").value = TextFieldValue(draft)
         }
         compose.setContent {
             NativeLocalization("en") { BeaconTheme { NativeWindowLayout(compose.activity) {
                 Box(Modifier.fillMaxSize()) {
-                    if (root) BeaconRoot(vm)
+                    if (drawerOnly) Box(Modifier.widthIn(max = 410.dp).fillMaxSize()) { SessionList(vm, Modifier.fillMaxSize().testTag("navigation-menu")) }
+                    else if (narrowRoot) Box(Modifier.widthIn(max = 410.dp).fillMaxSize()) { BeaconRoot(vm) }
+                    else if (root && wide) CompositionLocalProvider(LocalDensity provides Density(1f)) {
+                        Box(Modifier.requiredSize(900.dp, 600.dp)) { BeaconRoot(vm) }
+                    }
+                    else if (root) BeaconRoot(vm)
                     else if (wide) CompositionLocalProvider(LocalAssistantName provides "Beacon", LocalBeaconSettings provides JSONObject(), LocalDensity provides Density(1f)) {
                         Box(Modifier.requiredSize(900.dp, 600.dp)) { ChatScreen(vm) }
                     } else CompositionLocalProvider(LocalAssistantName provides "Beacon", LocalBeaconSettings provides JSONObject(), LocalDensity provides Density(1f)) {
@@ -127,11 +137,255 @@ class MotionTransitionsUiTest {
         compose.waitForIdle()
     }
 
+    @OptIn(androidx.compose.runtime.InternalComposeTracingApi::class)
+    @Test fun streamingTextUpdatesTheReplyWithoutRecomposingTheComposerOrSavedRows() = animations("0") {
+        val bodies = java.util.concurrent.atomic.AtomicInteger()
+        val composers = java.util.concurrent.atomic.AtomicInteger()
+        val savedRows = java.util.concurrent.atomic.AtomicInteger()
+        val tracer = object : androidx.compose.runtime.CompositionTracer {
+            override fun isTraceInProgress() = true
+            override fun traceEventStart(key: Int, dirty1: Int, dirty2: Int, info: String) {
+                if (info.startsWith("dev.hermes.android.ui.ChatScreenBody (")) bodies.incrementAndGet()
+                if (info.startsWith("dev.hermes.android.ui.Composer (")) composers.incrementAndGet()
+                if (info.startsWith("dev.hermes.android.ui.MessageRow (")) savedRows.incrementAndGet()
+            }
+            override fun traceEventEnd() = Unit
+        }
+        androidx.compose.runtime.Composer.setTracer(tracer)
+        try {
+            host()
+            val state = flow<ChatState>("_chat")
+            compose.runOnIdle { state.value = state.value.copy(streamId = "synthetic-stream", liveText = "Stream 0") }
+            compose.onNodeWithTag("conversation-transcript").performScrollToNode(hasTestTag("live-status"))
+            compose.onNodeWithText("Stream 0").assertExists()
+            assertTrue("The tracer observed the conversation entering composition", bodies.get() > 0)
+            val initial = bodies.get()
+            val initialComposers = composers.get()
+            val initialRows = savedRows.get()
+            assertTrue("The tracer observed the composer and a saved row in the initial chat", initialComposers > 0 && initialRows > 0)
+            for (index in 1..8) {
+                compose.runOnIdle { state.value = state.value.copy(liveText = "Stream $index") }
+                compose.onNodeWithText("Stream $index").assertExists()
+            }
+            InstrumentationRegistry.getInstrumentation().sendStatus(2, android.os.Bundle().apply {
+                putString("render_counts", "updates=8 conversation=${bodies.get()-initial} composer=${if (initialComposers>0) composers.get()-initialComposers else null} saved_rows=${if (initialRows>0) savedRows.get()-initialRows else null}")
+            })
+            assertEquals("The conversation body stays at rest for eight text-only updates", 0, bodies.get() - initial)
+            assertTrue("Composer ran ${composers.get() - initialComposers} times for eight text-only updates", composers.get() - initialComposers <= 1)
+            assertEquals("Saved messages stay at rest", 0, savedRows.get() - initialRows)
+        } finally {
+            androidx.compose.runtime.Composer.setTracer(null)
+        }
+    }
+
     @After fun clean() {
         runCatching { compose.runOnUiThread { if (::store.isInitialized) store.clear() } }
         runCatching { app.calls.ownerScope = null }
         runCatching { if (::calls.isInitialized) calls.value = CallState() }
         runCatching { kotlinx.coroutines.runBlocking { app.cache.delete(scope(), "session"); app.cache.delete(scope(), "draft") } }
+    }
+
+    @Test fun settingsNavigationMovesOnePageAndKeepsTheChatDraft() = animations("1") {
+        host(narrowRoot = true, draft = "A draft for my return")
+        compose.runOnIdle { vm.more("") }
+        compose.onNodeWithTag("settings-overview").assertExists()
+        compose.mainClock.autoAdvance = false
+        try {
+            compose.runOnIdle { vm.more("Appearance") }
+            compose.mainClock.advanceTimeByFrame()
+            compose.mainClock.advanceTimeBy(48)
+            compose.onAllNodesWithTag("settings-overview").assertCountEquals(0)
+            val page = compose.onNodeWithTag("appearance-settings")
+            val entering = page.fetchSemanticsNode().boundsInWindow.top
+            compose.mainClock.advanceTimeBy(300)
+            val resting = page.fetchSemanticsNode().boundsInWindow.top
+            assertTrue("The incoming page is still settling at 48 ms, then rests at its original position", entering > resting + 1f)
+            compose.onAllNodesWithTag("appearance-settings").assertCountEquals(1)
+            compose.runOnIdle { vm.backFromSettings() }
+            compose.mainClock.advanceTimeByFrame()
+            compose.onAllNodesWithTag("appearance-settings").assertCountEquals(0)
+            compose.mainClock.advanceTimeBy(300)
+            compose.onAllNodesWithTag("settings-overview").assertCountEquals(1)
+            compose.runOnIdle { vm.more("Beacon") }
+            compose.mainClock.advanceTimeBy(300)
+            compose.onNodeWithTag("voice-hero").assertExists()
+            compose.runOnIdle { vm.setVoicePage("provider") }
+            compose.mainClock.advanceTimeByFrame()
+            compose.mainClock.advanceTimeBy(48)
+            val provider = compose.onNodeWithTag("setup-voice-continue")
+            val enteringPanel = provider.fetchSemanticsNode().boundsInWindow.top
+            compose.mainClock.advanceTimeBy(300)
+            assertTrue("The provider panel uses the same entry within the Voice & calls route", enteringPanel > provider.fetchSemanticsNode().boundsInWindow.top + 1f)
+            compose.onAllNodesWithTag("setup-voice-continue").assertCountEquals(1)
+            compose.runOnIdle { vm.setVoicePage("home") }
+            compose.mainClock.advanceTimeBy(300)
+            compose.onAllNodesWithTag("voice-hero").assertCountEquals(1)
+            compose.runOnIdle { vm.tab("Chat") }
+            compose.mainClock.advanceTimeBy(300)
+            compose.onNodeWithTag("message-input").assertTextContains("A draft for my return")
+        } finally { compose.mainClock.autoAdvance = true }
+    }
+
+    @Test fun settingsPagesSwapInOneFrameWithMotionOff() = animations("0") {
+        host(narrowRoot = true)
+        compose.runOnIdle { vm.more("") }
+        compose.onNodeWithTag("settings-overview").assertExists()
+        compose.mainClock.autoAdvance = false
+        try {
+            compose.runOnIdle { vm.more("Appearance") }
+            compose.mainClock.advanceTimeByFrame()
+            compose.onAllNodesWithTag("appearance-settings").assertCountEquals(1)
+            compose.onAllNodesWithTag("settings-overview").assertCountEquals(0)
+            compose.runOnIdle { vm.backFromSettings() }
+            compose.mainClock.advanceTimeByFrame()
+            compose.onAllNodesWithTag("appearance-settings").assertCountEquals(0)
+            compose.onAllNodesWithTag("settings-overview").assertCountEquals(1)
+            compose.runOnIdle { vm.more("Beacon") }
+            compose.mainClock.advanceTimeByFrame()
+            compose.runOnIdle { vm.setVoicePage("provider") }
+            compose.mainClock.advanceTimeByFrame()
+            compose.onAllNodesWithTag("setup-voice-continue").assertCountEquals(1)
+            compose.onAllNodesWithTag("voice-hero").assertCountEquals(0)
+        } finally { compose.mainClock.autoAdvance = true }
+    }
+
+    @Test fun toolDetailsGrowAndCollapseWithoutDuplicatingTheirRow() = animations("1") {
+        val tool = json("name" to "calculator", "status" to "completed", "result" to "First line\nSecond line\nThird line")
+        compose.setContent { BeaconTheme { ToolCard(tool) } }
+        val card = compose.onNodeWithTag("tool-card")
+        val toggle = compose.onNodeWithTag("tool-card-toggle")
+        val closedHeight = card.fetchSemanticsNode().boundsInWindow.height
+        compose.mainClock.autoAdvance = false
+        try {
+            toggle.performClick()
+            compose.mainClock.advanceTimeByFrame()
+            compose.mainClock.advanceTimeBy(48)
+            val opening = card.fetchSemanticsNode().boundsInWindow.height
+            compose.mainClock.advanceTimeBy(300)
+            val fullHeight = card.fetchSemanticsNode().boundsInWindow.height
+            assertTrue("The expanded row settles over more than one frame", closedHeight < opening && opening < fullHeight)
+            compose.onAllNodesWithTag("tool-card-details").assertCountEquals(1)
+            toggle.performClick()
+            compose.mainClock.advanceTimeBy(300)
+            compose.onAllNodesWithTag("tool-card").assertCountEquals(1)
+            compose.onAllNodesWithTag("tool-card-details").assertCountEquals(0)
+            assertEquals(closedHeight, card.fetchSemanticsNode().boundsInWindow.height, 1f)
+        } finally { compose.mainClock.autoAdvance = true }
+    }
+
+    @Test fun toolDetailsOpenAndCloseInOneFrameWithMotionOff() = animations("0") {
+        val tool = json("name" to "calculator", "status" to "completed", "result" to "103")
+        compose.setContent { BeaconTheme { ToolCard(tool) } }
+        compose.mainClock.autoAdvance = false
+        try {
+            val toggle = compose.onNodeWithTag("tool-card-toggle")
+            toggle.performClick()
+            compose.mainClock.advanceTimeByFrame()
+            compose.onAllNodesWithTag("tool-card-details").assertCountEquals(1)
+            toggle.performClick()
+            compose.mainClock.advanceTimeByFrame()
+            compose.onAllNodesWithTag("tool-card-details").assertCountEquals(0)
+        } finally { compose.mainClock.autoAdvance = true }
+    }
+
+    @Test fun insertingADrawerChatMovesTheSurvivingRowOverSeveralFrames() = drawerRowChange(true)
+
+    @Test fun drawerRowsMoveInOneFrameWithMotionOff() = drawerRowChange(false)
+
+    @Test fun wideNavigationSettlesWithoutAttachingASecondTranscript() = wideNavigationChange(true)
+
+    @Test fun wideNavigationReturnsTheChatInOneFrameWithMotionOff() = wideNavigationChange(false)
+
+    private fun wideNavigationChange(motion: Boolean) = animations(if (motion) "1" else "0") {
+        host(root = true, wide = true, draft = "Draft while navigation is open")
+        val transcript = compose.onNodeWithTag("conversation-transcript")
+        val scroll = requireNotNull(TranscriptScrollProbe.state)
+        val place = 3 to 9
+        assertEquals("The saved reading position is visible", place, scroll.firstVisibleItemIndex to scroll.firstVisibleItemScrollOffset)
+        compose.mainClock.autoAdvance = false
+        try {
+            for (open in listOf(true, false)) {
+                compose.runOnIdle { vm.toggleSessions(open) }
+                compose.mainClock.advanceTimeByFrame()
+                if (motion) compose.mainClock.advanceTimeBy(48)
+                compose.onAllNodesWithTag("beacon-persistent-navigation").assertCountEquals(if (open) 1 else 0)
+                compose.onAllNodesWithTag("conversation-transcript").assertCountEquals(1)
+                val entering = transcript.fetchSemanticsNode().boundsInWindow.left
+                compose.mainClock.advanceTimeBy(300)
+                val atRest = transcript.fetchSemanticsNode().boundsInWindow.left
+                if (motion) assertTrue("The wide layout still moves at 48 ms", kotlin.math.abs(entering - atRest) > 1f)
+                else assertEquals("The new width is fully in place in one frame", atRest, entering, 1f)
+                assertSame(scroll, TranscriptScrollProbe.state)
+                assertEquals(place, scroll.firstVisibleItemIndex to scroll.firstVisibleItemScrollOffset)
+                compose.onAllNodesWithTag("conversation-transcript").assertCountEquals(1)
+            }
+            compose.onNodeWithTag("message-input").assertTextContains("Draft while navigation is open")
+        } finally { compose.mainClock.autoAdvance = true }
+    }
+
+    @Test fun aLoadedTranscriptAppearsOnceAfterItsSkeleton() = loadingChange(true)
+
+    @Test fun aLoadedTranscriptReplacesItsSkeletonInOneFrameWithMotionOff() = loadingChange(false)
+
+    private fun loadingChange(motion: Boolean) = animations(if (motion) "1" else "0") {
+        host(draft = "Draft while history loads")
+        val state = flow<ChatState>("_chat")
+        // ff1d3ed3 (P2-11): kept rows draw at once, so the skeleton stands only for a chat with nothing loaded yet.
+        val loaded = state.value.messages
+        compose.runOnIdle { state.value = state.value.copy(projectionReady = false, messages = emptyList()) }
+        compose.onNodeWithTag("chat-skeleton", useUnmergedTree = true).assertExists()
+        compose.mainClock.autoAdvance = false
+        try {
+            compose.runOnIdle { state.value = state.value.copy(projectionReady = true, messages = loaded) }
+            compose.mainClock.advanceTimeByFrame()
+            compose.onAllNodesWithTag("chat-skeleton", useUnmergedTree = true).assertCountEquals(0)
+            compose.onAllNodesWithTag("conversation-transcript").assertCountEquals(1)
+            if (motion) compose.mainClock.advanceTimeBy(48)
+            val list = compose.onNodeWithTag("conversation-transcript")
+            val entering = list.fetchSemanticsNode().boundsInWindow.top
+            val scroll = requireNotNull(TranscriptScrollProbe.state)
+            compose.mainClock.advanceTimeBy(300)
+            val resting = list.fetchSemanticsNode().boundsInWindow.top
+            if (motion) assertTrue("The loaded transcript is still entering at 48 ms", entering > resting + 1f)
+            else assertEquals(resting, entering, 1f)
+            compose.onAllNodesWithTag("conversation-transcript").assertCountEquals(1)
+            assertSame(scroll, TranscriptScrollProbe.state)
+            assertEquals("Draft while history loads", vm.composer.value.text)
+        } finally { compose.mainClock.autoAdvance = true }
+    }
+
+    private fun drawerRowChange(motion: Boolean) = animations(if (motion) "1" else "0") {
+        host(drawerOnly = true, draft = "Draft while the drawer is open")
+        val ui = flow<AppState>("_ui")
+        fun chat(id: String, order: Int) = json("id" to id, "session_id" to id, "profile" to "default", "title" to id,
+            "source" to "android", "message_count" to 2, "last_active" to 1_790_000_000L + order)
+        val first = chat("First", 3)
+        val second = chat("Second", 1)
+        val inserted = chat("Inserted", 2)
+        compose.runOnIdle { ui.value = ui.value.copy(sessions = listOf(first, second)) }
+        val row = compose.onNodeWithTag("history-row:Second")
+        row.assertIsDisplayed()
+        val start = row.fetchSemanticsNode().boundsInWindow.top
+        compose.mainClock.autoAdvance = false
+        try {
+            compose.runOnIdle { ui.value = ui.value.copy(sessions = listOf(first, inserted, second)) }
+            compose.mainClock.advanceTimeByFrame()
+            if (motion) compose.mainClock.advanceTimeBy(48)
+            val middle = row.fetchSemanticsNode().boundsInWindow.top
+            compose.mainClock.advanceTimeBy(400)
+            val end = row.fetchSemanticsNode().boundsInWindow.top
+            assertTrue("Inserting the chat moved the row below it", end > start + 1f)
+            if (motion) assertTrue("The surviving row glides to its new place", middle > start && middle < end)
+            else assertEquals("The new position is visible in one frame", end, middle, 1f)
+            compose.runOnIdle { ui.value = ui.value.copy(sessions = listOf(first, second)) }
+            compose.mainClock.advanceTimeByFrame()
+            if (motion) compose.mainClock.advanceTimeBy(400)
+            compose.onAllNodesWithTag("history-row:Inserted").assertCountEquals(0)
+            compose.onAllNodesWithTag("history-row:Second").assertCountEquals(1)
+            compose.onAllNodesWithTag("navigation-menu").assertCountEquals(1)
+            assertEquals(start, row.fetchSemanticsNode().boundsInWindow.top, 1f)
+            assertEquals("Draft while the drawer is open", vm.composer.value.text)
+        } finally { compose.mainClock.autoAdvance = true }
     }
 
     @Test fun motionOffSwapsTheCallStageAndComposerInOneFrame() = animations("0") {

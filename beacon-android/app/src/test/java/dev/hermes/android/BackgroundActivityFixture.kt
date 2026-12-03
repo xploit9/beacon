@@ -32,6 +32,8 @@ internal class BackgroundActivityFixture : WebSocket.Factory, AutoCloseable {
     val profileSchedules = JSONArray().put(json("id" to "profile-cron", "status" to "running"))
     var failMethod = ""
     var holdMethod = ""
+    lateinit var releaseHeldReply: () -> Unit
+    val refusedRuntimes = mutableSetOf<String>()
     var beforeReply: ((String) -> Unit)? = null
     var killReply = json("status" to "killed", "session_id" to "process-b", "exit_code" to 1, "completion_reason" to "killed")
     var interruptReply = json("found" to true, "subagent_id" to "worker-a")
@@ -62,10 +64,11 @@ internal class BackgroundActivityFixture : WebSocket.Factory, AutoCloseable {
                 val method = frame.getString("method")
                 val params = frame.getJSONObject("params")
                 requests += method to params.copy()
-                if (method == holdMethod) { held.complete(Unit); return true }
                 val response = json("jsonrpc" to "2.0", "id" to frame.getString("id"))
                 if (method in setOf("process.kill", "subagent.interrupt")) onStop?.invoke(method, params)
                 if (method == failMethod) response.put("error", json("code" to 5030, "message" to "unsupported_projection"))
+                else if (method in setOf("subagent.list", "process.list") && params.optString("session_id") in refusedRuntimes)
+                    response.put("error", json("code" to 4001, "message" to "session not found"))
                 else if (method in setOf("process.kill", "subagent.interrupt") && stopError != null) response.put("error", stopError!!)
                 else response.put("result", when (method) {
                     "client.capabilities" -> JSONObject()
@@ -76,8 +79,14 @@ internal class BackgroundActivityFixture : WebSocket.Factory, AutoCloseable {
                     "subagent.interrupt" -> interruptReply
                     else -> error("Unexpected RPC activity read: $method")
                 })
-                beforeReply?.invoke(method)
-                listener.onMessage(this, response.toString())
+                val payload = response.toString()
+                if (method == holdMethod) {
+                    releaseHeldReply = { listener.onMessage(this, payload) }
+                    held.complete(Unit)
+                } else {
+                    beforeReply?.invoke(method)
+                    listener.onMessage(this, payload)
+                }
                 return true
             }
         }

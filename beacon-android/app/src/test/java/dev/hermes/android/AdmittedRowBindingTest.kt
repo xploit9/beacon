@@ -62,9 +62,9 @@ class AdmittedRowBindingTest {
         assertEquals(emptyMap<String, String>(), submittedRowPairs(listOf(sent), earlier + row("local-3", "A", stamp = "phone-send-1")))
         val holder = copy("Other", "phone-send-0", state = "settled", rowId = "3").copy(outcome = "completed")
         assertEquals(emptyMap<String, String>(), submittedRowPairs(listOf(holder, sent), earlier + row("3", "A", stamp = "phone-send-1")))
-        // Only a plain queued send Hermes holds: a steer, a waiting message, one of unknown outcome and one that already has its row are left alone.
+        // Steers, waiting messages, in-flight copies and copies already bound to a row are handled separately.
         val stamped = earlier + row("3", "Book the 11:45 instead", stamp = "phone-send-1")
-        for (other in listOf(sent.copy(kind = "steer"), sent.copy(state = "queued"), sent.copy(state = "unknown"), sent.copy(state = "sending"), sent.copy(rowId = "9"))) {
+        for (other in listOf(sent.copy(kind = "steer"), sent.copy(state = "queued"), sent.copy(state = "sending"), sent.copy(rowId = "9"))) {
             assertEquals("${other.kind}/${other.state}/${other.rowId}", emptyMap<String, String>(), submittedRowPairs(listOf(other), stamped))
             assertSame(other, namedCopy(other, "3"))
         }

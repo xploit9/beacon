@@ -39,6 +39,17 @@ class ProtocolTest {
     }
 
     private val scope = Scope("https://hermes.example", "owner-a", "default", "session-a", nativeProvider = "basic")
+    @Test fun aDeletedChatRetryKeepsItsSourceAndAdmissionAcrossDraftAndReceiptReads() {
+        val row = QueuedMessage("Retry these words", deletedRetryChat = "removed-chat", deletedRetryAdmission = "original-admission")
+        val restored = Draft.decodeStored(Draft(queued = listOf(row)).encode()).queued.single()
+        assertEquals(row, restored)
+        val saved = PendingSend.create(scope, Draft(restored.text), restored)
+        assertEquals(saved, PendingSend.decode(scope, saved.encode()))
+        assertEquals("removed-chat", saved.deletedRetryChat)
+        assertEquals("original-admission", saved.deletedRetryAdmission)
+        assertEquals("", QueuedMessage.decode(json("text" to "Older queued message")).deletedRetryChat)
+    }
+
     private fun rejects(block: () -> Unit) { try { block(); fail("Expected rejection") } catch (_: IllegalArgumentException) { } }
     @Test fun identitiesIncludeEveryBoundaryAndCanonicalConversation() {
         val identities = listOf(scope, scope.copy(origin = "https://other.example"), scope.copy(owner = "owner-b"), scope.copy(profile = "research"), scope.session("session-b"))

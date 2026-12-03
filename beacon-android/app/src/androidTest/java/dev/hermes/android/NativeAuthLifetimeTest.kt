@@ -70,6 +70,9 @@ class NativeAuthLifetimeTest {
     private fun field(vm: BeaconViewModel, name: String, value: Any?) = BeaconViewModel::class.java.getDeclaredField(name).let {
         it.isAccessible = true; it.set(vm, value)
     }
+    private fun readField(vm: BeaconViewModel, name: String): Any? = BeaconViewModel::class.java.getDeclaredField(name).let {
+        it.isAccessible = true; it.get(vm)
+    }
 
     private suspend fun withModel(initial: (AuthContext) -> AuthContext = { it }, server: ((okhttp3.OkHttpClient.Builder) -> Unit)? = null, block: suspend (BeaconViewModel, AuthContext) -> Unit) {
         check(BuildConfig.DEBUG && InstrumentationRegistry.getArguments().getString("native_ui_probe") == "1")
@@ -85,7 +88,7 @@ class NativeAuthLifetimeTest {
             app.auth.persist(auth)
             // 8a344aec: a client refuses requests once the store's credential epoch has moved past the one it was built at (a stale view),
             // so, as after a real sign-in, it is built from the stored record, not before the write that advances the epoch.
-            client = BeaconClient(auth, app.auth, persistContext = false, configureHttp = server ?: { builder ->
+            client = BeaconClient(app.auth.read(auth.origin), app.auth, persistContext = false, configureHttp = server ?: { builder ->
                 builder.addInterceptor { chain ->
                     check(chain.request().url.encodedPath in setOf("/api/fs/write-text", "/auth/logout", "/api/sessions"))
                     response(chain.request(), 200, if (chain.request().url.encodedPath == "/api/sessions") """{"sessions":[]}""" else """{"ok":true}""")
@@ -201,7 +204,7 @@ class NativeAuthLifetimeTest {
         }
         queue.queued.await()
         val rotated = auth.bearer!!.copy(accessToken = "rotated", refreshToken = "rotated-refresh", issuedAt = issuedAt)
-        assertTrue(app.auth.replaceBearer(auth.bearer!!, rotated)) // Refresh CAS deliberately does not advance the account epoch.
+        assertTrue(app.auth.replaceBearer(auth.bearer!!, rotated, app.auth.read(auth.origin).signInAdmission)) // Rotation keeps this admission.
         queue.releaseIfHeld()!!
         action.join()
         assertEquals(rotated, app.auth.read(auth.origin).bearer)
@@ -278,6 +281,7 @@ class NativeAuthLifetimeTest {
     private suspend fun withNativeModel(
         initial: (AuthContext) -> AuthContext = { it },
         failAfterRefresh: Boolean = false,
+        foreground: Boolean = false,
         block: suspend (BeaconViewModel, AuthContext, NativeExperienceFixture) -> Unit,
     ) {
         check(!dev.hermes.android.push.KeepConnectedService.isEnabled(app) && !app.updates.hasPendingInstall()) { "Run saved-flow controls in an idle preview without Keep connected or a pending install" }
@@ -290,11 +294,17 @@ class NativeAuthLifetimeTest {
         try {
             withModel(initial = { auth -> initial(context(auth.bearer!!.copy(owner = fixture.scope.owner,
                 profile = fixture.scope.profile, provider = fixture.scope.nativeProvider, issuedAt = 200))) }) { vm, auth ->
-                field(vm, "foreground", false) // Exercise connection persistence without unrelated startup work.
+                // Saved reconnects require the foreground. The other controls can skip startup reads.
+                field(vm, "foreground", foreground)
                 fixture.currentRefreshToken = auth.bearer?.refreshToken.orEmpty()
                 if (failAfterRefresh) fixture.forceExpiredAccessToken = auth.bearer!!.accessToken
                 vm.profileSwitchClientFactoryForTest = { current ->
-                    BeaconClient(current, app.auth, sockets, persistContext = false, configureHttp = { builder ->
+                    // An installed client carries the live admission of the record it was built from (REVIEW-DELTA13-129 MUST 3);
+                    // a fresh sign-in's context is not the stored record and stays unstamped until its own commit proves one.
+                    val stamped = current.takeIf { it.signInAdmission != null }
+                        ?: app.auth.read(current.origin).takeIf { it == current }
+                        ?: current
+                    BeaconClient(stamped, app.auth, sockets, persistContext = false, configureHttp = { builder ->
                         builder.addInterceptor { chain ->
                             val request = chain.request()
                             val loopback = current.loopbackSession
@@ -356,7 +366,7 @@ class NativeAuthLifetimeTest {
     }
 
     @Test fun delayedHistoryCannotReplaceCookiesRetainedByProfileBootstrapOrReconnect() = runBlocking {
-        withTimeout(20_000) { withNativeModel(initial = ::cookieContext) { vm, auth, _ ->
+        withTimeout(20_000) { withNativeModel(initial = ::cookieContext, foreground = true) { vm, auth, _ ->
             val queue = HoldOneWrite()
             app.auth.ioDispatcher = queue
             val factory = requireNotNull(vm.profileSwitchClientFactoryForTest)
@@ -528,6 +538,47 @@ class NativeAuthLifetimeTest {
                 assertEquals(source.auth.cookies, copy.http.cookieJar.loadForRequest(auth.origin.toHttpUrl()).map { it.toString() })
                 assertEquals(source.auth.cookies, app.auth.read(auth.origin).cookies)
             } finally { later?.closeNative(); first.closeNative(); source.closeNative() }
+        } }
+    }
+
+    @Test fun aLateBearerResponseCannotOverrideADifferentCookieBaseline() = runBlocking {
+        for (change in listOf("replacement jar", "newer rotation", "different account")) withTimeout(15_000) { withStore { store ->
+            coroutineScope {
+                fun cookie(value: String) = "__Host-hermes_session_rt=$value; Path=/; Secure; HttpOnly"
+                val original = context(old).copy(cookies = listOf(cookie("original-cookie")))
+                val latest = if (change == "different account") context(old.copy(owner = "other"))
+                    else original
+                val retained = listOf(cookie("current-cookie"))
+                store.write(original)
+                val entered = CompletableDeferred<Unit>()
+                val release = CountDownLatch(1)
+                lateinit var source: BeaconClient
+                source = BeaconClient(store.read(old.origin), store, persistContext = false) { builder ->
+                    builder.addInterceptor { chain ->
+                        val request = chain.request()
+                        entered.complete(Unit)
+                        check(release.await(8, TimeUnit.SECONDS))
+                        val late = requireNotNull(Cookie.parse(request.url, cookie("late-cookie")))
+                        source.http.cookieJar.saveFromResponse(request.url, listOf(late))
+                        response(request, 200, """{"ok":true}""")
+                    }
+                }
+                try {
+                    val read = async { runCatching { source.nativeRequest("/api/files") } }
+                    entered.await()
+                    if (change == "newer rotation") {
+                        store.write(latest)
+                        assertTrue(store.replaceCookies(store.read(old.origin), retained, store.authorityEpoch.readVersion()))
+                    } else store.write(latest.copy(cookies = retained))
+                    val saved = store.read(old.origin)
+                    release.countDown()
+                    val answer = read.await()
+                    if (change == "different account") assertTrue(answer.exceptionOrNull() is CachedIdentityMismatch)
+                    else assertTrue(answer.getOrThrow().getBoolean("ok"))
+                    assertEquals(change, saved, store.read(old.origin))
+                    assertSame(saved.signInAdmission, store.read(old.origin).signInAdmission)
+                } finally { release.countDown(); source.closeNative() }
+            }
         } }
     }
 
@@ -745,7 +796,10 @@ class NativeAuthLifetimeTest {
         } }
     }
 
-    private suspend fun savedFlowKeepsRefresh(flow: String, backward: Boolean) = withNativeModel(failAfterRefresh = flow == "recovery") { vm, auth, fixture ->
+    private suspend fun savedFlowKeepsRefresh(flow: String, backward: Boolean) = withNativeModel(
+        failAfterRefresh = flow == "recovery",
+        foreground = flow != "notification",
+    ) { vm, auth, fixture ->
         val queue = HoldOneWrite()
         val source = "lifetime-${UUID.randomUUID()}"
         val event = "lifetime-event"
@@ -768,7 +822,7 @@ class NativeAuthLifetimeTest {
             }
             val version = app.auth.authorityEpoch.readVersion()
             val rotated = captured.copy(accessToken = "winning-access", refreshToken = "winning-refresh", issuedAt = captured.issuedAt - if (backward) 1 else 0)
-            assertTrue(app.auth.replaceBearer(captured, rotated))
+            assertTrue(app.auth.replaceBearer(captured, rotated, app.auth.read(auth.origin).signInAdmission))
             assertEquals(version, app.auth.authorityEpoch.readVersion())
             queue.releaseIfHeld()!!
             work.join()
@@ -796,9 +850,85 @@ class NativeAuthLifetimeTest {
     @Test fun notificationOpeningKeepsExactRefreshWhenClockMovesBack() = runBlocking { withTimeout(20_000) { savedFlowKeepsRefresh("notification", true) } }
 
     private fun connectFresh(vm: BeaconViewModel, auth: AuthContext): Job = BeaconViewModel::class.java
-        .getDeclaredMethod("connect", String::class.java, AuthContext::class.java).let {
-            it.isAccessible = true; it.invoke(vm, auth.origin, auth) as Job
+        .getDeclaredMethod("connect", String::class.java, AuthContext::class.java, Boolean::class.javaPrimitiveType, StallPermit::class.java).let {
+            it.isAccessible = true; it.invoke(vm, auth.origin, auth, false, null) as Job
         }
+
+    private fun freshCandidateRefresh(rejected: Boolean, change: String) = runBlocking {
+        withTimeout(20_000) {
+            withStore { store ->
+                val retained = old.copy(issuedAt = 200)
+                store.write(context(retained))
+                val original = store.read(old.origin)
+                val originalVersion = store.authorityEpoch.readVersion()
+                val incoming = retained.copy(accessToken = "candidate-access", refreshToken = "candidate-refresh", issuedAt = 100)
+                val entered = CompletableDeferred<Unit>()
+                val release = CountDownLatch(1)
+                val candidate = BeaconClient(context(incoming), store, persistContext = false) { builder ->
+                    builder.addInterceptor { chain ->
+                        val request = chain.request()
+                        val token = request.header("Authorization")?.removePrefix("Bearer ")
+                        when (request.url.encodedPath) {
+                            "/api/auth/me" -> if (token == retained.accessToken)
+                                response(request, 200, """{"user_id":"alice","provider":"basic"}""")
+                            else response(request, 401, """{"detail":"Unauthorized"}""")
+                            "/api/profiles" -> if (token == "rotated")
+                                response(request, 200, """{"profiles":[{"name":"a"}]}""")
+                            else response(request, 401, """{"detail":"Unauthorized"}""")
+                            "/auth/native/refresh" -> {
+                                assertTrue(request.body != null)
+                                entered.complete(Unit)
+                                check(release.await(8, TimeUnit.SECONDS))
+                                if (rejected) response(request, 401, """{"error":"session_expired"}""")
+                                else response(request, 200, """{"access_token":"rotated","refresh_token":"rotated-refresh","token_type":"Bearer","provider":"basic","user_id":"alice"}""")
+                            }
+                            else -> error("Unexpected fixture route " + request.url.encodedPath)
+                        }
+                    }
+                }
+                val bootstrap = async { runCatching { candidate.bootstrap() } }
+                try {
+                    entered.await()
+                    when (change) {
+                        "same bearer" -> {
+                            val replacement = incoming.copy(accessToken = "new-admission", refreshToken = "new-admission-refresh")
+                            assertTrue(store.persistIfUnchanged(context(replacement), store.authorityEpoch.readVersion()))
+                            assertEquals("The older issue time preserves the exact saved bearer", retained, store.read(old.origin).bearer)
+                            assertNotSame(original.signInAdmission, store.read(old.origin).signInAdmission)
+                        }
+                        "new bearer" -> store.write(context(incoming.copy(issuedAt = 300)))
+                        "sign out" -> store.clear(old.origin)
+                    }
+                    val beforeReply = store.read(old.origin)
+                    release.countDown()
+                    val result = bootstrap.await()
+                    if (change == "unchanged") {
+                        assertTrue(result.toString(), result.isSuccess)
+                        assertSame(original.signInAdmission, store.read(old.origin).signInAdmission)
+                        assertEquals("rotated", store.read(old.origin).bearer?.accessToken)
+                    } else {
+                        assertEquals("The late refresh leaves the retained credential intact", beforeReply.bearer, store.read(old.origin).bearer)
+                        assertSame(beforeReply.signInAdmission, store.read(old.origin).signInAdmission)
+                        val installed = if (result.isSuccess) retainedAuthForInstall(candidate.auth, savedReconnect = false,
+                            candidate.capturedSignInAdmission(),
+                            persist = { store.persistWithAdmissionIfUnchanged(candidate.auth, originalVersion, snapshot = false, selectProfileIf = null) },
+                            read = { store.read(old.origin) }) else null
+                        assertNull("An obsolete fresh attempt cannot install a client", installed)
+                    }
+                    assertNull("Adoption for retry cannot admit a fresh candidate", candidate.capturedSignInAdmission())
+                } finally {
+                    release.countDown()
+                    candidate.closeNative()
+                }
+            }
+        }
+    }
+
+    @Test fun freshCandidateRotationCannotCrossAnIdenticalReplacementBearer() = freshCandidateRefresh(false, "same bearer")
+    @Test fun freshCandidateRetirementCannotCrossAnIdenticalReplacementBearer() = freshCandidateRefresh(true, "same bearer")
+    @Test fun freshCandidateRefreshCannotCrossSignOut() = freshCandidateRefresh(false, "sign out")
+    @Test fun freshCandidateRefreshCannotOverwriteADifferentReplacementBearer() = freshCandidateRefresh(false, "new bearer")
+    @Test fun freshCandidateCanRotateWithinTheAdoptedAdmission() = freshCandidateRefresh(false, "unchanged")
 
     @Test fun freshSameSecondSignInInstallsItsIncomingCredentials() = runBlocking {
         withTimeout(20_000) { withNativeModel { vm, auth, _ ->
@@ -821,9 +951,221 @@ class NativeAuthLifetimeTest {
         } }
     }
 
+    @Test fun aFreshLoopbackWithoutACommitCannotInstallTheSavedSignIn() = runBlocking {
+        withTimeout(20_000) {
+            withNativeModel(initial = { loopbackContext("fixture-stored", it.origin) }) { vm, auth, _ ->
+                val queue = HoldOneWrite()
+                app.auth.ioDispatcher = queue
+                val otherOrigin = auth.origin.replace("lifetime-", "unrelated-")
+                val incoming = loopbackContext("fixture-incoming", auth.origin)
+                try {
+                    val opening = withContext(Dispatchers.Main.immediate) { connectFresh(vm, incoming) }
+                    queue.queued.await() // The fresh sign-in's own AuthStore write is ready to run.
+                    app.auth.write(context(old.copy(origin = otherOrigin)))
+                    checkNotNull(queue.releaseIfHeld())
+                    opening.join()
+                    assertNull("A fresh sign-in that did not commit cannot install a client", vm.client)
+                    assertFalse(vm.ui.value.authenticated)
+                    assertTrue(vm.ui.value.error.contains("Reconnect"))
+                    assertEquals(auth.loopbackSession, app.auth.read(auth.origin).loopbackSession)
+                } finally {
+                    app.auth.clear(otherOrigin)
+                }
+            }
+        }
+    }
+
+    @Test fun savedReconnectSurvivesAnotherOriginsWriteWithItsCapturedAdmission() = runBlocking {
+        withTimeout(20_000) {
+            withNativeModel(foreground = true) { vm, auth, _ ->
+                val queue = HoldOneWrite()
+                app.auth.ioDispatcher = queue
+                val otherOrigin = auth.origin.replace("lifetime-", "unrelated-")
+                try {
+                    val opening = withContext(Dispatchers.Main.immediate) { vm.connect(auth.origin) }
+                    queue.queued.await() // The saved reconnect's snapshot write is ready to run.
+                    app.auth.write(context(old.copy(origin = otherOrigin)))
+                    checkNotNull(queue.releaseIfHeld())
+                    opening.join()
+                    assertNotNull("An unrelated origin cannot end the saved sign-in", vm.client)
+                    assertTrue("The installed client permits the saved sign-in's writes", vm.client?.signInPermit()?.invoke {} == true)
+                    assertTrue(vm.ui.value.authenticated)
+                    assertEquals(auth.bearer, app.auth.read(auth.origin).bearer)
+                } finally {
+                    app.auth.clear(otherOrigin)
+                }
+            }
+        }
+    }
+
+    @Test fun aSavedReconnectCannotBorrowAReplacementLoopbackAdmission() = runBlocking {
+        withTimeout(20_000) {
+            withNativeModel(foreground = true, initial = { loopbackContext("fixture-stored", it.origin) }) { vm, auth, _ ->
+                val queue = HoldOneWrite()
+                app.auth.ioDispatcher = queue
+                val opening = withContext(Dispatchers.Main.immediate) { vm.connect(auth.origin) }
+                queue.queued.await() // The saved reconnect's snapshot write is ready to run.
+                app.auth.write(loopbackContext("fixture-replacement", auth.origin))
+                checkNotNull(queue.releaseIfHeld())
+                opening.join()
+                assertNull("A replacement sign-in's admission cannot be borrowed", vm.client)
+                assertFalse(vm.ui.value.authenticated)
+                assertTrue(vm.ui.value.error.contains("Reconnect"))
+                assertEquals("fixture-replacement", app.auth.read(auth.origin).loopbackSession?.token)
+            }
+        }
+    }
+
+    // REVIEW-DELTA11-129 MUST 2: the install is suspended after its admission was proved. A refresh that retires the saved sign-in, or replaces it with
+    // a fresh sign-in of the same account, must leave the screen without that client and say so. The seam is the last suspension before the assignment.
+    private fun replaceSameAccount(auth: AuthContext, profile: String = auth.profile) {
+        app.auth.write(auth.copy(profile = profile, bearer = auth.bearer!!.copy(profile = profile,
+            accessToken = "replacement-access", refreshToken = "replacement-refresh", issuedAt = auth.bearer!!.issuedAt + 1)))
+    }
+
+    @Test fun aConnectSuspendedBeforeInstallCannotPublishARetiredSignIn() = runBlocking {
+        withTimeout(20_000) {
+            withNativeModel(foreground = true) { vm, auth, _ ->
+                vm.beforeClientInstallForTest = { app.auth.clear(auth.origin) }
+                withContext(Dispatchers.Main.immediate) { vm.connect(auth.origin) }.join()
+                assertNull("A retired sign-in is not published", vm.client)
+                assertFalse(vm.ui.value.authenticated)
+                assertTrue("A retired sign-in reports the retryable reconnect, not '${vm.ui.value.error}'", vm.ui.value.error.contains("Reconnect"))
+                assertEquals(AuthContext(auth.origin, emptyList()), app.auth.read(auth.origin))
+            }
+        }
+    }
+
+    @Test fun aConnectSuspendedBeforeInstallCannotPublishASameAccountReplacement() = runBlocking {
+        withTimeout(20_000) {
+            withNativeModel(foreground = true) { vm, auth, _ ->
+                vm.beforeClientInstallForTest = { replaceSameAccount(auth) }
+                withContext(Dispatchers.Main.immediate) { vm.connect(auth.origin) }.join()
+                assertNull("A replacement sign-in is not published", vm.client)
+                assertFalse(vm.ui.value.authenticated)
+                assertTrue(vm.ui.value.error.contains("Reconnect"))
+                assertEquals("replacement-access", app.auth.read(auth.origin).bearer?.accessToken)
+            }
+        }
+    }
+
+    @Test fun aProfileSwitchSuspendedBeforeInstallCannotPublishARetiredSignIn() = runBlocking {
+        withTimeout(20_000) {
+            withNativeModel { vm, auth, _ ->
+                val active = requireNotNull(vm.profileSwitchClientFactoryForTest).invoke(auth)
+                field(vm, "client", active)
+                vm.beforeClientInstallForTest = { app.auth.clear(auth.origin) }
+                withContext(Dispatchers.Main.immediate) { vm.switchProfile("coder") }.join()
+                assertSame("A retired sign-in keeps the client the screen had", active, vm.client)
+                assertTrue(vm.ui.value.notice.contains("Sign-in changed"))
+                assertEquals(AuthContext(auth.origin, emptyList()), app.auth.read(auth.origin))
+            }
+        }
+    }
+
+    @Test fun aProfileSwitchSuspendedBeforeInstallCannotPublishASameAccountReplacement() = runBlocking {
+        withTimeout(20_000) {
+            withNativeModel { vm, auth, _ ->
+                val active = requireNotNull(vm.profileSwitchClientFactoryForTest).invoke(auth)
+                field(vm, "client", active)
+                vm.beforeClientInstallForTest = { replaceSameAccount(auth, "coder") }
+                withContext(Dispatchers.Main.immediate) { vm.switchProfile("coder") }.join()
+                assertSame("A replacement sign-in keeps the client the screen had", active, vm.client)
+                assertTrue(vm.ui.value.notice.contains("Sign-in changed"))
+                assertEquals("replacement-access", app.auth.read(auth.origin).bearer?.accessToken)
+                // REVIEW-DELTA13-129 SHOULD 6: the previous chat keeps its selection and its stream after the refusal.
+                val kept = auth.scope().session("draft-chat")
+                assertEquals(kept, readField(vm, "sourceScope"))
+                assertEquals(kept.session, vm.chat.value.sessionId)
+            }
+        }
+    }
+
+    // REVIEW-DELTA12-129 MUST 3: a fresh same-account sign-in can commit after the switch's write proved its admission and before the
+    // read-back, where the earlier seam only reached after the candidate client was already built. The earlier read accepted any
+    // non-null admission of the right scope, so the switch published the replacement's client.
+    @Test fun aProfileSwitchSuspendedAfterItsWriteCannotPublishAReplacementSignIn() = runBlocking {
+        withTimeout(20_000) {
+            withNativeModel { vm, auth, _ ->
+                val active = requireNotNull(vm.profileSwitchClientFactoryForTest).invoke(auth)
+                field(vm, "client", active)
+                vm.beforeProfileSwitchReadForTest = { replaceSameAccount(auth, "coder") }
+                withContext(Dispatchers.Main.immediate) { vm.switchProfile("coder") }.join()
+                assertSame("A replacement sign-in keeps the client the screen had", active, vm.client)
+                assertTrue(vm.ui.value.notice.contains("Sign-in changed"))
+                assertEquals("replacement-access", app.auth.read(auth.origin).bearer?.accessToken)
+            }
+        }
+    }
+
+    // REVIEW-DELTA13-129 MUST 3: the same-account replacement is already stored when the stale screen's switch starts, and the
+    // snapshot write must not copy it into the saved record; the switch fails visibly and retryably instead.
+    @Test fun aStaleScreenClientCannotSwitchToAReplacementSignInStoredBeforeTheSwitch() = runBlocking {
+        withTimeout(20_000) {
+            withNativeModel { vm, auth, _ ->
+                val active = requireNotNull(vm.profileSwitchClientFactoryForTest).invoke(auth)
+                field(vm, "client", active)
+                replaceSameAccount(auth, "coder")
+                withContext(Dispatchers.Main.immediate) { vm.switchProfile("coder") }.join()
+                assertSame("A stale screen cannot adopt the replacement sign-in's client", active, vm.client)
+                assertTrue(vm.ui.value.notice.contains("Sign-in changed"))
+                // The store keeps the replacement sign-in's own record; the switch copied and published nothing of it.
+                assertEquals("replacement-access", app.auth.read(auth.origin).bearer?.accessToken)
+            }
+        }
+    }
+
+    @Test fun aNotificationSuspendedBeforeInstallCannotPublishARetiredSignIn() = runBlocking {
+        withTimeout(20_000) {
+            withNativeModel { vm, auth, fixture ->
+                val source = "lifetime-${UUID.randomUUID()}"
+                val event = "lifetime-event"
+                val previousFactory = dev.hermes.android.push.KeepConnectedService.clientFactoryForTest
+                try {
+                    assertTrue(app.push.bindKeepConnectedSource(auth.scope(), source))
+                    fixture.incomingNotification = json("event_id" to event, "profile" to auth.profile, "source_ref" to source, "kind" to "task_result")
+                    dev.hermes.android.push.KeepConnectedService.clientFactoryForTest = { current, _ -> requireNotNull(vm.profileSwitchClientFactoryForTest).invoke(current) }
+                    val before = vm.client
+                    vm.beforeClientInstallForTest = { app.auth.clear(auth.origin) }
+                    withContext(Dispatchers.Main.immediate) { vm.handlePush(source, event) }.join()
+                    assertSame("A retired sign-in is not published", before, vm.client)
+                    assertTrue(vm.ui.value.error.isNotBlank())
+                    assertEquals(AuthContext(auth.origin, emptyList()), app.auth.read(auth.origin))
+                } finally {
+                    dev.hermes.android.push.KeepConnectedService.clientFactoryForTest = previousFactory
+                    check(app.getSharedPreferences("push-binding", Context.MODE_PRIVATE).edit().remove("source:" + source.digest()).commit())
+                }
+            }
+        }
+    }
+
+    @Test fun aNotificationSuspendedBeforeInstallCannotPublishASameAccountReplacement() = runBlocking {
+        withTimeout(20_000) {
+            withNativeModel { vm, auth, fixture ->
+                val source = "lifetime-${UUID.randomUUID()}"
+                val event = "lifetime-event"
+                val previousFactory = dev.hermes.android.push.KeepConnectedService.clientFactoryForTest
+                try {
+                    assertTrue(app.push.bindKeepConnectedSource(auth.scope(), source))
+                    fixture.incomingNotification = json("event_id" to event, "profile" to auth.profile, "source_ref" to source, "kind" to "task_result")
+                    dev.hermes.android.push.KeepConnectedService.clientFactoryForTest = { current, _ -> requireNotNull(vm.profileSwitchClientFactoryForTest).invoke(current) }
+                    val before = vm.client
+                    vm.beforeClientInstallForTest = { replaceSameAccount(auth) }
+                    withContext(Dispatchers.Main.immediate) { vm.handlePush(source, event) }.join()
+                    assertSame("A replacement sign-in is not published", before, vm.client)
+                    assertTrue(vm.ui.value.error.isNotBlank())
+                    assertEquals("replacement-access", app.auth.read(auth.origin).bearer?.accessToken)
+                } finally {
+                    dev.hermes.android.push.KeepConnectedService.clientFactoryForTest = previousFactory
+                    check(app.getSharedPreferences("push-binding", Context.MODE_PRIVATE).edit().remove("source:" + source.digest()).commit())
+                }
+            }
+        }
+    }
+
     @Test fun savedUnstampedNativeCookiesAndBearersLearnTheirVerifiedIssuer() = runBlocking {
         withTimeout(30_000) {
-            for (cookie in listOf(false, true)) withNativeModel(initial = { auth ->
+            for (cookie in listOf(false, true)) withNativeModel(foreground = true, initial = { auth ->
                 (if (cookie) cookieContext(auth) else auth.copy(bearer = auth.bearer!!.copy(provider = ""))).copy(nativeProvider = "")
             }) { vm, auth, fixture ->
                 withContext(Dispatchers.Main.immediate) { vm.connect(auth.origin) }.join()
@@ -869,7 +1211,7 @@ class NativeAuthLifetimeTest {
         val retained = source.detached()
         try {
             // Matches the saved B selection after a real UI switch, without rebinding source/retained A; B's own refresh is the exact bearer CAS.
-            if (alreadyRotated) assertTrue(store.replaceBearer(old, old.copy(accessToken = "rotated", refreshToken = "rotated-refresh", issuedAt = 2)))
+            if (alreadyRotated) assertTrue(store.replaceBearer(old, old.copy(accessToken = "rotated", refreshToken = "rotated-refresh", issuedAt = 2), store.read(old.origin).signInAdmission))
             selectProfile("b")
             assertTrue(retained.nativeRequest("/api/files", params = mapOf("profile" to "a")).getBoolean("ok"))
             assertEquals(if (alreadyRotated) 0 else 1, requests.count { it.url.encodedPath == "/auth/native/refresh" })
@@ -906,7 +1248,12 @@ class NativeAuthLifetimeTest {
                 try {
                     store.clear(old.origin)
                     replacement?.let { store.write(context(it)) }
-                    assertTrue(runCatching { retained.nativeRequest("/api/files", params = mapOf("profile" to "a")) }.exceptionOrNull() is NativeAuthException)
+                    val failure = runCatching { retained.nativeRequest("/api/files", params = mapOf("profile" to "a")) }.exceptionOrNull()
+                    // No saved sign-in left on this origin (logged out, or retired by another client): the sign-in ends here, and the client whose interceptor met
+                    // the refusal (the source; a detached view shares its HTTP client) drops the token (migrate-129). Another account saved on the same origin:
+                    // refused as a changed sign-in, as before.
+                    if (replacement?.origin == old.origin) assertTrue("$failure", failure is NativeAuthException)
+                    else { assertTrue("$failure", failure is NativeAuthExpiredException); assertNull(source.auth.bearer) }
                     assertEquals(listOf("/api/files"), requests.map { it.url.encodedPath })
                     assertEquals(replacement?.takeIf { it.origin == old.origin }, store.read(old.origin).bearer)
                     if (replacement?.origin != old.origin && replacement != null) assertEquals(replacement, store.read(replacement.origin).bearer)
@@ -949,7 +1296,8 @@ class NativeAuthLifetimeTest {
                 store.write(context(old.copy(profile = "b")))
                 val source = BeaconClient(context(old), store, persistContext = false, configureHttp = { builder ->
                     builder.addInterceptor { chain ->
-                        if (chain.request().url.encodedPath == "/auth/native/refresh") store.write(context(replacement))
+                        if (chain.request().url.encodedPath == "/auth/native/refresh" && replacement != old.copy(profile = "b"))
+                            store.write(context(replacement))
                         response(chain.request(), 401, """{"error":"session_expired"}""")
                     }
                 })
@@ -999,6 +1347,80 @@ class NativeAuthLifetimeTest {
 
     private suspend fun BeaconClient.nextRequest(): Throwable? = runCatching { nativeRequest("/api/files") }.exceptionOrNull()
 
+    @Test fun aCallRetainsItsWordsAndReachAcrossLoopbackRenewal() = runBlocking {
+        val app = ApplicationProvider.getApplicationContext<BeaconApplication>()
+        val old = loopbackContext("fixture-initial", "https://renewed-call.example")
+        val reach = dev.hermes.android.data.HermesReach
+        val chat = old.scope().session("fixture-call-chat")
+        val words = "Synthetic work held by the call"
+        withStore { store ->
+            store.write(old)
+            val outage = java.util.concurrent.atomic.AtomicBoolean(false)
+            val server = loopbackServer(setOf("fixture-renewed"), renewed = "fixture-renewed")
+            val source = BeaconClient(store.read(old.origin), store, persistContext = false) { builder ->
+                builder.addInterceptor { chain ->
+                    if (outage.get()) throw java.net.ConnectException("Synthetic outage")
+                    chain.proceed(chain.request())
+                }
+                server(builder)
+            }
+            val call = source.forCall()
+            try {
+                val heldWords = listOf(words)
+                val callAdmission = call.signInPermit()
+                assertTrue("the call holds work under a live sign-in", callAdmission {})
+                assertTrue(call.nativeRequest("/api/files").getBoolean("ok"))
+                assertEquals("fixture-renewed", store.read(old.origin).loopbackSession?.token)
+                outage.set(true)
+                assertTrue(call.nextRequest() is java.net.ConnectException)
+                val reportedOutage = old.origin in reach.origins.value
+                val saved = dev.hermes.android.voice.keepUnsentWork(app.cache, chat, heldWords) { callAdmission {} }
+                assertEquals("outage reported and held words saved", listOf(true, true), listOf(reportedOutage, saved))
+                app.cache.changeBox(chat) { draft ->
+                    assertEquals(heldWords, draft?.queued.orEmpty().map { it.text })
+                    null
+                }
+            } finally {
+                app.cache.changeBox(chat) { draft -> draft?.copy(queued = draft.queued.filterNot { it.text == words }) }
+                app.cache.forgetEmptyOutbox(chat)
+                app.stalls.forget(old.origin)
+                reach.answered(old.origin)
+                call.closeNative()
+                source.closeNative()
+            }
+        }
+    }
+
+    @Test fun anUnrelatedSignInDoesNotRetireAPermitButAReplacementDoes() = runBlocking { withStore { store ->
+        val initial = loopbackContext("fixture-initial")
+        store.write(initial)
+        val early = store.read(initial.origin)
+        val source = BeaconClient(early, store)
+        val permit = source.signInPermit()
+        assertTrue(permit {})
+        store.write(otherAccount())
+        assertTrue("an unrelated origin did not replace this sign-in", permit {})
+        store.write(initial)
+        assertFalse("a new sign-in retires the earlier client even with identical credentials", permit { error("retired write") })
+        val latest = BeaconClient(store.read(initial.origin), store).signInPermit()
+        assertTrue(latest {})
+        store.write(context(old))
+        assertFalse("changing accounts retires the previous admission", latest { error("retired write") })
+    } }
+
+    @Test fun constructionFromAnEarlierReadCannotBorrowTheNewAdmission() = runBlocking { withStore { store ->
+        val initial = loopbackContext("fixture-initial")
+        store.write(initial)
+        val earlierRead = store.read(initial.origin)
+        store.write(initial)
+        val stale = BeaconClient(earlierRead, store).signInPermit()
+        assertFalse("the earlier read cannot inherit the new admission", stale { error("retired write") })
+        val latest = BeaconClient(store.read(initial.origin), store).signInPermit()
+        assertTrue(latest {})
+        store.clear(initial.origin)
+        assertFalse(latest { error("retired write") })
+    } }
+
     @Test fun aBearerSignInSurvivesASiblingsTokenRefresh() = runBlocking {
         withTimeout(30_000) { withStore { store ->
             store.write(context(old))
@@ -1020,7 +1442,7 @@ class NativeAuthLifetimeTest {
             store.write(context(old))
             val server = bearerServer(setOf("old-access"))
             val viewModelClient = BeaconClient(context(old), store, persistContext = false, configureHttp = server)
-            val selecting = BeaconClient(context(old), store, persistContext = false, configureHttp = server)
+            val selecting = BeaconClient(store.read(old.origin), store, persistContext = false, configureHttp = server)
             try {
                 selecting.bindProfile("b")
                 assertEquals("b", store.read(old.origin).profile)
@@ -1079,12 +1501,63 @@ class NativeAuthLifetimeTest {
         } }
     }
 
+    private fun heldLoopbackRenewal(replace: Boolean) = runBlocking {
+        withTimeout(15_000) { withStore { store ->
+            val saved = loopbackContext("original-session")
+            store.write(saved)
+            val original = store.read(old.origin)
+            val entered = CompletableDeferred<Unit>()
+            val release = CountDownLatch(1)
+            val source = BeaconClient(original, store, persistContext = false) { builder ->
+                builder.addInterceptor { chain ->
+                    when (chain.request().url.encodedPath) {
+                        "/" -> { entered.complete(Unit); check(release.await(8, TimeUnit.SECONDS)) }
+                        "/api/files" -> Unit
+                        else -> error("Unexpected loopback fixture route")
+                    }
+                    chain.proceed(chain.request())
+                }
+                loopbackServer(accepts = setOf("renewed-session"), renewed = "renewed-session")(builder)
+            }
+            val renewing = async { source.nextRequest() }
+            try {
+                entered.await()
+                if (replace) store.write(saved)
+                val expected = store.read(old.origin)
+                release.countDown()
+                val failure = renewing.await()
+                val retained = store.read(old.origin)
+                assertEquals(if (replace) "original-session" else "renewed-session", retained.loopbackSession?.token)
+                assertSame(expected.signInAdmission, retained.signInAdmission)
+                if (replace) assertTrue(failure is LoopbackSessionRefreshFailed)
+                else assertNull(failure)
+            } finally { release.countDown(); source.closeNative() }
+        } }
+    }
+
+    @Test fun aHeldLoopbackRenewalCannotOverwriteAnIdenticalReplacement() = heldLoopbackRenewal(true)
+    @Test fun aHeldLoopbackRenewalKeepsItsUnchangedAdmission() = heldLoopbackRenewal(false)
+
+    @Test fun aRetiredClientCannotSelectAProfileForAReplacementSignIn() = runBlocking {
+        withTimeout(15_000) { withStore { store ->
+            store.write(context(old))
+            val source = BeaconClient(store.read(old.origin), store, persistContext = false, configureHttp = bearerServer(setOf("old-access")))
+            try {
+                store.write(context(old))
+                val before = store.read(old.origin)
+                source.bindProfile("b")
+                assertEquals(before.profile, store.read(old.origin).profile)
+                assertSame(before.signInAdmission, store.read(old.origin).signInAdmission)
+            } finally { source.closeNative() }
+        } }
+    }
+
     @Test fun aLoopbackSignInSurvivesASiblingsRenewalAndRenewsItself() = runBlocking {
         withTimeout(30_000) { withStore { store ->
             store.write(loopbackContext("loopback-old-session"))
             val server = loopbackServer(accepts = setOf("loopback-new-session"), renewed = "loopback-new-session")
-            val viewModelClient = BeaconClient(loopbackContext("loopback-old-session"), store, persistContext = false, configureHttp = server)
-            val keepConnectedClient = BeaconClient(loopbackContext("loopback-old-session"), store, persistContext = false, configureHttp = server)
+            val viewModelClient = BeaconClient(store.read(old.origin), store, persistContext = false, configureHttp = server)
+            val keepConnectedClient = BeaconClient(store.read(old.origin), store, persistContext = false, configureHttp = server)
             try {
                 val renewing = keepConnectedClient.nextRequest()
                 assertEquals("The renewal is saved", "loopback-new-session", store.read(old.origin).loopbackSession?.token)
@@ -1101,7 +1574,7 @@ class NativeAuthLifetimeTest {
             store.write(loopbackContext("loopback-old-session"))
             val server = loopbackServer(accepts = setOf("loopback-old-session"), renewed = "loopback-old-session")
             val viewModelClient = BeaconClient(loopbackContext("loopback-old-session"), store, persistContext = false, configureHttp = server)
-            val selecting = BeaconClient(loopbackContext("loopback-old-session"), store, persistContext = false, configureHttp = server)
+            val selecting = BeaconClient(store.read(old.origin), store, persistContext = false, configureHttp = server)
             try {
                 selecting.bindProfile("b")
                 assertEquals("b", store.read(old.origin).profile)
@@ -1115,12 +1588,12 @@ class NativeAuthLifetimeTest {
         withTimeout(30_000) { withStore { store ->
             store.write(loopbackContext("loopback-old-session"))
             val server = loopbackServer(accepts = setOf("loopback-new-session"), renewed = "loopback-new-session")
-            val viewModelClient = BeaconClient(loopbackContext("loopback-old-session"), store, persistContext = false, configureHttp = server)
+            val viewModelClient = BeaconClient(store.read(old.origin), store, persistContext = false, configureHttp = server)
             try {
                 // A sibling (Keep connected's detached copy) renewed the session and saved it; this client still holds the old one.
                 val oldSession = LoopbackSessionRecord("loopback-old-session", old.origin, "local", verified = true, persisted = true)
                 val newSession = LoopbackSessionRecord("loopback-new-session", old.origin, "local", verified = true, persisted = true)
-                assertTrue(store.replaceLoopbackSession(oldSession, newSession))
+                assertTrue(store.replaceLoopbackSession(oldSession, newSession, store.read(old.origin).signInAdmission))
                 viewModelClient.bindProfile("b")
                 assertEquals("The selection is saved", "b", store.read(old.origin).profile)
                 assertEquals("The newer session stays in the store", "loopback-new-session", store.read(old.origin).loopbackSession?.token)
@@ -1149,7 +1622,7 @@ class NativeAuthLifetimeTest {
     @Test fun aProfileSelectionIsStillSavedAfterAnUnrelatedWrite() = runBlocking {
         withTimeout(30_000) { withStore { store ->
             store.write(context(old))
-            val viewModelClient = BeaconClient(context(old), store, persistContext = false, configureHttp = bearerServer(setOf("old-access")))
+            val viewModelClient = BeaconClient(store.read(old.origin), store, persistContext = false, configureHttp = bearerServer(setOf("old-access")))
             try {
                 assertTrue(store.persistIfUnchanged(otherAccount(), store.authorityEpoch.readVersion(), snapshot = false))
                 // NativeProfiles: /api/profile/switch binds the profile on the client and BeaconViewModel.action skips its own save for that path (BeaconViewModel.kt:5217).

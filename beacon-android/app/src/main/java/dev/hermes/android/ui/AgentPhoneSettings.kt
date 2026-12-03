@@ -74,7 +74,10 @@ import java.util.UUID
 
 /** The live view (L5's screen), opened by its class (joined 17 Nov); the page reads the status again when it returns. */
 internal object AgentPhoneLiveView {
-    fun intent(context: Context): Intent = Intent(context, dev.hermes.android.agentphone.AgentPhoneActivity::class.java)
+    fun intent(context: Context, conversation: dev.hermes.android.core.Scope? = null): Intent =
+        Intent(context, dev.hermes.android.agentphone.AgentPhoneActivity::class.java)
+            .putExtra(dev.hermes.android.agentphone.AgentPhoneActivity.EXTRA_CONVERSATION, conversation?.session)
+            .putExtra(dev.hermes.android.agentphone.AgentPhoneActivity.EXTRA_SCOPE, conversation?.key)
     fun available(context: Context): Boolean = intent(context).resolveActivity(context.packageManager) != null
 }
 
@@ -246,6 +249,8 @@ internal class AgentPhoneController(
     cached: JSONObject?,
     private val onStatus: (JSONObject) -> Unit = {},
     private val now: () -> Long = System::currentTimeMillis,
+    private val current: () -> Boolean = { true },
+    private val captureLink: () -> NativePairing.Link? = { null },
 ) {
     private val _state = MutableStateFlow(savedAgentPhone(cached).copy(setup = AgentPhoneSetupState(ticks = ticks?.read().orEmpty())))
     /** The page's copy as last kept: the status answer and the other three (cache review, fu2). */
@@ -257,15 +262,24 @@ internal class AgentPhoneController(
     private var lastFull = 0L
     private var driverTaskVersion = 0L
 
-    private fun update(change: (AgentPhoneUi) -> AgentPhoneUi) = _state.update(change)
-    private fun setup(change: (AgentPhoneSetupState) -> AgentPhoneSetupState) = _state.update { it.copy(setup = change(it.setup)) }
+    private fun update(change: (AgentPhoneUi) -> AgentPhoneUi) {
+        if (current()) _state.update(change)
+    }
+    private fun setup(change: (AgentPhoneSetupState) -> AgentPhoneSetupState) = update { it.copy(setup = change(it.setup)) }
+    private fun currentOn(link: NativePairing.Link?) = current() && link?.isCurrent() != false
 
     // -- reading ---------------------------------------------------------------------------------------------------------------
 
     /** The status, and with a phone also its policy, activity and Needs-you notices. */
     suspend fun refresh(all: Boolean = true) {
+        if (!current()) return
         val version = ++driverTaskVersion
-        when (val read = api.status()) {
+        val read = try { api.status() } catch (error: CachedIdentityMismatch) {
+            if (current()) throw error
+            return
+        }
+        if (!current()) return
+        when (read) {
             is AgentPhoneResult.Done -> {
                 val (status, body) = read.value
                 keep(agentPhonePageCopy(body, kept))
@@ -286,12 +300,14 @@ internal class AgentPhoneController(
         val activity = async { api.activityRead() }
         val notices = async { api.needsYouRead() }
         val (p, a, n) = Triple(policy.await().valueOrNull(), activity.await().valueOrNull(), notices.await().valueOrNull())
+        if (!current()) return@coroutineScope
         update { ui -> ui.copy(policy = p?.first ?: ui.policy, activity = a?.first ?: ui.activity, needsYou = n?.first ?: ui.needsYou) }
         kept?.let { keep(agentPhonePageCopy(it, it, p?.second, a?.second, n?.second)) }
         if (status.power == AgentPhonePower.On && openWhenOn) { openWhenOn = false; update { it.copy(openRequest = it.openRequest + 1) } }
     }
 
     private fun keep(copy: JSONObject) {
+        if (!current()) return
         kept = copy
         onStatus(copy)
     }
@@ -361,20 +377,23 @@ internal class AgentPhoneController(
     fun refreshNow() { scope.launch { refresh() } }
 
     private suspend fun readInstall() {
+        if (!current()) return
+        val link = captureLink()
         when (val read = api.installProgress()) {
-            is AgentPhoneResult.Done -> installed(read.value)
-            is AgentPhoneResult.Refused -> setup { it.copy(installLine = read.line) }
+            is AgentPhoneResult.Done -> installed(read.value, link)
+            is AgentPhoneResult.Refused -> if (currentOn(link)) setup { it.copy(installLine = read.line) }
         }
     }
 
-    private suspend fun installed(install: AgentPhoneInstall) {
+    private suspend fun installed(install: AgentPhoneInstall, link: NativePairing.Link?) {
+        if (!currentOn(link)) return
         val minutes = timeLeft.update(install, now())
         setup { it.copy(install = install, minutesLeft = minutes, installLine = null) }
         if (install.state == AgentPhoneInstallState.Done) {
             // Created, not started: the first start is the app's own call (§3 step 6).
             setup { it.copy(stage = AgentPhoneStage.FirstStart, startLine = null) }
             refresh(all = false)
-            start()
+            start(link)
         }
     }
 
@@ -460,12 +479,13 @@ internal class AgentPhoneController(
     fun cancel() = installControl { api.cancel() }
 
     private fun installControl(call: suspend () -> AgentPhoneResult<AgentPhoneInstall>) {
-        if (_state.value.setup.installBusy) return
+        if (!current() || _state.value.setup.installBusy) return
+        val link = captureLink()
         setup { it.copy(installBusy = true, installLine = null) }
         scope.launch {
             when (val read = call()) {
-                is AgentPhoneResult.Done -> { setup { it.copy(installBusy = false) }; installed(read.value) }
-                is AgentPhoneResult.Refused -> setup { it.copy(installBusy = false, installLine = read.line) }
+                is AgentPhoneResult.Done -> { setup { it.copy(installBusy = false) }; installed(read.value, link) }
+                is AgentPhoneResult.Refused -> setup { it.copy(installBusy = false, installLine = read.line.takeIf { currentOn(link) }) }
             }
         }
     }
@@ -502,12 +522,23 @@ internal class AgentPhoneController(
         else { openWhenOn = true; if (status?.power != AgentPhonePower.Starting) start() else startWatch = true }
     }
 
-    fun start() {
-        if (_state.value.busy == AgentPhoneBusy.Start) return
+    fun start() = start(captureLink())
+
+    private fun start(link: NativePairing.Link?) {
+        if (!currentOn(link) || _state.value.busy == AgentPhoneBusy.Start) return
         update { it.copy(busy = AgentPhoneBusy.Start, actionLine = null) }
         setup { it.copy(startLine = null) }
         scope.launch {
-            when (val read = api.start()) {
+            if (!currentOn(link)) {
+                update { it.copy(busy = null) }
+                return@launch
+            }
+            val read = api.start()
+            if (!currentOn(link)) {
+                update { it.copy(busy = null) }
+                return@launch
+            }
+            when (read) {
                 is AgentPhoneResult.Done -> {
                     update { it.copy(busy = null, status = it.status?.copy(power = read.value)) }
                     if (read.value == AgentPhonePower.On) { startWatch = true; applyStatus(_state.value.status ?: AgentPhoneStatus(power = AgentPhonePower.On)) }
@@ -613,6 +644,7 @@ internal class AgentPhoneController(
         scope.launch {
             when (val read = api.remove(deleteLogins)) {
                 is AgentPhoneResult.Done -> {
+                    if (!current()) return@launch
                     ticks?.clear()
                     update { it.copy(busy = null, policy = null, activity = null, needsYou = emptyList(), setup = AgentPhoneSetupState()) }
                     done(read.value)
@@ -687,8 +719,11 @@ internal fun agentPhoneVaultName(profileId: String, profiles: List<org.json.JSON
     val controller = remember(client) {
         client?.let { scoped ->
             val ticks = AgentPhoneTicks(context.applicationContext.getSharedPreferences(AgentPhoneTicks.PREFS, Context.MODE_PRIVATE), AgentPhoneTicks.key(scoped.scope, profile))
+            val admitted = scoped.signInPermit()
+            fun current() = vm.client === source && admitted {}
             AgentPhoneController(AgentPhoneApi(ClientAgentPhoneEndpoint(scoped)), scope, ticks, data[key],
-                onStatus = { body -> account?.let { vm.keepScreen(it, key, body) } })
+                onStatus = { body -> account?.let { vm.keepScreen(it, key, body, ::current) } }, current = ::current,
+                captureLink = { NativePairing.capture(scoped.scope) })
         }
     }
     val state by (controller?.state ?: remember { MutableStateFlow(AgentPhoneUi()) }).collectAsStateWithLifecycle()
@@ -703,7 +738,7 @@ internal fun agentPhoneVaultName(profileId: String, profiles: List<org.json.JSON
     val live = rememberLauncherForActivityResult(ActivityResultContracts.StartActivityForResult()) { controller?.returnedFromLiveView() }
     LaunchedEffect(state.openRequest) {
         if (state.openRequest == 0) return@LaunchedEffect
-        if (AgentPhoneLiveView.available(context)) runCatching { live.launch(AgentPhoneLiveView.intent(context)) }.onFailure { controller?.liveViewMissing() }
+        if (AgentPhoneLiveView.available(context)) runCatching { live.launch(AgentPhoneLiveView.intent(context, vm.authenticatedScope())) }.onFailure { controller?.liveViewMissing() }
         else controller?.liveViewMissing()
     }
     val removedLine = uiText("Removed. {0} freed.")

@@ -107,14 +107,14 @@ class VoiceConnectTest {
     private inner class Call(val provider: Provider = Provider(), admission: Deferred<JSONObject>? = null, prefetched: JSONObject? = null,
         warm: LiveSession? = null, val client: BeaconClient = client(), streamsMicrophone: Boolean = true, now: () -> Long = { 50_400L },
         microphoneMuted: () -> Boolean = { false }, dispatcher: CoroutineDispatcher = Dispatchers.Default,
-        onEvent: (JSONObject) -> Unit = {}) {
+        conversation: String = "stored", onEvent: (JSONObject) -> Unit = {}) {
         val scope = CoroutineScope(SupervisorJob() + dispatcher)
         val events = CopyOnWriteArrayList<JSONObject>()
         val audio = CopyOnWriteArrayList<ByteArray>()
         val failure = CompletableDeferred<String>()
         lateinit var voice: DirectVoice
         init {
-            voice = DirectVoice(client, if (admission == null) "call" else "", "stored", scope, { bytes -> audio += bytes; voice.played(bytes.size) },
+            voice = DirectVoice(client, if (admission == null) "call" else "", conversation, scope, { bytes -> audio += bytes; voice.played(bytes.size) },
                 { events += it; onEvent(it) }, { failure.complete(it) }, gemini, providerSocketFactory = provider, clock = now, tappedAt = 50_000L,
                 warm = warm, prefetched = prefetched, admission = admission, streamsMicrophone = streamsMicrophone,
                 microphoneMuted = microphoneMuted)
@@ -713,6 +713,46 @@ class VoiceConnectTest {
             assertEquals(1, c.stage("context_ok").size); assertEquals(true, c.stage("context_ok").single().getBoolean("warm"))
             admission.complete(json("call_id" to "admitted-call", "conversation_id" to "stored"))
             assertTrue(waitFor { "speaking" in c.states() && c.audio.size == 1 })
+        } finally { c.close() }
+    }
+
+    @Test(timeout = 10000) fun aFreshCallOpensTheProviderWhileWaitingForItsConversation() = runBlocking {
+        val admission = CompletableDeferred<JSONObject>()
+        val storedReads = AtomicInteger()
+        val callReads = AtomicInteger()
+        val c = Call(admission = admission, client = client(sessionReads = storedReads, callContextReads = callReads), conversation = "")
+        try {
+            c.voice.start()
+            assertTrue("The provider socket opens before the grant", waitFor { c.provider.sockets.isNotEmpty() })
+            assertEquals(0, storedReads.get())
+            assertEquals(0, callReads.get())
+            assertTrue("Fresh setup has no context before the grant", c.provider.setups().isEmpty())
+            assertTrue(c.audio.isEmpty())
+            admission.complete(json("call_id" to "admitted-call", "conversation_id" to "stored", "profile" to "default"))
+            c.microphone()
+            assertEquals("The grant names the conversation: its own route answers the first read", 1, storedReads.get())
+            assertEquals("The call route is only the older plugin's stand-in", 0, callReads.get())
+            assertEquals(1, c.provider.sockets.size)
+            assertTrue(waitFor { c.provider.cues().size == 1 })
+            c.provider.receive(greetingAudio())
+            assertTrue(waitFor { c.audio.size == 1 })
+            assertArrayEquals(greetingPcm, c.audio.single())
+        } finally { c.close() }
+    }
+
+    @Test(timeout = 10000) fun aColdCallSwitchesToTheConversationRouteOnceItsGrantNamesTheSession() = runBlocking {
+        val admission = CompletableDeferred<JSONObject>()
+        val storedReads = AtomicInteger()
+        val callReads = AtomicInteger()
+        val c = Call(admission = admission, client = client(sessionReads = storedReads, callContextReads = callReads), conversation = "")
+        try {
+            c.voice.start()
+            assertTrue("The provider socket opens before the grant", waitFor { c.provider.sockets.isNotEmpty() })
+            assertEquals("Nothing can be read before the grant names the conversation", 0, storedReads.get())
+            assertEquals(0, callReads.get())
+            admission.complete(json("call_id" to "admitted-call", "conversation_id" to "stored", "profile" to "default"))
+            assertTrue("The conversation route serves the admitted cold call", waitFor { storedReads.get() == 1 })
+            assertEquals("No later read falls back to the call route", 0, callReads.get())
         } finally { c.close() }
     }
 

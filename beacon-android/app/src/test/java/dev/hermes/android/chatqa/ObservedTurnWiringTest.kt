@@ -32,7 +32,8 @@ class ObservedTurnWiringTest {
     }
 
     @Test fun theBackgroundSendMarksItsRunLikeTheOpenChatsSend() {
-        val outbox = body("    private suspend fun sendWaiting(owner: Scope, scope: Scope): Boolean {", "    private suspend fun awaitChatIdle(")
-        assertTrue(outbox.contains("if (after.state == \"accepted\") optionalLocalSave { app.cache.write(scope, RUN_MARKER, item.submissionId) }"))
+        val outbox = body("    private suspend fun settleOutboxAnswer(", "    private suspend fun askAgainSaved(")
+        assertTrue(outbox.contains("put(RUN_MARKER, send.submissionId)"))
+        assertTrue(outbox.contains("app.cache.finishQueued(send, raw, evidence,"))
     }
 }

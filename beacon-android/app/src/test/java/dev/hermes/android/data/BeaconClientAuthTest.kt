@@ -3,6 +3,7 @@ package dev.hermes.android.data
 import android.content.ContextWrapper
 import android.content.SharedPreferences
 import dev.hermes.android.core.Scope
+import dev.hermes.android.core.digest
 import kotlinx.coroutines.runBlocking
 import okhttp3.Cookie
 import okhttp3.HttpUrl.Companion.toHttpUrl
@@ -149,8 +150,12 @@ class BeaconClientAuthTest {
     @Test fun lateSuccessfulDeviceRemovalNeverForgetsANewOrRevisitedProfile() = runBlocking {
         val field = NativePairing::class.java.getDeclaredField("store").apply { isAccessible = true }
         val previousStore = field.get(NativePairing)
-        val prefs = Proxy.newProxyInstance(SharedPreferences::class.java.classLoader, arrayOf(SharedPreferences::class.java)) { _, method, _ ->
-            if (method.name == "getString") "phone-1" else error("Unexpected preference operation")
+        val prefs = Proxy.newProxyInstance(SharedPreferences::class.java.classLoader, arrayOf(SharedPreferences::class.java)) { _, method, args ->
+            when (method.name) {
+                "getString" -> "phone-1"
+                "getBoolean" -> args!![1]
+                else -> error("Unexpected preference operation")
+            }
         } as SharedPreferences
         val previousRemoved = NativeDeviceRemoval.onRemoved; val previousForget = NativeDeviceRemoval.onForgetScreens
         field.set(NativePairing, prefs)
@@ -444,6 +449,93 @@ class BeaconClientAuthTest {
         assertEquals("loopback-token", requests.single().header(HERMES_LOOPBACK_SESSION_HEADER))
         assertEquals(loopback, client.auth.loopbackSession)
         client.closeNative()
+    }
+
+    // migrate-129 Part 3: Hermes moved from the standalone dashboard to the gateway's Webapp refuses the old sign-in (the Webapp's own 401 bodies).
+    @Test fun agentPhoneReadSaysTheSignInEndedNotOffline() = runBlocking {
+        val origin = "https://native.example"
+        val requests = mutableListOf<Request>()
+        val client = BeaconClient(AuthContext(origin, emptyList(), "alice", "default", backend = "hermes-dashboard",
+            bearer = NativeBearerRecord("old-access", "old-refresh", 4_000_000_000, origin, "alice", "default", "basic")), null) { builder ->
+            builder.addInterceptor { chain ->
+                val request = chain.request(); requests += request
+                val body = if (request.url.encodedPath == "/auth/native/refresh") """{"error":"session_expired","detail":"Refresh token expired or invalid; start a new sign-in."}"""
+                    else """{"error":"session_expired","detail":"Unauthorized","reason":"invalid_or_expired_session","login_url":"/login"}"""
+                Response.Builder().request(request).protocol(Protocol.HTTP_1_1).code(401).message("Unauthorized")
+                    .body(body.toResponseBody("application/json".toMediaType())).build()
+            }
+        }
+        try {
+            val answer = ClientAgentPhoneEndpoint(client).call("GET", "", null, 5_000)
+            assertEquals(listOf("/api/plugins/beacon/mobile/agent-phone", "/auth/native/refresh"), requests.map { it.url.encodedPath })
+            assertEquals("A refused sign-in is not an offline Hermes", 401, answer.status)
+            assertEquals(null, client.auth.bearer)
+        } finally { client.closeNative() }
+    }
+
+    /** A client whose in-memory sign-in Hermes now refuses (the Webapp's 401 bodies), over [store]. */
+    private fun refusedClient(store: AuthStore, requests: MutableList<Request>) = BeaconClient(AuthContext("https://native.example", emptyList(), "alice", "default",
+        backend = "hermes-dashboard", bearer = NativeBearerRecord("old-access", "old-refresh", 4_000_000_000, "https://native.example", "alice", "default", "basic")), store,
+        persistContext = false) { builder ->
+        builder.addInterceptor { chain ->
+            val request = chain.request(); requests += request
+            val body = if (request.url.encodedPath == "/auth/native/refresh") """{"error":"session_expired","detail":"Refresh token expired or invalid; start a new sign-in."}"""
+                else """{"error":"session_expired","detail":"Unauthorized","reason":"invalid_or_expired_session","login_url":"/login"}"""
+            Response.Builder().request(request).protocol(Protocol.HTTP_1_1).code(401).message("Unauthorized")
+                .body(body.toResponseBody("application/json".toMediaType())).build()
+        }
+    }
+
+    @Test fun aSignInAnotherClientRetiredEndsThisClientsSignInWithoutItsToken() = runBlocking {
+        val requests = mutableListOf<Request>()
+        val client = refusedClient(CanonicalStoreFixture().newStore(), requests)
+        try {
+            assertTrue(runCatching { client.nativeRequest("/api/sessions/fixture-chat") }.exceptionOrNull() is NativeAuthExpiredException)
+            assertEquals(null, client.auth.bearer)
+            assertTrue("Nobody refreshes a sign-in already retired", requests.none { it.url.encodedPath == "/auth/native/refresh" })
+            val sent = requests.size
+            runCatching { client.nativeRequest("/api/sessions/fixture-chat") }
+            assertTrue(requests.drop(sent).none { it.header("Authorization") == "Bearer old-access" })
+        } finally { client.closeNative() }
+    }
+
+    // AEAD lane's rule for the chat cache: an undecryptable row is a miss, never a crash, and the owner's own row is kept for a build that can read it.
+    // For the sign-in the same rule means an unreadable saved record ends nothing by itself: only a record that is gone means another client retired it.
+    @Test fun anUnreadableSavedSignInDoesNotEndTheSignIn() = runBlocking {
+        val requests = mutableListOf<Request>()
+        val storage = CanonicalStoreFixture().apply { values["https://native.example".digest()] = "not-decryptable-here" }
+        val client = refusedClient(storage.newStore(), requests)
+        try {
+            val error = runCatching { client.nativeRequest("/api/sessions/fixture-chat") }.exceptionOrNull()
+            assertTrue("Got $error", error is NativeAuthException && !error.sessionExpired)
+            assertEquals("old-access", client.auth.bearer?.accessToken)
+            assertTrue("The unreadable record stays for a read that can decrypt it", storage.values.containsKey("https://native.example".digest()))
+        } finally { client.closeNative() }
+    }
+
+    // migrate-129 Part 4 (Root, item 3): Hermes' server (uvicorn, keep-alive 5 s, which Hermes does not change) closes a connection idle for 5 s.
+    // OkHttp checks a pooled connection only lightly before a GET and this client does not let OkHttp retry (a POST must never go twice), so a
+    // read after a pause went on the closed connection and failed: Settings > Server updates said "Can't reach Hermes" (30 Nov) while Hermes
+    // answered. The pool must drop an idle connection before Hermes does. IdleConnectionLiveDeviceTest checks the phone's real path.
+    @Test fun aReadAfterAPauseLongerThanHermesKeepsAConnectionGoesOnANewOne() = runBlocking {
+        val server = MockWebServer()
+        server.enqueue(MockResponse().setBody("""{"ok":true,"n":1}"""))
+        server.enqueue(MockResponse().setBody("""{"ok":true,"n":2}"""))
+        server.start()
+        val client = BeaconClient(AuthContext("https://native.example", emptyList(), "owner", "default", backend = "hermes-dashboard"), null) { builder ->
+            builder.addInterceptor { chain ->
+                val original = chain.request()
+                chain.proceed(original.newBuilder().url(server.url(original.url.encodedPath).newBuilder().encodedQuery(original.url.encodedQuery).build()).build())
+            }
+        }
+        try {
+            val q = mapOf("profile" to "default")
+            assertEquals(1, client.nativeGet("/api/status", q).getInt("n"))
+            Thread.sleep(5_000)   // as long as Hermes keeps an idle connection
+            assertEquals(2, client.nativeGet("/api/hermes/update/check", q + ("force" to "false")).getInt("n"))
+            assertEquals(0, server.takeRequest().sequenceNumber)
+            assertEquals("The read after the pause must not go on the connection Hermes has closed by then", 0, server.takeRequest().sequenceNumber)
+        } finally { client.closeNative(); server.shutdown() }
     }
 
     @Test fun nativeUnauthorizedRemains401() = runBlocking {

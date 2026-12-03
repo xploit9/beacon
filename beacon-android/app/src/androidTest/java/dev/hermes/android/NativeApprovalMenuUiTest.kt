@@ -13,6 +13,7 @@ import androidx.compose.ui.test.isSelected
 import androidx.compose.ui.test.isToggleable
 import androidx.compose.ui.test.hasContentDescription
 import androidx.compose.ui.test.assertIsNotEnabled
+import androidx.compose.ui.test.assertIsEnabled
 import androidx.compose.ui.test.assertHeightIsAtLeast
 import androidx.compose.ui.test.hasText
 import androidx.compose.ui.test.hasAnyAncestor
@@ -688,20 +689,295 @@ class NativeApprovalMenuUiTest {
         assertTrue("Asking Hermes which row it means changes nothing", fixture.requests.none { it.string("method") in setOf("config.set", "prompt.submit") })
     }
 
-    @Test fun slowModelPickShowsProgressAndCannotBeSubmittedTwice() = withFixture(
-        content = { NativeCatalog(it) }, prepare = { vm, fixture ->
-            fixture.holdConfigAcknowledgement = true
-            vm.storeData("picker:models", modelRows()); flow<String>(vm, "_catalog").value = "Model & provider"
+    /** Controls-129: the sheet leaves and the composer moves at the tap; a second pick made while Hermes answers is sent next, never dropped. */
+    @Test fun aModelPickClosesAtTheTapAndTheLatestPickWins() = withFixture(
+        content = { ChatScreen(it) }, prepare = { _, fixture -> fixture.holdConfigAcknowledgement = true },
+    ) { vm, fixture ->
+        compose.onNodeWithTag("composer-model-effort").performClick()
+        await { vm.catalog.value == "Model & provider" && vm.data.value["picker:models"]?.rows("groups")?.isNotEmpty() == true }
+        val tap = android.os.SystemClock.elapsedRealtime()
+        compose.onNodeWithTag("model:fixture:other-model").performClick()
+        val closed = vm.catalog.value.isBlank()
+        val shown = vm.chat.value.raw.string("model")
+        val ms = android.os.SystemClock.elapsedRealtime() - tap
+        println("CONTROLS129_TIMING model closed=$closed closed_ms=$ms composer=$shown composer_updated=${shown == "other-model"}")
+        assertTrue("the sheet closes at the tap, before Hermes answers", closed)
+        compose.waitUntil(1_000) { compose.onAllNodesWithTag("catalog-sheet").fetchSemanticsNodes().isEmpty() }
+        assertEquals("the composer shows the tapped model at once", "other-model", shown)
+        assertTrue("the tap settled in the UI within 2 s, not on the network (${ms} ms)", ms < 2_000)
+        assertTrue("Hermes has not answered the first pick yet", vm.modelSaving.value.isNotBlank())
+
+        compose.runOnIdle { vm.openCatalog("Model & provider") }
+        await { vm.catalog.value == "Model & provider" && vm.data.value["picker:models"] != null }
+        compose.onNodeWithTag("model:fixture:synthetic-model").assertIsEnabled().performClick()
+        assertEquals("the newest pick is shown at once", "synthetic-model", vm.chat.value.raw.string("model"))
+        assertEquals("it waits for the first answer instead of racing it", 1, fixture.requests.count { it.string("method") == "config.set" })
+        fixture.releaseCreateAcknowledgement()
+        await { vm.modelSaving.value.isBlank() && vm.chat.value.raw.string("model") == "synthetic-model" && vm.conversationPending.value.isEmpty() }
+        assertEquals("the final server state is the last pick", "synthetic-model", fixture.sessions.getValue("chat-a").getJSONObject("info").string("model"))
+        assertEquals("synthetic-model", vm.chat.value.raw.string("model"))
+        assertEquals("both picks reached Hermes, in order", 2, fixture.requests.count { it.string("method") == "config.set" })
+    }
+
+    @Test fun latestModelSupersedesAnEarlierConfirmation() = withFixture(content = {}) { vm, fixture ->
+        fixture.holdConfigAcknowledgement = true
+        compose.runOnIdle { vm.pickModel("confirm-model", "fixture"); vm.pickModel("other-model", "fixture") }
+        await { fixture.requests.any { it.string("method") == "config.set" } }
+        assertEquals("other-model", vm.chat.value.raw.string("model"))
+        fixture.releaseCreateAcknowledgement()
+        await { vm.conversationPending.value.isEmpty() && vm.modelSaving.value.isEmpty() }
+        assertEquals("Hermes applied the latest pick", "other-model", fixture.sessions.getValue("chat-a").getJSONObject("info").string("model"))
+        assertEquals("other-model", vm.chat.value.raw.string("model"))
+        assertNull("The superseded model has no confirmation form", vm.form.value)
+    }
+
+    @Test fun lateReasoningReceiptCannotSupplyAnotherChatsRollback() = withFixture(content = {}) { vm, fixture ->
+        fixture.canonicalAuthority = true
+        fixture.sessionReasoning["chat-b"] = "low"
+        fixture.sessions.getValue("chat-b").getJSONObject("info").put("reasoning_effort", "low")
+        compose.runOnIdle { vm.selectSession("chat-a") }
+        runBlocking { vm.awaitSelection() }
+        val requestA = effortRequest(vm)
+        fixture.holdNextReasoningRead.set(true)
+        compose.runOnIdle { vm.setReasoning("high") }
+        await { fixture.reasoningReadHeld.count == 0L && fixture.sessionReasoning["chat-a"] == "high" }
+        compose.runOnIdle { vm.selectSession("chat-b") }
+        runBlocking { vm.awaitSelection() }
+        refreshEffort(vm)
+        assertEquals("low", vm.chat.value.sessionReasoningEffort)
+        fixture.holdConfigRefusals = true
+        fixture.failNextReasoningUpdate = 4001 to "not_found"
+        try {
+            compose.runOnIdle { vm.setReasoning("medium") }
+            await { fixture.heldRefusalCount() == 1 }
+            fixture.releaseCreateAcknowledgement()
+            await { vm.screens.exact(fixture.scope, "picker:reasoning", requestA)?.value?.string("value") == "high" &&
+                vm.conversationPending.value.size == 1 }
+            assertEquals("medium", vm.chat.value.sessionReasoningEffort)
+        } finally { fixture.releaseHeldRefusals() }
+        await { vm.conversationPending.value.isEmpty() && !vm.reasoningSaving.value }
+        assertEquals("B restores its own accepted level", "low", vm.chat.value.sessionReasoningEffort)
+        assertEquals("low", vm.chat.value.raw.string("reasoning_effort"))
+        assertEquals("low", fixture.sessionReasoning["chat-b"])
+    }
+
+    @Test fun queuedModelReachesItsChatAfterNavigation() = withFixture(content = {}) { vm, fixture ->
+        fixture.holdConfigAcknowledgement = true
+        compose.runOnIdle { vm.pickModel("first-model", "fixture"); vm.pickModel("other-model", "fixture") }
+        await { fixture.sessions.getValue("chat-a").getJSONObject("info").string("model") == "first-model" }
+        compose.runOnIdle { vm.selectSession("chat-b") }
+        runBlocking { vm.awaitSelection() }
+        val modelB = vm.chat.value.raw.string("model")
+        fixture.releaseCreateAcknowledgement()
+        await { vm.conversationPending.value.isEmpty() }
+        assertEquals("Hermes applied the queued model to A", "other-model", fixture.sessions.getValue("chat-a").getJSONObject("info").string("model"))
+        assertEquals("chat-b", vm.chat.value.sessionId)
+        assertEquals(modelB, vm.chat.value.raw.string("model"))
+        assertEquals(modelB, fixture.sessions.getValue("chat-b").getJSONObject("info").string("model"))
+    }
+
+    @Test fun queuedReasoningReachesItsChatAfterNavigation() = withFixture(content = {}) { vm, fixture ->
+        fixture.canonicalAuthority = true
+        fixture.holdConfigAcknowledgement = true
+        val requestA = effortRequest(vm)
+        compose.runOnIdle { vm.setReasoning("high"); vm.setReasoning("xhigh") }
+        await { fixture.sessionReasoning["chat-a"] == "high" }
+        compose.runOnIdle { vm.selectSession("chat-b") }
+        runBlocking { vm.awaitSelection() }
+        val effortB = vm.chat.value.sessionReasoningEffort
+        fixture.releaseCreateAcknowledgement()
+        await { vm.conversationPending.value.isEmpty() }
+        assertEquals("Hermes applied the queued level to A", "xhigh", fixture.sessionReasoning["chat-a"])
+        assertEquals("xhigh", vm.screens.exact(fixture.scope, "picker:reasoning", requestA)?.value?.string("value"))
+        assertEquals("chat-b", vm.chat.value.sessionId)
+        assertEquals(effortB, vm.chat.value.sessionReasoningEffort)
+        assertNull(fixture.sessionReasoning["chat-b"])
+    }
+
+    @Test fun aRefusedModelPickRollsBackAndLeavesTheReasonOnScreen() = withFixture(
+        content = { ChatScreen(it) }, prepare = { vm, fixture ->
+            fixture.failNextModelUpdate = 4001 to "not_found"
+            vm.openCatalog("Model & provider")
         },
     ) { vm, fixture ->
+        await { vm.data.value["picker:models"]?.rows("groups")?.isNotEmpty() == true }
+        val before = vm.chat.value.raw.string("model")
         compose.onNodeWithTag("model:fixture:other-model").performClick()
-        await { vm.modelSaving.value.isNotBlank() }
-        compose.onNodeWithTag("model-applying").assertIsDisplayed()
-        compose.onNodeWithTag("model:fixture:synthetic-model").assertIsNotEnabled()
-        compose.runOnIdle { vm.pickModel("other-model", "fixture") }
-        assertEquals(1, fixture.requests.count { it.string("method") == "config.set" })
+        await { vm.modelSaving.value.isBlank() }
+        compose.waitUntil(2_000) { vm.chat.value.raw.string("model") == before }
+        assertEquals("a refused pick returns to the model Hermes last accepted", before, vm.chat.value.raw.string("model"))
+        assertTrue("the closed sheet is not silent: '${vm.ui.value.error}'", vm.ui.value.error.contains("model", true))
+        assertTrue(vm.catalog.value.isBlank())
+    }
+
+    /** Controls-129: the reasoning level reaches the composer at the tap, not after an action receipt. */
+    @Test fun aReasoningPickUpdatesTheComposerAtTheTap() = withFixture(
+        content = { ChatScreen(it) }, prepare = { vm, fixture ->
+            fixture.canonicalAuthority = true
+            vm.openCatalog("Reasoning")
+        },
+    ) { vm, fixture ->
+        await { vm.data.value["picker:reasoning"]?.has("options") == true && vm.chat.value.sessionReasoningEffort.isNotBlank() }
+        // Hold only the tap's config.set (with the hold on from the start the picker did not load its levels in QA-129's runs).
+        fixture.holdConfigAcknowledgement = true
+        val before = vm.chat.value.sessionReasoningEffort
+        val target = listOf("low", "high").first { it != before }
+        val tap = android.os.SystemClock.elapsedRealtime()
+        compose.onNodeWithTag("reasoning-level:$target").performClick()
+        val closed = vm.catalog.value.isBlank()
+        val shown = vm.chat.value.sessionReasoningEffort
+        val ms = android.os.SystemClock.elapsedRealtime() - tap
+        println("CONTROLS129_TIMING reasoning closed=$closed closed_ms=$ms composer=$shown composer_updated=${shown == target}")
+        assertTrue("the reasoning sheet closes at the tap", closed)
+        compose.waitUntil(1_000) { compose.onAllNodesWithTag("catalog-sheet").fetchSemanticsNodes().isEmpty() }
+        assertEquals("the composer shows the tapped level at once", target, shown)
+        assertTrue("the tap settled in the UI within 2 s (${ms} ms)", ms < 2_000)
         fixture.releaseCreateAcknowledgement()
-        await { vm.modelSaving.value.isBlank() && vm.catalog.value.isBlank() }
+        await { !vm.reasoningSaving.value && vm.conversationPending.value.isEmpty() }
+        assertEquals(target, fixture.sessionReasoning["chat-a"])
+    }
+
+    @Test fun aRefusedReasoningPickRollsBackAndLeavesTheReasonOnScreen() = withFixture(
+        content = { ChatScreen(it) }, prepare = { vm, fixture ->
+            fixture.failNextReasoningUpdate = 4001 to "not_found"
+            vm.openCatalog("Reasoning")
+        },
+    ) { vm, fixture ->
+        await { vm.data.value["picker:reasoning"]?.has("options") == true }
+        val beforeRaw = vm.chat.value.raw.opt("reasoning_effort")
+        val beforeShown = vm.chat.value.sessionReasoningEffort
+        val target = listOf("low", "high").first { it != beforeShown }
+        compose.onNodeWithTag("reasoning-level:$target").performClick()
+        await { !vm.reasoningSaving.value }
+        compose.waitUntil(2_000) { vm.chat.value.raw.opt("reasoning_effort") == beforeRaw && vm.chat.value.sessionReasoningEffort == beforeShown }
+        assertEquals("a refused level returns to the one the chat had", beforeRaw, vm.chat.value.raw.opt("reasoning_effort"))
+        assertEquals(beforeShown, vm.chat.value.sessionReasoningEffort)
+        assertTrue("the closed sheet says reasoning did not change: '${vm.ui.value.error}'", vm.ui.value.error.contains("reasoning", true))
+        assertTrue(vm.catalog.value.isBlank())
+    }
+
+    private fun capabilityReads(fixture: NativeExperienceFixture) = fixture.requests.count { it.string("path") == "/api/plugins/beacon/admin/model-capabilities" }
+    private fun forgetSavedReasoning(vm: BeaconViewModel, fixture: NativeExperienceFixture) =
+        runBlocking { vm.screens.open(fixture.scope); vm.screens.remove(fixture.scope, "picker:reasoning", effortRequest(vm)) }
+
+    /** fix-ux P0-1: a reasoning read that fails says so in the sheet with Retry (no skeleton, no banner behind it), and a later level read keeps that. */
+    @Test fun aFailedReasoningReadShowsRetryInTheReasoningSheet() = withFixture(content = { NativeCatalog(it) }) { vm, fixture ->
+        forgetSavedReasoning(vm, fixture)
+        fixture.failReasoningOptions = true
+        compose.runOnIdle { vm.openCatalog("Reasoning") }
+        await { capabilityReads(fixture) >= 1 && "picker:reasoning" !in vm.refreshing.value }
+        compose.waitForIdle()
+        compose.onNodeWithText("Couldn't load reasoning").assertIsDisplayed()
+        compose.onAllNodesWithTag("reasoning-skeleton").assertCountEquals(0)
+        assertEquals("the sheet says it; no banner behind the sheet", "", vm.ui.value.error)
+        // The chat screen asks for the chat's level on its own; that answer must not put the skeleton back.
+        refreshEffort(vm)
+        compose.waitForIdle()
+        compose.onNodeWithText("Couldn't load reasoning").assertIsDisplayed()
+        compose.onAllNodesWithTag("reasoning-skeleton").assertCountEquals(0)
+        fixture.failReasoningOptions = false
+        val before = capabilityReads(fixture)
+        compose.onNodeWithText("Retry").performClick()
+        await { capabilityReads(fixture) > before && vm.data.value["picker:reasoning"]?.has("options") == true }
+        compose.onNodeWithTag("reasoning-level:low").assertIsDisplayed()
+    }
+
+    /** fix-ux P0-1: the model sheet's Current card says the same, and its Retry asks for the reasoning choices again (not only the models). */
+    @Test fun aFailedReasoningReadInTheModelSheetRetriesTheReasoningRead() = withFixture(content = { NativeCatalog(it) }) { vm, fixture ->
+        forgetSavedReasoning(vm, fixture)
+        fixture.failReasoningOptions = true
+        compose.runOnIdle { vm.openCatalog("Model & provider") }
+        await { capabilityReads(fixture) >= 1 && "picker:reasoning" !in vm.refreshing.value && vm.data.value["picker:models"] != null }
+        compose.waitForIdle()
+        val inCurrent = androidx.compose.ui.test.hasAnyAncestor(androidx.compose.ui.test.hasTestTag("model-current"))
+        compose.onNode(hasText("Couldn't load reasoning") and inCurrent).assertIsDisplayed()
+        compose.onAllNodesWithTag("reasoning-loading").assertCountEquals(0)
+        assertEquals("", vm.ui.value.error)
+        fixture.failReasoningOptions = false
+        val before = capabilityReads(fixture)
+        compose.onNode(hasText("Retry") and inCurrent).performClick()
+        await { capabilityReads(fixture) > before && vm.data.value["picker:reasoning"]?.has("options") == true }
+        compose.onNodeWithTag("reasoning-level:low").assertIsDisplayed()
+    }
+
+    /** fix-ux P0-1: a chat on the profile's default model (none of its own, as in the review's repro): its level is the whole answer, so a Retry that works clears the failure. */
+    @Test fun aChatOnTheProfileDefaultClearsItsReasoningFailureWhenRetryWorks() = withFixture(content = { NativeCatalog(it) }) { vm, fixture ->
+        compose.runOnIdle { flow<ChatState>(vm, "_chat").value = vm.chat.value.copy(raw = vm.chat.value.raw.copy().put("model", "").put("model_provider", "")) }
+        forgetSavedReasoning(vm, fixture)
+        fixture.failingResumes.set(1)
+        compose.runOnIdle { vm.openCatalog("Model & provider") }
+        val inCurrent = androidx.compose.ui.test.hasAnyAncestor(androidx.compose.ui.test.hasTestTag("model-current"))
+        compose.waitUntil(15_000) { compose.onAllNodes(hasText("Couldn't load reasoning") and inCurrent).fetchSemanticsNodes().isNotEmpty() }
+        assertEquals("", vm.ui.value.error)
+        compose.onNode(hasText("Retry") and inCurrent).performClick()
+        await { "picker:reasoning" !in vm.refreshing.value && vm.data.value["picker:reasoning"]?.has("value") == true }
+        compose.waitForIdle()
+        compose.onAllNodes(hasText("Couldn't load reasoning") and inCurrent).assertCountEquals(0)
+    }
+
+    /**
+     * fix-ux2 (review SHOULD #1): the owner picks another model, the chat's own read of that model's levels never lands, and the sheet's read fails too.
+     * The Current card must say so; it must not offer the levels of the model the chat had before.
+     */
+    @Test fun aModelSheetAfterAModelChangeAndAFailedReadDoesNotOfferTheOldLevels() = withFixture(content = { NativeCatalog(it) }) { vm, fixture ->
+        forgetSavedReasoning(vm, fixture)
+        compose.runOnIdle { vm.openCatalog("Reasoning") }
+        await { vm.data.value["picker:reasoning"]?.has("options") == true && "picker:reasoning" !in vm.refreshing.value }
+        compose.runOnIdle { flow<ChatState>(vm, "_chat").value = vm.chat.value.copy(raw = vm.chat.value.raw.copy().put("model", "other-model")) }
+        forgetSavedReasoning(vm, fixture)
+        fixture.failReasoningOptions = true
+        val before = capabilityReads(fixture)
+        compose.runOnIdle { vm.openCatalog("Model & provider") }
+        await { capabilityReads(fixture) > before && "picker:reasoning" !in vm.refreshing.value && vm.data.value["picker:models"] != null }
+        compose.waitForIdle()
+        val inCurrent = androidx.compose.ui.test.hasAnyAncestor(androidx.compose.ui.test.hasTestTag("model-current"))
+        compose.onNode(hasText("Couldn't load reasoning") and inCurrent).assertIsDisplayed()
+        for (level in fixture.reasoningOptions) compose.onAllNodesWithTag("reasoning-level:$level").assertCountEquals(0)
+    }
+
+    /** fix-ux2 (review NIT #4): the model sheet's Retry shows the same progress as opening it, not the old error, while the read runs. */
+    @Test fun aModelSheetRetryShowsProgressWhileTheReadRuns() = withFixture(content = { NativeCatalog(it) }) { vm, fixture ->
+        forgetSavedReasoning(vm, fixture)
+        fixture.failReasoningOptions = true
+        compose.runOnIdle { vm.openCatalog("Model & provider") }
+        await { capabilityReads(fixture) >= 1 && "picker:reasoning" !in vm.refreshing.value && vm.data.value["picker:models"] != null }
+        compose.waitForIdle()
+        val inCurrent = androidx.compose.ui.test.hasAnyAncestor(androidx.compose.ui.test.hasTestTag("model-current"))
+        compose.onNode(hasText("Couldn't load reasoning") and inCurrent).assertIsDisplayed()
+        fixture.failReasoningOptions = false
+        fixture.holdReasoningOptions.set(true)
+        compose.onNode(hasText("Retry") and inCurrent).performClick()
+        await { fixture.reasoningOptionsHeld.count == 0L }
+        compose.waitForIdle()
+        compose.onNodeWithTag("reasoning-loading").assertIsDisplayed()
+        compose.onAllNodes(hasText("Couldn't load reasoning") and inCurrent).assertCountEquals(0)
+        fixture.releaseReasoningOptions.countDown()
+        await { "picker:reasoning" !in vm.refreshing.value && vm.data.value["picker:reasoning"]?.has("options") == true }
+        compose.onNodeWithTag("reasoning-level:low").assertIsDisplayed()
+    }
+
+    /**
+     * fix-ux P1-5: Hermes refuses to resume a chat whose working folder is gone (4001 invalid_params, field cwd). context-129 part 4 (A2, Root msg_f65105ce9376):
+     * reading Usage never resumes a chat, so on Hermes' stock socket that refusal cannot come: the page opens as for any chat, with its title and what Hermes
+     * stored, no folder error, no Retry that cannot work and no banner.
+     */
+    @Test fun usageOfAChatWhoseFolderIsGoneOpensWithoutResumingIt() {
+        val shown = mutableStateOf(false)
+        withFixture(content = { if (shown.value) NativeAdministration(it, "Session usage") }) { vm, fixture ->
+            val key = "native-usage:${vm.ui.value.profile}:chat-a"
+            runBlocking { vm.screens.open(fixture.scope); vm.screens.remove(fixture.scope, key, screenRequest("/api/session/usage", mapOf("session_id" to "chat-a"))) }
+            fixture.missingFolderOnResume = "chat-a"
+            compose.runOnIdle { flow<Map<String, JSONObject>>(vm, "_data").let { it.value = it.value - key }; shown.value = true }
+            await { vm.data.value[key] != null && key !in vm.refreshing.value }
+            compose.waitForIdle()
+            compose.onNodeWithTag("usage-hero").assertIsDisplayed()
+            compose.onNodeWithText("Travel planning").assertIsDisplayed()
+            compose.onAllNodesWithText("This chat's folder is missing.").assertCountEquals(0)
+            compose.onAllNodesWithText("Retry").assertCountEquals(0)
+            val ringResumes = fixture.requests.zipWithNext().count { (one, next) -> one.string("method") == "session.resume" && next.string("method") in setOf("session.usage", "session.stats", "session.context_breakdown") }
+            assertEquals("reading Usage resumed the chat: ${fixture.requests.map { it.string("method") }}", 0, ringResumes)
+            assertEquals("no banner", "", vm.ui.value.error)
+        }
     }
 
     private fun refreshEffort(vm: BeaconViewModel) = runBlocking { withContext(Dispatchers.Main) { vm.refreshChatEffort() } }
@@ -871,7 +1147,12 @@ class NativeApprovalMenuUiTest {
         await { vm.chat.value.sessionReasoningEffort == "xhigh" }
         compose.onNodeWithTag("composer-model-effort").assert(hasText("Extra high"))
         assertTrue(fixture.requests.any { it.string("method") == "config.get" && it.getJSONObject("params").let { p -> p.string("key") == "reasoning" && p.string("session_id") == "runtime-chat-a" } })
-        assertFalse(fixture.requests.any { it.string("method") in setOf("session.resume", "prompt.submit") })
+        // The full screen also reads approvals and usage; those live readers may resume. The effort refresh itself is what must stay passive.
+        fixture.requests.clear()
+        runBlocking { withContext(Dispatchers.Main) { vm.refreshChatEffort() } }
+        assertTrue(fixture.requests.any { it.string("method") == "config.get" && it.getJSONObject("params").string("key") == "reasoning" })
+        val resumed = fixture.requests.filter { it.string("method") in setOf("session.resume", "prompt.submit") }
+        assertFalse("the effort refresh resumed: ${resumed.joinToString { it.toString() }}", resumed.isNotEmpty())
     }
 
     @Test fun runtimeEffortSurvivesAProviderOnlyHistoryRowAndAnOfflineColdOpen() {
@@ -938,7 +1219,12 @@ class NativeApprovalMenuUiTest {
                 chip("High")
                 val reads = fixture.requests.toList().drop(before)
                 assertTrue(reads.any { it.string("method") == "config.get" && it.getJSONObject("params").let { p -> p.string("key") == "reasoning" && p.string("session_id") == "chat-a" } })
-                assertFalse(reads.any { it.string("method") in setOf("session.resume", "prompt.submit", "config.set") })
+                // The full screen also reads approvals and usage; those live readers may resume. The effort refresh itself is what must stay passive.
+                fixture.requests.clear()
+                runBlocking { withContext(Dispatchers.Main) { fresh.refreshChatEffort() } }
+                assertTrue(fixture.requests.any { it.string("method") == "config.get" && it.getJSONObject("params").string("key") == "reasoning" })
+                val resumed = fixture.requests.filter { it.string("method") in setOf("session.resume", "prompt.submit", "config.set") }
+                assertFalse("the effort refresh resumed or wrote: ${resumed.joinToString { it.toString() }}", resumed.isNotEmpty())
             } finally { compose.runOnUiThread { store.clear() } }
         }
     }

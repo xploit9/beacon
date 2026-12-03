@@ -63,6 +63,10 @@ internal fun validLoopbackSessionToken(value: String) =
 
 internal fun validNativeBearerToken(value: String) = value.isNotEmpty() && value.all { it in '!'..'~' }
 
+internal class SignInAdmission(val id: String = java.util.UUID.randomUUID().toString()) {
+    val beaconTurnOn by lazy { ProfileTurnOnAttempts() }
+}
+
 data class AuthContext(
     val origin: String,
     val cookies: List<String>,
@@ -74,6 +78,8 @@ data class AuthContext(
     val loopbackSession: LoopbackSessionRecord? = null,
     val nativeProvider: String = bearer?.provider.orEmpty().ifBlank { if (loopbackSession?.verified == true) "loopback" else "" },
 ) {
+    /** Set by AuthStore while the matching credential record is held under its monitor. */
+    internal var signInAdmission: SignInAdmission? = null
     fun scope() = Scope(origin, owner, profile, nativeProvider = nativeProvider)
     override fun toString() = "AuthContext(origin=$origin, cookies=${cookies.size}, owner=$owner, profile=$profile, nativeProvider=$nativeProvider, csrf=<redacted>, backend=$backend, bearer=$bearer, loopbackSession=$loopbackSession)"
 }
@@ -134,6 +140,21 @@ internal fun AuthContext.continuesSignInOf(held: AuthContext): Boolean =
             held.bearer == null && held.loopbackSession == null && held.nativeProvider.isNotBlank() &&
             this == held && canReconnectNative(held.origin))
 
+/**
+ * The verified context a sign-in may publish as the screen's client, or null when it cannot prove an admission. A fresh sign-in has to commit
+ * its own admission. A saved reconnect may continue on the record it captured only while that record is still stored under the same admission:
+ * another origin's write leaves it alone, while a replacement sign-in does not.
+ */
+internal suspend fun retainedAuthForInstall(
+    auth: AuthContext, savedReconnect: Boolean, capturedAdmission: SignInAdmission?,
+    persist: suspend () -> AuthContext?, read: suspend () -> AuthContext,
+): AuthContext? {
+    persist()?.let { saved -> if (saved.signInAdmission != null) return saved }
+    if (!savedReconnect || capturedAdmission == null) return null
+    val stored = read()
+    return auth.takeIf { stored.signInAdmission === capturedAdmission && stored.continuesSignInOf(it) }
+}
+
 internal fun AuthContext.compareAndSetCookies(expected: AuthContext, replacement: List<String>): AuthContext? {
     if (!sameCookieAuthority(expected) || cookies != expected.cookies) return null
     return copy(cookies = replacement)
@@ -183,6 +204,7 @@ internal fun applyRemovedAuthIfCurrent(epoch: CredentialEpoch, version: Long?, r
 }
 
 internal data class AuthRetirement(val removed: Boolean, val authority: DeviceRemovalAuthority? = null)
+internal data class RetiredSignIn(val origin: String, val admission: SignInAdmission, val authority: DeviceRemovalAuthority?)
 private val CANONICAL_STATE_JSON = Regex("""\{(?:"[0-9a-f]{64}":true(?:,"[0-9a-f]{64}":true)*)?\}""")
 
 /** The caller holds the store monitor across the authority check, read and write. */
@@ -206,9 +228,15 @@ internal fun persistAuthContextIfUnchanged(
     return true
 }
 
-class AuthStore(context: Context, private val cipher: AppCipher) {
+class AuthStore(
+    context: Context,
+    private val cipher: AppCipher,
+    private val retireStalls: (String, () -> Unit) -> Unit = { _, clear -> clear() },
+) {
     private val prefs = context.getSharedPreferences("auth-private", Context.MODE_PRIVATE)
     internal val authorityEpoch = CredentialEpoch()
+    // Credential reads and saves bind reach to a sign-in without another preference read.
+    private val signInAdmissions = java.util.concurrent.ConcurrentHashMap<String, SignInAdmission>()
     // Allows a regression to hold the actual disk write after the caller's authority check.
     @Volatile internal var ioDispatcher: kotlinx.coroutines.CoroutineDispatcher = kotlinx.coroutines.Dispatchers.IO
     @Synchronized fun read(origin: String): AuthContext {
@@ -236,25 +264,44 @@ class AuthStore(context: Context, private val cipher: AppCipher) {
             require(bearer == null || bearer.provider.isBlank() || bearer.provider == provider)
             require(loopbackSession == null || provider == "loopback")
             AuthContext(origin, (0 until arr.length()).map { arr.getString(it) }, owner, profile, o.optString("csrf"), backend, bearer, loopbackSession, provider)
+                .also {
+                    if (owner.isNotBlank()) it.signInAdmission = signInAdmissions.getOrPut(origin) {
+                        // Use the sealed record as a stable seed for a picker opened before a legacy record is rewritten.
+                        SignInAdmission(o.optString("sign_in_admission").ifBlank { raw.digest() })
+                    }
+                }
         } catch (_: Exception) { AuthContext(origin, emptyList()) }
     }
     suspend fun persist(auth: AuthContext) = kotlinx.coroutines.withContext(ioDispatcher) { write(auth) }
-    internal suspend fun persistIfUnchanged(auth: AuthContext, version: Long?, snapshot: Boolean = false, selectProfileIf: (() -> Boolean)? = null) = kotlinx.coroutines.withContext(ioDispatcher) {
+    internal suspend fun persistIfUnchanged(auth: AuthContext, version: Long?, snapshot: Boolean = false, selectProfileIf: (() -> Boolean)? = null): Boolean =
+        persistWithAdmissionIfUnchanged(auth, version, snapshot, selectProfileIf) != null
+
+    internal suspend fun persistWithAdmissionIfUnchanged(
+        auth: AuthContext, version: Long?, snapshot: Boolean, selectProfileIf: (() -> Boolean)?,
+        requireAdmission: SignInAdmission? = null,
+    ): AuthContext? = kotlinx.coroutines.withContext(ioDispatcher) {
         synchronized(this@AuthStore) {
-            persistAuthContextIfUnchanged(auth, version, snapshot, authorityEpoch, read = { read(auth.origin) }, write = { writeRecord(it, newAdmission = !snapshot) }, selectProfileIf = selectProfileIf)
+            // REVIEW-DELTA13-129 MUST 3: the issuing client's captured admission must still be the stored one inside the
+            // transaction itself, so a same-account replacement that lands mid-switch is never copied into the saved record.
+            if (requireAdmission != null && signInAdmissions[auth.origin] !== requireAdmission) return@synchronized null
+            var saved: AuthContext? = null
+            persistAuthContextIfUnchanged(auth, version, snapshot, authorityEpoch, read = { read(auth.origin) }, write = {
+                saved = it.also { context -> context.signInAdmission = writeRecord(context, newAdmission = !snapshot) }
+            }, selectProfileIf = selectProfileIf)
+            saved
         }
     }
-    internal suspend fun removeIfUnchanged(origin: String, version: Long?) = kotlinx.coroutines.withContext(ioDispatcher) {
+    internal suspend fun removeIfUnchanged(origin: String, version: Long?, admission: SignInAdmission?) = kotlinx.coroutines.withContext(ioDispatcher) {
         synchronized(this@AuthStore) {
-            if (version != null && authorityEpoch.current(version)) { clear(origin); true } else false
+            if (version != null && authorityEpoch.current(version) && signInCurrent(origin, admission)) { clear(origin); true } else false
         }
     }
-    internal suspend fun retireIfUnchanged(scope: Scope, version: Long?): AuthRetirement {
-        val store = this
-        return kotlinx.coroutines.withContext(ioDispatcher) {
-            synchronized(store) {
-                if (version == null || !authorityEpoch.current(version)) AuthRetirement(false)
-                else { clear(scope.origin); AuthRetirement(true, removedAuthority(scope)) }
+    internal suspend fun retireIfUnchanged(scope: Scope, version: Long?): AuthRetirement = kotlinx.coroutines.withContext(ioDispatcher) {
+        synchronized(this@AuthStore) {
+            if (version == null || !authorityEpoch.current(version)) AuthRetirement(false)
+            else {
+                clear(scope.origin)
+                AuthRetirement(true, removedAuthority(scope))
             }
         }
     }
@@ -265,7 +312,9 @@ class AuthStore(context: Context, private val cipher: AppCipher) {
         } }
     }
     suspend fun remove(origin: String) = kotlinx.coroutines.withContext(ioDispatcher) { clear(origin) }
-    fun write(auth: AuthContext) = authorityEpoch.mutate { synchronized(this) { writeRecord(auth.withNewestBearer(read(auth.origin).bearer), newAdmission = true) } }
+    fun write(auth: AuthContext) {
+        authorityEpoch.mutate { synchronized(this) { writeRecord(auth.withNewestBearer(read(auth.origin).bearer), newAdmission = true) } }
+    }
     private fun storedIncidentAdmission(origin: String): String? = runCatching {
         val raw = prefs.getString(origin.digest(), null) ?: return@runCatching null
         JSONObject(String(cipher.decrypt(Base64.decode(raw, Base64.NO_WRAP), origin), Charsets.UTF_8))
@@ -288,6 +337,19 @@ class AuthStore(context: Context, private val cipher: AppCipher) {
     }
     @Synchronized internal fun withIncidentAdmission(scope: Scope, admission: String, enqueue: () -> Boolean): Boolean =
         incidentAdmission(scope) == admission && enqueue()
+    // A Room transaction may check admission without taking the AuthStore monitor.
+    internal fun signInCurrent(origin: String, admission: SignInAdmission?): Boolean =
+        admission != null && signInAdmissions[origin] === admission
+    /**
+     * Runs [action] only while [admission] is still the saved sign-in for [origin], on the calling thread: a retirement or a replacement that happened
+     * while the caller was suspended refuses it. A renewal or a profile selection keeps the same admission. [action] must not take the native
+     * gateway's locks (a gateway lock held while it reads an admission would invert); callers publish the field and tear the replaced client down after.
+     */
+    @Synchronized internal fun withCurrentSignIn(origin: String, admission: SignInAdmission?, action: () -> Unit): Boolean {
+        if (!signInCurrent(origin, admission)) return false
+        action()
+        return true
+    }
     @Synchronized internal fun applyDeviceRemoval(scope: Scope, version: Long?, admission: String?, remove: () -> Unit): Boolean =
         applyDeviceRemovalIfCurrent(authorityEpoch, version, admission, { incidentAdmission(scope) }, remove)
     @Synchronized internal fun deviceRemovalAuthority(scope: Scope): DeviceRemovalAuthority? {
@@ -317,10 +379,15 @@ class AuthStore(context: Context, private val cipher: AppCipher) {
     }
     @Synchronized internal fun withLegacyCanonicalPermit(scope: Scope, version: Long?, send: () -> Boolean): Boolean =
         version != null && authorityEpoch.current(version) && !canonicalRequired(scope) && send()
-    private fun writeRecord(auth: AuthContext, newAdmission: Boolean = false) {
-        val admission = if (!newAdmission && read(auth.origin).scope() == auth.scope()) storedIncidentAdmission(auth.origin) else null
+    private fun writeRecord(auth: AuthContext, newAdmission: Boolean = false): SignInAdmission? {
+        val previous = if (newAdmission) null else read(auth.origin)
+        val admission = if (previous?.scope() == auth.scope()) storedIncidentAdmission(auth.origin) else null
+        val signIn = if (auth.owner.isBlank()) null else {
+            previous?.takeIf { it.keepsSignInOf(auth) && auth.keepsSignInOf(it) }?.signInAdmission ?: SignInAdmission()
+        }
         val o = JSONObject().put("cookies", JSONArray(auth.cookies)).put("owner", auth.owner).put("profile", auth.profile).put("csrf", auth.csrf).put("backend", auth.backend).put("native_provider", auth.nativeProvider)
             .put("incident_admission", admission ?: java.util.UUID.randomUUID().toString())
+            .put("sign_in_admission", signIn?.id)
         auth.bearer?.let { token ->
             require(validNativeBearerToken(token.accessToken) && token.refreshToken.isNotBlank()) { "Bearer credentials are incomplete" }
             require(token.origin == auth.origin && token.owner == auth.owner && token.profile == auth.profile) { "Bearer authority does not match the saved account" }
@@ -335,8 +402,11 @@ class AuthStore(context: Context, private val cipher: AppCipher) {
             o.put("loopback_session", JSONObject().put("token", session.token).put("origin", session.origin).put("owner", session.owner).put("verified", session.verified))
         }
         check(prefs.edit().putString(auth.origin.digest(), Base64.encodeToString(cipher.encrypt(o.toString().toByteArray(), auth.origin), Base64.NO_WRAP)).commit()) { "Could not retain sign-in" }
+        if (signIn == null) signInAdmissions.remove(auth.origin) else signInAdmissions[auth.origin] = signIn
+        return signIn
     }
-    internal fun replaceBearer(expected: NativeBearerRecord, replacement: NativeBearerRecord): Boolean = synchronized(this) {
+    internal fun replaceBearer(expected: NativeBearerRecord, replacement: NativeBearerRecord, admission: SignInAdmission?): Boolean = synchronized(this) {
+        if (!signInCurrent(expected.origin, admission)) return@synchronized false
         val replacementContext = read(expected.origin).compareAndSetBearer(expected, replacement) ?: return@synchronized false
         if (expected.provider != replacement.provider) authorityEpoch.mutate { writeRecord(replacementContext, newAdmission = true) } else writeRecord(replacementContext)
         true
@@ -347,21 +417,35 @@ class AuthStore(context: Context, private val cipher: AppCipher) {
         writeRecord(replacementContext)
         true
     }
-    internal fun removeIfBearerUnchanged(expected: NativeBearerRecord): Boolean = retireBearerIfUnchanged(expected).removed
-    internal fun retireBearerIfUnchanged(expected: NativeBearerRecord): AuthRetirement = synchronized(this) {
+    internal fun retireBearerIfUnchanged(expected: NativeBearerRecord, admission: SignInAdmission?): AuthRetirement = synchronized(this) {
+        if (admission == null || !signInCurrent(expected.origin, admission)) return@synchronized AuthRetirement(false)
         val stored = read(expected.origin)
         if (stored.bearer?.copy(profile = expected.profile) != expected) return@synchronized AuthRetirement(false)
         clear(expected.origin)
-        AuthRetirement(true, removedAuthority(stored.scope()))
+        AuthRetirement(true, removedAuthority(stored.scope())).also { retiredSignIns.tryEmit(RetiredSignIn(expected.origin, admission, it.authority)) }
     }
-    internal fun replaceLoopbackSession(expected: LoopbackSessionRecord, replacement: LoopbackSessionRecord): Boolean = synchronized(this) {
+    /** Whether a saved record exists for [origin], readable or not: [read] answers an unreadable one as no sign-in. */
+    @Synchronized internal fun holdsRecord(origin: String): Boolean = prefs.contains(origin.digest())
+    /** Each saved sign-in a client ended because Hermes refused it, whichever client met the refusal: the screen on that account asks to sign in at once. */
+    internal val retiredSignIns = kotlinx.coroutines.flow.MutableSharedFlow<RetiredSignIn>(extraBufferCapacity = 16)
+    internal fun replaceLoopbackSession(expected: LoopbackSessionRecord, replacement: LoopbackSessionRecord, admission: SignInAdmission?): Boolean = synchronized(this) {
+        if (!signInCurrent(expected.origin, admission)) return@synchronized false
         if (!expected.verified || !expected.persisted || replacement.origin != expected.origin || replacement.owner != expected.owner || !replacement.verified) return@synchronized false
         val current = read(expected.origin)
         if (current.loopbackSession != expected) return@synchronized false
         authorityEpoch.mutate { writeRecord(current.copy(loopbackSession = replacement)) }
         true
     }
-    fun clear(origin: String) = authorityEpoch.mutate { synchronized(this) { check(prefs.edit().remove(origin.digest()).remove(canonicalKey(origin)).commit()) } }
+    fun clear(origin: String) {
+        authorityEpoch.mutate {
+            synchronized(this) {
+                retireStalls(origin) {
+                    check(prefs.edit().remove(origin.digest()).remove(canonicalKey(origin)).commit())
+                    signInAdmissions.remove(origin)
+                }
+            }
+        }
+    }
 }
 
 /** Each client keeps its profile view; same-admission clients adopt retained account cookies before requests. */

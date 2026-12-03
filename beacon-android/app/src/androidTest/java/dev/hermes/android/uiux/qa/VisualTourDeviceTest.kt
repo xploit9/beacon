@@ -1,6 +1,13 @@
 package dev.hermes.android.uiux.qa
 
 import android.graphics.Bitmap
+import androidx.compose.ui.semantics.SemanticsProperties
+import androidx.compose.ui.semantics.getOrNull
+import androidx.compose.ui.state.ToggleableState
+import androidx.compose.ui.test.onNodeWithTag
+import androidx.compose.ui.test.performClick
+import androidx.compose.ui.test.performScrollTo
+import androidx.compose.ui.test.performTextInput
 import androidx.compose.ui.test.junit4.createAndroidComposeRule
 import androidx.lifecycle.ViewModelProvider
 import androidx.test.platform.app.InstrumentationRegistry
@@ -23,7 +30,7 @@ import java.io.File
 /**
  * Opt-in visual tour against the isolated demo Hermes: opens every Settings page and the main screens through the
  * app's own navigation and saves one screenshot each. Read-only: nothing is saved on the server.
- * Arguments: beaconVisualTour=1, tourCase=<folder name>, tourTheme=dark|light.
+ * Arguments: beaconVisualTour=1, tourCase=<folder name>, tourTheme=dark|light, tourWalkSetup=1 on a fresh fixture.
  */
 class VisualTourDeviceTest {
     @get:Rule val compose = createAndroidComposeRule<BeaconActivity>()
@@ -53,11 +60,42 @@ class VisualTourDeviceTest {
         // Only the isolated demo Hermes (served on 8446) is ever signed in to.
         val origin = credentials.getString("origin")
         require(android.net.Uri.parse(origin).let { it.scheme == "https" && it.port == 8446 }) { "The tour only runs against the demo Hermes" }
+        var index = 0
+        val walkSetup = args.getString("tourWalkSetup") == "1"
+        if (walkSetup) {
+            compose.waitUntil(30_000) { vm.ui.value.setupWizard && vm.ui.value.setupStep == "connect" }
+            capture(++index, "Setup connect")
+            compose.onNodeWithTag("setup-address").performTextInput(origin)
+            compose.onNodeWithTag("setup-connect").performClick()
+            compose.waitUntil(60_000) { vm.ui.value.setupStep == "signin" && !vm.ui.value.loading }
+            capture(++index, "Setup sign in")
+        }
         runBlocking { loginLiveTest(app, origin, credentials) }
         compose.runOnIdle { vm.connect(origin) }
         compose.waitUntil(90_000) { vm.ui.value.authenticated && vm.client != null && !vm.ui.value.loading }
-        // The isolated debug app starts without saved setup; finish it the way the wizard does (Keep connected stays off).
-        compose.runOnIdle { vm.finishSetupWizard(keepConnected = false) }
+        if (walkSetup) {
+            for ((step, action) in listOf(
+                "voice-provider" to "setup-voice-skip",
+                "voice-customize" to "setup-voice-customize-continue",
+                "permission-microphone" to "setup-permission-skip",
+                "permission-notifications" to "setup-permission-skip",
+                "permission-full-screen" to "setup-permission-skip",
+            )) {
+                if (vm.ui.value.setupStep != step) continue
+                capture(++index, "Setup $step")
+                compose.onNodeWithTag(action).performClick()
+                compose.waitUntil(30_000) { vm.ui.value.setupStep != step }
+            }
+            assertEquals("done", vm.ui.value.setupStep)
+            capture(++index, "Setup done")
+            val keep = compose.onNodeWithTag("setup-keep-connected")
+            if (keep.fetchSemanticsNode().config.getOrNull(SemanticsProperties.ToggleableState) == ToggleableState.On) {
+                keep.performScrollTo().performClick()
+            }
+            compose.onNodeWithTag("setup-finish").performClick()
+        } else {
+            compose.runOnIdle { vm.finishSetupWizard(keepConnected = false) }
+        }
         compose.waitUntil(30_000) { !vm.ui.value.setupWizard && !vm.ui.value.loading }
         assertEquals("default", vm.ui.value.profile)
         args.getString("tourTheme")?.let { theme ->
@@ -68,7 +106,6 @@ class VisualTourDeviceTest {
             // A refresh in flight from the previous case can land after the save: wait until the theme is really applied.
             compose.waitUntil(30_000) { vm.preferences.value.theme == theme }
         }
-        var index = 0
         /** Turns Bot Mode [on] or off with the Bots switch and waits until the switch has finished. */
         fun botMode(on: Boolean) {
             compose.runOnIdle { if (vm.ui.value.botModeEnabled != on) vm.navigate("Bots") }
@@ -89,6 +126,7 @@ class VisualTourDeviceTest {
         screen("Assistant chat") { closeCatalog(); tab("Beacon") }
         screen("Settings") { tab("More") }
         for (name in settingsSearchRoutes) screen(name) { more(settingsRoute(name)) }
+        screen("Profile memory") { more("Memory") }
         screen("Commands") { more("Commands") }
         screen("Session usage") { more("Session usage") }
         screen("Schedules") { tab("Tasks") }

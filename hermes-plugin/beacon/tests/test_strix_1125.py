@@ -395,6 +395,7 @@ def mcp_environment(monkeypatch, server, description):
     }
     for name, module in modules.items(): monkeypatch.setitem(sys.modules, name, module)
     monkeypatch.setattr(g, 'native_catalog', lambda: [])
+    monkeypatch.setattr(g, 'hermes_schema_cache', lambda: None)
 
 
 def gateway(tmp_path, backend):

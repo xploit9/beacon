@@ -22,6 +22,7 @@ internal const val LEGACY_BEACON_SESSION_CACHE_KIND = "xara-session" // Migrate 
 @Dao interface ProjectionDao {
     @Query("SELECT `key`, scope, updated, protected, bytes, length(encrypted) AS encryptedSize FROM projections WHERE `key`=:key") suspend fun get(key: String): ProjectionMetadata?
     @Query("SELECT substr(encrypted, :start, :count) FROM projections WHERE `key`=:key") suspend fun encryptedChunk(key: String, start: Int, count: Int): ByteArray?
+    @Query("SELECT EXISTS(SELECT 1 FROM projections WHERE `key`=:key AND encrypted=:encrypted)") suspend fun matchesEncrypted(key: String, encrypted: ByteArray): Boolean
     @Insert(onConflict = OnConflictStrategy.REPLACE) suspend fun put(row: Projection)
     @Query("DELETE FROM projections WHERE `key`=:key") suspend fun delete(key: String)
     @Query("DELETE FROM projections WHERE `key`=:key OR `key`=:legacyKey") fun deleteCurrent(key: String, legacyKey: String)
@@ -64,13 +65,15 @@ class ProjectionCache internal constructor(private val db: ProjectionDb, private
             val row = rows.get(key(legacy, "selected-session")) ?: rows.get(legacyKey(legacy, "selected-session")) ?: return@withTransaction null
             require(row.scope == legacy.key) { "Checkpoint belongs to another scope; saved state was retained" }
             val encrypted = readProjectionBlob(row) { start, count -> rows.encryptedChunk(row.key, start, count) }
-            String(cipher.decrypt(encrypted, row.key), Charsets.UTF_8)
+            // An unreadable legacy pointer names no chat this build can open; it is no selection, not an error.
+            try { String(cipher.decrypt(encrypted, row.key), Charsets.UTF_8) } catch (e: CancellationException) { throw e } catch (_: Exception) { null }
         } } } ?: return null
         return if (legacySelectionMatchesNativeCreator(client, id)) id else null
     }
     private val recent = RecentTranscripts()
     /** The transcript of [scope] as this process last saved it, or null: drawn at once when its chat opens again. */
     fun recentSession(scope: Scope): String? = recent.get(scope.key)
+    internal fun forgetRecentSession(scope: Scope) { recent.remove(scope.key) }
     /** The sign-out and device-removal clear delete the account's "screens" row; the transcripts held in process memory go with it. */
     private fun forgetRecent(kind: String, scope: Scope) { if (kind == "screens") recent.clear() else if (kind == "session") recent.remove(scope.key) }
     suspend fun writeSession(scope: Scope, value: String) { recent.put(scope.key, value); persistSessionProjection(value) { write(scope, "session", it) } }
@@ -83,35 +86,107 @@ class ProjectionCache internal constructor(private val db: ProjectionDb, private
     suspend fun beaconChat(scope: Scope): String? = try { readMigrating(scope.copy(session = ""), BEACON_SESSION_CACHE_KIND, LEGACY_BEACON_SESSION_CACHE_KIND)?.takeIf { it.isNotBlank() } } catch (e: CancellationException) { throw e } catch (_: Exception) { null }
     suspend fun readMigrating(scope: Scope, kind: String, legacyKind: String): String? = withContext(Dispatchers.IO) {
         require(kind != legacyKind)
-        lock.withLock {
-            db.withTransaction {
-                val rows = db.rows()
-                val newKey = key(scope, kind)
-                val oldKey = key(scope, legacyKind)
-                val current = (rows.get(newKey) ?: rows.get(legacyKey(scope, kind)))?.let { readRow(rows, scope, it, newKey) }
-                if (current != null) {
-                    rows.delete(oldKey); rows.delete(legacyKey(scope, legacyKind))
-                    current
-                } else {
-                    val old = (rows.get(oldKey) ?: rows.get(legacyKey(scope, legacyKind)))?.let { readRow(rows, scope, it, newKey) }
-                    rows.delete(oldKey); rows.delete(legacyKey(scope, legacyKind))
-                    old
-                }
-            }
+        lock.withLock { db.withTransaction { readMigratingRows(db.rows(), scope, kind, legacyKind) } }
+    }
+    /**
+     * The new key first, then the legacy one; the row this build read is moved to the new key and the other legacy spelling goes.
+     * A row this build cannot read is a miss and is left where it is, exactly as [readRow] decides it: protected rows survive a keystore
+     * change for the build that can read them, so a miss here never deletes the owner's saved pointer. Runs inside the caller's transaction.
+     */
+    internal suspend fun readMigratingRows(rows: ProjectionDao, scope: Scope, kind: String, legacyKind: String): String? {
+        require(kind != legacyKind)
+        val newKey = key(scope, kind)
+        val legacyKeys = listOf(key(scope, legacyKind), legacyKey(scope, legacyKind))
+        val current = (rows.get(newKey) ?: rows.get(legacyKey(scope, kind)))?.let { readRow(rows, scope, it, newKey) }
+        if (current != null) {
+            legacyKeys.forEach { rows.delete(it) }
+            return current
+        }
+        var old: String? = null
+        for (legacyKey in legacyKeys) {
+            val row = rows.get(legacyKey) ?: continue
+            old = readRow(rows, scope, row, newKey)
+            if (old != null) break
+        }
+        if (old != null) legacyKeys.forEach { rows.delete(it) }
+        return old
+    }
+    suspend fun readMany(scope: Scope, kinds: List<String>): Map<String, String> = edit {
+        buildMap {
+            for (kind in kinds.distinct()) read(scope, kind)?.let { put(kind, it) }
         }
     }
-    suspend fun readMany(scope: Scope, kinds: List<String>): Map<String, String> = withContext(Dispatchers.IO) {
-        lock.withLock {
-            db.withTransaction {
-                val rows = db.rows()
-                buildMap {
-                    for (kind in kinds.distinct()) {
-                        val id = key(scope, kind)
-                        val row = rows.get(id) ?: rows.get(legacyKey(scope, kind)) ?: continue
-                        readRow(rows, scope, row, id)?.let { put(kind, it) }
-                    }
-                }
+
+    internal class Snapshot(val scope: Scope, val kind: String, val row: ProjectionMetadata?,
+        val encrypted: ByteArray?, val value: String?)
+
+    /** Read a consistent ciphertext snapshot, then decrypt outside the write transaction. */
+    internal suspend fun snapshot(scope: Scope, kind: String): Snapshot = withContext(Dispatchers.IO) {
+        val captured = db.withTransaction {
+            val rows = db.rows()
+            val row = rows.get(key(scope, kind)) ?: rows.get(legacyKey(scope, kind)) ?: return@withTransaction null
+            require(row.scope == scope.key) { "Checkpoint belongs to another scope; saved state was retained" }
+            row to readProjectionBlob(row) { start, count -> rows.encryptedChunk(row.key, start, count) }
+        } ?: return@withContext Snapshot(scope, kind, null, null, null)
+        val (row, encrypted) = captured
+        val value = if (!row.protected && row.updated < System.currentTimeMillis() - MAX_AGE) null else try {
+            String(cipher.decrypt(encrypted, row.key), Charsets.UTF_8)
+        } catch (e: CancellationException) { throw e } catch (_: Exception) { null }
+        Snapshot(scope, kind, row, encrypted, value)
+    }
+
+    internal fun prepareWrite(scope: Scope, kind: String, value: String, protected: Boolean): Projection {
+        val id = key(scope, kind)
+        val encrypted = cipher.encrypt(value.toByteArray(), id)
+        require(encrypted.size <= MAX_PROJECTION_BYTES) { "Local checkpoint exceeds 16 MiB" }
+        return Projection(id, scope.key, encrypted, 0L, protected, encrypted.size.toLong())
+    }
+    /** Read and change related encrypted checkpoints together, including across activity and overlay. */
+    internal suspend fun <T> edit(block: suspend Edit.() -> T): T = withContext(Dispatchers.IO) {
+        lock.withLock { db.withTransaction { Edit(db.rows()).block() } }
+    }
+
+    internal inner class Edit(private val rows: ProjectionDao) {
+        private suspend fun metadata(scope: Scope, kind: String): ProjectionMetadata? =
+            rows.get(key(scope, kind)) ?: rows.get(legacyKey(scope, kind))
+
+        suspend fun contains(scope: Scope, kind: String): Boolean = metadata(scope, kind) != null
+
+        suspend fun unchanged(snapshot: Snapshot): Boolean {
+            val row = metadata(snapshot.scope, snapshot.kind)
+            return row == snapshot.row && (row == null || rows.matchesEncrypted(row.key, checkNotNull(snapshot.encrypted)))
+        }
+
+        suspend fun read(scope: Scope, kind: String, protectedOnly: Boolean = false): String? {
+            val id = key(scope, kind)
+            val row = metadata(scope, kind) ?: return null
+            if (protectedOnly && !row.protected) return null
+            return readRow(rows, scope, row, id)
+        }
+
+        suspend fun write(scope: Scope, kind: String, value: String, protected: Boolean = false) {
+            write(scope, kind, prepareWrite(scope, kind, value, protected))
+        }
+
+        suspend fun write(scope: Scope, kind: String, prepared: Projection) {
+            val id = key(scope, kind)
+            require(prepared.key == id && prepared.scope == scope.key)
+            rows.delete(legacyKey(scope, kind))
+            rows.expire(System.currentTimeMillis() - MAX_AGE)
+            var oldSize = rows.get(id)?.encryptedSize ?: 0
+            var totalSize = rows.total()
+            while (totalSize - oldSize + prepared.bytes > LIMIT) {
+                val oldest = rows.oldest() ?: error("Phone storage for drafts is full. Send or clear a draft.")
+                rows.delete(oldest.key)
+                totalSize -= oldest.encryptedSize
+                if (oldest.key == id) oldSize = 0
             }
+            rows.put(prepared.copy(updated = System.currentTimeMillis()))
+        }
+
+        suspend fun delete(scope: Scope, kind: String) {
+            rows.delete(key(scope, kind))
+            rows.delete(legacyKey(scope, kind))
         }
     }
     /** Reads one row inside the caller's transaction, dropping it if expired and moving it to [target] if stored elsewhere. */
@@ -119,7 +194,13 @@ class ProjectionCache internal constructor(private val db: ProjectionDb, private
         if (!row.protected && row.updated < System.currentTimeMillis() - MAX_AGE) { rows.delete(row.key); return null }
         require(row.scope == scope.key) { "Checkpoint belongs to another scope; saved state was retained" }
         val encryptedValue = readProjectionBlob(row) { start, count -> rows.encryptedChunk(row.key, start, count) }
-        val clear = cipher.decrypt(encryptedValue, row.key)
+        // A row whose tag does not verify was not written under this process's key (a keystore reset, a restored backup, another build's key):
+        // it is a cache miss, never an exception out of the caller's transaction. A protected row is the owner's own words or an unsent draft,
+        // so it is kept for the build that can read it; only a disposable projection is dropped.
+        val clear = try { cipher.decrypt(encryptedValue, row.key) } catch (e: CancellationException) { throw e } catch (_: Exception) {
+            if (!row.protected) rows.delete(row.key)
+            return null
+        }
         if (row.key != target) {
             // Preserve checkpoints and their age while removing path/kind metadata from old keys.
             val encrypted = cipher.encrypt(clear, target)
@@ -128,27 +209,9 @@ class ProjectionCache internal constructor(private val db: ProjectionDb, private
         }
         return String(clear, Charsets.UTF_8)
     }
-    suspend fun write(scope: Scope, kind: String, value: String, protected: Boolean = false) = withContext(Dispatchers.IO) {
-        lock.withLock {
-            val id = key(scope, kind)
-            val encrypted = cipher.encrypt(value.toByteArray(), id)
-            require(encrypted.size <= MAX_PROJECTION_BYTES) { "Local checkpoint exceeds 16 MiB" }
-            db.withTransaction {
-                val rows = db.rows()
-                rows.delete(legacyKey(scope, kind))
-                rows.expire(System.currentTimeMillis() - MAX_AGE)
-                var oldSize = rows.get(id)?.encryptedSize ?: 0
-                var totalSize = rows.total()
-                while (totalSize - oldSize + encrypted.size > LIMIT) {
-                    val oldest = rows.oldest() ?: error("Phone storage for drafts is full. Send or clear a draft.")
-                    rows.delete(oldest.key)
-                    totalSize -= oldest.encryptedSize
-                    if (oldest.key == id) oldSize = 0
-                }
-                rows.put(Projection(id, scope.key, encrypted, System.currentTimeMillis(), protected, encrypted.size.toLong()))
-            }
-        }
-    }
+    suspend fun write(scope: Scope, kind: String, value: String, protected: Boolean = false) =
+        edit { write(scope, kind, value, protected) }
+    @Volatile internal var beforeDeleteForTest: (suspend (Scope, String) -> Unit)? = null
     suspend fun delete(scope: Scope, kind: String) { delete(scope, kind, null) }
     internal suspend fun deleteIfCurrent(scope: Scope, kind: String, removal: DeviceRemovalAuthority): Boolean = withContext(Dispatchers.IO) {
         require(scope.sameAccount(removal.scope)) { "Removal belongs to another account" }
@@ -163,15 +226,20 @@ class ProjectionCache internal constructor(private val db: ProjectionDb, private
         // Chat join (rules21): the transcripts held in memory (CACHEFIX-B) go too, so a write that landed after the first sweep cannot draw again.
         lock.withLock { recent.clear(); db.withTransaction { removal?.ifCurrent { db.rows().deleteUnprotectedOf(scope.key) } ?: run { db.rows().deleteUnprotectedOf(scope.key); true } } }
     }
-    suspend fun delete(scope: Scope, kind: String, expected: String?): Boolean = withContext(Dispatchers.IO) { lock.withLock { forgetRecent(kind, scope); db.withTransaction {
+    suspend fun delete(scope: Scope, kind: String, expected: String?, commitIf: (() -> Boolean)? = null): Boolean = withContext(Dispatchers.IO) {
+        beforeDeleteForTest?.invoke(scope, kind)
+        lock.withLock { db.withTransaction {
         val rows = db.rows()
         if (expected != null) {
             val row = rows.get(key(scope, kind)) ?: rows.get(legacyKey(scope, kind)) ?: return@withTransaction true
             require(row.scope == scope.key) { "Checkpoint belongs to another scope; saved state was retained" }
             val encrypted = readProjectionBlob(row) { start, count -> rows.encryptedChunk(row.key, start, count) }
-            if (String(cipher.decrypt(encrypted, row.key), Charsets.UTF_8) != expected) return@withTransaction false
+            // A row this build cannot read is not the value the caller expected; it is left for the caller's own decision, never thrown.
+            val stored = try { String(cipher.decrypt(encrypted, row.key), Charsets.UTF_8) } catch (e: CancellationException) { throw e } catch (_: Exception) { return@withTransaction false }
+            if (stored != expected) return@withTransaction false
         }
-        rows.delete(key(scope, kind)); rows.delete(legacyKey(scope, kind)); true
+        if (commitIf?.invoke() == false) return@withTransaction false
+        rows.deleteCurrent(key(scope, kind), legacyKey(scope, kind)); forgetRecent(kind, scope); true
     } } }
     suspend fun trim() = withContext(Dispatchers.IO) { lock.withLock { db.rows().expire(System.currentTimeMillis() - MAX_AGE) } }
     companion object { const val LIMIT = 128L * 1024 * 1024; internal const val MAX_AGE = 2 * 24 * 60 * 60 * 1000L }

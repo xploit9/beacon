@@ -184,7 +184,7 @@ class InstallerTests(unittest.TestCase):
             input=input_text,
             text=True,
             capture_output=True,
-            timeout=20,
+            timeout=60,  # The synthetic dialogue launches several fresh processes on Windows.
             check=False,
         )
 

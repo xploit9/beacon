@@ -9,6 +9,18 @@ import org.junit.Test
 
 /** A chat's project in the chat window: the header line, the cached answer it reads, and the folder a link leaves behind. */
 class ChatProjectsTest {
+    @Test fun aNewerChatFilingUpdatesTheProjectPageBeforeItsTreeRefreshes() {
+        val arrived = json("id" to "chat-a", "title" to "Chat A", "profile" to "default")
+        val departed = json("id" to "chat-b", "title" to "Chat B", "profile" to "default")
+        val anotherProfile = json("id" to "chat-a", "title" to "Other chat", "profile" to "work")
+        val records = mapOf(
+            "project-of:chat-a" to json("session_id" to "chat-a", "project" to json("id" to "p_current"), "_project_pending" to true),
+            "project-of:chat-b" to json("session_id" to "chat-b", "project" to null, "_cached_at" to 11),
+        )
+        assertEquals(listOf(arrived), projectChatRows("p_current", 10, records, listOf(departed), listOf(anotherProfile, arrived), "default"))
+        assertEquals(listOf(departed), projectChatRows("p_current", 12, records, listOf(departed), emptyList(), "default"))
+    }
+
     private fun line(project: String, streaming: Boolean = false, inCall: Boolean = false, model: String = "gpt-6-luna", assistantChat: Boolean = false, replyText: Boolean = false) =
         chatHeaderLine(streaming, replyText, inCall, model, assistantChat, project)
 

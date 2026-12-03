@@ -186,6 +186,11 @@ class S3ComposerUiTest {
         compose.waitUntil(10_000) { runCatching { compose.onNodeWithTag("attach-menu").assertIsDisplayed() }.isSuccess }
         Thread.sleep(1_500)
         assertEquals("A saved chat that is gone is not replaced by a new one: ${describe(vm, fixture)}", 0, creates(fixture))
+        // REVIEW-DELTA8-129 S5 (Root msg_8dca6cfb5ef2, shape A): the chat stays on screen with its line and stays the saved selection, so the two agree.
+        assertEquals("The gone chat stays on screen: ${describe(vm, fixture)}", "gone-chat", vm.chat.value.sessionId)
+        // Root msg_d0c217d048b7: this fixture has no draft to keep.
+        assertEquals("With its line: ${describe(vm, fixture)}", "Chat unavailable", vm.chat.value.status)
+        assertEquals("It stays the saved selection, as the screen shows it: ${describe(vm, fixture)}", "gone-chat", runBlocking { app.cache.read(fixture.scope, "selected-session") })
     }
 
     /** The guard for "which chat opens": a saved chat that exists is the one on screen after sign-in, and no other chat is made. */

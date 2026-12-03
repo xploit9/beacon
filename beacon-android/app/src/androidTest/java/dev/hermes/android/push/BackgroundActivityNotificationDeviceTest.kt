@@ -70,7 +70,7 @@ class BackgroundActivityNotificationDeviceTest {
                 assertTrue("$kind still records an action-required arrival", DeliveryLog.lastAlertAt(app) >= sentAt)
                 fixture.await { fixture.manager.activeNotifications.any { it.id == 3 && it.notification.extras.getString("native_source") == fixture.source } }
             }
-            val route = json("kind" to "approval", "preview" to json("complete" to true, "title" to "Synthetic approval", "body" to "Review synthetic action"),
+            val route = json("kind" to "approval", "request_id" to "qa-approval", "preview" to json("complete" to true, "title" to "Synthetic approval", "body" to "Review synthetic action"),
                 "actions" to JSONArray().put(json("value" to "deny", "label" to "Deny")))
             presentNativeActivity(app, fixture.source, fixture.event, fixture.activity, "approval", System.currentTimeMillis() / 1000 + 120, route)
             fixture.await { fixture.manager.activeNotifications.any { it.tag == fixture.nativeTag && it.id == 3 } }

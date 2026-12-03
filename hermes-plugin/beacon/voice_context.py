@@ -55,7 +55,10 @@ def personality(root):
     if not raw: return ''
     # Mirror native SOUL rendering without initialize_home or other writes.
     from agent.prompt_builder import _scan_context_content
-    from tools.bot_mode_probe import strip_legacy_protocol
+    try:
+        from bots.roster_probe import strip_legacy_protocol
+    except ImportError:
+        from tools.bot_mode_probe import strip_legacy_protocol
     from hermes_cli.profile_distribution import read_manifest
     manifest=read_manifest(root)
     authored=manifest is None or (bool(manifest.distribution_owned) and 'SOUL.md' not in manifest.distribution_owned)
@@ -440,20 +443,82 @@ class OwnedSessions:
         return [row for row in self._db.list_recent_sessions_bounded(*args, **kwargs) if self.owns(row.get('id'))]
 
 
+def _owned_search_store(store, owns):
+    """Only the read capabilities native session_search uses, fenced by Beacon's existing owner proof."""
+    from dataclasses import replace
+    from types import SimpleNamespace
+
+    def session(session_id):
+        row = store.sessions.get(session_id) if owns(session_id) else None
+        if row is not None and row.parent_session_id and not owns(row.parent_session_id):
+            return replace(row, parent_session_id=None)
+        return row
+
+    def title(value):
+        found = store.sessions.resolve_by_title(value)
+        return found if owns(found) else None
+
+    def read(method):
+        def checked(session_id, *args, **kwargs):
+            if not owns(session_id):
+                raise LookupError('session not found')
+            return method(session_id, *args, **kwargs)
+        return checked
+
+    def lineage(session_id):
+        return tuple(sid for sid in store.lineage.lineage(session_id) if owns(sid)) if owns(session_id) else ()
+
+    def transcript(session_id, request=None):
+        if not owns(session_id):
+            return ()
+        if request is None:
+            return store.messages.read_transcript(session_id)
+        if request.include_lineage and any(not owns(sid) for sid in store.lineage.lineage(session_id)):
+            request = replace(request, include_lineage=False)
+        return store.messages.read_transcript(session_id, request)
+
+    def anchor(message_id):
+        row = store.messages.message_storage_state(message_id)
+        return row if row is not None and owns(row.session_id) else None
+
+    def matches(*args, **kwargs):
+        if (ids := kwargs.get('session_ids')) is not None:
+            kwargs['session_ids'] = tuple(sid for sid in ids if owns(sid))
+            if not kwargs['session_ids']:
+                return ()
+        return tuple(hit for hit in store.search.search_messages(*args, **kwargs) if owns(hit.session_id))
+
+    return SimpleNamespace(
+        sessions=SimpleNamespace(get=session, resolve_by_title=title,
+                                 list_recent_sessions=lambda query: tuple(
+                                     row for row in store.sessions.list_recent_sessions(query) if owns(row.session_id))),
+        lineage=SimpleNamespace(lineage=lineage),
+        messages=SimpleNamespace(read_transcript=transcript, read_around=read(store.messages.read_around),
+                                 read_anchored_view=read(store.messages.read_anchored_view), message_storage_state=anchor),
+        search=SimpleNamespace(search_messages=matches, any_term_query=store.search.any_term_query,
+                               search_index_rebuild_status=lambda: None),
+    )
+
+
 def session_search_call(owner, provider, profile, arguments,principal=None):
-    from tools.session_search_tool import session_search
-    from tui_gateway import server
     session = arguments.get('session_id')
     # A named profile, or a link that names one, would open another profile's store.
     if arguments.get('profile') or (isinstance(session, str) and '/' in session):
         return json.dumps({'success': False, 'error': 'A call searches the current profile only.'})
-    with server._profile_db({'profile': profile}) as db:
+    with native.profile_db({'profile': profile}) as db:
         if db is None: return json.dumps({'success': False, 'error': 'The conversation store is unavailable.'})
-        return session_search(db=OwnedSessions(db, principal or provider + ':' + owner,
-                              lambda sid,row:native.owns_row(owner,provider,profile,sid,row,principal,db) and
-                              (not principal or row.get('user_id')!=provider+':'+owner or
-                               mobile.native_conversation(owner,provider,profile,native.profile_fingerprint(profile),sid,principal) is not None)),
-                              **{key: arguments[key] for key in SEARCH_ARGUMENTS if key in arguments})
+        from tools.session_search_tool import session_search
+        owned = OwnedSessions(db, principal or provider + ':' + owner,
+                             lambda sid,row:native.owns_row(owner,provider,profile,sid,row,principal,db) and
+                             (not principal or row.get('user_id')!=provider+':'+owner or
+                              mobile.native_conversation(owner,provider,profile,native.profile_fingerprint(profile),sid,principal) is not None))
+        opts = {key: arguments[key] for key in SEARCH_ARGUMENTS if key in arguments}
+        if isinstance(db, native.session_store().StoreSessions):
+            from inspect import signature
+            if 'persistence' not in signature(session_search).parameters:
+                return json.dumps({'success': False, 'error': 'Searching past chats from a call is not available on this Hermes yet.'})
+            return session_search(persistence=_owned_search_store(db.store, owned.owns), **opts)
+        return session_search(db=owned, **opts)
 
 
 def call_turns(owner, profile, stored, call_id,principal=None):
@@ -598,9 +663,8 @@ def verified_stored(owner,provider,profile,stored,principal=None):
 
 
 def history(owner,provider,profile,stored,principal=None):
-    from tui_gateway import server
     verified_stored(owner,provider,profile,stored,principal)
-    with server._profile_db({'profile':profile}) as db:
+    with native.profile_db({'profile':profile}) as db:
         rows=db.get_messages(stored,limit=32,latest=True) if db else []
     output=[];remaining=16000
     for row in reversed(rows):
@@ -754,8 +818,7 @@ def _owned_live_draft(owner,provider,profile,stored,principal=None):
 def _verify_saved_or_draft(owner,provider,profile,stored,principal=None):
     try: return verified_stored(owner,provider,profile,stored,principal)
     except LookupError:
-        from tui_gateway import server
-        with server._profile_db({'profile':profile}) as db:
+        with native.profile_db({'profile':profile}) as db:
             if db is None: raise RuntimeError('Native conversation store unavailable')
             if db.get_session(stored) is not None: raise
         if _owned_live_draft(owner,provider,profile,stored,principal): return {}

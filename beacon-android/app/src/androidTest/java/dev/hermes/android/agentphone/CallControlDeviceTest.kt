@@ -33,16 +33,45 @@ import org.json.JSONObject
 import org.junit.Assert.*
 import org.junit.Rule
 import org.junit.Test
+import org.junit.rules.TestRule
+import org.junit.runner.Description
+import org.junit.runners.model.Statement
 import java.util.concurrent.CopyOnWriteArrayList
 
 /** Actual control activity and approval service, with an in-memory phone socket and a local HTTP interceptor. No live call or provider. */
 class CallControlDeviceTest {
-    @get:Rule val compose = createEmptyComposeRule()
     private val instrumentation = InstrumentationRegistry.getInstrumentation()
     private val app get() = instrumentation.targetContext.applicationContext as BeaconApplication
     private val callId = "synthetic-call-x2"
     private val request = "synthetic-request-x2"
     private val proposal = "p".repeat(32)
+
+    private fun shell(command: String): String =
+        android.os.ParcelFileDescriptor.AutoCloseInputStream(instrumentation.uiAutomation.executeShellCommand(command))
+            .bufferedReader().use { it.readText().trim() }
+
+    /**
+     * Android's one-time "swipe from the top" bubble is a full-screen window over an immersive activity and takes an injected
+     * touch instead of the card (input_interaction: ImmersiveModeConfirmation). It is a global emulator setting: confirm it
+     * before the activity starts, then put back exactly the value the device had, however the test ended.
+     */
+    @get:Rule(order = 0) val immersiveMode = object : TestRule {
+        override fun apply(base: Statement, description: Description): Statement = object : Statement() {
+            override fun evaluate() {
+                val before = shell("settings get secure immersive_mode_confirmations")
+                shell("settings put secure immersive_mode_confirmations confirmed")
+                try {
+                    base.evaluate()
+                } finally {
+                    if (before == "null") shell("settings delete secure immersive_mode_confirmations")
+                    else shell("settings put secure immersive_mode_confirmations $before")
+                    val after = shell("settings get secure immersive_mode_confirmations")
+                    check(after == before) { "immersive_mode_confirmations was '$before' and is '$after' after the test" }
+                }
+            }
+        }
+    }
+    @get:Rule(order = 1) val compose = createEmptyComposeRule()
 
     private class Phone(private val http: BeaconViewTransport) : ViewTransport, ViewConnection {
         lateinit var listener: ViewListener
@@ -184,6 +213,16 @@ class CallControlDeviceTest {
     @Test fun returnToCallEndsTheOwnersHold() = withControl { phone, _, monitor, _ ->
         compose.onNodeWithTag("agent-phone-show-call").performClick()
         compose.waitUntil(5_000) { !phone.held && monitor.hits == 1 }
+    }
+
+    @Test fun aReturnTappedBeforeAdmissionWaitsForTheSameCallsId() = withControl { phone, _, monitor, _ ->
+        compose.runOnIdle { app.calls.update { it.copy(callId = "", startedAt = 1234L) } }
+        compose.onNodeWithTag("agent-phone-show-call").performClick()
+        compose.waitUntil(5_000) { !phone.held }
+        compose.waitForIdle()
+        assertEquals("A return intent needs the admitted call id", 0, monitor.hits)
+        app.calls.update { it.copy(callId = callId) }
+        compose.waitUntil(5_000) { monitor.hits == 1 }
     }
 
     @Test fun doneEndsTheOwnersHoldWithoutOpeningTheCall() = withControl { phone, _, monitor, _ ->

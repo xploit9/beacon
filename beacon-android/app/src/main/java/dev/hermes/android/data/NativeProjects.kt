@@ -6,6 +6,8 @@ import kotlinx.coroutines.sync.withLock
 import org.json.JSONObject
 
 private val projectCreation = Mutex()
+internal val PROJECT_MEMBERSHIP_ACTIONS = setOf("/api/projects/assign", "/api/projects/detach", "/api/projects/undo")
+internal fun projectMembershipKey(scope: Scope): String = "${scope.key}|/api/projects/change"
 
 /** Native project records own membership and explicit exclusions; folders remain native. */
 internal class NativeProjects(private val client: BeaconClient) {
@@ -13,11 +15,47 @@ internal class NativeProjects(private val client: BeaconClient) {
         require(path.isNotBlank() && path.length <= 4096 && path.none { it.isISOControl() }) { "Choose a folder on the computer" }
         return client.nativeGet("/api/files", mapOf("path" to path), maxBytes = 4 * 1024 * 1024).getString("path")
     }
-    /** The project that owns the chat's folder, as Hermes files it (projects.for_cwd); null when none does. */
-    private suspend fun projectOf(stored: String): JSONObject? {
+    private data class Filing(val cwd: String, val project: JSONObject?)
+
+    private suspend fun projectAt(cwd: String): JSONObject? = if (cwd.isBlank()) null
+        else client.nativeRpc("projects.for_cwd", json("cwd" to cwd)).optJSONObject("project")
+
+    /** Read membership from the stored session, which is also what the Projects page lists. */
+    private suspend fun filing(stored: String): Filing? {
         require(stored.matches(Regex("[A-Za-z0-9][A-Za-z0-9_.:-]{0,255}"))) { "Choose a conversation" }
-        val cwd = client.nativeGet("/api/sessions/$stored", mapOf("profile" to client.auth.profile)).string("cwd")
-        return if (cwd.isBlank()) null else client.nativeRpc("projects.for_cwd", json("cwd" to cwd)).optJSONObject("project")
+        val row = try { client.nativeGet("/api/sessions/$stored", mapOf("profile" to client.auth.profile)) }
+            catch (e: ApiFailure) { if (e.status == 404) return null else throw e }
+        require(sessionRowId(row) == stored && row.string("profile", client.auth.profile) == client.auth.profile) { "Choose a conversation" }
+        val cwd = row.string("cwd")
+        return Filing(cwd, projectAt(cwd))
+    }
+
+    private suspend fun move(stored: String, before: Filing?, target: String, projectId: String, legacyStoreMove: Boolean, expectedCwd: String? = null): JSONObject {
+        val canonical = client.nativeSessionAuthority()
+        require(expectedCwd == null || canonical) { "Workspace change was not confirmed." }
+        val moved = if (!canonical && legacyStoreMove) {
+            client.nativeRpc("session.workspace.move", json("session_key" to stored, "cwd" to target))
+        } else {
+            val binding = client.nativeSession(stored)
+            require(binding.storedSessionId == stored) { "Choose a conversation" }
+            if (!canonical && before == null) {
+                val reserved = client.nativeRequest("/api/plugins/beacon/mobile/sessions/$stored/reserve", "POST", JSONObject())
+                require(reserved.optBoolean("reserved") && reserved.string("stored_session_id") == stored && reserved.string("profile") == client.scope.profile) {
+                    "The conversation could not be retained. Reopen Projects."
+                }
+            }
+            val lease = client.nativeTurnLease(stored, binding.runtimeSessionId)
+            require(lease.authority == canonical) { "Workspace change was not confirmed." }
+            NativeOperations(client).setNativeWorkspace(lease, target, expectedCwd)
+        }
+        val confirmed = filing(stored)
+        require(confirmed != null && sameNativeFolder(confirmed.cwd, target) && confirmed.project?.string("id").orEmpty() == projectId) {
+            "The conversation folder was not confirmed. Refresh before retrying."
+        }
+        val undo = before?.takeIf { canonical && it.cwd.isNotBlank() && !sameNativeFolder(it.cwd, confirmed.cwd) }?.let {
+            json("cwd" to it.cwd, "project" to it.project, "expected_cwd" to confirmed.cwd, "expected_project_id" to projectId)
+        }
+        return moved.put("session_id", stored).put("cwd", confirmed.cwd).put("project", confirmed.project ?: JSONObject.NULL).put("undo", undo ?: JSONObject.NULL)
     }
     /**
      * Hermes' own projects.create never refuses a taken slug: projects_db._unique_slug quietly files a second project as "<slug>-2". So the project of one
@@ -40,6 +78,9 @@ internal class NativeProjects(private val client: BeaconClient) {
         fun identity(): JSONObject { require(id.matches(Regex("p_[A-Za-z0-9_-]{1,100}"))) { "Choose a saved project" }; return json("id" to id) }
         fun description(): String = data.string("description").also { require(it.length <= 2000) { "Keep the description under 2,000 characters. Your draft is kept." } }
         fun name(): String = data.string("name").trim().also { require(it.isNotEmpty() && it.length <= 120 && it.none(Char::isISOControl)) { "Enter a project name of up to 120 characters" } }
+        fun changedSession(): String = data.string("session_id").also {
+            require(method == "POST" && it.isNotBlank() && data.string("scope_key") == client.scope.session(it).key) { "Reopen Projects in the original conversation" }
+        }
         when (path) {
             "/api/projects" -> {
                 require(method == "GET")
@@ -79,25 +120,21 @@ internal class NativeProjects(private val client: BeaconClient) {
             "/api/projects/for-session" -> {
                 require(method == "GET")
                 val stored = data.string("chat")
-                val project = try { projectOf(stored) } catch (e: ApiFailure) { if (e.status != 404) throw e; null }
+                val project = filing(stored)?.project
                 return json("session_id" to stored, "project" to (project ?: JSONObject.NULL))
             }
             "/api/projects/detach" -> {
-                require(method == "POST")
-                val stored = data.string("session_id")
-                require(stored.isNotBlank() && data.string("scope_key") == client.scope.session(stored).key) { "Reopen Projects in the original conversation" }
-                require(projectOf(stored)?.string("id") == identity().string("id")) { "This chat is no longer in that project. Refresh and try again." }
+                val stored = changedSession()
+                val before = filing(stored)
+                require(before?.project?.string("id") == identity().string("id")) { "This chat is no longer in that project. Refresh and try again." }
                 // Hermes files a chat under the project that owns its folder; moving it to the profile's own folder takes it out.
                 val home = client.nativeRpc("projects.for_cwd")
                 require(home.string("cwd").isNotBlank() && home.optJSONObject("project") == null) { "Hermes has no folder outside a project to move this chat to." }
-                val moved = client.nativeRpc("session.workspace.move", json("session_key" to stored, "cwd" to home.string("cwd")))
-                require(projectOf(stored)?.string("id") != id) { "Removing the chat from the project was not confirmed. Refresh before retrying." }
-                return moved.put("session_id", stored).put("detached", true)
+                return move(stored, before, home.string("cwd"), "", legacyStoreMove = true).put("detached", true)
             }
             "/api/projects/assign" -> {
-                require(method == "POST")
-                val stored = data.string("session_id")
-                require(stored.isNotBlank() && data.string("scope_key") == client.scope.session(stored).key) { "Reopen Projects in the original conversation" }
+                val stored = changedSession()
+                val before = filing(stored)
                 var project = client.nativeRpc("projects.get", identity()).getJSONObject("project")
                 require(!project.optBoolean("archived")) { "Choose an active project" }
                 var selected = data.string("path").ifBlank { project.string("primary_path") }
@@ -105,25 +142,26 @@ internal class NativeProjects(private val client: BeaconClient) {
                     // A project made on the phone starts without a folder: link the chosen one, then file the chat there.
                     val wanted = folder(selected)
                     // Hermes gives a folder two projects list to the older one, so a taken folder is refused before it is linked.
-                    val holder = client.nativeRpc("projects.for_cwd", json("cwd" to wanted)).optJSONObject("project")
+                    val holder = projectAt(wanted)
                     require(holder == null || holder.string("id") == id || holder.rows("folders").none { sameNativeFolder(it.string("path"), wanted) }) { "That folder already belongs to another project." }
-                    client.nativeRpc("projects.add_folder", identity().put("path", wanted))
-                    project = client.nativeRpc("projects.get", identity()).getJSONObject("project")
+                    project = client.nativeRpc("projects.add_folder", identity().put("path", wanted)).getJSONObject("project")
                     selected = linkedFolderPath(project, wanted) ?: wanted
                 }
                 require(selected.isNotBlank() && project.rows("folders").any { it.string("path") == selected }) { "Link a PC folder to this project first" }
                 val target = folder(selected)
-                val owning = client.nativeRpc("projects.for_cwd", json("cwd" to target)).optJSONObject("project")
+                val owning = projectAt(target)
                 require(owning?.string("id") == id) { "That folder already belongs to another project." }
-                val binding = client.nativeSession(stored)
-                require(client.scope.session(binding.storedSessionId).key == data.string("scope_key")) { "Conversation changed. Reopen Projects." }
-                val reserved = client.nativeRequest("/api/plugins/beacon/mobile/sessions/${binding.storedSessionId}/reserve", "POST", JSONObject())
-                require(reserved.optBoolean("reserved") && reserved.string("stored_session_id") == binding.storedSessionId && reserved.string("profile") == client.scope.profile) { "The conversation could not be retained. Reopen Projects." }
-                val result = client.nativeRpc("session.cwd.set", json("session_id" to binding.runtimeSessionId, "cwd" to target))
-                val confirmed = client.nativeRpc("session.resume", json("session_id" to binding.storedSessionId, "close_on_disconnect" to false, "omit_messages" to true))
-                val actual = confirmed.optJSONObject("info")?.string("cwd").orEmpty()
-                require(nativeSessionBinding(client.scope, confirmed).storedSessionId == binding.storedSessionId && sameNativeFolder(actual, target)) { "The conversation folder was not confirmed. Refresh before retrying." }
-                return result.put("project", project)
+                return move(stored, before, target, id, legacyStoreMove = false)
+            }
+            "/api/projects/undo" -> {
+                val stored = changedSession()
+                val before = filing(stored)
+                require(before != null && sameNativeFolder(before.cwd, data.string("expected_cwd")) &&
+                    before.project?.string("id").orEmpty() == data.string("expected_project_id")) { "The chat moved again." }
+                val target = folder(data.string("cwd"))
+                val projectId = data.optJSONObject("project")?.string("id").orEmpty()
+                require(projectAt(target)?.string("id").orEmpty() == projectId) { "The project changed." }
+                return move(stored, before, target, projectId, legacyStoreMove = true, expectedCwd = before.cwd)
             }
             else -> error("Unknown native project operation")
         }

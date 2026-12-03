@@ -20,6 +20,9 @@ import dev.hermes.android.BeaconApplication
 import dev.hermes.android.BeaconTheme
 import dev.hermes.android.BeaconViewModel
 import dev.hermes.android.ChatState
+import dev.hermes.android.core.Scope
+import dev.hermes.android.core.string
+import dev.hermes.android.data.screenRequest
 import dev.hermes.android.preferences
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.first
@@ -63,10 +66,42 @@ internal val BeaconViewModel.dataFlow get() = stateFlowNamed<Map<String, JSONObj
 internal val BeaconViewModel.refreshingFlow get() = stateFlowNamed<Set<String>>("_refreshing")
 internal val BeaconViewModel.catalogFlow get() = stateFlowNamed<String>("_catalog")
 
-/** Opens a chat for the pages that read the open chat (usage, model sheet). */
-internal fun BeaconViewModel.openSyntheticChat(sessionId: String, title: String = "Synthetic chat", raw: JSONObject = JSONObject()) {
+/** The account a scoped synthetic chat belongs to, as production binds it before a chat is opened. */
+internal val GapsOwner = Scope("https://gaps.example.com", "synthetic-owner", "default")
+
+/** Opens a chat for the pages that read the open chat (usage, model sheet). Scoped also binds the owner/source scope production reads. */
+internal fun BeaconViewModel.openSyntheticChat(sessionId: String, title: String = "Synthetic chat", raw: JSONObject = JSONObject(), scoped: Boolean = false) {
+    if (scoped) {
+        BeaconViewModel::class.java.getDeclaredField("cachedOwnerScope").apply { isAccessible = true }.set(this, GapsOwner)
+        BeaconViewModel::class.java.getDeclaredField("sourceScope").apply { isAccessible = true }.set(this, GapsOwner.session(sessionId))
+        appFlow.update { it.copy(origin = GapsOwner.origin, owner = GapsOwner.owner, profile = GapsOwner.profile, authenticated = true, connected = false) }
+    }
     chatFlow.value = ChatState(sessionId = sessionId, title = title, raw = raw)
 }
+
+/** Loads the scoped screen cache once, on the test thread, before a case seeds its records. */
+internal fun BeaconViewModel.openSyntheticScreens() = runBlocking { screens.open(GapsOwner) }
+
+/** Seeds `picker:reasoning` where production reads it: the scoped screen record, not only the transient data map. */
+internal fun BeaconViewModel.storeSyntheticReasoning(value: JSONObject, sessionId: String = "chat-1") {
+    val raw = chatFlow.value.raw
+    storeData("picker:reasoning", value)
+    for (path in listOf("/api/reasoning", "/api/mobile/beacon/reasoning")) {
+        screens.set(GapsOwner, "picker:reasoning", value, screenRequest(path, mapOf("session_id" to sessionId, "model" to raw.string("model"), "provider" to raw.string("model_provider"))))
+    }
+}
+
+/** Drops the scoped reasoning record so the next frame is the sheet's first-read skeleton. */
+internal fun BeaconViewModel.forgetSyntheticReasoning(sessionId: String = "chat-1") {
+    val raw = chatFlow.value.raw
+    dataFlow.update { it - "picker:reasoning" }
+    for (path in listOf("/api/reasoning", "/api/mobile/beacon/reasoning")) {
+        screens.set(GapsOwner, "picker:reasoning", JSONObject(), screenRequest(path, mapOf("session_id" to sessionId, "model" to raw.string("model"), "provider" to raw.string("model_provider"))))
+    }
+}
+
+/** Makes the next clientless open still refuse in the same way the clientless harness does (a notice), while the scoped record stays readable. */
+internal fun BeaconViewModel.refuseSyntheticAdmission() = appFlow.update { it.copy(tab = "Beacon", beaconError = "Synthetic admission failure") }
 
 /** Gives the ViewModel a client the way the device tests do: the field is written directly, nothing connects. */
 internal fun BeaconViewModel.useClient(client: dev.hermes.android.data.BeaconClient?) {

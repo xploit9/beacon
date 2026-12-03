@@ -97,6 +97,7 @@ def test_watch_guard_uses_native_identity_in_an_unserved_profile(harness, monkey
     plugin = load_private('__init__')
     home = harness[3]
     server, scopes = _guard_native_identity(monkeypatch, {'cron_job_id': 'watch'} if cron else None, 'work')
+    monkeypatch.setattr(plugin, '_ctx', SimpleNamespace(profile_name='work'))
     server._profile_home = lambda profile: home if profile == 'default' else home / profile
     monkeypatch.setitem(sys.modules, 'hermes_constants', SimpleNamespace(
         get_hermes_home=lambda: home / 'work', get_hermes_home_override=lambda: str(home / 'work')))
@@ -114,6 +115,7 @@ def test_watch_guard_uses_native_identity_in_an_unserved_profile(harness, monkey
 def test_unserved_profile_cron_keeps_owner_jobs_and_guards_beacon_jobs(harness, monkeypatch, job, blocked):
     plugin = load_private('__init__')
     _guard_native_identity(monkeypatch, {'cron_job_id': 'digest'}, 'work')
+    monkeypatch.setattr(plugin, '_ctx', SimpleNamespace(profile_name='work'))
     monkeypatch.setattr(plugin, 'current_profile', lambda cfg: (_ for _ in ()).throw(ValueError('Native profile scope unavailable')))
     monkeypatch.setattr(plugin.proactive, '_cron_helpers', lambda: (lambda profile, op, *args: [job], None, None, None))
     result = plugin.native_proactive_read_only_guard('write_file', {'path': 'x', 'content': 'y'}, 'work-cron-run')

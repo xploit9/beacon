@@ -68,6 +68,8 @@ class NativeGatewayBindingTest {
         var canonicalCreateResult: JSONObject? = null
         var canonicalResumeResult: JSONObject? = null
         var dropSteerResponse = false
+        /** steer-129: Hermes' fence (check_approval_generation) refuses a steer naming this generation with stale_generation, delivering nothing. */
+        var staleSteerGeneration: Long? = null
         var dropAfterSteerRefresh = false
         val acceptedCreates = mutableListOf<JSONObject>()
         var deferActivation = false
@@ -181,6 +183,10 @@ class NativeGatewayBindingTest {
                         listener.onFailure(this, java.io.IOException("fixture lost the socket under a file"), null)
                         return true
                     }
+                    if (method == "session.steer" && staleSteerGeneration != null && frame.getJSONObject("params").optLong("execution_generation", -1) == staleSteerGeneration) {
+                        listener.onMessage(this, json("jsonrpc" to "2.0", "id" to frame.getString("id"), "error" to json("code" to 4009, "message" to "stale_generation")).toString())
+                        return true
+                    }
                     if (method == "session.steer" && dropSteerResponse) {
                         listener.onFailure(this, java.io.IOException("fixture lost response"), null)
                         return true
@@ -269,10 +275,19 @@ class NativeGatewayBindingTest {
         )
         val field = NativePairing::class.java.getDeclaredField("store").apply { isAccessible = true }
         val previous = field.get(NativePairing)
+        val generationsField = NativePairing::class.java.getDeclaredField("linkGenerations").apply { isAccessible = true }
+        @Suppress("UNCHECKED_CAST")
+        val generations = generationsField.get(NativePairing) as MutableMap<String, Any>
+        val key = "unlinked:${NativePairing.accountKey(auths.first().scope()).removePrefix("device:")}"
+        val previousGeneration = generations[key]
         var deviceId = "phone-1"
         val prefs = java.lang.reflect.Proxy.newProxyInstance(android.content.SharedPreferences::class.java.classLoader,
-            arrayOf(android.content.SharedPreferences::class.java)) { _, method, _ ->
-            if (method.name == "getString") deviceId else error("Unexpected preference operation")
+            arrayOf(android.content.SharedPreferences::class.java)) { _, method, args ->
+            when (method.name) {
+                "getString" -> deviceId
+                "getBoolean" -> args!![1]
+                else -> error("Unexpected preference operation")
+            }
         } as android.content.SharedPreferences
         field.set(NativePairing, prefs)
         try {
@@ -299,12 +314,16 @@ class NativeGatewayBindingTest {
                 } finally { wire.client.closeNative() }
             }
             val changed = Wire(auths.first()).apply { relayStatus = 200; relayBody = relayTicket().toString(); canonical = true }
-            changed.onTicket = { deviceId = "phone-2" }
+            // The preferences fixture replaces the link directly. Mirror NativePairing.link's generation change.
+            changed.onTicket = { deviceId = "phone-2"; generations[key] = Any() }
             try {
                 assertTrue(runCatching { changed.client.nativeRpc("status") }.isFailure)
                 assertTrue(changed.socketRequests.isEmpty())
             } finally { changed.client.closeNative() }
-        } finally { field.set(NativePairing, previous) }
+        } finally {
+            field.set(NativePairing, previous)
+            if (previousGeneration == null) generations.remove(key) else generations[key] = previousGeneration
+        }
     }
 
     @Test(timeout = 15_000) fun malformedRelayTicketsNeverOpenAnySocketOrFallBack() = runBlocking {
@@ -1264,15 +1283,15 @@ class NativeGatewayBindingTest {
                 val lease = wire.client.nativeTurnLease("stored-a", binding.runtimeSessionId)
                 assertEquals(canonical, lease.authority)
                 assertEquals(binding, lease.binding)
-                wire.client.nativeTurnRpc(lease, "session.steer", json("session_id" to binding.runtimeSessionId, "text" to "fixture"))
+                // steer-129 part 4 (delta3 MUST 3): a canonical steer names the turn shown at its tap; a legacy one has no generation to name.
+                wire.client.nativeTurnRpc(lease, "session.steer", json("session_id" to binding.runtimeSessionId, "text" to "fixture"), intended = if (canonical) "admission-7" to 7L else null)
                 val calls = wire.connectionFrames.single()
                 val steer = calls.single { it.optString("method") == "session.steer" }.getJSONObject("params")
                 assertEquals("default", steer.getString("profile"))
                 assertEquals(binding.runtimeSessionId, steer.getString("session_id"))
                 if (canonical) {
-                    assertEquals(7L, steer.getLong("execution_generation"))
-                    assertEquals(2, calls.count { it.optString("method") == "session.resume" })
-                    assertTrue(calls.indexOfLast { it.optString("method") == "session.resume" } < calls.indexOfLast { it.optString("method") == "session.steer" })
+                    assertEquals("the tapped turn's generation", 7L, steer.getLong("execution_generation"))
+                    assertEquals("nothing read before the steer but the bind", 1, calls.count { it.optString("method") == "session.resume" })
                 } else {
                     assertFalse(steer.has("execution_generation"))
                     assertEquals(1, calls.count { it.optString("method") == "session.resume" })
@@ -1281,6 +1300,111 @@ class NativeGatewayBindingTest {
                 assertTrue("The stream collector remains active", collector.isActive)
                 assertEquals(1, wire.methods.count { it == "session.steer" })
             } finally { collector.cancelAndJoin(); wire.client.closeNative() }
+        }
+    }
+
+    /** steer-129: a frame of the running turn as Hermes publishes it (session_events.publish stamps the claim's execution on every frame). */
+    private fun Wire.turnFrame(generation: Int?) = listener.onMessage(socket, json("jsonrpc" to "2.0", "method" to "event", "params" to json(
+        "type" to "message.delta", "session_id" to "stored-a", "payload" to json("text" to "synthetic")).apply {
+        if (generation != null) put("execution_generation", generation).put("admission_id", "admission-$generation").put("authority_epoch", 1)
+    }).toString())
+
+    /** steer-129 part 3: a canonical resume where [admission] is the claimed turn, running as [generation] (Hermes lists it in `pending` as `started`). */
+    private fun runningAdmission(generation: Int, admission: String) = json("session_id" to "stored-a", "stored_session_id" to "stored-a", "running" to true,
+        "execution_generation" to generation, "pending" to JSONArray(listOf(json("admission_id" to admission, "status" to "started", "execution_generation" to generation))))
+
+    private suspend fun canonicalSteerAfterFrames(frames: List<Int?>, stale: Long? = null, resume: JSONObject? = null,
+        intended: Pair<String, Long>? = frames.lastOrNull { it != null }?.let { "admission-$it" to it.toLong() }, check: (Wire, List<JSONObject>, Throwable?) -> Unit) = coroutineScope {
+        // The replay names the epoch the binding resume gave, so the collector reaches its live frames without a reconcile read.
+        val wire = Wire().apply { canonical = true; runtime = "stored-a"; staleSteerGeneration = stale; replayResult = json("epoch" to "fixture", "events" to JSONArray(), "latest_seq" to 0) }
+        val binding = wire.client.nativeSession("stored-a")
+        val heard = java.util.Collections.synchronizedList(mutableListOf<JSONObject>())
+        val collector = async { runCatching { wire.client.nativeEvents { heard += it } } }
+        try {
+            withTimeout(2_000) { while (wire.methods.count { it == "session.events.since" } < 1) yield() }
+            frames.forEach { wire.turnFrame(it) }
+            withTimeout(2_000) { while (heard.count { it.optJSONObject("params")?.optString("type") == "message.delta" } < frames.size) yield() }
+            val lease = wire.client.nativeTurnLease("stored-a", binding.runtimeSessionId)
+            val before = wire.connectionFrames.single().size
+            wire.canonicalResumeResult = resume
+            val error = runCatching { wire.client.nativeTurnRpc(lease, "session.steer", json("session_id" to binding.runtimeSessionId, "text" to "fixture"), intended = intended) }.exceptionOrNull()
+            check(wire, wire.connectionFrames.single().drop(before), error)
+            assertTrue("The stream collector remains active", collector.isActive)
+        } finally { collector.cancelAndJoin(); wire.client.closeNative() }
+    }
+
+    /** steer-129 (6.4-7.6 s of session.resume before a 15 ms steer on the demo): the generation the turn's own frames carry needs no read first. */
+    @Test(timeout = 15_000) fun aCanonicalSteerGoesOnTheGenerationTheStreamStampedWithoutReadingTheSessionAgain() = runBlocking {
+        canonicalSteerAfterFrames(listOf(9)) { _, calls, error ->
+            assertNull(error)
+            assertEquals("nothing is read first", listOf("session.steer"), calls.map { it.optString("method") })
+            assertEquals(9L, calls.single { it.optString("method") == "session.steer" }.getJSONObject("params").getLong("execution_generation"))
+        }
+    }
+
+    /**
+     * steer-129 part 3 (review MUST 3): A ended just as queued B started, so Hermes refuses A's stamp (stale_generation) and delivers nothing. The
+     * running generation is now B's, and nothing proves it is the turn the steer was for, so nothing more is sent: the instruction goes back to the
+     * box (NativeTurnNotSent). This was "stamps 9, then 7".
+     */
+    @Test(timeout = 15_000) fun aStaleStampOfAnEndedTurnGoesBackToTheBoxInsteadOfIntoTheNextTurn() = runBlocking {
+        canonicalSteerAfterFrames(listOf(9), stale = 9L, resume = runningAdmission(7, "admission-7")) { wire, calls, error ->
+            assertTrue("the instruction goes back to the box: $error", error is NativeTurnNotSent)
+            val steers = calls.filter { it.optString("method") == "session.steer" }.map { it.getJSONObject("params").getLong("execution_generation") }
+            assertEquals("only the followed turn's stamp is ever sent", listOf(9L), steers)
+            assertEquals(listOf("session.steer", "session.resume"), calls.map { it.optString("method") })
+            assertEquals(1, wire.methods.count { it == "session.steer" })
+        }
+        // A resume that names no running admission proves nothing either.
+        canonicalSteerAfterFrames(listOf(9), stale = 9L) { wire, _, error ->
+            assertTrue("$error", error is NativeTurnNotSent)
+            assertEquals(1, wire.methods.count { it == "session.steer" })
+        }
+    }
+
+    /** The same admission still runs under a new generation (Hermes proves it in `pending`): the steer goes there, once. */
+    @Test(timeout = 15_000) fun aStaleStampOfTheSameAdmissionIsReadAgainAndTheSteerIsDeliveredOnce() = runBlocking {
+        canonicalSteerAfterFrames(listOf(9), stale = 9L, resume = runningAdmission(7, "admission-9")) { wire, calls, error ->
+            assertNull(error)
+            val steers = calls.filter { it.optString("method") == "session.steer" }.map { it.getJSONObject("params").getLong("execution_generation") }
+            assertEquals("the stamp first, then the same admission's generation", listOf(9L, 7L), steers)
+            assertEquals(listOf("session.steer", "session.resume", "session.steer"), calls.map { it.optString("method") })
+            assertEquals(2, wire.methods.count { it == "session.steer" })
+        }
+    }
+
+    /**
+     * After an unstamped frame the steer still names the turn shown at its tap (steer-129 part 4). While Hermes runs it the steer goes at once; once it
+     * ended (stale) and the snapshot names another turn, nothing more is sent.
+     */
+    @Test(timeout = 15_000) fun aFrameWithoutAStampLeavesTheSteerToReadTheRunningGeneration() = runBlocking {
+        canonicalSteerAfterFrames(listOf(9, null)) { _, calls, error ->
+            assertNull(error)
+            assertEquals(listOf("session.steer"), calls.map { it.optString("method") })
+            assertEquals(9L, calls.single { it.optString("method") == "session.steer" }.getJSONObject("params").getLong("execution_generation"))
+        }
+        canonicalSteerAfterFrames(listOf(9, null), stale = 9L) { wire, calls, error ->
+            assertTrue("another turn runs: $error", error is NativeTurnNotSent)
+            assertEquals(listOf("session.steer", "session.resume"), calls.map { it.optString("method") })
+            assertEquals(1, wire.methods.count { it == "session.steer" })
+        }
+    }
+
+    /** steer-129 part 4 (delta3 MUST 3): nothing names the turn shown at the tap (a fresh stream has heard no frame of it): nothing is sent or read. */
+    @Test(timeout = 15_000) fun aSteerWithNoTurnNamedAtItsTapIsNotSent() = runBlocking {
+        canonicalSteerAfterFrames(listOf(9), intended = null) { wire, calls, error ->
+            assertTrue("$error", error is NativeTurnNotSent)
+            assertEquals(emptyList<String>(), calls.map { it.optString("method") })
+            assertEquals(0, wire.methods.count { it == "session.steer" })
+        }
+    }
+
+    /** steer-129 part 4 (delta3 MUST 3): the stream has heard another turn since the tap (its stamp is already here): the steer is not for it, nothing goes. */
+    @Test(timeout = 15_000) fun aSteerTappedForATurnTheStreamNoLongerShowsIsNotSent() = runBlocking {
+        canonicalSteerAfterFrames(listOf(9, 8), intended = "admission-9" to 9L) { wire, calls, error ->
+            assertTrue("$error", error is NativeTurnNotSent)
+            assertEquals(emptyList<String>(), calls.map { it.optString("method") })
+            assertEquals(0, wire.methods.count { it == "session.steer" })
         }
     }
 
@@ -1298,9 +1422,12 @@ class NativeGatewayBindingTest {
                 val binding = wire.client.nativeSession("stored-a")
                 val lease = wire.client.nativeTurnLease("stored-a", binding.runtimeSessionId)
                 wire.canonicalResumeResult = result
-                val error = runCatching { wire.client.nativeTurnRpc(lease, "session.steer", json("session_id" to binding.runtimeSessionId, "text" to "fixture")) }.exceptionOrNull()
+                // steer-129 part 4: the tapped stamp is refused as stale, so the steer reaches the snapshot read it checks.
+                wire.staleSteerGeneration = 5L
+                val error = runCatching { wire.client.nativeTurnRpc(lease, "session.steer", json("session_id" to binding.runtimeSessionId, "text" to "fixture"), intended = "admission-5" to 5L) }.exceptionOrNull()
                 assertTrue("Invalid or foreign snapshots cannot send a steer", error is NativeTurnNotSent)
-                assertEquals(0, wire.methods.count { it == "session.steer" })
+                assertEquals("only the refused stamp", 1, wire.methods.count { it == "session.steer" })
+                assertTrue("the snapshot was read", wire.methods.count { it == "session.resume" } >= 2)
             } finally { wire.client.closeNative() }
         }
     }
@@ -1370,9 +1497,11 @@ class NativeGatewayBindingTest {
             val binding = wire.client.nativeSession("stored-a")
             val lease = wire.client.nativeTurnLease(binding.storedSessionId, binding.runtimeSessionId)
             wire.dropAfterSteerRefresh = true
-            val error = runCatching { wire.client.nativeTurnRpc(lease, "session.steer", json("session_id" to binding.runtimeSessionId, "text" to "fixture")) }.exceptionOrNull()
+            // steer-129 part 4: the tapped stamp is refused as stale, so the steer reaches the refresh that loses the connection.
+            wire.staleSteerGeneration = 5L
+            val error = runCatching { wire.client.nativeTurnRpc(lease, "session.steer", json("session_id" to binding.runtimeSessionId, "text" to "fixture"), intended = "admission-5" to 5L) }.exceptionOrNull()
             assertTrue("A lost owning connection before steer is not sent", error is NativeTurnNotSent)
-            assertEquals(0, wire.methods.count { it == "session.steer" })
+            assertEquals("only the refused stamp", 1, wire.methods.count { it == "session.steer" })
             assertEquals("No replacement connection is opened for a mutation", 1, wire.connectionMethods.size)
         } finally { wire.client.closeNative() }
     }

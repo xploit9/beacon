@@ -1,6 +1,5 @@
 package dev.hermes.android.ui
 
-import dev.hermes.android.core.QueuedMessage
 import org.junit.Assert.*
 import org.junit.Test
 
@@ -9,33 +8,6 @@ private val exampleHome = "C:\\" + "Users\\Example\\"
 
 /** What the hands-on trial of 1.1.33 found in the chat: menus, attachment text and list captions. Synthetic text only. */
 class ChatTrialFixesTest {
-    private fun local(state: String, admission: String = "", kind: String = "queue") = QueuedMessage("Hello", state = state, admissionId = admission, kind = kind)
-
-    @Test fun hermesHoldsAnAcceptedMessageSoItIsNeverOfferedToBeSentAgain() {
-        assertFalse(LocalAction.Resend in localMessageActions(local("accepted", "admission-1"), canDismiss = true))
-        assertFalse(LocalAction.Resend in localMessageActions(local("accepted", kind = "steer"), canDismiss = true))
-        assertFalse(LocalAction.Resend in localMessageActions(local("settled", "admission-1"), canDismiss = true))
-        assertEquals(listOf(LocalAction.Check, LocalAction.Resend, LocalAction.RemoveCopy), localMessageActions(local("unknown", "admission-1"), canDismiss = true))
-        assertEquals(listOf(LocalAction.RemoveCopy), localMessageActions(local("accepted"), canDismiss = true))
-        // A message the phone still holds is in the box above the composer, never a bubble with a menu.
-        assertTrue(localMessageActions(local("queued"), canDismiss = true).isEmpty())
-        assertTrue(localMessageActions(local("accepted"), canDismiss = false).isEmpty())
-        assertTrue(localMessageActions(local("sent"), canDismiss = true).isEmpty())
-    }
-
-    @Test fun aHeldBubbleOpensItsMenuByLongPressWithTheSameItems() {
-        // A send whose outcome is unknown: check, resend, remove this copy, whatever the held copy's state (it is the pending send's own menu).
-        for (state in listOf("sending", "unknown", "accepted")) {
-            assertEquals(state, listOf(LocalAction.Check, LocalAction.Resend, LocalAction.RemoveCopy), localBubbleActions(local(state), canDismiss = false, unconfirmed = true))
-        }
-        // Otherwise it is the held message's own menu, unchanged.
-        assertEquals(localMessageActions(local("unknown", "admission-1"), canDismiss = true), localBubbleActions(local("unknown", "admission-1"), canDismiss = true, unconfirmed = false))
-        assertEquals(listOf(LocalAction.RemoveCopy), localBubbleActions(local("accepted"), canDismiss = true, unconfirmed = false))
-        // A bubble with no actions has nothing to long-press: no menu and no accessibility actions.
-        assertTrue(localBubbleActions(local("sent"), canDismiss = true, unconfirmed = false).isEmpty())
-        assertTrue(localBubbleActions(local("accepted"), canDismiss = false, unconfirmed = false).isEmpty())
-    }
-
     @Test fun aPhotoShowsAsItselfAndNeverAsThePathOnTheComputer() {
         val path = "${exampleHome}AppData\\cache\\native-inputs\\abc123\\upload_x1y2.png"
         val sent = splitAttachedMedia("Describe this image in five words\n\n[Image attached at: $path] [screenshot]")

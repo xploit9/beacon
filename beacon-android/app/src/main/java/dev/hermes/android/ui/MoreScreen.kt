@@ -253,6 +253,20 @@ internal fun pluginActionWord(plugin: PluginRow): String = when {
     val restoringProfile by vm.settingsProfileRestoring.collectAsStateWithLifecycle()
     LaunchedEffect(vm, restoringProfile, ui.connected, ui.owner, ui.profile, ui.morePage, vm.client) { if (ui.connected && restoringProfile) vm.restoreSettingsProfile() }
     val page = normalizeSettingsPage(ui.morePage)
+    // These destinations navigate within one saved route. Only a change of panel starts another entry.
+    val panel: Any? = when (page) {
+        "Beacon" -> vm.voicePage.collectAsStateWithLifecycle().value
+        "Profiles" -> {
+            val bots = vm.phoneSettings.bots.collectAsStateWithLifecycle()
+            remember(bots) { derivedStateOf(structuralEqualityPolicy()) { bots.value.let { it.selected?.profile to it.editing } } }.value
+        }
+        "Skills" -> {
+            val skills = vm.phoneSettings.skills.collectAsStateWithLifecycle()
+            remember(skills) { derivedStateOf(structuralEqualityPolicy()) { skills.value.let { it.selected?.name to it.editing } } }.value
+        }
+        else -> null
+    }
+    val entry = Modifier.contentEntry(if (panel == null) page else page to panel)
     val pluginStatus = ui.bootstrap.optJSONObject("optional_features")?.optString("plugin").orEmpty()
     BoxWithConstraints(Modifier.fillMaxSize()) {
         if (maxWidth >= 840.dp) {
@@ -263,7 +277,7 @@ internal fun pluginActionWord(plugin: PluginRow): String = when {
                 }
                 VerticalDivider()
                 Box(Modifier.weight(1f).fillMaxHeight(), contentAlignment = Alignment.TopCenter) {
-                    Box(Modifier.widthIn(max = 640.dp).fillMaxWidth().fillMaxHeight().testTag("settings-wide-detail")) {
+                    Box(Modifier.widthIn(max = 640.dp).fillMaxWidth().fillMaxHeight().then(entry).testTag("settings-wide-detail")) {
                         if (page.isBlank()) Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
                             EmptyState(uiText("Choose a setting"), "", Icons.Rounded.Tune, centered = true)
                         } else MoreSettingsRoute(vm, ui, page, pluginStatus)
@@ -271,7 +285,7 @@ internal fun pluginActionWord(plugin: PluginRow): String = when {
                 }
             }
         } else Box(Modifier.fillMaxSize(), contentAlignment = Alignment.TopCenter) {
-            Box(Modifier.widthIn(max = 640.dp).fillMaxWidth().fillMaxHeight()) {
+            Box(Modifier.widthIn(max = 640.dp).fillMaxWidth().fillMaxHeight().then(entry)) {
                 MoreSettingsRoute(vm, ui, page, pluginStatus)
             }
         }
@@ -393,7 +407,7 @@ private fun choiceTags(label: String, options: List<String>) = options.associate
             }
             item {
                 SettingsSection(uiText("Display")) {
-                    SettingsSwitchRow(uiText("Format your messages"), settings.optBoolean("render_user_markdown", true), { vm.nativePreferences(json("render_user_markdown" to it)) }, icon = Icons.Rounded.TextFormat, enabled = !failed, testTag = "chat-pref-format")
+                    SettingsSwitchRow(uiText("Format your messages"), settings.optBoolean("render_user_markdown", false), { vm.nativePreferences(json("render_user_markdown" to it)) }, icon = Icons.Rounded.TextFormat, enabled = !failed, testTag = "chat-pref-format")
                     SettingsDivider()
                     SettingsSwitchRow(uiText("Show thinking"), settings.optBoolean("show_thinking", true), { vm.nativePreferences(json("show_thinking" to it)) }, icon = Icons.Rounded.Psychology, enabled = !failed, testTag = "chat-pref-thinking")
                     SettingsDivider()

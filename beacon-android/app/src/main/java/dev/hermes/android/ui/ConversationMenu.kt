@@ -20,7 +20,9 @@ import org.json.JSONObject
 /** "Add to project…" or "Remove from <project>", from where Hermes files the conversation; [onOpen] adds a way to the project itself. */
 @Composable internal fun ConversationProjectItem(vm: BeaconViewModel, id: String, onAdd: () -> Unit, onDone: () -> Unit, onOpen: ((String) -> Unit)? = null) {
     val data by vm.data.collectAsStateWithLifecycle()
-    LaunchedEffect(id) { vm.loadConversationProject(id) }
+    val pending by vm.conversationPending.collectAsStateWithLifecycle()
+    val changingProject = projectChangePending(vm, id, pending)
+    LaunchedEffect(id) { vm.loadConversationProject(id, quiet = true) }
     // A known answer stays shown while it refreshes, so the item does not flicker.
     val record = data["project-of:$id"]?.takeIf { it.string("session_id") == id && it.has("project") }
     val project = record?.optJSONObject("project")
@@ -31,12 +33,13 @@ import org.json.JSONObject
         project != null -> {
             if (onOpen != null) DropdownMenuItem({ Text(uiText("Open") + " " + project.string("name")) }, leadingIcon = { Icon(Icons.Rounded.FolderOpen, null) }, modifier = Modifier.testTag("conversation-project-open"),
                 onClick = { onDone(); onOpen(project.string("id")) })
-            DropdownMenuItem({ Text(uiText("Move to another project…")) }, leadingIcon = { Icon(Icons.AutoMirrored.Rounded.DriveFileMove, null) }, modifier = Modifier.testTag("conversation-project-move"),
+            DropdownMenuItem({ Text(uiText("Move to another project…")) }, enabled = !changingProject, leadingIcon = { Icon(Icons.AutoMirrored.Rounded.DriveFileMove, null) }, modifier = Modifier.testTag("conversation-project-move"),
                 onClick = { onDone(); onAdd() })
-            DropdownMenuItem({ Text(uiText("Remove from") + " " + project.string("name")) }, leadingIcon = { Icon(Icons.Rounded.FolderOff, null) }, modifier = Modifier.testTag("conversation-project-remove"),
-                onClick = { onDone(); removeChatFromProject(vm, id, project) })
+            val removedFrom = uiText("Removed from {0}")
+            DropdownMenuItem({ Text(uiText("Remove from {0}").replace("{0}", project.string("name"))) }, enabled = !changingProject, leadingIcon = { Icon(Icons.Rounded.FolderOff, null) }, modifier = Modifier.testTag("conversation-project-remove"),
+                onClick = { onDone(); removeChatFromProject(vm, id, project, removedFrom) })
         }
-        else -> DropdownMenuItem({ Text(uiText("Add to project…")) }, leadingIcon = { Icon(Icons.Rounded.CreateNewFolder, null) }, modifier = Modifier.testTag("conversation-project-add"),
+        else -> DropdownMenuItem({ Text(uiText("Add to project…")) }, enabled = !changingProject, leadingIcon = { Icon(Icons.Rounded.CreateNewFolder, null) }, modifier = Modifier.testTag("conversation-project-add"),
             onClick = { onDone(); onAdd() })
     }
 }
@@ -54,7 +57,9 @@ import org.json.JSONObject
     DropdownMenuItem({ Text(conversationMenuTitle(uiText(if (pinned) "Unpin" else "Pin"))) }, leadingIcon = { Icon(Icons.Rounded.PushPin, null) }, modifier = Modifier.testTag("conversation-pin"),
         enabled = !busy, onClick = { onDone(); vm.conversationAction(id, "/api/session/pin", json("pinned" to !pinned), if (pinned) "Unpinned" else "Pinned", profile) })
     DropdownMenuItem({ Text(conversationMenuTitle(uiText("Rename"))) }, enabled = !busy, leadingIcon = { Icon(Icons.Rounded.Edit, null) }, onClick = { onDone(); onRename() })
-    if (profile == activeProfile && !busy) ConversationProjectItem(vm, id, onAdd = onProject, onDone = onDone)
+    if (profile == activeProfile && (!busy || projectChangePending(vm, id, pending))) {
+        ConversationProjectItem(vm, id, onAdd = onProject, onDone = onDone, onOpen = { vm.toggleSessions(false); openProjectFromChat(vm, it) })
+    }
     DropdownMenuItem({ Text(conversationMenuTitle(uiText(if (archived) "Unarchive" else "Archive"))) }, leadingIcon = { Icon(if (archived) Icons.Rounded.Unarchive else Icons.Rounded.Archive, null) },
         enabled = !busy, modifier = Modifier.testTag("conversation-archive"), onClick = { onDone(); vm.conversationAction(id, "/api/session/archive", json("archived" to !archived), if (archived) "Unarchived" else "Archived", profile) })
     DropdownMenuItem({ Text(conversationMenuTitle(uiText("Delete")), color = MaterialTheme.colorScheme.error) }, leadingIcon = { Icon(Icons.Rounded.DeleteOutline, null, tint = MaterialTheme.colorScheme.error) },

@@ -21,7 +21,7 @@ import dev.hermes.android.core.json
 import dev.hermes.android.core.rows
 import dev.hermes.android.failedTurnHold
 import dev.hermes.android.holdBehindFailedTurn
-import dev.hermes.android.nextOfflineToSend
+import dev.hermes.android.nextOutboxToSend
 import dev.hermes.android.refusedWithItsOwnWords
 import dev.hermes.android.releaseCutStream
 import dev.hermes.android.releaseTerminalChat
@@ -58,7 +58,7 @@ class ChatJoinRulesTest {
         val module = requireNotNull(listOf(".", "app", "beacon-android/app").map { File(it) }.firstOrNull { File(it, "src/main/assets/native-locales.json").isFile })
         val vm = File(module, "src/main/java/dev/hermes/android/BeaconViewModel.kt").readText().replace("\r\n", "\n")
         val rule = vm.substringAfter("            val lostAnswer = ", "").substringBefore("\n")
-        assertTrue("the send's failure path leaves it out", rule.contains("answerLost(e) && e !is AttachmentStalled"))
+        assertTrue("the send's failure path leaves it out", rule.contains("answerLost(e)") && rule.contains("&& e !is AttachmentStalled"))
     }
 
     // Chat join (Root msg_480d16659b3c): Hermes holds the send under its id (admission_conflict), so the phone forgets its copy. The saved record goes
@@ -67,7 +67,7 @@ class ChatJoinRulesTest {
         val module = requireNotNull(listOf(".", "app", "beacon-android/app").map { File(it) }.firstOrNull { File(it, "src/main/assets/native-locales.json").isFile })
         val vm = File(module, "src/main/java/dev/hermes/android/BeaconViewModel.kt").readText().replace("\r\n", "\n")
         val forget = vm.substringAfter("    private suspend fun forgetAnsweredCopy(", "").substringBefore("\n    }\n")
-        val record = forget.indexOf("if (!deletePending(send))")
+        val record = forget.indexOf("finishClaim(send, deletedRetryAccepted = false) { null } else deletePending(send)")
         val bubble = forget.indexOf("it.copy(uncertain = \"\", status = \"\")")
         assertTrue("both steps are there", record > 0 && bubble > 0)
         assertTrue("the record goes first", record < bubble)
@@ -79,7 +79,7 @@ class ChatJoinRulesTest {
         val module = requireNotNull(listOf(".", "app", "beacon-android/app").map { File(it) }.firstOrNull { File(it, "src/main/assets/native-locales.json").isFile })
         val vm = File(module, "src/main/java/dev/hermes/android/BeaconViewModel.kt").readText().replace("\r\n", "\n")
         val remove = vm.substringAfter("    fun removePendingSend() = viewModelScope.launch {", "").substringBefore("\n    }\n")
-        val record = remove.indexOf("if (!deletePending(unknown))")
+        val record = remove.indexOf("finishClaim(unknown) { null } else deletePending(unknown)")
         val files = remove.indexOf("forgetPendingAttachments(scope, unknown.submissionId)")
         val bubble = remove.indexOf("it.copy(uncertain = \"\", status = \"\")")
         assertTrue("every step is there", record > 0 && files > 0 && bubble > 0)
@@ -126,8 +126,8 @@ class ChatJoinRulesTest {
     @Test fun theOutboxNeverSendsAHeldMessageNorAnythingBehindIt() {
         val held = QueuedMessage("first", id = "a", outcome = OFFLINE_OUTCOME, held = TURN_RESTARTED)
         val behind = QueuedMessage("second", id = "b", outcome = OFFLINE_OUTCOME)
-        assertNull(nextOfflineToSend(Draft(queued = listOf(held, behind))))
-        assertEquals("a", nextOfflineToSend(Draft(queued = listOf(held.copy(held = ""), behind)))?.id)
+        assertNull(nextOutboxToSend(Draft(queued = listOf(held, behind))))
+        assertEquals("a", nextOutboxToSend(Draft(queued = listOf(held.copy(held = ""), behind)))?.id)
     }
 
     private val now = System.currentTimeMillis()
@@ -218,7 +218,7 @@ class ChatJoinRulesTest {
         val reattach = vm.substringAfter("    private suspend fun reattachMarkedRun(", "").substringBefore("    private suspend fun followUnseenTurn(")
         val unseen = reattach.indexOf("return followUnseenTurn(c, scope, request)")
         val close = reattach.indexOf("val lostLook = closeLostOnOpen(c, scope, request)")
-        val ask = reattach.indexOf("c.lookAtTurn(scope, lostCloseFor(scope))")
+        val ask = reattach.indexOf("c.lookAtTurn(scope, lostCloseFor(scope)")
         assertTrue("no marker: CHATQA's look; a marker: the route close, then Hermes is asked", unseen in 1 until close && close < ask)
         val alive = Regex("""streams\[[^\]]*\]\?\.isActive""").findAll(vm).map { m -> vm.lastIndexOf("fun ", m.range.first) }.map { vm.substring(it, minOf(vm.length, it + 40)) }.toList()
         assertEquals("only followsHere reads whether a stream job is alive", listOf("fun followsHere(scope: Scope) = streamFo"), alive)

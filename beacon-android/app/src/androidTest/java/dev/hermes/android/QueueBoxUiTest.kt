@@ -1,11 +1,14 @@
 package dev.hermes.android
 
+import dev.hermes.android.data.changeBox
+
 import androidx.activity.ComponentActivity
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.ui.test.*
 import androidx.compose.ui.test.junit4.createAndroidComposeRule
+import androidx.compose.ui.text.input.TextFieldValue
 import androidx.datastore.preferences.core.edit
 import androidx.datastore.preferences.core.stringPreferencesKey
 import androidx.lifecycle.SavedStateHandle
@@ -14,15 +17,22 @@ import androidx.lifecycle.ViewModelStore
 import androidx.lifecycle.viewmodel.initializer
 import androidx.lifecycle.viewmodel.viewModelFactory
 import androidx.test.core.app.ApplicationProvider
+import androidx.test.platform.app.InstrumentationRegistry
 import dev.hermes.android.core.*
+import dev.hermes.android.data.APP_CIPHER_OVERHEAD
+import dev.hermes.android.data.MAX_PROJECTION_BYTES
 import dev.hermes.android.ui.ChatScreen
+import dev.hermes.android.ui.fixUx3bLook
+import dev.hermes.android.ui.LocalBeaconSettings
 import dev.hermes.android.ui.NativeLocalization
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withTimeout
 import org.junit.Assert.*
 import org.junit.Rule
 import org.junit.Test
@@ -37,6 +47,9 @@ class QueueBoxUiTest {
     @get:Rule val compose = createAndroidComposeRule<ComponentActivity>()
     private val app get() = ApplicationProvider.getApplicationContext<BeaconApplication>()
     private val rendered = mutableStateOf<BeaconViewModel?>(null)
+    private val profileSettings = mutableStateOf(org.json.JSONObject())
+    private val checkpointOwner = "synthetic-checkpoint-process"
+    private val checkpointReceipt get() = java.io.File(app.cacheDir, "fix14a-checkpoint-process.json")
 
     @Suppress("UNCHECKED_CAST")
     private fun <T> flow(vm: BeaconViewModel, name: String) =
@@ -46,29 +59,36 @@ class QueueBoxUiTest {
         BeaconViewModel::class.java.getDeclaredField(name).apply { isAccessible = true }.set(vm, value)
     }
 
-    private fun withFixture(canonical: Boolean = false, light: Boolean = false, skin: String = "default", language: String = "en", fontScale: Float = 1f, paintBackground: Boolean = false, block: (BeaconViewModel, NativeExperienceFixture) -> Unit) {
+    private fun withFixture(canonical: Boolean = false, light: Boolean = false, skin: String = "default", language: String = "en",
+        fontScale: Float = 1f, paintBackground: Boolean = false, owner: String = "synthetic-owner", keepCheckpoint: Boolean = false,
+        block: ViewModelStore.(BeaconViewModel, NativeExperienceFixture) -> Unit) {
         check(!app.calls.state.value.active && app.calls.service == null) { "Never replace an active real call" }
         val prior = runBlocking { app.preferences.data.first() }
-        val fixture = NativeExperienceFixture().apply { canonicalAuthority = canonical }
+        val fixture = NativeExperienceFixture(owner).apply { canonicalAuthority = canonical }
         val store = ViewModelStore()
         val scope = fixture.scope.session("chat-a")
         val cacheScopes = listOf(scope, fixture.scope.session("chat-b"))
         val cacheKinds = listOf("pending", "draft", "session", "running-turn", "live:runtime-chat-a", "live:chat-a", "live:runtime-chat-b", "live:chat-b")
-        val cacheEntries = cacheScopes.flatMap { savedScope -> cacheKinds.map { savedScope to it } }
+        val cacheEntries = cacheScopes.flatMap { savedScope -> cacheKinds.map { savedScope to it } } +
+            listOf(fixture.scope to OFFLINE_OUTBOX_KIND, fixture.scope to QUEUED_OUTBOX_KIND)
         val priorCache = runBlocking { cacheEntries.associateWith { (savedScope, kind) -> app.cache.read(savedScope, kind) } }
         lateinit var vm: BeaconViewModel
         var constructed: BeaconViewModel? = null
+        var finished = false
         try {
             runBlocking {
                 app.preferences.edit { it[stringPreferencesKey("origin")] = ""; it.remove(stringPreferencesKey("busy_send_action")) }
                 app.auth.persist(fixture.client.auth)
                 cacheEntries.forEach { (savedScope, kind) -> app.cache.delete(savedScope, kind) }
             }
+            val admission = checkNotNull(app.auth.read(fixture.scope.origin).signInAdmission)
+            fixture.client.markAuthPersisted(admission)
             compose.runOnUiThread { vm = ViewModelProvider(store, viewModelFactory { initializer { BeaconViewModel(app, SavedStateHandle()) } })[BeaconViewModel::class.java] }
             constructed = vm
             compose.runOnIdle {
                 field(vm, "originGeneration", 100)
                 field(vm, "client", fixture.client)
+                field(vm, "cachedOwnerAdmission", admission)
                 field(vm, "profileSwitchClientFactoryForTest", { auth: dev.hermes.android.data.AuthContext -> fixture.freshClientFor(auth, app.auth) })
                 field(vm, "sourceScope", scope)
                 flow<AppState>(vm, "_ui").value = AppState(origin = scope.origin, owner = scope.owner, profile = scope.profile, authenticated = true, connected = true, restoringSession = false)
@@ -86,17 +106,22 @@ class QueueBoxUiTest {
                     NativeLocalization(language) { BeaconTheme(dark = !light, skin = skin) {
                         // The capture tests paint the theme's background the app's root gives the chat (the bare harness leaves the window's light base).
                         androidx.compose.foundation.layout.Box(if (paintBackground) androidx.compose.ui.Modifier.fillMaxSize().background(androidx.compose.material3.MaterialTheme.colorScheme.background) else androidx.compose.ui.Modifier) {
-                            rendered.value?.let { current -> ChatScreen(current) }
+                            androidx.compose.runtime.CompositionLocalProvider(LocalBeaconSettings provides profileSettings.value) {
+                                rendered.value?.let { current -> ChatScreen(current) }
+                            }
                         }
                     } }
                 }
             }
-            block(vm, fixture)
+            store.block(vm, fixture)
+            finished = true
         } finally {
             fixture.releasePromptAcknowledgement()
             compose.runOnUiThread { constructed?.client?.closeNative(); store.clear(); fixture.client.closeNative() }
             runBlocking {
-                cacheEntries.forEach { entry -> priorCache[entry]?.let { app.cache.write(entry.first, entry.second, it, true) } ?: app.cache.delete(entry.first, entry.second) }
+                if (!keepCheckpoint || !finished) cacheEntries.forEach { entry ->
+                    priorCache[entry]?.let { app.cache.write(entry.first, entry.second, it, true) } ?: app.cache.delete(entry.first, entry.second)
+                }
                 app.auth.remove(fixture.scope.origin)
                 app.preferences.updateData { prior }
             }
@@ -123,7 +148,896 @@ class QueueBoxUiTest {
     }
 
     private fun submitted(fixture: NativeExperienceFixture) = fixture.requests.filter { it.string("method") == "prompt.submit" }.map { it.getJSONObject("params").string("text") }
+
+    @Test fun aQueueCopyEntersAfterTheReplyWithMotionOn() = assertQueueCopyPlacement("1")
+
+    @Test fun aQueueCopyEntersAfterTheReplyWithMotionOff() = assertQueueCopyPlacement("0")
+
+    private fun assertQueueCopyPlacement(scale: String) {
+        val shell = androidx.test.platform.app.InstrumentationRegistry.getInstrumentation().uiAutomation
+        fun shellRun(command: String) = shell.executeShellCommand(command).use {
+            java.io.FileInputStream(it.fileDescriptor).bufferedReader().readText().trim()
+        }
+        val before = shellRun("settings get global animator_duration_scale")
+        shellRun("settings put global animator_duration_scale $scale")
+        try {
+            val look = fixUx3bLook()
+            withFixture(canonical = true, light = !look.dark, language = look.language, fontScale = look.fontScale, paintBackground = true) { vm, fixture ->
+                val now = System.currentTimeMillis()
+                val prompt = Message("901", "user", "Plan the picnic", recordedAt = now - 10_000)
+                val reply = Message("902", "assistant", "The park opens at nine.", recordedAt = now - 5_000)
+                val item = QueuedMessage("Bring a blanket", afterRowId = prompt.id)
+                showChat(vm, listOf(prompt, reply), listOf(item))
+                runBlocking { app.cache.changeBox(fixture.scope.session("chat-a")) { Draft(queued = listOf(item)) } }
+                fixture.holdPromptAcknowledgement = true
+                compose.runOnIdle { vm.send(item) }
+                compose.waitUntil(15_000) { submitted(fixture) == listOf(item.text) }
+                val copyTag = "queued-message:${item.id}"
+                compose.onNodeWithTag(copyTag, useUnmergedTree = true).assertExists()
+                dev.hermes.android.ui.fixUxShot("fixux3b-queue-motion-$scale")
+                val state = vm.chat.value
+                assertEquals(listOf(prompt.id, reply.id, "queued:${item.id}"), chatTimelineMessages(state.messages, state.queued).map { it.id })
+                val savedReply = compose.onNodeWithTag("message-row:${reply.id}", useUnmergedTree = true).getUnclippedBoundsInRoot()
+                val localCopy = compose.onNodeWithTag(copyTag, useUnmergedTree = true).getUnclippedBoundsInRoot()
+                assertTrue("The first local bubble is below the saved reply", savedReply.bottom <= localCopy.top)
+            }
+        } finally {
+            if (before == "null") shellRun("settings delete global animator_duration_scale")
+            else shellRun("settings put global animator_duration_scale $before")
+        }
+    }
+
+    @Test fun ownTextPreservesLineBreaksWithFormattingOnAndOff() {
+        val look = fixUx3bLook()
+        withFixture(light = !look.dark, language = look.language, fontScale = look.fontScale, paintBackground = true) { vm, _ ->
+            val typed = "Plan for Saturday 🌿\nهل نلتقي في المكتبة غدًا؟\nBring the **blue** folder\n- bread\n- milk"
+            val paragraph = "Plan for Saturday 🌿\nهل نلتقي في المكتبة غدًا؟\nBring the blue folder"
+            showChat(vm, listOf(Message("906", "user", typed)), emptyList())
+            compose.onNodeWithText(typed, useUnmergedTree = true).assertIsDisplayed()
+            dev.hermes.android.ui.fixUxShot("fixux3b-own-literal")
+            compose.runOnIdle { profileSettings.value = json("render_user_markdown" to true) }
+            compose.onNodeWithText(paragraph, useUnmergedTree = true).assertIsDisplayed()
+            compose.onNodeWithText("bread", useUnmergedTree = true).assertIsDisplayed()
+            compose.onNodeWithText("milk", useUnmergedTree = true).assertIsDisplayed()
+            dev.hermes.android.ui.fixUxShot("fixux3b-own-formatted")
+        }
+    }
     private fun tickIn(id: String, tick: String) = hasTestTag("send-tick:$tick") and hasAnyAncestor(hasTestTag("queued-message:$id"))
+
+    @Test fun aProvenUnsentDirectSendJoinsTheReopenedChat() = offlineSendDuringSameChatReopen(withClient = true)
+
+    @Test fun aSendWithoutAClientJoinsTheReopenedChat() = offlineSendDuringSameChatReopen(withClient = false)
+
+    @Test fun reopeningDuringAnOfflineWriteDoesNotPutTheSentWordsBackInTheComposer() =
+        offlineSendDuringSameChatReopen(withClient = false, edit = false)
+
+    private fun offlineSendDuringSameChatReopen(withClient: Boolean, edit: Boolean = true) = withFixture { vm, fixture ->
+        val scope = fixture.scope.session("chat-a")
+        val committing = CompletableDeferred<PendingSend>()
+        val commit = CompletableDeferred<Unit>()
+        val restoring = CompletableDeferred<Unit>()
+        val restore = CompletableDeferred<Unit>()
+        val words = "Synthetic offline message"
+        val newDraft = "New words during the reopen"
+        vm.beforeUnsentBoxCommitForTest = { send -> if (committing.complete(send)) commit.await() }
+        vm.restoreReadGateForTest = { if (it == scope && restoring.complete(Unit)) restore.await() }
+        try {
+            compose.runOnIdle {
+                field(vm, "cachedOwnerScope", fixture.scope)
+                if (withClient) {
+                    // A resume refusal happens before the prompt can be written. The phone is offline for this send.
+                    fixture.failingResumes.set(1)
+                    field(vm, "networkValidated", false)
+                } else field(vm, "client", null)
+                vm.composer(TextFieldValue(words))
+                vm.send()
+            }
+            try { compose.waitUntil(20_000) { committing.isCompleted } }
+            catch (e: ComposeTimeoutException) {
+                throw AssertionError("The direct/offline save never started: connected=${vm.ui.value.connected} status=${vm.chat.value.status} " +
+                    "notice=${vm.ui.value.notice} error=${vm.ui.value.error} queue=${vm.chat.value.queued} " +
+                    "methods=${fixture.requests.map { it.string("method") + " " + it.string("path") }}", e)
+            }
+            val attempt = runBlocking { committing.await() }
+            assertEquals("Both send paths must reach the real save with these words", words, attempt.draft.text)
+            if (withClient) assertEquals("The direct send was refused before writing the prompt", 0, fixture.failingResumes.get())
+            assertEquals("No prompt left the phone", emptyList<String>(), submitted(fixture))
+            compose.runOnIdle {
+                if (withClient) fixture.refuseConnection = true
+                vm.selectSession(scope.session, reopen = true)
+                if (edit) vm.composer(TextFieldValue(newDraft))
+            }
+            assertFalse("The same-chat reopen began before the transaction committed", restoring.isCompleted)
+            commit.complete(Unit)
+            compose.waitUntil(15_000) { restoring.isCompleted }
+            val rows = vm.chat.value.queued.filter { it.submissionId == attempt.submissionId }
+            assertTrue("The reopened chat must already show the committed attempt: ${vm.chat.value.queued}", rows.singleOrNull()?.waitingForConnection() == true)
+            assertEquals("The late save clears only the submitted input", if (edit) newDraft else "", vm.composer.value.text)
+            compose.onNodeWithTag("queue-row:${attempt.id}").assertIsDisplayed()
+            restore.complete(Unit)
+            runBlocking { withTimeout(15_000) { vm.awaitSelection() } }
+            assertEquals("Re-reading the box draws one copy per submission", 1, vm.chat.value.queued.count { it.submissionId == attempt.submissionId })
+            val saved = runBlocking { app.cache.read(scope, "draft") }?.let(Draft::decode)
+            assertEquals("The same submission identity was persisted once", 1, saved?.queued?.count { it.submissionId == attempt.submissionId })
+            assertEquals(if (edit) newDraft else "", saved?.text)
+            assertEquals("Reopening offline never writes an unproven prompt", emptyList<String>(), submitted(fixture))
+        } finally {
+            commit.complete(Unit)
+            restore.complete(Unit)
+            vm.beforeUnsentBoxCommitForTest = null
+            vm.restoreReadGateForTest = null
+            dev.hermes.android.data.HermesReach.answered(fixture.scope.origin)
+        }
+    }
+
+    /**
+     * REVIEW-DELTA11-129 MUST 3: both box writes fail, so the waiting row exists only in memory. Opening another chat and reopening
+     * this one must keep that attempt, while the disk queue still decides edits and deletions of the rows it holds.
+     */
+    @Test fun reopenPaintsRowsCommittedWhileItsEarlierReadWasHeld() = withFixture { vm, fixture ->
+        val scope = fixture.scope.session("chat-a")
+        val older = QueuedMessage("First committed row", outcome = OFFLINE_OUTCOME)
+        val later = QueuedMessage("Second writer committed this row", outcome = OFFLINE_OUTCOME)
+        val read = CompletableDeferred<Unit>()
+        val resume = CompletableDeferred<Unit>()
+        val painted = CompletableDeferred<List<String>>()
+        vm.restoreReadGateForTest = { if (it == scope && read.complete(Unit)) resume.await() }
+        vm.afterRestoredBoxPaintForTest = { if (it == scope) painted.complete(vm.chat.value.queued.map { row -> row.id }) }
+        try {
+            runBlocking { app.cache.changeBox(scope) { Draft(queued = listOf(older)) } }
+            compose.runOnIdle {
+                field(vm, "cachedOwnerScope", fixture.scope)
+                field(vm, "client", null)
+                field(vm, "sourceScope", null)
+                flow<ChatState>(vm, "_chat").value = ChatState(projectionReady = false)
+                vm.selectSession(scope.session, reopen = true)
+            }
+            runBlocking {
+                withTimeout(15_000) { read.await() }
+                app.cache.changeBox(scope) { checkNotNull(it).copy(queued = it.queued + later) }
+                resume.complete(Unit)
+                assertEquals("The first box paint includes the second writer's committed row",
+                    listOf(older.id, later.id), withTimeout(15_000) { painted.await() })
+                withTimeout(15_000) { vm.awaitSelection() }
+            }
+            assertEquals(listOf(older.id, later.id), vm.chat.value.queued.map { it.id })
+        } finally {
+            resume.complete(Unit)
+            vm.restoreReadGateForTest = null
+            vm.afterRestoredBoxPaintForTest = null
+        }
+    }
+
+    @Test fun aRejectedOversizedBoxWriteDoesNotBlockTwoOlderSavedMessages() = withFixture(canonical = true) { vm, fixture ->
+        val scope = fixture.scope.session("chat-a")
+        val data = android.util.Base64.encodeToString(ByteArray(5 * 1024 * 1024), android.util.Base64.NO_WRAP)
+        fun file(name: String) = json("id" to java.util.UUID.randomUUID().toString(), "name" to name,
+            "mime" to "image/png", "staged_base64" to data, "scope_key" to scope.key)
+        val older = QueuedMessage("Older saved words", listOf(file("first.png")), outcome = OFFLINE_OUTCOME)
+        val later = QueuedMessage("Later saved words", listOf(file("second.png")), outcome = OFFLINE_OUTCOME, createdAt = older.createdAt + 1)
+        val writing = CompletableDeferred<Unit>()
+        val resume = CompletableDeferred<Unit>()
+        vm.beforeUnsentBoxCommitForTest = { if (writing.complete(Unit)) resume.await() }
+        try {
+            runBlocking { app.cache.changeBox(scope) { Draft(queued = listOf(older, later)) } }
+            val send = compose.runOnIdle {
+                field(vm, "cachedOwnerScope", fixture.scope)
+                field(vm, "client", null)
+                // This screen still has the first disk snapshot.
+                flow<ChatState>(vm, "_chat").value = vm.chat.value.copy(queued = listOf(older))
+                vm.composer(TextFieldValue("Third message exceeds the combined box budget"))
+                flow<List<org.json.JSONObject>>(vm, "_attachments").value = listOf(file("third.png"))
+                vm.send()
+            }
+            try { runBlocking { withTimeout(45_000) { writing.await() } } }
+            catch (e: kotlinx.coroutines.TimeoutCancellationException) {
+                throw AssertionError("The third enqueue did not reach the write: notice=${vm.ui.value.notice}, error=${vm.ui.value.error}", e)
+            }
+            compose.runOnIdle { vm.composer(TextFieldValue("Newer input")); resume.complete(Unit) }
+            runBlocking { withTimeout(45_000) { send.join() } }
+            assertEquals("Newer input", vm.composer.value.text)
+            assertTrue("The rejected turn is never projected", vm.chat.value.queued.all { it.id == older.id || it.id == later.id })
+            assertEquals(listOf(older.id, later.id), savedDraft(scope).queued.map(QueuedMessage::id))
+
+            compose.runOnIdle {
+                field(vm, "client", fixture.client)
+                field(vm, "sourceScope", scope.session("chat-b"))
+                flow<ChatState>(vm, "_chat").value = ChatState(sessionId = "chat-b")
+                vm.drainOfflineOutbox(openQueue = false)
+            }
+            try {
+                // Reading and saving legacy inline photos can outlast the usual wait on a loaded emulator.
+                compose.waitUntil(60_000) { fixture.canonicalAdmissions.size == 1 }
+                fixture.setCanonicalAdmission(fixture.canonicalAdmissions.keys.single(), "terminal", "completed")
+                runCatching { fixture.emitNativeEvent("message.complete", json("status" to "completed")) }
+                compose.waitUntil(60_000) { submitted(fixture).size >= 2 }
+            } catch (e: androidx.compose.ui.test.ComposeTimeoutException) {
+                val methods = fixture.requests.takeLast(16).map { it.string("method") }
+                throw AssertionError("A rejected enqueue blocked delivery of the older rows: ${submitted(fixture)}. Requests: $methods", e)
+            }
+            assertEquals(listOf(older.text, later.text), submitted(fixture).map { it.substringBefore('\n') })
+        } finally {
+            resume.complete(Unit)
+            vm.beforeUnsentBoxCommitForTest = null
+            runBlocking { app.cache.delete(fixture.scope, OFFLINE_OUTBOX_KIND) }
+        }
+    }
+
+    @Test fun aSavedFileTooLargeForThisConnectionDoesNotStopTheNextMessage() = withFixture(canonical = true) { vm, fixture ->
+        val scope = fixture.scope.session("chat-a")
+        val id = java.util.UUID.randomUUID().toString()
+        val file = java.io.File(requireNotNull(dev.hermes.android.data.ChatAttachmentStore.dir), id)
+        java.io.RandomAccessFile(file, "rw").use { it.setLength(7L * 1024 * 1024) }
+        val attachment = json("id" to id, "name" to "oversized.png", "mime" to "image/png", "staged_file" to true, "scope_key" to scope.key)
+        val first = QueuedMessage("The oversized file", listOf(attachment), outcome = OFFLINE_OUTCOME, createdAt = 1)
+        val next = QueuedMessage("Normal words after the file", outcome = OFFLINE_OUTCOME, createdAt = 2)
+        try {
+            runBlocking { app.cache.changeBox(scope) { Draft(queued = listOf(first, next)) } }
+            // The open screen's list is deliberately empty. The foreground drain must consult the box.
+            assertTrue(vm.chat.value.queued.isEmpty())
+            compose.runOnIdle { field(vm, "foreground", true); vm.drainOfflineOutbox() }
+            compose.waitUntil(20_000) { next.text in submitted(fixture) }
+            val saved = runBlocking { app.cache.read(scope, "draft")?.let(Draft::decode) }
+            assertTrue(saved?.queued?.single { it.id == first.id }?.fileNotSent() == true)
+            assertEquals(listOf(next.text), submitted(fixture))
+            assertTrue(file.isFile)
+        } finally {
+            file.delete()
+            runBlocking { app.cache.delete(fixture.scope, OFFLINE_OUTBOX_KIND) }
+        }
+    }
+
+    @Test fun aNewMessageTooLargeForItsReceiptStaysInTheComposer() = withFixture { vm, fixture ->
+        val scope = fixture.scope.session("chat-a")
+        val words = "\"".repeat(4_300_000)
+        val saved = QueuedMessage("Previously saved words", outcome = OFFLINE_OUTCOME)
+        val file = json("id" to "note", "name" to "note.txt", "mime" to "text/plain", "scope_key" to scope.key)
+        runBlocking { app.cache.changeBox(scope) { Draft(queued = listOf(saved)) } }
+        val send = compose.runOnIdle {
+            rendered.value = null // Avoid laying out millions of characters in Compose.
+            field(vm, "cachedOwnerScope", fixture.scope)
+            field(vm, "client", null)
+            // Older saved drafts can restore text larger than the live editor accepts.
+            flow<TextFieldValue>(vm, "_composer").value = TextFieldValue(words)
+            flow<List<org.json.JSONObject>>(vm, "_attachments").value = listOf(file)
+            vm.send()
+        }
+        runBlocking { withTimeout(45_000) { send.join() } }
+        assertEquals(listOf(saved.id), savedDraft(scope).queued.map { it.id })
+        assertTrue("Oversized words stay in the composer", words == vm.composer.value.text)
+        assertEquals(listOf(file), vm.attachments.value)
+        assertEquals("Too large to send.", vm.ui.value.notice)
+        assertTrue(submitted(fixture).isEmpty())
+    }
+
+    @Test fun anUnclaimableSavedHeadDoesNotBlockTheOpenChat() = unclaimableSavedHead(closed = false)
+    @Test fun anUnclaimableSavedHeadDoesNotBlockTheClosedChat() = unclaimableSavedHead(closed = true)
+
+    private fun unclaimableSavedHead(closed: Boolean) = withFixture(canonical = true) { vm, fixture ->
+        val scope = fixture.scope.session("chat-a")
+        val first = QueuedMessage("\"".repeat(4_300_000), outcome = OFFLINE_OUTCOME, createdAt = 1)
+        val next = QueuedMessage("After the unclaimable message", outcome = OFFLINE_OUTCOME, createdAt = 2)
+        runBlocking {
+            // An older build admitted this row, so install its already-saved box directly.
+            app.cache.write(scope, "draft", Draft(queued = listOf(first, next)).encode(), true)
+            app.cache.write(fixture.scope, OFFLINE_OUTBOX_KIND, org.json.JSONArray(listOf(scope.session)).toString(), true)
+        }
+        assertEquals(listOf(first.id, next.id), savedDraft(scope).queued.map { it.id })
+        compose.runOnIdle { rendered.value = null }
+        startSavedDrain(vm, scope, closed)
+        compose.waitUntil(60_000) { next.text in submitted(fixture) }
+        assertTrue("Only the oversized row failed", savedDraft(scope).queued.single { it.id == first.id }.notSent())
+        assertEquals(listOf(next.text), submitted(fixture))
+    }
+
+    @Test fun queueAcceptsWordsAtTheLimitWithTheVisibleBoundary() = queueAtReceiptLimit(extraBytes = 0)
+    @Test fun queueRejectsWordsOverTheLimitWithTheVisibleBoundary() = queueAtReceiptLimit(extraBytes = 1)
+
+    private fun queueAtReceiptLimit(extraBytes: Int) = withFixture { vm, fixture ->
+        val scope = fixture.scope.session("chat-a")
+        val boundary = "1234567"
+        val state = vm.chat.value
+        val row = QueuedMessage("", model = state.raw.string("model"), provider = state.raw.string("model_provider"))
+        val emptyReceipt = PendingSend.create(scope, Draft(), row).copy(state = SEND_PREPARING, afterRowId = boundary)
+        val available = MAX_PROJECTION_BYTES - APP_CIPHER_OVERHEAD - emptyReceipt.encode().toByteArray().size
+        // A quote is escaped inside the draft and then again in the receipt. Fill the last few bytes with plain text.
+        val words = "\"".repeat(available / 4) + "a".repeat(available % 4 + extraBytes)
+        assertEquals(MAX_PROJECTION_BYTES + extraBytes,
+            emptyReceipt.copy(draft = Draft(words)).encode().toByteArray().size + APP_CIPHER_OVERHEAD)
+        val job = compose.runOnIdle {
+            rendered.value = null
+            flow<ChatState>(vm, "_chat").value = state.copy(streamId = "runtime-chat-a",
+                messages = state.messages + Message(boundary, "assistant", "The latest visible row"))
+            flow<TextFieldValue>(vm, "_composer").value = TextFieldValue(words)
+            vm.queue()
+        }
+        runBlocking { withTimeout(45_000) { job.join() } }
+        val savedRows = runBlocking { app.cache.read(scope, "draft") }?.let(Draft::decode)?.queued.orEmpty()
+        if (extraBytes == 0) {
+            assertEquals(boundary, pendingSendBoundary(vm.chat.value.messages))
+            assertTrue(words == savedRows.single().text)
+            assertTrue(vm.composer.value.text.isEmpty())
+        } else {
+            assertTrue("The oversized message stayed out of the queue", savedRows.isEmpty())
+            assertTrue(words == vm.composer.value.text)
+            assertEquals("Too large to send.", vm.ui.value.notice)
+        }
+        assertTrue(submitted(fixture).isEmpty())
+    }
+
+    @Test fun aPickedPngNamedJpgSendsWithItsOriginalLabel() = withFixture(canonical = true) { vm, fixture ->
+        fixture.stagedImageMime = { filename -> if (filename.endsWith(".jpg")) "image/jpeg" else "image/png" }
+        val png = pickedPng()
+        var kept: java.io.File? = null
+        try {
+            val uri = androidx.core.content.FileProvider.getUriForFile(app, "${app.packageName}.files", png, "photo.jpg")
+            assertEquals("image/png", app.contentResolver.getType(uri))
+            val upload = compose.runOnIdle { vm.upload(uri) }
+            runBlocking { withTimeout(15_000) { upload.join() } }
+            val item = vm.attachments.value.single()
+            assertEquals("photo.jpg", item.string("name"))
+            assertFalse(item.has("staged_base64"))
+            kept = requireNotNull(dev.hermes.android.data.ChatAttachmentStore.file(item, fixture.scope.session("chat-a")))
+            compose.waitUntil(15_000) { compose.onAllNodesWithTag("pending-attachment-thumbnail", useUnmergedTree = true).fetchSemanticsNodes().isNotEmpty() }
+            typeAndSend("Look at the picked PNG")
+            compose.waitUntil(20_000) { submitted(fixture).isNotEmpty() }
+            val stage = fixture.requests.single { it.string("method") == "image.attach_bytes" }.getJSONObject("params")
+            assertEquals("photo.png", stage.string("filename"))
+            assertArrayEquals(png.readBytes(), android.util.Base64.decode(stage.string("content_base64"), android.util.Base64.DEFAULT))
+            val prompt = fixture.requests.single { it.string("method") == "prompt.submit" }.getJSONObject("params")
+            assertEquals("Look at the picked PNG", prompt.string("text"))
+            assertEquals("image/png", prompt.rows("attachments").single().string("mime"))
+        } finally { kept?.delete(); png.delete() }
+    }
+
+    @Test fun aMissingPickedFileStaysNotSentAndDoesNotStopTheNextMessage() = withFixture(canonical = true) { vm, fixture ->
+        val scope = fixture.scope.session("chat-a")
+        val png = pickedPng()
+        try {
+            val uri = androidx.core.content.FileProvider.getUriForFile(app, "${app.packageName}.files", png)
+            val upload = compose.runOnIdle { checkNotNull(vm.uploadPickedAttachment(uri, vm.attachmentPickerRequest())) }
+            runBlocking { withTimeout(15_000) { upload.join() } }
+            val picked = vm.attachments.value.single()
+            assertTrue(requireNotNull(dev.hermes.android.data.ChatAttachmentStore.file(picked, scope)).delete())
+            val missing = QueuedMessage("Missing photo", listOf(picked), outcome = OFFLINE_OUTCOME, createdAt = 1)
+            val next = QueuedMessage("Send without a photo", outcome = OFFLINE_OUTCOME, createdAt = 2)
+            runBlocking { app.cache.changeBox(scope) { Draft(queued = listOf(missing, next)) } }
+            compose.runOnIdle { flow<List<org.json.JSONObject>>(vm, "_attachments").value = emptyList() }
+            startSavedDrain(vm, scope, closed = false)
+            compose.waitUntil(20_000) {
+                fixture.canonicalAdmissions.size == 1 && vm.chat.value.queued.any { it.id == next.id && it.state in setOf("accepted", "sent") }
+            }
+            assertEquals(listOf(next.text), submitted(fixture))
+            val saved = savedDraft(scope).queued.single { it.id == missing.id }
+            assertEquals(FILE_NOT_SENT_OUTCOME, saved.outcome)
+            assertEquals(missing.submissionId, saved.submissionId)
+            compose.onNodeWithTag("queue-not-sent:${missing.id}").assertIsDisplayed()
+        } finally { png.delete() }
+    }
+
+    @Test fun sendOnAnIdleMissingFileReturnsItToNotSent() = withFixture(canonical = true) { vm, fixture ->
+        val scope = fixture.scope.session("chat-a")
+        val attachment = json("id" to java.util.UUID.randomUUID().toString(), "name" to "missing.png", "mime" to "image/png",
+            "scope_key" to scope.key, "staged_file" to true, "size" to 128, "inline_receipt_bytes" to 172)
+        assertNull(dev.hermes.android.data.ChatAttachmentStore.file(attachment, scope))
+        val missing = QueuedMessage("Still missing", listOf(attachment), outcome = FILE_NOT_SENT_OUTCOME)
+        runBlocking { app.cache.changeBox(scope) { Draft(queued = listOf(missing)) } }
+        showChat(vm, vm.chat.value.messages, listOf(missing))
+        compose.runOnIdle {
+            field(vm, "foreground", true)
+            fixture.holdNextResumeOf = scope.session
+        }
+        compose.onNodeWithTag("queue-not-sent:${missing.id}").assertIsDisplayed()
+        compose.onNodeWithTag("queue-remove:${missing.id}").assertIsDisplayed()
+        try {
+            compose.onNodeWithTag("queue-send:${missing.id}").assertIsDisplayed().performClick()
+            compose.waitUntil(10_000) {
+                fixture.hasHeldAcknowledgement() && vm.chat.value.queued.any { it.id == missing.id && it.outcome.isEmpty() }
+            }
+        } finally { fixture.releasePromptAcknowledgement() }
+        compose.waitUntil(20_000) { vm.chat.value.queued.any { it.id == missing.id && it.fileNotSent() } }
+        val retried = savedDraft(scope).queued.single { it.id == missing.id }
+        assertEquals(FILE_NOT_SENT_OUTCOME, retried.outcome)
+        assertEquals(missing.submissionId, retried.submissionId)
+        assertTrue(submitted(fixture).isEmpty())
+        assertTrue(fixture.requests.none { it.string("method") == "image.attach_bytes" })
+    }
+
+    @Test fun aLegacyInlinePhotoReopensAndSendsOnce() = withFixture(canonical = true) { vm, fixture ->
+        val scope = fixture.scope.session("chat-b")
+        val name = "old-draft.png"
+        val words = "Send the saved photo"
+        val photo = pickedPng()
+        val bytes = try { photo.readBytes() } finally { photo.delete() }
+        val inline = json("id" to java.util.UUID.randomUUID().toString(), "state" to "ready", "scope_key" to scope.key,
+            "name" to name, "mime" to "image/png", "staged_base64" to android.util.Base64.encodeToString(bytes, android.util.Base64.NO_WRAP))
+        runBlocking { app.cache.write(scope, "draft", Draft(words, attachments = listOf(inline)).encode(), true) }
+
+        compose.runOnIdle { vm.selectSession(scope.session) }
+        compose.waitUntil(15_000) { vm.chat.value.sessionId == scope.session && vm.chat.value.projectionReady && vm.attachments.value.isNotEmpty() }
+        compose.onNodeWithText(name).assertIsDisplayed()
+        compose.onNodeWithTag("message-send").performClick()
+        compose.waitUntil(20_000) { fixture.canonicalAdmissions.size == 1 && vm.attachments.value.isEmpty() }
+        val stage = fixture.requests.single { it.string("method") == "image.attach_bytes" }.getJSONObject("params")
+        assertEquals(name, stage.string("filename"))
+        assertArrayEquals(bytes, android.util.Base64.decode(stage.string("content_base64"), android.util.Base64.DEFAULT))
+        assertEquals(listOf(words), submitted(fixture))
+    }
+
+    private fun pickedPng(): java.io.File {
+        val exports = java.io.File(app.cacheDir, "exports").apply { mkdirs() }
+        return java.io.File.createTempFile("fix17c-", ".png", exports).apply {
+            val bitmap = android.graphics.Bitmap.createBitmap(2, 2, android.graphics.Bitmap.Config.ARGB_8888)
+            try {
+                outputStream().use { check(bitmap.compress(android.graphics.Bitmap.CompressFormat.PNG, 100, it)) }
+            } finally { bitmap.recycle() }
+        }
+    }
+
+    @Test fun aPermanentlyRefusedImageDoesNotBlockTheOpenChat() = refusedImage(closed = false)
+    @Test fun aPermanentlyRefusedImageDoesNotBlockTheClosedChat() = refusedImage(closed = true)
+
+    private fun refusedImage(closed: Boolean) = withFixture(canonical = true) { vm, fixture ->
+        val scope = fixture.scope.session("chat-a")
+        fixture.invalidImageFilename = "picked.png"
+        val file = json("id" to "image", "name" to "picked.png", "mime" to "image/png",
+            "scope_key" to scope.key, "staged_base64" to "iVBORw0KGgo=")
+        val first = QueuedMessage("Image with a refused suffix", listOf(file), outcome = OFFLINE_OUTCOME, createdAt = 1)
+        val next = QueuedMessage("After the refused image", outcome = OFFLINE_OUTCOME, createdAt = 2)
+        runBlocking { app.cache.changeBox(scope) { Draft(queued = listOf(first, next)) } }
+        startSavedDrain(vm, scope, closed)
+        compose.waitUntil(20_000) { fixture.requests.any { it.string("method") == "image.attach_bytes" } }
+        compose.waitUntil(20_000) { next.text in submitted(fixture) }
+        assertTrue(savedDraft(scope).queued.single { it.id == first.id }.fileNotSent())
+        assertEquals(listOf(next.text), submitted(fixture))
+    }
+
+    @Test fun imageMimeDisagreementAdvancesTheOpenQueue() = imageMimeDisagreement(closed = false)
+    @Test fun imageMimeDisagreementAdvancesTheClosedQueue() = imageMimeDisagreement(closed = true)
+
+    @Test fun aRefusedLegacyHeicAdvancesTheClosedQueue() = withFixture { vm, fixture ->
+        val scope = fixture.scope.session("chat-a")
+        fixture.legacyImageAttachFailure = 4016 to "unsupported image: synthetic.heic"
+        val heic = java.io.File.createTempFile("fix17j-", ".heic", java.io.File(app.cacheDir, "exports").apply { mkdirs() })
+        try {
+            heic.writeBytes(byteArrayOf(0, 0, 0, 16) + "ftypheic".toByteArray() + ByteArray(4))
+            val pickedBytes = heic.readBytes()
+            fun assertLegacyUploads(count: Int) {
+                val uploads = fixture.requests.filter { it.string("path") == "/api/files/upload" && it.string("method") == "POST" }
+                assertEquals("Legacy HEIC upload count", count, uploads.size)
+                uploads.forEachIndexed { index, upload ->
+                    val body = upload.getJSONObject("body")
+                    assertTrue("HEIC upload ${index + 1} keeps the original suffix", body.getString("path").endsWith("-synthetic.heic"))
+                    val data = body.getString("data_url")
+                    val prefix = "data:image/heic;base64,"
+                    assertTrue("HEIC upload ${index + 1} has a HEIC data URL", data.startsWith(prefix))
+                    assertArrayEquals("HEIC upload ${index + 1} contains the picked bytes", pickedBytes, java.util.Base64.getDecoder().decode(data.removePrefix(prefix)))
+                }
+            }
+            val uri = androidx.core.content.FileProvider.getUriForFile(app, "${app.packageName}.files", heic, "synthetic.heic")
+            assertEquals("image/heic", app.contentResolver.getType(uri))
+            val upload = compose.runOnIdle {
+                field(vm, "cachedOwnerScope", fixture.scope)
+                field(vm, "client", null)
+                flow<AppState>(vm, "_ui").value = vm.ui.value.copy(connected = false)
+                checkNotNull(vm.uploadPickedAttachment(uri, vm.attachmentPickerRequest()))
+            }
+            runBlocking { withTimeout(15_000) { upload.join() } }
+            assertEquals("synthetic.heic", vm.attachments.value.single().string("name"))
+            for (words in listOf("Look at the offline HEIC", "Send these later words")) {
+                val send = compose.runOnIdle { vm.composer(TextFieldValue(words)); vm.send() }
+                runBlocking { withTimeout(15_000) { send.join() } }
+            }
+            val (first, next) = savedDraft(scope).queued
+            assertEquals(listOf("Look at the offline HEIC", "Send these later words"), listOf(first.text, next.text))
+            assertEquals("image/heic", first.attachments.single().string("mime"))
+            assertTrue(submitted(fixture).isEmpty())
+            val drain = compose.runOnIdle {
+                field(vm, "sourceScope", fixture.scope.session("chat-b"))
+                flow<ChatState>(vm, "_chat").value = ChatState(sessionId = "chat-b")
+                field(vm, "client", fixture.client)
+                flow<AppState>(vm, "_ui").value = vm.ui.value.copy(connected = true)
+                checkNotNull(vm.drainOfflineOutbox(openQueue = false))
+            }
+            runBlocking { withTimeout(20_000) { drain.join() } }
+            val closedDrain = compose.runOnIdle {
+                val jobs = BeaconViewModel::class.java.getDeclaredField("outboxSends").apply { isAccessible = true }.get(vm) as Map<*, *>
+                jobs[scope.key] as? kotlinx.coroutines.Job
+            }
+            runBlocking { withTimeout(20_000) { closedDrain?.join() } }
+            assertLegacyUploads(1)
+            val stage = fixture.requests.single { it.string("method") == "image.attach" }.getJSONObject("params")
+            assertTrue(stage.string("path").trim('"').endsWith("-synthetic.heic"))
+            val refused = savedDraft(scope).queued.single { it.id == first.id }
+            assertTrue("legacy unsupported HEIC should be Not sent, got ${refused.outcome}", refused.fileNotSent())
+            assertEquals(first.submissionId, refused.submissionId)
+            assertEquals(first.text, refused.text)
+            assertEquals("synthetic.heic", refused.attachments.single().string("name"))
+            assertEquals(listOf(next.text), submitted(fixture))
+            assertEquals("chat-b", vm.chat.value.sessionId)
+            fixture.nativeTurnStatus = "idle"
+            compose.runOnIdle { vm.selectSession(scope.session, reopen = true) }
+            runBlocking { withTimeout(20_000) { vm.awaitSelection() } }
+            compose.onNodeWithTag("queue-not-sent:${first.id}").assertIsDisplayed()
+            compose.onNodeWithTag("queue-send:${first.id}").assertIsDisplayed().performClick()
+            compose.waitUntil(20_000) {
+                fixture.requests.count { it.string("method") == "image.attach" } == 2 &&
+                    savedDraft(scope).queued.singleOrNull { it.id == first.id }?.fileNotSent() == true
+            }
+            assertLegacyUploads(2)
+            assertEquals(listOf(stage.string("path"), stage.string("path")), fixture.requests.filter { it.string("method") == "image.attach" }
+                .map { it.getJSONObject("params").string("path") })
+            assertEquals(first.submissionId, savedDraft(scope).queued.single { it.id == first.id }.submissionId)
+            assertEquals(listOf(next.text), submitted(fixture))
+        } finally { heic.delete() }
+    }
+
+    private fun imageMimeDisagreement(closed: Boolean) = withFixture(canonical = true) { vm, fixture ->
+        val scope = fixture.scope.session("chat-a")
+        fixture.stagedImageMime = { "image/jpeg" }
+        val png = pickedPng()
+        try {
+            val bytes = android.util.Base64.encodeToString(png.readBytes(), android.util.Base64.NO_WRAP)
+            val file = json("id" to "image", "name" to "refused.png", "mime" to "image/png",
+                "scope_key" to scope.key, "staged_base64" to bytes)
+            val first = QueuedMessage("Message with mismatched image", listOf(file), outcome = OFFLINE_OUTCOME, createdAt = 1)
+            val next = QueuedMessage("Message after the mismatched image", outcome = OFFLINE_OUTCOME, createdAt = 2)
+            runBlocking { app.cache.changeBox(scope) { Draft(queued = listOf(first, next)) } }
+            startSavedDrain(vm, scope, closed)
+            compose.waitUntil(20_000) { fixture.requests.any { it.string("method") == "image.attach_bytes" } }
+            compose.waitUntil(20_000) { next.text in submitted(fixture) }
+            val kept = savedDraft(scope).queued.single { it.id == first.id }
+            assertTrue(kept.fileNotSent())
+            assertEquals(bytes, kept.attachments.single().string("staged_base64"))
+            assertEquals(first.submissionId, kept.submissionId)
+            val prompt = fixture.requests.single { it.string("method") == "prompt.submit" }.getJSONObject("params")
+            assertEquals(scope.session, prompt.string("session_id"))
+            assertEquals(next.submissionId, prompt.string("submission_id"))
+            assertEquals(listOf(next.text), submitted(fixture))
+        } finally { png.delete() }
+    }
+
+    @Test fun refusalAfterLeavingTheChatSettlesItsReceiptAndUnblocksTheNextRow() = withFixture(canonical = true) { vm, fixture ->
+        val scope = fixture.scope.session("chat-a")
+        val first = QueuedMessage("Hermes refuses this prompt", outcome = OFFLINE_OUTCOME, createdAt = 1)
+        val next = QueuedMessage("After the refused prompt", outcome = OFFLINE_OUTCOME, createdAt = 2)
+        runBlocking { app.cache.changeBox(scope) { Draft(queued = listOf(first, next)) } }
+        fixture.refusePromptText = first.text
+        fixture.holdPromptAcknowledgement = true
+        startSavedDrain(vm, scope, closed = false)
+        compose.waitUntil(20_000) { fixture.hasHeldAcknowledgement() && fixture.nativeSocketMethods.any { it.second == "REFUSED prompt.submit" } }
+        assertEquals("canonical", runBlocking { app.cache.read(scope, "pending")?.let { PendingSend.decode(scope, it) } }?.state)
+        compose.runOnIdle { vm.selectSession("chat-b", reopen = true) }
+        runBlocking { withTimeout(15_000) { vm.awaitSelection() } }
+        assertEquals("chat-b", vm.chat.value.sessionId)
+        fixture.releasePromptAcknowledgement()
+        compose.waitUntil(20_000) { savedDraft(scope).queued.singleOrNull { it.id == first.id }?.notSent() == true }
+        assertNull(runBlocking { app.cache.read(scope, "pending") }?.takeIf { first.submissionId in it })
+        compose.waitUntil(20_000) { next.text in submitted(fixture) }
+        assertEquals(listOf(first.text, next.text), submitted(fixture))
+        assertEquals("chat-b", vm.chat.value.sessionId)
+    }
+
+    @Test fun replayRefusalSettlesTheOpenChatsReceipt() = refusedReplay(closed = false)
+    @Test fun replayRefusalSettlesTheClosedChatsReceipt() = refusedReplay(closed = true)
+
+    @Test fun directRefusalAfterLeavingSendsTheNextRowWithoutReentering() = withFixture(canonical = true) { vm, fixture ->
+        val scope = fixture.scope.session("chat-a")
+        val first = "Direct prompt refused after leaving"
+        val next = QueuedMessage("Send after the direct refusal", outcome = OFFLINE_OUTCOME)
+        fixture.refusePromptText = first
+        fixture.holdPromptAcknowledgement = true
+        compose.runOnIdle { field(vm, "foreground", true) }
+        typeAndSend(first)
+        compose.waitUntil(20_000) { fixture.hasHeldAcknowledgement() && fixture.nativeSocketMethods.any { it.second == "REFUSED prompt.submit" } }
+        val receipt = PendingSend.decode(scope, checkNotNull(runBlocking { app.cache.read(scope, "pending") }))
+        assertEquals("canonical", receipt.state)
+        assertFalse(receipt.queued)
+        assertEquals(first, receipt.draft.text)
+        runBlocking { app.cache.changeBox(scope) { (it ?: Draft()).copy(queued = listOf(next)) } }
+        compose.runOnIdle { vm.selectSession("chat-b", reopen = true) }
+        runBlocking { withTimeout(15_000) { vm.awaitSelection() } }
+        assertEquals("chat-b", vm.chat.value.sessionId)
+        fixture.releasePromptAcknowledgement()
+        compose.waitUntil(20_000) { savedDraft(scope).queued.singleOrNull { it.id == receipt.id }?.notSent() == true }
+        assertRefusedThenSent(fixture, receipt, next)
+        assertEquals("chat-b", vm.chat.value.sessionId)
+    }
+
+    @Test fun directReplayRefusalAdvancesTheOpenQueue() = refusedReplay(closed = false, queued = false)
+    @Test fun directReplayRefusalAdvancesTheClosedQueue() = refusedReplay(closed = true, queued = false)
+
+    private fun refusedReplay(closed: Boolean, queued: Boolean = true) = withFixture(canonical = true) { vm, fixture ->
+        val scope = fixture.scope.session("chat-a")
+        val first = QueuedMessage("Prompt refused on replay", state = "sending", outcome = OFFLINE_OUTCOME, createdAt = 1)
+        val next = QueuedMessage("After the replay refusal", outcome = OFFLINE_OUTCOME, createdAt = 2)
+        val receipt = PendingSend.create(scope, Draft(first.text), first.takeIf { queued }).copy(state = "canonical")
+        fixture.refusePromptText = first.text
+        runBlocking {
+            app.cache.changeBox(scope) { Draft(queued = listOfNotNull(first.takeIf { queued }, next)) }
+            app.cache.write(scope, "pending", receipt.encode(), true)
+        }
+        if (closed) startSavedDrain(vm, scope, closed = true) else compose.runOnIdle {
+            field(vm, "foreground", true)
+            vm.selectSession("chat-a", reopen = true)
+        }
+        assertRefusedThenSent(fixture, receipt, next)
+        assertEquals(if (closed) "chat-b" else "chat-a", vm.chat.value.sessionId)
+    }
+
+    private fun assertRefusedThenSent(fixture: NativeExperienceFixture, receipt: PendingSend, next: QueuedMessage) {
+        compose.waitUntil(20_000) { next.text in submitted(fixture) }
+        val refused = savedDraft(receipt.scope).queued.single { it.id == receipt.id }
+        assertTrue(refused.notSent())
+        assertEquals(receipt.draft.text, refused.text)
+        assertEquals(receipt.submissionId, refused.submissionId)
+        assertNull(runBlocking { app.cache.read(receipt.scope, "pending") }?.let { PendingSend.decode(receipt.scope, it) }
+            ?.takeIf { it.id == receipt.id })
+        assertEquals(listOf(receipt.draft.text, next.text), submitted(fixture))
+        assertEquals(listOf(receipt.submissionId, next.submissionId), fixture.requests.filter { it.string("method") == "prompt.submit" }
+            .map { it.getJSONObject("params").string("submission_id") })
+    }
+
+    private fun savedDraft(scope: Scope) = runBlocking { requireNotNull(app.cache.read(scope, "draft")).let(Draft::decode) }
+
+    private fun startSavedDrain(vm: BeaconViewModel, scope: Scope, closed: Boolean) = compose.runOnIdle {
+        field(vm, "foreground", true)
+        if (closed) {
+            field(vm, "sourceScope", scope.session("chat-b"))
+            flow<ChatState>(vm, "_chat").value = ChatState(sessionId = "chat-b")
+        }
+        vm.drainOfflineOutbox(openQueue = !closed)
+    }
+
+    @Test fun removingAStagedChipDuringTheWriteKeepsTheSavedFile() = withFixture(canonical = true) { vm, fixture ->
+        val scope = fixture.scope.session("chat-a")
+        val id = java.util.UUID.randomUUID().toString()
+        val file = java.io.File(requireNotNull(dev.hermes.android.data.ChatAttachmentStore.dir), id)
+        java.io.RandomAccessFile(file, "rw").use { it.setLength(2L * 1024 * 1024) }
+        val attachment = json("id" to id, "name" to "kept.txt", "mime" to "text/plain", "staged_file" to true, "scope_key" to scope.key)
+        val writing = CompletableDeferred<Unit>()
+        val resume = CompletableDeferred<Unit>()
+        vm.beforeUnsentBoxCommitForTest = { writing.complete(Unit); resume.await() }
+        try {
+            val send = compose.runOnIdle {
+                field(vm, "cachedOwnerScope", fixture.scope)
+                field(vm, "client", null)
+                vm.composer(TextFieldValue("Send the staged file"))
+                flow<List<org.json.JSONObject>>(vm, "_attachments").value = listOf(attachment)
+                vm.send()
+            }
+            runBlocking { withTimeout(15_000) { writing.await() } }
+            assertTrue(vm.chat.value.queued.isEmpty())
+            compose.onNodeWithContentDescription("Remove kept.txt").assertIsEnabled().performClick()
+            assertTrue(vm.attachments.value.isEmpty())
+            resume.complete(Unit)
+            runBlocking { withTimeout(15_000) { send.join() } }
+            assertEquals(id, savedDraft(scope).queued.single().attachments.single().string("id"))
+            assertTrue("Removing the chip must not delete the committed row's file", file.isFile)
+            assertEquals(2L * 1024 * 1024, file.length())
+            assertTrue(submitted(fixture).isEmpty())
+        } finally {
+            resume.complete(Unit)
+            vm.beforeUnsentBoxCommitForTest = null
+            file.delete()
+        }
+    }
+
+    @Test fun aFailedOfflineWriteLeavesTheComposerIntact() = failedOfflineWrite()
+    @Test fun aFailedOfflineWriteLeavesNewerInputIntact() = failedOfflineWrite(edit = true)
+    @Test fun aFailedOfflineWriteKeepsTheClosedChatsComposer() = failedOfflineWrite(leave = true)
+
+    @Test fun aFailedOfflineWriteDuringAuthExpiryKeepsTheOriginalCheckpoint() = failedOfflineWriteDuringSignOut(explicit = false)
+    @Test fun aFailedOfflineWriteDuringLogoutKeepsTheOriginalCheckpoint() = failedOfflineWriteDuringSignOut(explicit = true)
+
+    private fun failedOfflineWriteDuringSignOut(explicit: Boolean) = withFixture { vm, fixture ->
+        val scope = fixture.scope.session("chat-a")
+        val words = "Unsent words in the original chat"
+        val writing = CompletableDeferred<PendingSend>()
+        val failWrite = CompletableDeferred<Unit>()
+        vm.beforeUnsentBoxCommitForTest = {
+            writing.complete(it)
+            failWrite.await()
+            throw java.io.IOException("Synthetic offline write failure during sign-out")
+        }
+        try {
+            compose.runOnIdle {
+                field(vm, "cachedOwnerScope", fixture.scope)
+                field(vm, "client", null)
+                vm.composer(TextFieldValue(words))
+            }
+            runBlocking { vm.checkpointNow() }
+            assertEquals(words, savedDraft(scope).text)
+            val send = compose.runOnIdle { vm.send() }
+            assertEquals(words, runBlocking { withTimeout(15_000) { writing.await() }.draft.text })
+            val signOut = if (explicit) {
+                val generation = vm.javaClass.getDeclaredField("originGeneration").apply { isAccessible = true }
+                val before = compose.runOnIdle { generation.getInt(vm) }
+                val job = compose.runOnIdle {
+                    field(vm, "client", fixture.client)
+                    vm.logout()
+                }
+                // Logout reaches checkpointVisible before clearing the composer. Release the failed write after retirement has begun.
+                compose.waitUntil(15_000) { compose.runOnUiThread { generation.getInt(vm) != before } }
+                job
+            } else {
+                val retirement = runBlocking { app.auth.retireIfUnchanged(fixture.scope, app.auth.authorityEpoch.readVersion()) }
+                assertTrue(retirement.removed)
+                val fail = vm.javaClass.getDeclaredMethod("fail", Throwable::class.java).apply { isAccessible = true }
+                compose.runOnIdle { fail.invoke(vm, dev.hermes.android.data.NativeAuthExpiredException(retirement.authority)) }
+                assertTrue(vm.ui.value.setupWizard)
+                assertTrue(vm.composer.value.text.isEmpty())
+                null
+            }
+            failWrite.complete(Unit)
+            runBlocking { withTimeout(15_000) { send.join(); signOut?.join() } }
+            assertTrue(vm.ui.value.setupWizard)
+            assertFalse(vm.ui.value.authenticated)
+            assertTrue(vm.chat.value.sessionId.isEmpty() && vm.composer.value.text.isEmpty())
+            assertTrue(vm.chat.value.queued.isEmpty())
+            val original = savedDraft(scope)
+            assertEquals(words, original.text)
+            assertTrue(original.queued.isEmpty())
+            assertNull(runBlocking { app.cache.read(scope.session("chat-b"), "draft") })
+            assertTrue(submitted(fixture).isEmpty())
+        } finally {
+            failWrite.complete(Unit)
+            vm.beforeUnsentBoxCommitForTest = null
+        }
+    }
+
+    private fun failedOfflineWrite(edit: Boolean = false, leave: Boolean = false) = withFixture { vm, fixture ->
+        val scope = fixture.scope.session("chat-a")
+        val words = "Words still in their own composer"
+        val file = json("id" to "test-file", "name" to "notes.txt", "mime" to "text/plain", "scope_key" to scope.key)
+        val writing = CompletableDeferred<Unit>()
+        val fail = CompletableDeferred<Unit>()
+        var attempts = 0
+        vm.beforeUnsentBoxCommitForTest = {
+            attempts++
+            writing.complete(Unit)
+            fail.await()
+            throw java.io.IOException("Synthetic draft write failure")
+        }
+        try {
+            val send = compose.runOnIdle {
+                field(vm, "cachedOwnerScope", fixture.scope)
+                field(vm, "client", null)
+                vm.composer(TextFieldValue(words))
+                flow<List<org.json.JSONObject>>(vm, "_attachments").value = listOf(file)
+                vm.send()
+            }
+            runBlocking { withTimeout(15_000) { writing.await() } }
+            assertEquals(words, vm.composer.value.text)
+            assertEquals(listOf("notes.txt"), vm.attachments.value.map { it.string("name") })
+            assertTrue(vm.chat.value.queued.isEmpty())
+            val duplicate = compose.runOnIdle {
+                if (edit) vm.composer(TextFieldValue("The next draft"))
+                if (leave) vm.selectSession("chat-b", reopen = true)
+                vm.send()
+            }
+            runBlocking { withTimeout(15_000) { duplicate.join() } }
+            assertEquals(1, attempts)
+            fail.complete(Unit)
+            runBlocking { withTimeout(15_000) { send.join(); vm.awaitSelection() } }
+            assertEquals("Couldn't save the message. Keep the draft open and try again.", vm.ui.value.notice)
+            if (leave) {
+                assertEquals("chat-b", vm.chat.value.sessionId)
+                assertTrue(vm.composer.value.text.isBlank())
+                compose.runOnIdle { vm.selectSession(scope.session, reopen = true) }
+                runBlocking { withTimeout(15_000) { vm.awaitSelection() } }
+            }
+            assertEquals(if (edit) "The next draft" else words, vm.composer.value.text)
+            assertEquals(listOf("notes.txt"), vm.attachments.value.map { it.string("name") })
+            assertTrue(vm.chat.value.queued.isEmpty())
+            assertTrue(runBlocking { app.cache.read(scope, "draft")?.let(Draft::decode)?.queued.orEmpty().isEmpty() })
+            assertTrue(submitted(fixture).isEmpty())
+        } finally {
+            fail.complete(Unit)
+            vm.beforeUnsentBoxCommitForTest = null
+        }
+    }
+
+    @Test fun aShownOfflineRowSurvivesAColdReopenAndSendsOnce() {
+        val phase = InstrumentationRegistry.getArguments().getString("checkpointProcess")
+        if (phase == "reopen") return reopenCheckpointInNewProcess()
+        val keep = phase == "save"
+        withFixture(owner = if (keep) checkpointOwner else "synthetic-owner", keepCheckpoint = keep) { vm, fixture ->
+            val scope = fixture.scope.session("chat-a")
+            val durable = QueuedMessage("An older settled row", id = "saved-review", state = "settled", outcome = "cancelled")
+            runBlocking {
+                app.cache.write(scope, "draft", Draft(queued = listOf(durable)).encode(), true)
+                app.cache.write(scope, "session", fixture.snapshot(scope.session).toString())
+            }
+            val words = "A visible and durable offline message"
+            val writing = CompletableDeferred<Unit>()
+            val commit = CompletableDeferred<Unit>()
+            vm.beforeUnsentBoxCommitForTest = { writing.complete(Unit); commit.await() }
+            val sent = compose.runOnIdle {
+                field(vm, "cachedOwnerScope", fixture.scope)
+                field(vm, "client", null)
+                vm.composer(TextFieldValue(words))
+                vm.send()
+            }
+            try {
+                runBlocking { withTimeout(15_000) { writing.await() } }
+                assertTrue("A pre-commit message is absent from the box", vm.chat.value.queued.none { it.text == words })
+                assertEquals("The draft is still visible during the write", words, vm.composer.value.text)
+            } finally { commit.complete(Unit) }
+            runBlocking { withTimeout(15_000) { sent.join() } }
+            val row = vm.chat.value.queued.single { it.text == words }
+            val saved = runBlocking { app.cache.read(scope, "draft")?.let(Draft::decode) }
+            assertEquals("The composer and waiting row move together", "", saved?.text)
+            assertEquals("The shown row exists on disk before a checkpoint", row.submissionId,
+                saved?.queued?.single { it.text == words }?.submissionId)
+            assertTrue("The older saved row stays in the box", saved?.queued.orEmpty().any { it.id == durable.id })
+            assertEquals(emptyList<String>(), submitted(fixture))
+            if (keep) {
+                checkpointReceipt.writeText(json("pid" to android.os.Process.myPid(), "submission" to row.submissionId, "words" to words).toString())
+                return@withFixture
+            }
+            compose.runOnUiThread { rendered.value = null; clear() }
+            reopenCheckpoint(fixture, row.submissionId, words)
+        }
+    }
+
+    private fun reopenCheckpointInNewProcess() {
+        val receipt = org.json.JSONObject(checkpointReceipt.readText())
+        assertNotEquals("The checkpointing Android process ended", receipt.getInt("pid"), android.os.Process.myPid())
+        val scope = Scope("https://ui-fixture.invalid", checkpointOwner, "default", nativeProvider = "fixture").session("chat-a")
+        val saved = runBlocking { app.cache.readMany(scope, listOf("draft", "session")) }
+        val submission = receipt.getString("submission")
+        val words = receipt.getString("words")
+        assertEquals("Only disk survives process death", listOf(words),
+            Draft.decode(saved.getValue("draft")).queued.filter { it.submissionId == submission }.map { it.text })
+        try {
+            // Fixture setup resets its own scope. Give it the checkpoints the new Android process just read.
+            withFixture(owner = checkpointOwner) { vm, fixture ->
+                assertEquals(scope, fixture.scope.session("chat-a"))
+                compose.runOnUiThread { rendered.value = null; field(vm, "client", null); clear() }
+                runBlocking { saved.forEach { (kind, value) -> app.cache.write(scope, kind, value, true) } }
+                reopenCheckpoint(fixture, submission, words)
+            }
+        } finally {
+            runBlocking { app.cache.delete(scope.copy(session = ""), OFFLINE_OUTBOX_KIND) }
+            checkpointReceipt.delete()
+        }
+    }
+
+    private fun reopenCheckpoint(fixture: NativeExperienceFixture, submission: String, words: String) {
+        val scope = fixture.scope.session("chat-a")
+        val reopened = ViewModelStore()
+        try {
+            val next = compose.runOnUiThread {
+                ViewModelProvider(reopened, viewModelFactory { initializer { BeaconViewModel(app, SavedStateHandle()) } })[BeaconViewModel::class.java]
+            }
+            compose.waitUntil(10_000) { !next.ui.value.restoringSession }
+            compose.runOnIdle {
+                field(next, "cachedOwnerScope", fixture.scope)
+                field(next, "cachedOwnerAdmission", fixture.client.capturedSignInAdmission())
+                flow<AppState>(next, "_ui").value = AppState(origin = scope.origin, owner = scope.owner, profile = scope.profile, authenticated = true)
+                next.selectSession(scope.session, reopen = true)
+            }
+            runBlocking { withTimeout(15_000) { next.awaitSelection() } }
+            assertEquals("The new model restores the waiting words once", listOf(words),
+                next.chat.value.queued.filter { it.submissionId == submission }.map { it.text })
+            compose.runOnIdle { field(next, "client", fixture.client); next.drainOfflineOutbox() }
+            compose.waitUntil(15_000) { words in submitted(fixture) }
+            val drained = compose.runOnIdle { next.drainOfflineOutbox() }
+            runBlocking { withTimeout(15_000) { drained?.join() } }
+            assertEquals("Only the offline attempt sends, once", listOf(words), submitted(fixture))
+        } finally { compose.runOnUiThread { reopened.clear() } }
+    }
+
+    @Test fun aBackgroundCallSavePreservesDurableRowsAndTheComposer() = withFixture { _, fixture ->
+        val scope = fixture.scope.session("chat-a")
+        val waiting = QueuedMessage("Already saved", outcome = OFFLINE_OUTCOME)
+        runBlocking { app.cache.changeBox(scope) { Draft("Saved draft", queued = listOf(waiting)) } }
+        assertTrue(runBlocking { dev.hermes.android.voice.keepUnsentWork(app.cache, scope, listOf("Words held after a call")) { true } })
+        val saved = runBlocking { app.cache.read(scope, "draft")?.let(Draft::decode) }
+        assertEquals("Saved draft", saved?.text)
+        assertEquals(listOf(waiting.text, "Words held after a call"), saved?.queued?.map { it.text })
+    }
 
     @Test fun aQueuedMessageIsInTheBoxNotTheChatWhileTheReplyRuns() = withFixture { vm, fixture ->
         compose.runOnIdle { vm.setBusySendAction("queue") }
@@ -192,7 +1106,7 @@ class QueueBoxUiTest {
         startTurn(vm, fixture)
         fixture.emitNativeEvent("message.delta", json("text" to "Existing live output"))
         compose.waitUntil(15_000) { vm.chat.value.liveText == "Existing live output" }
-        compose.onNodeWithText("Change the reply…").assertExists()
+        compose.onNodeWithText("Steer the reply…").assertExists()
         compose.onNodeWithTag("message-input").performTextInput("Be concise")
         compose.onNodeWithTag("composer-queue-caption").assertTextEquals("Steer")
         compose.onNodeWithTag("message-send").assertContentDescriptionEquals("Steer").performClick()
@@ -279,22 +1193,30 @@ class QueueBoxUiTest {
         compose.onNodeWithTag("queue-send:${stalled.id}").assertIsDisplayed()
     }
 
-    @Test fun aTapOnAHeldBubbleOpensItsMenuLikeALongPress() = withFixture { vm, _ ->
+    /**
+     * fixrev-send-129 (REVIEW-5LANES-129 SHOULD 8): a held bubble whose outcome is not known offers only its words. A tap opens nothing; a long-press
+     * opens the menu with Copy and Select text, and nothing offers to check, send again or remove it (the chat settles it by itself).
+     */
+    @Test fun aHeldBubbleOfUnknownOutcomeOffersOnlyItsWords() = withFixture { vm, fixture ->
         val now = System.currentTimeMillis()
         val unknown = QueuedMessage("Synthetic message of unknown outcome", state = "unknown", admissionId = "admission-synthetic", createdAt = now - 20_000)
         val saved = QueuedMessage("Synthetic message Hermes saved", state = "sent", rowId = "", createdAt = now - 10_000)
         compose.runOnIdle { flow<ChatState>(vm, "_chat").value = vm.chat.value.copy(queued = listOf(unknown, saved)) }
-        runBlocking { vm.checkpointNow() }
+        runBlocking { app.cache.changeBox(fixture.scope.session("chat-a")) { Draft(queued = listOf(unknown, saved)) } }
         compose.waitForIdle()
         compose.onNodeWithTag("conversation-transcript").performScrollToNode(hasTestTag("queued-bubble:${unknown.id}"))
-        // A bubble with nothing to offer opens nothing on a tap.
-        compose.onNodeWithTag("queued-bubble:${saved.id}").performClick()
-        compose.onAllNodesWithTag("send-check").assertCountEquals(0)
-        // A tap opens the same menu a long-press opens.
-        compose.onNodeWithTag("queued-bubble:${unknown.id}").performClick()
-        compose.onNodeWithTag("send-check").assertIsDisplayed()
-        compose.onNodeWithTag("send-resend").assertIsDisplayed()
-        compose.onNodeWithTag("send-dismiss").assertIsDisplayed()
+        // A tap opens nothing, on either bubble.
+        for (item in listOf(saved, unknown)) {
+            compose.onNodeWithTag("queued-bubble:${item.id}").performClick()
+            compose.onAllNodesWithTag("message-actions:${item.id}").assertCountEquals(0)
+        }
+        // A long-press opens the menu: the words only.
+        compose.onNodeWithTag("queued-bubble:${unknown.id}").performTouchInput { longClick() }
+        compose.onNodeWithTag("message-actions:${unknown.id}").assertIsDisplayed()
+        compose.onNodeWithTag("message-copy:${unknown.id}").assertIsDisplayed()
+        compose.onNodeWithTag("message-select:${unknown.id}").assertIsDisplayed()
+        listOf("message-retry", "message-delete").forEach { compose.onAllNodesWithTag("$it:${unknown.id}").assertCountEquals(0) }
+        listOf("Check if it arrived", "Resend", "Remove this copy", "Retry", "Delete").forEach { compose.onAllNodesWithText(it).assertCountEquals(0) }
     }
 
     @Test fun sendInTheBoxSaysWhatBlocksItWhenAnEarlierMessageIsNotConfirmed() = withFixture { vm, fixture ->
@@ -304,7 +1226,7 @@ class QueueBoxUiTest {
         showChat(vm, emptyList(), listOf(earlier, waiting))
         compose.onNodeWithTag("queue-send:${waiting.id}").assertIsDisplayed().performClick()
         compose.waitUntil(15_000) { vm.ui.value.notice.isNotBlank() }
-        assertEquals("Tap your message to check it.", vm.ui.value.notice)
+        assertEquals("Wait for your last message first.", vm.ui.value.notice)
         assertTrue("nothing was sent", fixture.requests.none { it.string("method") == "prompt.submit" })
     }
 
@@ -421,7 +1343,7 @@ class QueueBoxUiTest {
     @Test fun aMessageHermesDidNotTakeGoesBackToTheBoxAtOnce_withNoGapAndNoCopy() = withFixture(canonical = true) { vm, fixture ->
         val item = QueuedMessage("Synthetic failing message", state = "accepted", admissionId = "admission-synthetic")
         compose.runOnIdle { flow<ChatState>(vm, "_chat").value = vm.chat.value.copy(queued = listOf(item)) }
-        runBlocking { vm.checkpointNow() }
+        runBlocking { app.cache.changeBox(fixture.scope.session("chat-a")) { Draft(queued = listOf(item)) } }
         // As sent: a chat bubble with two grey ticks, and nothing in the box.
         compose.onNodeWithTag("conversation-transcript").performScrollToNode(hasTestTag("queued-message:${item.id}"))
         compose.onNode(tickIn(item.id, "delivered"), useUnmergedTree = true).assertExists()
@@ -431,8 +1353,8 @@ class QueueBoxUiTest {
         val recorder = CoroutineScope(Dispatchers.Default).launch { vm.chat.collect { seen += it } }
         // Hermes cancelled the admission before it ever started: the only receipt that proves the message was never taken.
         fixture.admissionReceiptStatus = "terminal"; fixture.admissionReceiptOutcome = "cancelled"
-        compose.onNodeWithTag("queued-bubble:${item.id}").performTouchInput { longClick() }
-        compose.onNodeWithText("Check if it arrived").performClick()
+        // fixrev-send-129: nothing to tap; the open chat's watch reads the receipt by itself.
+        openWatchedChat(vm)
         compose.waitUntil(15_000) { vm.chat.value.queued.singleOrNull()?.let { it.state == "settled" && it.outcome == "cancelled" } == true }
         compose.waitUntil(15_000) { compose.onAllNodesWithTag("queue-not-sent:${item.id}").fetchSemanticsNodes().isNotEmpty() }
         recorder.cancel()
@@ -453,13 +1375,13 @@ class QueueBoxUiTest {
     @Test fun aMessageWhoseTurnFailedStaysInTheChatWithTwoGreyTicks_andNothingOffersToSendItAgain() = withFixture(canonical = true) { vm, fixture ->
         val item = QueuedMessage("Synthetic message whose turn failed", state = "accepted", admissionId = "admission-synthetic")
         compose.runOnIdle { flow<ChatState>(vm, "_chat").value = vm.chat.value.copy(queued = listOf(item)) }
-        runBlocking { vm.checkpointNow() }
+        runBlocking { app.cache.changeBox(fixture.scope.session("chat-a")) { Draft(queued = listOf(item)) } }
         compose.onNodeWithTag("conversation-transcript").performScrollToNode(hasTestTag("queued-message:${item.id}"))
         compose.onNode(tickIn(item.id, "delivered"), useUnmergedTree = true).assertExists()
         // Hermes started this admission and its turn failed: the message reached the agent.
         fixture.admissionReceiptStatus = "terminal"; fixture.admissionReceiptOutcome = "failed"
-        compose.onNodeWithTag("queued-bubble:${item.id}").performTouchInput { longClick() }
-        compose.onNodeWithText("Check if it arrived").performClick()
+        // fixrev-send-129: nothing to tap; the open chat's watch reads the receipt by itself.
+        openWatchedChat(vm)
         compose.waitUntil(15_000) { vm.chat.value.queued.singleOrNull()?.let { it.state == "settled" && it.outcome == "failed" } == true }
         compose.waitForIdle()
         compose.onNodeWithTag("conversation-transcript").performScrollToNode(hasTestTag("queued-message:${item.id}"))
@@ -470,7 +1392,10 @@ class QueueBoxUiTest {
         compose.onAllNodesWithTag("queue-box").assertCountEquals(0)
         compose.onAllNodesWithTag("queue-not-sent:${item.id}").assertCountEquals(0)
         compose.onAllNodesWithTag("queue-retry:${item.id}").assertCountEquals(0)
-        compose.onAllNodesWithTag("send-resend").assertCountEquals(0)
+        // Its menu offers its words only, never Retry or Delete.
+        compose.onNodeWithTag("queued-bubble:${item.id}").performTouchInput { longClick() }
+        compose.onNodeWithTag("message-copy:${item.id}").assertIsDisplayed()
+        listOf("message-retry", "message-delete").forEach { compose.onAllNodesWithTag("$it:${item.id}").assertCountEquals(0) }
         assertTrue("nothing was sent again", fixture.requests.none { it.string("method") == "prompt.submit" })
     }
 
@@ -536,36 +1461,38 @@ class QueueBoxUiTest {
         capture("3-not-sent-in-the-box")
     }
 
-    /** An own bubble the phone still tracks has no dots button: a long-press opens the menu, and TalkBack gets a long-click label and one action per item. */
-    @Test fun aHeldBubbleHasNoDotsButAndALongPressOpensItsMenu_withTalkBackActions() = withFixture { vm, _ ->
+    /**
+     * An own bubble the phone still tracks has no dots button: a long-press opens the menu, and TalkBack gets a long-click label and one action per item.
+     * fixrev-send-129: the items are the words only (Copy, Select text), the same as the menu shows, and none checks, resends or removes the message.
+     */
+    @Test fun aHeldBubbleHasNoDotsButAndALongPressOpensItsMenu_withTalkBackActions() = withFixture { vm, fixture ->
         val now = System.currentTimeMillis()
         val unknown = QueuedMessage("Synthetic message of unknown outcome", state = "unknown", admissionId = "admission-synthetic", createdAt = now - 20_000)
         val settled = QueuedMessage("Synthetic message Hermes saved", state = "sent", rowId = "", createdAt = now - 10_000)
         compose.runOnIdle { flow<ChatState>(vm, "_chat").value = vm.chat.value.copy(queued = listOf(unknown, settled)) }
-        runBlocking { vm.checkpointNow() }
+        runBlocking { app.cache.changeBox(fixture.scope.session("chat-a")) { Draft(queued = listOf(unknown, settled)) } }
         compose.waitForIdle()
         compose.onNodeWithTag("conversation-transcript").performScrollToNode(hasTestTag("queued-bubble:${unknown.id}"))
         // No dots button, for either bubble.
         listOf(unknown, settled).forEach { compose.onAllNodesWithTag("queued-actions:${it.id}").assertCountEquals(0) }
-        // TalkBack: a long-click label naming the menu, and one custom action per item, in the menu's order.
-        val config = compose.onNodeWithTag("queued-bubble:${unknown.id}").fetchSemanticsNode().config
-        assertEquals("Message actions", config[androidx.compose.ui.semantics.SemanticsActions.OnLongClick].label)
-        assertEquals(listOf("Check if it arrived", "Resend", "Remove this copy"), config[androidx.compose.ui.semantics.SemanticsActions.CustomActions].map { it.label })
-        // A bubble with nothing to offer has no gesture and no accessibility actions.
-        val plain = compose.onNodeWithTag("queued-bubble:${settled.id}").fetchSemanticsNode().config
-        assertFalse(plain.contains(androidx.compose.ui.semantics.SemanticsActions.CustomActions))
-        assertFalse(plain.contains(androidx.compose.ui.semantics.SemanticsActions.OnLongClick))
-        compose.onNodeWithTag("queued-bubble:${settled.id}").performTouchInput { longClick() }
-        compose.onAllNodesWithTag("send-resend").assertCountEquals(0)
-        // A long-press opens the same menu, with the same item tags.
+        // TalkBack: a long-click label naming the menu, one custom action per item in the menu's order, then the one that opens the menu.
+        val words = listOf("Copy", "Select text")
+        for (item in listOf(unknown, settled)) {
+            val config = compose.onNodeWithTag("queued-bubble:${item.id}").fetchSemanticsNode().config
+            assertEquals("Message actions", config[androidx.compose.ui.semantics.SemanticsActions.OnLongClick].label)
+            assertEquals(words + "More message actions", config[androidx.compose.ui.semantics.SemanticsActions.CustomActions].map { it.label })
+        }
+        // A long-press opens the same menu: exactly the items TalkBack lists, and no recovery action.
         compose.onNodeWithTag("queued-bubble:${unknown.id}").performTouchInput { longClick() }
-        compose.onNodeWithTag("send-check").assertIsDisplayed()
-        compose.onNodeWithTag("send-resend").assertIsDisplayed()
-        compose.onNodeWithTag("send-dismiss").assertIsDisplayed()
-        // The item works: "Remove this copy" drops the held message.
-        compose.onNodeWithTag("send-dismiss").performClick()
-        compose.waitUntil(15_000) { vm.chat.value.queued.none { it.id == unknown.id } }
-        compose.onAllNodesWithTag("queued-bubble:${unknown.id}").assertCountEquals(0)
+        compose.onNodeWithTag("message-copy:${unknown.id}").assertIsDisplayed()
+        compose.onNodeWithTag("message-select:${unknown.id}").assertIsDisplayed()
+        listOf("message-retry", "message-delete").forEach { compose.onAllNodesWithTag("$it:${unknown.id}").assertCountEquals(0) }
+        listOf("Check if it arrived", "Resend", "Remove this copy").forEach { compose.onAllNodesWithText(it).assertCountEquals(0) }
+        // The item works: Copy closes the menu, and the message stays (nothing is removed or sent).
+        compose.onNodeWithTag("message-copy:${unknown.id}").performClick()
+        compose.waitUntil(5_000) { compose.onAllNodesWithTag("message-actions:${unknown.id}").fetchSemanticsNodes().isEmpty() }
+        assertTrue(vm.chat.value.queued.any { it.id == unknown.id })
+        compose.onAllNodesWithTag("queued-bubble:${unknown.id}").assertCountEquals(1)
     }
 
     /** The same screen in the light theme: blue ticks on a light bubble, and the box with a Not sent row and a waiting one. */
@@ -598,8 +1525,8 @@ class QueueBoxUiTest {
         captureShot("4-light-ticks-and-box")
     }
 
-    /** R7 screenshots (synthetic text, dark default skin): the unconfirmed bubble with its menu open after a tap. */
-    @Test fun screenshotOfTheUnconfirmedBubbleMenuAfterATap() = withFixture { vm, fixture ->
+    /** R7 screenshots (synthetic text, dark default skin): the unconfirmed bubble with its menu open. fixrev-send-129: its words only, no recovery action. */
+    @Test fun screenshotOfTheUnconfirmedBubbleMenu() = withFixture { vm, fixture ->
         val scope = fixture.scope.session("chat-a")
         val receipt = PendingSend.create(scope, Draft("Book the 11:45 instead", 0, 0, emptyList()))
         @Suppress("UNCHECKED_CAST")
@@ -616,11 +1543,15 @@ class QueueBoxUiTest {
                 flow<ChatState>(vm, "_chat").value = vm.chat.value.copy(messages = rows, uncertain = receipt.id)
             }
             compose.waitForIdle()
-            compose.onNodeWithTag("unconfirmed-bubble").assertIsDisplayed().performClick()
-            compose.onNodeWithTag("send-check").assertIsDisplayed()
-            compose.onNodeWithTag("send-resend").assertIsDisplayed()
-            compose.onNodeWithTag("send-dismiss").assertIsDisplayed()
-            captureShot("r7-1-unconfirmed-menu-after-tap")
+            // The unconfirmed send is drawn as its own held bubble (send-129: the pending copy is the chat's queued copy of its id).
+            compose.onNodeWithTag("conversation-transcript").performScrollToNode(hasTestTag("queued-bubble:${receipt.id}"))
+            compose.onNode(tickIn(receipt.id, "pending"), useUnmergedTree = true).assertExists()
+            compose.onNodeWithTag("queued-bubble:${receipt.id}").assertIsDisplayed().performTouchInput { longClick() }
+            compose.onNodeWithTag("message-copy:${receipt.id}").assertIsDisplayed()
+            compose.onNodeWithTag("message-select:${receipt.id}").assertIsDisplayed()
+            listOf("message-retry", "message-delete").forEach { compose.onAllNodesWithTag("$it:${receipt.id}").assertCountEquals(0) }
+            listOf("Check if it arrived", "Resend", "Remove this copy").forEach { compose.onAllNodesWithText(it).assertCountEquals(0) }
+            captureShot("r7-1-unconfirmed-menu")
         } finally { runBlocking { app.cache.delete(scope, "pending") }; compose.runOnIdle { pending.remove(scope.key) } }
     }
 
@@ -643,11 +1574,10 @@ class QueueBoxUiTest {
     }
 
     @Test fun retryOnANotSentMessageSendsItExactlyOnce_andItMovesIntoTheChat() = withFixture { vm, fixture ->
-        openWatchedChat(vm)
         fixture.nativeTurnStatus = "idle"
         val item = QueuedMessage("Synthetic retried message", state = "settled", outcome = "cancelled")
-        compose.runOnIdle { flow<ChatState>(vm, "_chat").value = vm.chat.value.copy(queued = listOf(item)) }
-        runBlocking { vm.checkpointNow() }
+        runBlocking { app.cache.write(fixture.scope.session("chat-a"), "draft", Draft(queued = listOf(item)).encode(), true) }
+        openWatchedChat(vm)
         compose.onNodeWithTag("queue-not-sent:${item.id}").assertIsDisplayed()
         compose.onAllNodesWithTag("queued-message:${item.id}").assertCountEquals(0)
         assertTrue(fixture.requests.none { it.string("method") == "prompt.submit" })
@@ -677,7 +1607,8 @@ class QueueBoxUiTest {
         shots.forEachIndexed { index, shown ->
             showChat(vm, rows, shown)
             shown.forEach { compose.onNodeWithTag("queue-not-sent:${it.id}", useUnmergedTree = true).assertExists() }
-            if (english) shown.map(::notSentReason).forEach { compose.onNodeWithText("Not sent · $it", useUnmergedTree = true).assertExists() }
+            // queue-design-129 (Root msg_79062e2ac91f): "Not sent" alone when Hermes cancelled it, "Not sent · why" for a file or a deleted chat, "Offline" for one that never left.
+            if (english) shown.map { dev.hermes.android.ui.queueRowNote(it).joinToString(" · ") }.forEach { compose.onNodeWithText(it, useUnmergedTree = true).assertExists() }
             captureShot("$prefix-1${'a' + index}-not-sent-reasons")
         }
         compose.runOnIdle { flow<ChatState>(vm, "_chat").value = vm.chat.value.copy(queued = emptyList(), streamId = "runtime-chat-a", status = "Working",
@@ -701,9 +1632,23 @@ class QueueBoxUiTest {
      * H1b P1-3 (UX pass): back in a chat mid-reply, the history that brings the owner's saved steer row must not draw the steer twice. Before, the
      * render drew the row while the phone's copy still waited for its pairing (a separate update), so both showed for a moment.
      */
+    @Test fun checkingALegacySteerUsesHistoryWithoutAReceiptOrAnotherWrite() = withFixture { vm, fixture ->
+        val item = QueuedMessage("Synthetic guidance", kind = "steer", state = "unknown")
+        fixture.sessions.getValue("chat-a").getJSONArray("messages").put(json("role" to "user", "text" to item.text, "display_kind" to "steer", "row_id" to 901))
+        val writes = fixture.requests.count { it.string("method") in setOf("prompt.submit", "session.steer") }
+        compose.runOnIdle {
+            flow<ChatState>(vm, "_chat").value = vm.chat.value.copy(queued = listOf(item))
+            vm.checkQueuedReceipt(item.id)
+        }
+        compose.waitUntil(15_000) { vm.chat.value.queued.singleOrNull { it.id == item.id }?.rowId == "901" }
+        assertEquals(writes, fixture.requests.count { it.string("method") in setOf("prompt.submit", "session.steer") })
+        assertTrue(vm.ui.value.error.isBlank())
+    }
+
     @Test fun aSteerWhoseSavedRowArrivesIsNeverDrawnTwice() = withFixture { vm, fixture ->
         val steer = QueuedMessage("Make it rhyme", state = "accepted", kind = "steer", createdAt = System.currentTimeMillis())
         fixture.sessions.getValue("chat-a").getJSONArray("messages").put(json("role" to "user", "text" to "Make it rhyme", "display_kind" to "steer", "row_id" to 900))
+        runBlocking { app.cache.changeBox(fixture.scope.session("chat-a")) { Draft(queued = listOf(steer)) } }
         compose.runOnIdle { flow<ChatState>(vm, "_chat").value = vm.chat.value.copy(queued = listOf(steer)) }
         val twice = CopyOnWriteArrayList<String>()
         val watch = CoroutineScope(Dispatchers.Main.immediate).launch {

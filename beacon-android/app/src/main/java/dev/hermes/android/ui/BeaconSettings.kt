@@ -668,6 +668,10 @@ internal fun DevicesSettingsSection(vm: BeaconViewModel, pluginAbsent: Boolean) 
         if (pluginAbsent || client.auth.owner.isBlank()) return@LaunchedEffect
         loading = true
         error = ""
+        var listPermit: StallPermit? = null
+        suspend fun markRemoved(permit: StallPermit) {
+            if (vm.markRemovedDevice(client, permit)) removed = true
+        }
         try {
             // Signing in links this phone already; this covers a link that has not run or failed yet.
             if (NativePairing.deviceId(context, client.scope) == null) {
@@ -675,23 +679,19 @@ internal fun DevicesSettingsSection(vm: BeaconViewModel, pluginAbsent: Boolean) 
                 catch (cancelled: CancellationException) { throw cancelled }
                 catch (failure: Exception) { if (vm.client === client) error = linkFailure(failure) }
             }
-            val result = NativePairing.devices(client)
-            if (vm.client === client) {
-                val thisDevice = NativePairing.deviceId(context, client.scope)
+            val permit = client.stallPermit()
+            listPermit = permit
+            val result = NativePairing.devices(client, permit)
+            if (vm.client === client && client.stallScopeCurrent(permit) && permit.link.isCurrent()) {
+                val thisDevice = permit.deviceId
                 if (thisDevice != null && result.none { it.id == thisDevice }) {
-                    NativePairing.clearDeviceId(context, client.scope)
-                    vm.forgetScreens()
-                    removed = true
+                    markRemoved(permit)
                 } else { devices = result; vm.keepScreen(client.scope, PAIRED_DEVICES_KEY, pairedDevicesJson(result)) }
             }
         } catch (cancelled: CancellationException) {
             throw cancelled
         } catch (_: DeviceRemovedFailure) {
-            if (vm.client === client) {
-                NativePairing.clearDeviceId(context, client.scope)
-                vm.forgetScreens()
-                removed = true
-            }
+            listPermit?.let { markRemoved(it) }
         } catch (failure: ApiFailure) {
             if (vm.client === client) error = when {
                 failure.status == 403 -> finishSetup
@@ -784,6 +784,21 @@ internal fun DevicesSettingsSection(vm: BeaconViewModel, pluginAbsent: Boolean) 
 /** Other phones shown before "Show all": every one up to four, else the first three. */
 internal fun <T> devicesShown(others: List<T>, showAll: Boolean): List<T> = if (showAll || others.size <= 4) others else others.take(3)
 
+/** The names two or more rows share: only those rows also show when each was added, so phones of one model can be told apart. */
+internal fun deviceSharedNames(devices: List<PairedDevice>): Set<String> =
+    devices.groupingBy { it.name.trim() }.eachCount().filterValues { it > 1 }.keys
+
+/** "Added <date>" for a row whose name is shared; blank for a uniquely named row. */
+@Composable private fun deviceAddedLine(device: PairedDevice, sharedNames: Set<String>): String {
+    if (device.name.trim() !in sharedNames || device.createdAt <= 0) return ""
+    val locale = uiLocale()
+    val zone = java.time.ZoneId.systemDefault()
+    val added = java.time.Instant.ofEpochMilli(device.createdAt).atZone(zone).toLocalDate()
+    val pattern = nativeDayPattern(locale, withYear = added.year != java.time.LocalDate.now(zone).year, withWeekday = false)
+    val date = java.text.SimpleDateFormat(pattern, locale).apply { timeZone = java.util.TimeZone.getTimeZone(zone) }.format(java.util.Date(device.createdAt))
+    return uiText("Added {0}").replace("{0}", date)
+}
+
 /**
  * This phone first (no Remove: Sign out does that), then each other phone with when it was last seen and Remove. Without this phone
  * in the list, [onAddThisPhone] offers to link it; [error] is the last failure, shown above the rows.
@@ -800,20 +815,21 @@ internal fun DevicesList(
 ) {
     val thisPhone = devices.firstOrNull { it.id == thisDeviceId }
     val others = devices.filterNot { it.id == thisDeviceId }
+    val sharedNames = deviceSharedNames(devices)
     var showAll by rememberSaveable { mutableStateOf(false) }
     val shown = devicesShown(others, showAll)
     Column(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(SettingsKit.SectionGap)) {
         if (thisPhone != null || onAddThisPhone != null || error.isNotBlank()) SettingsSection(uiText("Phones"), trailing = trailing,
             footer = if (thisPhone != null && others.isEmpty()) uiText("No other phones") else "", testTag = DEVICES_SECTION_TAG) {
             if (error.isNotBlank()) SettingsErrorRow(error, null, "")
-            if (thisPhone != null) DeviceSettingsRow(thisPhone, current = true, enabled = enabled, onRemove = null)
+            if (thisPhone != null) DeviceSettingsRow(thisPhone, current = true, enabled = enabled, onRemove = null, sharedNames = sharedNames)
             else if (onAddThisPhone != null) SettingsActionRow(uiText("Add this phone"), onAddThisPhone, icon = Icons.Rounded.Add, value = uiText("Not linked"),
                 enabled = enabled, testTag = "devices-link-this-phone")
         }
         if (others.isNotEmpty()) SettingsSection(uiText("Other phones")) {
             shown.forEachIndexed { index, device ->
                 if (index > 0) SettingsDivider()
-                DeviceSettingsRow(device, current = false, enabled = enabled) { onRemove(device) }
+                DeviceSettingsRow(device, current = false, enabled = enabled, sharedNames = sharedNames, onRemove = { onRemove(device) })
             }
             if (shown.size < others.size) TextButton(onClick = { showAll = true }, modifier = Modifier.fillMaxWidth().heightIn(min = SettingsKit.TouchMin).testTag("devices-show-all")) {
                 Text(uiText("Show all ({0})").replace("{0}", "${others.size}"))
@@ -823,22 +839,24 @@ internal fun DevicesList(
 }
 
 @Composable
-private fun DeviceSettingsRow(device: PairedDevice, current: Boolean, enabled: Boolean, onRemove: (() -> Unit)?) {
+private fun DeviceSettingsRow(device: PairedDevice, current: Boolean, enabled: Boolean, onRemove: (() -> Unit)?, sharedNames: Set<String>) {
+    val added = deviceAddedLine(device, sharedNames)
     if (current) {
-        SettingsValueRow(device.name, icon = Icons.Rounded.PhoneAndroid, value = uiText("This phone"), status = SettingsStatus.Ok, statusLabel = uiText("Linked"),
-            testTag = "settings-device-${device.id}")
+        SettingsValueRow(device.name, icon = Icons.Rounded.PhoneAndroid, value = listOf(uiText("This phone"), added).filter(String::isNotBlank).joinToString(" · "), status = SettingsStatus.Ok, statusLabel = uiText("Linked"),
+            valueMaxLines = if (added.isBlank()) 1 else 2, testTag = "settings-device-${device.id}")
         return
     }
     val lastSeen = recordedMessageTime(device.lastSeen).takeIf { it > 0 }
     val now = System.currentTimeMillis()
     val seen = lastSeen?.let { uiText("Seen {0}").replace("{0}", DateUtils.getRelativeTimeSpanString(minOf(it, now), now, DateUtils.MINUTE_IN_MILLIS).toString()) }
         ?: uiText("Last seen unavailable")
+    val secondLine = if (added.isBlank()) seen else "$seen · $added"
     Row(Modifier.fillMaxWidth().heightIn(min = SettingsKit.RowMinHeightTwoLine).testTag("settings-device-${device.id}").padding(start = 16.dp, end = 4.dp, top = 12.dp, bottom = 12.dp),
         verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(16.dp)) {
         SettingsIconTile(Icons.Rounded.Smartphone)
         Column(Modifier.weight(1f).semantics(mergeDescendants = true) {}, verticalArrangement = Arrangement.spacedBy(4.dp)) {
             Text(device.name, style = MaterialTheme.typography.bodyLarge, fontWeight = FontWeight.Medium, maxLines = 1, overflow = TextOverflow.Ellipsis)
-            Text(seen, style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant, maxLines = 1, overflow = TextOverflow.Ellipsis)
+            Text(secondLine, style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant, maxLines = if (added.isBlank()) 1 else 2, overflow = TextOverflow.Ellipsis)
         }
         onRemove?.let {
             SettingsIconButton(Icons.Rounded.RemoveCircleOutline, uiText("Remove {0}").replace("{0}", device.name), it, Modifier.testTag("settings-device-remove-${device.id}"),

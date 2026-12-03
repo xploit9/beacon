@@ -7,27 +7,28 @@ import threading
 from types import SimpleNamespace
 
 import pytest
+from store_fixtures import session_authority
 from test_mobile import harness
 import tui_gateway as native_tui
-from gateway.session_authority import SessionAuthority
+
 from tui_gateway.session_transports import _transport_auth_user_id
 
 
 @pytest.fixture
 def bound(harness,monkeypatch,tmp_path):
     from gateway.session_identity import authenticated_subject
-    from hermes_state import SessionDB
+    from store_fixtures import native_handle, open_db
     api,client,cfg,_,app=harness
     spec=importlib.util.spec_from_file_location('compat_native',Path(api.native.__file__))
     native=importlib.util.module_from_spec(spec);spec.loader.exec_module(native)
     monkeypatch.setitem(sys.modules,'beacon_native',native)
     monkeypatch.setattr(api,'native',native)
     monkeypatch.setattr(api.voice_context,'native',native)
-    db=SessionDB(tmp_path/'state.db')
+    db=open_db(tmp_path/'state.db')
     @contextmanager
     def profile_db(params,**kwargs):
         assert params['profile']=='default'
-        yield db
+        yield native_handle(db)
     server=SimpleNamespace(_profile_db=profile_db,_profile_home=lambda p:tmp_path,
         _sessions_lock=threading.RLock(),_sessions={},_session_auth_user_id=lambda r:r.get('auth_user_id'))
     monkeypatch.setitem(sys.modules,'tui_gateway',native_tui)
@@ -91,17 +92,17 @@ def native_creation(b,request='create-exact',beacon=True):
     # Trusted policies bypass model resolution; keep importing the turn runner out of this contract.
     b.monkeypatch.setitem(sys.modules,'gateway.run',SimpleNamespace(
         _resolve_gateway_model=lambda config:pytest.fail('Creation unexpectedly resolved a model')))
-    from gateway.session_authority import SessionAuthority
+
     from gateway.session_controls import AuthorityConnection
     from gateway.session_local import stage_local_session
     from gateway.session_policy import LocalSessionPolicy
-    from hermes_state_local import commit_local_session
-    from hermes_state_runtime import begin_runtime_epoch
+    from store_fixtures import commit_local_session
+    from store_fixtures import begin_runtime_epoch
     epoch=begin_runtime_epoch(b.db,instance_id='synthetic-instance')
     runner=SimpleNamespace(config=SimpleNamespace(multiplex_profiles=False),_draining=False,
         session_store=SimpleNamespace(_generate_session_key=lambda source:'local:'+source.chat_id),
         session_runtime_descriptor={'state':'ready','instance_id':'synthetic-instance','authority_epoch':epoch})
-    authority=SessionAuthority(runner,profile_id=str(b.home),instance_id='synthetic-instance',db=b.db,epoch=epoch)
+    authority=session_authority(runner,profile_id=str(b.home),instance_id='synthetic-instance',db=b.db,epoch=epoch)
     runner.session_authority=authority
     identity=b.native.login_identity('owner','basic',b.login)
     peer=SimpleNamespace(auth_identity=identity)
@@ -339,10 +340,12 @@ def test_bound_legacy_compression_uses_real_lineage_and_rechecks_record(bound,ch
     b.native.bind_conversation(b.api.mobile,'owner','basic','default','root',b.login,stamp,'legacy','create-root','runtime')
     assert b.db.get_compression_chain('root')==['root','tip']
     if change=='replacement':
-        original=b.db.get_compression_chain
+        from store_fixtures import RepositoryDB
+        holder, method=(b.db.raw.lineage,'chain') if isinstance(b.db,RepositoryDB) else (b.db,'get_compression_chain')
+        original=getattr(holder,method)
         def replaced(sid):
             result=original(sid);b.server._sessions['runtime']=dict(record);return result
-        b.monkeypatch.setattr(b.db,'get_compression_chain',replaced)
+        b.monkeypatch.setattr(holder,method,replaced)
     if change=='none':
         assert b.native.verify('owner','basic','default','root','runtime',False,b.login)['id']=='root'
     else:
@@ -395,8 +398,10 @@ def test_legacy_search_uses_exact_call_provenance_without_assigning_an_issuer_to
     for sid in ('selected-legacy','unbound-legacy'): b.db.create_session(sid,'android',user_id='basic:owner')
     b.api.mobile.reserve('owner','default','selected-legacy',principal=b.login,
         native_home=b.native.home_fingerprint(b.home),execution=b.execution)
-    b.monkeypatch.setitem(sys.modules,'tools.session_search_tool',SimpleNamespace(
-        session_search=lambda db,**kwargs:{sid:bool(db.get_session(sid)) for sid in ('selected-legacy','unbound-legacy')}))
+    def session_search(db=None,persistence=None,**kwargs):
+        get = persistence.sessions.get if persistence is not None else db.get_session
+        return {sid:bool(get(sid)) for sid in ('selected-legacy','unbound-legacy')}
+    b.monkeypatch.setitem(sys.modules,'tools.session_search_tool',SimpleNamespace(session_search=session_search))
     assert b.api.voice_context.session_search_call('owner','basic','default',{'query':'synthetic'},b.login)=={
         'selected-legacy':True,'unbound-legacy':False}
 
@@ -409,12 +414,16 @@ def old_called_adoption(bound):
     import json
     import sqlite3
     import hermes_constants
-    import hermes_state_local_migration as migration
+    from store_fixtures import storage_interface
+    if storage_interface():
+        from session_rules import legacy_local as migration
+    else:
+        import hermes_state_local_migration as migration
     from gateway.config import Platform
     from gateway.session import SessionEntry,SessionSource
     from gateway.session_policy import LocalSessionPolicy
-    from hermes_state_local import commit_local_session
-    from hermes_state_runtime import begin_runtime_epoch
+    from store_fixtures import commit_local_session
+    from store_fixtures import begin_runtime_epoch
     b=bound
     b.monkeypatch.setattr(hermes_constants,'get_process_hermes_home',lambda:b.home)
     b.monkeypatch.setattr(hermes_constants,'get_default_hermes_root',lambda:b.home)
@@ -451,7 +460,7 @@ def old_called_adoption(bound):
                 ('prior-'+str(number),'owner','default',source.chat_id,created,created+.001,'saved',b.login))
         assert not {'native_home','native_execution'}&{r[1] for r in conn.execute('PRAGMA table_info(calls)')}
         assert conn.execute('SELECT COUNT(*) FROM remote_admissions').fetchone()[0]==0
-    b.old_mobile=database;b.adoption=receipt
+    b.old_mobile=database;b.adoption=receipt;b.epoch=epoch
     return b
 
 
@@ -493,8 +502,7 @@ def test_old_schema_adoption_links_only_the_previously_authorized_login(old_call
 @pytest.mark.parametrize('missing',['call','principal','valid-call-time','policy','legacy-marker','route'])
 def test_old_call_without_matching_native_proof_stays_unresolved(old_called_adoption,missing):
     import sqlite3
-    from hermes_state_local import POLICY_PREFIX
-    from hermes_state_local_migration import LEGACY_PREFIX
+    from store_fixtures import LEGACY_PREFIX, POLICY_PREFIX
     b=old_called_adoption
     if missing in ('call','principal','valid-call-time'):
         with sqlite3.connect(b.old_mobile) as conn:
@@ -515,8 +523,7 @@ def test_old_call_without_matching_native_proof_stays_unresolved(old_called_adop
                                    'stored-route','stored-owner','stored-source','newer-native-row','routing-entry','legacy-marker'])
 def test_old_call_rejects_inconsistent_adoption_records(old_called_adoption,changed):
     import json
-    from hermes_state_local import POLICY_PREFIX
-    from hermes_state_local_migration import LEGACY_PREFIX
+    from store_fixtures import LEGACY_PREFIX, POLICY_PREFIX
     b=old_called_adoption
     if changed.startswith('receipt-') or changed=='entry-origin':
         value=json.loads(json.dumps(b.adoption))
@@ -615,8 +622,10 @@ def test_old_call_binding_serves_passive_context_search_and_policy(old_called_ad
     before=migration_state(b)
     assert b.native.conversation_snapshot('owner','basic','default','old-beacon-chat',b.login)['passive_read']
     assert b.api.voice_context.history('owner','basic','default','old-beacon-chat',b.login)==[]
-    b.monkeypatch.setitem(sys.modules,'tools.session_search_tool',SimpleNamespace(
-        session_search=lambda db,**kwargs:{sid:bool(db.get_session(sid)) for sid in ('old-beacon-chat','unbound-host')}))
+    def session_search(db=None,persistence=None,**kwargs):
+        get = persistence.sessions.get if persistence is not None else db.get_session
+        return {sid:bool(get(sid)) for sid in ('old-beacon-chat','unbound-host')}
+    b.monkeypatch.setitem(sys.modules,'tools.session_search_tool',SimpleNamespace(session_search=session_search))
     result=b.api.voice_context.session_search_call('owner','basic','default',{'query':'synthetic'},b.login)
     assert result['old-beacon-chat'] is True
     if b.execution!=b.login: assert result['unbound-host'] is False
@@ -631,10 +640,10 @@ def test_old_call_live_proof_still_requires_exact_current_transport(old_called_a
     from gateway.session_controls import AuthorityConnection
     from gateway.session import SessionSource
     b=old_called_adoption
-    epoch=b.db._conn.execute('SELECT epoch FROM runtime_epoch WHERE singleton=1').fetchone()[0]
+    epoch=b.epoch
     runner=SimpleNamespace(config=SimpleNamespace(multiplex_profiles=False),_draining=False,
         session_runtime_descriptor={'state':'ready','instance_id':'synthetic-live','authority_epoch':epoch})
-    authority=SessionAuthority(runner,profile_id=str(b.home),instance_id='synthetic-live',db=b.db,epoch=epoch)
+    authority=session_authority(runner,profile_id=str(b.home),instance_id='synthetic-live',db=b.db,epoch=epoch)
     runner.session_authority=authority
     live=LiveSession(SessionSource.from_dict(b.adoption['entry']['origin']),b.adoption['route'])
     authority.sessions['old-beacon-chat']=live
@@ -656,7 +665,7 @@ def test_prior_call_can_use_a_checked_native_creation_receipt(bound):
     import json
     import sqlite3
     import hermes_constants
-    from hermes_state_local import POLICY_PREFIX,local_receipt
+    from store_fixtures import POLICY_PREFIX,local_receipt
     b=bound
     b.monkeypatch.setattr(hermes_constants,'get_process_hermes_home',lambda:b.home)
     b.monkeypatch.setattr(hermes_constants,'get_default_hermes_root',lambda:b.home)
@@ -707,9 +716,9 @@ def test_stranded_create_with_a_changed_native_receipt_stays_pending(bound,monke
     authority,connection,pending,response=native_creation(b,request='changed-receipt')
     monkeypatch.setitem(sys.modules,'gateway.run_api',SimpleNamespace(_ACTIVE_RUNNER=authority.runner))
     stored=response['session_id']
-    import hermes_state_local
-    real=hermes_state_local.local_receipt
-    monkeypatch.setattr(hermes_state_local,'local_receipt',
+    store=b.native.session_store()
+    real=store.local_receipt
+    monkeypatch.setattr(store,'local_receipt',
         lambda db,sid:dict(real(db,sid),request_id='different-request'))
     assert not b.native.reconcile_created(b.api.mobile,'owner','basic','default',stored,b.login)
     with b.api.mobile.connect() as conn:
@@ -729,17 +738,18 @@ def test_create_response_confirmation_retries_only_the_exact_receipt(bound,monke
              'home':b.native.home_fingerprint(b.home),'epoch':authority.epoch}
     frame=json.dumps({'jsonrpc':'2.0','id':31,'method':'session.create',
         'params':{'profile':'default','request_id':'relay-create','title':'Beacon voice call'}})
-    import hermes_state_local
-    real=hermes_state_local.local_receipt;calls=[0];first=[None]
+    from store_fixtures import runtime_error
+    store=b.native.session_store()
+    real=store.local_receipt;calls=[0];first=[None]
     def receipt(db,sid):
         calls[0]+=1
         if gap=='delayed':
             if first[0] is None: first[0]=time.monotonic()
-            if time.monotonic()-first[0]<0.6: raise hermes_state_local.RuntimeStoreError('storage_unavailable')
-        if gap=='transient' and calls[0]==1: raise hermes_state_local.RuntimeStoreError('storage_unavailable')
+            if time.monotonic()-first[0]<0.6: raise runtime_error()('storage_unavailable')
+        if gap=='transient' and calls[0]==1: raise runtime_error()('storage_unavailable')
         if gap=='changed': return dict(real(db,sid),request_id='different-request')
         return real(db,sid)
-    monkeypatch.setattr(hermes_state_local,'local_receipt',receipt)
+    monkeypatch.setattr(store,'local_receipt',receipt)
     class Client:
         def __init__(self):
             self.outgoing=asyncio.Queue();self.received=asyncio.Queue()
@@ -795,7 +805,7 @@ def test_current_epoch_requires_a_live_local_authority_and_never_bypasses_it(bou
     b=bound;epoch=7
     runner=SimpleNamespace(config=SimpleNamespace(multiplex_profiles=False),_draining=False,
         session_runtime_descriptor={'state':'ready','instance_id':'epoch-owner','authority_epoch':epoch})
-    authority=SessionAuthority(runner,profile_id=str(b.home),instance_id='epoch-owner',db=b.db,epoch=epoch)
+    authority=session_authority(runner,profile_id=str(b.home),instance_id='epoch-owner',db=b.db,epoch=epoch)
     runner.session_authority=authority
     monkeypatch.setitem(sys.modules,'gateway.run_api',SimpleNamespace(_ACTIVE_RUNNER=runner))
     monkeypatch.setattr(b.server,'_profile_home',lambda profile:b.home)

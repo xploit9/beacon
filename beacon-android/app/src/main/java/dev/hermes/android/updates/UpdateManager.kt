@@ -426,13 +426,14 @@ class UpdateManager internal constructor(private val app: BeaconApplication, pri
      * The Update button: asks GitHub for the newest release, then the plugin first when Hermes has one to update, then download,
      * check and hand the app to Android. [refresh] is false only for the install that waited on Android's permission page.
      */
-    internal fun startUpdate(client: BeaconClient?, pluginAbsent: Boolean = false, refresh: Boolean = true) {
+    /** [forceRestart]: the owner tapped Update now while the plugin row waits for a scheduled job, so the restart goes past the job. */
+    internal fun startUpdate(client: BeaconClient?, pluginAbsent: Boolean = false, refresh: Boolean = true, forceRestart: Boolean = false) {
         if (!selfUpdates) return
         val detached = client?.detached()
         synchronized(lock) {
             if (job?.isActive == true) { detached?.closeNative(); return }
             pluginResult = null
-            job = scope.launch { try { runUpdate(detached, pluginAbsent, refresh) } finally { detached?.closeNative() } }
+            job = scope.launch { try { runUpdate(detached, pluginAbsent, refresh, forceRestart) } finally { detached?.closeNative() } }
         }
     }
 
@@ -466,7 +467,7 @@ class UpdateManager internal constructor(private val app: BeaconApplication, pri
         publish { copy(updated = null) }
     }
 
-    private suspend fun runUpdate(client: BeaconClient?, pluginAbsent: Boolean, refresh: Boolean) {
+    private suspend fun runUpdate(client: BeaconClient?, pluginAbsent: Boolean, refresh: Boolean, forceRestart: Boolean = false) {
         if (callActive()) return fail(UpdateFailure.Call)
         // Coming back from Android's permission page the verified file is already here: no download to show.
         if (_state.value.phase != UpdatePhase.NeedsPermission) publish { copy(phase = UpdatePhase.Downloading, downloaded = 0, failure = null) }
@@ -487,7 +488,7 @@ class UpdateManager internal constructor(private val app: BeaconApplication, pri
                 probe = probePlugin(HermesPluginUpdater(client))
                 publish { this }
                 if (restartPending(client) || _state.value.plugin.status in setOf(PluginStatus.Available, PluginStatus.Restart, PluginStatus.Waiting, PluginStatus.RestartFailed,
-                        PluginStatus.DashboardFailed)) pluginStep(client)
+                        PluginStatus.DashboardFailed)) pluginStep(client, forceRestart)
                 // One release is one version: the app installs only once the plugin runs the release's version; the plugin row says why not.
                 if (release != null && !pluginAllowsApp(_state.value.plugin)) { appSteps.clear(); return fail(UpdateFailure.Plugin) }
             }
@@ -511,7 +512,8 @@ class UpdateManager internal constructor(private val app: BeaconApplication, pri
     }
 
     /** Hermes' own updater; whatever it answers lands on the plugin row, and the app goes on only when that row matches the release. Hermes carries on if the phone stops watching. */
-    private suspend fun pluginStep(client: BeaconClient) {
+    /** [forceRestart] only from the owner's Update now tap; the automatic retry of a waiting restart never forces past a scheduled job. */
+    private suspend fun pluginStep(client: BeaconClient, forceRestart: Boolean = false) {
         val target = _state.value.latest?.pluginVersion.orEmpty()
         // Repair and the missing-plugin install post the same forced install: one plugin change at a time, and this one says it must wait.
         if (!PluginChange.begin()) { pluginResult = PluginRow(PluginStatus.Busy, _state.value.plugin.installed, target); publish { this }; return }
@@ -525,7 +527,7 @@ class UpdateManager internal constructor(private val app: BeaconApplication, pri
             publish { this }
             val row = try {
                 runPluginUpdate(HermesPluginUpdater(client, commitFor = { known ?: releases.latestCommit(target).commit }), target, restartOnly = restartOnly,
-                    memo = restartMemo(client), remember = { saveMemo(client, it) }, steps = pluginSteps)
+                    memo = restartMemo(client), remember = { saveMemo(client, it) }, steps = pluginSteps, forceRestart = forceRestart)
             } catch (error: CancellationException) { pluginResult = null; throw error }
             check(prefs.edit().putBoolean(restartKey(client), row.status in RESTART_KEPT).putBoolean(waitKey(client), row.status == PluginStatus.Waiting).commit()) { "Plugin restart state could not be saved" }
             saveDashboardFailed(client, row.status == PluginStatus.DashboardFailed)

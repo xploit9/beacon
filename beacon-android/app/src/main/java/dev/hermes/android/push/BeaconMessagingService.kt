@@ -18,6 +18,7 @@ import dev.hermes.android.data.BeaconClient
 import dev.hermes.android.data.NativePairing
 import dev.hermes.android.data.NativeDeviceRemoval
 import dev.hermes.android.data.DeviceRemovalAuthority
+import dev.hermes.android.data.SignInAdmission
 import dev.hermes.android.data.authorizesPushSource
 import dev.hermes.android.data.nativeErrorCodeText
 import kotlinx.coroutines.*
@@ -93,10 +94,10 @@ internal fun persistPushBindings(prefs:android.content.SharedPreferences,values:
  * the large files kept on this phone for sends (ChatAttachmentStore), as at the owner's own sign-out (BeaconViewModel.logout), and the account's [chats] and
  * received files (REVIEW-JOIN-121 P3-6). Each is launched on its own with [launch], so one that fails or waits never holds back the others.
  */
-internal fun forgetAfterDeviceRemoval(launch: (suspend () -> Unit) -> Unit, chats: suspend () -> Unit = {}, screens: suspend () -> Unit) {
+internal fun forgetAfterDeviceRemoval(removal: DeviceRemovalAuthority, launch: (suspend () -> Unit) -> Unit, chats: suspend () -> Unit = {}, screens: suspend () -> Unit) {
     launch { runCatching { screens() } }
     launch { runCatching { chats() } }
-    launch { runCatching { dev.hermes.android.data.ChatAttachmentStore.clear() } }
+    launch { runCatching { dev.hermes.android.data.ChatAttachmentStore.clear(removal) } }
 }
 class PushManager(private val app: BeaconApplication) {
     private val privatePrefs = app.getSharedPreferences("push-binding", Context.MODE_PRIVATE)
@@ -107,9 +108,10 @@ class PushManager(private val app: BeaconApplication) {
     private fun removedKey(scope: Scope) = "removed:${NativePairing.accountKey(scope).removePrefix("device:")}"
     private val pairingListener = android.content.SharedPreferences.OnSharedPreferenceChangeListener { prefs, key ->
         if (key?.startsWith("device:") == true) {
+            val account = key.removePrefix("device:")
             if (prefs.getString(key, null) != null) {
-                check(privatePrefs.edit().remove("removed:${key.removePrefix("device:")}").commit()) { "Could not save phone notification authorization" }
-            } else {
+                check(privatePrefs.edit().remove("removed:$account").commit()) { "Could not save phone notification authorization" }
+            } else if (!prefs.getBoolean("unlinked:$account", false)) {
                 bindings().map(::bindingScope)
                     .distinctBy(::removedKey).filter { NativePairing.accountKey(it) == key && !privatePrefs.getBoolean(removedKey(it), false) }
                     .forEach(::deviceRemoved)
@@ -128,28 +130,29 @@ class PushManager(private val app: BeaconApplication) {
     private fun save(key: String, value: JSONObject) { check(privatePrefs.edit().putString(key,encoded(key,value)).commit()) }
     private fun read(key: String): JSONObject? = privatePrefs.getString(key, null)?.let { JSONObject(String(app.cipher.decrypt(android.util.Base64.decode(it, android.util.Base64.NO_WRAP), key))) }
     init {
-        NativeDeviceRemoval.onRemoved = ::deviceRemoved
+        NativeDeviceRemoval.onRemoved = { deviceRemoved(it) }
         pairingPrefs.registerOnSharedPreferenceChangeListener(pairingListener)
     }
     private fun deviceRemoved(scope: Scope) {
         val current = app.auth.read(scope.origin).scope()
         if (current.sameAccount(scope)) app.auth.deviceRemovalAuthority(current)?.let(::deviceRemoved)
     }
-    private fun deviceRemoved(removal: DeviceRemovalAuthority) {
+    internal fun deviceRemoved(removal: DeviceRemovalAuthority): Boolean {
         val scope = removal.scope
         val applied = synchronized(lock) {
             // Push already reads AuthStore under this lock; keep that order at the actual target mutation.
             removal.ifCurrent {
-                check(privatePrefs.edit().putBoolean(removedKey(scope), true).commit()) { "Could not stop removed-device notifications" }
                 NativePairing.clearDeviceId(app, scope)
+                check(privatePrefs.edit().putBoolean(removedKey(scope), true).commit()) { "Could not stop removed-device notifications" }
             }
         }
-        if (!applied) return
+        if (!applied) return false
         revokeLocalWhere({ bindingScope(it).sameAccount(scope) || unstampedBindingOfAccount(it, scope) }, removal)
         KeepConnectedService.onUserSignedOut(app, removal)
         // The screen cache's own hook exists only while a ViewModel is alive; the saved screens of a removed phone go either way, and so do the kept files.
-        forgetAfterDeviceRemoval({ step -> cleanup.launch { step() } }, { dev.hermes.android.forgetRemovedAccountData(app, scope, removal) }) { app.cache.deleteIfCurrent(scope.copy(profile = "", session = ""), "screens", removal) }
+        forgetAfterDeviceRemoval(removal, { step -> cleanup.launch { step() } }, { dev.hermes.android.forgetRemovedAccountData(app, scope, removal) }) { app.cache.deleteIfCurrent(scope.copy(profile = "", session = ""), "screens", removal) }
         cleanup.launch { runCatching { deleteUnusedFirebaseToken() }.onFailure { android.util.Log.w("BeaconPush", "Firebase token cleanup could not be confirmed") } }
+        return true
     }
     private suspend fun deleteUnusedFirebaseToken() = registration.withLock { deleteUnusedFirebaseTokenLocked() }
     private suspend fun deleteUnusedFirebaseTokenLocked() {
@@ -179,47 +182,65 @@ class PushManager(private val app: BeaconApplication) {
     }
     fun registeredTarget(scope: Scope): String? = synchronized(lock) { runCatching { read("active:${scope.key}")?.string("target")?.takeIf(String::isNotBlank) }.getOrNull() }
     fun hasUnstampedPush(scope: Scope): Boolean = synchronized(lock) { runCatching { fcmBindings().any { legacyPushOfScope(it, scope) } }.getOrDefault(false) }
-    suspend fun register(client: BeaconClient, rotatedToken: String? = null): String = withTimeout(20000) {
-        registration.withLock { registerCurrent(client,rotatedToken) }
+    suspend fun register(client: BeaconClient, rotatedToken: String? = null): String {
+        val admission = client.capturedSignInAdmission()
+        val link = NativePairing.capture(client.scope)
+        return withTimeout(20000) { registration.withLock { registerCurrent(client, rotatedToken, link, admission) } }
     }
-    private suspend fun registerCurrent(client: BeaconClient, rotatedToken: String?): String {
+    private suspend fun registerCurrent(client: BeaconClient, rotatedToken: String?, startingLink: NativePairing.Link = NativePairing.capture(client.scope),
+        admission: SignInAdmission? = client.capturedSignInAdmission()): String {
         require(app.firebaseConfigured) { "Firebase is not configured in this build. Set the owner Firebase project before enabling background push." }
-        require(app.auth.read(client.auth.origin).authorizesPushSource(client.scope)) { "Sign in to this account to get notifications." }
+        val scope = startingLink.scope
+        fun signedIn() = client.scope == scope && app.auth.withCurrentSignIn(scope.origin, admission) {}
+        require(app.auth.read(scope.origin).authorizesPushSource(scope) && signedIn()) { "Sign in to this account to get notifications." }
+        require(startingLink.isCurrent()) { ADD_PHONE_AGAIN }
         // The plugin takes a push target only from a linked phone, so link first; an automatic link leaves a removed phone alone (null).
-        var deviceId: String = requireNotNull(NativePairing.deviceId(app, client.scope)
-            ?: if (privatePrefs.getBoolean(removedKey(client.scope), false)) null else NativePairing.link(app, client, explicit = false)) { ADD_PHONE_AGAIN }
+        var link = startingLink
+        suspend fun relink() {
+            require(signedIn()) { "The owner signed out while notifications were registering" }
+            link = requireNotNull(NativePairing.linkWithAuthority(app, client, explicit = false, expected = link, admission = admission)) { ADD_PHONE_AGAIN }
+        }
+        if (link.deviceId == null) {
+            require(!privatePrefs.getBoolean(removedKey(scope), false)) { ADD_PHONE_AGAIN }
+            relink()
+        }
         val token = rotatedToken ?: suspendCancellableCoroutine<String> { c -> FirebaseMessaging.getInstance().token.addOnSuccessListener { if (c.isActive) c.resume(it) }.addOnFailureListener { if (c.isActive) c.resumeWithException(it) } }
         require(token.isNotBlank()) { "Firebase did not return a device token" }
         val previous = synchronized(lock) {
-            runCatching { read("active:${client.scope.key}") }.getOrNull()?.takeIf { validOpaque(it.string("source"))&&validOpaque(it.string("target")) }
-                ?:bindings().firstOrNull { bindingScope(it)==client.scope&&validOpaque(it.string("source"))&&validOpaque(it.string("target")) }
+            runCatching { read("active:${scope.key}") }.getOrNull()?.takeIf { validOpaque(it.string("source"))&&validOpaque(it.string("target")) }
+                ?:bindings().firstOrNull { bindingScope(it)==scope&&validOpaque(it.string("source"))&&validOpaque(it.string("target")) }
         }
         val targets = "/api/plugins/beacon/mobile/notifications/targets"
         val body = json("kind" to "fcm", "token" to token, "app_version_code" to BuildConfig.VERSION_CODE, "package_name" to BuildConfig.APPLICATION_ID)
         // Hermes lost this phone if its database was reset; linking again replaces the unknown ID before the one retry.
-        val o = retryOnceAfterRelink({ client.nativeRequest(targets, "POST", body) }) {
-            deviceId = requireNotNull(NativePairing.link(app, client, explicit = false)) { ADD_PHONE_AGAIN }
-        }
+        val o = retryOnceAfterRelink({ client.nativeRequest(targets, "POST", body) }, ::relink)
         val target = o.getString("target_id")
         val source = o.string("source_ref")
         try {
             require(validOpaque(source) && validOpaque(target) && client.auth.backend == "hermes-dashboard") { "Server did not return an authorized push source binding" }
             synchronized(lock) {
-                require(app.auth.read(client.auth.origin).authorizesPushSource(client.scope)) { "The owner signed out while notifications were registering" }
-                require(deviceId == NativePairing.deviceId(app, client.scope)) { "This phone's link changed while notifications were registering" }
-                val sourceKey="source:${source.digest()}";val activeKey="active:${client.scope.key}"
-                // Encrypt both values before touching either binding, then commit them together.
-                val replacedSource=previous?.string("source")?.takeIf { validOpaque(it)&&it!=source }
-                val values=linkedMapOf<String,String?>(
-                    sourceKey to encoded(sourceKey,json("origin" to client.auth.origin,"owner" to client.auth.owner,"native_provider" to client.auth.nativeProvider,"profile" to client.auth.profile,"backend" to client.auth.backend,"target" to target,"source" to source,"device_id" to deviceId.orEmpty())),
-                    activeKey to encoded(activeKey,json("source" to source,"target" to target)))
-                if(replacedSource!=null) values["source:${replacedSource.digest()}"]=null
-                persistPushBindings(privatePrefs,values)
-                check(privatePrefs.edit().remove(removedKey(client.scope)).commit()) { "Could not save phone notification authorization" }
+                var linked = false
+                val signedIn = app.auth.withCurrentSignIn(scope.origin, admission) {
+                    linked = client.scope == scope && link.withLinked {
+                        val sourceKey = "source:${source.digest()}"
+                        val activeKey = "active:${scope.key}"
+                        // Encrypt both values before touching either binding, then commit them together.
+                        val replacedSource = previous?.string("source")?.takeIf { validOpaque(it) && it != source }
+                        val values = linkedMapOf<String, String?>(
+                            sourceKey to encoded(sourceKey, json("origin" to scope.origin, "owner" to scope.owner, "native_provider" to scope.nativeProvider,
+                                "profile" to scope.profile, "backend" to "hermes-dashboard", "target" to target, "source" to source, "device_id" to link.deviceId.orEmpty())),
+                            activeKey to encoded(activeKey, json("source" to source, "target" to target)))
+                        if (replacedSource != null) values["source:${replacedSource.digest()}"] = null
+                        persistPushBindings(privatePrefs, values)
+                    }
+                }
+                require(signedIn) { "The owner signed out while notifications were registering" }
+                require(linked) { "This phone's link changed while notifications were registering" }
             }
         } catch (e: Throwable) {
             // The host upserts a deterministic target for the same token; a failed local refresh must not revoke the prior valid target.
-            val retained=previous?.string("target")==target&&app.auth.read(client.auth.origin).authorizesPushSource(client.scope)
+            val retained = previous?.string("target") == target && app.auth.read(scope.origin).authorizesPushSource(scope) &&
+                registeredTarget(scope) == target
             if(validOpaque(target)&&!retained) withContext(NonCancellable) { withTimeoutOrNull(5000) {
                 runCatching { client.nativeRequest("/api/plugins/beacon/mobile/notifications/targets/$target","DELETE") }
                     .onFailure { android.util.Log.w("BeaconPush","Remote notification target cleanup could not be confirmed") }

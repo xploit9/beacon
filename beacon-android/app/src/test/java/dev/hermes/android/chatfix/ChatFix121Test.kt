@@ -78,7 +78,7 @@ class ChatFix121Test {
     @Test fun oneRuleAsksForTheCardsHermesWaitsOn() {
         val vm = vmSource()
         val look = vm.substring(vm.indexOf("private suspend fun BeaconClient.lookAtTurn("), vm.indexOf("private fun showLostOnOpen("))
-        assertTrue("a look that hears 'waiting' with no card shown asks for the cards", look.contains("it?.second == \"waiting\"") && look.contains("pollPrompts(this, scope)"))
+        assertTrue("a look that hears 'waiting' with no card shown asks for the cards", look.contains("it?.second == \"waiting\"") && look.contains("pollPrompts(this, scope, onSource = true)"))
         assertFalse("rules27c's reset mark is gone", vm.contains("promptsDroppedByReset"))
         assertTrue("a re-subscription after a drop asks only when no card shows (rules27b, kept: the rules27 fixture test needs it)",
             vm.contains("droppedOnce && resumedFrom.isNotBlank() && _chat.value.approval == null && _chat.value.clarification == null"))
@@ -89,7 +89,8 @@ class ChatFix121Test {
         assertFalse("the watch's running branch (never reached: the passive read names no stream) reads no prompts", watch.contains("pollPrompts("))
         // REVIEW-FIXCHAT-121 P1: and a reconcile (the only time frames were missed), whatever card shows.
         assertTrue("a reconcile reads Hermes' cards", vm.contains("if (event.type == \"state_saved\" && sourceScope == scope) launch { pollPrompts(c, scope) }"))
-        assertEquals("the call sites: a look, a re-subscription after a drop, a reconcile, the open's own read, a turn's end, the lost reply's choice", 6,Regex("""\bpollPrompts\(""").findAll(vm).count() - 1)
+        // steer-129 part 5: the open's own read is two (a notice's prompt before the look; otherwise after it, on the chat's own socket or a socket of its own).
+        assertEquals("the call sites: a look, a re-subscription after a drop, a reconcile, the open's own read (two), a turn's end, the lost reply's choice", 8,Regex("""\bpollPrompts\(""").findAll(vm).count() - 1)
     }
 
     /** Follow-up 1, REVIEW-JOINB-121 P3-4: no code throws "This Hermes can't take this attachment" any more (CHAT replaced it with AttachmentRefused); its checks go. */

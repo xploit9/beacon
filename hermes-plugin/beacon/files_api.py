@@ -96,9 +96,15 @@ def build_router(identity, read_body, native):
             raise HTTPException(403, 'This protected file cannot be opened in the phone editor')
         return str(target)
 
-    async def text_read(path):
-        from hermes_cli.web_routers.files import fs_read_text
-        value = await fs_read_text(path)
+    async def text_read(request, path):
+        async def in_plugin_host():
+            try:
+                from hermes_cli.web_routers.files import fs_read_text
+            except ImportError:
+                raise HTTPException(503, 'Hermes file preview is unavailable') from None
+            return await fs_read_text(path, request=request)
+
+        value = await native.dashboard_get(request, '/api/fs/read-text', {'path': path}, fallback=in_plugin_host)
         value['content'] = '' if value.get('binary') else value.get('text', '').removeprefix('\ufeff').replace('\r\n', '\n')
         if value.get('binary'):
             value['edit_blocked_reason'] = 'Download this file to open it in a compatible app.'
@@ -111,7 +117,7 @@ def build_router(identity, read_body, native):
     @router.get('/mobile/files/text')
     async def read_text(request: Request, path: str):
         await asyncio.to_thread(identity, request)
-        return await text_read(managed_path(request, path))
+        return await text_read(request, managed_path(request, path))
 
     @router.post('/mobile/files/text')
     async def write_text(request: Request):
@@ -130,11 +136,11 @@ def build_router(identity, read_body, native):
         if size > 512 * 1024:
             raise HTTPException(400, 'Reopen the file before saving text of up to 512 KiB')
         async with edit_lock:
-            current = await text_read(path)
+            current = await text_read(request, path)
             if current.get('binary') or current.get('truncated') or current.get('content') != expected:
                 raise HTTPException(409, 'The file changed on your computer. Reopen it and review your retained draft.')
             await asyncio.to_thread(save_text, path, content, expected)
-            return dict(await text_read(path), ok=True)
+            return dict(await text_read(request, path), ok=True)
 
     @router.post('/mobile/files/create')
     async def create(request: Request):

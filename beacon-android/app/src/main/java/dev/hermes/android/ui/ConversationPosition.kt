@@ -4,10 +4,13 @@ package dev.hermes.android.ui
 // ToolProgressCard.isDetachedDelegationDispatch.
 // Pure functions only, so they run as plain JVM unit tests.
 
-/** Seed the first measurement, so history never renders at the top before restoration. */
+/** Past any row's height: LazyList clamps an offset that runs past the content to its very end. Kept far from Int's limit, which its scroll-back adds to. */
+internal const val END_OF_LAST_ROW = 100_000_000
+
+/** Seed the first measurement, so history never renders at the top before restoration. With no saved place it opens at the bottom of the last row (P2-11). */
 internal fun initialConversationPosition(ids: List<String>, anchorId: String, index: Int, offset: Int): Pair<Int, Int> {
     if (ids.isEmpty()) return 0 to 0
-    if (anchorId.isBlank() && index == 0 && offset == 0) return Int.MAX_VALUE to 0
+    if (anchorId.isBlank() && index == 0 && offset == 0) return ids.lastIndex to END_OF_LAST_ROW
     return (anchoredIndex(ids, anchorId, index) ?: 0) to offset.coerceAtLeast(0)
 }
 

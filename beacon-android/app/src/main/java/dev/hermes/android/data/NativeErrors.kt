@@ -13,6 +13,12 @@ internal fun nativeSessionNotFound(error: Throwable): Boolean = error is ApiFail
 
 internal fun missingNativeConversation(error: Throwable): Boolean = error is ApiFailure && error.status == 404 || nativeSessionNotFound(error)
 
+/** A chat's read refused because the chat's saved working folder is gone: Hermes' build_policy refusal (4001 invalid_params, field cwd; gateway/session_policy.py). */
+internal fun chatFolderMissing(error: Throwable): Boolean = generateSequence(error) { it.cause }.take(8).any {
+    it is NativeRefusal && it.status == 4001 && it.message == "invalid_params" && it.field == "cwd"
+}
+internal const val CHAT_FOLDER_MISSING_ERROR = "This chat's folder is missing."
+
 /**
  * Hermes refused the Beacon plugin for this profile (its own config does not list it, `canonical_transport.native_policy`). Nothing was done, so the client turns Beacon on by itself
  * and runs the request once more ([BeaconClient]); this reaches a screen only as a [BeaconOffFailure], when that did not work.
@@ -85,6 +91,29 @@ internal fun attachmentStalled(response: JSONObject): Boolean = response.optJSON
 internal class AttachmentStalled(cause: Throwable? = null) : NativeTurnNotSent("Not sent. Your draft is kept.", cause)
 /** A picked file over what this chat's connection sends ([limitBytes]); its row says so, with the limit ([ATTACHMENT_TOO_LARGE_ROW]). */
 internal class AttachmentTooLarge(val limitBytes: Long) : IllegalArgumentException(ATTACHMENT_TOO_LARGE_ROW)
+/** UX-REVIEW2-129 P2-6 (Root msg_4a122c35de3a): the phone itself could not read a picked file (the provider refused, a security failure, the file is gone, no stream). */
+internal const val ATTACHMENT_UNREADABLE_LINE = "Can't open this file on this phone."
+internal class AttachmentUnreadable(cause: Throwable? = null) : IllegalStateException(ATTACHMENT_UNREADABLE_LINE, cause)
+/** The phone's own read of a picked file ([read] holds only the provider call): any failure of it is [AttachmentUnreadable], never Hermes or the connection. */
+internal inline fun <T> phoneRead(read: () -> T): T = try { read() } catch (e: Exception) { throw if (e is kotlinx.coroutines.CancellationException) e else AttachmentUnreadable(e) }
+/** A picked file's display name and size from its provider ("" and null when it names neither); the provider failing while its cursor is read is the phone's failure too. */
+internal fun pickedDetails(query: () -> android.database.Cursor?): Pair<String, Long?> = phoneRead {
+    query()?.use { cursor ->
+        if (!cursor.moveToFirst()) "" to null else {
+            val nameColumn = cursor.getColumnIndex(android.provider.OpenableColumns.DISPLAY_NAME)
+            val sizeColumn = cursor.getColumnIndex(android.provider.OpenableColumns.SIZE)
+            (if (nameColumn >= 0) cursor.getString(nameColumn).orEmpty() else "") to
+                sizeColumn.takeIf { it >= 0 && !cursor.isNull(it) }?.let(cursor::getLong)?.takeIf { it >= 0 }
+        }
+    }
+} ?: ("" to null)
+/** The picked file's stream, or [AttachmentUnreadable] when the phone can't open it. */
+internal inline fun pickedStream(open: () -> java.io.InputStream?): java.io.InputStream {
+    val input = phoneRead(open) ?: throw AttachmentUnreadable()
+    return object : java.io.FilterInputStream(input) {
+        override fun close() = phoneRead { super.close() }
+    }
+}
 /** A size limit as the lines state it: whole MB, never 0. */
 internal fun megabytes(bytes: Long): String = (bytes / 1_000_000).coerceAtLeast(1).toString()
 
@@ -199,7 +228,9 @@ internal fun retryCanHelp(line: String, nowMs: Long = System.currentTimeMillis()
  */
 internal fun localizedTurnLine(line: String, translate: (String) -> String, clock: (Long) -> String, english: Boolean, nowMs: Long = System.currentTimeMillis()): String {
     val turn = TurnLine.decode(line)
-    val head = if (english && turn.hermes.isNotBlank()) turn.hermes else translate(turn.phone)
+    // The line a running tool gives ("Using Terminal") reads in the app's language; the tool keeps its own name.
+    val tool = turn.phone.removePrefix("Using ").takeIf { it != turn.phone && it.isNotBlank() }
+    val head = if (english && turn.hermes.isNotBlank()) turn.hermes else tool?.let { translate("Using {0}").replace("{0}", translate(it)) } ?: translate(turn.phone)
     val limit = turn.phone == LIMIT_REACHED_ERROR || english && turn.hermes.isNotBlank()
     if (!limit || turn.resetsAtMs <= nowMs || english && turn.hermes.contains("reset", ignoreCase = true)) return head
     return head + " " + translate(LIMIT_RESETS).replace("{0}", clock(turn.resetsAtMs))
@@ -227,8 +258,13 @@ internal fun apiFailureText(status: Int, detail: String): String {
 internal const val DRAFT_STORE_FULL_ERROR = "Phone storage for drafts is full. Send or clear a draft."
 /** A save failed because the phone's store is full (REVIEW-FIXCHAT-121 R2 #9): its catch says so, since "try again" would fail the same way. */
 internal fun draftStoreFull(error: Throwable) = appErrorText(error) == DRAFT_STORE_FULL_ERROR
+/** Edit / Try again could not prove where Hermes would end the chat, so nothing was rewound (REVIEW-5LANES-129 finding 6); trying again would decline again. */
+internal const val REPLACE_DECLINED_ERROR = "Can't replace this one. Use Edit and branch."
 
 private val publicErrorText = setOf(
+    REPLACE_DECLINED_ERROR,
+    // Edit / Try again found a stale target or revision: Hermes' history is untouched (NativeOperations' "/api/session/undo").
+    "The chat changed. Try again.",
     ATTACHMENT_TOO_LARGE_ROW,
     DRAFT_STORE_FULL_ERROR,
     "This chat changed. Refresh and try again.",
@@ -278,6 +314,7 @@ internal fun appErrorText(error: Throwable): String = if (nativeGatewayBusy(erro
     is DeviceRemovedFailure -> "This phone was removed on Hermes. Sign in again in Settings › Connection."
     is PairingFailure -> safeLocalErrorText(error.message.orEmpty())
     is NativeThreadUnsupported -> THREAD_UNSUPPORTED_ERROR
+    is AttachmentUnreadable -> ATTACHMENT_UNREADABLE_LINE
     is java.io.IOException -> APP_CONNECTION_ERROR
     // The call service already wrote this line for the owner, in their language.
     is dev.hermes.android.voice.CallStartRefused -> error.message.orEmpty()

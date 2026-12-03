@@ -21,6 +21,7 @@ INSTANT = 1.0
 import yaml
 
 from test_gateway_tools import Mobile, _hermes_agent_source
+from mcp_fixtures import mcp_source, native_mcp
 
 ROOT = Path(__file__).resolve().parents[1]
 spec = importlib.util.spec_from_file_location('beacon_mcp_cache_test', ROOT / 'gateway_tools.py')
@@ -52,11 +53,11 @@ class Connections:
         self.tools = {}
 
     async def connect(self, name, config):
-        from tools import mcp_tool as core
-        from tools import mcp_tool_discovery as discovery
-        from tools import mcp_tool_registration as registration
-        from tools.mcp_tool_common import _resolve_tool_timeout
-        from tools.mcp_tool_scope import _server_key
+        core = native_mcp('client')
+        discovery = native_mcp('discovery')
+        registration = native_mcp('registration')
+        _resolve_tool_timeout = native_mcp('common')._resolve_tool_timeout
+        _server_key = native_mcp('scope')._server_key
         self.log.append(name)
         waited = 0.0
         while not self.release.is_set() and waited < self.delay:
@@ -93,12 +94,14 @@ def hermes(shared_home, tmp_path, monkeypatch):
     monkeypatch.syspath_prepend(str(source))
     monkeypatch.setenv('HERMES_HOME', str(shared_home))
     shutil.rmtree(shared_home / 'cache', ignore_errors=True)
-    from tools import mcp_tool as core
-    from tools import mcp_tool_discovery as discovery
+    core = native_mcp('client')
+    discovery = native_mcp('discovery')
     from tools.registry import registry
     # The dashboard has all of these imported long before a call; the first import in a process is not what is being timed.
-    import agent.redact, hermes_cli.config, tools.mcp_schema_cache, tools.mcp_tool_common, tools.mcp_tool_config  # noqa: E401,F401
-    import tools.mcp_tool_handlers, tools.mcp_tool_registration, tools.mcp_tool_scope  # noqa: E401,F401
+    import agent.redact, hermes_cli.config  # noqa: E401,F401
+    for component in ('schema_cache', 'common', 'config', 'handlers', 'registration', 'scope'):
+        native_mcp(component)
+    assert core._ensure_mcp_sdk(), 'The native MCP SDK must be available before timing a fake connector'
     g.safe('warm', 10)
     for module in (g.MCP_REGISTERED, g.MCP_CACHE_FILES):
         module.clear()
@@ -106,6 +109,7 @@ def hermes(shared_home, tmp_path, monkeypatch):
     g.MCP_SCANNING.clear()
     g.CATALOG_CACHE.clear()
     g.CATALOG_SETTLED.clear()
+    monkeypatch.setattr(g.NativeMcp, '_seen', threading.local())
     monkeypatch.setattr(core, '_MCP_DISCOVERY_LOCK_PATH', None)
     monkeypatch.setattr(g, 'native_catalog', lambda: [])
     saved = {name: (dict(value) if isinstance(value, dict) else set(value)) for name in LEDGERS
@@ -118,9 +122,10 @@ def hermes(shared_home, tmp_path, monkeypatch):
     environment.write_config = lambda servers=None: (shared_home / 'config.yaml').write_text(
         yaml.safe_dump({'mcp_servers': environment.servers if servers is None else servers}), encoding='utf-8')
     environment.write_config()
-    from tools.mcp_schema_cache import config_fingerprint, write_cache_entry
-    environment.cache = lambda name, tools=None, config=None, **extra: write_cache_entry(
-        name, config_fingerprint(config or environment.servers[name]), tools=tool_entries(name) if tools is None else tools, **extra)
+    cache = native_mcp('schema_cache')
+    environment.cache = lambda name, tools=None, config=None, **extra: cache.write_cache_entry(
+        name, cache.config_fingerprint(config or environment.servers[name]),
+        tools=tool_entries(name) if tools is None else tools, **extra)
     for name in environment.servers:
         environment.cache(name)
         connections.tools[name] = tool_entries(name)
@@ -184,8 +189,24 @@ def tool_named(api, profile, name):
 
 # --- the cache makes a cold process complete and instant ---------------------------------------------------------
 
+def test_the_cached_catalogue_uses_the_native_mcp_package_layout(hermes):
+    rows = g.NativeMcp().catalog(discover=False)
+    assert len(rows) == SERVERS * TOOLS_PER_SERVER
+    assert {row['_server'] for row in rows} == set(hermes.servers)
+    assert hermes.connections.log == []
+
+
+def test_a_missing_mcp_import_leaves_other_call_tools_available(monkeypatch, caplog):
+    row = {'name': 'synthetic_native'}
+    monkeypatch.setattr(g, 'native_catalog', lambda: [row])
+    monkeypatch.setitem(sys.modules, 'tools.mcp', None)
+    monkeypatch.setitem(sys.modules, 'tools.mcp_tool_config', None)
+    assert g.NativeMcp().catalog(discover=False) == [row]
+    assert 'Beacon could not load the Hermes MCP catalogue' in caplog.text
+
+
 def test_a_cold_process_lists_every_cached_tool_at_once_and_starts_nothing(gateway, hermes):
-    from tools import mcp_tool as core
+    core = native_mcp('client')
     assert not core._servers and not core._lazy_server_configs, 'a cold process: nothing registered yet'
 
     begin = time.perf_counter()
@@ -210,7 +231,7 @@ def test_a_cold_process_gives_the_call_its_overview_without_a_scan(gateway, herm
 
 
 def test_invoking_a_cached_tool_connects_only_its_own_server(gateway, hermes):
-    from tools import mcp_tool as core
+    core = native_mcp('client')
     gateway.discover(gateway.profile, 'search')
     tool = tool_named(gateway, gateway.profile, 'search_server3_1')
     assert tool['read_only'] and tool['_server'] == 'server3'
@@ -236,6 +257,7 @@ def test_a_server_with_no_cached_list_is_scanned_in_the_background_and_named_mea
     elapsed = time.perf_counter() - begin
 
     assert elapsed < g.FIRST_SCAN_WAIT + 0.5, 'it waits for the one scan no longer than a moment'
+    assert not hermes.connections.release.is_set(), 'the catalogue returned with its connector still held'
     assert answer['still_starting'] == ['newcomer'], 'only the server being scanned is named'
     assert answer['total_matches'] == SERVERS * (TOOLS_PER_SERVER // 2), 'the cached servers are all there meanwhile'
     assert wait_for(lambda: hermes.connections.log), 'the scan started'
@@ -246,7 +268,8 @@ def test_a_server_with_no_cached_list_is_scanned_in_the_background_and_named_mea
     found = gateway.discover(gateway.profile, 'search newcomer')
     assert 'still_starting' not in found and 'newcomer' in found['sources']
     assert hermes.connections.log == ['newcomer']
-    from tools.mcp_schema_cache import get_cached_entry, config_fingerprint
+    get_cached_entry = native_mcp('schema_cache').get_cached_entry
+    config_fingerprint = native_mcp('schema_cache').config_fingerprint
     assert get_cached_entry('newcomer', config_fingerprint(hermes.servers['newcomer'])), 'Hermes wrote the new list for next time'
 
 
@@ -306,8 +329,8 @@ def test_only_servers_that_need_a_live_scan_are_named_as_starting(tmp_path):
 # --- freshness without polling ----------------------------------------------------------------------------------
 
 def test_a_changed_config_is_not_served_from_the_old_cache_entry(gateway, hermes):
-    from tools import mcp_tool as core
-    from tools.mcp_tool_scope import _resolve_server_key
+    core = native_mcp('client')
+    _resolve_server_key = native_mcp('scope')._resolve_server_key
     native = g.NativeMcp()
     assert native.pending_servers() == []
     assert any(row['_server'] == 'server2' for row in native.catalog(discover=False))
@@ -401,9 +424,10 @@ def test_only_a_list_the_backend_itself_built_complete_is_stored_as_settled(gate
 def test_a_profile_served_through_a_home_override_keeps_its_cached_servers_through_a_live_scan(hermes, tmp_path):
     """Hermes drops a routed profile's lazily registered tools when a scoped discovery runs; the next look puts them back."""
     from hermes_constants import reset_hermes_home_override, set_hermes_home_override
-    from tools import mcp_tool as core
-    from tools.mcp_schema_cache import config_fingerprint, write_cache_entry
-    from tools.mcp_tool_config import _load_mcp_config
+    core = native_mcp('client')
+    config_fingerprint = native_mcp('schema_cache').config_fingerprint
+    write_cache_entry = native_mcp('schema_cache').write_cache_entry
+    _load_mcp_config = native_mcp('config')._load_mcp_config
     routed = tmp_path / 'routed-profile'
     routed.mkdir()
     servers = {name: server_config(name) for name in ('alpha', 'bravo', 'fresh')}
@@ -437,7 +461,7 @@ def test_an_entry_past_its_ttl_is_still_listed_at_once_and_refreshed_in_the_back
     data['server4']['written_at'] = time.time() - 3600  # an hour old with a one second ttl
     path.write_text(json.dumps(data), encoding='utf-8')
     refreshed = []
-    from tools import mcp_tool_discovery as discovery
+    discovery = native_mcp('discovery')
     monkeypatch.setattr(discovery, '_ensure_lazy_server_connected', lambda name: refreshed.append(name) or True)
 
     begin = time.perf_counter()
@@ -460,7 +484,7 @@ def test_an_entry_with_ttl_zero_is_listed_without_ever_being_refreshed(gateway, 
     data['server4']['written_at'] = time.time() - 3600
     path.write_text(json.dumps(data), encoding='utf-8')
     refreshed = []
-    from tools import mcp_tool_discovery as discovery
+    discovery = native_mcp('discovery')
     monkeypatch.setattr(discovery, '_ensure_lazy_server_connected', lambda name: refreshed.append(name) or True)
 
     answer = gateway.discover(gateway.profile, 'search server4')
@@ -505,7 +529,7 @@ def test_cached_tools_are_classified_exactly_as_live_ones(gateway, hermes):
     # The live twin connects through Hermes' own discovery and writes its list through to the cache; the lazy twin never connects.
     for trust in ('full', 'untrusted'):
         hermes.connections.release.set()
-        from tools.mcp_tool_discovery import discover_mcp_tools
+        discover_mcp_tools = native_mcp('discovery').discover_mcp_tools
         discover_mcp_tools(allowed_mcp_names=[f'live{trust}'])
     assert native.pending_servers() == []
     rows = native.catalog(discover=False)
@@ -556,10 +580,10 @@ def test_a_cached_tool_is_a_write_to_approve_unless_it_and_its_name_say_it_reads
 # --- never fewer tools than before ----------------------------------------------------------------------------------
 
 def test_without_hermes_schema_cache_functions_discovery_is_live_as_it_was(gateway, hermes, monkeypatch):
-    import tools.mcp_schema_cache as cache
+    cache = native_mcp('schema_cache')
     monkeypatch.delattr(cache, '_cache_path')
     discovered = []
-    from tools import mcp_tool_discovery as discovery
+    discovery = native_mcp('discovery')
     monkeypatch.setattr(discovery, 'discover_mcp_tools', lambda *args, **kwargs: discovered.append((args, kwargs)) or [])
     native = g.NativeMcp()
 
@@ -575,7 +599,7 @@ def test_without_hermes_schema_cache_functions_discovery_is_live_as_it_was(gatew
 def test_a_broken_cache_never_crashes_and_leaves_servers_to_the_live_scan(gateway, hermes, monkeypatch, breakage):
     path = hermes.home / 'cache' / 'mcp_schema_cache.json'
     if breakage == 'registration':
-        from tools import mcp_tool_registration as registration
+        registration = native_mcp('registration')
         real = registration._register_from_cache_sync
 
         def flaky(name, config, entry):
@@ -615,8 +639,8 @@ def test_discovery_cannot_unregister_servers_listed_from_the_cache(gateway, herm
 
 # --- the Hermes names this depends on, read from Hermes' source ---------------------------------------------------
 
-def parsed(source, relative):
-    return ast.parse((source / relative).read_text(encoding='utf-8-sig'))
+def parsed(source, component):
+    return ast.parse(mcp_source(source, component).read_text(encoding='utf-8-sig'))
 
 
 def functions(tree):
@@ -626,8 +650,8 @@ def functions(tree):
 def schema_cache_contract(source):
     """Every way this Hermes' schema cache and lazy registration differ from what gateway_tools reads; empty when they match."""
     problems = []
-    cache = functions(parsed(source, 'tools/mcp_schema_cache.py'))
-    text = (source / 'tools/mcp_schema_cache.py').read_text(encoding='utf-8-sig')
+    cache = functions(parsed(source, 'schema_cache'))
+    text = mcp_source(source, 'schema_cache').read_text(encoding='utf-8-sig')
     for name in ('_cache_path', 'config_fingerprint', 'write_cache_entry'):
         if name not in cache: problems.append(f'mcp_schema_cache.{name} is missing')
     if '_CACHE_FILENAME = "mcp_schema_cache.json"' not in text and "_CACHE_FILENAME = 'mcp_schema_cache.json'" not in text:
@@ -640,7 +664,7 @@ def schema_cache_contract(source):
     writer = ast.unparse(cache['write_cache_entry']) if 'write_cache_entry' in cache else ''
     for field in ("'fingerprint'", "'tools'", "'utility_tools'", "'ttl_ms'", "'written_at'"):
         if field not in writer: problems.append(f'a cache entry no longer has {field}')
-    registration = functions(parsed(source, 'tools/mcp_tool_registration.py'))
+    registration = functions(parsed(source, 'registration'))
     if '_register_from_cache_sync' not in registration:
         problems.append('mcp_tool_registration._register_from_cache_sync is missing')
     else:
@@ -650,7 +674,7 @@ def schema_cache_contract(source):
         for ledger in ('_lazy_server_configs', '_lazy_server_fingerprints', '_lazy_server_tool_names'):
             if ledger not in body: problems.append(f'_register_from_cache_sync no longer fills {ledger}')
         if '_record_tool_trust_metadata' not in body: problems.append('a cached registration no longer records the same trust metadata')
-    discovery = functions(parsed(source, 'tools/mcp_tool_discovery.py'))
+    discovery = functions(parsed(source, 'discovery'))
     for name, params in (('_forget_lazy_server', ['key']), ('_ensure_lazy_server_connected', ['server_name'])):
         if name not in discovery: problems.append(f'mcp_tool_discovery.{name} is missing')
         elif [a.arg for a in discovery[name].args.args] != params: problems.append(f'{name}({", ".join(params)}) changed')
@@ -669,10 +693,10 @@ def test_hermes_still_has_the_schema_cache_and_lazy_registration_the_tool_list_r
 
 def test_the_contract_check_names_what_a_later_hermes_changes(tmp_path):
     source = _hermes_agent_source()
-    for relative in ('tools/mcp_schema_cache.py', 'tools/mcp_tool_registration.py', 'tools/mcp_tool_discovery.py'):
-        target = tmp_path / relative
+    for component in ('schema_cache', 'registration', 'discovery'):
+        target = mcp_source(tmp_path, component)
         target.parent.mkdir(parents=True, exist_ok=True)
-        target.write_text((source / relative).read_text(encoding='utf-8-sig'), encoding='utf-8')
+        target.write_text(mcp_source(source, component).read_text(encoding='utf-8-sig'), encoding='utf-8')
     assert schema_cache_contract(tmp_path) == []
     cache = tmp_path / 'tools/mcp_schema_cache.py'
     cache.write_text(cache.read_text(encoding='utf-8').replace('def config_fingerprint(', 'def config_fingerprint_renamed('), encoding='utf-8')
@@ -687,7 +711,8 @@ def test_the_contract_check_names_what_a_later_hermes_changes(tmp_path):
 @pytest.fixture
 def loop_readiness_env(hermes, monkeypatch):
     """Real native loop startup with only run_forever entry held; all created threads are owned here."""
-    from tools import mcp_tool as core, mcp_tool_loop as plumbing
+    core = native_mcp('client')
+    plumbing = native_mcp('loop')
     import model_tools
     import contextvars
     from concurrent.futures import ThreadPoolExecutor
@@ -1089,7 +1114,10 @@ import importlib.util,json,sys,threading,time
 from pathlib import Path
 spec=importlib.util.spec_from_file_location('isolated_startup_gateway',sys.argv[1])
 g=importlib.util.module_from_spec(spec);spec.loader.exec_module(g)
-from tools import mcp_tool as core,mcp_tool_loop as plumbing
+sys.path.insert(0, str(Path(sys.argv[1]).parent / 'tests'))
+from mcp_fixtures import native_mcp
+core = native_mcp('client')
+plumbing = native_mcp('loop')
 from fastapi import HTTPException
 entered,held,release=(threading.Event() for _ in range(3))
 original=plumbing._ensure_mcp_loop
@@ -1131,7 +1159,8 @@ print(json.dumps({'status':status,'held_at_shutdown':not release.is_set(),'elaps
     reader.start()
     exited = False
     try:
-        marker = json.loads(output.get(timeout=8))
+        # Give the cold subprocess time to import the SDK. The exit deadline starts after the marker.
+        marker = json.loads(output.get(timeout=30))
         assert marker['status'] == 503 and marker['held_at_shutdown'] is (mode == 'blocked-exit')
         try:
             process.wait(timeout=1)

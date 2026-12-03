@@ -69,6 +69,14 @@ class ChatSmoothnessUiTest {
         assertTrue("and reads it in the canvas", "val pulse = phase.value" in signal)
     }
 
+    @Test fun resizingTheTranscriptDoesNotAllocateASoftwareBitmapTheSizeOfTheViewport() {
+        val theme = source("ui/NativeTheme.kt")
+        val backdrop = theme.substringAfter("fun Modifier.chatBeaconBackground()").substringBefore("/** Small Arabic text")
+        assertTrue("Inspect the transcript's draw cache", "drawWithCache" in backdrop)
+        assertFalse("IME and drawer resizing must not allocate an ARGB viewport bitmap on the draw thread",
+            Regex("""Bitmap\.createBitmap\(\s*width\s*,\s*height\s*,""").containsMatchIn(backdrop))
+    }
+
     @Test fun theDrawerWorksOutItsRowsOncePerInput() {
         val chat = source("ui/ChatScreen.kt")
         for (name in listOf("loaded", "matches", "rows")) assertTrue("$name is remembered", Regex("val $name = remember\\(").containsMatchIn(chat))

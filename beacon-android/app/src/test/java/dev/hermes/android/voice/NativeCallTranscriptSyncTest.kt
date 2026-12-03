@@ -7,6 +7,36 @@ import org.junit.Test
 import java.util.Collections
 
 class NativeCallTranscriptSyncTest {
+    @Test(timeout=9000) fun anOfflineNetworkSampleRetainsItsIdUntilTheLinkReturns() = runBlocking {
+        val worker = CoroutineScope(SupervisorJob()+Dispatchers.IO)
+        val attempts = java.util.concurrent.CopyOnWriteArrayList<String>()
+        val delivered = java.util.concurrent.CopyOnWriteArrayList<Int>()
+        val saved = CompletableDeferred<Unit>()
+        val sync = NativeCallTranscriptSync({ path, _, body ->
+            if (path.endsWith("/events")) {
+                val event = body!!.getJSONArray("events").getJSONObject(0)
+                val change = event.getInt("changes")
+                if (change == 1) {
+                    attempts += event.getString("event_id")
+                    if (attempts.size <= 2) throw java.io.IOException("Synthetic offline interval")
+                }
+                delivered += change
+                if (change == 1) saved.complete(Unit)
+            }
+            JSONObject().put("stored",true).put("closed",true)
+        }, "network-recovery", worker, {})
+        try {
+            for (change in 0..2) {
+                sync.event(networkStage(CallNetworkSample(change.toLong(),change,CallNetworkState(wifi=change!=1)))
+                    .put("at_ms",change))
+            }
+            assertNotNull("The offline transition must arrive after recovery", withTimeoutOrNull(6000) { saved.await() })
+            assertTrue(sync.finish())
+            assertEquals(listOf(0,1,2), delivered.toList())
+            assertEquals(1, attempts.distinct().size)
+        } finally { worker.cancel() }
+    }
+
     @Test(timeout = 23000) fun speechDiagnosticDrainSharesTheTextBudgetWithoutMarkingSavedWordsIncomplete() = runBlocking {
         val entered = CompletableDeferred<Unit>(); val savedCaption = CompletableDeferred<Unit>()
         val attempts = java.util.concurrent.atomic.AtomicInteger(); var terminal: JSONObject? = null

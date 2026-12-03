@@ -61,8 +61,15 @@ class NativeGatewayProtocolTest {
         var catalog: JSONObject? = null
         /** A shared gateway's resume: one id for the chat (gateway/session_controls.py), as a canonical binding requires. */
         var canonicalResume = false
-        /** A JSON-RPC error (code, message) Hermes answers a method with instead of a result. */
-        val rpcErrors = mutableMapOf<String, Pair<Int, String>>()
+        /** The stored chat each resume binds; another value binds a different chat on its own socket (two models in one process). */
+        var resumeStoredId = "stored-a"
+        /**
+         * A JSON-RPC error (code, message) Hermes answers a method with instead of a result. A canonical socket's ping is one: AuthorityConnection.ping
+         * (gateway/session_controls.py:540-544) refuses any non-empty params, and every app request carries the profile, so the probe is answered 4001.
+         */
+        val rpcErrors = mutableMapOf("ping" to (4001 to "invalid_params"))
+        /** Methods Hermes never answers (a socket gone half-open: frames leave, nothing comes back). */
+        val silentMethods = mutableSetOf<String>()
         val opened = CompletableDeferred<Unit>()
         var legacyPhotoHistory = false
         var historyProfile = "work"
@@ -89,6 +96,7 @@ class NativeGatewayProtocolTest {
                 override fun send(text: String): Boolean {
                     val call = JSONObject(text); sent.add(call)
                     if (!call.has("method")) return true
+                    if (call.getString("method") in silentMethods) return true
                     rpcErrors[call.getString("method")]?.let { (code, message) ->
                         listener.onMessage(this, json("jsonrpc" to "2.0", "id" to call.getString("id"), "error" to json("code" to code, "message" to message)).toString()); return true
                     }
@@ -97,7 +105,7 @@ class NativeGatewayProtocolTest {
                     }
                     if (silentPrompt && call.getString("method") == "prompt.submit") return true
                     val result = when(call.getString("method")) {
-                        "session.create", "session.resume" -> json("session_id" to "runtime-a", (if (unpersisted) "stored_session_id" else "session_key") to "stored-a", "message_count" to historyMessages.length(), "info" to json("model" to model, "provider" to "fixture", "reasoning_effort" to reasoning).apply { if (resumeYoloPresent) put("yolo", sessionBypass) },
+                        "session.create", "session.resume" -> json("session_id" to "runtime-a", (if (unpersisted) "stored_session_id" else "session_key") to resumeStoredId, "message_count" to historyMessages.length(), "info" to json("model" to model, "provider" to "fixture", "reasoning_effort" to reasoning).apply { if (resumeYoloPresent) put("yolo", sessionBypass) },
                             "messages" to JSONArray((0 until historyMessages.length()).map { index -> historyMessages.getJSONObject(index).let { row ->
                                 json("role" to row.string("role"), "text" to displayText(row, call.getJSONObject("params").optBoolean("inline_images", true)), "row_id" to row.opt("id")).apply { if (row.has("display_kind")) put("display_kind", row.opt("display_kind")) }
                             } })).apply { if (resumeWorking) put("running", true).put("status", "working").put("inflight", json("user" to "Existing turn")) }
@@ -124,7 +132,7 @@ class NativeGatewayProtocolTest {
                         "session.archive" -> { savedArchived = call.getJSONObject("params").getBoolean("archived"); json("session_key" to call.getJSONObject("params").string("session_id"), "archived" to savedArchived) }
                         else -> JSONObject()
                     }
-                    if (canonicalResume && call.getString("method") == "session.resume") result.put("session_id", "stored-a").put("stored_session_id", "stored-a")
+                    if (canonicalResume && call.getString("method") == "session.resume") result.put("session_id", resumeStoredId).put("stored_session_id", resumeStoredId)
                     listener.onMessage(this, json("jsonrpc" to "2.0", "id" to call.getString("id"), "result" to result).toString())
                     return true
                 }
@@ -736,6 +744,139 @@ class NativeGatewayProtocolTest {
         } finally { NativeGateway.secureAwaiting = null; gateway.close(); c.closeNative() }
     }
 
+    /**
+     * steer-129 part 5: the app's own socket stays open between requests, and nothing reads its events on the chat path. A long reply fills its
+     * queue (at 257 that dropped the socket), and a question Hermes also sends it then has no room. The socket stays, bound; a request on it
+     * answers there; and a reader that starts later shows the question once (from Hermes' replay) and answers it once, on the same socket.
+     */
+    @Test(timeout = 10000) fun theAppsOwnSocketWithNoReaderOutlivesAFullEventQueue() = runBlocking<Unit> {
+        val wire = Wire(); val c = client(wire); val gateway = NativeGateway(c, wire)
+        try {
+            val binding = gateway.session("stored-a")
+            repeat(300) { wire.event(binding.runtimeSessionId, it + 2) }
+            val question = json("session_id" to binding.runtimeSessionId, "site" to "example.test")
+            wire.secureRequest("flood-1", "vault.code", question)
+            assertEquals("medium", gateway.rpc("config.get", json("key" to "reasoning")).string("value"))
+            assertTrue("still bound", gateway.hasLiveBinding("stored-a"))
+            assertEquals("on the same socket", 1, wire.requests.size)
+            wire.openRequests = JSONArray().put(json("id" to "flood-1", "method" to "vault.code", "params" to question))
+            val seen = kotlinx.coroutines.channels.Channel<JSONObject>(kotlinx.coroutines.channels.Channel.UNLIMITED)
+            val questions = kotlinx.coroutines.channels.Channel<JSONObject>(kotlinx.coroutines.channels.Channel.UNLIMITED)
+            val collector = launch { gateway.events { if (it.optString("method") == "vault.code") questions.send(it) else seen.send(it) } }
+            try {
+                val shown = withTimeout(3000) { questions.receive() }.getJSONObject("params")
+                assertTrue(gateway.answerServerRequest("vault.code", "flood-1", binding.runtimeSessionId, json("value" to "123456", "secure_connection" to shown.getString("secure_connection"))).optBoolean("ok"))
+                // Past the queue (2..257 kept, the rest dropped): the next live event, or the gap Hermes' replay fills, has been read.
+                wire.event(binding.runtimeSessionId, 258)
+                withTimeout(3000) { while (true) { val f = seen.receive(); if (f.optString("method") == "reconciliation.required" || f.optJSONObject("params")?.optLong("seq") == 258L) break } }
+                assertTrue("shown once", questions.tryReceive().isFailure)
+                assertEquals("answered once", 1, wire.sent.count { !it.has("method") && it.optString("id") == "flood-1" && it.has("result") })
+                assertEquals("still on the same socket", 1, wire.requests.size)
+            } finally { collector.cancelAndJoin() }
+        } finally { gateway.close(); c.closeNative() }
+    }
+
+    /** steer-129 part 6: the app's socket kept through a short stay in the background answers Hermes' ping once, before its next request, and stays. */
+    @Test(timeout = 10000) fun aSocketKeptThroughTheBackgroundIsCheckedOnceAndKept() = runBlocking<Unit> {
+        val wire = Wire(); val c = client(wire); val gateway = NativeGateway(c, wire)
+        try {
+            gateway.session("stored-a")
+            gateway.markKept()
+            repeat(2) { assertEquals("medium", gateway.rpc("config.get", json("key" to "reasoning")).string("value")) }
+            assertEquals("checked once, first", listOf("ping", "config.get", "config.get"), wire.sent.mapNotNull { it.optString("method").ifBlank { null } }.dropWhile { it != "ping" })
+            assertEquals("on the same socket", 1, wire.requests.size)
+            assertTrue("still bound", gateway.hasLiveBinding("stored-a"))
+        } finally { gateway.close(); c.closeNative() }
+    }
+
+    /**
+     * REVIEW-DELTA7-129 SHOULD 2: a canonical kept-socket probe is answered with 4001 invalid_params, and that refusal is proof of life: the request
+     * goes on the same socket. If the catch ever stops treating a refusal as an answer, this socket is ended and the request opens a new one.
+     */
+    @Test(timeout = 10000) fun aKeptSocketAnsweredOnlyWithARefusalStillCarriesTheRequest() = runBlocking<Unit> {
+        val wire = Wire(); val c = client(wire); val gateway = NativeGateway(c, wire)
+        try {
+            gateway.session("stored-a")
+            gateway.markKept()
+            assertEquals("medium", gateway.rpc("config.get", json("key" to "reasoning")).string("value"))
+            assertEquals("the refusal was the answer: one socket", 1, wire.requests.size)
+            assertEquals("checked once, first", listOf("ping", "config.get"), wire.sent.mapNotNull { it.optString("method").ifBlank { null } }.dropWhile { it != "ping" })
+            assertTrue("still bound", gateway.hasLiveBinding("stored-a"))
+        } finally { gateway.close(); c.closeNative() }
+    }
+
+    /**
+     * REVIEW-DELTA7-129 SHOULD 3, scenario B, and REVIEW-DELTA8-129 S1: two models live in one process (the activity's and the assist overlay's). The activity
+     * keeps A through its grace while the overlay shows B in front: each socket follows only its own model's chat, so neither makes the other look off screen.
+     * There is no process-wide chat on screen any more (BusyTurnSendUiTest.anotherModelsChatInFrontLeavesThisModelsGraceAlone is the device case).
+     */
+    @Test(timeout = 15000) fun aKeptChatBelongsToTheModelWhoseClientKeptIt() = runBlocking<Unit> {
+        val a = client(Wire())
+        val b = client(Wire().apply { resumeStoredId = "assistant-chat" })
+        try {
+            a.nativeSession("stored-a")
+            b.nativeSession("assistant-chat")
+            a.nativeKeptChat(a.scope.session("stored-a"))
+            b.nativeKeptChat(b.scope.session("assistant-chat"))
+            assertFalse("the activity's kept chat is still its own", a.nativeOffScreen())
+            assertFalse("the overlay's chat in front is its own", b.nativeOffScreen())
+            a.nativeKeptChat(null)
+            assertTrue("a model that shows and keeps nothing lets its socket go", a.nativeOffScreen())
+            assertFalse("the overlay's is untouched", b.nativeOffScreen())
+        } finally { a.closeNative(); b.closeNative() }
+    }
+
+    /** steer-129 part 6: a kept socket that no longer answers (a frozen app, a changed network) is ended; the next request goes on a new one. */
+    @Test(timeout = 15000) fun aKeptSocketThatNoLongerAnswersIsReplacedBeforeTheNextRequest() = runBlocking<Unit> {
+        val wire = Wire().apply { silentMethods += "ping" }; val c = client(wire); val gateway = NativeGateway(c, wire)
+        try {
+            gateway.session("stored-a")
+            gateway.markKept()
+            assertEquals("medium", gateway.rpc("config.get", json("key" to "reasoning")).string("value"))
+            assertEquals("a new socket", 2, wire.requests.size)
+            assertFalse("the binding went with its socket", gateway.hasLiveBinding("stored-a"))
+        } finally { gateway.close(); c.closeNative() }
+    }
+
+    /** steer-129 part 6: a turn on a kept socket that no longer answers is refused before anything is sent: never in doubt. */
+    @Test(timeout = 15000) fun aTurnOnAKeptSocketThatNoLongerAnswersIsNeverSent() = runBlocking<Unit> {
+        val wire = Wire().apply { silentMethods += "ping" }; val c = client(wire); val gateway = NativeGateway(c, wire)
+        try {
+            val binding = gateway.session("stored-a")
+            val lease = gateway.turnLease("stored-a")
+            gateway.markKept()
+            val error = runCatching { gateway.turnRpc(lease, "prompt.submit", json("session_id" to binding.runtimeSessionId, "text" to "hello")) }.exceptionOrNull()
+            assertTrue("refused as not sent: $error", error is NativeTurnNotSent)
+            assertEquals(0, wire.sent.count { it.optString("method") == "prompt.submit" })
+        } finally { gateway.close(); c.closeNative() }
+    }
+
+    /** steer-129 part 7: a turn on a socket that has heard nothing for [NATIVE_TURN_CHECK_IDLE_MS] is checked first; a silent one (Hermes' host gone unseen) never takes it. */
+    @Test(timeout = 15000) fun aTurnOnASocketSilentLongerThanTheCheckIsNeverSent() = runBlocking<Unit> {
+        val wire = Wire().apply { silentMethods += "ping" }; val c = client(wire); val gateway = NativeGateway(c, wire)
+        val real = idleSocketNowMs
+        try {
+            val binding = gateway.session("stored-a")
+            val lease = gateway.turnLease("stored-a")
+            idleSocketNowMs = { real() + NATIVE_TURN_CHECK_IDLE_MS + 1 }
+            val error = runCatching { gateway.turnRpc(lease, "prompt.submit", json("session_id" to binding.runtimeSessionId, "text" to "hello")) }.exceptionOrNull()
+            assertTrue("refused as not sent: $error", error is NativeTurnNotSent)
+            assertEquals(0, wire.sent.count { it.optString("method") == "prompt.submit" })
+        } finally { idleSocketNowMs = real; gateway.close(); c.closeNative() }
+    }
+
+    /** steer-129 part 7: a turn on a socket that heard Hermes within [NATIVE_TURN_CHECK_IDLE_MS] goes at once, with no check (the fast paths). */
+    @Test(timeout = 15000) fun aTurnOnASocketHeardRecentlyGoesWithoutACheck() = runBlocking<Unit> {
+        val wire = Wire(); val c = client(wire); val gateway = NativeGateway(c, wire)
+        try {
+            val binding = gateway.session("stored-a")
+            val lease = gateway.turnLease("stored-a")
+            runCatching { gateway.turnRpc(lease, "prompt.submit", json("session_id" to binding.runtimeSessionId, "text" to "hello")) }
+            assertEquals("no check first", 0, wire.sent.count { it.optString("method") == "ping" })
+            assertEquals("the turn went", 1, wire.sent.count { it.optString("method") == "prompt.submit" })
+        } finally { gateway.close(); c.closeNative() }
+    }
+
     @Test(timeout = 10000) fun sameIdOnTwoSocketsCanOnlyBeAnsweredOnTheMarkedOriginalSocket() = runBlocking {
         val firstWire = Wire(); val secondWire = Wire()
         val firstClient = client(firstWire); val secondClient = client(secondWire)
@@ -1180,6 +1321,27 @@ class NativeGatewayProtocolTest {
             wire.listener.onMessage(wire.ws, json("method" to "message.complete", "params" to json("text" to "complete")).toString())
             withTimeout(2_000) { collector.await() }
             assertEquals(cases.map { it.second }, statuses)
+        } finally { collector.cancelAndJoin(); c.closeNative() }
+    }
+
+    @Test(timeout = 5_000) fun reviewSummaryReachesTheChatAsAWarningLine() = runBlocking<Unit> {
+        val wire = Wire(); val c = client(wire)
+        val warnings = mutableListOf<JSONObject>()
+        val collector = async {
+            c.stream("/api/chat/stream", mapOf("session_id" to "stored-a")) { event ->
+                if (event.type == "warning") warnings.add(event.payload())
+            }
+        }
+        try {
+            withTimeout(2_000) { while (wire.sent.count { it.string("method") == "session.events.since" } < 2) yield() }
+            wire.listener.onMessage(wire.ws, json("method" to "event", "params" to json("session_id" to "runtime-a", "seq" to 3,
+                "type" to "review.summary", "payload" to json("text" to "💾 Self-improvement review: Skill 'synthetic-note' patched"))).toString())
+            wire.listener.onMessage(wire.ws, json("method" to "event", "params" to json("session_id" to "runtime-a", "seq" to 4,
+                "type" to "review.summary", "payload" to json("text" to ""))).toString())
+            wire.listener.onMessage(wire.ws, json("method" to "message.complete", "params" to json("text" to "complete")).toString())
+            withTimeout(2_000) { collector.await() }
+            assertEquals(1, warnings.size)
+            assertEquals("💾 Self-improvement review: Skill 'synthetic-note' patched", warnings.single().string("message"))
         } finally { collector.cancelAndJoin(); c.closeNative() }
     }
 

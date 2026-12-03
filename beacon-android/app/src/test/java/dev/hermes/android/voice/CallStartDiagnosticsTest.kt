@@ -96,6 +96,48 @@ class CallStartDiagnosticsTest {
         assertTrue(store.pending(owner).isEmpty())
     }
 
+    @Test fun aQueuedBatchSurvivesRollbackToThe128Plugin() = runBlocking {
+        val store = CallStartDiagnostics(folder.newFile().apply { delete() })
+        val legacy = fixture("diagnostics_request.json").getJSONArray("diagnostics").getJSONObject(0)
+        val richer = JSONObject(legacy.toString()).put("client_event_id", "richer")
+        richer.getJSONArray("stages").put(networkStage(CallNetworkSample(10, 0, CallNetworkState(wifi = true))))
+        store.record(owner, legacy)
+        store.record(owner, richer)
+        store.learned(owner, v3().apply { getJSONObject("call_capabilities").remove("network_diagnostics") })
+        assertTrue(store.flush(owner, { _, _, body ->
+            val rows = body!!.getJSONArray("diagnostics")
+            assertEquals(2, rows.length())
+            assertEquals("richer", rows.getJSONObject(1).getString("client_event_id"))
+            for (i in 0 until rows.length()) {
+                assertEquals(legacy.getJSONArray("stages").toString(), rows.getJSONObject(i).getJSONArray("stages").toString())
+            }
+            fixture("diagnostics_response.json")
+        }))
+        assertTrue(store.pending(owner).isEmpty())
+    }
+
+    @Test fun aRollbackBetweenDiscoveryAndUploadKeepsTheLegacyRow() = runBlocking {
+        val store = CallStartDiagnostics(folder.newFile().apply { delete() })
+        val legacy = fixture("diagnostics_request.json").getJSONArray("diagnostics").getJSONObject(0)
+        val richer = JSONObject(legacy.toString())
+        richer.getJSONArray("stages").put(networkStage(CallNetworkSample(10, 0, CallNetworkState(wifi = true))))
+        store.record(owner, richer)
+        store.learned(owner, v3())
+        val attempts = mutableListOf<JSONObject>()
+        assertTrue(store.flush(owner, { _, _, body ->
+            val row = body!!.getJSONArray("diagnostics").getJSONObject(0)
+            attempts += JSONObject(row.toString())
+            if (row.getJSONArray("stages").length() != legacy.getJSONArray("stages").length()) {
+                throw ApiFailure(400, "Invalid diagnostics stage", plugin = true)
+            }
+            fixture("diagnostics_response.json")
+        }))
+        assertEquals(2, attempts.size)
+        assertEquals(legacy.keys().asSequence().toSet(), attempts.last().keys().asSequence().toSet())
+        for (key in legacy.keys()) assertEquals(key, legacy.get(key).toString(), attempts.last().get(key).toString())
+        assertTrue(store.pending(owner).isEmpty())
+    }
+
     @Test fun batchesStayWithinTheRouteLimits() = runBlocking {
         val store = CallStartDiagnostics(folder.newFile().apply { delete() })
         val big = JSONArray((0 until 32).map { JSONObject().put("stage", "capture_started").put("elapsed_ms", 1_000_000L + it).put("error_code", "timeout").put("cause_class", "socket_timeout") })
@@ -131,5 +173,42 @@ class CallStartDiagnosticsTest {
         assertTrue(store.pending(owner).isEmpty())
         store.record(owner, JSONObject().put("client_event_id", "a"))
         assertEquals(1, store.pending(owner).size)
+    }
+
+    @Test fun networkSamplesAreKeptOnlyForAHermesThatTakesThem() {
+        // The 1.2.8 plugin has no capability: its diagnostics schema refuses a row that carries a network_sample stage.
+        val older = JSONObject(v3().toString()).apply { getJSONObject("call_capabilities").remove("network_diagnostics") }
+        assertTrue("The older plugin still takes start diagnostics", takesStartDiagnostics(older))
+        assertFalse(takesNetworkDiagnostics(older))
+        assertTrue(takesNetworkDiagnostics(v3()))
+        val stages = listOf(stage("grant_sent", 25), networkStage(CallNetworkSample(100, 0, CallNetworkState(wifi = true))))
+        assertEquals("An older plugin gets exactly its old stages", listOf("grant_sent"),
+            startStagesFor(stages, network = false).map { it.getString("stage") })
+        assertEquals(listOf("grant_sent", "network_sample"), startStagesFor(stages, network = true).map { it.getString("stage") })
+        val store = CallStartDiagnostics(folder.newFile().apply { delete() })
+        store.learned(owner, older)
+        assertFalse(store.takesNetwork(owner))
+        store.learned(owner, v3())
+        assertTrue(store.takesNetwork(owner))
+        assertFalse("Another Hermes is not assumed to take them", store.takesNetwork(other))
+    }
+
+    @Test fun aNetworkSampleIsKeptInTheStartRowAndAMalformedOneIsDropped() {
+        val sample = networkStage(CallNetworkSample(250, 1, CallNetworkState(vpn = true, vpnValidated = true, wifi = true, cellular = false)))
+        val malformed = stage("network_sample", 300) { put("vpn", true) }
+        val row = callStartRow("id", null, 1, "gemini", "tap", "1.2.9", 3, listOf(stage("grant_sent", 25), sample, malformed),
+            failed = false, shownLine = null)
+        val kept = row.getJSONArray("stages")
+        assertEquals(2, kept.length())
+        val keptSample = kept.getJSONObject(1)
+        assertEquals("network_sample", keptSample.getString("stage"))
+        assertEquals(250L, keptSample.getLong("elapsed_ms"))
+        assertTrue(keptSample.getBoolean("vpn"))
+        assertTrue(keptSample.getBoolean("vpn_validated"))
+        assertTrue(keptSample.getBoolean("wifi"))
+        assertFalse(keptSample.getBoolean("cellular"))
+        assertEquals(1, keptSample.getInt("changes"))
+        assertEquals(setOf("stage", "elapsed_ms", "vpn", "vpn_validated", "wifi", "cellular", "changes"),
+            keptSample.keys().asSequence().toSet())
     }
 }

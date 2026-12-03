@@ -1,6 +1,7 @@
 package dev.hermes.android.data
 
 import dev.hermes.android.core.json
+import dev.hermes.android.core.string
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
 import kotlinx.coroutines.runBlocking
@@ -16,7 +17,7 @@ import java.util.concurrent.CopyOnWriteArrayList
 
 /** A chat's project, as Hermes files it by folder. Every response is a SYNTHETIC FIXTURE: HTTP by an interceptor, RPC by a fake socket. */
 class NativeProjectsTest {
-    private class Fake(val session: Pair<Int, String>, val rpc: (String, JSONObject) -> JSONObject) : WebSocket.Factory {
+    private class Fake(@Volatile var session: Pair<Int, String>, val rpc: (String, JSONObject) -> JSONObject) : WebSocket.Factory {
         val methods = CopyOnWriteArrayList<String>()
         override fun newWebSocket(request: Request, listener: WebSocketListener): WebSocket {
             val socket = object : WebSocket {
@@ -34,6 +35,8 @@ class NativeProjectsTest {
                 }
             }
             listener.onOpen(socket, Response.Builder().request(request).protocol(Protocol.HTTP_1_1).code(101).message("Fixture").build())
+            listener.onMessage(socket, json("jsonrpc" to "2.0", "method" to "event", "params" to
+                json("type" to "gateway.ready", "payload" to json("session_authority" to false))).toString())
             return socket
         }
     }
@@ -80,6 +83,124 @@ class NativeProjectsTest {
             } }.exceptionOrNull()
             assertEquals("That folder already belongs to another project.", error?.message)
             assertFalse("Nothing is linked when the folder is taken", "projects.add_folder" in fake.methods)
+        } finally { c.closeNative() }
+    }
+
+    @Test fun canonicalAuthorityPersistsBothDirectionsThroughItsWorkspaceMutation() = runBlocking {
+        val home = "C:/synthetic-home"
+        val work = "C:/synthetic-work/project"
+        val project = json("id" to "p_project", "name" to "Project", "primary_path" to work,
+            "folders" to JSONArray().put(json("path" to work)))
+        val wire = NativeOperationsTest.Fixture(canonical = true)
+        var cwd = home
+        var revision = 4
+        wire.onRpc = { method, params -> when (method) {
+            "projects.get" -> json("project" to project)
+            "projects.for_cwd" -> params.string("cwd", home).let { json("cwd" to it, "project" to (project.takeIf { _ -> it == work } ?: JSONObject.NULL)) }
+            "session.cwd.set", "session.workspace.move" -> json("error" to json("code" to -32601, "message" to "method_not_found"))
+            "session.resume" -> json("session_id" to "stored-a", "stored_session_id" to "stored-a", "revision" to revision,
+                "execution_generation" to 7, "info" to json("profile_name" to "default", "cwd" to cwd))
+            "session.mutate" -> {
+                assertEquals("workspace", params.getString("operation"))
+                assertEquals("stored-a", params.getString("session_id"))
+                assertEquals(revision, params.getInt("expected_revision"))
+                assertEquals(7, params.getInt("expected_generation"))
+                cwd = params.getJSONObject("payload").getString("cwd")
+                json("session_id" to "stored-a", "operation" to "workspace", "revision" to ++revision, "execution_generation" to 7, "cwd" to cwd)
+            }
+            else -> null
+        } }
+        val c = BeaconClient(AuthContext("https://native.example", emptyList(), "owner", "default", backend = "hermes-dashboard"), null, wire) { builder ->
+            builder.addInterceptor { chain ->
+                val request = chain.request()
+                val (status, response) = when (request.url.encodedPath) {
+                    "/api/auth/ws-ticket" -> 200 to json("ticket" to "fixture-ticket")
+                    "/api/files" -> 200 to json("path" to request.url.queryParameter("path"))
+                    "/api/sessions/stored-a" -> 200 to json("id" to "stored-a", "cwd" to cwd, "profile" to "default")
+                    "/api/plugins/beacon/mobile/sessions/stored-a/reserve" -> 200 to json("reserved" to true, "stored_session_id" to "stored-a", "profile" to "default")
+                    else -> 404 to json("detail" to "Not Found")
+                }
+                Response.Builder().request(request).protocol(Protocol.HTTP_1_1).code(status).message("Fixture")
+                    .body(response.toString().toResponseBody("application/json".toMediaType())).build()
+            }
+        }
+        try {
+            val move = json("id" to "p_project", "session_id" to "stored-a", "scope_key" to c.scope.session("stored-a").key)
+            val assigned = c.call("/api/projects/assign", method = "POST", data = move)
+            assertEquals("p_project", assigned.getJSONObject("project").getString("id"))
+            assertEquals(home, assigned.getJSONObject("undo").getString("cwd"))
+            assertEquals(work, assigned.getJSONObject("undo").getString("expected_cwd"))
+            assertEquals(work, cwd)
+            val detached = c.call("/api/projects/detach", method = "POST", data = move)
+            assertTrue(detached.getBoolean("detached"))
+            assertEquals(home, cwd)
+            val undo = detached.getJSONObject("undo").put("session_id", "stored-a").put("scope_key", c.scope.session("stored-a").key)
+            val restored = c.call("/api/projects/undo", method = "POST", data = undo)
+            assertEquals("p_project", restored.getJSONObject("project").getString("id"))
+            assertEquals(work, cwd)
+            assertEquals(3, wire.methods.count { it == "session.mutate" })
+            assertFalse(wire.methods.any { it in setOf("session.cwd.set", "session.workspace.move") })
+        } finally { c.closeNative(); wire.client.closeNative() }
+    }
+
+    @Test fun legacyDetachConfirmsTheMoveWithoutOfferingUndo() = runBlocking {
+        val home = "C:/synthetic-home"
+        val work = "C:/synthetic-work/project"
+        val project = json("id" to "p_project")
+        fun session(cwd: String) = 200 to json("id" to "chat-1", "profile" to "work", "cwd" to cwd).toString()
+        lateinit var fake: Fake
+        fake = Fake(session(work)) { method, params -> when (method) {
+            "projects.for_cwd" -> params.string("cwd", home).let { json("cwd" to it, "project" to (project.takeIf { _ -> it == work } ?: JSONObject.NULL)) }
+            "session.workspace.move" -> {
+                fake.session = session(params.getString("cwd"))
+                json("session_id" to "chat-1", "cwd" to home)
+            }
+            else -> error("Unexpected project request $method")
+        } }
+        val c = client(fake)
+        try {
+            val detached = NativeProjects(c).call("/api/projects/detach", "POST", json("id" to "p_project",
+                "session_id" to "chat-1", "scope_key" to c.scope.session("chat-1").key))
+            assertTrue(detached.getBoolean("detached"))
+            assertEquals(home, detached.getString("cwd"))
+            assertTrue("The legacy move offers no Undo", detached.isNull("undo"))
+        } finally { c.closeNative() }
+    }
+
+    @Test fun aStaleLegacyUndoCannotOverwriteTheDesktopsMoveBetweenReadAndWrite() = runBlocking {
+        val home = "C:/synthetic-home"
+        val work = "C:/synthetic-work/project"
+        val desktop = "C:/synthetic-desktop"
+        val project = json("id" to "p_project")
+        fun session(cwd: String) = 200 to json("id" to "chat-1", "profile" to "work", "cwd" to cwd).toString()
+        var movedOnDesktop = false
+        lateinit var fake: Fake
+        fake = Fake(session(home)) { method, params -> when (method) {
+            "projects.for_cwd" -> {
+                val path = params.getString("cwd")
+                // The target lookup follows the read that accepted the old folder as the expected one.
+                if (path == work && !movedOnDesktop) {
+                    fake.session = session(desktop)
+                    movedOnDesktop = true
+                }
+                json("project" to (project.takeIf { path == work } ?: JSONObject.NULL))
+            }
+            "session.workspace.move" -> {
+                fake.session = session(params.getString("cwd"))
+                json("session_id" to "chat-1")
+            }
+            else -> error("Unexpected project request $method")
+        } }
+        val c = client(fake)
+        try {
+            val outcome = runCatching {
+                NativeProjects(c).call("/api/projects/undo", "POST", json("session_id" to "chat-1", "scope_key" to c.scope.session("chat-1").key,
+                    "expected_cwd" to home, "expected_project_id" to "", "cwd" to work, "project" to project))
+            }
+            assertTrue(movedOnDesktop)
+            assertEquals("The desktop still owns the chat's folder", desktop, JSONObject(fake.session.second).getString("cwd"))
+            assertFalse("No unguarded legacy write is sent", "session.workspace.move" in fake.methods)
+            assertTrue(outcome.isFailure)
         } finally { c.closeNative() }
     }
 

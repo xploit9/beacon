@@ -49,7 +49,7 @@ private val HERMES_CREATE_FIELDS = setOf("request_id", "source", "cwd", "model",
 private const val FIXTURE_CLIENT_PROFILE = "X-Fixture-Client-Profile"
 
 internal class NativeExperienceFixture(private val ownerName: String = "synthetic-owner") : WebSocket.Factory {
-    private class FixtureRpcFailure(val code: Int, message: String, val field: String? = null) : RuntimeException(message)
+    private class FixtureRpcFailure(val code: Int, message: String, val field: String? = null, val notAdmitted: Boolean = false) : RuntimeException(message)
     val requests = CopyOnWriteArrayList<JSONObject>()
     val rejectedRequests = CopyOnWriteArrayList<JSONObject>()
     val sessions = ConcurrentHashMap<String, JSONObject>()
@@ -60,6 +60,9 @@ internal class NativeExperienceFixture(private val ownerName: String = "syntheti
     @Volatile var holdNextProjectDetail = false
     val projectDetailCaptured = java.util.concurrent.CountDownLatch(1)
     val releaseProjectDetail = java.util.concurrent.CountDownLatch(1)
+    val refuseNextProjectMove = java.util.concurrent.atomic.AtomicBoolean()
+    val projectMoveCaptured = java.util.concurrent.CountDownLatch(1)
+    val releaseProjectMove = java.util.concurrent.CountDownLatch(1)
     val closedSessions = ConcurrentHashMap.newKeySet<String>()
     @Volatile var deleteMissingAfterClose = false
     @Volatile var skillEnabled = true
@@ -136,6 +139,7 @@ internal class NativeExperienceFixture(private val ownerName: String = "syntheti
     @Volatile var proactiveFeedbackStatusCode = 200
     @Volatile var proactiveRouteMissing = false
     @Volatile var proactiveStatusCode = 200
+    var proactiveFailureDetail = "Email access needs attention"
     @Volatile var proactiveSaveStatusCode = 200
     // The sources this Hermes lets the watch read (null: an older plugin, which sends plain labels only) and the ones each profile chose (none: all).
     @Volatile var proactiveSourceNames: List<String>? = null
@@ -165,11 +169,20 @@ internal class NativeExperienceFixture(private val ownerName: String = "syntheti
     /** Hermes's lazy session.resume can omit info.yolo even after a session-scoped yolo write. */
     @Volatile var omitResumeYolo = false
     @Volatile var rejectPromptResponse = false
+    /** The next this many prompt-response frames fail to send, as a socket that closed under the send; 0 answers every one. */
+    val failingPromptResponses = java.util.concurrent.atomic.AtomicInteger()
+    @Volatile var holdAnswerAcknowledgement = false
+    @Volatile var refuseCanonicalAnswer = false
     /** S1d: the next prompt.submit is refused with this RPC error (code, message); its socket stays open. */
     @Volatile var failNextPrompt: Pair<Int, String>? = null
+    @Volatile var botChatResponse: Pair<Int, JSONObject>? = null
+    @Volatile var refusePromptText: String? = null
+    @Volatile var invalidImageFilename: String? = null
+    @Volatile var stagedImageMime: ((String) -> String)? = null
     @Volatile var onPromptResponse: (() -> Unit)? = null
     /** Runs once as an answer reaches the socket, before it is recorded or rejected: a case changes the chat's state while the answer is in flight. */
     @Volatile var beforePromptResponse: (() -> Unit)? = null
+    @Volatile var deviceListReply: ((String?) -> Pair<Int, JSONObject>?)? = null
     @Volatile var commandCatalogFailure = false
     /** How many renames Hermes' unique-title rule refused (on a real canonical Hermes each one is a logged dispatch crash). */
     @Volatile var refusedTitles = 0
@@ -188,8 +201,13 @@ internal class NativeExperienceFixture(private val ownerName: String = "syntheti
     /** Milliseconds every synthetic REST answer waits, so a test can measure what a screen shows before a slow refresh lands. */
     @Volatile var restDelayMs: Int = 0
     @Volatile var incomingNotification: JSONObject? = null
+    @Volatile var rejectNotificationAnswer = false
     val notificationWaits = CopyOnWriteArrayList<Long>()
     @Volatile var forceExpiredAccessToken: String? = null
+    /** migrate-129 Part 3: Hermes moved to the gateway's Webapp, which refuses every earlier sign-in with these exact bodies (refresh included). */
+    @Volatile var webappRefusesSignIn = false
+    /** migrate-129 Part 4: Hermes' gateway is down while its dashboard answers: the relay ticket gets the plugin's own 503 (canonical_transport). */
+    @Volatile var gatewayDown = false
     @Volatile var currentRefreshToken = "synthetic-refresh"
     val refreshTokensUsed = CopyOnWriteArrayList<String>()
     val rejectedRefreshTokens = CopyOnWriteArrayList<String>()
@@ -260,6 +278,8 @@ internal class NativeExperienceFixture(private val ownerName: String = "syntheti
     @Volatile var checkupCapabilitiesFailure = false
     @Volatile var checkupPostEnabled = false
     @Volatile var historyFailure = false
+    /** REVIEW-DELTA8-129 S4: Hermes refuses every read of a saved chat with this status (403: the sign-in is no longer allowed); null answers as before. */
+    @Volatile var historyRefusalCode: Int? = null
     @Volatile var projectLookupFailure = false
     /** Chats Hermes has no saved row for yet (an unsent chat): their REST read is a 404, as on real Hermes. */
     val unsavedRows: MutableSet<String> = java.util.concurrent.ConcurrentHashMap.newKeySet()
@@ -305,12 +325,33 @@ internal class NativeExperienceFixture(private val ownerName: String = "syntheti
     /** Deletes [key] on Hermes the way the dashboard or another client does: the chat is gone, and so is its create's request id. */
     fun deleteOnHermes(key: String) { sessions.remove(key); retireRequestsOf(key) }
     @Volatile var holdPromptAcknowledgement = false
+    /** fixrev-send-129: the photo staging answer (image.attach_bytes, or image.attach on a Hermes without session authority) is held, so a test can end the app while a send stages its files. */
+    @Volatile var holdStagingAcknowledgement = false
+    /** fixrev-send-129 part 4: answers a legacy photo's image.attach (off by default, so no other legacy case changes). */
+    @Volatile var answerLegacyImageAttach = false
+    @Volatile var legacyImageAttachFailure: Pair<Int, String>? = null
     /** CHATFIX-121 follow-up 2: only this chat's prompt.submit answers are held (released with [releasePromptAcknowledgement]). */
     @Volatile var holdPromptOf: String? = null
     @Volatile var holdSteerAcknowledgement = false
+    /** steer-129: the answers to snapshot reads (session.resume with omit_messages, as a prompt read or a turn look asks) wait until released.
+     *  A socket's first resume is its bind (a send's own bind omits messages since send-129; on the wire the two look alike) and is never held. */
+    @Volatile var holdSnapshotReads = false
+    /** steer-129 part 7: holds the answer to the next `session.resume` of this chat on any socket (a reopen's look, one read since Part 5), once. */
+    @Volatile var holdNextResumeOf: String? = null
+    @Volatile var holdHistoryFor: String? = null
+    val historyReadHeld = java.util.concurrent.CountDownLatch(1)
+    val releaseHeldHistory = java.util.concurrent.CountDownLatch(1)
     @Volatile var steerStatus = "steered"
     @Volatile var steerFailureCode: Int? = null
     @Volatile var canonicalAuthority = false
+    @Volatile var stagedFileRelay = false
+    @Volatile var messageMenuRevision: Int? = null
+    var modelConfirmationDetail = "This selected model requires your confirmation."
+    var modelConfirmationWarnings: JSONArray? = null
+    /** How the stock history page shows an untyped "[System:" scaffold row: kept as stored (default), "hidden" as Hermes marks it, or "dropped". */
+    @Volatile var scaffoldPage: String = ""
+    /** session.resume rows keep their stored content (a text-plus-image array stays an array), as Hermes' canonical resume does. */
+    @Volatile var resumeKeepsContent = false
     /** A canonical chat's pending admissions as Hermes' resume lists them (WEDGE-121: a turn lost in a restart is `unknown`); null lists none. */
     @Volatile var lostPending: JSONArray? = null
     /** What Beacon's read-only lost-turn route answers: chat id to the messages Hermes holds queued behind its lost reply (follow-up 3). */
@@ -343,6 +384,7 @@ internal class NativeExperienceFixture(private val ownerName: String = "syntheti
     @Volatile var resumeFailureCode = 503
     /** CHATFIX-121 follow-up 1: a session.resume refusal ([failingResumes]) is held until [releaseHeldRefusals], so it lands after the app has moved on. */
     @Volatile var holdResumeRefusals = false
+    @Volatile var holdConfigRefusals = false
     private val heldRefusals = CopyOnWriteArrayList<() -> Unit>()
     fun heldRefusalCount() = heldRefusals.size
     fun releaseHeldRefusals() { heldRefusals.toList().also { heldRefusals.clear() }.forEach { it() } }
@@ -357,6 +399,12 @@ internal class NativeExperienceFixture(private val ownerName: String = "syntheti
     @Volatile var omitCanonicalResumeProfile = false
     @Volatile var omitCanonicalInfoProfile = false
     @Volatile var admissionReceiptStatus = "queued"
+    /** REVIEW-DELTA5-129 SHOULD 4: an admission a test settled itself (its turn ended while the phone was away), answered by prompt.receipt first. */
+    val localAdmissionReceipts = java.util.concurrent.ConcurrentHashMap<String, JSONObject>()
+    /** REVIEW-DELTA5-129 SHOULD 1: while set, a submit answers "queued" naming no admission and no user row, the one gateway shape that had none. */
+    val namelessSubmitAnswer = java.util.concurrent.atomic.AtomicBoolean(false)
+    /** fixrev-send-129: a receipt only for an admission this fixture gave, as Hermes answers not_found otherwise (gateway/session_authority.py:784). */
+    @Volatile var receiptsOnlyForAdmissions = false
     @Volatile var admissionReceiptOutcome = ""
     @Volatile var admissionReceiptRefOverride: String? = null
     @Volatile var admissionReceiptProfileOverride: String? = null
@@ -391,8 +439,36 @@ internal class NativeExperienceFixture(private val ownerName: String = "syntheti
     val submitAnswers = CopyOnWriteArrayList<String>()
     /** The admission whose turn runs now: Hermes stamps every frame of that turn with it (session_events.publish). */
     @Volatile var executingAdmission: String? = null
+    /** steer-129 part 4: the execution generation the running admission's frames carry (Hermes stamps a claim's own generation on every frame). */
+    @Volatile var executingGeneration = 7
+    /** steer-129 part 4: Hermes refuses a steer naming this generation (check_approval_generation: stale_generation), delivering nothing. */
+    @Volatile var staleSteerGeneration: Int? = null
+    /** steer-129 part 4: the admission a canonical resume shows running, with its generation (Hermes lists the claim in `pending` as `started`). */
+    @Volatile var canonicalRunning: Pair<String, Int>? = null
+    /** steer-129 part 4: while set, prompt.receipt answers wait for it; [receiptsHeld] counts the receipts held so far. */
+    @Volatile var receiptGate: java.util.concurrent.CountDownLatch? = null
+    /** steer-129 part 5: with [receiptGate], only this admission's receipt is held (null: every receipt, as before). */
+    @Volatile var receiptGateFor: String? = null
+    val receiptsHeld = AtomicInteger()
+    /** steer-129 part 4: called on the HTTP thread for each saved-history read (GET /api/sessions/{id}/messages), before it is answered. */
+    @Volatile var onHistoryRead: (() -> Unit)? = null
     @Volatile var holdConfigAcknowledgement = false
+    /** The next model config.set is refused with this RPC error (Hermes' own code and message). */
+    @Volatile var failNextModelUpdate: Pair<Int, String>? = null
+    /** The next reasoning config.set is refused with this RPC error (Hermes' own code and message). */
+    @Volatile var failNextReasoningUpdate: Pair<Int, String>? = null
+    /** fix-ux P0-1: every reasoning options read (the plugin's model-capabilities) fails, as the demo chat's read did. */
+    @Volatile var failReasoningOptions = false
+    /** fix-ux P1-5: session.resume of this stored chat is refused like Hermes' build_policy when the chat's working folder is gone. */
+    @Volatile var missingFolderOnResume: String? = null
+    /** context-129: stored chat -> what Hermes answers for its session.usage / session.stats and its session.context_breakdown (unset: the default answer, no breakdown). */
+    val usageAnswers = ConcurrentHashMap<String, JSONObject>()
+    val breakdownAnswers = ConcurrentHashMap<String, JSONObject>()
+    /** While set, Hermes refuses every usage read (session.usage / session.stats) with this RPC error. */
+    @Volatile var usageRefusal: Pair<Int, String>? = null
     @Volatile var holdBranchAcknowledgement = false
+    /** Hermes applies session.mutate (a rewind) and its answer waits for [releaseHeldOnly]. */
+    @Volatile var holdMutationAcknowledgement = false
     /** Hermes applies archive/unarchive (session.set_hidden) and the answer is held until [releaseCreateAcknowledgement]. */
     @Volatile var holdHiddenAcknowledgement = false
     /** Every saved-message read of this stored session waits for [releaseMessages] (a chat whose history takes a while); [messagesHeld] opens when the first one arrives. */
@@ -418,7 +494,31 @@ internal class NativeExperienceFixture(private val ownerName: String = "syntheti
     private val pendingNativeStreams = ConcurrentHashMap.newKeySet<String>()
     private val nativeSocketSequence = AtomicInteger()
     private val replayReads = ConcurrentHashMap<WebSocket, AtomicInteger>()
+    private val socketResumes = ConcurrentHashMap<WebSocket, AtomicInteger>()
+    private fun resumesOn(socket: WebSocket) = socketResumes.computeIfAbsent(socket) { AtomicInteger() }.incrementAndGet()
     val nativeSocketMethods = CopyOnWriteArrayList<Pair<Int, String>>()
+    /** steer-129 part 5: how many native sockets the app has opened so far (the id [nativeSocketMethods] gives the next one is this plus one). */
+    val socketsOpened: Int get() = nativeSocketSequence.get()
+    /** steer-129 part 5: each socket by its id, and the chat each one resumed last; Hermes keeps every socket that resumed a chat as its viewer. */
+    private val socketsById = ConcurrentHashMap<Int, Pair<WebSocketListener, WebSocket>>()
+    private val resumedBy = ConcurrentHashMap<Int, String>()
+    /** The open sockets that resumed [stored] (Hermes fans each live frame of that chat out to all of them, events.fanout). */
+    fun viewersOf(stored: String): List<Int> = resumedBy.filter { (id, chat) -> chat == stored && id !in closedSockets }.keys.sorted()
+    /** Hands [frame] to socket [socketId] as Hermes would send it there. */
+    fun deliverTo(socketId: Int, frame: JSONObject) { val (listener, socket) = requireNotNull(socketsById[socketId]) { "No socket $socketId" }; listener.onMessage(socket, frame.toString()) }
+    /** steer-129 part 7: sockets gone silent unseen (Hermes' host off its network): what the phone sends is recorded, nothing ever answers. */
+    val silentSockets: MutableSet<Int> = ConcurrentHashMap.newKeySet()
+    /** tailnet-129: Hermes answers nothing at all, as when the phone's Tailscale freezes: every request waits and every socket, old or new, hears nothing. */
+    @Volatile var silentHermes = false
+    val holdNextAuthResponse = java.util.concurrent.atomic.AtomicBoolean()
+    val heldAuthRequest = java.util.concurrent.atomic.AtomicReference<okhttp3.Call>()
+    val releaseHeldAuthResponse = java.util.concurrent.atomic.AtomicBoolean()
+    @Volatile var failStatusWhenReleased: (() -> Unit)? = null
+    fun silenceOpenSockets() { silentSockets += socketsById.keys - closedSockets }
+    /** steer-129 part 7: the network drops under every open socket, as OkHttp reports it (onFailure); sockets made after it are not touched. */
+    fun dropOpenSockets() {
+        socketsById.filterKeys { it !in closedSockets }.forEach { (id, pair) -> closedSockets += id; pair.first.onFailure(pair.second, java.io.IOException("Synthetic network drop"), null) }
+    }
     val liveCollectorSubscriptions = AtomicInteger()
     @Volatile var liveCollectorSocketId = 0
         private set
@@ -427,6 +527,8 @@ internal class NativeExperienceFixture(private val ownerName: String = "syntheti
     val streamSubscriptions = AtomicInteger()
     @Volatile var nativeTurnStatus = "idle"
     val nativeStatusProbes = CopyOnWriteArrayList<String>()
+    /** steer-129 part 5: the status reads that look at one chat's turn (they name its runtime); an inventory read for another purpose is not one. */
+    val nativeTurnLooks = CopyOnWriteArrayList<String>()
     @Volatile var refuseConnection = false
     /** CHATFIX-121 follow-up 4: a slow phone or a busy emulator: every read of a chat's saved rows (`/api/sessions/...`) answers this much later. */
     @Volatile var sessionReadDelayMs = 0L
@@ -442,6 +544,17 @@ internal class NativeExperienceFixture(private val ownerName: String = "syntheti
         val runtime = currentRuntimeSessionIds[storedSessionId] ?: error("Synthetic runtime missing: $storedSessionId")
         reapedRuntimes += runtime
         resumeRuntimeSessionIds[storedSessionId] = "$runtime-resumed"
+    }
+    /** Another client resumes the reaped runtime's conversation and starts its next prompt. */
+    fun startReplacementTurn(storedSessionId: String, text: String): String {
+        val runtime = resumeRuntimeSessionIds.getValue(storedSessionId)
+        runtimeStoredSessionIds[runtime] = storedSessionId
+        currentRuntimeSessionIds[storedSessionId] = runtime
+        sessions.getValue(storedSessionId).getJSONArray("messages").put(json("role" to "user", "text" to text, "row_id" to sequence.incrementAndGet()))
+        nativeTurnStatus = "working"
+        holdUnseenTurn(storedSessionId)
+        retainMessageStart(runtime)
+        return runtime
     }
     @Volatile var nativeStatusFailure = false
     @Volatile var persistTerminalMessages = false
@@ -462,6 +575,7 @@ internal class NativeExperienceFixture(private val ownerName: String = "syntheti
     fun releasePromptAcknowledgement() = releaseCreateAcknowledgement()
     /** CHATQA-121 follow-up 4: the sockets whose answers are held, so a test can drop the network while those answers are on their way. */
     private val heldSockets = CopyOnWriteArrayList<Pair<WebSocketListener, WebSocket>>()
+    fun hasHeldAcknowledgement(): Boolean = synchronized(delayedCreates) { heldSockets.isNotEmpty() }
     /** The network drops while held answers are on their way: Hermes has the requests (recorded and handled), the answers never reach the phone, and their sockets fail. */
     fun dropHeldAcknowledgements(keepHolding: Boolean = false) {
         val sockets = synchronized(delayedCreates) {
@@ -470,8 +584,18 @@ internal class NativeExperienceFixture(private val ownerName: String = "syntheti
         }
         sockets.distinctBy { System.identityHashCode(it.second) }.forEach { (listener, socket) -> listener.onFailure(socket, java.io.IOException("Synthetic network drop"), null) }
     }
+    /** fixrev-send-129 part 4: answers what is held now and keeps every hold flag, so the next held method (a prompt.submit) is held again. */
+    fun releaseHeldOnly() {
+        val queued = synchronized(delayedCreates) { heldSockets.clear(); delayedCreates.toList().also { delayedCreates.clear() } }
+        queued.forEach { it() }
+    }
+    /** fixrev-send-129 part 4: Hermes' user rows with [text] in [session] only, with their row id and the submission stamp they carry. */
+    fun userRowsIn(session: String, text: String): List<Pair<String, String>> = sessions[session]?.optJSONArray("messages")?.let { rows ->
+        (0 until rows.length()).map(rows::getJSONObject).filter { it.string("role") == "user" && it.string("text") == text }
+            .map { it.opt("row_id").toString() to (it.optJSONObject("display_metadata")?.string("submission_id").orEmpty()) }
+    }.orEmpty()
     fun releaseCreateAcknowledgement() {
-        val queued = synchronized(delayedCreates) { heldSockets.clear(); holdCreateAcknowledgement = false; holdPromptAcknowledgement = false; holdSteerAcknowledgement = false; holdReceiptAcknowledgement = false; holdActiveListAcknowledgement = false; holdConfigAcknowledgement = false; holdBranchAcknowledgement = false; holdHiddenAcknowledgement = false; holdVaultListAcknowledgement = false; delayedCreates.toList().also { delayedCreates.clear() } }
+        val queued = synchronized(delayedCreates) { heldSockets.clear(); holdCreateAcknowledgement = false; holdPromptAcknowledgement = false; holdSteerAcknowledgement = false; holdReceiptAcknowledgement = false; holdActiveListAcknowledgement = false; holdConfigAcknowledgement = false; holdBranchAcknowledgement = false; holdHiddenAcknowledgement = false; holdVaultListAcknowledgement = false; holdSnapshotReads = false; delayedCreates.toList().also { delayedCreates.clear() } }
         queued.forEach { it() }
     }
     fun setCanonicalAdmission(id: String, status: String, outcome: String = "") {
@@ -487,20 +611,26 @@ internal class NativeExperienceFixture(private val ownerName: String = "syntheti
      */
     fun startCanonicalTurn(admission: String, live: Boolean = false) {
         val current = requireNotNull(canonicalAdmissions[admission])
-        canonicalAdmissions[admission] = current.copy().put("status", "started").put("execution_generation", 7)
-        if (persistCanonicalUserRows) canonicalAdmissionInputs.remove(admission)?.let { (session, submission, text) ->
-            sessions[session]?.optJSONArray("messages")?.put(json("role" to "user", "text" to text, "row_id" to sequence.incrementAndGet(), "display_metadata" to json("submission_id" to submission)))
-        }
+        canonicalAdmissions[admission] = current.copy().put("status", "started").put("execution_generation", executingGeneration)
+        if (persistCanonicalUserRows) persistCanonicalUserRow(admission)
         nativeTurnStatus = "working"
         executingAdmission = admission
         if (live) emitNativeEvent("message.start", JSONObject())
         else runCatching { retainNativeEvent(current.getJSONObject("ref").string("session_id"), "message.start", JSONObject()) }
+    }
+    fun persistCanonicalUserRow(admission: String) {
+        canonicalAdmissionInputs.remove(admission)?.let { (session, submission, text) ->
+            sessions[session]?.optJSONArray("messages")?.put(json("role" to "user", "text" to text, "row_id" to sequence.incrementAndGet(), "display_metadata" to json("submission_id" to submission)))
+        }
     }
     private fun canonicalProfileId(profile: String) = when (profile) {
         "default" -> "synthetic-authority-alpha"
         "coder" -> "synthetic-authority-beta"
         else -> "synthetic-authority-$profile"
     }
+    /** The receipt [localAdmissionReceipts] answers a test's own settled admission with, shaped as Hermes answers prompt.receipt. */
+    fun settledAdmissionReceipt(admission: String, session: String, outcome: String) =
+        json("status" to "terminal", "outcome" to outcome, "admission_id" to admission, "ref" to json("session_id" to session))
     fun installCustomTabSeam() {
         callbackFailure = null
         NativeAuth.customTabLauncher = { _, authorizeUrl ->
@@ -530,7 +660,7 @@ internal class NativeExperienceFixture(private val ownerName: String = "syntheti
         val event = json("session_id" to runtimeSessionId, "seq" to nativeEventSequence.incrementAndGet(), "type" to type, "payload" to payload.copy())
         // Like Hermes, every frame of a running turn carries that turn's execution stamp beside the payload: authority epoch, execution generation and admission
         // (gateway/session_authority._stamp_claim, published by session_events.publish).
-        executingAdmission?.let { event.put("admission_id", it).put("execution_generation", 7).put("authority_epoch", 1) }
+        executingAdmission?.let { event.put("admission_id", it).put("execution_generation", executingGeneration).put("authority_epoch", 1) }
         if (persistTerminalMessages && type == "message.complete") {
             sessions[storedSessionId]?.optJSONArray("messages")?.put(json("role" to "assistant", "text" to payload.string("text"), "row_id" to "terminal-${event.optInt("seq")}"))
         }
@@ -811,7 +941,22 @@ internal class NativeExperienceFixture(private val ownerName: String = "syntheti
             for (profile in listOf("default", "coder", "academic")) for (id in listOf("chat-a", "chat-b") + (1..24).map { "new-$it" }) {
                 val chat = scope.copy(profile = profile).session(id)
                 val kinds = listOf("live:runtime-$id", "live:$id", "running-turn", "live-turn", "pending", "draft", "session", "client-created-shell", "side-question")
-                app.cache.readMany(chat, kinds).keys.forEach { app.cache.delete(chat, it) }
+                // REVIEW-DELTA7-129 NIT 5: the transcript this chat last saved names the row ids whose message times a later case must not read. Read it
+                // before dropping it, then clear only those "message-time:user:<row>" entries: this chat's saved attachments, read marks and screens stay.
+                val cached = app.cache.readMany(chat, kinds)
+                val savedRowTimes = runCatching {
+                    JSONObject(cached["session"] ?: "{}").optJSONArray("messages")?.let { rows ->
+                        (0 until rows.length()).mapNotNull { index ->
+                            val row = rows.optJSONObject(index) ?: return@mapNotNull null
+                            if (row.optString("role") != "user") return@mapNotNull null
+                            row.optString("row_id", row.optString("_row_id")).takeIf(String::isNotBlank)
+                        }.toSet()
+                    }
+                }.getOrNull() ?: emptySet()
+                cached.keys.forEach { app.cache.delete(chat, it) }
+                // Its message times too (fixrev-send-129 part 5): "this phone sent row N of this chat". The fixture hands out small row ids again in every case,
+                // while a real Hermes never reuses one (messages.id is AUTOINCREMENT), so a case must not read another case's entry for the same number.
+                if (savedRowTimes.isNotEmpty()) app.cache.edit { savedRowTimes.forEach { delete(chat, "message-time:user:$it") } }
             }
         }
     }
@@ -819,8 +964,17 @@ internal class NativeExperienceFixture(private val ownerName: String = "syntheti
         builder.addInterceptor { chain ->
             // A network that is down refuses ordinary requests too, not only the live connection.
             if (refuseConnection) throw java.net.ConnectException("Synthetic connection refused")
+            // tailnet-129: a frozen tailnet path: the request waits, answered only if Hermes comes back first, and ends when the app gives up on it.
+            val holdAuth = chain.request().url.encodedPath == "/api/auth/me" && holdNextAuthResponse.compareAndSet(true, false)
+            if (holdAuth) heldAuthRequest.set(chain.call())
+            if (chain.request().url.encodedPath == "/api/status") failStatusWhenReleased?.let {
+                it(); throw java.net.ConnectException("Synthetic failure after a held status request")
+            }
+            while ((silentHermes || holdAuth && !releaseHeldAuthResponse.get()) && !chain.call().isCanceled()) Thread.sleep(50)
+            if (chain.call().isCanceled()) throw java.io.IOException("Canceled")
             val request = chain.request()
             if (sessionReadDelayMs > 0 && request.url.encodedPath.startsWith("/api/sessions/")) Thread.sleep(sessionReadDelayMs)
+            if (request.method == "GET" && request.url.encodedPath.startsWith("/api/sessions/") && request.url.encodedPath.endsWith("/messages")) onHistoryRead?.invoke()
             if (restDelayMs > 0) Thread.sleep(restDelayMs.toLong())
             check(request.url.host == "ui-fixture.invalid") { "UI fixture may not access a real host" }
             if (request.url.encodedPath in setOf("/api/fs/download", "/api/files/download", "/api/file/raw")) {
@@ -856,12 +1010,26 @@ internal class NativeExperienceFixture(private val ownerName: String = "syntheti
                     "client_profile" to request.header(FIXTURE_CLIENT_PROFILE).orEmpty())
             val expired = forceExpiredAccessToken?.let { request.header("Authorization") == "Bearer $it" } == true
             val outage = pluginStatus?.takeIf { request.url.encodedPath.startsWith("/api/plugins/beacon/") }
-            val (status, result) = if (expired) 401 to json("error" to "session_expired")
+            // The relay ticket keeps its earlier answer: the live app asked for none in the 11 minutes after the move (dashboard-auth log), while this fixture's
+            // 404 relay makes the app ask again at once, and that request's own sign-in handling would hide the failure seen live.
+            val webappRefused = webappRefusesSignIn && request.url.encodedPath !in setOf("/auth/native/authorize", "/auth/native/token", "/api/status", CANONICAL_TICKET_PATH)
+            val heldDevices = if (request.url.encodedPath == "/api/plugins/beacon/devices" && request.method == "GET")
+                deviceListReply?.invoke(request.header("X-Beacon-Device-ID")) else null
+            val (status, result) = if (webappRefused) 401 to JSONObject(if (request.url.encodedPath == "/auth/native/refresh")
+                    """{"error":"session_expired","detail":"Refresh token expired or invalid; start a new sign-in."}"""
+                    else """{"error":"session_expired","detail":"Unauthorized","reason":"invalid_or_expired_session","login_url":"/login"}""")
+                else if (expired) 401 to json("error" to "session_expired")
+                else if (gatewayDown && request.url.encodedPath == CANONICAL_TICKET_PATH) 503 to json("detail" to "Canonical gateway unavailable")
+                else if (stagedFileRelay && request.url.encodedPath == CANONICAL_TICKET_PATH) 200 to json(
+                    "ticket" to "fixture-file-relay", "path" to CANONICAL_SOCKET_PATH, "profile" to profile,
+                    "canonical" to true, "expires_in" to 25, "attach_frame_limit" to 32 * 1024 * 1024,
+                    "attach_pieces" to ATTACHMENT_PIECES_FORM,
+                ).apply { if (body.string("purpose") == "file") put("purpose", "file") }
                 // A Hermes without the plugin answers its routes with FastAPI's unknown-route body, which is also how the app tells "not installed" from a failing plugin (BeaconClient: CanonicalRouteMissing).
                 else if (outage != null) outage to json("detail" to if (outage == 404) "Not Found" else "Synthetic optional plugin outage")
                 else if (deniedSessionIds.any { request.url.encodedPath == "/api/sessions/$it" || request.url.encodedPath.startsWith("/api/sessions/$it/") }) 403 to json("detail" to "Synthetic chat access denied")
                 else if (profileIsolationBots && profile in rejectedProfiles && request.url.encodedPath != "/api/profiles") 403 to json("detail" to "Synthetic profile access denied")
-                else http(request.url.encodedPath, request.method, body, profile, request.url.queryParameter("path").orEmpty(), request.url.queryParameter("include_archived") == "1" || request.url.queryParameter("archived") == "only", request.url)
+                else heldDevices ?: http(request.url.encodedPath, request.method, body, profile, request.url.queryParameter("path").orEmpty(), request.url.queryParameter("include_archived") == "1" || request.url.queryParameter("archived") == "only", request.url)
             if (status >= 400) rejectedRequests += json("method" to request.method, "path" to request.url.encodedPath, "status" to status)
             Response.Builder().request(request).protocol(Protocol.HTTP_1_1).code(status).message("Synthetic fixture")
                 .body(result.toString().toResponseBody("application/json".toMediaType())).build()
@@ -892,6 +1060,14 @@ internal class NativeExperienceFixture(private val ownerName: String = "syntheti
         sessions["chat-a"] = history("chat-a", "Travel planning", JSONArray().put(json("role" to "user", "text" to "Compare the two plans.", "row_id" to 10)).put(json("role" to "assistant", "text" to "A clear comparison follows.\n\n| Plan | Duration | Status |\n|---|---:|---|\n| City | 3 days | Ready |\n| Mountains and the surrounding national park | 5 days | Needs dates |\n\n```kotlin\nval ready = true\n```", "row_id" to 11)))
         sessions["chat-b"] = history("chat-b", "Reading list", JSONArray().put(json("role" to "user", "text" to "Keep the literal <memory-context>example</memory-context> in this note.", "row_id" to 20)))
         sessions.forEach { (id, row) -> runtimeStoredSessionIds[row.string("session_id")] = id; currentRuntimeSessionIds[id] = row.string("session_id") }
+        // The seeded rows repeat in every case as well (row 10 in chat-a, 20 in chat-b), so their message times go with the saved ones above.
+        sessions.forEach { (id, row) ->
+            val seeded = row.optJSONArray("messages")?.let { rows -> (0 until rows.length()).mapNotNull { index -> rows.optJSONObject(index)?.takeIf { it.optString("role") == "user" }?.optString("row_id")?.takeIf(String::isNotBlank) } }.orEmpty()
+            if (seeded.isNotEmpty()) kotlinx.coroutines.runBlocking {
+                val app = androidx.test.core.app.ApplicationProvider.getApplicationContext<BeaconApplication>()
+                for (profile in listOf("default", "coder", "academic")) app.cache.edit { seeded.forEach { delete(scope.copy(profile = profile).session(id), "message-time:user:$it") } }
+            }
+        }
         jobs["task-a"] = json("id" to "task-a", "name" to "Morning summary", "prompt" to "Summarize synthetic sample notes. No external action.", "schedule" to json("kind" to "cron", "expression" to "0 10 * * *", "display" to "Every day at 10:00"), "schedule_display" to "0 10 * * *", "deliver" to "local", "paused" to false, "enabled" to true, "last_status" to "success", "next_run_at" to "2026-10-15T10:00:00+04:00", "scheduler_heartbeat_age_s" to 8)
         boardTasks["t_fixture"] = json("id" to "t_fixture", "title" to "Review travel options", "body" to "Compare the two plans before booking.", "status" to "todo", "assignee" to "default", "priority" to 1)
     }
@@ -903,6 +1079,20 @@ internal class NativeExperienceFixture(private val ownerName: String = "syntheti
         runtimeStoredSessionIds[row.string("session_id")] = id
         currentRuntimeSessionIds[id] = row.string("session_id")
         profileSessionIds = profileSessionIds + (profile to (profileSessionIds[profile].orEmpty() + id))
+    }
+    /**
+     * REVIEW-DELTA7-129 NIT 5: clears "this phone sent row N" for fixed row ids a test seeds. A real Hermes never reuses a row id
+     * (messages.id is AUTOINCREMENT), but a test's fixed ids repeat in every run, so an earlier run's entry must not reach this case's rows.
+     * Only message-time kinds are touched; the chat's saved attachments, read marks and screens stay.
+     */
+    fun clearMessageTimes(rowIds: Collection<Int>) {
+        val app = androidx.test.core.app.ApplicationProvider.getApplicationContext<BeaconApplication>()
+        kotlinx.coroutines.runBlocking {
+            app.cache.edit {
+                for (profile in listOf("default", "coder", "academic")) for (chat in listOf("chat-a", "chat-b")) for (id in rowIds)
+                    delete(scope.copy(profile = profile).session(chat), "message-time:user:$id")
+            }
+        }
     }
     fun snapshot(id: String) = sessions.getValue(id).copy().apply {
         val info = getJSONObject("info"); info.keys().forEach { put(it, info.opt(it)) }
@@ -919,6 +1109,7 @@ internal class NativeExperienceFixture(private val ownerName: String = "syntheti
         val parts = path.removePrefix("/api/sessions/").split('/')
         val id = parts.first()
         val row = sessions[id]
+        historyRefusalCode?.let { return it to json("detail" to "Forbidden") }
         if (historyFailure || id in unsavedRows || row == null || profileSessionIds[profile]?.contains(id) == false) return 404 to json("detail" to "Session not found")
         val messages = row.getJSONArray("messages")
         return when (parts.getOrNull(1)) {
@@ -935,12 +1126,16 @@ internal class NativeExperienceFixture(private val ownerName: String = "syntheti
                 if (around && anchor == null) return 404 to json("detail" to "Prompt not found")
                 val end = if (around) anchor!! + 1 else if (order == "latest") (messages.length() - offset).coerceAtLeast(0) else (offset + limit).coerceAtMost(messages.length())
                 val start = if (around) anchor!! else if (order == "latest") (end - limit).coerceAtLeast(0) else offset.coerceAtMost(end)
-                val window = JSONArray((start until end).map { index ->
-                    val message = messages.getJSONObject(index)
-                    val content = message.optJSONArray("content")
-                    if (url?.queryParameter("inline_images") != "false" || content == null) message else {
-                        message.copy().put("content", nativeDisplayText(message, false))
-                    }
+                val window = JSONArray((start until end).mapNotNull { index ->
+                    val raw = messages.getJSONObject(index)
+                    val content = raw.optJSONArray("content")
+                    val message = if (url?.queryParameter("inline_images") != "false" || content == null) raw else raw.copy().put("content", nativeDisplayText(raw, false))
+                    // Hermes' _project_for_display (hermes_cli/web_routers/sessions.py:699, :713) flattens the parts first, then marks an untyped "[System:" user row
+                    // hidden; "dropped" plays a dashboard that leaves it out.
+                    val scaffold = message.string("role") == "user" && message.string("display_kind").isBlank() && message.optString("content").trimStart().startsWith("[System:")
+                    if (scaffold && scaffoldPage == "dropped") null
+                    else if (scaffold && scaffoldPage == "hidden") message.copy().put("display_kind", "hidden")
+                    else message
                 })
                 if (!around) afterNextHistoryPage?.also { afterNextHistoryPage = null }?.invoke()
                 200 to json("session_id" to id, "profile" to profile, "messages" to window, "pagination" to json("limit" to limit, "offset" to offset, "order" to order, "returned" to window.length()))
@@ -1002,7 +1197,7 @@ internal class NativeExperienceFixture(private val ownerName: String = "syntheti
         method == "PUT" && path == "/api/profiles/$profile/description" -> { profileDescription = body.getString("description"); 200 to json("ok" to true, "description" to profileDescription) }
         path == "/api/plugins/beacon/mobile/proactive" -> {
             if (proactiveRouteMissing) return 404 to json("detail" to "Unknown route")
-            if (proactiveStatusCode != 200) return proactiveStatusCode to json("detail" to "Email access needs attention")
+            if (proactiveStatusCode != 200) return proactiveStatusCode to json("detail" to proactiveFailureDetail)
             if (method == "PUT" && proactiveSaveStatusCode != 200) return proactiveSaveStatusCode to json("detail" to "Settings change refused")
             if (method == "GET" && holdNextProactiveRead.getAndSet(false)) { proactiveReadCaptured.countDown(); check(releaseProactiveRead.await(10, java.util.concurrent.TimeUnit.SECONDS)) }
             if (method == "PUT") {
@@ -1113,6 +1308,17 @@ internal class NativeExperienceFixture(private val ownerName: String = "syntheti
             }
             200 to json("events" to JSONArray().apply { event?.let { put(JSONObject(it.toString())) } }, "next_cursor" to (event?.optLong("seq") ?: after))
         }
+        path.startsWith("/api/plugins/beacon/mobile/notifications/events/") && path.endsWith("/answer") -> {
+            val event = incomingNotification
+            if (event == null || path.substringBeforeLast('/').substringAfterLast('/') != event.string("event_id") ||
+                event.string("profile") != profile || event.string("state") != "pending" ||
+                body.string("request_id") != event.string("request_id") || rejectNotificationAnswer)
+                409 to json("detail" to "Request changed")
+            else {
+                event.put("state", "answered")
+                200 to json("status" to "answered", "event_id" to event.getString("event_id"))
+            }
+        }
         path.startsWith("/api/plugins/beacon/mobile/notifications/events/") -> {
             val id = path.substringAfterLast('/')
             val event = incomingNotification?.takeIf { it.string("event_id") == id && it.string("profile") == profile }
@@ -1145,7 +1351,7 @@ internal class NativeExperienceFixture(private val ownerName: String = "syntheti
             }))
         }
         path == "/api/plugins/beacon/mobile/bot-mode" -> 200 to json("bots" to JSONArray(botProfiles.map { json("profile" to it, "title" to it, "description" to "Synthetic bot") }), "spaces" to JSONArray().apply { if(!roomDeleted) put(json("room_id" to "fixture-room", "name" to roomName)) }, "capabilities" to roomCapabilities())
-        path == "/api/plugins/beacon/mobile/bot-mode/chat" && method == "POST" -> {
+        path == "/api/plugins/beacon/mobile/bot-mode/chat" && method == "POST" -> botChatResponse ?: run {
             val bot = body.getString("bot"); check(bot in setOf("default", "coder"))
             val id = "bot-$bot"
             sessions.putIfAbsent(id, history(id, "Bot Chat", JSONArray()))
@@ -1212,7 +1418,14 @@ internal class NativeExperienceFixture(private val ownerName: String = "syntheti
             else if (body.getInt("expected_revision") != info.optInt("runtime_revision")) 409 to json("detail" to "revision_conflict")
             else { info.put("pinned", body.getBoolean("pinned")).put("hidden", false).put("runtime_revision", info.optInt("runtime_revision") + 1); 200 to json("ok" to true, "session_id" to id, "pinned" to body.getBoolean("pinned")) }
         }
-        path.startsWith("/api/sessions/") -> stockSession(path, profile, url)
+        path.startsWith("/api/sessions/") -> {
+            if (method == "GET" && path == holdHistoryFor?.let { "/api/sessions/$it" }) {
+                holdHistoryFor = null
+                historyReadHeld.countDown()
+                check(releaseHeldHistory.await(10, java.util.concurrent.TimeUnit.SECONDS))
+            }
+            stockSession(path, profile, url)
+        }
         // The plugin's admin_api.enable_plugin_for_profile: Hermes' own activation for that one profile (profile in the body); idempotent.
         path == "/api/plugins/beacon/admin/profile-plugin/enable" && method == "POST" -> {
             profileEnableGate?.await(30, java.util.concurrent.TimeUnit.SECONDS)
@@ -1245,7 +1458,7 @@ internal class NativeExperienceFixture(private val ownerName: String = "syntheti
         path == "/auth/logout" -> 200 to json("ok" to true)
         // Like Hermes' own route: the profile's current model and provider beside the provider list. /api/profile/defaults reads the model from here (since b8dbad4c).
         path == "/api/model/options" -> 200 to json("model" to profileModel, "provider" to "fixture", "providers" to JSONArray().put(json("slug" to "fixture", "name" to "Configured provider", "models" to JSONArray(listOf("synthetic-model", "other-model", "confirm-model")))))
-        path == "/api/plugins/beacon/admin/model-capabilities" -> {
+        path == "/api/plugins/beacon/admin/model-capabilities" -> if (failReasoningOptions) 503 to json("detail" to "Synthetic capabilities outage") else {
             if (holdReasoningOptions.getAndSet(false)) {
                 reasoningOptionsHeld.countDown()
                 check(releaseReasoningOptions.await(30, java.util.concurrent.TimeUnit.SECONDS))
@@ -1405,15 +1618,35 @@ internal class NativeExperienceFixture(private val ownerName: String = "syntheti
         check(request.url.host == "ui-fixture.invalid")
         val socketId = nativeSocketSequence.incrementAndGet()
         val socket = object : WebSocket {
+            init { socketsById[socketId] = listener to this }
             override fun request() = request
             override fun queueSize() = 0L
-            override fun send(bytes: ByteString) = false
+            private var fileHeader: JSONObject? = null
+            private val filePieces = okio.Buffer()
+
+            override fun send(bytes: ByteString): Boolean {
+                if (!stagedFileRelay) return false
+                if (bytes[0] == PIECE_HEAD) {
+                    fileHeader = JSONObject(bytes.substring(1).utf8())
+                    filePieces.clear()
+                    return true
+                }
+                if (bytes[0] != PIECE_MORE && bytes[0] != PIECE_LAST) return false
+                val header = fileHeader ?: return false
+                filePieces.write(bytes.substring(1))
+                val head = header.getString("head")
+                val tail = header.getString("tail")
+                val id = JSONObject(head + tail).getString("id")
+                listener.onMessage(this, okio.Buffer().writeByte(PIECE_ACK.toInt()).writeLong(filePieces.size).writeUtf8(id).readByteString())
+                return if (bytes[0] == PIECE_LAST) send(head + filePieces.readUtf8() + tail) else true
+            }
             override fun close(code: Int, reason: String?): Boolean { closedSockets += socketId; return true }
             override fun cancel() { closedSockets += socketId }
             override fun send(text: String): Boolean {
                 val frame = JSONObject(text)
                 if (!frame.has("method")) {
                     beforePromptResponse?.also { beforePromptResponse = null }?.invoke()
+                    if (failingPromptResponses.getAndUpdate { (it - 1).coerceAtLeast(0) } > 0) return false
                     if (rejectPromptResponse) { rejectPromptResponse = false; return false }
                     nativeServerResponses += frame.copy()
                     frame.opt("id")?.takeIf { it != JSONObject.NULL }?.let { openNativeServerRequests.remove(it.toString()); vaultPromptAnswered(it.toString(), frame.optJSONObject("result")?.optString("value").orEmpty()) }
@@ -1429,6 +1662,9 @@ internal class NativeExperienceFixture(private val ownerName: String = "syntheti
                 try {
                     val method = frame.getString("method")
                     nativeSocketMethods.add(socketId to method)
+                    if (socketId in silentSockets || silentHermes) return true
+                    if (method == "session.resume") frame.optJSONObject("params")?.string("session_id")?.takeIf(String::isNotBlank)?.let { resumedBy[socketId] = it }
+                    val resumeOrdinal = if (method == "session.resume") resumesOn(this) else 0
                     val params = frame.optJSONObject("params") ?: JSONObject()
                     if (method == "client.capabilities") {
                         serverRequestCapabilities[this] = params.optBoolean("server_requests")
@@ -1439,11 +1675,28 @@ internal class NativeExperienceFixture(private val ownerName: String = "syntheti
                         "prompt.submit", "session.steer" -> params.string("session_id").takeIf(String::isNotBlank)?.let(pendingNativeStreams::add)
                         "session.active_list" -> params.string("current_session_id").takeIf(String::isNotBlank)?.let(pendingNativeStreams::add)
                     }
+                    val projectMove = method in setOf("session.cwd.set", "session.workspace.move") ||
+                        method == "session.mutate" && params.string("operation") == "workspace"
+                    if (projectMove && refuseNextProjectMove.getAndSet(false)) {
+                        projectMoveCaptured.countDown()
+                        Thread {
+                            releaseProjectMove.await(10, java.util.concurrent.TimeUnit.SECONDS)
+                            listener.onMessage(this, json("jsonrpc" to "2.0", "id" to frame.getString("id"),
+                                "error" to json("code" to 4009, "message" to "session busy")).toString())
+                        }.apply { isDaemon = true; start() }
+                        return true
+                    }
                     val result = rpc(method, params)
                     // A prompt that started a turn (not one Hermes queued behind another) has its start retained for replay. A canonical submit retains its own admission-stamped
                     // start in startCanonicalTurn (Hermes answers it "queued" and then claims it), so only the plain gateway is covered here: one start per turn, not two.
                     if (method == "prompt.submit" && !canonicalAuthority && nativeTurnStatus == "working") retainMessageStart(params.string("session_id"))
                     val response = json("jsonrpc" to "2.0", "id" to frame.getString("id"), "result" to result).toString()
+                    // steer-129 part 4: a receipt answer held on its own gate (the end's proof lookup), every other answer goes as usual.
+                    receiptGate?.takeIf { method == "prompt.receipt" && (receiptGateFor == null || params.string("admission_id") == receiptGateFor) }?.let { gate ->
+                        receiptsHeld.incrementAndGet()
+                        Thread { gate.await(30, java.util.concurrent.TimeUnit.SECONDS); listener.onMessage(this, response) }.apply { isDaemon = true; name = "beacon-receipt-test-response"; start() }
+                        return true
+                    }
                     if (method == "projects.get" && holdNextProjectDetail) {
                         holdNextProjectDetail = false
                         projectDetailCaptured.countDown()
@@ -1463,9 +1716,14 @@ internal class NativeExperienceFixture(private val ownerName: String = "syntheti
                         val holdEffort = method == "config.get" && params.string("key") == "reasoning" &&
                             params.string("session_id").isNotBlank() && holdNextReasoningRead.getAndSet(false)
                         if (holdEffort) reasoningReadHeld.countDown()
-                        if (holdCreateAcknowledgement && method == "session.create" || holdPromptAcknowledgement && method == "prompt.submit" || method == "prompt.submit" && holdPromptOf != null && params.string("session_id") == holdPromptOf || holdSteerAcknowledgement && method == "session.steer" || holdReceiptAcknowledgement && method == "prompt.receipt" || holdActiveListAcknowledgement && method == "session.active_list" ||
+                        if (holdCreateAcknowledgement && method == "session.create" || holdPromptAcknowledgement && method == "prompt.submit" || holdStagingAcknowledgement && method in setOf("image.attach_bytes", "image.attach") || method == "prompt.submit" && holdPromptOf != null && params.string("session_id") == holdPromptOf || holdSteerAcknowledgement && method == "session.steer" || holdReceiptAcknowledgement && method == "prompt.receipt" || holdActiveListAcknowledgement && method == "session.active_list" ||
                             holdEffort || holdConfigAcknowledgement && method == "config.set" || holdBranchAcknowledgement && method == "session.branch" || holdHiddenAcknowledgement && method == "session.set_hidden" ||
-                            holdVaultListAcknowledgement && method == "vault.list") { delayedCreates += { listener.onMessage(this, response) }; heldSockets += listener to this; true } else false
+                            holdVaultListAcknowledgement && method == "vault.list" || holdAnswerAcknowledgement && method in setOf("approval.respond", "clarify.respond") ||
+                            holdSnapshotReads && method == "session.resume" && params.optBoolean("omit_messages") && resumeOrdinal > 1 ||
+                            method == "session.resume" && holdNextResumeOf != null && params.string("session_id") == holdNextResumeOf && run { holdNextResumeOf = null; true } ||
+                            holdMutationAcknowledgement && method == "session.mutate") {
+                            delayedCreates += { listener.onMessage(this, response) }; heldSockets += listener to this; true
+                        } else false
                     }
                     if (!deferred) listener.onMessage(this, response)
                     if (!deferred && method == "session.events.since") {
@@ -1495,10 +1753,15 @@ internal class NativeExperienceFixture(private val ownerName: String = "syntheti
                     val refusal = json("jsonrpc" to "2.0", "id" to frame.getString("id"), "error" to json("code" to error.code, "message" to error.message).apply {
                         // Like Hermes' _refusal_data: the reason, plus the field when the refusal names one.
                         error.field?.let { put("data", json("reason" to error.message, "field" to it)) }
+                        if (error.notAdmitted) put("data", json("admitted" to false))
                     }).toString()
-                    if (holdResumeRefusals && frame.optString("method") == "session.resume") heldRefusals += { listener.onMessage(this, refusal) }
-                    // S1d: a held prompt's refusal waits for the release like its answer would.
-                    else if (holdPromptAcknowledgement && frame.optString("method") == "prompt.submit") synchronized(delayedCreates) { delayedCreates += { listener.onMessage(this, refusal) }; heldSockets += listener to this }
+                    if (holdResumeRefusals && frame.optString("method") == "session.resume" ||
+                        holdConfigRefusals && frame.optString("method") == "config.set") heldRefusals += { listener.onMessage(this, refusal) }
+                    // A held send or steer refusal waits for release like its answer would.
+                    else if (holdPromptAcknowledgement && frame.optString("method") == "prompt.submit" ||
+                        holdSteerAcknowledgement && frame.optString("method") == "session.steer") synchronized(delayedCreates) {
+                        delayedCreates += { listener.onMessage(this, refusal) }; heldSockets += listener to this
+                    }
                     else listener.onMessage(this, refusal)
                 } catch (error: IllegalArgumentException) {
                     val missing = error.message == "Synthetic session missing"
@@ -1530,6 +1793,10 @@ internal class NativeExperienceFixture(private val ownerName: String = "syntheti
         if (method != "session.resume" && params.string("session_id") in reapedRuntimes) throw FixtureRpcFailure(4001, "session not found")
         val id = params.string("session_id").let { runtimeStoredSessionIds[it] ?: it.removePrefix("runtime-") }
         return when (method) {
+            // steer-129 part 6: Hermes' liveness probe, asked of a socket kept through the background. A canonical socket answers it from
+            // AuthorityConnection.ping (gateway/session_controls.py:540-544), which refuses any non-empty params with 4001 invalid_params, and the
+            // app always sends the profile; the legacy sidecar (tui_gateway/contracts/liveness.py) answers pong. The gate counts the refusal as life.
+            "ping" -> if (canonicalAuthority) throw FixtureRpcFailure(4001, "invalid_params") else json("pong" to true)
             "subagent.list" -> json("subagents" to JSONArray())
             "delegation.status" -> json("active" to JSONArray())
             "process.list" -> json("processes" to JSONArray())
@@ -1555,7 +1822,8 @@ internal class NativeExperienceFixture(private val ownerName: String = "syntheti
             "projects.tree" -> json("projects" to JSONArray().put(json("id" to "p_project_a", "label" to "Travel", "path" to "C:/synthetic-workspace", "sessionCount" to 2)), "scoped_session_ids" to JSONArray().put("chat-a").put("chat-b"))
             "projects.project_sessions" -> json("project" to json("id" to params.getString("project_id"), "label" to "Travel", "sessionIds" to JSONArray().put("chat-a").put("chat-b"), "previewSessions" to JSONArray().put(json("id" to "chat-a", "title" to "Travel planning", "profile" to scope.profile))))
             "session.resume" -> {
-                if (id == storageUnavailableOnResume) throw FixtureRpcFailure(503, "storage_unavailable")
+                if (id == storageUnavailableOnResume) throw FixtureRpcFailure(if (canonicalAuthority) 4001 else 503, "storage_unavailable")
+                if (id == missingFolderOnResume) throw FixtureRpcFailure(4001, "invalid_params", "cwd")
                 require(!historyFailure) { "Synthetic history unavailable" }
                 if (failingResumes.getAndUpdate { (it - 1).coerceAtLeast(0) } > 0) throw FixtureRpcFailure(resumeFailureCode, if (resumeFailureCode == 403) "forbidden" else "Synthetic resume unavailable")
                 if (profileSessionIds[params.string("profile")]?.contains(id) == false) throw IllegalArgumentException("Synthetic session missing")
@@ -1570,7 +1838,12 @@ internal class NativeExperienceFixture(private val ownerName: String = "syntheti
                         remove("session_key"); getJSONObject("info").remove("stored_session_id")
                         // Like Hermes' canonical resume (gateway/session_controls.py): the snapshot always lists its open prompts, here none; a server request answers through the stream.
                         put("stored_session_id", id).put("execution_generation", 7).put("running", nativeTurnStatus in setOf("working", "waiting")).put("prompts", JSONArray(canonicalOpenPrompts.map { it.copy() }))
+                        put("open_requests", JSONArray(openNativeServerRequests.values.filter { it.optJSONObject("params")?.string("session_id") == id }))
                         lostPending?.let { put("pending", JSONArray(it.toString())) }
+                        canonicalRunning?.let { (admission, generation) ->
+                            put("execution_generation", generation).put("running", true)
+                            put("pending", JSONArray(listOf(json("admission_id" to admission, "status" to "started", "execution_generation" to generation))))
+                        }
                         getJSONObject("info").put("profile_name", params.string("profile")).apply {
                             if (omitCanonicalResumeProfile) remove("profile_id") else put("profile_id", canonicalProfileId(params.string("profile")))
                         }
@@ -1579,15 +1852,20 @@ internal class NativeExperienceFixture(private val ownerName: String = "syntheti
                     // Hermes' resume counts the chat's rows (gateway/session_controls.py:130/135); the reconcile after a cut-short replay requires it. Only the
                     // eviction cases (CHATFIX-121) get it, so every other case keeps its answer.
                     if (replayEvictedThrough > 0) put("message_count", rows("messages").size)
+                    if (canonicalAuthority) messageMenuRevision?.let { revision ->
+                        put("revision", revision).put("message_count", rows("messages").size)
+                    }
                     put("messages", JSONArray(if (params.optBoolean("omit_messages")) emptyList<JSONObject>() else rows("messages").map { message -> message.copy().apply {
                         put("text", nativeDisplayText(message, params.optBoolean("inline_images", true)))
-                        remove("content"); remove("attachments")
+                        // Hermes' canonical resume keeps each stored row's content as stored (gateway/session_controls.py:692-699): resumeKeepsContent plays that.
+                        if (!resumeKeepsContent) remove("content")
+                        remove("attachments")
                         if (has("id")) put("row_id", remove("id"))
                     } }))
                 }
                     ?: throw IllegalArgumentException("Synthetic session missing")
             }
-            "session.history" -> { require(!historyFailure) { "Synthetic history unavailable" }; sessions[id]?.copy()?.apply { put("session_key", id); remove("stored_session_id"); getJSONObject("info").put("stored_session_id", id) } ?: throw IllegalArgumentException("Synthetic session missing") }
+            "session.history" -> { historyRefusalCode?.let { throw FixtureRpcFailure(it, "forbidden") }; require(!historyFailure) { "Synthetic history unavailable" }; sessions[id]?.copy()?.apply { put("session_key", id); remove("stored_session_id"); getJSONObject("info").put("stored_session_id", id) } ?: throw IllegalArgumentException("Synthetic session missing") }
             "session.info" -> {
                 require(canonicalAuthority && sessions.containsKey(id)) { "Synthetic session missing" }
                 json("source" to "android", "lazy" to true, "desktop_protocol" to "hermes-gateway-v1", "profile_name" to params.string("profile")).apply {
@@ -1647,9 +1925,11 @@ internal class NativeExperienceFixture(private val ownerName: String = "syntheti
                 val rows = JSONArray()
                 if (stored != null && sessions.containsKey(stored) && currentRuntimeSessionIds[stored]?.let { it == runtime } != false) rows.put(json("id" to runtime, "session_key" to stored, "status" to observedStatus))
                 nativeStatusProbes.add(observedStatus)
+                if (runtime.isNotBlank()) nativeTurnLooks.add(observedStatus)
                 json("sessions" to rows)
             }
-            "session.usage" -> json("input_tokens" to 100, "output_tokens" to 20, "context_window" to 32000)
+            "session.usage", "session.stats" -> usageRefusal?.let { throw FixtureRpcFailure(it.first, it.second) } ?: usageAnswers[id]?.let { JSONObject(it.toString()) } ?: json("input_tokens" to 100, "output_tokens" to 20, "context_window" to 32000)
+            "session.context_breakdown" -> breakdownAnswers[id]?.let { JSONObject(it.toString()) } ?: throw IllegalArgumentException("Synthetic fixture has no response for $method")
             // Like Hermes for a live session: the agent reports "github-copilot" and the "copilot" row is the one marked current.
             "model.options" -> json("model" to profileModel, "provider" to "github-copilot", "providers" to JSONArray()
                 .put(json("slug" to "other", "name" to "Other provider", "is_current" to false, "models" to JSONArray(listOf("synthetic-model"))))
@@ -1671,19 +1951,40 @@ internal class NativeExperienceFixture(private val ownerName: String = "syntheti
             "session.branch" -> { val key = "branch-${sequence.incrementAndGet()}"; val rows = sessions.getValue(id).getJSONArray("messages"); history(key, params.string("name", "Branch"), JSONArray((0 until params.optInt("count", rows.length()).coerceIn(0, rows.length())).map(rows::get))).also { sessions[key] = it } }
             "session.compress" -> json("status" to "aborted")
             "session.undo" -> { sessions.getValue(id).put("messages", JSONArray()); json("ok" to true) }
+            "session.mutate" -> {
+                if (params.string("operation") == "model" && modelConfirmationWarnings != null) return json(
+                    "session_id" to id, "operation" to "model", "status" to "confirmation_required",
+                    "confirm_required" to true, "confirm" to "fixture-confirm", "confirm_message" to modelConfirmationDetail,
+                    "warnings" to modelConfirmationWarnings,
+                )
+                val revision = messageMenuRevision ?: throw FixtureRpcFailure(4001, "Unsupported test mutation")
+                require(canonicalAuthority && params.string("operation") == "rewind" && params.getInt("expected_revision") == revision &&
+                    params.getInt("expected_generation") == 7 && params.string("request_id").isNotBlank())
+                val target = params.getJSONObject("payload").getLong("target_message_id")
+                val saved = sessions.getValue(id)
+                val rows = saved.rows("messages")
+                val at = rows.indexOfLast { it.string("role") == "user" }
+                require(at >= 0 && rows[at].getLong("row_id") == target)
+                saved.put("messages", JSONArray(rows.take(at)))
+                messageMenuRevision = revision + 1
+                json("session_id" to id, "operation" to "rewind", "revision" to revision + 1, "execution_generation" to 7,
+                    "rewound_count" to rows.size - at, "target_message" to json("id" to target, "role" to "user"))
+            }
             "config.get" -> if (params.string("key") == "provider") json("model" to profileModel, "provider" to "fixture")
                 else json("value" to when (params.string("key")) { "approvals.mode" -> if (profileIsolationBots) isolationApprovals.getValue(params.string("profile")) else approvalMode; "reasoning" -> params.string("session_id").takeIf(String::isNotBlank)?.let { sessionReasoning[id] } ?: reasoningEffort; else -> reasoningEffort })
             "config.set" -> {
                 val key = params.string("key")
                 val value = params.string("value")
                 if (key == "model") {
+                    failNextModelUpdate?.let { failure -> failNextModelUpdate = null; throw FixtureRpcFailure(failure.first, failure.second) }
                     val requested = value
                     val model = requested.substringBefore(" --provider ")
-                    if (model == "confirm-model" && !params.optBoolean("confirm_expensive_model")) return json("key" to "model", "value" to model, "confirm_required" to true, "confirm_message" to "This selected model requires your confirmation.")
+                    if (model == "confirm-model" && !params.optBoolean("confirm_expensive_model")) return json("key" to "model", "value" to model, "confirm_required" to true, "confirm_message" to modelConfirmationDetail)
                     sessions.getValue(id).getJSONObject("info").put("model", model).put("provider", requested.substringAfter(" --provider ", "fixture"))
                     return json("key" to "model", "value" to model, "confirm_required" to false)
                 }
                 if (key == "reasoning") {
+                    failNextReasoningUpdate?.let { failure -> failNextReasoningUpdate = null; throw FixtureRpcFailure(failure.first, failure.second) }
                     if (params.string("session_id").isBlank()) reasoningEffort = value else sessionReasoning[id] = value
                     if (persistReasoningInRow && params.string("session_id").isNotBlank()) {
                         sessions.getValue(id).getJSONObject("info").put("reasoning_effort", value)
@@ -1712,6 +2013,7 @@ internal class NativeExperienceFixture(private val ownerName: String = "syntheti
                 json("pairs" to JSONArray().apply { repeat(commandDistractors) { put(JSONArray().put("/candidate$it").put("The help text describes another command")) } }.put(JSONArray().put("/help").put("Show available commands")).put(JSONArray().put("/model").put("Choose a model")).apply { extraCommands.forEach { (name, description) -> put(JSONArray().put(name).put(description)) } })
             }
             "prompt.submit" -> {
+                if (params.string("text") == refusePromptText) throw FixtureRpcFailure(4001, "invalid_params", notAdmitted = true)
                 failNextPrompt?.let { failNextPrompt = null; throw FixtureRpcFailure(it.first, it.second) }
                 if (canonicalAuthority) {
                     val submission = params.string("submission_id")
@@ -1735,6 +2037,8 @@ internal class NativeExperienceFixture(private val ownerName: String = "syntheti
                     val result = json("admission_id" to admission, "ref" to json("profile_id" to canonicalProfileId(params.string("profile")), "session_id" to id),
                         "sequence" to rowId, "status" to "queued", "outcome" to null, "authority_epoch" to 1, "execution_generation" to null)
                     canonicalAdmissions[admission] = result.copy()
+                    // REVIEW-DELTA5-129 SHOULD 1: an answer naming neither the admission nor the row, as a gateway shape could.
+                    if (namelessSubmitAnswer.get()) return json("status" to "queued", "outcome" to null, "authority_epoch" to 1)
                     canonicalSubmissions["$id|${params.string("submission_id")}"] = params.keys().asSequence().filter { it != "session_id" && it != "profile" }.sorted()
                         .joinToString("\u0000") { "$it=${params.opt(it)}" } to admission
                     canonicalAdmissionInputs[admission] = Triple(id, params.string("submission_id"), params.string("text"))
@@ -1746,13 +2050,19 @@ internal class NativeExperienceFixture(private val ownerName: String = "syntheti
                 } else {
                     nativeTurnStatus = "working"
                     if (persistTerminalMessages) sessions[id]?.optJSONArray("messages")?.put(json("role" to "user", "text" to params.string("text"), "row_id" to rowId))
+                    if (namelessSubmitAnswer.get()) return json("status" to "queued")
                     json("status" to "streaming", "user_row_id" to rowId)
                 }
             }
-            "session.steer" -> { steerFailureCode?.let { throw FixtureRpcFailure(it, "Synthetic steer refusal") }; json("status" to steerStatus, "accepted" to (steerStatus != "rejected")) }
+            "session.steer" -> {
+                steerFailureCode?.let { throw FixtureRpcFailure(it, "Synthetic steer refusal") }
+                if (staleSteerGeneration != null && params.optInt("execution_generation", -1) == staleSteerGeneration) throw FixtureRpcFailure(4009, "stale_generation")
+                json("status" to steerStatus, "accepted" to (steerStatus != "rejected"))
+            }
             "prompt.receipt" -> (canonicalAdmissions[params.string("admission_id")]?.copy()?.also {
                 require(it.getJSONObject("ref").string("session_id") == id) { "Synthetic admission belongs to another session" }
-            } ?: json("status" to admissionReceiptStatus, "outcome" to admissionReceiptOutcome, "admission_id" to params.string("admission_id"), "ref" to json("profile_id" to canonicalProfileId(params.string("profile")), "session_id" to id))).apply {
+            } ?: localAdmissionReceipts[params.string("admission_id")]?.copy()
+                ?: if (receiptsOnlyForAdmissions) throw FixtureRpcFailure(4004, "not_found") else json("status" to admissionReceiptStatus, "outcome" to admissionReceiptOutcome, "admission_id" to params.string("admission_id"), "ref" to json("profile_id" to canonicalProfileId(params.string("profile")), "session_id" to id))).apply {
                     admissionReceiptIdOverride?.let { put("admission_id", it) }
                     val ref = getJSONObject("ref")
                     admissionReceiptRefOverride?.let { ref.put("session_id", it) }
@@ -1767,6 +2077,7 @@ internal class NativeExperienceFixture(private val ownerName: String = "syntheti
             // Like Hermes (hermes_state_runtime.resolve_unknown_session_input): only the lost row's own generation lets it go; it ends interrupted.
             // Like Hermes' canonical prompt answer: the open prompt is settled once; a second answer finds it already resolved.
             "approval.respond", "clarify.respond" -> {
+                if (refuseCanonicalAnswer) throw FixtureRpcFailure(4001, "invalid_params")
                 val id = params.string("prompt_id")
                 val open = canonicalOpenPrompts.firstOrNull { it.string("prompt_id") == id }
                 if (open != null) { canonicalOpenPrompts.remove(open); respondedPrompts += id to params.string("choice", params.string("answer")) }
@@ -1787,7 +2098,19 @@ internal class NativeExperienceFixture(private val ownerName: String = "syntheti
             }
             "vault.list", "vault.sources", "vault.source.set", "vault.unlock", "vault.lock", "vault.add", "vault.remove" -> vaultRpc(method, params)
             // CHATQA-121 follow-up 5: like Hermes' image.attach_bytes, the bytes are staged under a path of their own, a new one each call.
-            "image.attach_bytes" -> json("attached" to true, "path" to "/synthetic/staged/image-${sequence.incrementAndGet()}.png", "mime" to "image/png")
+            "image.attach_bytes" -> {
+                val filename = params.string("filename")
+                if (filename == invalidImageFilename) throw FixtureRpcFailure(4001, "invalid_params")
+                val mime = stagedImageMime?.invoke(filename) ?: "image/png"
+                val extension = if (mime == "image/jpeg") "jpg" else "png"
+                json("attached" to true, "path" to "/synthetic/staged/image-${sequence.incrementAndGet()}.$extension", "mime" to mime)
+            }
+            // fixrev-send-129 part 4: a Hermes without session authority attaches a photo it got by /api/files/upload by its path (tui_gateway image.attach).
+            "image.attach" -> {
+                legacyImageAttachFailure?.let { (code, detail) -> throw FixtureRpcFailure(code, detail) }
+                if (answerLegacyImageAttach) json("attached" to true, "path" to params.string("path").trim('"'))
+                else throw IllegalArgumentException("Synthetic fixture has no response for $method")
+            }
             "image.detach" -> json("detached" to true)
             else -> throw IllegalArgumentException("Synthetic fixture has no response for $method")
         }.also { reply ->

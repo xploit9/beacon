@@ -107,7 +107,7 @@ class MixedTimelineJourneyTest {
     @Test fun completedCallThenImageAndReplyKeepOrderThroughFailedRefreshAndProcessReopen() {
         val image = json("id" to "attachment-a", "name" to "image.png", "mime" to "image/png", "scope_key" to "fixture-scope", "staged_base64" to "Zml4dHVyZQ==")
         val input = QueuedMessage("fix it please", listOf(image), id = "local-image", state = "accepted", afterRowId = "",
-            submissionId = "submission-image", admissionId = "admission-image", createdAt = 1_800_000_001_000L)
+            submissionId = "submission-image", admissionId = "admission-image", createdAt = 1_799_999_980_000L, sentAt = 1_800_000_001_000L)
         val call = CallTranscript("call-a:user:1", "user", "Earlier call", at = 1_799_999_990_000L)
         fun display(rows: List<Message>, local: List<QueuedMessage>, calls: List<CallTranscript>) = interleaveCallMessages(
             chatTimelineMessages(rows, local), calls.map { Message("call:${it.eventId}", it.role, it.text, recordedAt = it.at) })
@@ -157,7 +157,7 @@ class MixedTimelineJourneyTest {
         assertEquals("", pendingSendBoundary(listOf(steering, hidden)))
     }
 
-    @Test fun anAlreadyAccepted1132ItemUsesOnlyAClearSavedTimeBoundaryAndKeepsItsIdentity() {
+    @Test fun anAlreadyAccepted1132ItemNeedsARowBoundaryAndKeepsItsIdentity() {
         val old = json("id" to "old-image", "text" to "fix it please", "created_at" to 1_800_000_010_000L,
             "state" to "accepted", "admission_id" to "old-admission", "submission_id" to "old-submission",
             "attachments" to JSONArray().put(json("name" to "old.png", "mime" to "image/png", "staged_base64" to "Zml4dHVyZQ==")))
@@ -166,8 +166,8 @@ class MixedTimelineJourneyTest {
         val before = Message("1", "assistant", "Earlier", recordedAt = 1_800_000_000_000L)
         val after = Message("2", "assistant", "Later work", recordedAt = 1_800_000_020_000L)
         val ordered = chatTimelineMessages(listOf(before, after), listOf(decoded))
-        assertEquals(listOf("1", "queued:old-image", "2"), ordered.map { it.id })
-        assertEquals("local_input", ordered[1].displayKind)
+        assertEquals(listOf("1", "2", "queued:old-image"), ordered.map { it.id })
+        assertEquals("An old queue clock cannot identify the message's turn", "local_input_unresolved", ordered.last().displayKind)
         assertEquals("old-submission", decoded.submissionId)
         assertEquals("old-admission", decoded.admissionId)
         assertEquals("", decoded.rowId)

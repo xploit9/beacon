@@ -121,15 +121,22 @@ def test_the_session_context_needs_no_call_and_carries_no_call_bound_fields(larg
     assert store.reads == ['native-stored']
 
 
-def test_a_warm_read_is_served_from_the_cache_in_under_100_ms_on_a_large_state_db(large):
+def test_a_warm_read_is_served_from_the_cache_in_under_100_ms_on_a_large_state_db(large, monkeypatch):
     api, client, store, _ = large
-    cold, cold_ms = _context(client)
-    assert cold.status_code == 200, cold.text
-    warm = []
-    for _ in range(5):
-        response, elapsed = _context(client)
-        assert response.status_code == 200 and response.json() == cold.json()
-        warm.append(elapsed)
+    @contextlib.asynccontextmanager
+    async def route_only(_app):
+        yield
+
+    # Reuse the server loop without the live dashboard's unrelated background work.
+    monkeypatch.setattr(client.app.router, 'lifespan_context', route_only)
+    with client:
+        cold, cold_ms = _context(client)
+        assert cold.status_code == 200, cold.text
+        warm = []
+        for _ in range(5):
+            response, elapsed = _context(client)
+            assert response.status_code == 200 and response.json() == cold.json()
+            warm.append(elapsed)
     assert store.reads == ['native-stored'], 'warm reads touch neither the store nor the profile files'
     assert max(warm) < 100, warm
     assert cold_ms < 1000, cold_ms

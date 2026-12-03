@@ -35,7 +35,7 @@ class NativeAdmissionGuardDeviceTest {
         store.write(auth)
         val first = requireNotNull(store.incidentAdmission(auth.scope()))
         val rotated = requireNotNull(auth.bearer).copy(accessToken = "fixture-rotated-access", refreshToken = "fixture-rotated-refresh")
-        assertTrue(store.replaceBearer(requireNotNull(auth.bearer), rotated))
+        assertTrue(store.replaceBearer(requireNotNull(auth.bearer), rotated, store.read(auth.origin).signInAdmission))
         assertEquals(first, store.incidentAdmission(auth.scope()))
         fun select(profile: String) = runBlocking {
             val current = store.read(auth.origin)

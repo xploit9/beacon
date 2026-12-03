@@ -25,12 +25,12 @@ class RedesignIslandTest {
         listOf("completion", "task_result", "activity_end", "incoming_call", "failed").forEach { assertFalse(ongoingNativeKind(it)) }
     }
     @Test fun notificationActionsCannotInventChoices() {
-        val route = json("kind" to "approval","preview" to json("complete" to true),"actions" to org.json.JSONArray().put(json("value" to "once")).put(json("value" to "deny")))
+        val route = json("kind" to "approval","request_id" to "qa-approval","preview" to json("complete" to true),"actions" to org.json.JSONArray().put(json("value" to "once")).put(json("value" to "deny")))
         assertTrue(validNativeAnswer(route, "once"))
         assertFalse(validNativeAnswer(route, "always"))
         assertFalse(validNativeAnswer(route, ""))
         assertFalse(validNativeAnswer(route, "x".repeat(1025)))
-        assertTrue(validNativeAnswer(json("kind" to "clarify","preview" to json("complete" to true),"text_reply" to true), "Fixture answer"))
+        assertTrue(validNativeAnswer(json("kind" to "clarify","request_id" to "qa-question","preview" to json("complete" to true),"text_reply" to true), "Fixture answer"))
         route.getJSONObject("preview").put("complete",false)
         assertFalse(validNativeAnswer(route,"once"));assertTrue(validNativeAnswer(route,"deny"))
     }
@@ -40,8 +40,21 @@ class RedesignIslandTest {
         assertTrue(notificationFallback("clarify").second.contains("answer"))
     }
     @Test fun denyStaysVisibleWhenNativeOffersFourApprovalChoices() {
-        val route = json("preview" to json("complete" to true),"actions" to org.json.JSONArray(listOf("once", "session", "always", "deny").map { json("value" to it) }))
+        val route = json("request_id" to "qa-approval","preview" to json("complete" to true),"actions" to org.json.JSONArray(listOf("once", "session", "always", "deny").map { json("value" to it) }))
         assertEquals(listOf("once", "session", "deny"), nativeVisibleActions(route, "approval").map { it.string("value") })
+    }
+    @Test fun anUnboundNoticeOffersNeitherButtonsNorFreeText() {
+        for (kind in listOf("approval","clarify")) {
+            val route = json("kind" to kind,"text_reply" to true,"preview" to json("complete" to true),
+                "actions" to org.json.JSONArray().put(json("value" to "deny")))
+            for (id in listOf(null,""," ")) {
+                route.put("request_id",id)
+                assertTrue(nativeVisibleActions(route,kind).isEmpty())
+                assertFalse(validNativeAnswer(route,"deny"))
+            }
+            route.put("request_id","qa-prompt")
+            assertTrue(validNativeAnswer(route,"deny"))
+        }
     }
     @Test fun aQuestionDuringBeaconsCallPopsUpWithoutSoundAndHasItsSoundAfter() {
         assertEquals(IN_CALL_PROMPT_CHANNEL, promptChannelFor("hermes-prompts-v2", ownerChanged = false, inCall = true))

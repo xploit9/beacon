@@ -1311,7 +1311,8 @@ def test_profiles_native_sibling_replacement_preserves_actor_and_native_operator
     Principal=getattr(session_contract,'SessionActor',None) or session_contract.Principal
     from gateway.session_identity import authenticated_subject
     from hermes_cli import profiles
-    from hermes_state_runtime import RuntimeStoreError
+    from store_fixtures import runtime_error
+    RuntimeStoreError = runtime_error()
     host=tmp_path/'host';qa=host/'profiles'/'qa';qa.mkdir(parents=True)
     runner=SimpleNamespace(session_authorities=[])
     def authority(home,epoch):
@@ -1503,7 +1504,7 @@ def published(payload, event_type='approval.request', seq=5):
 def marked(monkeypatch):
     ids = {}
     monkeypatch.setitem(sys.modules, 'beacon_any_site_card',
-                        SimpleNamespace(surface_for=lambda prompt_id: ids.get(prompt_id), has_surfaces=lambda: bool(ids)))
+                        SimpleNamespace(active_markers=ids.copy, surface_for=lambda prompt_id, markers: markers.get(prompt_id)))
     ids[PROMPT_ID] = 'vault-payment'
     return ids
 
@@ -1514,6 +1515,41 @@ def test_relay_marks_the_card_payment_prompt_in_a_live_event(transport, marked):
     assert out['params']['payload'] == {**prompt(), 'surface': 'vault-payment'}
     assert {key: value for key, value in out['params'].items() if key != 'payload'} == {key: value for key, value in json.loads(raw)['params'].items() if key != 'payload'}
     assert out['method'] == 'event' and out['jsonrpc'] == '2.0'
+
+
+def test_one_marker_scan_per_frame_observes_the_next_frames_marker_changes(transport, tmp_path, monkeypatch):
+    card = transport._card_markers()
+    monkeypatch.setattr(card, '_store_dir', lambda: tmp_path)
+    marker = tmp_path / (PROMPT_ID + '.json')
+    marker.write_text(json.dumps({'surface': 'vault-payment', 'key': 's', 'until': time.time() + 60}))
+    expired = tmp_path / (OTHER_ID + '.json')
+    expired.write_text(json.dumps({'surface': 'vault-payment', 'key': 's', 'until': 0}))
+    scans = []
+    read = card._marked
+    def counted(folder):
+        scans.append(folder)
+        return read(folder)
+    monkeypatch.setattr(card, '_marked', counted)
+    raw = json.dumps({'result': {'prompts': [prompt(), prompt(OTHER_ID, surface='old'), prompt()]}})
+    out = json.loads(transport.annotate(raw))['result']['prompts']
+    assert [item.get('surface') for item in out] == ['vault-payment', None, 'vault-payment']
+    assert not expired.exists() and scans == [tmp_path]
+    marker.unlink()
+    assert transport.annotate(raw) is raw
+    assert scans == [tmp_path, tmp_path]
+
+
+def test_marker_expiring_during_a_frame_leaves_a_newer_marker_for_the_next_frame(transport, tmp_path, monkeypatch):
+    card = transport._card_markers()
+    monkeypatch.setattr(card, '_store_dir', lambda: tmp_path)
+    monkeypatch.setattr(card, '_wall', lambda: 100)
+    path = tmp_path / (PROMPT_ID + '.json')
+    path.write_text(json.dumps({'surface': 'vault-payment', 'key': 's', 'until': 101}))
+    snapshot = card.active_markers()
+    monkeypatch.setattr(card, '_wall', lambda: 102)
+    path.write_text(json.dumps({'surface': 'vault-payment', 'key': 's', 'until': 120}))
+    assert card.surface_for(PROMPT_ID, snapshot) is None
+    assert card.surface_for(PROMPT_ID) == 'vault-payment'
 
 
 def test_relay_marks_the_prompt_in_the_snapshot_and_in_replayed_events(transport, marked):
@@ -1550,7 +1586,7 @@ def test_relay_leaves_every_frame_it_has_nothing_to_say_about_exactly_as_it_came
 
 def test_relay_does_no_work_when_no_card_prompt_is_waiting(transport, monkeypatch):
     raw = published(prompt())
-    monkeypatch.setitem(sys.modules, 'beacon_any_site_card', SimpleNamespace(surface_for=lambda prompt_id: None, has_surfaces=lambda: False))
+    monkeypatch.setitem(sys.modules, 'beacon_any_site_card', SimpleNamespace(active_markers=lambda: {}))
     assert transport.annotate(raw) is raw
     monkeypatch.delitem(sys.modules, 'beacon_any_site_card')
     assert transport.annotate(raw) is raw
@@ -1559,9 +1595,9 @@ def test_relay_does_no_work_when_no_card_prompt_is_waiting(transport, monkeypatc
 
 
 def test_relay_still_forwards_when_the_marker_lookup_fails(transport, monkeypatch):
-    def broken(prompt_id):
+    def broken(prompt_id, markers):
         raise RuntimeError('lookup failed')
-    monkeypatch.setitem(sys.modules, 'beacon_any_site_card', SimpleNamespace(surface_for=broken, has_surfaces=lambda: True))
+    monkeypatch.setitem(sys.modules, 'beacon_any_site_card', SimpleNamespace(surface_for=broken, active_markers=lambda: {PROMPT_ID: 'vault-payment'}))
     raw = published(prompt())
     assert transport.annotate(raw) is raw
 
@@ -1624,6 +1660,27 @@ def _relay_pair(frames, hermes_sent, stop_after):
             if len(hermes_sent) >= stop_after:
                 phone.leave.set()
     return phone, Hermes()
+
+
+@pytest.mark.parametrize('file_socket', [False, True])
+def test_outbound_request_is_decoded_once_before_forwarding(transport, monkeypatch, file_socket):
+    raw = '{"method":"session.resume", "id":7, "params":{"session_id":"s", "profile":"work"}}'
+    calls = []
+    def counted(value, **kwargs):
+        if value == raw:
+            calls.append(value)
+        return json.loads(value, **kwargs)
+    monkeypatch.setattr(transport, 'json', SimpleNamespace(loads=counted))
+    monkeypatch.setitem(sys.modules, 'beacon_native', SimpleNamespace())
+    sent = []
+    phone, hermes = _relay_pair([raw], sent, stop_after=1)
+    async def capture(value):
+        sent.append(value)
+        phone.leave.set()
+    hermes.send = capture
+    asyncio.run(asyncio.wait_for(transport.relay_sockets(phone, hermes, 'work', mobile=object(), binding={},
+                                                        file_socket=file_socket), timeout=3))
+    assert sent == [raw] and calls == [raw]
 
 
 def test_a_relayed_create_that_finds_the_pool_busy_is_answered_and_the_socket_keeps_working(transport, monkeypatch):

@@ -26,12 +26,19 @@ import java.util.concurrent.atomic.AtomicLong
 open class ApiFailure(val status: Int, override val message: String, val plugin: Boolean = false) : IOException(message) {
     internal val detail = message
 }
-internal class LoopbackSessionRefreshFailed : IOException("Hermes restarted. Paste the link again.")
+internal class LoopbackSessionRefreshFailed(val admission: SignInAdmission? = null) : IOException("Hermes restarted. Paste the link again.")
 internal const val HERMES_LOOPBACK_SESSION_HEADER = "X-Hermes-Session-Token"
 private const val MAX_LOOPBACK_ROOT_BYTES = 256L * 1024L
 private const val BEACON_PLUGIN_PATH = "/api/plugins/beacon/"
 /** The app's version on every request to the Beacon plugin (no app before file cards sent it), so the plugin knows what this phone shows. */
 internal const val APP_VERSION_HEADER = "X-Beacon-App-Version"
+/**
+ * How long an idle connection to Hermes stays pooled. Hermes' server (uvicorn, keep-alive 5 s, which Hermes does not change) closes a connection
+ * idle for 5 s, and OkHttp still hands that connection to the next GET (it checks a pooled connection only lightly); this client does not let
+ * OkHttp retry (a POST must never go twice), so the read failed: "Can't reach Hermes" on Server updates while Hermes answered. The pool drops a
+ * connection first. This limit plus one round trip must stay under Hermes' 5 s.
+ */
+internal const val HERMES_IDLE_CONNECTION_MS = 4_000L
 internal const val CANONICAL_TICKET_PATH = BEACON_PLUGIN_PATH + "mobile/gateway-ticket"
 internal const val CANONICAL_SOCKET_PATH = BEACON_PLUGIN_PATH + "gateway/ws"
 /** Beacon's read-only route: which chats hold a reply Hermes lost in a restart (WEDGE-121 follow-up 3). */
@@ -65,6 +72,8 @@ private val GATEWAY_JSON_VALUE = """(?:$GATEWAY_JSON_STRING|true|false|null|-?(?
 private val GATEWAY_JSON_PAIR = """$GATEWAY_JSON_STRING[ \t\r\n]*:[ \t\r\n]*$GATEWAY_JSON_VALUE"""
 private val GATEWAY_JSON_OBJECT = Regex("""[ \t\r\n]*\{[ \t\r\n]*(?:$GATEWAY_JSON_PAIR(?:[ \t\r\n]*,[ \t\r\n]*$GATEWAY_JSON_PAIR)*)?[ \t\r\n]*\}[ \t\r\n]*""")
 private const val OPTIONAL_BOOTSTRAP_PATH = BEACON_PLUGIN_PATH + "mobile/bootstrap"
+/** A hand-parsed refusal's body is only read to recognise a device_removed answer; the caller still reads the whole answer. */
+private const val HAND_PARSED_REMOVAL_BODY = 8L * 1024
 /** Carry the request's authority to each target, including work deferred until after the response. */
 internal class DeviceRemovalAuthority(val scope: Scope, private val removeIfCurrent: (() -> Unit) -> Boolean) {
     fun ifCurrent(remove: () -> Unit): Boolean = removeIfCurrent(remove)
@@ -114,7 +123,11 @@ class BeaconClient internal constructor(initial: AuthContext, private val authSt
     // Detached jars normalize cookie text; retain the exact CAS baseline and its admission.
     @Volatile private var expectedCookies = initial.cookies
     @Volatile private var cookieVersion = authStore?.authorityEpoch?.readVersion()
+    @Volatile private var signInAdmission = initial.signInAdmission
+    private var transientTurnOn = ProfileTurnOnAttempts()
+    @Volatile private var adoptedBearerAdmission: SignInAdmission? = null
     @Volatile private var cookieAuthorityLost = false
+    private var reportsReach = true
     val scope get() = auth.scope()
     /**
      * When Hermes last showed progress on this client's own connections ([progressClockMs]; 0 = never): a new connection reached it, or
@@ -143,31 +156,51 @@ class BeaconClient internal constructor(initial: AuthContext, private val authSt
             jar.saveFromResponse(url, if (url.encodedPath == OPTIONAL_BOOTSTRAP_PATH) cookies.filter { nativeSessionCookie(it.name) } else cookies)
         }
     }).followRedirects(false).followSslRedirects(false).retryOnConnectionFailure(false).connectTimeout(15, TimeUnit.SECONDS).readTimeout(60, TimeUnit.SECONDS).apply {
-        if (sharedHttp == null) { addInterceptor(bearerAuthInterceptor()); addNetworkInterceptor(progressInterceptor()); configureHttp(this) }
+        if (sharedHttp == null) { connectionPool(ConnectionPool(5, HERMES_IDLE_CONNECTION_MS, TimeUnit.MILLISECONDS)); addInterceptor(bearerAuthInterceptor()); addNetworkInterceptor(progressInterceptor()); configureHttp(this) }
     }.build()
     private val nativeAuth = NativeAuth(auth.origin, http.newBuilder().cookieJar(CookieJar.NO_COOKIES).build())
     private val operationLock = kotlinx.coroutines.sync.Mutex()
-    private data class RequestAuthority(val scope: Scope, val generation: Long, val version: Long?, val admission: String?)
-    private suspend fun requestAuthority(trackRemoval: Boolean): RequestAuthority {
-        val (bound, generation) = synchronized(this) { scope to scopeGeneration.get() }
+    private data class RequestAuthority(
+        val stalls: StallPermit, val version: Long?, val admission: String?, val issuer: Scope, val signIn: SignInAdmission?,
+    ) {
+        val scope get() = stalls.scope
+        val generation get() = stalls.scopeGeneration
+    }
+    private suspend fun requestAuthority(path: String, stalls: StallPermit, trackRemoval: Boolean = path.startsWith(BEACON_PLUGIN_PATH)): RequestAuthority {
         val version = nativeAuthorityVersion()
+        val signIn = signInAdmission
+        val agentPhone = path == AGENT_PHONE_PATH || path.startsWith("$AGENT_PHONE_PATH/")
+        val issuer = if (agentPhone) credentialSource?.scope ?: stalls.scope else stalls.scope
         val admission = if (trackRemoval && authStore != null) withContext(Dispatchers.IO) {
-            runCatching { authStore?.incidentAdmission(bound) }.getOrNull()
+            runCatching {
+                if (!agentPhone) authStore.incidentAdmission(issuer)
+                else {
+                    // A profile view may prove removal for its issuing account only under the sign-in it already holds.
+                    var issuingAdmission: String? = null
+                    stalls.signIn { issuingAdmission = authStore.incidentAdmission(issuer) }
+                    issuingAdmission
+                }
+            }.getOrNull()
         } else null
-        return RequestAuthority(bound, generation, version, admission)
+        return RequestAuthority(stalls, version, admission, issuer, signIn)
     }
     private suspend fun requestStillCurrent(bound: RequestAuthority): Boolean = withContext(Dispatchers.IO) {
         if (bound.version == null || nativeAuthorityVersion() != bound.version ||
-            authStore != null && (bound.admission == null || runCatching { authStore?.incidentAdmission(bound.scope) }.getOrNull() != bound.admission)) return@withContext false
+            authStore != null && (bound.admission == null || runCatching { authStore?.incidentAdmission(bound.issuer) }.getOrNull() != bound.admission)) return@withContext false
         synchronized(this@BeaconClient) { scope == bound.scope && scopeGeneration.get() == bound.generation }
     }
     private suspend fun removeDeviceIfCurrent(bound: RequestAuthority, query: Map<String, String>) = withContext(Dispatchers.IO) {
         val target = query["beacon_profile"] ?: query["profile"] ?: bound.scope.profile
-        if (target == bound.scope.profile && requestStillCurrent(bound)) NativeDeviceRemoval.removed(DeviceRemovalAuthority(bound.scope) { remove ->
+        val link = bound.stalls.link.removalPermit()
+        if (target == bound.scope.profile && requestStillCurrent(bound)) NativeDeviceRemoval.removed(DeviceRemovalAuthority(bound.issuer) { remove ->
             synchronized(this) {
                 if (scope != bound.scope || scopeGeneration.get() != bound.generation || bound.version == null || nativeAuthorityVersion() != bound.version) false
-                else if (authStore != null) authStore.applyDeviceRemoval(bound.scope, bound.version, bound.admission, remove)
-                else { remove(); true }
+                else if (authStore == null) link(remove)
+                else {
+                    var applied = false
+                    authStore.applyDeviceRemoval(bound.issuer, bound.version, bound.admission) { applied = link(remove) }
+                    applied
+                }
             }
         })
     }
@@ -206,18 +239,25 @@ class BeaconClient internal constructor(initial: AuthContext, private val authSt
         else authStore.withIncidentAdmission(scope, admission, enqueue)
     }
     internal suspend fun bindProfile(profile: String) {
+        val admission = capturedSignInAdmission()
         closeNative(); auth = auth.copy(profile = profile, bearer = auth.bearer?.copy(profile = profile))
         authStore?.takeIf { !detachedView }?.let {
             // A bearer or loopback client that missed an unrelated write still saves its profile (adoptSameAccountEpoch); a cookie session does not.
             withContext(Dispatchers.IO) { synchronized(this@BeaconClient) { val held = cookieVersion; if (held == null || !it.authorityEpoch.current(held)) adoptSameAccountEpoch(it) } }
-            if (it.persistIfUnchanged(auth, cookieVersion, snapshot = true, selectProfileIf = { true })) markAuthPersisted()
+            if (admission != null && it.persistWithAdmissionIfUnchanged(auth, cookieVersion, snapshot = true,
+                    selectProfileIf = { true }, requireAdmission = admission) != null) markAuthPersisted()
         }
     }
-    internal fun markAuthPersisted() {
+    internal fun markAuthPersisted(admission: SignInAdmission? = null) {
         cookieVersion = authStore?.authorityEpoch?.readVersion()
+        if (admission != null) signInAdmission = admission
         expectedCookies = auth.cookies
         auth.loopbackSession?.takeIf { it.verified }?.let { auth = auth.copy(loopbackSession = it.copy(persisted = true)) }
     }
+    /** The admission this client was built from, for a saved reconnect's install check. */
+    internal fun capturedSignInAdmission(): SignInAdmission? = signInAdmission
+    /** The publication rule: an installed client must permit its sign-in's writes. Only a transient client with no store may have none. */
+    internal fun holdsSignInAdmission(): Boolean = authStore == null || signInAdmission != null
     private fun adoptCookieRotation() {
         // Only cookie sessions rotate cookies; a bearer or loopback request never needs the store read.
         if (auth.bearer != null || auth.loopbackSession != null) return
@@ -252,7 +292,8 @@ class BeaconClient internal constructor(initial: AuthContext, private val authSt
                     if (!stored.keepsSignInOf(held)) return null
                     // A sibling may have renewed the loopback session since this client last saw it. Take the stored one with the epoch, as the 401 path does, so the
                     // profile selection that follows (a snapshot keeps this client's own loopback session) can never write an older token over a newer one.
-                    if (held.loopbackSession != null) stored.loopbackSession?.takeIf { it.origin == held.origin && it.owner == held.owner }?.let { newest ->
+                    if (held.loopbackSession != null && stored.signInAdmission === signInAdmission)
+                        stored.loopbackSession?.takeIf { it.origin == held.origin && it.owner == held.owner }?.let { newest ->
                         if (auth.loopbackSession == held.loopbackSession && newest != held.loopbackSession) auth = auth.copy(loopbackSession = newest)
                     }
                     cookieVersion = candidate
@@ -302,10 +343,11 @@ class BeaconClient internal constructor(initial: AuthContext, private val authSt
     /** The app's own client (not a detached view): its native connection is the open chat's (CHAT-121 follow-up 11). */
     internal val ownsChatConnection get() = !detachedView
     fun detached(): BeaconClient = BeaconClient(auth.copy(cookies = jar.snapshot()), authStore, socketFactory, http, detachedView = true, persistContext = persistContext, configureHttp = configureHttp, credentialSource = credentialSource, canonicalScopes = canonicalScopes).also {
-        it.expectedCookies = expectedCookies; it.cookieVersion = cookieVersion
+        it.transientTurnOn = transientTurnOn
+        it.expectedCookies = expectedCookies; it.cookieVersion = cookieVersion; it.signInAdmission = signInAdmission; it.reportsReach = reportsReach
     }
     /** Cleanup owns its captured credential; it cannot adopt or persist a later phone sign-in. */
-    internal fun detachedForLogout(): BeaconClient = BeaconClient(auth.copy(cookies = jar.snapshot()), null, socketFactory, detachedView = true, persistContext = false, canonicalScopes = canonicalScopes, configureHttp = configureHttp)
+    internal fun detachedForLogout(): BeaconClient = BeaconClient(auth.copy(cookies = jar.snapshot()), null, socketFactory, detachedView = true, persistContext = false, canonicalScopes = canonicalScopes, configureHttp = configureHttp).also { it.reportsReach = false }
     /** A short-lived profile view shares the signed-in account's refresh owner without persisting a profile switch. */
     internal fun forAuthorizedProfile(profile: String): BeaconClient {
         require(validNativeProfile(profile) && auth.owner.isNotBlank()) { "Invalid native profile scope" }
@@ -315,7 +357,10 @@ class BeaconClient internal constructor(initial: AuthContext, private val authSt
             auth.copy(profile = profile, bearer = source.auth.bearer?.copy(profile = profile), loopbackSession = source.auth.loopbackSession, cookies = jar.snapshot()),
             authStore, socketFactory, source.http, detachedView = true, persistContext = false,
             configureHttp = configureHttp, credentialSource = source, canonicalScopes = canonicalScopes,
-        ).also { it.expectedCookies = expectedCookies; it.cookieVersion = cookieVersion }
+        ).also {
+            it.transientTurnOn = transientTurnOn
+            it.expectedCookies = expectedCookies; it.cookieVersion = cookieVersion; it.signInAdmission = signInAdmission; it.reportsReach = reportsReach
+        }
     }
     /**
      * The client for one call's requests to Hermes (calls contract v3, section 6): connections of its own, each pinged every
@@ -329,7 +374,10 @@ class BeaconClient internal constructor(initial: AuthContext, private val authSt
             .addInterceptor { chain -> chain.proceed(chain.request().newBuilder().header("X-Beacon-Call-Contract", "3").build()) }.build()
         return BeaconClient(auth.copy(cookies = jar.snapshot()), authStore, socketFactory, calls, detachedView = true, persistContext = false,
             configureHttp = configureHttp, credentialSource = credentialSource ?: this, canonicalScopes = canonicalScopes,
-        ).also { it.expectedCookies = expectedCookies; it.cookieVersion = cookieVersion }
+        ).also {
+            it.transientTurnOn = transientTurnOn
+            it.expectedCookies = expectedCookies; it.cookieVersion = cookieVersion; it.signInAdmission = signInAdmission; it.reportsReach = reportsReach
+        }
     }
     fun url(path: String, query: Map<String, String> = emptyMap()): HttpUrl {
         require(path.startsWith('/') && !path.startsWith("//") && !path.contains('\\')) { "Invalid API path" }
@@ -344,17 +392,20 @@ class BeaconClient internal constructor(initial: AuthContext, private val authSt
         if (!source.scope().sameAccount(scope)) return auth
         return auth.copy(bearer = source.bearer?.copy(profile = auth.profile), loopbackSession = source.loopbackSession, cookies = jar.snapshot())
     }
-    fun request(path: String, query: Map<String, String> = emptyMap(), method: String = "GET", body: RequestBody? = null): Request.Builder = Request.Builder().url(url(path, query)).apply {
+    fun request(path: String, query: Map<String, String> = emptyMap(), method: String = "GET", body: RequestBody? = null): Request.Builder =
+        request(path, query, method, body, stallPermit())
+
+    internal fun request(path: String, query: Map<String, String> = emptyMap(), method: String = "GET", body: RequestBody? = null, stalls: StallPermit): Request.Builder = Request.Builder().url(url(path, query)).apply {
         require(NativeOperationPolicy.direct(path, method)) { "Unsupported native endpoint" }
         require(path != "/" || method == "GET" && body == null && query.isEmpty()) { "Unsupported native endpoint" }
-    }.header("Accept", "application/json").apply {
+    }.tag(StallPermit::class.java, stalls).header("Accept", "application/json").apply {
         val session = requestAuth()
         if (path != "/api/ws") {
             val bearer = session.bearer?.takeIf { validNativeBearerToken(it.accessToken) && it.origin == session.origin && it.owner == session.owner && it.profile == session.profile && it.provider == session.nativeProvider }
             val loopback = session.loopbackSession?.takeIf { it.origin == session.origin && it.owner == session.owner && it.owner == "local" && session.backend == "hermes-dashboard" && validLoopbackSessionToken(it.token) }
             if (bearer != null) header("Authorization", "Bearer " + bearer.accessToken)
             else loopback?.let { header(HERMES_LOOPBACK_SESSION_HEADER, it.token) }
-            NativePairing.deviceHeader(path, scope)?.let { header("X-Beacon-Device-ID", it) }
+            NativePairing.deviceHeader(path, stalls.link)?.let { header("X-Beacon-Device-ID", it) }
             // The plugin keeps this per phone and tells the agent about file cards only when the owner's newest phone shows them.
             if (path.startsWith(BEACON_PLUGIN_PATH)) header(APP_VERSION_HEADER, dev.hermes.android.BuildConfig.VERSION_NAME)
         }
@@ -374,8 +425,8 @@ class BeaconClient internal constructor(initial: AuthContext, private val authSt
     internal suspend fun nativeSessionAuthority(): Boolean = native.sessionAuthority()
     internal suspend fun nativeTurnLease(storedSessionId: String, expectedRuntimeSessionId: String? = null): NativeTurnLease =
         native.turnLease(storedSessionId, expectedRuntimeSessionId)
-    internal suspend fun nativeTurnRpc(lease: NativeTurnLease, method: String, params: JSONObject, inline: InlineFile? = null): JSONObject =
-        native.turnRpc(lease, method, params, inline)
+    internal suspend fun nativeTurnRpc(lease: NativeTurnLease, method: String, params: JSONObject, inline: InlineFile? = null, intended: Pair<String, Long>? = null): JSONObject =
+        native.turnRpc(lease, method, params, inline, intended)
     internal suspend fun nativeAttachmentLimits(): Pair<Boolean, AttachmentLimits> = native.attachmentLimits()
     internal suspend fun nativeVoiceSubmit(binding: NativeSessionBinding, params: JSONObject, jpeg: String?, legacyJobCapacity: Boolean,
         sendLock: Any, callOwned: () -> Boolean, markAttempt: () -> Boolean, permitted: () -> Boolean): JSONObject =
@@ -386,27 +437,42 @@ class BeaconClient internal constructor(initial: AuthContext, private val authSt
      * Asks the plugin to turn Beacon on for the profile this client is signed in to (never another one); the answer waits for Hermes. [auto]: the phone asks by itself, and a profile
      * that turned Beacon off on Hermes stays off (`enabled: false`); without it this is the owner's own Turn on.
      */
-    internal suspend fun turnOnBeaconForProfile(auto: Boolean): JSONObject =
-        nativeRequest(PROFILE_PLUGIN_ENABLE_PATH, "POST", JSONObject().put("profile", auth.profile).apply { if (auto) put("auto", true) }, timeoutMillis = PROFILE_TURN_ON_TIMEOUT_MS)
+    internal suspend fun turnOnBeaconForProfile(auto: Boolean): JSONObject {
+        val stalls = stallPermit()
+        val state = (signInAdmission?.beaconTurnOn ?: transientTurnOn).forLink(stalls.link)
+        // Automatic callers still need the disabled answer while Hermes handles this explicit request.
+        val answer = runCatching { postProfileTurnOn(auto, stalls) }
+        if (answer.getOrNull()?.opt("enabled") == true) state?.enabled() else state?.clear()
+        return answer.getOrThrow()
+    }
+
+    private suspend fun postProfileTurnOn(auto: Boolean, stalls: StallPermit): JSONObject {
+        val body = JSONObject().put("profile", stalls.scope.profile).apply { if (auto) put("auto", true) }
+        return nativeRequest(PROFILE_PLUGIN_ENABLE_PATH, "POST", body, emptyMap(), PROFILE_TURN_ON_TIMEOUT_MS, null, stalls)
+    }
+
     /**
-     * Hermes refused Beacon for this client's profile ([beaconOffForProfile]): Beacon is turned on as the Hermes dashboard serves every profile, with nobody asked. The plugin
-     * serialises turn-ons and answers a repeat without writing, so concurrent refusals may each ask. Throws [BeaconOffFailure] when that did not work; an ended sign-in, a lost
-     * loopback session or a removed phone stays what it is.
+     * Hermes refused Beacon for this client's profile ([beaconOffForProfile]). The shared attempt remembers only a confirmed disabled answer.
+     * An ended sign-in, a lost loopback session or a removed phone stays what it is.
      */
-    private suspend fun turnBeaconOnAfterRefusal() {
-        val answer = try { turnOnBeaconForProfile(auto = true) } catch (e: IOException) {
+    private suspend fun turnBeaconOnAfterRefusal(stalls: StallPermit): Boolean? =
+        try { postProfileTurnOn(auto = true, stalls = stalls).opt("enabled") as? Boolean } catch (e: IOException) {
             if (e is NativeAuthExpiredException || e is LoopbackSessionRefreshFailed || e is DeviceRemovedFailure) throw e
             throw BeaconOffFailure(e)
         }
-        if (answer.opt("enabled") != true) throw BeaconOffFailure(null)
-    }
-    suspend fun nativeRequest(path: String, method: String = "GET", body: JSONObject? = null, params: Map<String, String> = emptyMap(), timeoutMillis: Long? = null): JSONObject {
+    suspend fun nativeRequest(path: String, method: String = "GET", body: JSONObject? = null, params: Map<String, String> = emptyMap(), timeoutMillis: Long? = null, onBodyWritten: (() -> Unit)? = null): JSONObject =
+        nativeRequest(path, method, body, params, timeoutMillis, onBodyWritten, stallPermit())
+
+    internal suspend fun nativeRequest(path: String, method: String, body: JSONObject?, stalls: StallPermit): JSONObject =
+        nativeRequest(path, method, body, emptyMap(), null, null, stalls)
+
+    private suspend fun nativeRequest(path: String, method: String, body: JSONObject?, params: Map<String, String>, timeoutMillis: Long?, onBodyWritten: (() -> Unit)?, stalls: StallPermit): JSONObject {
         require(NativeOperationPolicy.direct(path, method)) { "Unsupported native endpoint" }
-        val bound = requestAuthority(path.startsWith(BEACON_PLUGIN_PATH))
+        val bound = requestAuthority(path, stalls)
         if (body?.has("profile") == true) require(body.string("profile") == bound.scope.profile) { "Native request belongs to another profile" }
         val query = if (path.startsWith(BEACON_PLUGIN_PATH)) beaconPluginProfileQuery(params, bound.scope.profile) else params
-        val deviceId = NativePairing.deviceHeader(path, bound.scope)
-        val result = rawCall(path, query = query, method = method, data = body, maxBytes = if (path == CANONICAL_TICKET_PATH) 8192 else 32 * 1024 * 1024, timeoutMillis = timeoutMillis, boundRequest = bound)
+        val deviceId = NativePairing.deviceHeader(path, stalls.link)
+        val result = rawCall(path, query = query, method = method, data = body, maxBytes = if (path == CANONICAL_TICKET_PATH) 8192 else 32 * 1024 * 1024, timeoutMillis = timeoutMillis, requestBound = bound, onBodyWritten = onBodyWritten)
         if (method == "DELETE" && deviceId != null && path == "/api/plugins/beacon/devices/$deviceId") removeDeviceIfCurrent(bound, query)
         return result
     }
@@ -450,7 +516,31 @@ class BeaconClient internal constructor(initial: AuthContext, private val authSt
     internal suspend fun nativeReplay(lastId: String = "", beforePrompt: Boolean = false) = native.prepareReplay(lastId, beforePrompt)
     internal suspend fun nativeCreate(params: JSONObject): NativeSessionBinding = native.create(params)
     internal fun nativeSessionSnapshot() = native.sessionSnapshot()
-    suspend fun nativeSession(storedSessionId: String?, lazy: Boolean = false): NativeSessionBinding = native.session(storedSessionId, lazy)
+    internal fun nativeChatBound(stored: String) = native.hasLiveBinding(stored)
+    suspend fun nativeSession(storedSessionId: String?, lazy: Boolean = false, omitMessages: Boolean = false): NativeSessionBinding =
+        native.session(storedSessionId, lazy, omitMessages)
+    /** steer-129 part 5: a lazy bind that also returns Hermes' resume answer when it made one (null when the chat was already bound here). */
+    internal suspend fun nativeSessionFresh(storedSessionId: String, omitMessages: Boolean): Pair<NativeSessionBinding, JSONObject?> =
+        native.sessionFresh(storedSessionId, lazy = true, omitMessages = omitMessages)
+    /** steer-129 part 5: no request waits on this client's socket, so a look may bind it to another chat. */
+    internal fun nativeQuiet() = native.quiet()
+    /** steer-129 part 5: no chat is on screen, or this client's socket views another chat. */
+    internal fun nativeOffScreen() = native.offScreen()
+    /** steer-129 part 5: this client's socket views a chat other than [stored]. */
+    internal fun nativeBoundElsewhere(stored: String) = native.boundElsewhere(stored)
+    /** steer-129 part 5: the operations ([NativeOperations.call]) under way on this client; each one's end decides whether its socket stays open. */
+    internal val nativeCalls = java.util.concurrent.atomic.AtomicInteger()
+    /**
+     * steer-129 part 5: the chat on screen changed: the app's own socket closes once it is off screen, unless an operation, a request or a reply's
+     * stream still runs on it (an operation's end closes it): closing it between an operation's steps, or while it connects, would fail that
+     * operation, and closing it under a stream would cut the reply.
+     */
+    internal fun nativeShownChanged() { if (ownsChatConnection && nativeCalls.get() == 0 && !native.inUse() && native.offScreen() && native.quiet()) closeNative() }
+    /** steer-129 part 6: the app goes to the background with its own socket open; that socket answers a quick request before its next use. */
+    internal fun nativeMarkKept() { if (ownsChatConnection) native.markKept() }
+    /** REVIEW-DELTA7-129 SHOULD 3: the chat this client's own socket is kept for during its model's grace; never a detached reader's. */
+    internal fun nativeKeptChat(chat: Scope?) { if (ownsChatConnection) native.keepChat(chat) }
+    internal suspend fun nativeCheckKept() { if (ownsChatConnection) native.checkKept() }
     internal suspend fun nativeSessionStatus(storedSessionId: String, runtimeSessionId: String): String? {
         val identity = Regex("[A-Za-z0-9_.:-]{1,256}")
         if (!storedSessionId.matches(identity) || !runtimeSessionId.matches(identity)) return null
@@ -472,6 +562,7 @@ class BeaconClient internal constructor(initial: AuthContext, private val authSt
     }
     private fun bearerAuthInterceptor() = Interceptor { chain ->
         val request = chain.request()
+        val issuingAdmission = signInAdmission ?: adoptedBearerAdmission
         val response = chain.proceed(request)
         val path = request.url.encodedPath
         val pluginRequest = path.startsWith("/api/plugins/")
@@ -483,11 +574,14 @@ class BeaconClient internal constructor(initial: AuthContext, private val authSt
         }
         if (loopback != null && (!pluginRequest || response.isLoopbackSessionRejection())) {
             response.close()
-            if (request.body?.isOneShot() == true) throw LoopbackSessionRefreshFailed()
+            if (request.body?.isOneShot() == true) throw LoopbackSessionRefreshFailed(issuingAdmission)
+            fun retainedLoopback() = authStore?.read(loopback.origin)?.takeIf { issuingAdmission != null && it.signInAdmission === issuingAdmission }?.loopbackSession
             val replacement = try {
                 kotlinx.coroutines.runBlocking(Dispatchers.IO) {
                     loopbackRefreshLock.withLock {
-                        val latest = (if (loopback.persisted && authStore != null) authStore.read(loopback.origin).loopbackSession else auth.loopbackSession)
+                        val latest = (if (loopback.persisted && authStore != null)
+                            retainedLoopback() ?: throw LoopbackSessionRefreshFailed(issuingAdmission)
+                            else auth.loopbackSession)
                             ?.takeIf { it.origin == loopback.origin && it.owner == loopback.owner }
                         if (loopback.persisted && latest != null && latest != loopback) latest
                         else {
@@ -498,11 +592,11 @@ class BeaconClient internal constructor(initial: AuthContext, private val authSt
                                     auth = auth.copy(loopbackSession = refreshed)
                                     refreshed
                                 }
-                                loopback.verified && loopback.persisted && authStore != null && authStore.replaceLoopbackSession(loopback, refreshed) -> {
+                                loopback.verified && loopback.persisted && authStore != null && authStore.replaceLoopbackSession(loopback, refreshed, issuingAdmission) -> {
                                     auth = auth.copy(loopbackSession = refreshed)
                                     refreshed
                                 }
-                                loopback.verified && loopback.persisted && authStore != null -> authStore.read(loopback.origin).loopbackSession
+                                loopback.verified && loopback.persisted && authStore != null -> retainedLoopback()
                                     ?.takeIf { it.origin == loopback.origin && it.owner == loopback.owner && it != loopback }
                                     ?.also { auth = auth.copy(loopbackSession = it) }
                                     ?: throw LoopbackSessionRefreshFailed()
@@ -512,11 +606,11 @@ class BeaconClient internal constructor(initial: AuthContext, private val authSt
                     }
                 }
             } catch (error: kotlinx.coroutines.CancellationException) { throw error }
-            catch (_: Exception) { throw LoopbackSessionRefreshFailed() }
+            catch (_: Exception) { throw LoopbackSessionRefreshFailed(issuingAdmission) }
             val retried = chain.proceed(request.newBuilder().header(HERMES_LOOPBACK_SESSION_HEADER, replacement.token).build())
             if (retried.code == 401 && (!pluginRequest || retried.isLoopbackSessionRejection())) {
                 retried.close()
-                throw LoopbackSessionRefreshFailed()
+                throw LoopbackSessionRefreshFailed(issuingAdmission)
             }
             return@Interceptor retried
         }
@@ -525,24 +619,51 @@ class BeaconClient internal constructor(initial: AuthContext, private val authSt
         val authorization = request.header("Authorization")
         if (bearer == null || !authorization.orEmpty().startsWith("Bearer ")) return@Interceptor response
         if (pluginRequest && !response.isExpiredSessionEnvelope()) return@Interceptor response
-        val stored = if (authStore == null) bearer else authStore.read(bearer.origin).bearer
+        val savedAuth = authStore?.read(bearer.origin)
+        val admission = issuingAdmission ?: savedAuth?.signInAdmission
+        val stored = if (authStore == null) bearer else savedAuth?.takeIf { it.signInAdmission === admission }?.bearer
         val current = stored?.takeIf { it.origin == bearer.origin && it.owner == bearer.owner && it.provider == bearer.provider }?.copy(profile = bearer.profile)
+        if (current != null && authStore != null) {
+            val accepted = synchronized(this) {
+                val held = signInAdmission ?: adoptedBearerAdmission
+                var matched = false
+                if (held == null || held === admission) authStore.withCurrentSignIn(bearer.origin, admission) {
+                    if (authStore.read(bearer.origin).bearer?.copy(profile = bearer.profile) == current) {
+                        if (signInAdmission == null) adoptedBearerAdmission = admission
+                        if (authorization != "Bearer ${current.accessToken}") auth = auth.copy(bearer = current)
+                        matched = true
+                    }
+                }
+                matched
+            }
+            if (!accepted) { response.close(); throw NativeAuthException("Sign-in changed while refreshing. Sign in again.") }
+        }
         if (current != null && authorization != "Bearer ${current.accessToken}") {
-            auth = auth.copy(bearer = current)
+            if (authStore == null) auth = auth.copy(bearer = current)
             response.close()
             return@Interceptor chain.proceed(request.newBuilder().header("Authorization", "Bearer ${current.accessToken}").build())
         }
         if (authorization != "Bearer ${bearer.accessToken}") return@Interceptor response
+        // Another client of this app already ended this sign-in (Hermes refused its refresh): it ends here too, and the dead token is not sent again.
+        // A record this process cannot read is not a retired one: it ends nothing by itself (as an undecryptable chat-cache row is only a miss).
+        if (stored == null && authStore?.holdsRecord(bearer.origin) == false) {
+            response.close()
+            auth = auth.copy(bearer = null, cookies = emptyList())
+            throw NativeAuthExpiredException()
+        }
         val refreshed = try {
             kotlinx.coroutines.runBlocking(Dispatchers.IO) {
                 nativeAuth.refresh(
                     current = bearer,
-                    latest = { if (authStore == null) auth.bearer else authStore.read(bearer.origin).bearer },
+                    latest = {
+                        if (authStore == null) auth.bearer
+                        else authStore.read(bearer.origin).takeIf { it.signInAdmission === admission }?.bearer
+                    },
                     persist = { expected, updated ->
                         if (authStore == null) {
                             if (auth.bearer != expected) false else { auth = auth.copy(bearer = updated, nativeProvider = updated.provider); true }
                         } else {
-                            val saved = authStore.replaceBearer(expected, updated)
+                            val saved = authStore.replaceBearer(expected, updated, admission)
                             if (saved) auth = auth.copy(bearer = updated, nativeProvider = updated.provider)
                             saved
                         }
@@ -552,7 +673,7 @@ class BeaconClient internal constructor(initial: AuthContext, private val authSt
         } catch (error: Throwable) {
             response.close()
             if (error !is NativeAuthException || !error.sessionExpired) throw error
-            val retired = authStore?.retireBearerIfUnchanged(bearer)
+            val retired = authStore?.retireBearerIfUnchanged(bearer, admission)
             if (retired?.removed != false) auth = auth.copy(bearer = null, cookies = emptyList())
             throw NativeAuthExpiredException(retired?.authority)
         }
@@ -560,33 +681,103 @@ class BeaconClient internal constructor(initial: AuthContext, private val authSt
         response.close()
         chain.proceed(request.newBuilder().header("Authorization", "Bearer ${refreshed.accessToken}").build())
     }
+    internal fun signInPermit(): SignInPermit {
+        val origin = auth.origin
+        val store = authStore
+        val admission = signInAdmission
+        return { action ->
+            if (!reportsReach || store == null && auth.owner.isBlank()) false
+            else if (store == null) { action(); true }
+            else store.withCurrentSignIn(origin, admission, action)
+        }
+    }
+
+    internal fun stallPermit(): StallPermit =
+        synchronized(this) { StallPermit(NativePairing.capture(scope), scopeGeneration.get(), signInPermit()) }
+
+    internal fun stallScopeCurrent(permit: StallPermit): Boolean =
+        scopeGeneration.get() == permit.scopeGeneration && scope == permit.scope && scopeGeneration.get() == permit.scopeGeneration
+
     private suspend fun <T> execute(request: Request, timeoutMillis: Long? = null, retainCookies: Boolean = false, read: suspend (Response) -> T): T {
         val call = http.newCall(request)
+        val stalls = requireNotNull(request.tag(StallPermit::class.java))
         timeoutMillis?.let { call.timeout().timeout(it, TimeUnit.MILLISECONDS) }
         // Cancellation must close a stalled body too, after response headers have arrived.
         val watcher = kotlinx.coroutines.CoroutineScope(currentCoroutineContext()).launchCancel(call)
+        // tailnet-129: no word from Hermes for REACH_SUSPECT_MS asks a quick probe whether it can be reached. A poll Hermes holds on purpose (a call's
+        // wait_ms, Keep connected's wait) never does, nor a call's own client: it watches its connections with pings, and the call asks the probe itself.
+        val held = listOf("wait_ms", "wait").any { (request.url.queryParameter(it)?.toLongOrNull() ?: 0L) > 0L }
+        val suspicion = if (held || http.pingIntervalMillis > 0 || !stalls.signIn {}) null
+            else kotlinx.coroutines.CoroutineScope(currentCoroutineContext()).launch { watchReach(stalls) }
         try { return call.execute().use { response ->
             // Any answer, an error status included, means Hermes is reachable again.
-            HermesReach.answered(auth.origin)
+            noteReachAnswer(stalls)
             // Retain native rotations before any status/body failure, after loopback verification.
             if (retainCookies && auth.loopbackSession?.verified != false) retainCookieRotation()
             read(response)
         } }
-        catch (error: IOException) { currentCoroutineContext().ensureActive(); HermesReach.failed(auth.origin, error); throw error }
-        finally { watcher.cancel(); call.cancel() }
+        catch (error: IOException) { currentCoroutineContext().ensureActive(); noteReachFailure(error, stalls); throw error }
+        finally { suspicion?.cancel(); watcher.cancel(); call.cancel() }
     }
-    /** A caller-parsed native response that still keeps Hermes' cookie rotation. */
-    internal suspend fun <T> nativeResponse(request: Request, timeoutMillis: Long? = null, read: suspend (Response) -> T): T =
-        withContext(Dispatchers.IO) { execute(request, timeoutMillis, retainCookies = true, read) }
+    /** tailnet-129: a request here heard nothing for a while; one probe at a time per origin says whether Hermes can be reached at all. */
+    internal fun suspectReach(stalls: StallPermit) =
+        HermesReach.suspect(stalls.scope.origin, stalls.signIn, stalls = stalls) { probeReach(stalls) }
+    /** tailnet-129: beside one waiting request: Hermes silent for a while starts that probe ([HermesReach.watch]). */
+    internal suspend fun watchReach(stalls: StallPermit) =
+        HermesReach.watch(stalls.scope.origin, stalls.signIn, stalls) { probeReach(stalls) }
+    internal fun noteReachAnswer(stalls: StallPermit) {
+        stalls.signIn { HermesReach.answered(stalls.scope.origin, stalls) }
+    }
+    internal fun noteReachFailure(error: Throwable, stalls: StallPermit) {
+        stalls.signIn { HermesReach.failed(stalls.scope.origin, error, stalls) }
+    }
+    /** Hermes' status on a connection of its own (a pooled one may be the one that went silent), within [REACH_PROBE_MS]: any answer is reach. */
+    private suspend fun probeReach(stalls: StallPermit): Boolean = withContext(Dispatchers.IO) {
+        val probe = http.newBuilder().connectionPool(ConnectionPool(0, 1, TimeUnit.MILLISECONDS)).callTimeout(REACH_PROBE_MS, TimeUnit.MILLISECONDS).build()
+        try { probe.newCall(request("/api/status", stalls = stalls).build()).execute().use { noteReachAnswer(stalls); true } }
+        catch (_: IOException) { false }
+        finally { probe.connectionPool.evictAll() }
+    }
+    /**
+     * A caller-parsed native response that still keeps Hermes' cookie rotation. With [deviceRemoval], a plugin 403 device_removed
+     * is the same removal proof as [rawCall]'s typed refusal: the shared removal handler runs under the request's issuing admission
+     * and link generation before the caller reads its own answer (REVIEW-DELTA15 must 4).
+     */
+    internal suspend fun <T> nativeResponse(request: Request, timeoutMillis: Long? = null, deviceRemoval: Boolean = false, read: suspend (Response) -> T): T {
+        val removal = if (deviceRemoval) requestAuthority(request.url.encodedPath, requireNotNull(request.tag(StallPermit::class.java)), trackRemoval = true) else null
+        return withContext(Dispatchers.IO) {
+            execute(request, timeoutMillis, retainCookies = true) { response ->
+                if (removal != null && response.code == 403 && handParsedDeviceRemoved(response)) {
+                    val profile = request.url.queryParameter("beacon_profile") ?: request.url.queryParameter("profile") ?: removal.scope.profile
+                    removeDeviceIfCurrent(removal, mapOf("beacon_profile" to profile))
+                }
+                read(response)
+            }
+        }
+    }
+    private fun handParsedDeviceRemoved(response: Response): Boolean {
+        val body = runCatching { JSONObject(response.peekBody(HAND_PARSED_REMOVAL_BODY).string()) }.getOrNull() ?: return false
+        return listOf("code", "error", "detail").any { body.string(it) == "device_removed" }
+    }
     suspend fun get(path: String, query: Map<String, String> = emptyMap(), maxBytes: Int = 32 * 1024 * 1024): JSONObject = call(path, query, maxBytes = maxBytes)
     suspend fun post(path: String, body: JSONObject = JSONObject()): JSONObject = call(path, method = "POST", data = body)
-    private suspend fun rawCall(path: String, query: Map<String, String> = emptyMap(), method: String = "GET", data: JSONObject? = null, maxBytes: Int = 32 * 1024 * 1024, persistAuth: Boolean = true, timeoutMillis: Long? = null, boundRequest: RequestAuthority? = null): JSONObject = withContext(Dispatchers.IO) {
+    internal suspend fun post(path: String, body: JSONObject, beforeSubmit: suspend (Boolean, JSONArray) -> Unit): JSONObject =
+        operationLock.withLock { NativeOperations(this, beforeSubmit).call(path, emptyMap(), "POST", body, 32 * 1024 * 1024) }
+    private suspend fun rawCall(path: String, query: Map<String, String> = emptyMap(), method: String = "GET", data: JSONObject? = null, maxBytes: Int = 32 * 1024 * 1024, persistAuth: Boolean = true, timeoutMillis: Long? = null, requestBound: RequestAuthority, onBodyWritten: (() -> Unit)? = null): JSONObject = withContext(Dispatchers.IO) {
         require(NativeOperationPolicy.installBodyAllowed(path, data)) { "Unsupported native endpoint" }
-        val requestBound = boundRequest ?: requestAuthority(path.startsWith(BEACON_PLUGIN_PATH))
         require(maxBytes in 1..32 * 1024 * 1024) { "Invalid response size limit" }
-        val body = data?.toString()?.toRequestBody("application/json; charset=utf-8".toMediaType())
+        val encoded = data?.toString()?.toRequestBody("application/json; charset=utf-8".toMediaType())
+        val body = if (encoded == null || onBodyWritten == null) encoded else object : RequestBody() {
+            override fun contentType() = encoded.contentType()
+            override fun contentLength() = encoded.contentLength()
+            override fun writeTo(sink: okio.BufferedSink) {
+                encoded.writeTo(sink)
+                sink.flush()
+                onBodyWritten()
+            }
+        }
         // /auth/me credentials are retained by bootstrap only after identity verification.
-        suspend fun fetch() = execute(request(path, query, method, body).build(), timeoutMillis, retainCookies = persistAuth || path != "/api/auth/me") { response ->
+        suspend fun fetch() = execute(request(path, query, method, body, requestBound.stalls).build(), timeoutMillis, retainCookies = persistAuth || path != "/api/auth/me") { response ->
             val input = response.body?.source()
             val payload = java.io.ByteArrayOutputStream()
             val chunk = ByteArray(32768)
@@ -611,6 +802,10 @@ class BeaconClient internal constructor(initial: AuthContext, private val authSt
             result
         }
         val bound = requestBound.scope; val authority = requestBound.version
+        val signIn = requestBound.signIn
+        val turnOn = if (path.startsWith(BEACON_PLUGIN_PATH) && path != PROFILE_PLUGIN_ENABLE_PATH && query["beacon_profile"] == bound.profile)
+            (signIn?.beaconTurnOn ?: transientTurnOn).forLink(requestBound.stalls.link) else null
+        val issued = turnOn?.issued()
         suspend fun attempt() = try { fetch() }
         catch (error: IOException) {
             if (error !is java.net.SocketException && error !is java.net.UnknownHostException) throw error
@@ -623,20 +818,35 @@ class BeaconClient internal constructor(initial: AuthContext, private val authSt
         // own profile, never for the turn-on itself; a second refusal is the turn-on not taking.
         try { attempt() }
         catch (refusal: ApiFailure) {
-            if (refusal is BeaconOffFailure || !beaconOffForProfile(refusal) || !path.startsWith(BEACON_PLUGIN_PATH) || path == PROFILE_PLUGIN_ENABLE_PATH ||
-                query["beacon_profile"] != bound.profile || scope != bound || auth.profile != bound.profile) throw refusal
-            turnBeaconOnAfterRefusal()
+            if (turnOn == null || issued == null || refusal is BeaconOffFailure || !beaconOffForProfile(refusal) || !turnOnCurrent(requestBound.stalls, signIn)) throw refusal
+            val enabled = turnOn.ask(issued) {
+                if (!turnOnCurrent(requestBound.stalls, signIn)) throw refusal
+                turnBeaconOnAfterRefusal(requestBound.stalls)
+            }
+            if (!turnOnCurrent(requestBound.stalls, signIn)) throw refusal
+            if (enabled != true) throw BeaconOffFailure(null)
             try { attempt() } catch (again: ApiFailure) { throw if (again !is BeaconOffFailure && beaconOffForProfile(again)) BeaconOffFailure(again) else again }
         }
     }
+    private fun turnOnCurrent(stalls: StallPermit, signIn: SignInAdmission?): Boolean =
+        signInAdmission === signIn && stallScopeCurrent(stalls) && stalls.link.isCurrent() &&
+            (signIn == null || authStore == null || stalls.signIn {})
+
+    internal fun captureGatewayTicketVerification(stalls: StallPermit): () -> Unit {
+        val signIn = signInAdmission
+        val turnOn = (signIn?.beaconTurnOn ?: transientTurnOn).forLink(stalls.link) ?: return {}
+        val issued = turnOn.issued()
+        return { if (turnOnCurrent(stalls, signIn)) turnOn.verifiedTicket(issued) }
+    }
+
     suspend fun call(path: String, query: Map<String, String> = emptyMap(), method: String = "GET", data: JSONObject? = null, maxBytes: Int = 32 * 1024 * 1024): JSONObject = operationLock.withLock { NativeOperations(this).call(path, query, method, data, maxBytes) }
     internal suspend fun nativeGet(path: String, query: Map<String, String> = emptyMap(), method: String = "GET", data: JSONObject? = null, maxBytes: Int = 32 * 1024 * 1024, persistAuth: Boolean = true): JSONObject {
         require(NativeOperationPolicy.direct(path, method)) { "This capability is unavailable in native Hermes" }
-        val bound = requestAuthority(path.startsWith(BEACON_PLUGIN_PATH))
+        val bound = requestAuthority(path, stallPermit())
         if (query.containsKey("profile")) require(query["profile"] == bound.scope.profile) { "Native request belongs to another profile" }
         if (data?.has("profile") == true) require(data.string("profile") == bound.scope.profile) { "Native request belongs to another profile" }
         val scoped = if (path.startsWith(BEACON_PLUGIN_PATH)) beaconPluginProfileQuery(query, bound.scope.profile) else query
-        return rawCall(path, scoped, method, data, maxBytes, persistAuth, boundRequest = bound)
+        return rawCall(path, scoped, method, data, maxBytes, persistAuth, requestBound = bound)
     }
     internal suspend fun nativeAuthorizedProfiles(): List<String> = nativeProfileCatalog() ?: listOf(auth.profile)
     internal suspend fun nativeGetForProfile(
@@ -652,7 +862,8 @@ class BeaconClient internal constructor(initial: AuthContext, private val authSt
         }
         val scoped = if (path.startsWith(BEACON_PLUGIN_PATH)) beaconPluginProfileQuery(query, profile)
         else (query - "beacon_profile") + ("profile" to profile)
-        return rawCall(path, scoped, maxBytes = maxBytes, persistAuth = false, timeoutMillis = timeoutMillis)
+        val bound = requestAuthority(path, stallPermit())
+        return rawCall(path, scoped, maxBytes = maxBytes, persistAuth = false, timeoutMillis = timeoutMillis, requestBound = bound)
     }
     /** Retained for existing direct native-protocol callers; the app's sign-in UI uses NativeAuth OAuth. */
     @Deprecated("The app's sign-in flow uses Hermes OAuth")
@@ -668,6 +879,7 @@ class BeaconClient internal constructor(initial: AuthContext, private val authSt
     }
     /** Native dashboard verification only. This deliberately makes no optional-plugin request. */
     suspend fun bootstrap(): JSONObject {
+        val admission = capturedSignInAdmission()
         val identity = nativeGet("/api/auth/me", persistAuth = false)
         val owner = identity.string("user_id").trim()
         val provider = identity.string("provider")
@@ -684,11 +896,13 @@ class BeaconClient internal constructor(initial: AuthContext, private val authSt
         // Keep the /api/auth/me cookie rotation in the verified native context.
         auth = auth.copy(owner = owner, profile = profile, nativeProvider = provider, csrf = "", cookies = jar.snapshot(), backend = "hermes-dashboard", bearer = auth.bearer?.copy(owner = owner, profile = profile, provider = provider), loopbackSession = auth.loopbackSession?.copy(verified = true))
         if (persistContext && !detachedView && authStore != null) {
-            val saved = withContext(Dispatchers.IO) {
+            val (saved, snapshot) = withContext(Dispatchers.IO) {
                 val snapshot = authStore.read(auth.origin).scope().sameAccount(auth.scope())
-                authStore.persistIfUnchanged(auth, cookieVersion, snapshot = snapshot, selectProfileIf = { true })
+                val verified = if (snapshot && admission == null) null else
+                    authStore.persistWithAdmissionIfUnchanged(auth, cookieVersion, snapshot = snapshot, selectProfileIf = { true }, requireAdmission = admission)
+                verified to snapshot
             }
-            if (saved) markAuthPersisted()
+            if (saved != null) markAuthPersisted(saved.signInAdmission.takeUnless { snapshot })
         }
         return nativeProjection(identity, owner, profile)
     }
@@ -836,10 +1050,7 @@ class BeaconClient internal constructor(initial: AuthContext, private val authSt
                 require(file.length() <= 32L * 1024 * 1024) { "This file is too large (32 MB at most)." }
                 require(path in setOf("/api/upload", "/api/workspace/upload")) { "This upload capability is unavailable in native Hermes" }
                 require(validUploadName(name)) { "Choose a file name without quotes, slashes, \$ or %." }
-                if (path == "/api/upload") {
-                    val encoded = android.util.Base64.encodeToString(file.readBytes(), android.util.Base64.NO_WRAP)
-                    json("file" to json("id" to java.util.UUID.randomUUID().toString(), "state" to "ready", "scope_key" to scope.session(sessionId).key, "staged_base64" to encoded, "name" to name, "mime" to mime))
-                } else {
+                if (path == "/api/upload") stagedChatFile(file, name, mime, scope.session(sessionId).key) else {
                     require(path == "/api/workspace/upload") { "Native chat attachments currently support images; upload other files in Spaces" }
                     val nativePath = NativeOperations(this@BeaconClient).workspacePath(sessionId, directory.trimEnd('/') + "/" + name)
                     val body = MultipartBody.Builder().setType(MultipartBody.FORM)
@@ -884,6 +1095,13 @@ class BeaconClient internal constructor(initial: AuthContext, private val authSt
         copyTo(path, output, query, data, limit)
         return output.toByteArray()
     }
+}
+
+/** A chat file as /api/upload gives it: staged inline (base64) on the phone for its chat's [scopeKey]. Root msg_fad9d60e6432: also with no client. */
+internal fun stagedChatFile(file: File, name: String, mime: String, scopeKey: String): JSONObject {
+    require(validUploadName(name)) { "Choose a file name without quotes, slashes, \$ or %." }
+    val encoded = android.util.Base64.encodeToString(file.readBytes(), android.util.Base64.NO_WRAP)
+    return json("file" to json("id" to java.util.UUID.randomUUID().toString(), "state" to "ready", "scope_key" to scopeKey, "staged_base64" to encoded, "name" to name, "mime" to mime))
 }
 
 internal fun validUploadName(name: String): Boolean = name.isNotBlank() && name !in setOf(".", "..") &&

@@ -53,6 +53,7 @@ import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.luminance
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.semantics.LiveRegionMode
@@ -166,6 +167,7 @@ internal fun SetupShell(
     body: String = "",
     content: @Composable ColumnScope.() -> Unit,
     actions: @Composable ColumnScope.() -> Unit = {},
+    wideActionWeight: Float = 1.2f,
 ) {
     SetupSeaTheme {
         val glow = MaterialTheme.colorScheme.primary
@@ -192,7 +194,7 @@ internal fun SetupShell(
                         SetupHeader(step, progress)
                         SetupTitle(title, body)
                     }
-                    Surface(Modifier.weight(1.2f), shape = MaterialTheme.shapes.extraLarge, color = MaterialTheme.colorScheme.surfaceContainerHigh) {
+                    Surface(Modifier.weight(wideActionWeight), shape = MaterialTheme.shapes.extraLarge, color = MaterialTheme.colorScheme.surfaceContainerHigh) {
                         Column(Modifier.padding(24.dp)) {
                             Column(Modifier.weight(1f, fill = false).verticalScrollFade(scroll).verticalScroll(scroll), verticalArrangement = Arrangement.spacedBy(24.dp), content = content)
                             Column(Modifier.fillMaxWidth().padding(top = 16.dp), horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.spacedBy(8.dp), content = actions)
@@ -200,8 +202,9 @@ internal fun SetupShell(
                     }
                 } else Column(Modifier.widthIn(max = 480.dp).fillMaxSize().padding(start = 24.dp, end = 24.dp, top = 16.dp, bottom = 24.dp)) {
                     SetupHeader(step, progress)
-                    Spacer(Modifier.height(32.dp))
-                    Column(Modifier.weight(1f, fill = false).verticalScrollFade(scroll).verticalScroll(scroll), verticalArrangement = Arrangement.spacedBy(24.dp)) {
+                    val largeTextDone = key == "done" && LocalDensity.current.fontScale > 1f
+                    Spacer(Modifier.height(if (largeTextDone) 16.dp else 32.dp))
+                    Column(Modifier.weight(1f, fill = false).verticalScrollFade(scroll).verticalScroll(scroll), verticalArrangement = Arrangement.spacedBy(if (largeTextDone) 12.dp else 24.dp)) {
                         SetupTitle(title, body)
                         content()
                     }

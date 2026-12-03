@@ -125,9 +125,8 @@ def file_header(data, profile, capabilities_seen, limit):
     head_bytes, tail_bytes = head.encode('utf-8'), tail.encode('utf-8')
     if len(head_bytes) + body + len(tail_bytes) > limit:
         raise ValueError('Invalid frame')
-    validate_frame(head + tail, profile, capabilities_seen, MAX_FRAME, binary=True)
+    empty, _ = _validated_frame(head + tail, profile, capabilities_seen, MAX_FRAME, binary=True)
     try:
-        empty = json.loads(head + tail, object_pairs_hook=_pairs)
         marked = json.loads(head + 'QUJD' + tail, object_pairs_hook=_pairs)
     except (ValueError, RecursionError):
         raise ValueError('Invalid frame') from None
@@ -312,6 +311,11 @@ def _pairs(pairs):
 
 
 def validate_frame(raw, profile, capabilities_seen, attach_limit=MAX_FRAME, binary=False):
+    _, seen = _validated_frame(raw, profile, capabilities_seen, attach_limit, binary)
+    return seen
+
+
+def _validated_frame(raw, profile, capabilities_seen, attach_limit=MAX_FRAME, binary=False):
     """[attach_limit]: the largest file frame taken (attach_frame_limit()); [binary]: the frame came as UTF-8 bytes, which only a file frame
     may (the phone builds a large one once, as bytes). Everything else is checked as before."""
     if not isinstance(raw, str) or len(raw) > max(MAX_FRAME, attach_limit):  # never fewer bytes than characters: refused without encoding it
@@ -331,7 +335,7 @@ def validate_frame(raw, profile, capabilities_seen, attach_limit=MAX_FRAME, bina
     if 'method' not in frame:
         if 'id' not in frame or ('result' in frame) == ('error' in frame) or 'params' in frame:
             raise ValueError('Invalid response')
-        return capabilities_seen
+        return frame, capabilities_seen
     if not isinstance(frame['method'], str) or not frame['method'] or 'result' in frame or 'error' in frame:
         raise ValueError('Invalid request')
     params = frame.get('params')
@@ -340,10 +344,10 @@ def validate_frame(raw, profile, capabilities_seen, attach_limit=MAX_FRAME, bina
     if frame['method'] == 'client.capabilities' and not capabilities_seen and 'profile' not in params:
         if set(params) != {'server_requests'} or type(params['server_requests']) is not bool:
             raise ValueError('Invalid capabilities')
-        return True
+        return frame, True
     if params.get('profile') != profile:
         raise ValueError('Profile mismatch')
-    return capabilities_seen
+    return frame, capabilities_seen
 
 
 # A call over capacity waits this long for a worker, then is refused as busy (CHAT-121: refused at once, a phone's startup burst
@@ -566,7 +570,7 @@ def canonical_live_proof(request, profile, home, stored, runtime, nonce):
     execution=native.execution_subject(session.user_id,session.provider,principal)
     from gateway.session_authorities import authority_for_home
     authority = authority_for_home(request.app.state.gateway_runner,home)
-    row = authority.db.get_session(stored)
+    row = native.session_store().authority_db(authority).get_session(stored)
     live = authority.sessions.get(runtime)
     def remote_viewer(actor):
         transport=authority.events.get(getattr(actor,'transport_id',None))
@@ -575,7 +579,7 @@ def canonical_live_proof(request, profile, home, stored, runtime, nonce):
                 'session:read' in actor.capabilities and isinstance(identity,dict) and
                 identity.get('native_bootstrap') is not True and identity.get('provider')==session.provider and
                 identity.get('user_id')==session.user_id and identity.get('issuer','')==session.issuer)
-    if (not native.owns_row(session.user_id,session.provider,profile,stored,row,principal,authority.db) or live is None or
+    if (not native.owns_row(session.user_id,session.provider,profile,stored,row,principal,native.session_store().authority_db(authority)) or live is None or
             not any(remote_viewer(actor) for actor in tuple(live.subscribers.values()))):
         raise HTTPException(403, 'Canonical conversation unavailable')
     return {**proof,'stored':stored,'runtime':runtime}
@@ -722,12 +726,13 @@ def annotate(raw):
         if '"prompt_id"' not in raw:
             return raw  # the common frame (a token, a tool step) costs one search
         card = _card_markers()
-        if not card.has_surfaces():
+        markers = card.active_markers()
+        if not markers:
             return raw
         frame = json.loads(raw, object_pairs_hook=_pairs, parse_constant=lambda _: (_ for _ in ()).throw(ValueError()))
         changed = False
         for prompt in _approval_prompts(frame) if isinstance(frame, dict) else ():
-            surface = card.surface_for(prompt.get('prompt_id'))
+            surface = card.surface_for(prompt.get('prompt_id'), markers)
             if surface and prompt.get('surface') != surface:
                 prompt['surface'], changed = surface, True
             elif not surface and 'surface' in prompt:
@@ -780,9 +785,8 @@ async def relay_sockets(client, upstream, profile, mobile=None, binding=None, ru
     native=sys.modules.get('beacon_native')
     pending={}
 
-    async def submission(raw):
+    async def submission(raw, frame):
         if mobile is None or binding is None or native is None: return raw
-        frame=json.loads(raw,object_pairs_hook=_pairs)
         rid=frame.get('id')
         if type(rid) not in (str,int): return raw
         if type(rid) is str and len(rid)>256 or type(rid) is int and rid.bit_length()>64: return raw
@@ -937,10 +941,9 @@ async def relay_sockets(client, upstream, profile, mobile=None, binding=None, ru
                         done.body = None
                     continue
                 # A text frame: at most MAX_FRAME, checked before it is parsed (only a file frame in pieces may be larger).
-                capabilities_seen = validate_frame(raw, profile, capabilities_seen)
+                frame, capabilities_seen = _validated_frame(raw, profile, capabilities_seen)
                 if file_socket:
                     # A file socket takes client.capabilities and one session.resume before its file, nothing else.
-                    frame = json.loads(raw, object_pairs_hook=_pairs)
                     method, params = frame.get('method'), frame.get('params')
                     session = params.get('session_id') if isinstance(params, dict) else None
                     if (file_answer[0] is not None or resumed[1] or method not in ('client.capabilities', 'session.resume') or
@@ -950,7 +953,8 @@ async def relay_sockets(client, upstream, profile, mobile=None, binding=None, ru
                         resumed[0] = session
                     await upstream.send(raw)
                     continue
-                raw=await submission(raw)
+                raw=await submission(raw, frame)
+                del frame  # The next receive can wait indefinitely; keep only the text being forwarded.
                 if raw is not None:
                     await upstream.send(raw)
         finally:
@@ -1034,19 +1038,11 @@ def _refusal_code(reason):
     return 'admission_refused'
 
 
-async def canonical_handover(request, profile, stored, text, request_id, frame, prepare, confirm, discard, adopt):
-    """One canonical admission of the owner's request into the call's own chat. `prepare(seconds)` stores the job (once per
-    request id) and returns it; `confirm(params, receipt, media)` records the admission's provenance; `discard(job)` removes a
-    job Hermes did not admit; `adopt(job)` returns the admission Hermes already holds under this request id as
-    (admission_id, params, media) when it is this request in one of its two forms (frame attached or not), else None.
-    Returns (job, receipt). Raises HandoverNotSent, HandoverUnconfirmed or HandoverConflict."""
-    from hermes_cli.gateway_client import GatewayClient, GatewayClientError, GatewayRPCError, NOT_SENT, gateway_ws_target
+@asynccontextmanager
+async def session_client(request, profile, left):
+    """Open a viewer using this login's ticket from the gateway serving this profile."""
+    from hermes_cli.gateway_client import GatewayClient, gateway_ws_target
     session = getattr(request.state, 'session', None)
-    deadline = time.monotonic() + HANDOVER_SECONDS
-    def left(limit):
-        remaining = deadline - time.monotonic()
-        if remaining <= 0.05: raise HandoverNotSent('transport_unavailable')
-        return min(limit, remaining)
     try:
         home = await asyncio.to_thread(native_policy, profile)
         endpoint = await asyncio.to_thread(discover, home)
@@ -1068,64 +1064,80 @@ async def canonical_handover(request, profile, stored, text, request_id, frame, 
         except Exception: raise HandoverNotSent('transport_unavailable') from None
         if upstream.subprotocol != 'hermes-gateway-v1' or not _ready(ready): raise HandoverNotSent('transport_unavailable')
         async with GatewayClient(upstream) as client:
-            async def rpc(method, **params):
-                try: return await client.rpc(method, profile=profile, _timeout=left(HANDOVER_RPC_SECONDS), **params)
-                except GatewayRPCError as error: raise HandoverNotSent(_refusal_code(str(error)), str(error)[:80]) from None
-                except (GatewayClientError, TimeoutError, asyncio.TimeoutError): raise HandoverNotSent('transport_unavailable') from None
-            attached = await rpc('session.resume', session_id=stored, omit_messages=True)
-            try:
-                job = await asyncio.to_thread(prepare, left(5))
-                if not job.get('submit') and job.get('admission_id'):
-                    # Already admitted: Hermes' own receipt says where it is now; nothing is submitted again.
-                    try: return job, await rpc('prompt.receipt', session_id=stored, admission_id=job['admission_id'])
-                    except HandoverNotSent: return job, None
-                params = {'session_id': stored, 'text': text, 'submission_id': request_id, 'surface': 'voice-live', 'queued': True}
-                media = False
-                if frame:
-                    try:
-                        staged = await rpc('image.attach_bytes', session_id=stored, content_base64=frame, filename='voice-frame.jpg')
-                        if staged.get('attached') and isinstance(staged.get('path'), str) and staged.get('mime') == 'image/jpeg':
-                            params['attachments'] = [{'path': staged['path'], 'mime': 'image/jpeg'}]
-                            media = True
-                    except HandoverNotSent: pass
-                    if not media: params['text'] = text + FRAME_NOT_ATTACHED
-                try: budget = left(HANDOVER_RPC_SECONDS)
-                except HandoverNotSent:
-                    await asyncio.to_thread(discard, job)
-                    raise
-                try:
-                    receipt = await client.rpc('prompt.submit', profile=profile, _timeout=budget, **params)
-                except GatewayRPCError as error:
-                    if str(error) == 'admission_conflict':
-                        # Hermes already admitted this request id with the other form of it (an earlier try whose answer was
-                        # lost attached the frame, or could not): that admission is this hand-over; report it, never resend.
-                        try: adopted = await asyncio.to_thread(adopt, job)
-                        except Exception: raise HandoverUnconfirmed() from None  # admitted, but not readable now
-                        if adopted is None: raise HandoverConflict() from None
-                        admission_id, params, media = adopted
-                        try: receipt = await rpc('prompt.receipt', session_id=stored, admission_id=admission_id)
-                        except HandoverNotSent: raise HandoverUnconfirmed() from None
-                    else:
-                        # Hermes refused this request id outright: nothing was admitted under it, so its job goes too.
-                        await asyncio.to_thread(discard, job)
-                        raise HandoverNotSent(_refusal_code(str(error)), str(error)[:80]) from None
-                except GatewayClientError as error:
-                    if str(error) == NOT_SENT:
-                        await asyncio.to_thread(discard, job)
-                        raise HandoverNotSent('transport_unavailable') from None
-                    raise HandoverUnconfirmed() from None
-                except (TimeoutError, asyncio.TimeoutError):
-                    raise HandoverUnconfirmed() from None
-                if not isinstance(receipt, dict) or not isinstance(receipt.get('admission_id'), str): raise HandoverUnconfirmed()
-                await asyncio.to_thread(confirm, params, receipt, media)
-                return job, receipt
-            finally:
-                subscription = attached.get('subscription_id') if isinstance(attached, dict) else None
-                if isinstance(subscription, str) and subscription:
-                    try: await client.rpc('session.detach', profile=profile, session_id=stored, subscription_id=subscription, _timeout=2)
-                    except Exception: pass  # the socket closes next; Hermes detaches a closed viewer itself
+            yield client
     finally:
         await settle(upstream.close())
+
+
+async def canonical_handover(request, profile, stored, text, request_id, frame, prepare, confirm, discard, adopt):
+    """One canonical admission of the owner's request into the call's own chat. `prepare(seconds)` stores the job (once per
+    request id) and returns it; `confirm(params, receipt, media)` records the admission's provenance; `discard(job)` removes a
+    job Hermes did not admit; `adopt(job)` returns the admission Hermes already holds under this request id as
+    (admission_id, params, media) when it is this request in one of its two forms (frame attached or not), else None.
+    Returns (job, receipt). Raises HandoverNotSent, HandoverUnconfirmed or HandoverConflict."""
+    from hermes_cli.gateway_client import GatewayClientError, GatewayRPCError, NOT_SENT
+    deadline = time.monotonic() + HANDOVER_SECONDS
+    def left(limit):
+        remaining = deadline - time.monotonic()
+        if remaining <= 0.05: raise HandoverNotSent('transport_unavailable')
+        return min(limit, remaining)
+    async with session_client(request, profile, left) as client:
+        async def rpc(method, **params):
+            try: return await client.rpc(method, profile=profile, _timeout=left(HANDOVER_RPC_SECONDS), **params)
+            except GatewayRPCError as error: raise HandoverNotSent(_refusal_code(str(error)), str(error)[:80]) from None
+            except (GatewayClientError, TimeoutError, asyncio.TimeoutError): raise HandoverNotSent('transport_unavailable') from None
+        attached = await rpc('session.resume', session_id=stored, omit_messages=True)
+        try:
+            job = await asyncio.to_thread(prepare, left(5))
+            if not job.get('submit') and job.get('admission_id'):
+                # Already admitted: Hermes' own receipt says where it is now; nothing is submitted again.
+                try: return job, await rpc('prompt.receipt', session_id=stored, admission_id=job['admission_id'])
+                except HandoverNotSent: return job, None
+            params = {'session_id': stored, 'text': text, 'submission_id': request_id, 'surface': 'voice-live', 'queued': True}
+            media = False
+            if frame:
+                try:
+                    staged = await rpc('image.attach_bytes', session_id=stored, content_base64=frame, filename='voice-frame.jpg')
+                    if staged.get('attached') and isinstance(staged.get('path'), str) and staged.get('mime') == 'image/jpeg':
+                        params['attachments'] = [{'path': staged['path'], 'mime': 'image/jpeg'}]
+                        media = True
+                except HandoverNotSent: pass
+                if not media: params['text'] = text + FRAME_NOT_ATTACHED
+            try: budget = left(HANDOVER_RPC_SECONDS)
+            except HandoverNotSent:
+                await asyncio.to_thread(discard, job)
+                raise
+            try:
+                receipt = await client.rpc('prompt.submit', profile=profile, _timeout=budget, **params)
+            except GatewayRPCError as error:
+                if str(error) == 'admission_conflict':
+                    # Hermes already admitted this request id with the other form of it (an earlier try whose answer was
+                    # lost attached the frame, or could not): that admission is this hand-over; report it, never resend.
+                    try: adopted = await asyncio.to_thread(adopt, job)
+                    except Exception: raise HandoverUnconfirmed() from None  # admitted, but not readable now
+                    if adopted is None: raise HandoverConflict() from None
+                    admission_id, params, media = adopted
+                    try: receipt = await rpc('prompt.receipt', session_id=stored, admission_id=admission_id)
+                    except HandoverNotSent: raise HandoverUnconfirmed() from None
+                else:
+                    # Hermes refused this request id outright: nothing was admitted under it, so its job goes too.
+                    await asyncio.to_thread(discard, job)
+                    raise HandoverNotSent(_refusal_code(str(error)), str(error)[:80]) from None
+            except GatewayClientError as error:
+                if str(error) == NOT_SENT:
+                    await asyncio.to_thread(discard, job)
+                    raise HandoverNotSent('transport_unavailable') from None
+                raise HandoverUnconfirmed() from None
+            except (TimeoutError, asyncio.TimeoutError):
+                raise HandoverUnconfirmed() from None
+            if not isinstance(receipt, dict) or not isinstance(receipt.get('admission_id'), str): raise HandoverUnconfirmed()
+            await asyncio.to_thread(confirm, params, receipt, media)
+            return job, receipt
+        finally:
+            subscription = attached.get('subscription_id') if isinstance(attached, dict) else None
+            if isinstance(subscription, str) and subscription:
+                try: await client.rpc('session.detach', profile=profile, session_id=stored, subscription_id=subscription, _timeout=2)
+                except Exception: pass  # the socket closes next; Hermes detaches a closed viewer itself
 
 
 _QUIET = logging.Logger('beacon.canonical.handover', logging.WARNING)

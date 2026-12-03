@@ -22,7 +22,7 @@ class S1SendNeverSilentTest {
     @Test fun aTapOnTheBoxSendTakesOverARunningDrainInsteadOfReturningSilently() {
         val drain = drainSource()
         assertFalse("no bare return while a drain runs", drain.contains("if (queueDrains[scope.key]?.isActive == true) return\n"))
-        assertTrue("the owner's tap cancels the passive drain and runs its own", drain.contains("if (explicit) it.cancel() else return"))
+        assertTrue("the owner's tap (or a proven turn end, steer-129) cancels the passive drain and runs its own", drain.contains("if (explicit || ended) it.cancel() else return"))
     }
 
     /**
@@ -52,8 +52,8 @@ class S1SendNeverSilentTest {
         val module = requireNotNull(listOf(".", "app", "beacon-android/app").map { File(it) }.firstOrNull { File(it, "src/main/assets/native-locales.json").isFile })
         val vm = File(module, "src/main/java/dev/hermes/android/BeaconViewModel.kt").readText().replace("\r\n", "\n")
         val start = vm.indexOf("private suspend fun followRunningTurn(")
-        assertTrue("Hermes' idle ends the shown turn through the attach", vm.substring(start, vm.indexOf("\n    }\n", start))
-            .contains("attachStream(c, scope, stream, terminalAlreadyObserved = status == \"idle\")"))
+        assertTrue("Hermes' idle for the same runtime ends the shown turn through the attach", vm.substring(start, vm.indexOf("\n    }\n", start))
+            .contains("attachStream(c, scope, stream, terminalAlreadyObserved = status == \"idle\" && answer.first == stream)"))
     }
 
     /**
@@ -65,14 +65,16 @@ class S1SendNeverSilentTest {
         val module = requireNotNull(listOf(".", "app", "beacon-android/app").map { File(it) }.firstOrNull { File(it, "src/main/assets/native-locales.json").isFile })
         val vm = File(module, "src/main/java/dev/hermes/android/BeaconViewModel.kt").readText().replace("\r\n", "\n")
         val send = vm.substring(vm.indexOf("    fun send(queued: QueuedMessage? = null)"), vm.indexOf("val model = queued?.model ?: _chat.value.raw.string(\"model\")"))
-        val stop = send.substring(send.indexOf("if (!request.current() || !foreground || blocked) {"))
+        val stop = send.substring(send.indexOf("if (!request.current() || !foreground || queued != null && !queuedMayWrite()) {"))
         assertTrue("a direct send stopped here waits in the box and goes by itself", stop.contains("else try { returnUnsentWords(scope, send, offline = true) }"))
         assertTrue("and the chat says so", stop.contains("notice(\"Couldn't send it now. It's in the queue.\")"))
         val unsent = vm.substring(vm.indexOf("private suspend fun returnUnsentWords("), vm.indexOf("private suspend fun queueOffline("))
         assertFalse("never back into the composer", unsent.contains("toComposer"))
         assertTrue("only the Beacon-off page, which says why with its Retry (G3H), keeps them in the composer",
-            unsent.contains("val back = page && ") && vm.contains("returnUnsentWords(scope, send, offline, page = sendFailureView(e) == SendFailureView.BeaconOffPage, gone = gone)"))
-        assertTrue("words the send still held leave the composer", unsent.contains("if (leaves) { _composer.value = TextFieldValue(); _attachments.value = emptyList(); composerRevision++ }"))
+            unsent.contains("back = page && ") && vm.contains("returnUnsentWords(scope, send, offline, page = sendFailureView(e) == SendFailureView.BeaconOffPage, gone = gone)"))
+        assertTrue("words the send still held leave the composer after durable save", unsent.contains("if (composerEdits == edits &&") &&
+            unsent.contains("leaves && textUnchanged && filesUnchanged") &&
+            unsent.contains("_composer.value = TextFieldValue(next.text, TextRange(next.selectionEnd))"))
     }
 
     /**

@@ -27,11 +27,14 @@ class SentWordsComposerTest {
     private val sent = Draft("Book the 9am slot", attachments = listOf(json("id" to "file-1", "name" to "Photo.png")))
     private val send = PendingSend.create(chat, sent)
 
-    private fun viewModel(composer: String, attachments: List<JSONObject>, state: ChatState, sending: PendingSend? = send): BeaconViewModel {
+    private fun viewModel(composer: String, attachments: List<JSONObject>, state: ChatState, sending: PendingSend? = send, edits: Long = 0L): BeaconViewModel {
         val vm = unsafe.javaClass.getMethod("allocateInstance", Class::class.java).invoke(unsafe, BeaconViewModel::class.java) as BeaconViewModel
         fun set(name: String, value: Any?) = BeaconViewModel::class.java.getDeclaredField(name).apply { isAccessible = true }.set(vm, value)
         set("sourceScope", chat)
         set("pending", mutableMapOf<String, PendingSend>().apply { if (sending != null) put(chat.key, sending) })
+        // steer-129 part 4 (delta3 NIT 10): the send's edit count, as send() records it at the tap; [edits] is the composer's count now.
+        set("sentComposerEdits", mutableMapOf<String, Pair<String, Long>>().apply { if (sending != null) put(chat.key, sending.id to 0L) })
+        set("composerEdits", edits)
         set("_chat", MutableStateFlow(state))
         set("_composer", MutableStateFlow(TextFieldValue(composer)))
         set("_attachments", MutableStateFlow(attachments))
@@ -46,6 +49,13 @@ class SentWordsComposerTest {
         val quoted = quotedDraft(quoteExcerpt("Which slot do you want?"), vm.composerBase())
         assertFalse("the sent words are not quoted again", quoted.contains(sent.text))
         assertEquals("Book it", (vm.composerBase() + " " + "Book it").trim())
+    }
+
+    /** steer-129 part 4 (delta3 MUST 1): the same words given again after the tap (an edit since it) are the next message, not the send's. */
+    @Test fun theSameWordsGivenAgainAfterTheTapAreKept() {
+        val vm = viewModel(sent.text, sent.attachments, sendingChat, edits = 1L)
+        assertFalse(vm.heldBySend())
+        assertEquals(sent.text, vm.composerBase())
     }
 
     @Test fun wordsTypedSinceTheTapAreKept() {

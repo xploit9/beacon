@@ -3,9 +3,10 @@ import sys
 from types import SimpleNamespace
 
 import pytest
+from store_fixtures import session_authority
 from test_mobile import harness
 from gateway.session_identity import authenticated_subject
-from gateway.session_authority import SessionAuthority,LiveSession
+from gateway.session_authority import LiveSession
 from gateway.session_controls import AuthorityConnection
 
 
@@ -467,15 +468,13 @@ def test_lifecycle_unproven_canonical_admission_cannot_settle_job(canonical_call
         assert api.mobile.confirm_remote_admission({'admission_id':'old-admission','owner':'owner','provider':'basic',
             'profile':'default','home':api.native.profile_fingerprint('default'),'session':'same-chat',
             'request':'synthetic-request','principal':subject(),'epoch':1,'wire_digest':'a'*64,'payload_digest':'b'*64})
-    import hermes_state_runtime
-    monkeypatch.setattr(hermes_state_runtime,'find_session_admission',lambda *a,**kw:{'admission_id':'unproven-admission'})
+    monkeypatch.setattr(api.native.session_store(),'find_admission',lambda *a,**kw:{'admission_id':'unproven-admission'})
     with pytest.raises(LookupError,match='provenance'):
         continuation.native_receipt(job)
 
 
 def test_lifecycle_unsubmitted_canonical_preparation_can_leave_active_capacity(canonical_call,monkeypatch):
     import time
-    import hermes_state_runtime
     api, _, _, _, _, _, _ = canonical_call
     continuation = sys.modules['beacon_voice_continuation']
     call = api.mobile.reserve('owner', 'default', 'same-chat', principal=subject())['call_id']
@@ -487,10 +486,10 @@ def test_lifecycle_unsubmitted_canonical_preparation_can_leave_active_capacity(c
             ('unsubmitted-job',call,'owner','basic','default','same-chat','same-chat','never-submitted',subject(),
              'synthetic-digest','canonical','awaiting_admission',before))
     reads = []
-    def absent(*args, **kwargs):
-        reads.append(kwargs)
+    def absent(_db, principal_id, session_id, request_id):
+        reads.append(dict(principal_id=principal_id,session_id=session_id,request_id=request_id))
         return None
-    monkeypatch.setattr(hermes_state_runtime, 'find_session_admission', absent)
+    monkeypatch.setattr(api.native.session_store(), 'find_admission', absent)
     continuation.sync(api.mobile, api.native, 'owner', 'basic', 'default')
     with api.mobile.connect() as conn:
         job = dict(conn.execute('SELECT * FROM jobs WHERE id=?', ('unsubmitted-job',)).fetchone())
@@ -504,10 +503,9 @@ def test_lifecycle_unsubmitted_canonical_preparation_can_leave_active_capacity(c
 
 @pytest.mark.parametrize('owner',[subject('https://other.example'),'',None])
 def test_lifecycle_foreign_or_unknown_job_owner_refuses_before_admission_read(canonical_call,monkeypatch,owner):
-    import hermes_state_runtime
     api,_,_,_,_,rows,_=canonical_call
     rows['same-chat']['user_id']=owner
-    monkeypatch.setattr(hermes_state_runtime,'find_session_admission',lambda *a,**kw:pytest.fail('Unowned admission was read'))
+    monkeypatch.setattr(api.native.session_store(),'find_admission',lambda *a,**kw:pytest.fail('Unowned admission was read'))
     with pytest.raises(LookupError,match='owned'):
         sys.modules['beacon_voice_continuation'].native_receipt({'owner':'owner','provider':'basic','profile':'default',
             'stored':'same-chat','principal':subject(),'request':'request','admission':''})
@@ -529,14 +527,12 @@ def test_lifecycle_failed_call_memory_sweep_preserves_original_principal(canonic
 
 def test_lifecycle_receipt_binding_requires_exact_native_acceptance(canonical_call,monkeypatch,tmp_path):
     import hashlib
-    from hermes_state_runtime import find_session_admission
-    import hermes_state_runtime
     api,_,_,_,_,rows,server=canonical_call
     monkeypatch.setattr(server,'_profile_home',lambda profile:tmp_path)
     admission={'admission_id':'admission-one','principal_id':subject(),'target_session_id':'same-chat',
                'request_id':'request-one','owner_epoch':7,'generation':None,'status':'queued',
                'payload':{'text':'synthetic task'}}
-    monkeypatch.setattr(hermes_state_runtime,'find_session_admission',lambda *args,**kwargs:admission)
+    monkeypatch.setattr(api.native.session_store(),'find_admission',lambda *args,**kwargs:admission)
     home=api.native.home_fingerprint(tmp_path)
     pending={'owner':'owner','provider':'basic','profile':'default','principal':subject(),'home':home,
              'session':'same-chat','request':'request-one','payload_digest':api.native._payload_fingerprint(admission['payload']),
@@ -568,22 +564,22 @@ def test_integration_relay_native_admission_and_durable_same_chat_callback(canon
     import asyncio
     from contextlib import contextmanager
     import json
-    from hermes_state import SessionDB
-    from hermes_state_runtime import begin_runtime_epoch,claim_session_input,settle_session_input
+    from store_fixtures import native_handle, open_db
+    from store_fixtures import begin_runtime_epoch,claim_session_input,settle_session_input
     from gateway.session_contract import SessionRef
     from gateway.session import SessionSource
     from gateway.config import Platform
     api,client,_,sessions,_,_,server=canonical_call
     transport=sys.modules['beacon_canonical_transport']
     continuation=sys.modules['beacon_voice_continuation']
-    db=SessionDB(tmp_path/'native.sqlite')
+    db=open_db(tmp_path/'state.db')
     execution=api.native.execution_subject('owner','basic',subject())
     row_owner={'login':subject(),'legacy':'basic:owner','bound_host':execution}[row_stamp]
     db.create_session('same-chat','local',user_id=row_owner)
     epoch=begin_runtime_epoch(db,instance_id='synthetic-instance')
     runner=SimpleNamespace(config=SimpleNamespace(multiplex_profiles=False),_draining=False,_voice_key_for_source=lambda source:'synthetic-route',
                            session_runtime_descriptor={'state':'ready','instance_id':'synthetic-instance','authority_epoch':epoch})
-    authority=SessionAuthority(runner,profile_id=str(tmp_path),instance_id='synthetic-instance',db=db,epoch=epoch)
+    authority=session_authority(runner,profile_id=str(tmp_path),instance_id='synthetic-instance',db=db,epoch=epoch)
     runner.session_authority=authority
     live=LiveSession(SessionSource(platform=Platform.LOCAL,chat_id='same-chat',user_id=execution if row_stamp=='bound_host' else subject(),chat_type='dm'),'synthetic-route')
     authority.sessions['same-chat']=live
@@ -599,7 +595,7 @@ def test_integration_relay_native_admission_and_durable_same_chat_callback(canon
     @contextmanager
     def profile_db(params,**kwargs):
         assert params['profile']=='default'
-        yield db
+        yield native_handle(db)
     monkeypatch.setattr(server,'_profile_db',profile_db)
     if row_stamp=='bound_host':
         assert api.native.bind_conversation(api.mobile,'owner','basic','default','same-chat',subject(),execution,'canonical','create-same-chat')

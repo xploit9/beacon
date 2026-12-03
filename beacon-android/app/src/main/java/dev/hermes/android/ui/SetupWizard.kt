@@ -273,11 +273,11 @@ internal fun SetupWizardScreen(
     // Without an install to reach (previews, tests) the button opens the PC steps instead.
     val openPcSteps = { uriHandler.openUri(BEACON_PC_INSTALL_URL) }
 
-    // A pasted beacon://connect link shows as the address it holds, not its encoded form.
-    fun updateAddress(value: String) { address = pastedAddress(value.take(4096)) }
+    // Typing keeps the words as typed, so a link can be finished by hand; the Paste action shows a link as the address it holds.
+    fun updateAddress(value: String) { address = value.take(4096) }
     fun pasteAddress() {
         val clip = context.getSystemService(ClipboardManager::class.java)?.primaryClip?.takeIf { it.itemCount > 0 }
-        clip?.getItemAt(0)?.coerceToText(context)?.toString()?.let(::updateAddress)
+        clip?.getItemAt(0)?.coerceToText(context)?.toString()?.let { address = pastedAddress(it.take(4096)) }
     }
 
     val microphoneLabel = uiText("Microphone")
@@ -521,6 +521,7 @@ internal fun SetupWizardScreen(
                         }
                     },
                     actions = { SetupPrimaryButton(uiText("Open chat"), { onFinish(keepConnected) }, Modifier.testTag("setup-finish"), enabled = state.authenticated) },
+                    wideActionWeight = 2f,
                 )
             }
             else -> SetupShell(

@@ -102,7 +102,7 @@ class OwnerWorkspaceLiveTest {
                 val request = UUID.randomUUID().toString()
                 mark("W-04", "kanban_request_recorded", "passed", qaId = request)
                 current(); writeInFlight = true
-                val created = boards.create(board, boardTaskFields(name, "Synthetic QA", ""), request)
+                val created = boards.create(board, boardTaskFields(name, "Synthetic QA", ""), request).first
                 current()
                 check(created.title == name && created.status != "running")
                 id = created.id; writeInFlight = false

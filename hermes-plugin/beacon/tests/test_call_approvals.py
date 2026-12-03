@@ -3,6 +3,7 @@ import json
 import sys
 import time
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
 from types import SimpleNamespace
 
 import pytest
@@ -24,15 +25,19 @@ def phone_tool_pool(harness, monkeypatch):
 def approval_gateway(tmp_path, monkeypatch):
     monkeypatch.setenv('HERMES_HOME', str(tmp_path))
     monkeypatch.syspath_prepend(str(_hermes_agent_source()))
-    from tools import approval_smart
+    try:
+        from approval import smart as approval_smart
+    except ImportError:
+        from tools import approval_smart
     state = {'row': {'user_id': 'password:owner', 'model_config': '{}'},
              'config': {'approvals': {'mode': 'manual'}}, 'verdict': 'escalate', 'checks': []}
 
-    def read_store(path, *, read_only):
-        assert path == tmp_path / 'state.db' and read_only is True
-        return SimpleNamespace(get_session=lambda session: state['row'] if session == 'chat' else None, close=lambda: None)
+    @contextmanager
+    def read_store(path):
+        assert path == tmp_path / 'state.db'
+        yield SimpleNamespace(get_session=lambda session: state['row'] if session == 'chat' else None)
 
-    monkeypatch.setattr('hermes_cli.web_server_sessions._open_session_db_at_path', read_store)
+    monkeypatch.setitem(sys.modules, 'beacon_session_store', SimpleNamespace(read_only=read_store))
     monkeypatch.setattr('hermes_cli.config.load_config_readonly', lambda: state['config'])
 
     def verdict(*args):
@@ -347,10 +352,11 @@ def test_phone_bearer_wire_uses_native_policy_scope_and_persists_call_allowance(
     store = SimpleNamespace(get_session=lambda session: {
         'user_id': 'basic:owner', 'model_config': json.dumps({'yolo_mode': yolo})}
         if session == 'native-stored' else None, close=lambda: None)
-    def open_store(path, **kwargs):
-        assert path == root / 'state.db' and kwargs == {'read_only': True}
-        return store
-    monkeypatch.setattr('hermes_cli.web_server_sessions._open_session_db_at_path', open_store)
+    @contextmanager
+    def open_store(path):
+        assert path == root / 'state.db'
+        yield store
+    monkeypatch.setattr(sys.modules['beacon_session_store'], 'read_only', open_store)
     monkeypatch.setattr('hermes_cli.config.load_config_readonly', lambda: {'approvals': {'mode': 'manual'}})
     call = reserve(client)
     path = f'/api/plugins/beacon/mobile/calls/{call}/tools'

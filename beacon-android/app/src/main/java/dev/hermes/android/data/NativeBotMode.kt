@@ -46,17 +46,28 @@ internal fun botModeChosen(selected: Set<String>, using: String): List<String>? 
 /** What Bot Mode says when a request fails: Hermes' refusals and internal messages become one plain line; the app's own plain sentences pass. */
 internal fun botModeFailureText(error: Throwable): String = when {
     error is java.io.IOException -> appErrorText(error)
-    // Only a sentence this file wrote itself (a require or check) passes; a parser's or the runtime's message never does.
     (error is IllegalArgumentException || error is IllegalStateException) && error !is NumberFormatException ->
-        error.message.orEmpty().takeIf { it.isNotBlank() && it.length <= 160 && !it.contains("native", ignoreCase = true) && '\n' !in it && it.endsWith('.') } ?: BOT_MODE_UNAVAILABLE
+        error.message.orEmpty().takeIf { it in BOT_MODE_OWN_LINES } ?: BOT_MODE_UNAVAILABLE
     else -> BOT_MODE_UNAVAILABLE
 }
 internal const val BOT_MODE_UNAVAILABLE = "Bot Mode isn't available right now."
+private const val BOT_CHAT_CONFLICT = "This Bot Chat can't be opened right now."
+private const val BOT_CHAT_UNAVAILABLE = "Bot Chat isn't available right now."
+private const val BOT_CHAT_FAILED = "Couldn't open this Bot Chat."
+/** The sentences this file writes for the owner. A parser's or the runtime's message is never one of them. */
+private val BOT_MODE_OWN_LINES = setOf(
+    "This action cannot be safely resolved in Beacon. Review the shared space in Hermes.",
+    "This approval choice is no longer available. Refresh the shared space.",
+    "The new name was not confirmed. Refresh before retrying.",
+    "Space deletion was not confirmed. Refresh before retrying.",
+    "The account changed. Refresh before resolving this action.",
+    BOT_CHAT_CONFLICT, BOT_CHAT_UNAVAILABLE, BOT_CHAT_FAILED,
+)
 /** What a Bot Chat that would not open says: short, and nothing about owners, stores or routes. */
 internal fun botChatFailure(status: Int): String = when {
-    status == 409 -> "This Bot Chat can't be opened right now."
-    status >= 500 -> "Bot Chat isn't available right now."
-    else -> "Couldn't open this Bot Chat."
+    status == 409 -> BOT_CHAT_CONFLICT
+    status >= 500 -> BOT_CHAT_UNAVAILABLE
+    else -> BOT_CHAT_FAILED
 }
 
 /** Hermes names a new space this; an owner's or the bots' name goes on with the rename route. */

@@ -57,7 +57,7 @@ class ChatLiveReturnTest {
         val back = vm.substring(vm.indexOf("if (active && _ui.value.authenticated)"), vm.indexOf("fun downloadAppUpdate("))
         val painted = back.indexOf("paintSavedChat(generation)")
         assertTrue("the return paints the saved chat", painted >= 0)
-        assertTrue("before the connection or the open chat's reads", painted < back.indexOf("if (client == null && !_ui.value.loading) connect("))
+        assertTrue("before reconnecting under the captured retry permit", painted < back.indexOf("connect(_ui.value.origin, null, retryStalls = retryStalls)"))
         assertTrue("and before recovery", painted < back.indexOf("recoverForeground()"))
         assertTrue("a kept socket is replaced before the saved chat is drawn", back.indexOf("keptTurnStream = false") in 0 until painted)
         val away = vm.substring(vm.indexOf("if (!active) {"), vm.indexOf("fun downloadAppUpdate("))

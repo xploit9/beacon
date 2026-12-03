@@ -7,6 +7,9 @@ import org.json.JSONObject
 import org.junit.Assert.*
 import org.junit.Test
 
+/** What the owner reads when Edit / Try again cannot prove where the chat would end (NativeOperations' "/api/session/undo"). */
+private const val REPLACE_DECLINED = "Can't replace this one. Use Edit and branch."
+
 class NativeCanonicalControlsTest {
     @Test fun canonicalDefaultsUseTheSupportedProfileModelInventory() = runBlocking {
         val f = NativeOperationsTest.Fixture(canonical = true).apply { model = "chat-only-model" }
@@ -116,6 +119,29 @@ class NativeCanonicalControlsTest {
         } finally { f.client.closeNative() }
     }
 
+    /** context-129 (Root's demo trace: a usage read's session.resume took 6.4-7.6 s): the composer's ring read never resumes or attaches the chat on Hermes' session authority. */
+    @Test fun canonicalUsageNeverResumesTheChat() = runBlocking {
+        val f = NativeOperationsTest.Fixture(canonical = true)
+        try {
+            val usage = f.client.get("/api/session/usage", mapOf("session_id" to "stored-a"))
+            assertEquals(384_000L, usage.getLong("context_used"))
+            assertFalse("the read resumed the chat: ${f.methods}", f.methods.any { it in setOf("session.resume", "session.attach", "session.create") })
+            assertTrue(f.methods.containsAll(listOf("session.stats", "session.context_breakdown")))
+        } finally { f.client.closeNative() }
+        // context-129 part 4 (A2, Root msg_f65105ce9376): a Hermes without session authority (its standalone dashboard) counts only a runtime that is up,
+        // and the read never resumes one. With none in hand it answers with no reading, so the ring keeps the one it saved; with the runtime this phone
+        // just followed (a turn's stream) it asks that runtime.
+        val legacy = NativeOperationsTest.Fixture()
+        try {
+            val unread = legacy.client.get("/api/session/usage", mapOf("session_id" to "stored-a"))
+            assertTrue("no reading: $unread", unread.optBoolean("unread"))
+            assertFalse("asked Hermes about the chat: ${legacy.methods}", legacy.methods.any { it in setOf("session.resume", "session.attach", "session.create", "session.usage", "session.stats") })
+            legacy.client.get("/api/session/usage", mapOf("session_id" to "stored-a", "runtime_session_id" to "runtime-a"))
+            assertFalse("the read resumed the chat: ${legacy.methods}", legacy.methods.any { it in setOf("session.resume", "session.attach", "session.create") })
+            assertEquals("runtime-a", legacy.calls.first { it.string("method") == "session.usage" }.getJSONObject("params").string("session_id"))
+        } finally { legacy.client.closeNative() }
+    }
+
     @Test fun canonicalFastCommandOmitsTheUnsupportedScopeField() = runBlocking {
         val f = NativeOperationsTest.Fixture(canonical = true)
         try {
@@ -130,10 +156,17 @@ class NativeCanonicalControlsTest {
         val f = NativeOperationsTest.Fixture(canonical = true)
         val body = json("session_id" to "stored-a", "model" to "guarded-model", "model_provider" to "fixture")
         try {
+            val raw = "java.lang.IllegalStateException: boom"
             f.mutationOverride = json("session_id" to "stored-a", "operation" to "model", "status" to "confirmation_required",
-                "confirm_required" to true, "confirm" to "owner-token", "confirm_message" to "Confirm this model")
+                "confirm_required" to true, "confirm" to "owner-token", "confirm_message" to raw,
+                "warnings" to org.json.JSONArray(listOf("cost", "data_policy", "context_cache", "future", "cost").map {
+                    json("kind" to it, "title" to raw, "message" to raw)
+                }))
             val refused = runCatching { f.client.post("/api/session/update", body) }.exceptionOrNull()
             assertTrue(refused is NativeModelConfirmation)
+            assertEquals(listOf("This model may cost more.", "This model's provider has its own data rules.",
+                "This model uses a large context."), (refused as NativeModelConfirmation).warningLines)
+            assertFalse(refused.message.orEmpty().contains(raw))
             assertFalse(f.calls.last { it.string("method") == "session.mutate" }.getJSONObject("params").getJSONObject("payload").has("confirm"))
             f.mutationOverride = json("session_id" to "stored-a", "operation" to "model", "revision" to 5,
                 "execution_generation" to 7, "model" to "guarded-model", "provider" to "fixture")
@@ -284,6 +317,171 @@ class NativeCanonicalControlsTest {
                 assertFalse(f.methods.contains("session.mutate"))
             } finally { f.client.closeNative() }
         }
+    }
+
+    @Test fun replacementRewindsOnlyTheSelectedTurnAtTheConfirmedTail() = runBlocking {
+        val f = NativeOperationsTest.Fixture(canonical = true).apply {
+            running = false
+            messages = JSONArray().put(json("row_id" to 19, "role" to "user"))
+                .put(json("row_id" to 20, "role" to "assistant"))
+                .put(json("row_id" to 21, "role" to "user"))
+                .put(json("row_id" to 22, "role" to "assistant"))
+                .put(json("row_id" to 23, "role" to "assistant", "archived" to true))
+            page = JSONArray(listOf(19, 20, 21, 22).map { json("id" to it, "role" to if (it % 2 == 1) "user" else "assistant") })
+        }
+        try {
+            val request = json("session_id" to "stored-a", "target_message_id" to 21, "expected_tail_row_id" to 22)
+            for (stale in listOf(request.copy().put("target_message_id", 19), request.copy().put("expected_tail_row_id", 20),
+                request.copy().apply { remove("expected_tail_row_id") })) {
+                val error = runCatching { f.client.post("/api/session/undo", stale) }.exceptionOrNull()
+                assertEquals("The chat changed. Try again.", error?.message)
+            }
+            assertFalse(f.methods.contains("session.mutate"))
+            val result = f.client.post("/api/session/undo", request)
+            assertEquals(21, result.getJSONObject("target_message").getInt("id"))
+            val write = f.calls.single { it.string("method") == "session.mutate" }.getJSONObject("params")
+            assertEquals("rewind", write.string("operation"))
+            assertEquals(4, write.getInt("expected_revision"))
+            assertEquals(7, write.getInt("expected_generation"))
+            assertEquals(21, write.getJSONObject("payload").getInt("target_message_id"))
+        } finally { f.client.closeNative() }
+    }
+
+    /** REVIEW-5LANES-129 finding 6: the newest 500-row page can start at the prompt being replaced, so only Hermes' full snapshot names the turn before it. */
+    @Test fun replacementNamesTheChatsNewEndFromHermesFullHistory() = runBlocking {
+        val f = NativeOperationsTest.Fixture(canonical = true).apply {
+            running = false
+            messages = JSONArray().put(json("row_id" to 10, "role" to "user"))
+                .put(json("row_id" to 11, "role" to "assistant"))
+                .put(json("row_id" to 21, "role" to "user"))
+                .put(json("row_id" to 22, "role" to "assistant"))
+            page = JSONArray().put(json("id" to 10, "role" to "user")).put(json("id" to 11, "role" to "assistant"))
+                .put(json("id" to 21, "role" to "user")).put(json("id" to 22, "role" to "assistant"))
+        }
+        try {
+            val request = json("session_id" to "stored-a", "target_message_id" to 21, "expected_tail_row_id" to 22)
+            assertEquals(11L, f.client.post("/api/session/undo", request).getLong("head_row_id"))
+            // A page that shows the turn before must name the same row as Hermes.
+            assertEquals(11L, f.client.post("/api/session/undo", request.copy().put("expected_prefix_row_id", 11)).getLong("head_row_id"))
+            val rewinds = f.methods.count { it == "session.mutate" }
+            val disagreeing = runCatching { f.client.post("/api/session/undo", request.copy().put("expected_prefix_row_id", 10)) }.exceptionOrNull()
+            assertEquals(REPLACE_DECLINED, disagreeing?.message)
+            assertEquals(rewinds, f.methods.count { it == "session.mutate" })
+            // Hermes' receipt names the new end itself (hermes_state_mutations._rewind new_head_id); its word wins.
+            f.mutationOverride = json("session_id" to "stored-a", "operation" to "rewind", "revision" to 5, "execution_generation" to 7, "rewound_count" to 2,
+                "target_message" to json("id" to 21, "role" to "user"), "new_head_id" to 30)
+            assertEquals(30L, f.client.post("/api/session/undo", request).getLong("head_row_id"))
+        } finally { f.client.closeNative() }
+        val first = NativeOperationsTest.Fixture(canonical = true).apply {
+            running = false
+            messages = JSONArray().put(json("row_id" to 21, "role" to "user")).put(json("row_id" to 22, "role" to "assistant"))
+            page = JSONArray().put(json("id" to 21, "role" to "user")).put(json("id" to 22, "role" to "assistant"))
+        }
+        try {
+            val result = first.client.post("/api/session/undo", json("session_id" to "stored-a", "target_message_id" to 21, "expected_tail_row_id" to 22))
+            assertTrue("the chat's first turn leaves it empty", result.has("head_row_id") && result.isNull("head_row_id"))
+        } finally { first.client.closeNative() }
+    }
+
+    /**
+     * REVIEW-DELTA2-129 findings 8 and 11 (Hermes 2bd378ed1b): the chat's end is decided by row ids alone. Hermes' resume snapshot keeps every live row,
+     * "[System: …]" scaffolding included (gateway/session_controls.py:692-699); its stock page keeps the same rows, marking an untyped one hidden
+     * (hermes_cli/web_routers/sessions.py:699, :713). The snapshot's last live row before the prompt and the page's row before it must be the same id,
+     * else nothing is rewound; no text rule is involved.
+     */
+    @Test fun replacementMatchesHermesAndItsPageByRowIdOnly() = runBlocking {
+        val nudge = json("row_id" to 12, "role" to "user", "content" to "[System: The tool stream timed out. Continue.]")
+        val caption = json("row_id" to 12, "role" to "user", "content" to JSONArray().put(json("type" to "text", "text" to "[System: caption] The harbour at dawn."))
+            .put(json("type" to "image_url", "image_url" to json("url" to "data:image/png;base64,iVBORw0KGgo="))))
+        // tui_gateway/server.py:1151, :1184: a typed model switch is a user row.
+        val modelSwitch = json("row_id" to 12, "role" to "user", "display_kind" to "model_switch",
+            "content" to "[System: The active model for this chat has changed to synthetic-model. From this point forward, use this runtime metadata when answering questions about what model/provider is active.]")
+        val earlier = listOf(json("row_id" to 10, "role" to "user", "content" to "Plan a quiet Friday."), json("row_id" to 11, "role" to "assistant", "content" to "Walk by the river."))
+        val turn = listOf(json("row_id" to 21, "role" to "user", "content" to "Plan a quiet Saturday."), json("row_id" to 22, "role" to "assistant", "content" to "Visit the market."))
+        fun shown(row: JSONObject, hidden: Boolean = false) = row.copy().apply { put("id", remove("row_id")); if (hidden) put("display_kind", "hidden") }
+        val request = json("session_id" to "stored-a", "target_message_id" to 21, "expected_tail_row_id" to 22)
+        // (snapshot rows, page rows, the end Beacon must name, or null when it must refuse before rewinding)
+        val cases = listOf(
+            Triple(earlier + nudge + turn, earlier.map { shown(it) } + shown(nudge, hidden = true) + turn.map { shown(it) }, 12L),
+            Triple(earlier + caption + turn, earlier.map { shown(it) } + shown(caption, hidden = true) + turn.map { shown(it) }, 12L),
+            Triple(listOf(nudge) + turn, listOf(shown(nudge, hidden = true)) + turn.map { shown(it) }, 12L),
+            Triple(earlier + modelSwitch + turn, (earlier + modelSwitch + turn).map { shown(it) }, 12L),
+            // A page that leaves the nudge out names the reply before it: the lists disagree.
+            Triple(earlier + nudge + turn, (earlier + turn).map { shown(it) }, null),
+            // A page row without an id never matches.
+            Triple(earlier + turn, listOf(shown(earlier[0]), earlier[1].copy().apply { remove("row_id") }) + turn.map { shown(it) }, null),
+        )
+        for ((snapshot, page, end) in cases) {
+            val f = NativeOperationsTest.Fixture(canonical = true).apply { running = false; messages = JSONArray(snapshot); this.page = JSONArray(page) }
+            try {
+                val outcome = runCatching { f.client.post("/api/session/undo", request) }
+                if (end == null) {
+                    assertEquals(snapshot.toString(), REPLACE_DECLINED, outcome.exceptionOrNull()?.message)
+                    assertFalse(snapshot.toString(), f.methods.contains("session.mutate"))
+                } else {
+                    assertEquals(snapshot.toString(), end, outcome.getOrThrow().getLong("head_row_id"))
+                    // The page Beacon holds names the same row, or a different one or one without an id, and then nothing is rewound.
+                    assertEquals(end, f.client.post("/api/session/undo", request.copy().put("expected_prefix_row_id", end)).getLong("head_row_id"))
+                    val rewinds = f.methods.count { it == "session.mutate" }
+                    assertEquals(REPLACE_DECLINED, runCatching { f.client.post("/api/session/undo", request.copy().put("expected_prefix_row_id", 11)) }.exceptionOrNull()?.message)
+                    assertEquals(REPLACE_DECLINED, runCatching { f.client.post("/api/session/undo", request.copy().put("expected_prefix_row_id", 0)) }.exceptionOrNull()?.message)
+                    assertEquals(rewinds, f.methods.count { it == "session.mutate" })
+                    // The receipt's new_head_id (MAX live id) counts only for a row the rewind added after the target.
+                    f.mutationOverride = json("session_id" to "stored-a", "operation" to "rewind", "revision" to 5, "execution_generation" to 7, "rewound_count" to 2,
+                        "target_message" to json("id" to 21, "role" to "user"), "new_head_id" to 12)
+                    assertEquals(end, f.client.post("/api/session/undo", request).getLong("head_row_id"))
+                    f.mutationOverride = f.mutationOverride!!.copy().put("new_head_id", 30)
+                    assertEquals(30L, f.client.post("/api/session/undo", request).getLong("head_row_id"))
+                }
+            } finally { f.client.closeNative() }
+        }
+    }
+
+    /** MUST 6's own case at the page edge: the prompt is the first row of a full 500-row newest page, so the row before it comes from the next window. */
+    @Test fun replacementReadsTheRowBeforeAFullNewestPage() = runBlocking {
+        val turn = listOf(json("row_id" to 1000, "role" to "user", "content" to "Plan a quiet Saturday.")) + (1001..1499).map { json("row_id" to it, "role" to "tool", "content" to "step") }
+        fun shown(rows: List<JSONObject>) = JSONArray(rows.map { it.copy().apply { put("id", remove("row_id")) } })
+        val request = json("session_id" to "stored-a", "target_message_id" to 1000, "expected_tail_row_id" to 1499)
+        for (earlier in listOf(listOf(json("row_id" to 10, "role" to "user", "content" to "Hello"), json("row_id" to 11, "role" to "assistant", "content" to "Hi")), emptyList())) {
+            val f = NativeOperationsTest.Fixture(canonical = true).apply { running = false; messages = JSONArray(earlier + turn); page = shown(earlier + turn) }
+            try {
+                val result = f.client.post("/api/session/undo", request)
+                if (earlier.isEmpty()) assertTrue("nothing older: the chat ends empty", result.isNull("head_row_id")) else assertEquals(11L, result.getLong("head_row_id"))
+                val reads = f.httpRequests.filter { it.url.encodedPath == "/api/sessions/stored-a/messages" }.map { it.url.queryParameter("offset") to it.url.queryParameter("limit") }
+                assertEquals(listOf("0" to "500", "500" to "1"), reads)
+            } finally { f.client.closeNative() }
+        }
+    }
+
+    @Test fun replacementDeclinesBeforeRewindingWhenTheTurnBeforeItIsUnproved() = runBlocking {
+        val turn = listOf(json("row_id" to 21, "role" to "user"), json("row_id" to 22, "role" to "assistant"))
+        val histories = listOf(
+            // Compacted rows or an older lineage before the first live prompt: Hermes may keep a handoff row there.
+            listOf(json("row_id" to 5, "role" to "user", "archived" to true), json("row_id" to 6, "role" to "assistant", "archived" to true)) + turn,
+            // The snapshot left older archived rows out.
+            listOf(turn[0].copy().put("archived_truncated", true), turn[1]),
+            // The turn before has no durable identity, or not a unique one.
+            listOf(json("role" to "assistant", "content" to "Earlier reply")) + turn,
+            listOf(json("row_id" to 11, "role" to "user"), json("row_id" to 11, "role" to "assistant")) + turn,
+        )
+        for (rows in histories) {
+            val f = NativeOperationsTest.Fixture(canonical = true).apply { running = false; messages = JSONArray(rows) }
+            try {
+                val error = runCatching { f.client.post("/api/session/undo", json("session_id" to "stored-a", "target_message_id" to 21, "expected_tail_row_id" to 22)) }.exceptionOrNull()
+                assertEquals(rows.toString(), REPLACE_DECLINED, error?.message)
+                assertFalse(rows.toString(), f.methods.contains("session.mutate"))
+            } finally { f.client.closeNative() }
+        }
+        assertEquals("the owner reads the decline, not a generic error", REPLACE_DECLINED, appErrorText(IllegalStateException(REPLACE_DECLINED)))
+    }
+
+    @Test fun legacyUndoCannotSilentlyReplaceTheLatestTurn() = runBlocking {
+        val f = NativeOperationsTest.Fixture()
+        try {
+            val request = json("session_id" to "stored-a", "target_message_id" to 19, "expected_tail_row_id" to 20)
+            assertTrue(runCatching { f.client.post("/api/session/undo", request) }.isFailure)
+            assertFalse(f.methods.contains("session.undo"))
+        } finally { f.client.closeNative() }
     }
 
     @Test fun canonicalReceiptRequiresCurrentIntegerRevisionAndGeneration() = runBlocking {

@@ -1,5 +1,7 @@
 package dev.hermes.android.data
 
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
 import okio.ByteString
 import okio.ByteString.Companion.toByteString
 import org.json.JSONObject
@@ -72,12 +74,12 @@ internal fun inlineFrameBytes(envelope: JSONObject, inline: InlineFile): Long {
     return head.size + inline.encodedLength + tail.size
 }
 
-private fun base64Length(bytes: Long) = (bytes + 2) / 3 * 4
+internal fun base64Length(bytes: Long) = (bytes + 2) / 3 * 4
 
 /** The header piece of a file frame: PIECE_HEAD, then {"head", "tail", "body"} (the frame's text before and after the file's base64, the base64's length). */
-internal fun inlineFrameHeader(envelope: JSONObject, inline: InlineFile): ByteArray {
+private fun inlineFrameHeader(envelope: JSONObject, inline: InlineFile, encodedLength: Long): ByteArray {
     val (head, tail) = inlineFrameEnds(envelope, inline)
-    val header = JSONObject().put("head", String(head, Charsets.UTF_8)).put("tail", String(tail, Charsets.UTF_8)).put("body", inline.encodedLength)
+    val header = JSONObject().put("head", String(head, Charsets.UTF_8)).put("tail", String(tail, Charsets.UTF_8)).put("body", encodedLength)
     return byteArrayOf(PIECE_HEAD) + header.toString().toByteArray(Charsets.UTF_8)
 }
 
@@ -172,7 +174,8 @@ internal open class PieceSizer(cap: Int = ATTACHMENT_PIECE_BYTES, private val no
 internal suspend fun streamInlineFrame(envelope: JSONObject, inline: InlineFile, send: (ByteString) -> Boolean, queued: () -> Long,
     pause: suspend () -> Unit, acked: () -> Long, answered: () -> Boolean = { false }, sizer: PieceSizer = PieceSizer(),
     queueBytes: Long = ATTACHMENT_QUEUE_BYTES): Boolean {
-    val total = inline.encodedLength
+    val fileSize = inline.file?.let { withContext(Dispatchers.IO) { it.length() } }
+    val total = fileSize?.let(::base64Length) ?: inline.encodedLength
     val piece = ByteArray(1 + sizer.cap)
     var target = 0
     var filled = 1
@@ -208,7 +211,7 @@ internal suspend fun streamInlineFrame(envelope: JSONObject, inline: InlineFile,
         }
         return true
     }
-    if (!send(inlineFrameHeader(envelope, inline).toByteString())) return false
+    if (!send(inlineFrameHeader(envelope, inline, total).toByteString())) return false
     if (!room()) return false
     val encoded = inline.base64
     if (encoded != null) {
@@ -221,23 +224,27 @@ internal suspend fun streamInlineFrame(envelope: JSONObject, inline: InlineFile,
             at += n
         }
     } else {
-        val file = inline.file!!
-        val expected = file.length()
-        val encoder = java.util.Base64.getEncoder()
-        val chunk = ByteArray(3 * 64 * 1024)
-        val out = ByteArray(4 * 64 * 1024)
-        var read = 0L
-        file.inputStream().use { input ->
-            while (true) {
-                val n = readUpTo(input, chunk)
-                if (n <= 0) break
-                read += n
-                val count = if (n == chunk.size) encoder.encode(chunk, out) else encoder.encode(chunk.copyOf(n), out)
-                if (!write(out, count)) return false
-                if (n < chunk.size) break
+        val complete = withContext(Dispatchers.IO) {
+            val expected = requireNotNull(fileSize)
+            val encoder = java.util.Base64.getEncoder()
+            val chunk = ByteArray(3 * 64 * 1024)
+            val out = ByteArray(4 * 64 * 1024)
+            var read = 0L
+            requireNotNull(inline.file).inputStream().use { input ->
+                while (true) {
+                    val n = readUpTo(input, chunk)
+                    if (n <= 0) break
+                    read += n
+                    if (read > expected) throw NativeTurnNotSent(KEPT_ATTACHMENT_MISSING)
+                    val count = if (n == chunk.size) encoder.encode(chunk, out) else encoder.encode(chunk.copyOf(n), out)
+                    if (!write(out, count)) return@withContext false
+                    if (n < chunk.size) break
+                }
             }
+            if (read != expected) throw NativeTurnNotSent(KEPT_ATTACHMENT_MISSING)
+            true
         }
-        require(read == expected) { "The file changed while it was sent" }
+        if (!complete) return false
     }
     if (!emit(PIECE_LAST)) return false
     while (held() < total) { if (answered()) return true; pause() }
@@ -245,7 +252,7 @@ internal suspend fun streamInlineFrame(envelope: JSONObject, inline: InlineFile,
 }
 
 /** Fills [buffer] from [input] unless the file ends first; the count read. */
-private fun readUpTo(input: InputStream, buffer: ByteArray): Int {
+internal fun readUpTo(input: InputStream, buffer: ByteArray): Int {
     var at = 0
     while (at < buffer.size) {
         val n = input.read(buffer, at, buffer.size - at)

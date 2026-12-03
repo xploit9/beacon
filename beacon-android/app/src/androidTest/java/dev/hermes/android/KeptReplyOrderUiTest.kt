@@ -82,7 +82,8 @@ class KeptReplyOrderUiTest {
                     if (config.contains(androidx.compose.ui.semantics.SemanticsProperties.Text))
                         config[androidx.compose.ui.semantics.SemanticsProperties.Text].joinToString(" ") { it.text } else ""
                 }.orEmpty()
-            val expectedTime = requireNotNull(messageTimeLabel(1_764_000_020_000L, is24Hour = android.text.format.DateFormat.is24HourFormat(compose.activity)))
+            // Owner, 29 Nov: an undated reply keeps its own slot and no clock.
+            val expectedTime = ""
             // The capture and its measurements are taken before the assertions, so a build without the fix still shows the owner's own screen.
             capture("device-chat-order")
             java.io.File(compose.activity.filesDir, "chat-order.json").writeText(json("time" to shownTime, "replyTop" to replyTop,

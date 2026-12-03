@@ -1078,6 +1078,9 @@ class KeepConnectedService : Service() {
                 prefs.getString(KEY_NATIVE_PROVIDER, null) == scope.nativeProvider
         }
 
+        internal fun isHoldingProcessFor(context: Context, scope: Scope): Boolean =
+            activeInstance?.promoted == true && isEnabledFor(context, scope)
+
         fun setEnabled(context: Context, auth: AuthContext?, enabled: Boolean) {
             if (!enabled) {
                 val request = synchronized(deliveryLock) { stopRequest(preferences(context)).also { disablePreference(context) } }

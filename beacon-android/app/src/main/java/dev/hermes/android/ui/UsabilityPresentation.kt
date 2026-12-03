@@ -60,8 +60,15 @@ internal fun chatModelTitle(model: String, groups: List<JSONObject>): String {
     val listed = groups.firstNotNullOfOrNull { group -> group.rows("models").firstOrNull { it.string("id") == model || group.string("provider_id") + "/" + it.string("id") == model } }
     return modelTitle(listed?.string("label").orEmpty(), listed?.string("id") ?: model)
 }
+/** The composer chip's name, on one line (owner, 30 Nov): [title] without a route or provider before it or a note in brackets after it. The model sheet and
+ *  the chip's spoken label keep [title] whole. */
+internal fun chipModelName(title: String): String {
+    val bare = title.replace(trailingModelNote, "").trim()
+    return (if ('/' in bare) readableModelName(bare) else bare).ifBlank { title }
+}
+private val trailingModelNote = Regex("""\s*\([^()]*\)$""")
 
-internal data class HistoryAttachmentReference(val kind: String, val name: String)
+internal data class HistoryAttachmentReference(val kind: String, val name: String, val path: String = "")
 internal data class HistoryAttachmentPresentation(val text: String, val attachments: List<HistoryAttachmentReference>)
 
 private val historyAttachmentReference = Regex("""(^|[ \t])@(image|file):(`[^`\r\n]+`|"[^"\r\n]+"|'[^'\r\n]+'|[^ \t\r\n]+)""")
@@ -70,31 +77,51 @@ private val attachmentUuidPrefix = Regex("""(?i)^(?:[0-9a-f]{8}-[0-9a-f]{4}-[0-9
  * What Hermes' @-reference expander appends below the typed text and stores with the row (agent/context_references.py): each file's type, size and
  * path on the host. Hermes drops it the same way for titles (agent/title_generator.py, _CONTEXT_FOOTER_RE); the references themselves stay as chips.
  */
-private val hermesContextFooter = Regex("""(?:\r?\n)+--- (?:Context Warnings|Attached Context) ---\r?\n.*""", RegexOption.DOT_MATCHES_ALL)
+private val hermesContextFooter = Regex("""(?:\r?\n){1,2}--- (?:Context Warnings|Attached Context) ---\r?\n.*""", RegexOption.DOT_MATCHES_ALL)
 
 /** [text] without Hermes' footer (above): what is below the owner's words of a stored user row and is never theirs. */
 internal fun withoutHermesContextFooter(text: String): String = text.replace(hermesContextFooter, "")
 
 internal fun historyAttachmentPresentation(source: String): HistoryAttachmentPresentation {
-    val normalized = withoutHermesContextFooter(source.replace("\r\n", "\n").replace('\r', '\n'))
+    val normalized = withoutHermesContextFooter(source)
+    if ("@file:" !in normalized && "@image:" !in normalized) return HistoryAttachmentPresentation(normalized, emptyList())
     val attachments = mutableListOf<HistoryAttachmentReference>()
-    val text = normalized.lineSequence().map { line ->
+    // Keep untouched lines and their original delimiters, including Markdown hard breaks.
+    val text = StringBuilder()
+    var lastEnd = 0
+    var referenceLine = false
+    Regex("""[^\r\n]+""").findAll(normalized).forEach { content ->
+        val line = content.value
+        val before = normalized.substring(lastEnd, content.range.first)
+        lastEnd = content.range.last + 1
         // Native Hermes quotes any path with spaces, so an unquoted reference ends at the first space.
         historyAttachmentReference.findAll(line).forEach { match ->
             val path = match.groupValues[3].trim().removeSurrounding("`").removeSurrounding("\"").removeSurrounding("'")
             val filename = path.substringAfterLast('/').substringAfterLast('\\').replaceFirst(attachmentUuidPrefix, "")
-            attachments += HistoryAttachmentReference(match.groupValues[2], filename.ifBlank { if (match.groupValues[2] == "image") "Image" else "File" })
+            attachments += HistoryAttachmentReference(match.groupValues[2], filename.ifBlank { if (match.groupValues[2] == "image") "Image" else "File" }, path)
         }
-        historyAttachmentReference.replace(line) { it.groupValues[1] }
-    }.joinToString("\n")
-        .replace(Regex("[ \\t]+(?=\\n)"), "")
-        .replace(Regex("""\n{3,}"""), "\n\n")
-        .trim()
-    return HistoryAttachmentPresentation(text, attachments)
+        val matches = historyAttachmentReference.findAll(line).toList()
+        val visible = historyAttachmentReference.replace(line) { it.groupValues[1] }
+        if (matches.isNotEmpty() && visible.isBlank()) {
+            if (!referenceLine && text.isNotEmpty()) {
+                // Keep intentional blank lines preceding the first appended file line.
+                text.append(before.removeSuffix("\n").removeSuffix("\r"))
+            }
+            referenceLine = true
+        } else {
+            if (referenceLine && text.isNotEmpty()) text.append(if (before.startsWith("\r\n")) "\r\n" else "\n")
+            if (!referenceLine || text.isNotEmpty()) text.append(before)
+            text.append(if (matches.firstOrNull()?.range?.first == 0 && line.startsWith('@')) visible.removePrefix(" ") else visible)
+            referenceLine = false
+        }
+    }
+    if (!referenceLine) text.append(normalized.substring(lastEnd))
+    return HistoryAttachmentPresentation(text.toString(), attachments)
 }
 
 internal fun safeHistoryMessagePresentation(role: String, text: String): HistoryAttachmentPresentation =
-    if (role == "assistant" && text.trimStart().startsWith("Operation interrupted:")) HistoryAttachmentPresentation("", emptyList())
+    // "(empty)" is Hermes' own placeholder for a reply with no text (agent/turn_empty_response.py); it says nothing to the owner.
+    if (role == "assistant" && (text.trimStart().startsWith("Operation interrupted:") || text.trim() == "(empty)")) HistoryAttachmentPresentation("", emptyList())
     else if (role == "user") historyAttachmentPresentation(text) else HistoryAttachmentPresentation(text, emptyList())
 
 internal fun safeHistoryMessageText(role: String, text: String): String = safeHistoryMessagePresentation(role, text).text

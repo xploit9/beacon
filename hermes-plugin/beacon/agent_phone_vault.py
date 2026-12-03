@@ -64,7 +64,10 @@ def _hermes():
         from agent.vault_backends import UnlockRequired, backend_for_handle, enabled_backends
         from agent.vault_backends.unlock import can_prompt_here, get_code_prompt_callback, get_save_login_prompt_callback
         from agent.vault_store import VaultError, VaultStore, get_vault_store, normalize_origin
-        from tools.approval_prompt import request_elicitation_consent
+        try:
+            from approval.prompt import request_elicitation_consent
+        except ImportError:
+            from tools.approval_prompt import request_elicitation_consent
         from tools.browser_vault_context import saved_origins
         from tools.browser_vault_tool import browser_vault_unlock
     except Exception:

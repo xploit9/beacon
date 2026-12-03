@@ -8,6 +8,11 @@ shortcut: addresses are compared by path, not HTTP verb (the app often picks the
 import importlib.util
 import os
 import re
+import json
+import subprocess
+import sys
+import textwrap
+import types
 from pathlib import Path
 
 import pytest
@@ -73,6 +78,123 @@ def test_every_hermes_name_the_plugin_uses_exists(hermes):
     assert compat.missing(compat.needs(), hermes) == []
 
 
+def test_startup_does_not_report_the_optional_voice_validator_as_a_missing_hermes_name(hermes, monkeypatch):
+    monkeypatch.setitem(sys.modules, 'jsonschema', None)
+    compat = _compat()
+    assert not any(gap.startswith('jsonschema') for gap in compat.missing(compat.needs(), hermes))
+
+
+def test_every_private_hermes_name_is_documented():
+    location = os.environ.get('HERMES_PLUGIN_VALIDATOR_SOURCE') or os.environ.get('HERMES_AGENT_SOURCE')
+    if not location or not (Path(location) / 'hermes_cli' / 'data' / 'plugin_api.json').is_file():
+        pytest.fail('Set HERMES_PLUGIN_VALIDATOR_SOURCE to an upstream Hermes checkout containing hermes_cli/data/plugin_api.json.')
+    validator = Path(location)
+    # Let the unmodified upstream validator classify the plugin, isolated from test doubles.
+    script = (
+        'import json,sys; from pathlib import Path; sys.path.insert(0,sys.argv[1]); '
+        'from hermes_cli.plugin_validate_private_imports import private_import_findings,private_attribute_findings; '
+        'root=Path(sys.argv[2]); print(json.dumps(private_import_findings(root)+private_attribute_findings(root)))'
+    )
+    actual = json.loads(subprocess.check_output(
+        [sys.executable, '-X', 'utf8', '-c', script, str(validator), str(PLUGIN)], text=True))
+    compat = _compat()
+    documented = [name for names in compat.PRIVATE_HERMES.values() for name in names]
+    # Duplicate imports of one name share its documented contract, wherever they are used.
+    assert len(documented) == len(set(documented))
+    # A moved module keeps its documented entry under the old spelling; the validator of an older Hermes
+    # does not know the new top-level package, so both it and the newest one compare equal here.
+    assert {compat.documented(finding.split(' ', 1)[1]) for finding in actual} == set(documented)
+
+
+def test_kept_gateway_control_name_is_reported_with_its_feature(tmp_path):
+    compat = _compat()
+    (tmp_path / 'gateway').mkdir()
+    module = tmp_path / 'gateway' / 'control_socket.py'
+    module.write_text('def renamed_gateway_control(): pass\n', encoding='utf-8')
+    assert ('gateway.control_socket.query_gateway_control (Gateway restart, update and plugin administration)'
+            in compat.missing_private(compat.Source(tmp_path)))
+    module.write_text('def query_gateway_control(): pass\n', encoding='utf-8')
+    assert not any('gateway.control_socket.query_gateway_control' in gap
+                   for gap in compat.missing_private(compat.Source(tmp_path)))
+
+
+def test_kept_legacy_method_is_checked_only_when_the_legacy_store_is_used(tmp_path):
+    compat = _compat()
+    (tmp_path / 'hermes_state.py').write_text('class SessionDB: pass\n', encoding='utf-8')
+    assert any('SessionDB._read_ctx' in gap for gap in compat.missing_private(compat.Source(tmp_path)))
+    (tmp_path / 'persistence_assembly.py').write_text('def open_persistence_reader(): pass\n', encoding='utf-8')
+    assert not any('SessionDB._read_ctx' in gap for gap in compat.missing_private(compat.Source(tmp_path)))
+
+
+def test_startup_records_the_private_contract_once_even_when_both_entry_points_check(hermes, monkeypatch, caplog):
+    compat = _compat()
+    gap = 'gateway.control_socket.query_gateway_control (Gateway restart, update and plugin administration)'
+    reads = []
+    monkeypatch.setattr(compat, 'hermes_source', lambda: hermes)
+    monkeypatch.setattr(compat, 'requirements_and_hooks', lambda: reads.append('parse') or ([], []))
+    monkeypatch.setattr(compat, 'missing_private', lambda source: [gap])
+    assert compat.observed_status()['state'] == 'unknown'
+    compat.check_hermes()
+    compat.check_hermes()
+    assert reads == ['parse']
+    assert compat.observed_status() == {'state': 'incompatible', 'missing': [gap]}
+    assert sum(gap in record.getMessage() for record in caplog.records) == 1
+
+
+def test_startup_names_unmounted_and_renamed_native_routes(tmp_path, monkeypatch, caplog):
+    compat = _compat()
+    routers = tmp_path / 'hermes_cli' / 'web_routers'
+    routers.mkdir(parents=True)
+    (routers / 'files.py').write_text(
+        '@router.get("/api/fs/read-text")\ndef fs_read_text(): pass\n', encoding='utf-8',
+    )
+    (routers / 'actions.py').write_text(
+        '@status_router.get("/api/renamed/{name}/status")\ndef get_action_status(): pass\n', encoding='utf-8',
+    )
+    (routers.parent / 'web_server.py').write_text(
+        'from hermes_cli.web_routers import files, actions\napp.include_router(actions.status_router)\n', encoding='utf-8',
+    )
+    monkeypatch.setattr(compat, 'hermes_source', lambda: tmp_path)
+    monkeypatch.setattr(compat, 'requirements_and_hooks', lambda: ([], []))
+    monkeypatch.setattr(compat, 'missing_private', lambda source: [])
+    monkeypatch.setattr(compat, 'missing_hooks', lambda *args: [])
+    compat.check_hermes()
+    status = compat.observed_status()
+    assert status['state'] == 'incompatible'
+    for route in ('/api/fs/read-text', '/api/actions/{name}/status'):
+        assert any(route in entry for entry in status['missing'])
+        assert route in caplog.text
+
+
+def test_the_mcp_package_layout_reports_a_missing_packaged_binding(tmp_path):
+    compat = _compat()
+    package = tmp_path / 'tools' / 'mcp'
+    package.mkdir(parents=True)
+    (package / '__init__.py').touch()
+    (package / 'client.py').touch()
+    (tmp_path / 'tools' / 'mcp_tool_config.py').write_text(
+        'def _load_mcp_config(): return {}\n', encoding='utf-8',
+    )
+    missing = compat.missing_private(compat.Source(tmp_path))
+    assert any(entry.startswith('tools.mcp.config._load_mcp_config ') for entry in missing)
+    assert not any(entry.startswith('tools.mcp_tool ') for entry in missing)
+
+
+def test_startup_checks_parse_each_plugin_file_once(tmp_path, monkeypatch):
+    from unittest.mock import Mock
+    compat = _compat()
+    (tmp_path / 'first.py').write_text("from pathlib import Path\nctx.register_hook('wake', cb)\n")
+    (tmp_path / 'second.py').write_text("import sys\nctx.register_hook('end', cb)\n")
+    (tmp_path / 'tests').mkdir()
+    (tmp_path / 'tests' / 'ignored.py').write_text('invalid python')
+    expected = compat.needs(tmp_path), compat.hooks(tmp_path)
+    assert expected[0] and expected[1] == [('end', 'second.py'), ('wake', 'first.py')]
+    parse = Mock(wraps=compat.ast.parse)
+    monkeypatch.setattr(compat.ast, 'parse', parse)
+    assert compat.requirements_and_hooks(tmp_path) == expected
+    assert parse.call_count == 2
+
+
 def test_hermes_still_words_its_live_session_refusal_the_way_the_restart_code_reads_it(hermes):
     # admin_api.restart_error_code tells `live_sessions` from `failed` by this wording; a Hermes that rewords it needs a new match.
     guards = hermes.joinpath('hermes_cli', 'gateway_lifecycle_guards.py').read_text(encoding='utf-8-sig')
@@ -89,6 +211,18 @@ def test_hermes_still_offers_its_forced_gateway_restart(hermes):
 
 def _text(hermes, *parts):
     return hermes.joinpath(*parts).read_text(encoding='utf-8-sig')
+
+
+def _hermes_text(hermes, *parts):
+    """A Hermes file at its current module spelling, or the old spelling before Hermes moved it."""
+    compat = _compat()
+    relative = Path(*parts)
+    module = '.'.join(relative.with_suffix('').parts)
+    for candidate in compat.moved(module):
+        path = hermes.joinpath(*candidate.split('.')).with_suffix('.py')
+        if path.is_file():
+            return path.read_text(encoding='utf-8-sig')
+    return _text(hermes, *parts)
 
 
 def test_hermes_still_takes_the_one_install_the_app_sends_for_install_update_and_repair(hermes):
@@ -114,7 +248,10 @@ def test_hermes_still_refuses_git_pull_updates_of_a_pinned_plugin(hermes):
 def test_hermes_still_never_lets_a_forced_install_pass_a_dangerous_scan(hermes):
     # The app sends force:true on every install, update and repair. That is safe only because of Hermes' own rule that --force accepts a
     # "caution" verdict and never a "dangerous" one, and because a block comes back as an HTTP 400 the app reads as a refusal.
-    assert '--force does not override a dangerous verdict.' in _text(hermes, 'tools', 'plugin_guard.py')
+    scanner = hermes / 'hermes_cli' / 'plugins_install_scan.py'
+    if not scanner.is_file():
+        scanner = hermes / 'tools' / 'plugin_guard.py'
+    assert '--force does not override a dangerous verdict.' in scanner.read_text(encoding='utf-8-sig')
     ui = _text(hermes, 'hermes_cli', 'web_routers', 'dashboard_ui.py')
     assert re.search(r'if not result\.get\("ok"\):\s+raise HTTPException\(status_code=400, detail=result\.get\("error"\) or fallback_error\)', ui)
     # The install route lets no flag through as "the client decides": a scan block there is the 400, never a 200 with scan_blocked.
@@ -271,6 +408,89 @@ def read_yaml(path):
     assert (('yaml', None, 'safe_load', True),) in needs, 'an attribute of a fallback-only import is optional, as the import is'
 
 
+def test_the_interrupt_check_reads_the_new_hermes_module_first(monkeypatch):
+    compat = _compat()
+    context, interrupt = types.ModuleType('tools.context'), types.ModuleType('tools.interrupt')
+    context.is_interrupted = lambda: True
+    interrupt.is_interrupted = lambda: False
+    monkeypatch.setitem(sys.modules, 'tools.context', context)
+    monkeypatch.setitem(sys.modules, 'tools.interrupt', interrupt)
+    assert compat.is_interrupted() is True
+
+
+def test_the_interrupt_check_falls_back_to_the_old_hermes_module(monkeypatch):
+    compat = _compat()
+    interrupt = types.ModuleType('tools.interrupt')
+    interrupt.is_interrupted = lambda: True
+    monkeypatch.setitem(sys.modules, 'tools.context', None)  # this Hermes has no tools.context
+    monkeypatch.setitem(sys.modules, 'tools.interrupt', interrupt)
+    assert compat.is_interrupted() is True
+
+
+def test_the_interrupt_check_fails_open_when_hermes_has_neither_module(monkeypatch):
+    compat = _compat()
+    monkeypatch.setitem(sys.modules, 'tools.context', None)
+    monkeypatch.setitem(sys.modules, 'tools.interrupt', None)
+    assert compat.is_interrupted() is False
+
+
+def test_the_interrupt_private_name_accepts_either_hermes_module(tmp_path):
+    compat = _compat()
+    tools = tmp_path / 'tools'
+    tools.mkdir()
+    gaps = lambda: [gap for gap in compat.missing_private(compat.Source(tmp_path)) if 'is_interrupted' in gap]
+    (tools / 'context.py').write_text('def is_interrupted():\n    return False\n', encoding='utf-8')
+    assert gaps() == []
+    (tools / 'context.py').unlink()
+    (tools / 'interrupt.py').write_text('def is_interrupted():\n    return False\n', encoding='utf-8')
+    assert gaps() == []
+    (tools / 'interrupt.py').unlink()
+    assert gaps() == ['tools.context.is_interrupted (Approval, clarification and cancellation)']
+
+
+def _write_hermes_module(root, module, name=None):
+    path = root.joinpath(*module.split('.')).with_suffix('.py')
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(f'def {name}(): pass\n' if name else '# module\n', encoding='utf-8')
+
+
+def test_every_moved_module_keeps_its_old_documented_spelling():
+    compat = _compat()
+    for old, new in compat.MOVED_MODULES.items():
+        assert compat.moved(old) == (new, old)
+        assert compat.documented(new) == old
+        assert compat.documented(new + '.name') == old + '.name'
+        assert compat.documented(old + '.name') == old + '.name'
+
+
+@pytest.mark.parametrize('binding', [
+    'tools.approval', 'tools.approval.list_gateway_approvals',
+    'tools.approval_context', 'tools.approval_context._approval_turn_id',
+    'tools.approval_context._get_approval_timeout', 'tools.approval_context._normalize_approval_mode',
+    'tools.approval_prompt.request_elicitation_consent', 'tools.approval_smart._smart_verdict',
+    'tools.clarify_gateway.get_clarify_timeout', 'tools.bot_mode_probe.strip_legacy_protocol',
+    'tools.tool_search.is_connector_name', 'tools.tool_search.normalize_tool_call_entries',
+])
+def test_a_moved_private_binding_is_accepted_at_either_spelling(tmp_path, binding):
+    compat = _compat()
+    new, old = compat.moved(binding)
+    assert new != old
+
+    def gaps(root):
+        return [gap for gap in compat.missing_private(compat.Source(root)) if gap.startswith(binding + ' (')]
+
+    def place(root, spelling):
+        module, _, name = spelling.rpartition('.')
+        _write_hermes_module(root, module, name if binding.count('.') else None)
+
+    place(tmp_path / 'new', new)
+    assert gaps(tmp_path / 'new') == []
+    place(tmp_path / 'old', old)
+    assert gaps(tmp_path / 'old') == []
+    (tmp_path / 'none').mkdir()
+    assert len(gaps(tmp_path / 'none')) == 1, 'a name at neither location is reported at the old spelling'
+
+
 # Turning Beacon on for another profile reaches Hermes' own enable by these private spellings: Hermes has no profile-scoped enable route, its name
 # resolver only sees the active profile's own plugins, and the one way it changes plugins.enabled is the PM transaction behind `_activate_key`.
 PROFILE_ENABLE_NAMES = {'_resolve_plugin_key', '_activate_key', '_get_enabled_set', '_get_disabled_set'}
@@ -327,13 +547,19 @@ def _assert_profile_scope_is_per_request(root):
     profiles = root / 'hermes_cli' / 'web_server_profiles.py'
     assert '_hermes_home_scope' in calls(_function(profiles, '_config_profile_scope')), '_config_profile_scope no longer enters the context-local home scope'
     assert 'set_hermes_home_override' in calls(_function(profiles, '_hermes_home_scope')), '_hermes_home_scope no longer sets the context-local override'
-    constants = ast.parse((root / 'hermes_constants.py').read_text(encoding='utf-8-sig'))
+    definition = root / 'hermes_constants.py'
+    setter = _function(definition, 'set_hermes_home_override')
+    slot = '_HERMES_HOME_OVERRIDE'
+    if 'push_state' in calls(setter):
+        definition = root / 'hermes_scope.py'
+        setter = _function(definition, 'push_state')
+        slot = '_STATE'
+    constants = ast.parse(definition.read_text(encoding='utf-8-sig'))
     held = [n.value for n in constants.body if isinstance(n, (ast.Assign, ast.AnnAssign)) and n.value is not None
-            and '_HERMES_HOME_OVERRIDE' in {t.id for t in (n.targets if isinstance(n, ast.Assign) else [n.target]) if isinstance(t, ast.Name)}]
-    assert len(held) == 1 and isinstance(held[0], ast.Call) and getattr(held[0].func, 'id', None) == 'ContextVar', '_HERMES_HOME_OVERRIDE is no longer a ContextVar'
-    setter = _function(root / 'hermes_constants.py', 'set_hermes_home_override')
-    assert any(isinstance(n, ast.Attribute) and n.attr == 'set' and getattr(n.value, 'id', None) == '_HERMES_HOME_OVERRIDE' for n in ast.walk(setter)), \
-        'set_hermes_home_override no longer sets the ContextVar'
+            and slot in {t.id for t in (n.targets if isinstance(n, ast.Assign) else [n.target]) if isinstance(t, ast.Name)}]
+    assert len(held) == 1 and isinstance(held[0], ast.Call) and getattr(held[0].func, 'id', None) == 'ContextVar', slot
+    assert any(isinstance(n, ast.Attribute) and n.attr == 'set' and getattr(n.value, 'id', None) == slot for n in ast.walk(setter)), \
+        'The home override no longer sets the ContextVar'
 
 
 def test_hermes_profile_scope_is_per_request_not_process_global(hermes):
@@ -350,7 +576,12 @@ def test_hermes_profile_scope_is_per_request_not_process_global(hermes):
 ])
 def test_the_scope_check_fails_on_a_hermes_that_scopes_by_global(hermes, tmp_path, name, file, old, new):
     """A mutant in a temporary copy of the two Hermes files (Hermes itself is never touched) must trip the check above."""
-    for relative in ('hermes_constants.py', 'hermes_cli/web_server_profiles.py'):
+    files = ['hermes_constants.py', 'hermes_cli/web_server_profiles.py']
+    if (hermes / 'hermes_scope.py').is_file() and 'push_state' in _text(hermes, 'hermes_constants.py'):
+        files.append('hermes_scope.py')
+        if name == 'the override becomes a plain module global':
+            file, old, new = 'hermes_scope.py', 'ContextVar("hermes_scope_state", default=None)', 'None'
+    for relative in files:
         (tmp_path / relative).parent.mkdir(parents=True, exist_ok=True)
         (tmp_path / relative).write_bytes((hermes / relative).read_bytes())
     _assert_profile_scope_is_per_request(tmp_path)  # the unmutated copy passes, so a failure below is the mutant's
@@ -386,7 +617,8 @@ def test_every_pm_selection_race_is_read_as_a_race_and_hermes_wraps_it_as_the_pa
     spec.loader.exec_module(admin)
     messages = set()
     for source in sorted((hermes / 'pm').glob('*.py')):
-        messages.update(re.findall(r'raise ValueError\(\s*"([^"]*changed[^"]*retry\.?)"\s*\)', source.read_text(encoding='utf-8-sig')))
+        messages.update(re.findall(r'raise (?:ValueError|SelectionChanged)\(\s*"([^"]*[Cc]hanged[^"]*retry\.?)"\s*\)',
+                                   source.read_text(encoding='utf-8-sig')))
     assert 'plugin configuration changed while preparing publication; retry' in messages, sorted(messages)
     assert 'Plugin configuration changed since this selection was read; retry.' in messages, sorted(messages)
 
@@ -397,9 +629,13 @@ def test_every_pm_selection_race_is_read_as_a_race_and_hermes_wraps_it_as_the_pa
         error.__cause__ = ValueError(message)
         assert admin._changed_meanwhile(error), message
     admission = _text(hermes, 'hermes_cli', 'plugins_admission.py')
-    assert 'raise AdmissionRefused(str(exc)) from exc' in admission
+    typed = 'class SelectionRaced(AdmissionRefused)' in admission
+    wrapped = ('raise (SelectionRaced if isinstance(exc, SelectionChanged) else AdmissionRefused)(str(exc)) from exc'
+               if typed else 'raise AdmissionRefused(str(exc)) from exc')
+    assert wrapped in admission
     assert 'raise DependencyConflict(exc.cause, plugin=plugin) from exc' in admission
-    assert '"ValueError": ValueError' in _text(hermes, 'pm', 'client.py')
+    client = _text(hermes, 'pm', 'client.py')
+    assert ('raise SelectionChanged(error["message"])' if typed else '"ValueError": ValueError') in client
 
 def test_hermes_still_reads_pending_admissions_the_way_the_lost_turn_route_asks(hermes):
     """lost_turns_api reads Hermes' own admission rows on a read-only store (WEDGE-121 follow-up 3). compat names a renamed function;
@@ -407,18 +643,27 @@ def test_hermes_still_reads_pending_admissions_the_way_the_lost_turn_route_asks(
     that SessionDB still opens read-only by keyword."""
     import ast
     runtime = hermes / 'hermes_state_runtime.py'
+    repository = not runtime.is_file()
+    if repository:
+        runtime = hermes / 'persistence/sqlite/authority/_admission_store.py'
     source = runtime.read_text(encoding='utf-8-sig')
     read = _function(runtime, 'list_session_admissions')
-    assert [a.arg for a in read.args.args] == ['db'] and [a.arg for a in read.args.kwonlyargs] == ['session_id', 'pending_only']
+    assert [a.arg for a in read.args.args] == ['holder' if repository else 'db']
+    assert [a.arg for a in read.args.kwonlyargs] == ['session_id', 'pending_only']
     body = ast.get_source_segment(source, read)
     assert '_read_ctx' in body and '_execute_write' not in body, 'the admission read must stay a read'
     assert "'unknown'" in body and "'queued'" in body, 'a lost turn is pending as unknown, what waits behind it as queued'
-    common = (hermes / 'hermes_state_common.py').read_text(encoding='utf-8-sig')
+    common = _text(hermes, 'persistence/sqlite/_schema_ddl.py' if repository else 'hermes_state_common.py')
     assert "status IN ('queued','started','unknown','terminal')" in common
-    state = ast.parse((hermes / 'hermes_state.py').read_text(encoding='utf-8-sig'))
-    session_db = next(n for n in state.body if isinstance(n, ast.ClassDef) and n.name == 'SessionDB')
-    init = next(n for n in session_db.body if isinstance(n, ast.FunctionDef) and n.name == '__init__')
-    assert [a.arg for a in init.args.args][:3] == ['self', 'db_path', 'read_only']
+    if repository:
+        path = hermes / 'persistence_assembly.py'
+        reader = _function(path, 'open_persistence_reader')
+        assert 'read_only=True' in ast.get_source_segment(path.read_text(encoding='utf-8-sig'), reader)
+    else:
+        state = ast.parse((hermes / 'hermes_state.py').read_text(encoding='utf-8-sig'))
+        session_db = next(n for n in state.body if isinstance(n, ast.ClassDef) and n.name == 'SessionDB')
+        init = next(n for n in session_db.body if isinstance(n, ast.FunctionDef) and n.name == '__init__')
+        assert [a.arg for a in init.args.args][:3] == ['self', 'db_path', 'read_only']
 
 
 def test_hermes_still_discards_a_lost_turn_and_finds_a_bot_chat_the_way_follow_up_4_relies_on(hermes):
@@ -433,12 +678,14 @@ def test_hermes_still_discards_a_lost_turn_and_finds_a_bot_chat_the_way_follow_u
     discard = discard[:discard.index('async def resolve_unknown_as_owner')]
     assert 'Never requeues the input' in discard and 'paused FIFO behind' in discard
     assert "self.authorize(actor, ref, 'session:control')" in discard
-    common = (hermes / 'hermes_state_common.py').read_text(encoding='utf-8-sig')
+    repository = (hermes / 'persistence_assembly.py').is_file()
+    common = _text(hermes, 'persistence/sqlite/_schema_ddl.py' if repository else 'hermes_state_common.py')
     assert 'generation INTEGER' in common[common.index('CREATE TABLE IF NOT EXISTS session_admissions'):]
-    titles = ast.parse((hermes / 'hermes_state_titles.py').read_text(encoding='utf-8-sig'))
-    lookup = next(n for n in ast.walk(titles) if isinstance(n, ast.FunctionDef) and n.name == 'resolve_session_by_title')
+    titles = ast.parse(_text(hermes, 'persistence/sqlite/conversation/sessions.py' if repository else 'hermes_state_titles.py'))
+    lookup_name = 'resolve_by_title' if repository else 'resolve_session_by_title'
+    lookup = next(n for n in ast.walk(titles) if isinstance(n, ast.FunctionDef) and n.name == lookup_name)
     assert [a.arg for a in lookup.args.args] == ['self', 'title']
-    state = (hermes / 'hermes_state.py').read_text(encoding='utf-8-sig')
+    state = _text(hermes, 'persistence/conversation/sessions.py' if repository else 'hermes_state.py')
     assert 'CANONICAL_BOT_CHAT_TITLE = "Bot Chat"' in state
 
 
@@ -453,7 +700,7 @@ PHONE_VAULT_NAMES = {('agent.vault_store', 'VaultStore'), ('agent.vault_store', 
 def test_the_agent_phone_vault_names_are_watched_and_exist(hermes):
     compat = _compat()
     groups = [group for group in compat.needs() if any(entry[3] == compat.PHONE_VAULT_FILE for entry in group)]
-    watched = {(entry[0], entry[1]) for group in groups for entry in group}
+    watched = {(compat.documented(entry[0]), entry[1]) for group in groups for entry in group}
     assert PHONE_VAULT_NAMES <= watched, sorted(PHONE_VAULT_NAMES - watched)
     assert compat.missing(groups, hermes) == []
 
@@ -473,7 +720,7 @@ def test_hermes_vault_still_has_the_shapes_the_agent_phone_relies_on(hermes):
     assert re.search(r'def add_item\(\s*self,\s*kind: str,\s*label: str,\s*secret: dict\[str, Any\],\s*origin: Optional\[str\] = None', store)
     assert '"login items require identifier and password"' in store and 'LOGIN_IDENTIFIER_TYPES = ("email", "phone", "username")' in store
     # The card question is Hermes' own consent with the vault-payment surface, answered "accept" for yes.
-    consent = _text(hermes, 'tools', 'approval_prompt.py')
+    consent = _hermes_text(hermes, 'tools', 'approval_prompt.py')
     assert re.search(r'def request_elicitation_consent\(message: str, description: str, \*,.*?surface: str = ', consent, re.S)
     assert 'surface="vault-payment"' in _text(hermes, 'tools', 'browser_vault_tool.py')
     # The save prompt is called as prompt(origin, site) and answers {identifier, password}; the code prompt as prompt(site, hint).
@@ -506,20 +753,55 @@ def test_a_hook_hermes_renamed_says_question_alerts_need_a_beacon_update(hermes,
     assert compat.missing_hooks(compat.hooks(), tmp_path / 'no-hermes') == ['hermes_cli.plugins.VALID_HOOKS (hooks)']
 
 
+def _route_source(tmp_path, files_body):
+    """A Hermes tree for missing_routes: the web server mounts files.router and both actions routers."""
+    (tmp_path / 'hermes_cli' / 'web_routers').mkdir(parents=True)
+    (tmp_path / 'hermes_cli' / 'web_server.py').write_text(
+        'from hermes_cli.web_routers import files as _files_routes, actions as _actions_routes\n'
+        'app.include_router(_files_routes.router)\n'
+        'app.include_router(_actions_routes.router)\n'
+        'app.include_router(_actions_routes.status_router)\n', encoding='utf-8')
+    (tmp_path / 'hermes_cli' / 'web_routers' / 'files.py').write_text(textwrap.dedent(files_body), encoding='utf-8')
+    (tmp_path / 'hermes_cli' / 'web_routers' / 'actions.py').write_text(
+        'router = APIRouter()\nstatus_router = APIRouter()\n'
+        '@status_router.get("/api/actions/{name}/status")\ndef status(): ...\n', encoding='utf-8')
+    return _compat().Source(tmp_path)
+
+
+def test_a_route_decorated_before_its_router_is_rebound_reports_missing(tmp_path):
+    # Two routers, one name: the route ran on the first, the mount names the second. The name alone proves nothing.
+    compat = _compat()
+    source = _route_source(tmp_path, '''
+        router = APIRouter()
+        @router.get("/api/fs/read-text")
+        def read_text(): ...
+        router = APIRouter()
+    ''')
+    assert compat.missing_routes(source) == ['GET /api/fs/read-text (files_api.py)']
+    # Control: decorated after the last rebind, so the mounted router is the object the decorator used.
+    source = _route_source(tmp_path / 'mounted', '''
+        router = APIRouter()
+        router = APIRouter()
+        @router.get("/api/fs/read-text")
+        def read_text(): ...
+    ''')
+    assert compat.missing_routes(source) == []
+
+
 def test_hermes_still_announces_each_wait_on_the_owner_the_way_alerts_read_it(hermes):
     # observers.human_input reads kind, request_id and session_id; human_input_resolved reads the same request_id.
-    hooks = hermes.joinpath('tools', 'human_input_hooks.py').read_text(encoding='utf-8-sig')
+    hooks = _hermes_text(hermes, 'tools', 'human_input_hooks.py')
     assert '_fire("on_human_input_request", payload)' in hooks and '_fire("on_human_input_resolved", {**payload' in hooks
     assert '"kind": kind, "request_id": uuid.uuid4().hex, **_identity()' in hooks and '"session_id": session_id' in hooks
     # A clarify question and a gateway approval each wait through it.
-    assert 'human_input_request("clarify"' in hermes.joinpath('tools', 'clarify_tool.py').read_text(encoding='utf-8-sig')
-    assert 'human_input_request("approval"' in hermes.joinpath('tools', 'approval_gateway_wait.py').read_text(encoding='utf-8-sig')
+    assert 'human_input_request("clarify"' in _hermes_text(hermes, 'tools', 'clarify_tool.py')
+    assert 'human_input_request("approval"' in _hermes_text(hermes, 'tools', 'approval_gateway_wait.py')
 
 
 def test_alerts_read_how_long_hermes_waits_from_its_own_settings(hermes):
     # observers.human_wait_seconds: a renamed setting would quietly fall back to an hour, so the scan must see both names.
     compat = _compat()
-    groups = [group for group in compat.needs() if any(entry[3] == 'observers.py' and entry[0] in ('tools.clarify_gateway', 'tools.approval_context') for entry in group)]
-    assert {(entry[0], entry[1]) for group in groups for entry in group} >= {('tools.clarify_gateway', 'get_clarify_timeout'), ('tools.approval_context', '_get_approval_timeout')}
+    groups = [group for group in compat.needs() if any(entry[3] == 'observers.py' and compat.documented(entry[0]) in ('tools.clarify_gateway', 'tools.approval_context') for entry in group)]
+    assert {(compat.documented(entry[0]), entry[1]) for group in groups for entry in group} >= {('tools.clarify_gateway', 'get_clarify_timeout'), ('tools.approval_context', '_get_approval_timeout')}
     assert compat.missing(groups, hermes) == []
-    assert 'deadline = time.monotonic() + max(_ctx._get_approval_timeout()' in hermes.joinpath('tools', 'approval_gateway_wait.py').read_text(encoding='utf-8-sig')
+    assert 'deadline = time.monotonic() + max(_ctx._get_approval_timeout()' in _hermes_text(hermes, 'tools', 'approval_gateway_wait.py')

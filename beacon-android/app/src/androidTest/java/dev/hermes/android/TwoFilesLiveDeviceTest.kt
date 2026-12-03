@@ -5,6 +5,8 @@ import android.net.Uri
 import android.os.Bundle
 import android.provider.MediaStore
 import androidx.compose.ui.test.junit4.createAndroidComposeRule
+import androidx.compose.ui.test.assertIsDisplayed
+import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.text.input.TextFieldValue
 import androidx.lifecycle.ViewModelProvider
 import androidx.test.core.app.ApplicationProvider
@@ -15,6 +17,7 @@ import dev.hermes.android.core.rows
 import dev.hermes.android.core.string
 import dev.hermes.android.voice.DemoCallSignIn
 import kotlinx.coroutines.*
+import org.junit.Assert.assertEquals
 import org.junit.Assert.assertTrue
 import org.junit.Assume.assumeTrue
 import org.junit.Rule
@@ -58,22 +61,41 @@ class TwoFilesLiveDeviceTest {
         val made = mutableListOf<Uri>()
         val random = java.util.Random(121)
         try {
-            withTimeout(90_000) { while (!(vm.ui.value.connected && vm.client != null && !vm.ui.value.restoringSession)) delay(100) }
-            val account = requireNotNull(vm.authenticatedScope()).copy(session = "")
+            // Signed in, not merely connected: the account key below is the signed-in one.
+            withTimeout(90_000) { while (!(vm.ui.value.connected && vm.ui.value.authenticated && vm.client != null && !vm.ui.value.restoringSession)) delay(100) }
+            val account = requireNotNull(vm.client).scope
+            /** A step wait that names itself when it times out; a bare 60 s timeout says nothing about which step stalled. */
+            suspend fun step(label: String, ms: Long = 60_000, condition: suspend () -> Boolean) {
+                try {
+                    withTimeout(ms) { while (!condition()) delay(100) }
+                } catch (timeout: TimeoutCancellationException) {
+                    throw AssertionError("$label: not within $ms ms; chat=${vm.chat.value.sessionId} ready=${vm.chat.value.projectionReady} " +
+                        "opening=${vm.ui.value.newChatOpening} connected=${vm.ui.value.connected} notice='${vm.ui.value.notice}' " +
+                        "error='${vm.ui.value.error}' uncertain=${vm.chat.value.uncertain} " +
+                        "queued=${vm.chat.value.queued.map { "${it.kind}/${it.state}/${it.outcome}/${it.attachments.size}" }} " +
+                        "attachments=${vm.attachments.value.map { it.string("name") }}", timeout)
+                }
+            }
             // 1. Two chats, each with its file attached (kept on the phone as a file, past one text frame) and some words; the second is open, the first holds its in its saved draft.
             for (chat in chats) {
                 val previous = vm.chat.value.sessionId
                 withContext(Dispatchers.Main.immediate) { vm.newChat(json("title" to "Two files $chat $tag", "request_id" to "two-files-$chat-" + java.util.UUID.randomUUID())) }.join()
-                withTimeout(30_000) { while (!(vm.chat.value.sessionId.isNotBlank() && vm.chat.value.sessionId != previous && vm.chat.value.projectionReady && !vm.ui.value.newChatOpening)) delay(100) }
+                step("chat $chat opens", 30_000) { vm.chat.value.sessionId.isNotBlank() && vm.chat.value.sessionId != previous && vm.chat.value.projectionReady && !vm.ui.value.newChatOpening }
                 ids[chat] = vm.chat.value.sessionId
                 withContext(Dispatchers.Main.immediate) { vm.composer(TextFieldValue("Synthetic file $chat $tag")) }
                 val pdf = ByteArray(mib * 1024 * 1024).also(random::nextBytes)
                 "%PDF-1.4\n% Beacon synthetic $chat $tag\n".toByteArray().copyInto(pdf)
                 val uri = document(names.getValue(chat), pdf).also(made::add)
                 withContext(Dispatchers.Main.immediate) { vm.upload(uri) }.join()
-                withTimeout(60_000) { while (vm.attachments.value.none { it.string("name") == names.getValue(chat) }) delay(100) }
+                step("chat $chat keeps its file") { vm.attachments.value.any { it.string("name") == names.getValue(chat) } }
                 assertTrue("$chat's file is kept on the phone as a file", vm.attachments.value.single { it.string("name") == names.getValue(chat) }.optBoolean("staged_file"))
             }
+            // Both chats must be readable while the phone is offline: read A once more while the network is up so its content is
+            // cached. A page with no cached content opens with an empty transcript and refuses Send ("Wait for this chat to load.").
+            withContext(Dispatchers.Main.immediate) { vm.selectSession(ids.getValue("A")) }
+            step("chat A is readable before the cut") { vm.chat.value.sessionId == ids.getValue("A") && vm.chat.value.projectionReady && vm.chat.value.raw.length() > 0 }
+            withContext(Dispatchers.Main.immediate) { vm.selectSession(ids.getValue("B")) }
+            step("chat B is open again") { vm.chat.value.sessionId == ids.getValue("B") && vm.chat.value.projectionReady && vm.chat.value.raw.length() > 0 }
             status("two_files_staged", "ids=$ids file_mib=$mib open=${vm.chat.value.sessionId}")
             // 2. No network: both sends wait as "Not sent" with their files, the open chat's in its queue, the other's in its saved draft and the outbox.
             status("two_files_network_cut", listOf("svc wifi disable", "svc data disable").joinToString(" | ") { shell(it).ifBlank { "ok" } })
@@ -82,11 +104,19 @@ class TwoFilesLiveDeviceTest {
             for (chat in listOf("B", "A")) {
                 if (vm.chat.value.sessionId != ids.getValue(chat)) {
                     withContext(Dispatchers.Main.immediate) { vm.selectSession(ids.getValue(chat)) }
-                    withTimeout(60_000) { while (!(vm.chat.value.sessionId == ids.getValue(chat) && vm.chat.value.projectionReady)) delay(100) }
-                    withTimeout(30_000) { while (vm.attachments.value.none { it.string("name") == names.getValue(chat) }) delay(100) }
+                    step("chat $chat reopens") { vm.chat.value.sessionId == ids.getValue(chat) && vm.chat.value.projectionReady }
+                    step("chat $chat still holds its file", 60_000) { vm.attachments.value.any { it.string("name") == names.getValue(chat) } }
                 }
+                // A 20 MiB file is still being staged for a moment after it appears in the composer; Send refuses until it is ready
+                // ("Finish or remove attachments before sending"). The send must be the scenario under test, not a refused one.
+                step("chat $chat finished preparing its file", 60_000) { vm.attachmentPreparation.value.isEmpty() }
                 withContext(Dispatchers.Main.immediate) { vm.send() }.join()
-                withTimeout(60_000) { while (vm.chat.value.queued.none { it.waitingForConnection() && it.attachments.isNotEmpty() }) delay(100) }
+                // The open chat itself must show the waiting row; a durable draft alone is not the claim this phase makes.
+                step("chat $chat shows its waiting row offline", 120_000) {
+                    vm.chat.value.queued.any { it.waitingForConnection() && it.attachments.isNotEmpty() }
+                }
+                val waitingRow = vm.chat.value.queued.first { it.waitingForConnection() && it.attachments.isNotEmpty() }
+                rule.onNodeWithTag("queue-row:${waitingRow.id}").assertIsDisplayed()
                 status("two_files_waiting_$chat", "chat=${ids.getValue(chat)} queued=${vm.chat.value.queued.map { "${it.state}/${it.outcome}" }} connected=${vm.ui.value.connected}")
             }
             val savedB = app.cache.read(account.session(ids.getValue("B")), "draft")?.let { waiting(Draft.decode(it)) } ?: 0
@@ -117,6 +147,15 @@ class TwoFilesLiveDeviceTest {
             assertTrue("both messages reached Hermes with their files: ${stored.keys}", stored.keys == chats.toSet() && stored.all { (chat, text) -> text.contains("attachments/${names.getValue(chat)}") })
             assertTrue("no \"Not sent\" in the open chat: $openLeft", openLeft.none { it.endsWith("/${FILE_NOT_SENT_OUTCOME}") || it.endsWith("/$OFFLINE_OUTCOME") })
             assertTrue("no \"Not sent\" in the other chat: $otherLeft", otherLeft.none { it.endsWith("/${FILE_NOT_SENT_OUTCOME}") || it.endsWith("/$OFFLINE_OUTCOME") })
+            val counts = chats.associateWith { chat ->
+                val c = requireNotNull(vm.client).detached()
+                try {
+                    c.nativeGet("/api/sessions/${ids.getValue(chat)}/messages", mapOf("profile" to c.auth.profile))
+                        .rows("messages").count { it.string("role") == "user" && it.string("content", it.string("text")).contains("attachments/${names.getValue(chat)}") }
+                } finally { c.closeNative() }
+            }
+            status("two_files_delivery_counts", counts.toString())
+            assertEquals("Each file arrived exactly once", mapOf("A" to 1, "B" to 1), counts)
         } finally { withContext(NonCancellable) {
             for (command in listOf("svc wifi enable", "svc data enable")) runCatching { shell(command) }
             // Delete refuses a chat whose reply is still running ("Stop the reply before deleting this chat."), and the demo model keeps answering a chat after the

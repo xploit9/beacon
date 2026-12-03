@@ -37,7 +37,8 @@ class CallInstructionTest {
             assertFalse(old, text.contains(old))
         // Short: nine paragraphs, well under the old ~40-rule block.
         assertEquals(9, text.split("\n\n").size)
-        assertTrue("${text.length}", text.length < 3200)
+        // 3,300, not 3,200: the kept-request clause (tailnet-129, owner decision of 1 Dec 2026, Root msg_b7c62456046f).
+        assertTrue("${text.length}", text.length < 3300)
     }
 
     @Test fun itSaysWhatEachResultStateMeansAndHowTheHandOverAndCallBackWork() {
@@ -45,6 +46,8 @@ class CallInstructionTest {
         for (state in listOf("\"still_running\" means it is still going", "\"hermes_unreachable\" means the phone cannot reach Hermes right now",
                 "\"lost_result\" means it ran but the answer has not arrived yet", "Updates and final results arrive by themselves"))
             assertTrue(state, text.contains(state))
+        // tailnet-129 (Root msg_2a40bebf7c23, 2): a fact, not a script: the model says it in its own words.
+        assertTrue(text.contains("with kept true, the request is saved and goes by itself when Hermes is back"))
         assertTrue(text.contains("hand it to Hermes with hermes_work right away"))
         // Device round 1: the hand-over is answered at once, and the call back follows the owner's own words.
         assertTrue(text.contains("\"handed_over\" means Hermes took the work and its result comes later"))

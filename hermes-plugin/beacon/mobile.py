@@ -60,14 +60,15 @@ def _yaml_settings():
     from copy import deepcopy
     path=home()/'config.yaml'
     try:
-        from utils import load_yaml_file_readonly
+        from hermes_yaml import safe_load
         if not path.is_file(): return None
         info=path.stat()
         if info.st_size>1024*1024: return None
         signature=(info.st_mtime_ns,info.st_size,info.st_ino)
         held=_YAML_CACHE.get(str(path))
         if held and held[0]==signature: return deepcopy(held[1])
-        cfg=load_yaml_file_readonly(path)
+        with path.open(encoding='utf-8') as source:
+            cfg=safe_load(source)
     except Exception: return None  # Native YAML engines differ; unreadable authority always fails closed.
     value=_plugin_settings(cfg)
     if time.time_ns()-info.st_mtime_ns>_YAML_RACY_NS:
@@ -327,6 +328,7 @@ def _initialize_schema(conn):
     if 'reason' not in notice_columns: conn.execute("ALTER TABLE notices ADD COLUMN reason TEXT DEFAULT ''")
     if 'job_id' not in notice_columns: conn.execute("ALTER TABLE notices ADD COLUMN job_id TEXT DEFAULT ''")
     if 'principal' not in notice_columns: conn.execute("ALTER TABLE notices ADD COLUMN principal TEXT NOT NULL DEFAULT ''")
+    if 'answer_claim' not in notice_columns: conn.execute('ALTER TABLE notices ADD COLUMN answer_claim INTEGER NOT NULL DEFAULT 0')
     for name in ('activity_key','runtime','request_id'):
         if name not in notice_columns: conn.execute('ALTER TABLE notices ADD COLUMN '+name+" TEXT DEFAULT ''")
     conn.execute('''
@@ -1015,15 +1017,28 @@ def status(row):
 
 # The call-start stages the phone reports, in order: a failed call names the one that did not finish.
 CALL_STAGES = ('grant_sent','grant_ok','context_sent','context_ok','provider_open','provider_setup_ok','mic_streaming','first_model_audio')
-DIAGNOSTIC_STAGES = ('capture_started','capture_stopped','playout_started','playout_stopped','capture_error','playout_error','media_timeout','timestamp_overlap_corrected','transport_started','transport_open','audio_ready','transport_timeout','voice_connecting','context_ready','token_ready','token_error','provider_key_ready','provider_ready','provider_error','voice_error','provider_setup_sent','provider_setup_failed')+CALL_STAGES
+DIAGNOSTIC_STAGES = ('capture_started','capture_stopped','playout_started','playout_stopped','capture_error','playout_error','media_timeout','timestamp_overlap_corrected','transport_started','transport_open','audio_ready','transport_timeout','voice_connecting','context_ready','token_ready','token_error','provider_key_ready','provider_ready','provider_error','voice_error','provider_setup_sent','provider_setup_failed','network_sample')+CALL_STAGES
 EVENT_TYPES = {'transcript','interruption','capture_started','capture_stopped','playout_started','playout_stopped','upload_gap','state','media_diagnostic','job_link','visual_state','tool_receipt'}
+NETWORK_FLAGS = ('vpn','vpn_validated','wifi','cellular')
+NETWORK_FIELDS = {*NETWORK_FLAGS,'changes'}
+
+def check_network_stage(row, envelope=()):
+    if row.get('stage') != 'network_sample':
+        if NETWORK_FIELDS.intersection(row): raise ValueError('Unexpected network sample')
+        return
+    if set(row) - (NETWORK_FIELDS | {'stage','elapsed_ms'} | set(envelope)): raise ValueError('Invalid network sample')
+    if any(type(row.get(flag)) is not bool for flag in NETWORK_FLAGS): raise ValueError('Invalid network sample')
+    changes = row.get('changes')
+    if type(changes) is not int or not 0 <= changes <= 1000000: raise ValueError('Invalid network change count')
+    finite(row.get('elapsed_ms'))
+
 def events(call_id,owner,body):
     rows=body.get('events')
     if not isinstance(rows,list) or not 1<=len(rows)<=64: raise ValueError('Invalid event batch')
     clean=[]
     for item in rows:
         if not isinstance(item,dict) or item.get('type') not in EVENT_TYPES: raise ValueError('Unsupported event')
-        row={k:item[k] for k in ('event_id','display_event_id','turn_id','type','role','text','final','interrupted','at_ms','stream','sequence','state','stage','elapsed_ms','count','total_corrected_ms','source','frames_sent','request_id','tool_name','status','error_code','provider','attempt','close_code','cause_class','failed_stage','warm') if k in item}
+        row={k:item[k] for k in ('event_id','display_event_id','turn_id','type','role','text','final','interrupted','at_ms','stream','sequence','state','stage','elapsed_ms','count','total_corrected_ms','source','frames_sent','request_id','tool_name','status','error_code','provider','attempt','close_code','cause_class','failed_stage','warm','vpn','vpn_validated','wifi','cellular','changes') if k in item}
         ident(row.get('event_id')); ident(row.get('turn_id','none')); finite(row.get('at_ms'))
         transport={'provider','attempt','close_code','cause_class','failed_stage','warm'}&set(row)
         if transport:
@@ -1059,6 +1074,9 @@ def events(call_id,owner,body):
             if row.get('status') not in ('ready','running','needs_approval','transferred','completed','failed','denied','expired','uncertain','cancelled','unavailable','not_sent','submission_unconfirmed'): raise ValueError('Invalid tool receipt status')
         elif any(k in row for k in ('request_id','tool_name','status')): raise ValueError('Unexpected tool evidence')
         if 'stage' in row and row['stage'] not in DIAGNOSTIC_STAGES: raise ValueError('Invalid stage')
+        if row.get('stage') == 'network_sample' and row['type'] != 'media_diagnostic':
+            raise ValueError('Invalid network sample')
+        check_network_stage(row, ('type','event_id','turn_id','at_ms'))
         if 'error_code' in row:
             codes=DIAGNOSTIC_CODES
             if row['type']=='tool_receipt': codes+='|tool_http_failure|admission_rejected|memory_lookup_busy|memory_lookup_timeout|memory_lookup_failed|hermes_updating|tool_unknown|tool_changed|invalid_arguments|tool_error|capacity|not_started|outcome_unknown|deadline|phone_in_use'
@@ -1106,10 +1124,11 @@ def _start_row(item):
     stages=item['stages']
     if not isinstance(stages,list) or len(stages)>32: raise ValueError('Invalid diagnostics stages')
     for stage in stages:
-        if not isinstance(stage,dict) or set(stage)-{'stage','elapsed_ms','error_code','cause_class'} or not {'stage','elapsed_ms'}<=set(stage):
+        if not isinstance(stage,dict) or set(stage)-({'stage','elapsed_ms','error_code','cause_class'}|NETWORK_FIELDS) or not {'stage','elapsed_ms'}<=set(stage):
             raise ValueError('Invalid diagnostics stage')
         if stage['stage'] not in CALL_START_STAGES: raise ValueError('Invalid diagnostics stage')
         finite(stage['elapsed_ms'])
+        check_network_stage(stage)
         if 'error_code' in stage and (not isinstance(stage['error_code'],str) or not re.fullmatch(DIAGNOSTIC_CODES,stage['error_code'])): raise ValueError('Invalid diagnostic code')
         if 'cause_class' in stage and stage['cause_class'] not in CAUSE_CLASSES: raise ValueError('Invalid diagnostic cause')
     return item

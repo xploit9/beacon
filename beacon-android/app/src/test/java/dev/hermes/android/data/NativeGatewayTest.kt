@@ -53,7 +53,9 @@ class NativeGatewayTest {
                         "session.create" -> json("session_id" to currentRuntimeId, "stored_session_id" to storedSessionId, "messages" to JSONArray(), "info" to json("lazy" to true))
                         "session.resume" -> json("session_id" to currentRuntimeId, "session_key" to storedSessionId, "messages" to JSONArray(), "info" to json("lazy" to true))
                         "session.events.since" -> {
-                            if (calls.count { it.first == method } >= 3) streamSubscribed.complete(Unit)
+                            // The stream's own two reads after the first prompt (since send-129 a start writes without reading events first).
+                            val submitted = calls.indexOfFirst { it.first == "prompt.submit" }
+                            if (submitted >= 0 && calls.drop(submitted + 1).count { it.first == method } >= 2) streamSubscribed.complete(Unit)
                             json("events" to JSONArray(), "latest_seq" to 0, "epoch" to "fixture-epoch")
                         }
                         "prompt.submit" -> json("status" to "streaming", "user_row_id" to 1)
@@ -209,7 +211,7 @@ class NativeGatewayTest {
         assertEquals(stored, created.getString("session_id"))
         assertTrue(accepted.getBoolean("accepted"))
         assertEquals("The creating client keeps one live socket through the first prompt", 1, fixture.socketCount)
-        assertEquals(listOf("client.capabilities", "session.create", "session.events.since", "prompt.submit"), fixture.calls.map { it.first })
+        assertEquals("send-129: a live binding goes straight to the write", listOf("client.capabilities", "session.create", "prompt.submit"), fixture.calls.map { it.first })
         assertEquals(true, fixture.calls.first().second.optBoolean("server_requests"))
         assertTrue(fixture.connectionCalls.single().indexOf("client.capabilities") < fixture.connectionCalls.single().indexOf("session.create"))
         assertEquals("phone-runtime", fixture.calls.last().second.getString("session_id"))

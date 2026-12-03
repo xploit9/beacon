@@ -39,6 +39,7 @@ private data class NativeServerRequest(
 data class NativeSessionBinding(val scope: Scope, val storedSessionId: String, val runtimeSessionId: String)
 
 internal open class NativeTurnNotSent(message: String, cause: Throwable? = null) : IOException(message, cause)
+internal class NativePromptRefused(cause: Throwable? = null) : NativeTurnNotSent("Not sent. Your draft is kept.", cause)
 /** CHATQA-121 follow-up 5: a prompt whose answer was lost; [staged] is its payload's staged attachments, so asking again re-sends them unchanged. */
 internal class NativeSubmitUnknown(val staged: org.json.JSONArray, cause: Throwable) : IOException(NATIVE_OUTCOME_UNKNOWN, cause)
 /** Follow-up 5: a refusal that names the field it is about (Hermes' error `data.field`, gateway/session_controls.py `_refusal_data`). */
@@ -70,12 +71,20 @@ internal fun advertisedAttachmentLimits(admission: JSONObject): AttachmentLimits
         bytes("attach_file_limit", 1L..gib), bytes("attach_image_limit", 1L..gib))
 }
 
+/** steer-129 part 3: a canonical resume shows [admission] running as [generation]. Hermes lists the claimed admission in `pending` as `started` (gateway/session_contract.py). */
+internal fun runsAdmission(resume: JSONObject, admission: String, generation: Long): Boolean = resume.rows("pending").any {
+    it.string("admission_id") == admission && it.string("status") == "started" && it.optLong("execution_generation", -1) == generation
+}
+
+internal const val MAX_NATIVE_SESSION_ID_LENGTH = 256
+private val nativeSessionId = Regex("[A-Za-z0-9_.:-]{1,$MAX_NATIVE_SESSION_ID_LENGTH}")
+
 internal fun nativeSessionBinding(scope: Scope, result: JSONObject): NativeSessionBinding {
     // Create and unpersisted resume use stored_session_id; persisted resume uses session_key.
     val identities = listOf("stored_session_id", "session_key").map { result.string(it) }.filter { it.isNotBlank() }.distinct()
-    require(identities.size == 1 && identities.single().matches(Regex("[A-Za-z0-9_.:-]{1,256}"))) { "Invalid native stored session identity" }
+    require(identities.size == 1 && identities.single().matches(nativeSessionId)) { "Invalid native stored session identity" }
     val runtime = result.string("session_id")
-    require(runtime.matches(Regex("[A-Za-z0-9_.:-]{1,256}"))) { "Invalid native runtime session identity" }
+    require(runtime.matches(nativeSessionId)) { "Invalid native runtime session identity" }
     return NativeSessionBinding(scope, identities.single(), runtime)
 }
 
@@ -94,6 +103,7 @@ private val fileUploads = Mutex()
 
 /** A request whose frame may have reached Hermes; [requestNeverSent] reads this to keep such sends uncertain. */
 internal const val NATIVE_OUTCOME_UNKNOWN = "Native request outcome may be unknown; reconcile history before resending"
+private const val CANONICAL_ADMISSION_MS = 4_000L
 
 /** The params field a file frame carries its file in, when the whole file goes in one text frame ([NativeGateway.turnRpc]). */
 private val TEXT_FILE_FIELDS = mapOf("file.attach" to "data_url", "image.attach_bytes" to "content_base64")
@@ -111,6 +121,14 @@ internal const val NATIVE_SOCKET_BUDGET = 6
 /** S1: a chat socket unused this long is idle ([NativeGateway.endIdleSockets]); once the plugin has refused a socket, [NATIVE_SOCKET_REFUSED_IDLE_MS] is. */
 internal const val NATIVE_SOCKET_IDLE_MS = 20_000L
 internal const val NATIVE_SOCKET_REFUSED_IDLE_MS = 2_000L
+/** steer-129 part 6: how long a socket kept through a stay in the background has to answer before anything is sent on it ([NativeGateway.markKept]). */
+internal const val NATIVE_KEPT_CHECK_MS = 3_000L
+/**
+ * steer-129 part 7: a turn request on a socket that has heard nothing from Hermes for this long is checked first, as a kept one is, so a socket that
+ * went silent unseen (Hermes' host off its network) never takes a turn into doubt. The drain after a turn, the return and the reopen post within
+ * about 2 s of their socket's last frame (Part 6 live logs), so they never pay the check.
+ */
+internal const val NATIVE_TURN_CHECK_IDLE_MS = 5_000L
 /** The clock idle sockets are measured on (tests move it). */
 @Volatile internal var idleSocketNowMs: () -> Long = { System.nanoTime() / 1_000_000 }
 /** The plugin refused a canonical socket before it opened: its upgrade answered [status], never 101, [tookMs] after the upgrade was asked. */
@@ -120,6 +138,10 @@ internal class NativeAdmissionRefused(val status: Int, cause: Throwable, val too
  * same. A 1.2.1 plugin waits for a worker first and then answers "Canonical gateway busy", which is not asked again: it already waited.
  */
 private const val NATIVE_ADMISSION_REFUSED_AT_ONCE = "Canonical gateway unavailable"
+/** Hermes' gateway was down when the chat's socket was asked for (the plugin's own 503): nothing reached Hermes, and asking again later can get in. */
+internal fun gatewayUnavailable(error: Throwable): Boolean = generateSequence(error) { it.cause }.take(8).any {
+    it is ApiFailure && it.plugin && it.status == 503 && it.detail == NATIVE_ADMISSION_REFUSED_AT_ONCE
+}
 /**
  * The plugin turned a native connection away before anything reached Hermes, quickly, and asking again shortly may get in: its gateway ticket
  * answered a 1.2.0 plugin's busy-or-down 503 within [NATIVE_ADMISSION_QUICK_MS] ([ticketMs], the ticket call's own time), or it refused the
@@ -133,7 +155,7 @@ internal fun admissionBusy(error: Throwable, ticketMs: Long): Boolean = generate
 }
 
 internal class NativeGateway(private val client: BeaconClient, private val socketFactory: WebSocket.Factory = client.http, private val rpcTimeoutMs: Long = 60000) {
-    private class Connection(val identity: BeaconClient.GatewayIdentity, val canonical: Boolean, val device: String?) {
+    private class Connection(val identity: BeaconClient.GatewayIdentity, val canonical: Boolean, val stalls: StallPermit) {
         val authorityVersion = identity.authority
         val secureAdmission = identity.admission
         val frames = Channel<JSONObject>(256)
@@ -154,9 +176,18 @@ internal class NativeGateway(private val client: BeaconClient, private val socke
         /** S1: requests in flight on this socket, and when it last carried one ([idleSocketNowMs]); a socket with neither for a while is idle. */
         val busy = java.util.concurrent.atomic.AtomicInteger()
         @Volatile var usedAt = idleSocketNowMs()
+        /** steer-129 part 6: kept open through a stay in the background; it answers a quick request before anything else is sent on it. */
+        @Volatile var kept = false
+        /** steer-129 part 7: when this socket last heard a frame from Hermes ([idleSocketNowMs]). */
+        @Volatile var heardAt = idleSocketNowMs()
     }
     /** A binding names a runtime that lives on the socket that made it: once that socket is gone Hermes may reap the runtime. */
-    private class Cursor(val binding: NativeSessionBinding, val connection: Connection?, var sequence: Long = 0, var epoch: String = "")
+    private class Cursor(val binding: NativeSessionBinding, val connection: Connection?, var sequence: Long = 0, var epoch: String = "") {
+        /** steer-129: the execution generation Hermes stamped on this conversation's latest frame (session_events.publish); null when it named none. */
+        var generation: Long? = null
+        /** steer-129 part 3: the admission named by the last frame that named a generation, i.e. the turn this stream followed. It is kept through unstamped frames. */
+        var admission: String? = null
+    }
     companion object {
         // Weak, so a gateway leaves with its client; answers are only routed between gateways of one account and profile.
         private val gateways: MutableSet<NativeGateway> = java.util.Collections.newSetFromMap(java.util.WeakHashMap())
@@ -164,6 +195,9 @@ internal class NativeGateway(private val client: BeaconClient, private val socke
         private val secureFirstSeen = ConcurrentHashMap<String, Long>()
         /** Told when a secret question arrives and no screen is collecting events (the app is away); the app posts a notice. */
         @Volatile internal var secureAwaiting: ((Scope, String) -> Unit)? = null
+        /** Another gateway of this account reads [runtime]'s events right now (a screen shows its questions). */
+        private fun readByPeer(self: NativeGateway, runtime: String) = runtime.isNotBlank() &&
+            synchronized(gateways) { gateways.toList() }.any { it !== self && it.client.scope == self.client.scope && it.reads(runtime) }
         /**
          * S1: every chat socket this process holds open, held strongly: a client that nobody closed (a detached view dropped on a path that skipped its
          * closeNative) keeps its socket open and pinging for the life of the process, and the plugin admits only MAX_SOCKETS (8) chat sockets at once for
@@ -211,11 +245,13 @@ internal class NativeGateway(private val client: BeaconClient, private val socke
     private var cursor: Cursor? = null
     init { synchronized(gateways) { gateways += this } }
     private fun connectionIdentityCurrent(mine: Connection): Boolean = client.gatewayIdentityCurrent(mine.identity) &&
-        NativePairing.deviceHeader(CANONICAL_TICKET_PATH, mine.identity.scope) == mine.device
+        mine.stalls.link.isCurrent()
     private fun secureCurrent(mine: Connection): Boolean = connectionIdentityCurrent(mine) && mine.authorityVersion != null &&
         mine.authorityVersion == client.nativeAuthorityVersion() && mine.secureAdmission != null && mine.secureAdmission == client.nativeSecureAdmission()
 
     private fun secureLinkLive(scope: Scope): Boolean {
+        // steer-129 part 5: only a socket someone reads lists the questions it gets, so only its empty list says Hermes has none open.
+        if (!consuming.get()) return false
         val mine = connection?.takeIf { it.failure == null && it.ready.isCompleted && secureCurrent(it) } ?: return false
         val active = synchronized(cursorLock) { cursor } ?: return false
         return active.connection === mine && active.binding.scope == scope.copy(session = "") && active.binding.storedSessionId == scope.session
@@ -235,6 +271,8 @@ internal class NativeGateway(private val client: BeaconClient, private val socke
     }
     private suspend fun connect(): Connection = connectLock.withLock {
         connection?.let { previous ->
+            // steer-129 part 6: a socket kept through the background answers first; a silent one is ended here, and a new one admitted below.
+            if (previous.kept) passKeptGate(previous)
             if (previous.failure == null && previous.ready.isCompleted && connectionIdentityCurrent(previous) &&
                 (previous.canonical || !client.canonicalRequired(previous.identity))) return@withLock previous
             terminate(previous, IOException("Native connection authority changed")); previous.socket?.cancel()
@@ -260,14 +298,15 @@ internal class NativeGateway(private val client: BeaconClient, private val socke
     private suspend fun admit(attempt: Long): Connection {
         failedTicketMs = Long.MAX_VALUE
         val identity = client.gatewayIdentity()
-        val device = NativePairing.deviceHeader(CANONICAL_TICKET_PATH, identity.scope)
+        val stalls = client.stallPermit()
         fun current(checkAdmission: Boolean = false) = attempt == generation.get() && client.gatewayIdentityCurrent(identity, checkAdmission) &&
-            NativePairing.deviceHeader(CANONICAL_TICKET_PATH, identity.scope) == device
+            stalls.scope == identity.scope && stalls.link.isCurrent()
         check(current(true)) { "Native identity changed during ticket admission" }
         endIdleSockets(identity.scope.origin, NATIVE_SOCKET_BUDGET - 1, NATIVE_SOCKET_IDLE_MS)
+        val verifiedTicket = client.captureGatewayTicketVerification(stalls)
         val started = System.nanoTime()
         val admission = try {
-            client.nativeRequest(CANONICAL_TICKET_PATH, "POST", JSONObject())
+            client.nativeRequest(CANONICAL_TICKET_PATH, "POST", JSONObject(), stalls)
         } catch (e: CanonicalRouteMissing) {
             check(current(true)) { "Native identity changed during ticket admission" }
             if (synchronized(lifecycle) { identity.scope in canonicalScopes } || client.canonicalRequired(identity)) throw e
@@ -294,21 +333,20 @@ internal class NativeGateway(private val client: BeaconClient, private val socke
                 canonicalScopes += identity.scope
             }
         } else {
-            val stock = client.nativeRequest("/api/auth/ws-ticket", "POST", JSONObject())
+            val stock = client.nativeRequest("/api/auth/ws-ticket", "POST", JSONObject(), stalls)
             require(stock.opt("ticket") is String) { "Invalid native gateway ticket" }
             ticket = nativeConnectionTicket(stock.opt("ticket") as String)
             deadline = Long.MAX_VALUE
         }
         currentCoroutineContext().ensureActive()
-        val mine = Connection(identity, canonical, device).also { it.attachLimits = attachLimits }
+        val mine = Connection(identity, canonical, stalls).also { it.attachLimits = attachLimits }
         synchronized(lifecycle) { check(current(true)) { "Native identity changed during ticket admission" }; connection = mine }
         return try {
             val path = if (canonical) CANONICAL_SOCKET_PATH else "/api/ws"
             val protocols = if (canonical) "beacon-canonical-v1, beacon-ticket.$ticket" else "hermes-gateway-v1, hermes-gateway-ticket.$ticket"
             check(!canonical || System.nanoTime() < deadline) { "Canonical gateway ticket expired" }
-            val request = client.request(path).removeHeader("Authorization").removeHeader(HERMES_LOOPBACK_SESSION_HEADER)
+            val request = client.request(path, stalls = stalls).removeHeader("Authorization").removeHeader(HERMES_LOOPBACK_SESSION_HEADER)
                 .header("Sec-WebSocket-Protocol", protocols).build()
-            check(!canonical || request.header("X-Beacon-Device-ID") == device) { "Native device changed during ticket admission" }
             var upgradeAsked = System.nanoTime()
             val listener = object : WebSocketListener() {
                 override fun onOpen(ws: WebSocket, response: Response) {
@@ -334,6 +372,7 @@ internal class NativeGateway(private val client: BeaconClient, private val socke
                     if (!runCatching { current() && (canonical || !client.canonicalRequired(identity)) }.getOrDefault(false)) { terminate(mine, IOException("Native connection identity changed")); ws.cancel(); return }
                     if (text.length > 8 * 1024 * 1024) { terminate(mine, IOException("Native frame exceeds size limit")); ws.cancel(); return }
                     val frame = runCatching { JSONObject(text) }.getOrNull() ?: return
+                    mine.heardAt = idleSocketNowMs()
                     val id = frame.optString("id")
                     val method = frame.optString("method")
                     val event = frame.optJSONObject("params")
@@ -369,25 +408,32 @@ internal class NativeGateway(private val client: BeaconClient, private val socke
                         if (method in SECURE_SERVER_REQUESTS) {
                             frame.put("_secure_received_ms", System.nanoTime() / 1_000_000)
                             // Nothing is collecting events (the app is away): the question waits in the queue, and the person is told.
-                            if (frame.has("id") && !consuming.get()) runCatching { secureAwaiting?.invoke(client.scope, method) }
+                            // steer-129 part 5: the app's own socket, kept open while its chat is on screen, gets a copy of each question; the screen's reader shows it.
+                            if (frame.has("id") && !consuming.get() && !readByPeer(this@NativeGateway, frame.optJSONObject("params")?.string("session_id").orEmpty()))
+                                runCatching { secureAwaiting?.invoke(client.scope, method) }
                         }
                         // A prompt can precede the session.resume acknowledgement that installs its owner binding.
                         // Without an id it is a notification: JSON-RPC never answers one, and it cannot be answered.
-                        if (frame.has("id") && !mine.frames.trySend(frame).isSuccess) {
+                        // steer-129 part 5: on the app's own socket with no reader a full queue drops the question, not the socket; a reader gets it from Hermes' replay.
+                        if (frame.has("id") && !mine.frames.trySend(frame).isSuccess && !(client.ownsChatConnection && !consuming.get())) {
                             terminate(mine, IOException("Native event queue overflow; reconcile history")); ws.cancel()
                         }
                     } else if (isServerRequest(frame)) {
                         prepareServerRequest(mine, frame)
                     } else {
+                        if (method == "event" && event?.string("type") == "message.complete")
+                            frame.put("_live_completion_ms", System.currentTimeMillis())
                         retireCancelledServerRequest(mine, frame)
-                        if (!mine.frames.trySend(frame).isSuccess) { terminate(mine, IOException("Native event queue overflow; reconcile history")); ws.cancel() }
+                        // steer-129 part 5: the app's own socket, kept open between requests, may have no reader: a full queue there drops the event, not the
+                        // socket (a long reply would end it). A reader that starts later replays from its cursor (events()), and a gap reconciles.
+                        if (!mine.frames.trySend(frame).isSuccess && !(client.ownsChatConnection && !consuming.get())) { terminate(mine, IOException("Native event queue overflow; reconcile history")); ws.cancel() }
                         else if (method == "event" && !frame.has("id") && frame.opt("jsonrpc") == "2.0" && event?.opt("type") is String && event.getString("type").isNotBlank())
                             gatewayAnswered(mine)
                     }
                 }
                 override fun onFailure(ws: WebSocket, t: Throwable, response: Response?) {
                     // A connection that could not open (not one that dropped later) says Hermes is out of reach right now.
-                    if (response == null) HermesReach.failed(client.auth.origin, t)
+                    if (response == null) client.noteReachFailure(t, mine.stalls)
                     // A socket the plugin refused before it opened (its upgrade answered, never 101): no frame of this connection reached Hermes.
                     terminate(mine, IOException("Native connection interrupted", if (canonical && response != null && !mine.capabilitiesSent)
                         NativeAdmissionRefused(response.code, t, (System.nanoTime() - upgradeAsked) / 1_000_000) else t))
@@ -397,8 +443,11 @@ internal class NativeGateway(private val client: BeaconClient, private val socke
             }
             val socket = synchronized(lifecycle) {
                 check(connection === mine && current(true) && (!canonical || System.nanoTime() < deadline)) { "Native identity changed during connection admission" }
-                upgradeAsked = System.nanoTime()
-                if (canonical) socketFactory.newWebSocket(request, listener) else {
+                if (canonical) {
+                    verifiedTicket()
+                    upgradeAsked = System.nanoTime()
+                    socketFactory.newWebSocket(request, listener)
+                } else {
                     var opened: WebSocket? = null
                     check(client.withLegacyCanonicalPermit(identity) { opened = socketFactory.newWebSocket(request, listener); true }) { "Canonical gateway authority is required" }
                     requireNotNull(opened)
@@ -439,7 +488,11 @@ internal class NativeGateway(private val client: BeaconClient, private val socke
     }
 
     private suspend fun rpcOn(mine: Connection, method: String, params: JSONObject, normalizeLegacyCreateSource: Boolean = false,
-        sendGuard: (() -> Unit)? = null, sendLock: Any? = null): JSONObject {
+        sendGuard: (() -> Unit)? = null, sendLock: Any? = null, probe: Boolean = false, replyTimeoutMs: Long = rpcTimeoutMs): JSONObject {
+        // steer-129 part 7: a turn on a socket that has heard nothing for a while is checked first, as a kept one is.
+        if (!probe && method in setOf("prompt.submit", "session.steer") && idleSocketNowMs() - mine.heardAt > NATIVE_TURN_CHECK_IDLE_MS) mine.kept = true
+        // steer-129 part 6: a socket kept through the background answers first; one that did not is ended, and the check below refuses (never sent).
+        if (mine.kept && !probe) passKeptGate(mine)
         if (connection !== mine || !connectionIdentityCurrent(mine)) {
             if (sendGuard != null) throw NativeTurnNotSent("Native connection changed before the request")
             throw IOException("Native connection changed before request")
@@ -485,8 +538,21 @@ internal class NativeGateway(private val client: BeaconClient, private val socke
                 }
             }
             currentCoroutineContext().ensureActive()
-            sendFrame(mine, json("jsonrpc" to "2.0", "id" to id, "method" to method, "params" to wireParams).toString(), sendGuard, sendLock)
-            val response = try { withTimeout(rpcTimeoutMs) { result.await() } } catch (e: TimeoutCancellationException) { currentCoroutineContext().ensureActive(); throw unknown(e) }
+            val frame = json("jsonrpc" to "2.0", "id" to id, "method" to method, "params" to wireParams).toString()
+            if (mine.canonical && method == "prompt.submit" && frame.toByteArray(Charsets.UTF_8).size > CANONICAL_RELAY_FRAME_BYTES)
+                throw NativePromptRefused()
+            sendFrame(mine, frame, sendGuard, sendLock)
+            // tailnet-129: a socket that hears nothing at all while a request waits (a frozen tailnet path) asks a quick probe whether Hermes can be reached.
+            val askedAt = idleSocketNowMs()
+            val suspicion = CoroutineScope(currentCoroutineContext()).launch {
+                while (true) {
+                    delay(REACH_SUSPECT_MS / 4)
+                    val now = idleSocketNowMs()
+                    if (now - askedAt >= REACH_SUSPECT_MS && now - mine.heardAt >= REACH_SUSPECT_MS) { client.suspectReach(mine.stalls); break }
+                }
+            }
+            val response = try { withTimeout(replyTimeoutMs) { result.await() } } catch (e: TimeoutCancellationException) { currentCoroutineContext().ensureActive(); throw unknown(e) }
+                finally { suspicion.cancel() }
             return finishRpc(method, params, response, canonicalCreate, requestScope)
         } finally { mine.pending.remove(id); mine.usedAt = idleSocketNowMs() }
     }
@@ -617,8 +683,9 @@ internal class NativeGateway(private val client: BeaconClient, private val socke
     /** Opens a socket of one file ([attachFile]): its own ticket ({"purpose": "file"}), the chat's device and profile; a failure is [FileLinkLost]. */
     private suspend fun openFileLink(mine: Connection): FileLink {
         if (!connectionIdentityCurrent(mine)) throw NativeTurnNotSent("Native connection changed before the request")
+        val verifiedTicket = client.captureGatewayTicketVerification(mine.stalls)
         val started = System.nanoTime()
-        val admission = try { client.nativeRequest(CANONICAL_TICKET_PATH, "POST", json("purpose" to "file")) }
+        val admission = try { client.nativeRequest(CANONICAL_TICKET_PATH, "POST", json("purpose" to "file"), mine.stalls) }
             catch (e: CancellationException) { throw e } catch (e: Exception) { throw FileLinkLost(e) }
         currentCoroutineContext().ensureActive()
         if (!connectionIdentityCurrent(mine)) throw NativeTurnNotSent("Native connection changed before the request")
@@ -626,10 +693,11 @@ internal class NativeGateway(private val client: BeaconClient, private val socke
         val ticket = (admission.opt("ticket") as? String)?.let { runCatching { nativeConnectionTicket(it) }.getOrNull() }
         if (ticket == null || seconds !in 1..25 || admission.opt("path") != CANONICAL_SOCKET_PATH || admission.opt("profile") != mine.identity.scope.profile ||
             admission.opt("canonical") != true || admission.opt("purpose") != "file") throw FileLinkLost(IOException("Invalid file connection admission"))
-        val request = client.request(CANONICAL_SOCKET_PATH).removeHeader("Authorization").removeHeader(HERMES_LOOPBACK_SESSION_HEADER)
+        val request = client.request(CANONICAL_SOCKET_PATH, stalls = mine.stalls).removeHeader("Authorization").removeHeader(HERMES_LOOPBACK_SESSION_HEADER)
             .header("Sec-WebSocket-Protocol", "beacon-canonical-v1, beacon-ticket.$ticket").build()
-        if (request.header("X-Beacon-Device-ID") != mine.device) throw NativeTurnNotSent("Native device changed before the request")
+        if (!connectionIdentityCurrent(mine)) throw NativeTurnNotSent("Native device changed before the request")
         if (System.nanoTime() >= started + seconds * 1_000_000_000L) throw FileLinkLost(IOException("File connection ticket expired"))
+        verifiedTicket()
         val link = FileLink()
         link.socket = socketFactory.newWebSocket(request, object : WebSocketListener() {
             override fun onOpen(ws: WebSocket, response: Response) {
@@ -666,6 +734,8 @@ internal class NativeGateway(private val client: BeaconClient, private val socke
                 // Hermes' refusal that names a field (admission_conflict on request_id) keeps it; such a refusal is Hermes', never the plugin's.
                 val data = it.optJSONObject("data")
                 val field = data?.optString("field").orEmpty()
+                if (method == "prompt.submit" && params.has("submission_id") && data?.opt("admitted") == false)
+                    throw NativePromptRefused(ApiFailure(it.optInt("code", 500), it.optString("message")))
                 throw if (field.isBlank()) ApiFailure(it.optInt("code", 500), it.optString("message", "Native operation failed"), plugin = data?.optString("source") == "beacon")
                     else NativeRefusal(it.optInt("code", 500), it.optString("message", "Native operation failed"), field)
             }
@@ -762,7 +832,7 @@ internal class NativeGateway(private val client: BeaconClient, private val socke
     }
 
     /** The live connection of this gateway that received [requestId] for its bound conversation, if any. */
-    private fun openServerRequest(method: String, requestId: String, sessionId: String, secureConnection: String = ""): Triple<NativeGateway, Connection, NativeServerRequest>? {
+    private fun openServerRequest(method: String, requestId: String, sessionId: String, secureConnection: String = "", wireId: Any? = null): Triple<NativeGateway, Connection, NativeServerRequest>? {
         val mine = connection?.takeIf { it.failure == null && it.ready.isCompleted } ?: return null
         if (method in SECURE_SERVER_REQUESTS && (secureConnection.isBlank() || secureConnection != mine.secureConnection || !secureCurrent(mine))) return null
         val binding = synchronized(cursorLock) { cursor?.binding }
@@ -770,6 +840,7 @@ internal class NativeGateway(private val client: BeaconClient, private val socke
         val open = synchronized(mine.requestLock) {
             mine.serverRequests.values.filter { request ->
                 request.method == method && request.sessionId == sessionId &&
+                    (wireId == null || request.id == wireId) &&
                     (method !in SECURE_SERVER_REQUESTS || System.nanoTime() / 1_000_000 < request.expiresAt) &&
                     (if (method == "approval") request.params.string("request_id") == requestId else request.idText == requestId)
             }.singleOrNull()
@@ -777,11 +848,27 @@ internal class NativeGateway(private val client: BeaconClient, private val socke
         return Triple(this, mine, open)
     }
 
+    /** A new, attached socket may answer a still-open ordinary request from Hermes' own snapshot. */
+    internal fun answerReplayedPrompt(lease: NativeTurnLease, frame: JSONObject, method: String, id: String, payload: JSONObject): JSONObject {
+        require(method in setOf("approval", "clarify") && frame.string("method") == method)
+        val mine = lease.connectionToken as? Connection ?: throw NativeRequestEnded()
+        val runtime = lease.binding.runtimeSessionId
+        val params = frame.optJSONObject("params") ?: throw NativeRequestEnded()
+        require(lease.gateway === this && params.string("session_id") == runtime &&
+            (if (method == "approval") params.string("request_id") else frame.string("id")) == id)
+        synchronized(lifecycle) {
+            if (mine !== connection || mine.failure != null || synchronized(cursorLock) { cursor !== lease.cursorToken }) throw NativeRequestEnded()
+            prepareServerRequest(mine, frame.copy().put("jsonrpc", "2.0")) ?: throw NativeRequestEnded()
+        }
+        return answerServerRequest(method, id, runtime, payload.copy().put("_wire_id", frame.get("id")))
+    }
+
     // Adapted from Hermes Relay's GatewayChatClient request lifecycle; Beacon keeps its existing native session cursor.
     internal fun answerServerRequest(method: String, requestId: String, sessionId: String, payload: JSONObject): JSONObject {
         // A chat action answers from its own detached client, but the request stays owned by the stream connection that received it.
         val peers = synchronized(gateways) { gateways.filter { it !== this && it.client.scope == client.scope } }
-        val (owner, mine, open) = (listOf(this) + peers).firstNotNullOfOrNull { it.openServerRequest(method, requestId, sessionId, payload.optString("secure_connection")) }
+        val wireId = if (method in setOf("approval", "clarify")) payload.opt("_wire_id") else null
+        val (owner, mine, open) = (listOf(this) + peers).firstNotNullOfOrNull { it.openServerRequest(method, requestId, sessionId, payload.optString("secure_connection"), wireId) }
             ?: throw NativeRequestEnded()
         val result = when (method) {
             "approval" -> {
@@ -1054,7 +1141,50 @@ internal class NativeGateway(private val client: BeaconClient, private val socke
     }
 
     private var sessionState = JSONObject()
+    /**
+     * steer-129 parts 5-6 / REVIEW-DELTA7-129 SHOULD 3 / REVIEW-DELTA8-129 S1: the chat this socket is kept open for: its own model's chat on screen, or the one
+     * it keeps through its grace after the app went away. It belongs to this connection's client, so one view model (the activity's, or the assist overlay's)
+     * never speaks for the other's socket, and another model's chat in front never ends this one's grace.
+     */
+    @Volatile private var keptChat: Scope? = null
     private fun Cursor.live() = connection != null && connection === this@NativeGateway.connection && connection.failure == null && connection.ready.isCompleted
+    internal fun hasLiveBinding(stored: String) = synchronized(cursorLock) {
+        cursor?.let { it.live() && it.binding.scope == client.scope && it.binding.storedSessionId == stored } == true
+    }
+    /** steer-129 part 5: a reader follows this socket's events (a reply's stream), or it is connecting: closing it now would cut that off. */
+    internal fun inUse() = consuming.get() || connectLock.isLocked
+    /**
+     * steer-129 part 6: the app goes to the background with this socket open. Android may freeze the app meanwhile, and a socket can go half-open
+     * (a network change): its next request first passes [passKeptGate], so nothing waits on a dead socket and no turn request is left in doubt.
+     */
+    internal fun markKept() { connection?.kept = true }
+    /** The chat its model shows or keeps, or null; only the model that owns this chat client sets it ([BeaconClient.ownsChatConnection]). */
+    internal fun keepChat(chat: Scope?) { keptChat = chat }
+    /** steer-129 part 6: the app is back: its kept socket is checked now, while the screen paints, instead of at its first request. */
+    internal suspend fun checkKept() { connection?.takeIf { it.kept }?.let { passKeptGate(it) } }
+    private val keptGate = Mutex()
+    /** One quick request on a kept socket ([NATIVE_KEPT_CHECK_MS]); one that does not answer is ended before anything else is sent on it. */
+    private suspend fun passKeptGate(mine: Connection) = keptGate.withLock {
+        if (!mine.kept) return@withLock
+        // Hermes' own liveness probe. A canonical socket answers it from AuthorityConnection.ping (gateway/session_controls.py:540-544), which refuses
+        // any non-empty params with 4001 invalid_params, and rpcOn always adds the profile, so the probe's answer is normally that refusal: a refusal
+        // is proof of life (the frame was served and answered), and it must keep counting as one.
+        val answered = try { withTimeoutOrNull(NATIVE_KEPT_CHECK_MS) { rpcOn(mine, "ping", JSONObject(), probe = true) } != null }
+            catch (e: ApiFailure) { true } catch (e: Exception) { if (e is CancellationException) throw e; false }
+        mine.kept = false
+        if (!answered) { terminate(mine, IOException("The connection kept while the app was away did not answer")); mine.socket?.cancel() }
+    }
+    /** steer-129 part 5: nothing waits on this gateway's socket (no turn request, no reply, no question from Hermes), so binding it to another chat cuts nothing off. */
+    internal fun quiet(): Boolean = connection?.let { mine -> mine.busy.get() == 0 && mine.pending.isEmpty() && synchronized(mine.requestLock) { mine.serverRequests.isEmpty() } } ?: true
+    /**
+     * steer-129 part 5: its model shows or keeps no chat ([keptChat]: app away past its grace, list or settings open), or this socket views another chat
+     * than that one (Hermes would keep fanning that chat's reply and questions out to it). The app's own socket stays open between requests only otherwise.
+     */
+    internal fun offScreen(): Boolean = keptChat.let { shown ->
+        shown == null || synchronized(cursorLock) { cursor?.let { it.live() && (it.binding.scope != shown.copy(session = "") || it.binding.storedSessionId != shown.session) } == true }
+    }
+    internal fun boundElsewhere(stored: String) = synchronized(cursorLock) { cursor?.let { it.live() && it.binding.storedSessionId != stored } == true }
+    private fun reads(runtime: String) = consuming.get() && synchronized(cursorLock) { cursor?.let { it.live() && it.binding.runtimeSessionId == runtime } == true }
     /** The runtime this gateway holds right now: empty once its socket has closed, so a poller never names a runtime Hermes may have reaped. */
     internal fun sessionSnapshot(): JSONObject = synchronized(cursorLock) { if (cursor?.live() == true) sessionState.copy() else JSONObject() }
     private fun forget(runtime: String) { if (runtime.isNotBlank()) synchronized(cursorLock) { if (cursor?.binding?.runtimeSessionId == runtime) { cursor = null; sessionState = JSONObject() } } }
@@ -1073,18 +1203,22 @@ internal class NativeGateway(private val client: BeaconClient, private val socke
         bind(rpcOn(mine, "session.create", requested, normalizeLegacyCreateSource = true), mine, scope)
     }
     /** [lazy]: reattach a live unsent shell or answer 4007, never let Hermes materialize an ownerless row for a runtime that is gone. */
-    suspend fun session(stored: String?, lazy: Boolean = false): NativeSessionBinding = sessionLock.withLock {
-        synchronized(cursorLock) { cursor }?.takeIf { it.live() && it.binding.scope == client.scope && (stored == it.binding.storedSessionId || stored == it.binding.runtimeSessionId) }?.let { return@withLock it.binding }
+    suspend fun session(stored: String?, lazy: Boolean = false, omitMessages: Boolean = false): NativeSessionBinding = sessionFresh(stored, lazy, omitMessages).first
+    /** As [session]; the second value is Hermes' resume answer when this call made it, null when the chat was already bound here (steer-129 part 5). */
+    suspend fun sessionFresh(stored: String?, lazy: Boolean = false, omitMessages: Boolean = false): Pair<NativeSessionBinding, JSONObject?> = sessionLock.withLock {
+        synchronized(cursorLock) { cursor }?.takeIf { it.live() && it.binding.scope == client.scope && (stored == it.binding.storedSessionId || stored == it.binding.runtimeSessionId) }?.let { return@withLock it.binding to null }
+        // steer-129 part 5: one socket views one chat. A socket kept open and bound to another chat starts afresh when nothing waits on it.
+        if (synchronized(cursorLock) { cursor }?.let { it.live() && it.connection === connection } == true && quiet() && !consuming.get()) close()
         val scope = client.scope
         val mine = connect()
         val authority = withTimeoutOrNull(4000) { mine.sessionAuthority.await() }
             ?: throw IOException("Native gateway readiness is unavailable")
         val legacy = !authority
-        val result = rpcOn(mine, if (stored.isNullOrBlank()) "session.create" else "session.resume", if (stored.isNullOrBlank()) json("source" to "android", "close_on_disconnect" to false) else json("session_id" to stored, "close_on_disconnect" to false, "omit_messages" to false).apply { if (lazy && legacy && !stored.isNullOrBlank()) put("lazy", true) })
+        val result = rpcOn(mine, if (stored.isNullOrBlank()) "session.create" else "session.resume", if (stored.isNullOrBlank()) json("source" to "android", "close_on_disconnect" to false) else json("session_id" to stored, "close_on_disconnect" to false, "omit_messages" to omitMessages).apply { if (lazy && legacy && !stored.isNullOrBlank()) put("lazy", true) })
         if (authority) require(result.opt("session_id") is String && result.opt("stored_session_id") == result.opt("session_id")) {
             "Canonical resume returned conflicting conversation identities"
         }
-        bind(result, mine, scope)
+        bind(result, mine, scope) to result.copy()
     }
     /** Reattach the original live runtime before replay; replay alone never creates a viewer. */
     private suspend fun recoverCursorLocked(mine: Connection): Cursor? {
@@ -1130,13 +1264,13 @@ internal class NativeGateway(private val client: BeaconClient, private val socke
     }
 
     /** Pin every operation to the connection and cursor captured before attachment or mutation. */
-    suspend fun turnRpc(lease: NativeTurnLease, method: String, params: JSONObject, inline: InlineFile? = null): JSONObject {
+    suspend fun turnRpc(lease: NativeTurnLease, method: String, params: JSONObject, inline: InlineFile? = null, intended: Pair<String, Long>? = null): JSONObject {
         val mine = lease.connectionToken as? Connection ?: throw NativeTurnNotSent("Native operation has no connection")
         // A file's pieces go on a socket of their own: the chat's socket is in use the whole time, never idle.
         mine.busy.incrementAndGet()
-        try { return turnRpcOn(mine, lease, method, params, inline) } finally { mine.usedAt = idleSocketNowMs(); mine.busy.decrementAndGet() }
+        try { return turnRpcOn(mine, lease, method, params, inline, intended) } finally { mine.usedAt = idleSocketNowMs(); mine.busy.decrementAndGet() }
     }
-    private suspend fun turnRpcOn(mine: Connection, lease: NativeTurnLease, method: String, params: JSONObject, inline: InlineFile?): JSONObject {
+    private suspend fun turnRpcOn(mine: Connection, lease: NativeTurnLease, method: String, params: JSONObject, inline: InlineFile?, intended: Pair<String, Long>? = null): JSONObject {
         val snapshot = lease.cursorToken as? Cursor ?: throw NativeTurnNotSent("Native operation has no conversation")
         fun bound() {
             if (lease.gateway !== this || snapshot.connection !== mine || snapshot.binding != lease.binding ||
@@ -1150,6 +1284,15 @@ internal class NativeGateway(private val client: BeaconClient, private val socke
         synchronized(lifecycle) { bound() }
         val wire = params.copy()
         if (method == "session.steer" && lease.authority) {
+            // steer-129 part 4 (delta3 MUST 3): the steer is for the turn the chat showed at its tap, as that turn's own frames named it (admission and
+            // generation, taken before anything suspended). With no such turn, or once this stream has heard another turn since the tap, nothing proves
+            // which turn the words are for: nothing is sent, and they go back to the box.
+            val (followed, tapped) = intended ?: throw NativeTurnNotSent("The reply this was meant for is not known")
+            if (synchronized(cursorLock) { snapshot.admission }.let { it != null && it != followed }) throw NativeTurnNotSent("The reply this was meant for has ended")
+            // steer-129: that generation goes at once (the read below took 6-8 s on a busy Hermes, the steer 15 ms). Hermes refuses a stale one before
+            // delivering anything (check_approval_generation); only then is the running generation read.
+            try { return rpcOn(mine, method, wire.copy().put("execution_generation", tapped), sendGuard = ::bound) }
+            catch (e: ApiFailure) { if (e.detail != "stale_generation") throw e }
             val result = try {
                 rpcOn(mine, "session.resume", json("session_id" to lease.binding.storedSessionId, "omit_messages" to true), sendGuard = ::bound)
             } catch (e: CancellationException) { throw e }
@@ -1170,8 +1313,15 @@ internal class NativeGateway(private val client: BeaconClient, private val socke
                 require(generation >= 0)
                 wire.put("execution_generation", generation)
             } catch (e: IllegalArgumentException) { throw NativeTurnNotSent("Native turn generation is unavailable", e) }
+            // steer-129 part 3 (review MUST 3): a new generation goes only to the same turn. Hermes lists the running admission as `started` with its
+            // generation; if that is another turn (the tapped one ended and the next started), nothing is sent and the instruction goes back to the box.
+            if (!runsAdmission(result, followed, wire.getLong("execution_generation")))
+                throw NativeTurnNotSent("The reply this was meant for has ended")
         }
         if (inline != null) return attachFile(mine, lease.binding, method, wire, inline, ::bound)
+        // The kept-socket check precedes prompt.submit, so only waiting for admission uses this window.
+        if (lease.authority && method == "prompt.submit")
+            return rpcOn(mine, method, wire, sendGuard = ::bound, replyTimeoutMs = minOf(rpcTimeoutMs, CANONICAL_ADMISSION_MS))
         if (TEXT_FILE_FIELDS[method]?.let(wire::has) != true) return rpcOn(mine, method, wire, sendGuard = ::bound)
         // A file in one text frame on the chat's own socket (a plugin without file sockets, or a gateway without the plugin): when its answer is lost
         // (the socket closed under it, as Hermes' dashboard closes one whose pong waits too long behind the file), the file is not sent and a queued
@@ -1294,7 +1444,7 @@ internal class NativeGateway(private val client: BeaconClient, private val socke
     }
     private fun gatewayAnswered(mine: Connection) {
         if (mine.ready.isCompleted && connection === mine && mine.failure == null && connectionIdentityCurrent(mine))
-            HermesReach.answered(mine.identity.scope.origin)
+            client.noteReachAnswer(mine.stalls)
     }
 
     private suspend fun deliver(mine: Connection, frame: JSONObject, callback: suspend (JSONObject) -> Unit) {
@@ -1354,6 +1504,10 @@ internal class NativeGateway(private val client: BeaconClient, private val socke
             if (reset || seq <= synchronized(cursorLock) { snapshot.sequence }) return
         }
         if (synchronized(cursorLock) { cursor !== snapshot }) return
+        if (snapshot != null && p.opt("type") is String && p.string("session_id") == snapshot.binding.runtimeSessionId) synchronized(cursorLock) {
+            if (cursor === snapshot) snapshot.generation = when (val stamp = p.opt("execution_generation")) { is Int -> stamp.toLong(); is Long -> stamp; else -> null }?.takeIf { it >= 0 }
+            if (cursor === snapshot && snapshot.generation != null) snapshot.admission = p.string("admission_id").takeIf(String::isNotBlank)
+        }
         callback(frame)
         synchronized(cursorLock) { if (snapshot != null && cursor === snapshot && seq > 0) snapshot.sequence = seq }
     }

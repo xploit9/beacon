@@ -635,8 +635,7 @@ class Refusal(Exception):
 
 
 def _session_row(profile, session_id):
-    from tui_gateway import server
-    with server._profile_db({'profile': profile}) as db:
+    with sys.modules['beacon_native'].profile_db({'profile': profile}) as db:
         return db.get_session(session_id) if db else None
 
 

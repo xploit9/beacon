@@ -70,6 +70,14 @@ def test_health_reports_what_the_plugin_observes(health):
     assert 'token' not in json.dumps(value).lower() and 'key' not in json.dumps(value['calls']).lower()
 
 
+def test_health_exposes_a_missing_hermes_dependency_to_the_owner(health, monkeypatch):
+    compat = sys.modules['beacon_compat']
+    gap = 'gateway.control_socket.query_gateway_control (Gateway restart, update and plugin administration)'
+    monkeypatch.setattr(compat, '_checked', (gap,))
+    assert read(health)['compatibility'] == {'state': 'incompatible', 'missing': [gap]}
+    assert health.client.get(PATH, headers={'x-fixture-owner': 'foreign'}).status_code == 403
+
+
 def test_health_says_which_process_runs_old_code(health):
     h = health
     (h.plugin / 'plugin.yaml').write_text('name: beacon\nversion: 1.1.24\n', encoding='utf-8')

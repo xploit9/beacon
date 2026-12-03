@@ -227,6 +227,48 @@ class ScreenCacheTest {
         assertNull(newCache().apply { open(default) }.exact(default, "crons", "/api/crons"))
     }
 
+    /** context-129: renaming, pinning or archiving any chat dropped every chat's saved context ring (they shared the "session" family); the chat list's filter still goes. */
+    @Test fun renamingPinningOrArchivingAChatKeepsEveryChatsSavedUsage() = runBlocking<Unit> {
+        val cache = newCache().apply { open(default) }
+        val usage = listOf("one", "two").map { screenRequest("/api/session/usage", mapOf("session_id" to it)) }
+        val filter = historyFilterRequest("", false, false, "", "recent")
+        for (path in listOf("/api/session/rename", "/api/session/pin", "/api/session/archive", "/api/session/branch", "/api/session/delete")) {
+            usage.forEachIndexed { index, request -> cache.put(default, "native-usage:default:$index", request, at(1), json("context_used" to 384_000, "context_max" to 1_000_000)) }
+            cache.put(default, "history-filter", filter, at(1), json("sessions" to JSONArray()))
+            cache.invalidate(default, path)
+            usage.forEachIndexed { index, request -> assertNotNull("$path dropped chat $index's usage", cache.exact(default, "native-usage:default:$index", request)) }
+            assertNull("$path keeps the chat list's filter fresh", cache.exact(default, "history-filter", filter))
+        }
+        // A chat's own compress, undo or model change drops that chat's reading alone.
+        cache.invalidate(default, "/api/session/usage", usage[0])
+        assertNull(cache.exact(default, "native-usage:default:0", usage[0]))
+        assertNotNull(cache.exact(default, "native-usage:default:1", usage[1]))
+    }
+
+    /** Opening chats never pushes other screens out: like every per-chat read, usage keeps the newest twenty chats. */
+    /** Part 2: a chat's last reasoning answer under whichever model it ran, so a switch shows its level before the chat's own data is back. */
+    @Test fun newestFindsOneChatsLatestAnswerUnderAnyRequest() = runBlocking<Unit> {
+        val cache = newCache().apply { open(default) }
+        fun request(chat: String, model: String) = screenRequest("/api/reasoning", mapOf("session_id" to chat, "model" to model, "provider" to "p"))
+        cache.put(default, "picker:reasoning", request("chat-b", "old-model"), at(1), json("value" to "low"))
+        cache.put(default, "picker:reasoning", request("chat-b", "new-model"), at(3), json("value" to "high"))
+        cache.put(default, "picker:reasoning", request("chat-bb", "new-model"), at(4), json("value" to "max"))
+        cache.put(other, "picker:reasoning", request("chat-b", "new-model"), at(5), json("value" to "medium"))
+        val prefix = "/api/reasoning&" + JSONArray(listOf("chat-b")).toString().removeSuffix("]") + ","
+        assertEquals("high", cache.newest(default, "picker:reasoning", prefix)?.value?.getString("value"))
+        assertNull(cache.newest(default, "picker:reasoning", "/api/reasoning&" + JSONArray(listOf("chat-c")).toString().removeSuffix("]") + ","))
+    }
+
+    @Test fun chatUsageKeepsOnlyTheNewestTwentyChats() = runBlocking<Unit> {
+        val cache = newCache().apply { open(default) }
+        cache.put(default, "profiles", "/api/profiles", at(0), json("n" to 0))
+        repeat(60) { cache.put(default, "native-usage:default:c$it", screenRequest("/api/session/usage", mapOf("session_id" to "c$it")), at(it + 1L), json("context_used" to it)) }
+        val kept = cache.latest(default).filter { it.request.startsWith("/api/session/usage&") }
+        assertEquals(ScreenCache.CHAT_PROJECT_ENTRIES, kept.size)
+        assertEquals((40 until 60).map { "native-usage:default:c$it" }.toSet(), kept.map { it.key }.toSet())
+        assertNotNull(cache.exact(default, "profiles", "/api/profiles"))
+    }
+
     @Test fun anUnreadableRowIsTheSameAsNoRow() = runBlocking<Unit> {
         rows[default.copy(profile = "", session = "").key] = "not json"
         val cache = newCache().apply { open(default) }

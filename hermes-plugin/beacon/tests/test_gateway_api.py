@@ -112,13 +112,18 @@ def test_api_followup_receipt_controls_survive_expensive_timeouts_and_cancellati
     marker = contextvars.ContextVar('api-followup-context')
     original_wait = asyncio.wait_for
 
-    async def short_wait(task, timeout):
-        return await original_wait(task, .03 if timeout in (15, 10, 5) else timeout)
-    monkeypatch.setattr(asyncio, 'wait_for', short_wait)
-
     async def exercise():
         loop = asyncio.get_running_loop()
         entered = asyncio.Event()
+        if end == 'timeout':
+            async def expire_discovery(task, timeout):
+                # Expire only held discovery once all its workers are running.
+                if timeout == 10 and not release.is_set():
+                    await original_wait(entered.wait(), 2)
+                    timeout = 0
+                return await original_wait(task, timeout)
+
+            monkeypatch.setattr(asyncio, 'wait_for', expire_discovery)
         lock = threading.Lock()
         workers, submitted = [], []
         original_submit = loop.run_in_executor

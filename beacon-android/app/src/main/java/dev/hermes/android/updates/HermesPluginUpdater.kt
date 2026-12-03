@@ -19,7 +19,7 @@ internal class HermesPluginUpdater(
     private val commitFor: suspend () -> String = { GitHubReleases(userAgent = "Beacon-Android/${BuildConfig.VERSION_NAME}").latestCommit().commit },
     private val clock: () -> Long = System::currentTimeMillis,
 ) : PluginEndpoint {
-    /** How the dashboard restart's polling waits between asks; tests shorten it. */
+    /** How restart polling waits between asks; tests shorten it. */
     internal var pause: suspend (Long) -> Unit = { delay(it) }
 
     override suspend fun version(): PluginVersions {
@@ -35,20 +35,29 @@ internal class HermesPluginUpdater(
     // A tree Hermes will not take even when forced (a dangerous scan verdict) comes back as HTTP 400, which the caller reads as a failed update.
     override suspend fun update(): JSONObject = client.nativeRequest("/api/dashboard/agent-plugins/install", "POST", pluginInstallBody(commitFor()))
 
-    /** Waits for the restart [pid] to finish and the gateway to serve again (45 s at most). */
-    private suspend fun awaitRestart(pid: Int): RestartResult = withTimeoutOrNull(45_000) {
-        repeat(30) {
-            delay(1000)
+    /**
+     * Waits for the restart [pid] to finish and the gateway to serve again. Where the dashboard runs inside the gateway, its routes are down for
+     * the whole restart (57-113 s live, migrate-129), so the wait outlasts the plugin's own verdict instead of calling a slow restart failed.
+     */
+    private suspend fun awaitRestart(pid: Int): RestartResult = withTimeoutOrNull(RESTART_WAIT_MS + 30_000) {
+        val start = clock()
+        while (clock() - start < RESTART_WAIT_MS) {
+            pause(1000)
             val status = try { client.nativeRequest("/api/plugins/beacon/admin/plugin/restart/status", params = mapOf("pid" to pid.toString())) }
             catch (error: CancellationException) { throw error }
-            catch (_: Exception) { return@repeat }
+            catch (_: Exception) { continue }
             if (status.optInt("pid") != pid || status.optBoolean("failed")) return@withTimeoutOrNull RestartResult.Failed
             if (status.opt("completed") == true && HermesPluginInstaller(client).gateway().running) return@withTimeoutOrNull RestartResult.Completed
         }
         RestartResult.Pending
     } ?: RestartResult.Pending
 
-    override suspend fun restart(last: RestartMemo, remember: (RestartMemo) -> Unit): RestartResult = try {
+    override suspend fun restart(last: RestartMemo, remember: (RestartMemo) -> Unit): RestartResult = restartWith(last, remember, force = false)
+
+    /** Update now: the same restart, past a scheduled job Hermes is running (the plugin's force). */
+    override suspend fun restartPastScheduledJob(last: RestartMemo, remember: (RestartMemo) -> Unit): RestartResult = restartWith(last, remember, force = true)
+
+    private suspend fun restartWith(last: RestartMemo, remember: (RestartMemo) -> Unit, force: Boolean): RestartResult = try {
         run {
             // A restart this phone already asked for is polled first: asking again while it runs would start a second one.
             if (last.inFlight(clock())) {
@@ -58,7 +67,7 @@ internal class HermesPluginUpdater(
                     else -> remember(RestartMemo())
                 }
             }
-            val response = try { client.nativeRequest("/api/plugins/beacon/admin/plugin/restart", "POST", JSONObject()) }
+            val response = try { client.nativeRequest("/api/plugins/beacon/admin/plugin/restart", "POST", JSONObject().apply { if (force) put("force", true) }) }
             // Hermes refuses a restart during an owner call with 409.
             catch (error: ApiFailure) { return@run if (error.status == 409) RestartResult.Call else RestartResult.Failed }
             val pid = response.optInt("restart_pid")
@@ -68,6 +77,8 @@ internal class HermesPluginUpdater(
                     // Hermes whatever it is doing, so Hermes' own forced restart (the one its dashboard's Restart uses) goes ahead instead.
                     "live_sessions" -> forcedRestart(remember)
                     "owner_call" -> RestartResult.Call
+                    // Hermes runs a scheduled job a restart would cut: wait for it, unless the owner forces it (Update now).
+                    "cron_running" -> RestartResult.CronRunning
                     // The same pid as the restart before: that one is not new, so wait on it instead of reporting a failure.
                     "stale" -> if (pid > 0 || last.pid > 0) pendingOn(pid.takeIf { it > 0 } ?: last.pid, last, remember) else RestartResult.Pending
                     else -> RestartResult.Failed
@@ -143,6 +154,8 @@ internal class HermesPluginUpdater(
         const val GATEWAY_RESTART = "/api/gateway/restart"
         const val DASHBOARD_RESTART = "/api/plugins/beacon/admin/dashboard/restart"
         const val DASHBOARD_STATUS = "/api/plugins/beacon/admin/dashboard/restart/status"
+        /** Past the plugin's 180 s GATEWAY_RESTART_WINDOW, after which it answers `failed` if the same gateway still serves. */
+        const val RESTART_WAIT_MS = 200_000L
         const val DASHBOARD_POLLS = 150
     }
 }

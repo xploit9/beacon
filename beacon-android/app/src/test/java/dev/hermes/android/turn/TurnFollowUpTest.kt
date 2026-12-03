@@ -18,12 +18,17 @@ import dev.hermes.android.liveAfterEvent
 import dev.hermes.android.releaseTerminalChat
 import dev.hermes.android.savedWaitLine
 import dev.hermes.android.statusAfterRestore
+import dev.hermes.android.ui.EmptyUiStrings
+import dev.hermes.android.ui.NativeLanguages
 import dev.hermes.android.ui.answeredOwnMessageIds
+import dev.hermes.android.ui.normalized
 import dev.hermes.android.ui.placeKeptReplies
+import dev.hermes.android.ui.translateUi
 import org.json.JSONArray
 import org.json.JSONObject
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotEquals
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import java.io.File
@@ -85,6 +90,56 @@ class TurnFollowUpTest {
             assertEquals("21001", shown[0].id)
             assertEquals("Half of the real answer the owner was reading", shown[1].text)
             assertEquals("21002", shown[2].id)
+        }
+    }
+
+    private val app = requireNotNull(listOf(".", "app", "beacon-android/app").map { File(it) }.firstOrNull {
+        File(it, "src/main/assets/native-locales.json").isFile
+    }) { "Run this check from the Beacon app, Android project or repository root." }
+
+    private fun catalog() = JSONObject(File(app, "src/main/assets/native-locales.json").readText(Charsets.UTF_8).removePrefix("\uFEFF"))
+
+    @Test fun hermesFailedTurnNoticesKeepTheirMeaningAndAreTranslatedInEveryCatalog() {
+        val catalog = catalog()
+        val partial = partialBoundary.string("content")
+        // Hermes' exact failed-turn bodies (agent/turn_failure_copy.py at 2bd378ed and upstream 863a9c6b).
+        val notices = listOf(
+            notProcessed.string("content"),
+            partial,
+            "An automated delivery was interrupted and was not run again. Some actions may already have run; verify their effects.",
+        )
+        assertEquals(NativeLanguages.keys, catalog.keys().asSequence().toSet())
+        for (notice in notices) {
+            assertEquals(notice, catalog.getJSONObject("en").getString(normalized(notice)))
+            for (language in catalog.keys()) {
+                val translated = catalog.getJSONObject(language).optString(normalized(notice))
+                assertTrue("$language has no translation for: $notice", translated.isNotBlank())
+                if (language != "en") assertNotEquals("$language still shows English for: $notice", notice, translated)
+            }
+        }
+        val englishPartial = translateUi(EmptyUiStrings, partial)
+        assertTrue(englishPartial.contains("Some actions may already have run; verify their effects before resending."))
+        val arabicPartial = translateUi(catalog.getJSONObject("ar"), partial)
+        assertTrue("Arabic keeps the warning: $arabicPartial",
+            arabicPartial.contains("قد تكون بعض الإجراءات") && arabicPartial.contains("تحقّق من آثارها قبل إعادة الإرسال"))
+        val chat = File(app, "src/main/java/dev/hermes/android/ui/ChatScreen.kt").readText()
+        assertTrue(chat.contains("if (message.displayKind == \"failed_turn\") uiText(message.text) else message.text"))
+    }
+
+    @Test fun everyFix15cLineIsTranslatedInEveryCatalog() {
+        val catalog = catalog()
+        val lines = listOf(
+            "This chat is not linked to your Hermes sign-in, so Beacon cannot start a call from it. Start a new chat in Beacon.",
+            "Didn't run.",
+            "Added {0}",
+        )
+        for (line in lines) {
+            assertEquals(line, catalog.getJSONObject("en").getString(normalized(line)))
+            for (language in catalog.keys()) {
+                val translated = catalog.getJSONObject(language).optString(normalized(line))
+                assertTrue("$language has no translation for: $line", translated.isNotBlank())
+                if (language != "en") assertNotEquals("$language still shows English for: $line", line, translated)
+            }
         }
     }
 

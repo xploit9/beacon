@@ -52,7 +52,7 @@ def transfer_available(profile,stored,principal):
     parts=parse_authenticated_subject(principal)
     if parts is None: return False
     native=sys.modules['beacon_native']
-    if not native.owns_row(parts[2],parts[0],profile,stored,authority.db.get_session(stored),principal): return False
+    if not native.owns_row(parts[2],parts[0],profile,stored,native.session_store().authority_db(authority).get_session(stored),principal): return False
     execution=native.execution_subject(parts[2],parts[0],principal)
     from gateway.config import Platform
     from gateway.session_contract import SessionRef
@@ -308,10 +308,8 @@ def owner_transfer_admission(mobile,job,row,require_claim=True):
 
 def native_receipt(job,remote_binding=None):
     """Read only the exact principal/profile/conversation/submission; no transcript-text matching."""
-    from tui_gateway import server
-    from hermes_state_runtime import find_session_admission,get_session_admission
     from gateway.session_results import admission_result
-    with server._profile_db({'profile':job['profile']}) as db:
+    with sys.modules['beacon_native'].profile_db({'profile':job['profile']}) as db:
         if db is None: raise RuntimeError('Native admission store unavailable')
         stored=db.get_session(job['stored'])
         mobile=sys.modules['beacon_mobile']
@@ -319,7 +317,8 @@ def native_receipt(job,remote_binding=None):
         if not native.owns_row(job['owner'],job['provider'],job['profile'],job['stored'],stored,job.get('principal') or None,db):
             raise LookupError('Native conversation not owned')
         durable=json.loads(job['remote_authorization']) if job.get('remote_authorization') else None
-        row=(get_session_admission(db,admission_id=job['admission']) if job['admission'] else
+        store=native.session_store()
+        row=(store.get_admission(db,job['admission']) if job['admission'] else
              native.find_admission(db,job['owner'],job['provider'],job['stored'],job['principal'],job['request']))
         if row is None: return None,None
         transferred=owner_transfer_admission(mobile,job,row) if job.get('transfer') else False
@@ -343,7 +342,9 @@ def native_receipt(job,remote_binding=None):
                     (row['admission_id'],json.dumps(proof),job['id'],job['owner'],job['provider'],job['profile'],
                      job['stored'],job['request'],job['principal'],row['admission_id']))
                 if updated.rowcount!=1: raise LookupError('Original job authorization changed')
-        saved=admission_result(db,row['admission_id']) if row['status']=='terminal' else None
+        # Hermes' repository result reader needs the handle itself.
+        handle=db.store if isinstance(db,store.StoreSessions) else db
+        saved=admission_result(handle,row['admission_id']) if row['status']=='terminal' else None
         return row,saved
 
 
@@ -516,9 +517,8 @@ def follow(mobile,native,owner,provider,principal,call,value,verify_canonical=No
 
 
 def post_receipt(native,job,status,receipt):
-    from tui_gateway import server
     verify_stored(native,job['owner'],job['provider'],job['profile'],job['stored'],job.get('principal') or None)
-    with server._profile_db({'profile':job['profile']},writer=True) as db:
+    with sys.modules['beacon_native'].profile_db({'profile':job['profile']},writer=True) as db:
         if db is None: raise RuntimeError('Native conversation store unavailable')
         target=db.resolve_resume_session_id(job['stored']) or job['stored']
         verify_stored(native,job['owner'],job['provider'],job['profile'],target,job.get('principal') or None)
@@ -578,9 +578,7 @@ def native_binding(mobile,job_id,session_id=None,for_guard=False):
     from gateway.session_operator import check_local_input,is_viewer_input
     from gateway.session_contract import SessionRef
     from hermes_constants import get_hermes_home
-    from hermes_state_runtime import find_session_admission
     from gateway.config import Platform
-    from tools.interrupt import is_interrupted
     with mobile.connect() as conn:
         row=conn.execute('SELECT * FROM jobs WHERE id=? AND transfer=1',(job_id,)).fetchone()
         if not row: raise ValueError('Native continuation unavailable')
@@ -599,16 +597,17 @@ def native_binding(mobile,job_id,session_id=None,for_guard=False):
     if Path(authority.profile_id).resolve()!=get_hermes_home().resolve(): raise ValueError('Native profile context changed')
     live=authority.sessions.get(job['stored'])
     if (live is None or live.source.platform!=Platform.LOCAL or session_id not in (None,job['stored']) or
-            not for_guard and (not executing_admission.get() or viewer_turn.get() is not live or is_interrupted())):
+            not for_guard and (not executing_admission.get() or viewer_turn.get() is not live
+                               or sys.modules['beacon_compat'].is_interrupted())):
         raise ValueError('Bound interactive native turn required')
     native=sys.modules['beacon_native']
-    admission=native.find_admission(authority.db,job['owner'],job['provider'],job['stored'],job['principal'],job['request'])
+    admission=native.find_admission(native.session_store().authority_db(authority),job['owner'],job['provider'],job['stored'],job['principal'],job['request'])
     if (not admission or admission['status']!='started' or admission['owner_epoch']!=authority.epoch
             or admission['payload'].get('text')!=transfer_prompt(job['id']) or not is_viewer_input(admission)):
         raise ValueError('Exact native continuation admission required')
-    stored=authority.db.get_session(job['stored'])
+    stored=native.session_store().authority_db(authority).get_session(job['stored'])
     if not stored or stored.get('source')=='cron': raise ValueError('Scheduled work cannot settle this request')
-    if not native.owns_row(job['owner'],job['provider'],job['profile'],job['stored'],stored,job['principal'],authority.db):
+    if not native.owns_row(job['owner'],job['provider'],job['profile'],job['stored'],stored,job['principal'],native.session_store().authority_db(authority)):
         raise ValueError('Original conversation principal changed')
     if (job.get('runtime')==job['stored'] or stored.get('user_id')!=job['provider']+':'+job['owner']
             or admission['principal_id']!=job['principal']) and not owner_transfer_admission(mobile,job,admission,False):
@@ -673,8 +672,7 @@ def continue_tool(mobile,native,args,session_id=None,**kwargs):
         choice=[];answered=threading.Event();prompt=proposal['id'];generation=admission['generation']
         def respond(kind,prompt_id,selected):
             if (kind!='approval' or prompt_id!=prompt or selected not in ('once','deny') or time.time()>=value['_expires']):
-                from hermes_state_runtime import RuntimeStoreError
-                raise RuntimeStoreError('not_found')
+                raise sys.modules['beacon_native'].session_store().refusal('not_found')
             if not answered.is_set(): choice.append(selected);answered.set()
         try:
             with live.event_stream.lock:

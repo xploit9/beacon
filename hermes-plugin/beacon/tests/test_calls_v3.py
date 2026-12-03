@@ -11,11 +11,12 @@ from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
+from store_fixtures import session_authority
 from fastapi import HTTPException
 
 from test_gateway_tools import Backend, Mobile, SCOPE
 from test_gateway_api import api, invoke_api  # noqa: F401 -- the gateway route fixture
-from test_mobile import harness, reserve  # noqa: F401 -- the plugin route fixture
+from test_mobile import harness, phone, reserve  # noqa: F401 -- the plugin route fixture
 from test_canonical_same_chat import canonical_call, subject as canonical_subject  # noqa: F401 -- Hermes' own authority
 
 FIXTURES = Path(__file__).parent / 'fixtures' / 'calls_v3'
@@ -62,7 +63,8 @@ def test_every_contract_fixture_is_valid_json_with_synthetic_ids_only():
     context = fixture('context_v3.json')
     assert context['tool_declarations_digest'] == hashlib.sha256(
         tools().encoded(context['tool_declarations']).encode()).hexdigest()[:16]
-    assert set(context['call_capabilities']) == {'tool_declarations', 'invoke_wait', 'call_updates', 'handover', 'call_diagnostics', 'tool_receipt_cause'}
+    assert set(context['call_capabilities']) == {'tool_declarations', 'invoke_wait', 'call_updates', 'handover', 'call_diagnostics',
+                                                 'tool_receipt_cause', 'network_diagnostics'}
     for item in context['tool_declarations']:
         assert tools().DECLARED_NAME.fullmatch(item['name']) and len(item['tool_id']) == 64
         assert tools().portable_schema(item['parameters']) == item['parameters'], 'fixture declarations are already portable'
@@ -711,6 +713,37 @@ def test_diagnostics_are_stored_once_within_limits(harness):
         'error_code': 'timeout', 'cause_class': 'socket_timeout'}])]}).status_code == 200
 
 
+def test_network_samples_are_stored_and_malformed_ones_refused(harness):
+    api, client, _, _, _ = harness
+    sample = {'stage': 'network_sample', 'elapsed_ms': 1200, 'vpn': True, 'vpn_validated': True, 'wifi': True, 'cellular': False, 'changes': 0}
+    row = diagnostics_row(event='7c1e2a5e-0b7d-4c3a-9e2f-1a2b3c4d5e70',
+                          stages=[{'stage': 'grant_sent', 'elapsed_ms': 25}, sample])
+    assert client.post(f'{BASE}/call-diagnostics', json={'diagnostics': [row]}).status_code == 200
+    with api.mobile.connect() as conn:
+        saved = json.loads(conn.execute('SELECT payload FROM call_diagnostics WHERE client_event_id=?',
+                                        (row['client_event_id'],)).fetchone()[0])
+    assert saved['stages'][1] == sample
+    for broken in ({**sample, 'vpn': 'yes'}, {**sample, 'changes': -1}, {k: v for k, v in sample.items() if k != 'wifi'},
+                   {**sample, 'stage': 'transport_open'}, {**sample, 'changes': True}):
+        refused = client.post(f'{BASE}/call-diagnostics', json={'diagnostics': [diagnostics_row(stages=[broken])]})
+        assert refused.status_code in (400, 413), broken
+
+
+def test_a_timeline_network_sample_is_taken_only_in_its_schema(harness):
+    _, client, _, _, _ = harness
+    call_id = reserve(client)
+    good = {'event_id': 'net-1', 'type': 'media_diagnostic', 'stage': 'network_sample', 'at_ms': 1, 'elapsed_ms': 0,
+            'vpn': False, 'vpn_validated': False, 'wifi': True, 'cellular': False, 'changes': 0}
+    assert client.post(f'{BASE}/calls/{call_id}/events', json={'events': [good]}).status_code == 200
+    for broken in ({**good, 'event_id': 'net-2', 'wifi': 1}, {**good, 'event_id': 'net-3', 'changes': -1},
+                   {k: v for k, v in good.items() if k != 'cellular'} | {'event_id': 'net-4'},
+                   {**good, 'event_id': 'net-5', 'stage': 'transport_open'},
+                   {k: v for k, v in good.items() if k != 'elapsed_ms'} | {'event_id': 'net-6'},
+                   {**good, 'event_id': 'net-7', 'count': 1}):
+        refused = client.post(f'{BASE}/calls/{call_id}/events', json={'events': [broken]})
+        assert refused.status_code in (400, 409, 413), (refused.status_code, refused.text, broken)
+
+
 def test_diagnostics_keep_the_newest_rows_per_owner(harness, monkeypatch):
     api, _, _, _, _ = harness
     monkeypatch.setattr(api.mobile, 'CALL_DIAGNOSTICS_PER_OWNER', 3)
@@ -847,16 +880,18 @@ def test_authority_cached(harness, monkeypatch):
     api, client, _, _, _ = harness
     call_id = reserve(client)
     api._call_authority.clear()
-    slow = []
+    checks = []
     original = api.reject_unowned_conversation
     def reject(*args, **kwargs):
-        slow.append('ownership'); time.sleep(0.3); return original(*args, **kwargs)
+        checks.append('ownership'); return original(*args, **kwargs)
     monkeypatch.setattr(api, 'reject_unowned_conversation', reject)
     request = SimpleNamespace(headers={}, query_params={}, state=SimpleNamespace(session=SimpleNamespace(user_id='owner', provider='basic')),
                               app=SimpleNamespace(state=SimpleNamespace(auth_required=True)), method='GET')
-    started = time.perf_counter(); asyncio.run(api.call(request, call_id)); first = time.perf_counter() - started
-    started = time.perf_counter(); asyncio.run(api.call(request, call_id)); second = time.perf_counter() - started
-    assert first >= 0.3 and second <= 0.05 and slow == ['ownership']
+    asyncio.run(api.call(request, call_id))
+    assert checks == ['ownership'], 'the first request checks ownership with Hermes'
+    asyncio.run(api.call(request, call_id))
+    # Counted, not timed: a 50 ms bound on the second request failed under host load on trees with and without the cache change.
+    assert checks == ['ownership'], 'the second request reuses the first one\'s authority'
 
 
 def test_every_request_still_checks_the_call_is_the_owners(harness, monkeypatch):
@@ -1002,24 +1037,24 @@ def test_handover_provenance_runs_through_hermes_own_admission(canonical_call, m
     (discover, the token exchange) and the WebSocket transport around Hermes' connection."""
     import base64
     from contextlib import contextmanager
-    from hermes_state import SessionDB
-    from hermes_state_runtime import begin_runtime_epoch, claim_session_input, settle_session_input
+    from store_fixtures import native_handle, open_db
+    from store_fixtures import begin_runtime_epoch, claim_session_input, settle_session_input
     from gateway.config import Platform
     from gateway.platforms.base import get_image_cache_dir
     from gateway.session import SessionSource
-    from gateway.session_authority import SessionAuthority, LiveSession
+    from gateway.session_authority import LiveSession
     from gateway.session_contract import SessionRef
     from gateway.session_controls import AuthorityConnection
     api, client, _, sessions, _, _, server = canonical_call
     transport = sys.modules['beacon_canonical_transport']
-    db = SessionDB(tmp_path / 'native.sqlite')
+    db = open_db(tmp_path / 'state.db')
     try:
         db.create_session('same-chat', 'local', user_id=canonical_subject())
         epoch = begin_runtime_epoch(db, instance_id='synthetic-instance')
         runner = SimpleNamespace(config=SimpleNamespace(multiplex_profiles=False), _draining=False,
                                  _voice_key_for_source=lambda source: 'synthetic-route',
                                  session_runtime_descriptor={'state': 'ready', 'instance_id': 'synthetic-instance', 'authority_epoch': epoch})
-        authority = SessionAuthority(runner, profile_id=str(tmp_path), instance_id='synthetic-instance', db=db, epoch=epoch)
+        authority = session_authority(runner, profile_id=str(tmp_path), instance_id='synthetic-instance', db=db, epoch=epoch)
         runner.session_authority = authority
         live = LiveSession(SessionSource(platform=Platform.LOCAL, chat_id='same-chat', user_id=canonical_subject(), chat_type='dm'),
                            'synthetic-route')
@@ -1030,7 +1065,7 @@ def test_handover_provenance_runs_through_hermes_own_admission(canonical_call, m
         monkeypatch.setitem(sys.modules, 'gateway.run_api', SimpleNamespace(_ACTIVE_RUNNER=runner))
         monkeypatch.setattr(server, '_profile_home', lambda profile: tmp_path)
         @contextmanager
-        def profile_db(params, **kwargs): yield db
+        def profile_db(params, **kwargs): yield native_handle(db)
         monkeypatch.setattr(server, '_profile_db', profile_db)
         monkeypatch.setattr(api, 'activate', lambda *args: None)
         gateway_side = SimpleNamespace(app=SimpleNamespace(state=SimpleNamespace(gateway_runner=runner, session_authority=authority)),
@@ -1093,7 +1128,7 @@ async def _connected(socket):
 
 
 def db_admission(db, admission_id):
-    from hermes_state_runtime import get_session_admission
+    from store_fixtures import get_session_admission
     return get_session_admission(db, admission_id=admission_id)
 
 

@@ -39,6 +39,7 @@ import dev.hermes.android.data.AuthContext
 import dev.hermes.android.data.BeaconClient
 import dev.hermes.android.push.receivePush
 import dev.hermes.android.ui.*
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -278,6 +279,352 @@ class ReattachRunDeviceTest {
         assertEquals("Following the turn again never sends the prompt again", 1, promptSubmits(fixture))
     }
 
+    /**
+     * REVIEW-DELTA8-129 S4: the head start forgives one refused resume, as above. A Hermes that refuses every resume (the sign-in is no longer allowed) is
+     * not a refusal a later look gets past: the return says so, instead of leaving the turn on screen with nothing following it.
+     */
+    @Test fun aWarmReturnWhoseEveryResumeIsRefusedSaysSo() = withFixture { fixture ->
+        fixture.persistTerminalMessages = true
+        val vm = newViewModel(ViewModelStore(), fixture, fixture.client, "chat-a")
+        val subscriptions = fixture.streamSubscriptions.get()
+        compose.runOnIdle { shown.value = vm; vm.composer(TextFieldValue("Keep going while I check something.")); vm.send() }
+        await(vm, fixture, "Prompt not delivered") { promptSubmits(fixture) == 1 && vm.chat.value.streamId == runtime }
+        await(vm, fixture, "Reply not followed") { fixture.streamSubscriptions.get() > subscriptions }
+        fixture.nativeTurnStatus = "working"
+        fixture.emitNativeEvent("message.delta", json("text" to "The ferry left"))
+        await(vm, fixture, "Words not shown") { vm.chat.value.liveText.contains("The ferry left") }
+        // Root (msg_3f56e5ec2c84): saying the refusal never drops unsent words. A message waits behind the turn, and more words are typed.
+        val chat = fixture.scope.session("chat-a")
+        @Suppress("UNCHECKED_CAST") fun pending() = BeaconViewModel::class.java.getDeclaredField("pending").apply { isAccessible = true }.get(vm) as Map<String, *>
+        await(vm, fixture, "Send not settled") { !pending().containsKey(chat.key) && vm.chat.value.uncertain.isBlank() }
+        compose.runOnIdle { vm.composer(TextFieldValue("Waiting behind the turn")); vm.queue() }
+        await(vm, fixture, "Not queued") { vm.chat.value.queued.any { it.text == "Waiting behind the turn" } }
+        compose.runOnIdle { vm.composer(TextFieldValue("Typed before leaving")) }
+        compose.runOnIdle { vm.foreground(false) }
+        compose.waitForIdle()
+        fixture.resumeFailureCode = 403
+        fixture.failingResumes.set(1_000)
+        compose.runOnIdle { vm.foreground(true) }
+        // The second refusal can come from a later look than the return's own, so this waits longer than one look.
+        val said = try { runCatching { compose.waitUntil(45_000) { vm.ui.value.error.isNotBlank() } }.isSuccess } finally { fixture.failingResumes.set(0) }
+        assertTrue("A resume Hermes keeps refusing was never said: stream=${vm.chat.value.streamId} status=${vm.chat.value.status} " +
+            "requests=${fixture.requests.takeLast(10).map { it.string("method") + " " + it.string("path") }}", said)
+        compose.waitForIdle()
+        assertTrue("The waiting message stays: ${vm.chat.value.queued.map { it.text }}", vm.chat.value.queued.any { it.text == "Waiting behind the turn" })
+        assertEquals("The typed words stay", "Typed before leaving", vm.composer.value.text)
+        runBlocking { vm.checkpointNow() }
+        val saved = runBlocking { app.cache.read(chat, "draft") }?.let(Draft::decode)
+        assertTrue("The saved draft keeps the waiting message: ${saved?.queued?.map { it.text }}", saved?.queued?.any { it.text == "Waiting behind the turn" } == true)
+        assertEquals("Saying so never sends the prompt again", 1, promptSubmits(fixture))
+    }
+
+    /** REVIEW-DELTA8-129 S4: the end's read of the saved chat refused for good (a 403 that is not the plugin's) is said, not taken for a head start. */
+    @Test fun aTurnWhoseEndReadIsRefusedSaysSo() = withFixture { fixture ->
+        fixture.persistTerminalMessages = true
+        val vm = newViewModel(ViewModelStore(), fixture, fixture.client, "chat-a")
+        val subscriptions = fixture.streamSubscriptions.get()
+        compose.runOnIdle { shown.value = vm; vm.composer(TextFieldValue("Finish this one here.")); vm.send() }
+        await(vm, fixture, "Prompt not delivered") { promptSubmits(fixture) == 1 && vm.chat.value.streamId == runtime }
+        await(vm, fixture, "Reply not followed") { fixture.streamSubscriptions.get() > subscriptions }
+        fixture.nativeTurnStatus = "working"
+        fixture.emitNativeEvent("message.delta", json("text" to "Almost there"))
+        await(vm, fixture, "Words not shown") { vm.chat.value.liveText.contains("Almost there") }
+        fixture.historyRefusalCode = 403
+        try {
+            fixture.nativeTurnStatus = "idle"
+            fixture.emitNativeEvent("message.complete", json("text" to reply))
+            await(vm, fixture, "The refused read of the saved chat was never said") { vm.ui.value.error.isNotBlank() }
+        } finally { fixture.historyRefusalCode = null }
+    }
+
+    @Test fun aSuccessfulSubscriptionDoesNotForgiveAnotherBindInTheSameTurn() = withFixture { fixture ->
+        val vm = newViewModel(ViewModelStore(), fixture, fixture.client, "chat-a")
+        seedRefusedBind(vm, fixture)
+        val subscriptions = fixture.streamSubscriptions.get()
+        attachWithoutAskingFirst(vm, fixture)
+        await(vm, fixture, "The same turn did not subscribe") { fixture.streamSubscriptions.get() > subscriptions }
+        fixture.emitNativeEvent("message.delta", json("text" to "A successful subscription"))
+        await(vm, fixture, "The subscription did not deliver words") { vm.chat.value.liveText.contains("A successful subscription") }
+        compose.runOnIdle { requireNotNull(streamJob(vm, fixture)).cancel() }
+        await(vm, fixture, "The dropped stream stayed attached") { streamJob(vm, fixture) == null }
+
+        refuseOneBind(vm, fixture)
+        assertTrue("The next refused bind on the same turn must be said", vm.ui.value.error.isNotBlank())
+    }
+
+    @Test fun aNewTurnUsingTheSameRuntimeGetsItsOwnSingleHeadStart() = withFixture { fixture ->
+        fixture.persistTerminalMessages = true
+        val vm = newViewModel(ViewModelStore(), fixture, fixture.client, "chat-a")
+        seedRefusedBind(vm, fixture)
+        val subscriptions = fixture.streamSubscriptions.get()
+        attachWithoutAskingFirst(vm, fixture)
+        await(vm, fixture, "The first turn did not subscribe") { fixture.streamSubscriptions.get() > subscriptions }
+        finishTheTurn(vm, fixture)
+        await(vm, fixture, "The first turn still owned its subscription") { streamJob(vm, fixture) == null }
+        val nextSubscription = fixture.streamSubscriptions.get()
+        compose.runOnIdle { vm.composer(TextFieldValue("Start the next turn")); vm.send() }
+        await(vm, fixture, "A new send did not re-use the runtime") {
+            promptSubmits(fixture) == 1 && vm.chat.value.streamId == runtime && fixture.streamSubscriptions.get() > nextSubscription
+        }
+        compose.runOnIdle { requireNotNull(streamJob(vm, fixture)).cancel() }
+        await(vm, fixture, "The next turn's stream stayed attached") { streamJob(vm, fixture) == null }
+        refuseOneBind(vm, fixture)
+        assertEquals("The next turn gets one head start", "", vm.ui.value.error)
+        refuseOneBind(vm, fixture)
+        assertTrue("The next turn gets only one head start", vm.ui.value.error.isNotBlank())
+    }
+
+    /**
+     * REVIEW-DELTA10-129 SHOULD 5: a lost stream exits with no terminal event, so its spent head start must not pass to the waiting
+     * successor Hermes starts on the same runtime when the owner lets the lost reply go. The successor forgives its own first transient
+     * refusal once and reports the next one.
+     */
+    @Test fun aWaitingSuccessorAfterALostStreamGetsItsOwnSingleHeadStart() = withFixture { fixture ->
+        fixture.canonicalAuthority = true
+        fixture.persistTerminalMessages = true
+        // Canonical resume binds the stored conversation id, so the runtime is the chat itself.
+        val canonicalRuntime = "chat-a"
+        val vm = newViewModel(ViewModelStore(), fixture, fixture.client, "chat-a")
+        compose.runOnIdle { shown.value = vm }
+        val subscriptions = fixture.streamSubscriptions.get()
+        compose.runOnIdle { vm.composer(TextFieldValue("A turn whose stream will be lost.")); vm.send() }
+        await(vm, fixture, "Prompt not delivered") { promptSubmits(fixture) == 1 && vm.chat.value.streamId == canonicalRuntime }
+        await(vm, fixture, "Reply not followed") { fixture.streamSubscriptions.get() > subscriptions }
+        val scope = fixture.scope.session("chat-a")
+        val predecessor = vm.chat.value.raw.string("_display_admission_id")
+        val predecessorGeneration = fixture.executingGeneration
+        await(vm, fixture, "The lost execution's start stamp was never read") {
+            stampedTurn(vm, scope) == (predecessor to predecessorGeneration.toLong())
+        }
+        val predecessorSubmission = vm.chat.value.raw.string("_display_submission_id")
+        val refusalKey = "${scope.key}:$canonicalRuntime"
+        // The turn spends its one head start on a real refused bind, then its stream is gone with no end event.
+        fixture.resumeFailureCode = 403
+        fixture.failingResumes.set(1)
+        attachWithoutAskingFirst(vm, fixture, canonicalRuntime)
+        await(vm, fixture, "The refused bind did not finish") { fixture.failingResumes.get() == 0 && streamJob(vm, fixture) == null }
+        assertEquals("The lost turn's first refusal was forgiven", "", vm.ui.value.error)
+        assertTrue("The lost turn spent its own allowance", refusalSpent(vm, refusalKey, predecessorSubmission))
+        // Hermes holds a lost reply and the successor queued behind it; the turn is closed by the owner's Send, not by an end event.
+        val profileId = NativeExperienceFixture::class.java.getDeclaredMethod("canonicalProfileId", String::class.java).apply { isAccessible = true }
+            .invoke(fixture, fixture.scope.profile) as String
+        fixture.canonicalAdmissions["next-a"] = json("admission_id" to "next-a", "ref" to json("profile_id" to profileId, "session_id" to "chat-a"),
+            "sequence" to 2, "status" to "queued", "outcome" to JSONObject.NULL, "authority_epoch" to 1, "execution_generation" to JSONObject.NULL)
+        fixture.lostPending = JSONArray()
+            .put(json("admission_id" to "lost-a", "status" to "unknown", "outcome" to JSONObject.NULL, "execution_generation" to 7,
+                "sequence" to 1, "authority_epoch" to 1, "input_id" to "lost-a", "text" to "Synthetic cut request"))
+            .put(json("admission_id" to "next-a", "status" to "queued", "outcome" to JSONObject.NULL, "execution_generation" to JSONObject.NULL,
+                "sequence" to 2, "authority_epoch" to 1, "input_id" to "next-a", "text" to "The waiting successor"))
+        fixture.lostChats = mapOf("chat-a" to 1)
+        fixture.executingGeneration = predecessorGeneration + 1
+        // A successor re-subscribes to a runtime the fixture already gave a stream, so count every subscription (not only a first one).
+        val successorSubscriptions = fixture.eventSubscriptions.get()
+        compose.runOnIdle { vm.sendAfterLostReply() }
+        await(vm, fixture, "The lost reply was not let go") { fixture.resolvedLost.toList() == listOf("lost-a") }
+        await(vm, fixture, "The waiting successor was not followed") {
+            vm.chat.value.streamId == canonicalRuntime && fixture.eventSubscriptions.get() > successorSubscriptions &&
+                stampedTurn(vm, scope) == ("next-a" to fixture.executingGeneration.toLong()) &&
+                !refusalSpent(vm, refusalKey, predecessorSubmission)
+        }
+        compose.runOnIdle { requireNotNull(streamJob(vm, fixture)).cancel() }
+        await(vm, fixture, "The successor's stream stayed attached") { streamJob(vm, fixture) == null }
+        refuseOneBind(vm, fixture, canonicalRuntime)
+        assertEquals("The successor forgives its own first transient refusal", "", vm.ui.value.error)
+        compose.runOnIdle {
+            val chat = flow<ChatState>(vm, "_chat")
+            chat.value = chat.value.copy(raw = chat.value.raw.copy()
+                .put("_display_submission_id", "next-submission").put("_display_admission_id", "next-a"))
+        }
+        refuseOneBind(vm, fixture, canonicalRuntime)
+        assertTrue("The successor forgives it only once, even after the display catches up", vm.ui.value.error.isNotBlank())
+    }
+
+    /**
+     * REVIEW-DELTA11-129 SHOULD 4: a lost-turn look can answer after the successor attached and spent its own refusal allowance.
+     * The delayed observation must not clear that successor's spent marker and hand it a second allowance.
+     */
+    @Test fun aDelayedLostTurnObservationCannotReplenishTheSuccessorsSpentHeadStart() = waitingLookKeepsSpentHeadStart(successor = true)
+
+    @Test fun aWaitingLookDoesNotReplenishTheSameExecutionsSpentHeadStart() = waitingLookKeepsSpentHeadStart(successor = false)
+
+    private fun waitingLookKeepsSpentHeadStart(successor: Boolean) = withFixture { fixture ->
+        fixture.canonicalAuthority = true
+        fixture.persistTerminalMessages = true
+        val canonicalRuntime = "chat-a"
+        val vm = newViewModel(ViewModelStore(), fixture, fixture.client, "chat-a")
+        compose.runOnIdle { shown.value = vm }
+        val subscriptions = fixture.streamSubscriptions.get()
+        compose.runOnIdle { vm.composer(TextFieldValue("A turn whose stream will be lost.")); vm.send() }
+        await(vm, fixture, "Prompt not delivered") { promptSubmits(fixture) == 1 && vm.chat.value.streamId == canonicalRuntime }
+        await(vm, fixture, "Reply not followed") { fixture.streamSubscriptions.get() > subscriptions }
+        fixture.resumeFailureCode = 403
+        fixture.failingResumes.set(1)
+        attachWithoutAskingFirst(vm, fixture, canonicalRuntime)
+        await(vm, fixture, "The refused bind did not finish") { fixture.failingResumes.get() == 0 && streamJob(vm, fixture) == null }
+        assertEquals("The lost turn spends its one head start", "", vm.ui.value.error)
+        assertTrue("This turn has its own execution identity", vm.chat.value.raw.string("_display_submission_id").isNotBlank())
+        val lostAdmission = vm.chat.value.raw.string("_display_admission_id")
+        val generation = fixture.executingGeneration.toLong()
+        val scope = fixture.scope.session("chat-a")
+        await(vm, fixture, "The predecessor's canonical start was never read") {
+            stampedTurn(vm, scope) == (lostAdmission to generation)
+        }
+        val lostExecution = vm.chat.value.raw.string("_display_submission_id")
+        assertTrue("The lost turn's marker names it", refusalSpent(vm, "${fixture.scope.session("chat-a").key}:$canonicalRuntime", lostExecution))
+        fixture.nativeTurnStatus = if (successor) "working" else "waiting"
+        if (!successor) fixture.canonicalOpenPrompts += json("prompt_id" to "held-approval", "kind" to "approval")
+        // A lost-turn look that started while the lost execution was still displayed has now answered. Before its answer is applied,
+        // the successor attaches and spends its own allowance: the look must clear only the lost execution's marker.
+        val recover = BeaconViewModel::class.java.getDeclaredMethod("recoverLostTurn", Scope::class.java, java.lang.Boolean.TYPE, java.lang.Boolean.TYPE, java.lang.Boolean.TYPE).apply { isAccessible = true }
+        val entered = CompletableDeferred<Unit>()
+        val release = CompletableDeferred<Unit>()
+        vm.afterLostTurnAnswerForTest = { entered.complete(Unit); release.await() }
+        try {
+            compose.runOnIdle { recover.invoke(vm, fixture.scope.session("chat-a"), false, true, true) }
+            runBlocking { withTimeout(15_000) { entered.await() } }
+            // The successor lands before the answered look is applied, and spends its own single allowance.
+            if (successor) {
+                compose.runOnIdle {
+                    val state = flow<ChatState>(vm, "_chat")
+                    state.value = state.value.copy(raw = state.value.raw.copy()
+                        .put("_display_submission_id", "successor-submission").put("_display_admission_id", "next-a"))
+                    deliverStartStamp(vm, scope, canonicalRuntime, "next-a", generation + 1)
+                }
+                spendOneBind(vm, fixture, canonicalRuntime, "successor-submission")
+                assertEquals("The successor forgives its own first refusal", "", vm.ui.value.error)
+            }
+        } finally {
+            vm.afterLostTurnAnswerForTest = null
+            compose.runOnIdle { release.complete(Unit) }
+        }
+        @Suppress("UNCHECKED_CAST") val recoveries = BeaconViewModel::class.java.getDeclaredField("lostTurnRecoveries").apply { isAccessible = true }
+            .get(vm) as Map<String, Job>
+        await(vm, fixture, "The delayed observation did not settle") {
+            recoveries[fixture.scope.session("chat-a").key]?.isActive != true
+        }
+        val execution = if (successor) "successor-submission" else lostExecution
+        assertTrue("A working or waiting look cannot replenish a spent allowance",
+            refusalSpent(vm, "${fixture.scope.session("chat-a").key}:$canonicalRuntime", execution))
+        if (successor) {
+            refuseOneBind(vm, fixture, canonicalRuntime)
+            assertTrue("The next refused bind is reported", vm.ui.value.error.isNotBlank())
+        }
+    }
+
+    @Test fun aDisplayOnlySuccessorCannotRefreshTheWatchAllowance() = watchRefusalOnSuccessor(stamped = false)
+
+    @Test fun aStampedSuccessorCanSpendItsOwnWatchAllowance() = watchRefusalOnSuccessor(stamped = true)
+
+    private fun watchRefusalOnSuccessor(stamped: Boolean) = withFixture { fixture ->
+        val vm = newViewModel(ViewModelStore(), fixture, fixture.client, "chat-a")
+        compose.runOnIdle {
+            val chat = flow<ChatState>(vm, "_chat")
+            chat.value = chat.value.copy(raw = chat.value.raw.copy().put("_display_submission_id", "watch-predecessor")
+                .put("_display_admission_id", "watch-prior-admission"))
+            if (stamped) deliverStartStamp(vm, fixture.scope.session("chat-a"), runtime, "watch-prior-admission", 1)
+        }
+        seedRefusedBind(vm, fixture)
+        val scope = fixture.scope.session("chat-a")
+        val watch = BeaconViewModel::class.java.getDeclaredMethod("watchSession", BeaconClient::class.java, Scope::class.java).apply { isAccessible = true }
+        compose.runOnIdle {
+            val chat = flow<ChatState>(vm, "_chat")
+            chat.value = chat.value.copy(raw = chat.value.raw.copy().put("_display_submission_id", "watch-successor").put("_display_admission_id", "watch-admission"))
+            if (stamped) deliverStartStamp(vm, scope, runtime, "watch-admission", 2)
+            field(vm, "streamWatchMs", 150L)
+            fixture.failingResumes.set(1)
+            watch.invoke(vm, fixture.client.detached().also(clients::add), scope)
+        }
+        await(vm, fixture, "The watch did not finish the first refusal") {
+            fixture.failingResumes.get() == 0 && (!watchRuns(vm) || refusalSpent(vm, "${scope.key}:$runtime", "watch-successor"))
+        }
+        if (stamped) {
+            assertEquals("The stamped successor forgives its own first refusal", "", vm.ui.value.error)
+            assertTrue(refusalSpent(vm, "${scope.key}:$runtime", "watch-successor"))
+        } else {
+            assertTrue("Changing only the display must surface the refusal", vm.ui.value.error.isNotBlank())
+            assertTrue(refusalSpent(vm, "${scope.key}:$runtime", "watch-predecessor"))
+        }
+    }
+
+    private fun deliverStartStamp(vm: BeaconViewModel, scope: Scope, stream: String, admission: String, generation: Long) {
+        val event = dev.hermes.android.core.SseEvent(type = "server_turn_started", data = json(
+            "turn_admission_id" to admission, "turn_generation" to generation, "stream_id" to stream,
+        ).toString())
+        BeaconViewModel::class.java.getDeclaredMethod("noteTurnStamp", Scope::class.java, String::class.java, event::class.java)
+            .apply { isAccessible = true }.invoke(vm, scope, stream, event)
+    }
+
+    @Test fun theWatchUsesTheStreamItLookedAtWhenThatLookIsRefused() = withFixture { fixture ->
+        val vm = newViewModel(ViewModelStore(), fixture, fixture.client, "chat-a")
+        seedRefusedBind(vm, fixture)
+        val scope = fixture.scope.session("chat-a")
+        val watch = BeaconViewModel::class.java.getDeclaredMethod("watchSession", BeaconClient::class.java, scope::class.java).apply { isAccessible = true }
+        fixture.holdResumeRefusals = true
+        fixture.failingResumes.set(1)
+        try {
+            compose.runOnIdle {
+                field(vm, "streamWatchMs", 150L)
+                watch.invoke(vm, fixture.client.detached().also(clients::add), scope)
+            }
+            await(vm, fixture, "The watch never sent its look") { fixture.heldRefusalCount() == 1 }
+            compose.runOnIdle {
+                val chat = flow<ChatState>(vm, "_chat")
+                assertEquals("The suspended look started for this stream", runtime, chat.value.streamId)
+                chat.value = chat.value.copy(streamId = "")
+            }
+            fixture.releaseHeldRefusals()
+            await(vm, fixture, "The watch did not settle its refused look") { !watchRuns(vm) }
+            assertTrue("Changing the visible stream cannot hide the refusal of the stream that was checked", vm.ui.value.error.isNotBlank())
+        } finally {
+            fixture.holdResumeRefusals = false
+            fixture.releaseHeldRefusals()
+        }
+    }
+
+    private fun streamJob(vm: BeaconViewModel, fixture: NativeExperienceFixture): Job? =
+        (BeaconViewModel::class.java.getDeclaredField("streams").apply { isAccessible = true }.get(vm) as Map<*, *>)[fixture.scope.session("chat-a").key] as? Job
+
+    private fun refusalMarks(vm: BeaconViewModel): Any? =
+        BeaconViewModel::class.java.getDeclaredField("forgivenBindRefusals").apply { isAccessible = true }.get(vm)
+
+    private fun stampedTurn(vm: BeaconViewModel, scope: Scope): Any? =
+        (BeaconViewModel::class.java.getDeclaredField("turnStamps").apply { isAccessible = true }.get(vm) as Map<*, *>)[scope.key]
+
+    private fun refusalSpent(vm: BeaconViewModel, stream: String, execution: String): Boolean = when (val marks = refusalMarks(vm)) {
+        is Map<*, *> -> marks[stream] == execution
+        is Set<*> -> stream in marks
+        else -> false
+    }
+
+    private fun seedRefusedBind(vm: BeaconViewModel, fixture: NativeExperienceFixture) {
+        fixture.holdUnseenTurn("chat-a")
+        fixture.nativeTurnStatus = "working"
+        fixture.resumeFailureCode = 403
+        compose.runOnIdle {
+            val chat = flow<ChatState>(vm, "_chat")
+            chat.value = chat.value.copy(streamId = runtime)
+        }
+        refuseOneBind(vm, fixture)
+        assertEquals("The first evidenced bind refusal is forgiven", "", vm.ui.value.error)
+    }
+
+    private fun refuseOneBind(vm: BeaconViewModel, fixture: NativeExperienceFixture, stream: String = runtime) {
+        fixture.failingResumes.set(1)
+        attachWithoutAskingFirst(vm, fixture, stream)
+        await(vm, fixture, "The refused bind did not finish") {
+            fixture.failingResumes.get() == 0 && streamJob(vm, fixture) == null
+        }
+    }
+
+    /** Spends [execution]'s one forgiven refusal. A stream left running is replaced by the recovery this test is racing. */
+    private fun spendOneBind(vm: BeaconViewModel, fixture: NativeExperienceFixture, stream: String, execution: String) {
+        fixture.failingResumes.set(1)
+        attachWithoutAskingFirst(vm, fixture, stream)
+        await(vm, fixture, "The refused bind did not settle") {
+            fixture.failingResumes.get() == 0 && refusalSpent(vm, "${fixture.scope.session("chat-a").key}:$stream", execution)
+        }
+    }
+
     @Test fun aReplyStillRunningWhenBeaconWasKilledComesBackWithItsStatusAndStop() = withFixture { fixture ->
         sendThenDie(fixture)
         fixture.nativeTurnStatus = "working"
@@ -464,11 +811,11 @@ class ReattachRunDeviceTest {
      * The attach with no question to Hermes before it: how a watcher, a history read or a send reaches it (the cold-run path asks first and passes its answer on, so an idle or unreadable
      * answer never gets as far as the attach).
      */
-    private fun attachWithoutAskingFirst(vm: BeaconViewModel, fixture: NativeExperienceFixture) {
+    private fun attachWithoutAskingFirst(vm: BeaconViewModel, fixture: NativeExperienceFixture, stream: String = runtime) {
         val scope = fixture.scope.session("chat-a")
         val silence = BeaconViewModel::class.java.getDeclaredField("streamSilenceMs").apply { isAccessible = true }.getLong(vm)
         val attach = BeaconViewModel::class.java.getDeclaredMethod("attachStream", BeaconClient::class.java, scope::class.java, String::class.java, java.lang.Boolean.TYPE, java.lang.Long.TYPE).apply { isAccessible = true }
-        compose.runOnIdle { check(attach.invoke(vm, checkNotNull(vm.client).detached(), scope, runtime, false, silence) as Boolean) { "The attach did not start" } }
+        compose.runOnIdle { check(attach.invoke(vm, checkNotNull(vm.client).detached(), scope, stream, false, silence) as Boolean) { "The attach did not start" } }
     }
     /** The chat shows Working for [runtime] first, so a follow-up queued now has a reply to wait for and is not sent at once. */
     private fun queuedFollowUp(vm: BeaconViewModel, fixture: NativeExperienceFixture): String {

@@ -86,6 +86,7 @@ import dev.hermes.android.assist.AssistLaunchEffect
 import dev.hermes.android.assist.ContentDirection
 import dev.hermes.android.assist.EXTRA_ASSIST_TOKEN
 import dev.hermes.android.assist.assistFresh
+import dev.hermes.android.data.APP_CONNECTION_ERROR
 import dev.hermes.android.data.BeaconOffLines
 import dev.hermes.android.data.NativeAuth
 import dev.hermes.android.data.PROFILE_PLUGIN_OFF_ERROR
@@ -115,7 +116,8 @@ class BeaconActivity : ComponentActivity() {
     private var vm: BeaconViewModel? = null
     private var returnAfterCall = false
     private var finishWhenFocused = false
-    private var initialPush by mutableStateOf<Triple<String, String, String>?>(null)
+    private data class PushTarget(val source: String, val event: String, val action: String, val requestId: String?)
+    private var initialPush by mutableStateOf<PushTarget?>(null)
     private var updateToken by mutableStateOf<String?>(null)
     private var pendingConnectionLink by mutableStateOf<String?>(null)
     private var externalConnectionLinkOrigin by mutableStateOf<String?>(null)
@@ -188,7 +190,11 @@ class BeaconActivity : ComponentActivity() {
                     val id=pendingReturn;pendingReturn="";model.openCurrentCall(id)
                 }
             }
-            LaunchedEffect(model, initialPush) { initialPush?.let { push -> initialPush = null; if (push.third in setOf("answer","callback")) callFromNotification(push.first, push.second, push.third) else model.handlePush(push.first, push.second) } }
+            LaunchedEffect(model, initialPush) { initialPush?.let { push ->
+                initialPush = null
+                if (push.action in setOf("answer","callback")) callFromNotification(push.source, push.event, push.action)
+                else model.handlePush(push.source, push.event, pinnedRequestId = push.requestId)
+            } }
             AssistLaunchEffect(model, assistAt) { assistAt = null }
             val dark = when (preferences.theme) { "dark" -> true; "light" -> false; else -> isSystemInDarkTheme() }
             LaunchedEffect(dark) {
@@ -307,7 +313,9 @@ class BeaconActivity : ComponentActivity() {
             if (temporary && answer) returnAfterCall = true
             val callbackInvite = (application as BeaconApplication).push.deadlineInvitation(source,event)
             val callback = dev.hermes.android.voice.isMissedCallbackAction(intent?.action, callbackInvite)
-            initialPush = Triple(source, event, if (answer) "answer" else if(callback) "callback" else "")
+            initialPush = PushTarget(source, event, if (answer) "answer" else if(callback) "callback" else "",
+                intent?.getStringExtra("push_request_id")?.takeIf(String::isNotBlank))
+            intent?.removeExtra("push_request_id")
             intent?.removeExtra("push_source"); intent?.removeExtra("push_event"); intent?.removeExtra("source_ref"); intent?.removeExtra("event_id")
         }
     }
@@ -321,9 +329,12 @@ internal fun NativeFeedbackEffect(
     actionLabel: String? = null,
     onAction: () -> Unit = {},
     short: Boolean = false,
+    clearError: (() -> Unit)? = null,
     clearMessage: () -> Unit,
 ) {
     val message = rememberUpdatedState(if (setupWizard) "" else error.ifBlank { notice })
+    val errorShown = rememberUpdatedState(!setupWizard && error.isNotBlank())
+    val clearOnlyError = rememberUpdatedState(clearError)
     val brief = rememberUpdatedState(short)
     val wizardOpen = rememberUpdatedState(setupWizard)
     val clear = rememberUpdatedState(clearMessage)
@@ -339,8 +350,11 @@ internal fun NativeFeedbackEffect(
             }
             if (inWizard) wasWizardOpen = true
             if (text.isNotBlank()) {
+                // Root msg_22c3d6485bbc: an error shown over a line clears only itself, so the line (such as "The chat changed") still shows after it.
+                val errorOnly = errorShown.value
                 val result = snackbar.showSnackbar(text, actionLabel = button, withDismissAction = true, duration = if (brief.value) SnackbarDuration.Short else SnackbarDuration.Long)
-                if (result == SnackbarResult.ActionPerformed) action.value() else clear.value()
+                val onlyError = clearOnlyError.value
+                if (result == SnackbarResult.ActionPerformed) action.value() else if (errorOnly && onlyError != null) onlyError() else clear.value()
             }
         }
     }
@@ -414,7 +428,7 @@ internal fun incomingReasonFromHistory(history: org.json.JSONObject, event: Stri
             }
         }
     }
-    Box(Modifier.fillMaxSize().navigationBarsPadding(), contentAlignment = androidx.compose.ui.Alignment.BottomCenter) { SnackbarHost(snackbar, Modifier.testTag("beacon-incoming-undo")) }
+    Box(Modifier.fillMaxSize().navigationBarsPadding(), contentAlignment = androidx.compose.ui.Alignment.BottomCenter) { SnackbarHost(snackbar, Modifier.testTag("beacon-incoming-undo")) { LanternSnackbar(it) } }
 }
 
 /** The gold portrait inside a thin countdown ring, the name large with "Incoming call" under it, the reason when there is one, and a round Decline (red) next to a round Answer (green). */
@@ -520,36 +534,47 @@ private const val INCOMING_HALO_MILLIS = 1600L
     var composerHeightPx by remember { mutableIntStateOf(0) }
     var feedbackHeightPx by remember { mutableIntStateOf(0) }
     val feedbackHost: @Composable () -> Unit = {
-        SnackbarHost(snackbar, Modifier.testTag("native-feedback").onSizeChanged { feedbackHeightPx = it.height }) { data ->
-            Snackbar(data,
-                shape = MaterialTheme.shapes.large, containerColor = MaterialTheme.colorScheme.surfaceContainerHighest,
-                contentColor = MaterialTheme.colorScheme.onSurface, actionColor = MaterialTheme.colorScheme.primary,
-                dismissActionContentColor = MaterialTheme.colorScheme.onSurfaceVariant)
-        }
+        SnackbarHost(snackbar, Modifier.testTag("native-feedback").onSizeChanged { feedbackHeightPx = it.height }) { LanternSnackbar(it) }
     }
     val call by vm.app.calls.state.collectAsStateWithLifecycle()
     val savedScreens by vm.data.collectAsStateWithLifecycle()
     // A normal cold start reconnects quietly under the saved pages; the banner speaks once Hermes did not answer (or a Reconnect tap is running).
     var failedToConnect by remember { mutableStateOf(false) }
     LaunchedEffect(ui.connected, ui.loading, ui.restoringSession) { if (ui.connected) failedToConnect = false else if (!ui.loading && !ui.restoringSession) failedToConnect = true }
+    // Signed in but Hermes stopped answering (a VPN that dropped): the same banner says so (owner, 4 Nov 2026).
+    val unreachableOrigins by dev.hermes.android.data.HermesReach.origins.collectAsState()
+    val cantReach = ui.connected && ui.origin in unreachableOrigins
+    // Root msg_2a40bebf7c23 (3): a cold connect that got no answer counts too, through the app's own tries to connect again.
+    val coldStall = !ui.connected && ui.origin in unreachableOrigins
+    val showOffline = coldStall || offlineBannerShown(ui.connected, ui.loading, cantReach, failedToConnect)
+    val showRestoreLogo = ui.launchRestore && ui.restoringSession && !ui.setupWizard
+    // UX-REVIEW2-129 P1-3 (Root msg_8d085edfe72a): while the offline banner is on screen the snackbar doesn't repeat the connection line; a screen
+    // without it (sign-in, the logo, the drawer over a phone's screen) keeps the line.
+    var navigationPersistent by remember { mutableStateOf(false) }
+    val offlineBannerSeen = showOffline && ui.authenticated && !ui.setupWizard && !showRestoreLogo && (!ui.showSessions || navigationPersistent)
+    LaunchedEffect(offlineBannerSeen, ui.error) { if (offlineBannerSeen) vm.clearConnectionError() }
     BackHandler(ui.authenticated && !ui.showSessions && ui.tab !in setOf("Chat", "Beacon") && (ui.tab != "More" || ui.morePage.isBlank())) {
         if (ui.tab == "More") vm.backFromSettings() else if (ui.tab == "Spaces" && vm.editor.value.path.isNotBlank()) vm.closeEditor() else if (ui.botModeEnabled) vm.showBotMode() else vm.tab("Chat")
     }
     val archiveUndo by vm.archiveUndo.collectAsStateWithLifecycle()
+    val savedProjectUndo by vm.projectUndo.collectAsStateWithLifecycle()
+    val projectUndo = savedProjectUndo?.takeIf { it.notice == ui.notice && vm.client?.scope?.session(it.target.session) == it.target }
     // A refused profile's line carries its own button wherever it shows, this bar included: Turn on for a profile that turned Beacon off, else Retry.
     val beaconOff = ui.error.takeIf { it in BeaconOffLines }?.let(::beaconOffAction).orEmpty()
-    NativeFeedbackEffect(uiText(ui.error), uiText(ui.notice), ui.setupWizard, snackbar,
-        actionLabel = if (beaconOff.isNotBlank()) uiText(beaconOff) else uiText("Undo").takeIf { archiveUndo != null && ui.error.isBlank() && ui.notice == "Archived" },
-        onAction = { if (beaconOff.isNotBlank()) vm.turnOnBeaconForProfile(auto = ui.error != PROFILE_PLUGIN_OFF_ERROR) else vm.undoArchive() },
-        short = ui.error.isBlank() && ui.notice in SHORT_NOTICES, clearMessage = vm::clearMessage)
+    NativeFeedbackEffect(uiText(ui.error.takeUnless { offlineBannerSeen && it == APP_CONNECTION_ERROR }.orEmpty()), uiText(ui.notice), ui.setupWizard, snackbar,
+        actionLabel = if (beaconOff.isNotBlank()) uiText(beaconOff) else uiText("Undo").takeIf { ui.error.isBlank() && (projectUndo != null || archiveUndo != null && ui.notice == "Archived") },
+        onAction = { if (beaconOff.isNotBlank()) vm.turnOnBeaconForProfile(auto = ui.error != PROFILE_PLUGIN_OFF_ERROR) else if (projectUndo != null) vm.undoProjectChange(projectUndo) else vm.undoArchive() },
+        short = ui.error.isBlank() && ui.notice in SHORT_NOTICES, clearError = vm::clearError, clearMessage = { vm.clearProjectUndo(); vm.clearMessage() })
     // The wizard stays composed while it connects after sign-in: swapping in the logo would drop what it has typed.
-    if (ui.restoringSession && !ui.setupWizard) {
+    if (showRestoreLogo) {
         Surface(Modifier.fillMaxSize().testTag("session-restore-logo"), color = MaterialTheme.colorScheme.background) {
             Column(Modifier.safeDrawingPadding(), verticalArrangement = Arrangement.Center, horizontalAlignment = androidx.compose.ui.Alignment.CenterHorizontally) {
                 Icon(androidx.compose.ui.res.painterResource(R.drawable.ic_beacon_logo), null, Modifier.size(64.dp), tint = androidx.compose.ui.graphics.Color.Unspecified)
                 Spacer(Modifier.height(16.dp))
                 Text(uiText("Beacon"), style = MaterialTheme.typography.displaySmall)
             }
+            // Root msg_22c3d6485bbc: a line set while the logo shows (a file whose reopen wait ran out) shows here, not only once the chat is back.
+            Box(Modifier.fillMaxSize().safeDrawingPadding(), contentAlignment = androidx.compose.ui.Alignment.BottomCenter) { feedbackHost() }
         }
     } else if (!ui.authenticated || ui.setupWizard) {
         SetupWizard(vm, Modifier.fillMaxSize().safeDrawingPadding(), externalLinkOrigin, clearExternalLinkOrigin)
@@ -616,16 +641,28 @@ private const val INCOMING_HALO_MILLIS = 1600L
                 // The shell owns system/IME space; descendants receive already-consumed insets.
                 CompositionLocalProvider(LocalOpenNavigationMenu provides openMenu) {
                     Column(Modifier.fillMaxSize().background(androidx.compose.ui.graphics.Brush.linearGradient(nativeAmbientColors(MaterialTheme.colorScheme))).padding(padding).padding(bottom = feedbackReserve).consumeWindowInsets(padding)) {
-                        // Signed in but Hermes stopped answering (a VPN that dropped): the same banner says so (owner, 4 Nov 2026).
-                        val unreachableOrigins by dev.hermes.android.data.HermesReach.origins.collectAsState()
-                        val cantReach = ui.connected && ui.origin in unreachableOrigins
-                        val showOffline = offlineBannerShown(ui.connected, ui.loading, cantReach, failedToConnect)
+                        val persistentNavigation = LocalPersistentNavigation.current
+                        SideEffect { navigationPersistent = persistentNavigation }
+                        // tailnet-129: a tailnet Hermes, a VPN up and the phone's own internet working: Tailscale is the likely cause, its app one tap away (Root: replaces Retry).
+                        val reachContext = androidx.compose.ui.platform.LocalContext.current
+                        val reachNetwork by vm.reachNetwork.collectAsState()
+                        val tailscale = (cantReach || coldStall) && dev.hermes.android.data.TailscaleHint.stuck(ui.origin, reachNetwork)
+                        val openTailscale = remember(tailscale) { if (tailscale) runCatching { dev.hermes.android.data.TailscaleHint.launch(reachContext) }.getOrNull() else null }
                         val banner: @Composable () -> Unit = {
                         Surface(color = MaterialTheme.colorScheme.surfaceContainerHigh, modifier = Modifier.fillMaxWidth().testTag("beacon-offline-banner")) {
-                            Row(Modifier.padding(start = 16.dp).heightIn(min = 48.dp), verticalAlignment = androidx.compose.ui.Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                            Row(Modifier.padding(start = 16.dp, top = 6.dp, bottom = 6.dp).heightIn(min = 48.dp), verticalAlignment = androidx.compose.ui.Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp)) {
                                 if (ui.loading) BeaconDustCore(18.dp) else Icon(Icons.Rounded.CloudOff, null, Modifier.size(18.dp), tint = MaterialTheme.colorScheme.onSurfaceVariant)
-                                Text(if (cantReach) uiText("Can't reach Hermes · check your connection") else if (ui.loading) uiText("Reconnecting…") else uiText("Offline · showing saved chats"), Modifier.weight(1f).semantics { liveRegion = LiveRegionMode.Polite }, style = MaterialTheme.typography.labelMedium)
-                                TextButton(enabled = !ui.loading, onClick = { if (cantReach) vm.checkHermesReach(now = true) else vm.connect(ui.origin) }, modifier = Modifier.testTag("beacon-offline-retry")) {
+                                val line = when {
+                                    // Keep the wording while the banner fades out on success.
+                                    ui.loading || (ui.connected && !cantReach) -> "Reconnecting…"
+                                    tailscale -> "Can't reach Hermes. Tailscale may be stuck."
+                                    cantReach || coldStall -> "Can't reach Hermes · check your connection"
+                                    else -> "Offline · showing saved chats"
+                                }
+                                Text(uiText(line), Modifier.weight(1f).testTag("beacon-offline-text").semantics { liveRegion = LiveRegionMode.Polite }, style = MaterialTheme.typography.labelMedium)
+                                if (openTailscale != null) TextButton(onClick = { runCatching { reachContext.startActivity(openTailscale) } }, modifier = Modifier.testTag("beacon-open-tailscale")) {
+                                    Text(uiText("Open {0}").replace("{0}", "Tailscale"))
+                                } else TextButton(enabled = !ui.loading, onClick = { if (cantReach) vm.checkHermesReach(now = true) else vm.connect(ui.origin) }, modifier = Modifier.testTag("beacon-offline-retry")) {
                                     Text(if (cantReach) uiText("Retry") else uiText("Reconnect"))
                                 }
                             }
@@ -656,8 +693,10 @@ private const val INCOMING_HALO_MILLIS = 1600L
                         // Only the new body is composed: the outgoing one is gone at once, and the shell around it does not move.
                         // The first body is shown whole; every later one fades in.
                         val bodyComposed = remember { mutableStateOf(false) }
-                        if (!motionEnabled) bodyContent(body) else key(body) {
-                            val entered = remember { MutableTransitionState(!bodyComposed.value).apply { targetState = true } }
+                        // One shape with motion on or off (UX-REVIEW2-129 P0-1): motion turns off while another app covers Beacon, and a second
+                        // shape there disposed the open tab and the picker's result launcher with it. With motion off a body shows whole.
+                        key(body) {
+                            val entered = remember { MutableTransitionState(!bodyComposed.value || !motionEnabled).apply { targetState = true } }
                             SideEffect { bodyComposed.value = true }
                             androidx.compose.animation.AnimatedVisibility(
                                 visibleState = entered,

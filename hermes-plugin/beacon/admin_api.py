@@ -3,6 +3,7 @@ import asyncio
 import importlib.util
 import json
 import logging
+import os
 from pathlib import Path
 import re
 import sys
@@ -63,11 +64,13 @@ def model_capabilities(profile, provider, model):
 
 def summaries(allowed):
     from hermes_cli import profiles
-    from hermes_cli.web_routers.profiles import _profile_to_dict
     wanted = set(allowed)
-    rows = [_profile_to_dict(info) for info in profiles.list_profiles(lazy_skill_count=True) if info.name in wanted]
-    return {'bots': [{'profile': row['name'], 'title': row.get('bot_title') or row.get('display_name') or row['name'],
-                      'purpose': row['description']} for row in rows]}
+    return {'bots': [
+        {'profile': info.name,
+         'title': getattr(info, 'bot_title', '') or getattr(info, 'display_name', '') or info.name,
+         'purpose': getattr(info, 'description', '') or ''}
+        for info in profiles.list_profiles(lazy_skill_count=True) if info.name in wanted
+    ]}
 
 
 try:  # loaded now: mid-update the checkout under this process is being replaced
@@ -108,9 +111,139 @@ def native_plugin_restart(profile):
     return {'restart_started': True, 'restart_action': 'gateway-restart', 'restart_pid': proc.pid}
 
 
-async def native_plugin_restart_status():
-    from hermes_cli.web_routers.actions import get_action_status
-    return await get_action_status('gateway-restart', lines=1)
+def running_cron_job(home):
+    """The id of a cron job the gateway is running now that Hermes does not mark safe to restart, else None. On Windows a gateway restart
+    cuts a run after ~30 s of drain (hermes_cli/gateway_windows.py:1844-1852, hermes_cli/gateway.py:1912-1926) and Hermes auto-pauses the job.
+    Any failure to ask answers None: the restart then goes ahead as before (owner, 3 Nov: an update never waits on Hermes for ever)."""
+    try:
+        # shortcut: private gateway.control_socket.query_gateway_control, no public active-work API on 0e389af6; upgrade when Hermes exposes one
+        from gateway.control_socket import query_gateway_control
+        work = query_gateway_control(Path(home), 'active-work') or {}
+        for unit in work.get('active_work') or ():
+            if isinstance(unit, dict) and unit.get('kind') == 'cron' and not unit.get('restart_safe'):
+                return str(unit.get('job_id') or 'unknown')
+    except Exception as error:
+        log.warning('Beacon could not read Hermes active work before a restart: %s', type(error).__name__)
+    return None
+
+
+def gateway_instance(request):
+    """The id of the ready gateway serving this request in its own process (a Hermes whose dashboard moved onto the gateway:
+    gateway/run_api.py GatewayDashboardMount sets app.state.gateway_runner), else None (a separate dashboard)."""
+    descriptor = getattr(getattr(request.app.state, 'gateway_runner', None), 'session_runtime_descriptor', None)
+    instance = descriptor.get('instance_id') if isinstance(descriptor, dict) and descriptor.get('state') == 'ready' else None
+    return instance if isinstance(instance, str) and instance else None
+
+
+def plugin_restart_path(home):
+    return Path(home) / 'plugin-data' / 'beacon' / 'plugin-restart.json'
+
+
+# How long a gateway-hosted restart may take before the gateway that asked for it, still answering, calls it failed (30 s drain cap on
+# Windows, the cut work unwinding, then a cold start).
+GATEWAY_RESTART_WINDOW = 180
+
+
+def _restart_record(home):
+    try:
+        record = json.loads(plugin_restart_path(home).read_text(encoding='utf-8'))
+    except (OSError, ValueError):
+        return None
+    return record if isinstance(record, dict) and type(record.get('pid')) is int and isinstance(record.get('instance'), str) else None
+
+
+def _past_window(record, now=None):
+    asked = record.get('requested')
+    return type(asked) in (int, float) and (time.time() if now is None else now) - asked > GATEWAY_RESTART_WINDOW
+
+
+def gateway_restart_outcome(home, pid, instance, now=None):
+    """'completed' once gateway [instance] replaced the one that started restart [pid], 'failed' when that same gateway still answers
+    past [GATEWAY_RESTART_WINDOW], else None. In a gateway-hosted dashboard the restart's own process is the one it replaces, so Hermes'
+    record of the action (kept in that process's memory) is gone with it and only a new gateway proves the restart."""
+    record = _restart_record(home)
+    if record is None or record['pid'] != pid or instance is None:
+        return None
+    if record['instance'] != instance:
+        return 'completed'
+    return 'failed' if _past_window(record, now) else None
+
+
+def restart_in_flight(home, instance):
+    """The pid of a restart already asked of gateway [instance] inside its window. Hermes' own spawn reuses an in-flight restart because
+    concurrent ones race on the kill-and-start path (hermes_cli/web_server.py:703-735); the one Beacon starts outside the gateway must too."""
+    record = _restart_record(home)
+    return record['pid'] if record and record['instance'] == instance and not _past_window(record) else None
+
+
+# The restart a gateway-hosted dashboard starts: a fixed argv, nothing from the request. It restarts the gateway serving this process's
+# own HERMES_HOME (inherited), forced as the phone's update always is (owner, 3 Nov).
+RESTART_ARGV = ('-m', 'hermes_cli.main', 'gateway', 'restart', '--interrupt')
+WINDOWS_BREAKAWAY = 0x01000000  # CREATE_BREAKAWAY_FROM_JOB
+# A launcher that starts the restart outside its own tree and exits at once: the restart is then an orphan that no tree or group kill
+# of the gateway reaches.
+LAUNCHER = """import json, subprocess, sys
+argv, log, flags = json.loads(sys.argv[1])
+out = open(log, 'ab', buffering=0)
+kwargs = {'creationflags': flags} if sys.platform == 'win32' else {'start_new_session': True}
+try:
+    proc = subprocess.Popen(argv, stdin=subprocess.DEVNULL, stdout=out, stderr=subprocess.STDOUT, close_fds=True, **kwargs)
+except OSError:
+    if sys.platform != 'win32':
+        raise
+    proc = subprocess.Popen(argv, stdin=subprocess.DEVNULL, stdout=out, stderr=subprocess.STDOUT, close_fds=True,
+                            creationflags=flags & ~0x01000000)
+print(proc.pid, flush=True)
+"""
+
+
+def detach_flags(breakaway=True):
+    """Windows: DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP, plus CREATE_BREAKAWAY_FROM_JOB when the job allows it."""
+    return 0x00000008 | 0x00000200 | (WINDOWS_BREAKAWAY if breakaway else 0)
+
+
+def restart_outside_gateway(profile=None, popen=None, windows=None):
+    """Start ``hermes gateway restart --interrupt`` outside the gateway's process tree and job (Root, 29 Nov).
+
+    From inside the gateway, Hermes' own spawn (hermes_cli/web_server.py:703 -> hermes_cli/web_server_gateway.py:505) makes the restart
+    the gateway's descendant. On Windows a stop that overruns its drain ends in ``taskkill /T /F`` on the gateway (gateway/status.py:408),
+    which kills that restart before it starts the next gateway: Hermes stays down. A launcher that exits at once orphans the restart.
+    [profile] is unused: the restart targets this process's own home, never a request's."""
+    import subprocess
+    from hermes_constants import get_hermes_home
+    popen = popen or subprocess.Popen
+    windows = sys.platform == 'win32' if windows is None else windows
+    log_path = Path(get_hermes_home()) / 'logs' / 'gateway-restart.log'
+    log_path.parent.mkdir(parents=True, exist_ok=True)
+    with open(log_path, 'ab') as out:
+        out.write(('\n=== gateway-restart started ' + time.strftime('%Y-%m-%d %H:%M:%S') + ' (Beacon, outside the gateway) ===\n').encode())
+    env = {k: v for k, v in os.environ.items() if k != '_HERMES_GATEWAY'}  # not the gateway itself, as Hermes' own action env says
+    argv = [sys.executable, '-c', LAUNCHER, json.dumps([[sys.executable, *RESTART_ARGV], str(log_path), detach_flags()])]
+    common = {'stdin': subprocess.DEVNULL, 'stdout': subprocess.PIPE, 'stderr': subprocess.DEVNULL, 'env': env,
+              'cwd': str(Path(sys.modules['hermes_cli'].__file__).resolve().parents[1])}
+    if not windows:
+        launcher = popen(argv, start_new_session=True, **common)
+    else:
+        try:
+            launcher = popen(argv, creationflags=detach_flags(), **common)
+        except OSError:  # a job that forbids breakaway refuses the flag; detached still leaves the gateway's tree
+            launcher = popen(argv, creationflags=detach_flags(breakaway=False), **common)
+    out, _ = launcher.communicate(timeout=30)
+    restart_pid = int(out.decode().split()[0])
+    log.info('Beacon started the gateway restart outside the gateway: launcher pid %s, restart pid %s', launcher.pid, restart_pid)
+    return {'restart_started': True, 'restart_action': 'gateway-restart', 'restart_pid': restart_pid}
+
+
+async def native_plugin_restart_status(request):
+    async def in_plugin_host():
+        try:
+            from hermes_cli.web_routers.actions import get_action_status
+        except ImportError:
+            raise HTTPException(503, 'Hermes restart status is unavailable') from None
+        return await get_action_status('gateway-restart', lines=1)
+
+    return await sys.modules['beacon_native'].dashboard_get(
+        request, '/api/actions/gateway-restart/status', {'lines': 1}, fallback=in_plugin_host)
 
 
 def dashboard_restarter():
@@ -341,14 +474,27 @@ def build_router(identity):
         await asyncio.to_thread(identity, request, owner_only=True)
         owner, _, profile, _ = await asyncio.to_thread(identity, request)
         await asyncio.to_thread(_refuse_during_call, mobile, owner)
+        value = await read_object(request, 256)
+        if not set(value) <= {'force'} or type(value.get('force', False)) is not bool:
+            raise HTTPException(400, 'Expected {"force": true} or nothing')
+        # Root, 29 Nov: a running scheduled job holds a phone-started restart until it ends; chats never do, and the owner can force past it.
+        if value.get('force') is not True and (job := await asyncio.to_thread(running_cron_job, mobile.home())):
+            return {'restart_started': False, 'restart_error_code': 'cron_running', 'job_id': job}
         try:
-            before = await native_plugin_restart_status()
-            result = await asyncio.to_thread(native_plugin_restart, profile)
+            before = await native_plugin_restart_status(request)
+            instance = gateway_instance(request)
+            if instance and (pending := restart_in_flight(mobile.home(), instance)):
+                return {'restart_started': False, 'restart_error_code': 'stale', 'restart_pid': pending}
+            result = await asyncio.to_thread(restart_outside_gateway if instance else native_plugin_restart, profile)
             # Hermes coalesces recent restarts; an action predating this update cannot certify it.
             if before.get('pid') and result.get('restart_pid') == before['pid']:
                 return {**result, 'restart_started': False, 'restart_error_code': 'stale'}
             if result.get('restart_started') is False:
                 return {**result, 'restart_error_code': restart_error_code(result)}
+            if instance and type(result.get('restart_pid')) is int:
+                path = plugin_restart_path(mobile.home())
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_text(json.dumps({'pid': result['restart_pid'], 'instance': instance, 'requested': time.time()}), encoding='utf-8')
             return result
         except Exception:
             raise HTTPException(503, 'Hermes could not start the gateway restart') from None
@@ -358,8 +504,11 @@ def build_router(identity):
         await asyncio.to_thread(identity, request, owner_only=True)
         if pid <= 0:
             raise HTTPException(400, 'Invalid restart identity')
-        action = await native_plugin_restart_status()
+        action = await native_plugin_restart_status(request)
         matched = action.get('pid') == pid
+        outcome = None if matched else gateway_restart_outcome(sys.modules['beacon_mobile'].home(), pid, gateway_instance(request))
+        if outcome:
+            return {'pid': pid, 'running': False, 'completed': outcome == 'completed', 'failed': outcome == 'failed'}
         ended = matched and action.get('running') is False
         return {'pid': pid, 'running': matched and action.get('running') is True,
                 'completed': ended and action.get('exit_code') == 0,

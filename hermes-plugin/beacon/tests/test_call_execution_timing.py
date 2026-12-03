@@ -4,7 +4,7 @@ import json
 import logging
 import sys
 import time
-from types import SimpleNamespace
+from types import ModuleType, SimpleNamespace
 
 from test_gateway_tools import Backend, Mobile, SCOPE, g, settled
 
@@ -33,6 +33,11 @@ def test_execution_environment_is_reused_only_within_the_call_and_approval_keys_
     context = SimpleNamespace(set_session_vars=lambda **values: sessions.append(values), clear_session_vars=lambda tokens: None)
     approval = SimpleNamespace(register_gateway_notify=lambda key, fn: approvals.append(key), unregister_gateway_notify=lambda key: None)
     approval_context = SimpleNamespace(set_current_session_key=lambda key: key, reset_current_session_key=lambda token: None)
+    approval_package = ModuleType('approval'); approval_package.__path__ = []
+    approval_package.gate = approval; approval_package.context = approval_context
+    monkeypatch.setitem(sys.modules, 'approval', approval_package)
+    monkeypatch.setitem(sys.modules, 'approval.gate', approval)
+    monkeypatch.setitem(sys.modules, 'approval.context', approval_context)
     monkeypatch.setitem(sys.modules, 'gateway', SimpleNamespace(session_context=context))
     monkeypatch.setitem(sys.modules, 'tools', SimpleNamespace(approval=approval, approval_context=approval_context))
     monkeypatch.setitem(sys.modules, 'model_tools', SimpleNamespace(handle_function_call=lambda *a, **kw: dispatched.append(kw) or '{}'))

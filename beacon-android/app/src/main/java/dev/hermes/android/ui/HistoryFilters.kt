@@ -146,7 +146,8 @@ internal fun plainTitle(title: String): String {
 internal data class ChatAvatarSpec(val emoji: String?, val initial: String, val color: Long)
 
 // Darker than Telegram's name colours so the white initial reads (at least 4.5:1).
-private val avatarPalette = longArrayOf(0xFFB23C45, 0xFFB0611A, 0xFF6A58C2, 0xFF2F7F32, 0xFF1B858C, 0xFF2D6FB5, 0xFFB0407A)
+/** Seven tones from Beacon's own gold, info blue, sage, terracotta, plum, teal and olive at one lightness (white initials >= 4:1). */
+internal val avatarPalette = longArrayOf(0xFF9A6A32, 0xFF4F7593, 0xFF5E7F67, 0xFFA0603F, 0xFF7E5F84, 0xFF3F7D7C, 0xFF8A7A3C)
 
 internal fun chatAvatarSpec(title: String, id: String): ChatAvatarSpec {
     var initial = "#"

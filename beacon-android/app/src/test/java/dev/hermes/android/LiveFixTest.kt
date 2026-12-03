@@ -175,7 +175,7 @@ class LiveFixTest {
 
     @Test fun theSentBubbleShowsThePickedPhotoAndTheClosedSearchReturnsTheDrawerToTheTop() {
         val chat = source("ui/ChatScreen.kt")
-        assertTrue("the bubble of a message still waiting shows the picked image", chat.contains("LocalAttachment(attachment)"))
+        assertTrue("the bubble of a message still waiting shows the scoped picked image", chat.contains("LocalAttachment(attachment, vm.authenticatedScope())"))
         assertTrue(chat.contains("thumb = at?.let { message.attachments[it].string(\"thumb_base64\") }"))
         assertTrue("closing search scrolls the drawer to its top, only when search turns from on to off", chat.contains("LaunchedEffect(searching) { if (wasSearching && !searching) drawerList.scrollToItem(0); wasSearching = searching }"))
         assertFalse("a recreation (unfold, rotation) keeps the drawer's place", chat.contains("LaunchedEffect(searching) { if (!searching) drawerList.scrollToItem(0) }"))

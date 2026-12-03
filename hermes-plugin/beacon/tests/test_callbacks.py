@@ -25,7 +25,8 @@ def env(tmp_path,monkeypatch):
         job={**vars(model),'id':'native'+str(len(jobs))};jobs.append(job);return job
     monkeypatch.setitem(sys.modules,'hermes_cli.web_server_cron',SimpleNamespace(_cron_profile_home=lambda p:(p,tmp_path),_call_cron_for_profile=lambda *a:jobs,_create_cron_job_sync=create))
     monkeypatch.setitem(sys.modules,'hermes_cli.web_models',SimpleNamespace(CronJobCreate=lambda **kw:SimpleNamespace(**kw)))
-    native=SimpleNamespace(verify=lambda *a: {})
+    # profile_db: native.profile_db's pass-through for a store that is no storage-interface handle (the faked Hermes server's own).
+    native=SimpleNamespace(verify=lambda *a: {},profile_db=lambda params,writer=False:sys.modules['tui_gateway'].server._profile_db(params))
     cb=load('callbacks');proactive=load('proactive')
     monkeypatch.setattr(proactive,'_profile_timezone',lambda profile:'America/Los_Angeles')
     monkeypatch.setattr(proactive,'profile_now',lambda profile:datetime(2026,10,16,12,tzinfo=ZoneInfo('America/Los_Angeles')))

@@ -20,9 +20,11 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.semantics.LiveRegionMode
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.clearAndSetSemantics
 import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.liveRegion
 import androidx.compose.ui.semantics.selected
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.semantics.stateDescription
@@ -61,6 +63,9 @@ internal fun openModelPicker(vm: BeaconViewModel) = vm.openCatalog("Model & prov
 /** A provider's section label without its qualifier: "OpenAI Codex (ChatGPT subscription)" reads "OpenAI Codex". */
 internal fun shortProviderLabel(label: String): String = label.substringBefore(" (").substringBefore(" — ").substringBefore(" – ").trim().ifBlank { label.trim() }
 
+/** A chat's title as its header shows it: Hermes' untitled "New conversation" reads "New chat", in the owner's language. */
+@Composable internal fun chatTitleText(title: String): String = if (title == "New conversation") uiText("New chat") else title
+
 /** The chat's model leads its own provider's list; every other order stays as Hermes sent it. */
 internal fun pinSelectedModel(models: List<JSONObject>, selectedId: String, inCurrentProvider: Boolean): List<JSONObject> =
     if (!inCurrentProvider || selectedId.isBlank()) models else models.sortedBy { it.string("id") != selectedId }
@@ -85,7 +90,7 @@ internal fun pinSelectedModel(models: List<JSONObject>, selectedId: String, inCu
         Surface(Modifier.testTag("catalog-sheet").widthIn(max = if (kind == "Toolsets") 560.dp else 900.dp).fillMaxWidth().then(if (wrapsContent) Modifier else Modifier.fillMaxHeight(if (kind == "Toolsets") .8f else .92f)).padding(12.dp), shape = MaterialTheme.shapes.extraLarge, color = MaterialTheme.colorScheme.surface.copy(alpha = 1f)) {
             Column(if (wrapsContent) Modifier.fillMaxWidth() else Modifier.fillMaxSize()) {
                 // Toolsets belong to the profile, not to this chat, so the chat's title is not shown under them. The Beacon conversation is named for the assistant, not for its Hermes session title.
-                Header(uiText(if (kind == "Toolsets") "Tools" else kind), if (kind == "Toolsets") "" else if (vm.isBeaconConversation()) assistant else chat.title, actions = {
+                Header(uiText(if (kind == "Toolsets") "Tools" else kind), if (kind == "Toolsets") "" else if (vm.isBeaconConversation()) assistant else chatTitleText(chat.title), actions = {
                     if (kind == "Reasoning" || kind == "Model & provider") IconButton(
                         onClick = { vm.openCatalog(kind) },
                         enabled = if (kind == "Reasoning") !reasoningPending && "picker:reasoning" !in refreshing else !modelPending && "picker:models" !in refreshing,
@@ -107,7 +112,9 @@ internal fun pinSelectedModel(models: List<JSONObject>, selectedId: String, inCu
                     "Reasoning" -> {
                         val value = vm.savedReasoning(data["picker:reasoning"])
                         val options = value?.optJSONArray("options")?.strings().orEmpty()
-                        var level by remember(value?.toString()) { mutableStateOf(value?.string("value").orEmpty().takeIf { it in options }.orEmpty()) }
+                        // A tap shows at once, so a reopened sheet reads the chat's level before Hermes' answer.
+                        val chosen = chat.sessionReasoningEffort.ifBlank { chat.raw.string("reasoning_effort", chat.raw.string("reasoning")) }.ifBlank { value?.string("value").orEmpty() }
+                        var level by remember(value?.toString(), chosen) { mutableStateOf(chosen.takeIf { it in options }.orEmpty()) }
                         Column(Modifier.weight(1f, fill = false).verticalScroll(rememberScrollState()).padding(16.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
                             // The options read before stay on screen while Hermes is asked again; only a first read shows the skeleton.
                             if (value == null) ReasoningSkeleton()
@@ -117,7 +124,7 @@ internal fun pinSelectedModel(models: List<JSONObject>, selectedId: String, inCu
                                 // A tap applies the level: there is no second step.
                                 SettingsSection { SettingsOptionCards(
                                     options.map { SettingsOption(it, uiText(reasoningLevelLabel(it)), uiText(reasoningLevelDescription(it)), testTag = "reasoning-level:$it") },
-                                    selected = level, onSelect = { option -> level = option; vm.setReasoning(option) }, enabled = !reasoningPending,
+                                    selected = level, onSelect = { option -> level = option; vm.setReasoning(option) },
                                 ) }
                             } else if (value.optBoolean("known")) SettingsSection { SettingsEmpty(uiText("This model manages reasoning automatically."), Icons.Rounded.Psychology) }
                             else SettingsSection { SettingsEmpty(uiText("No reasoning choices are available."), Icons.Rounded.Psychology) }
@@ -135,12 +142,10 @@ internal fun pinSelectedModel(models: List<JSONObject>, selectedId: String, inCu
     val data by vm.data.collectAsStateWithLifecycle()
     val refreshing by vm.refreshing.collectAsStateWithLifecycle()
     val chat by vm.chat.collectAsStateWithLifecycle()
-    val reasoningSaving by vm.reasoningSaving.collectAsStateWithLifecycle()
     val modelSaving by vm.modelSaving.collectAsStateWithLifecycle()
     val pending by vm.conversationPending.collectAsStateWithLifecycle()
     val scopeKey = vm.client?.scope?.session(chat.sessionId)?.key
     val modelPending = modelSaving.isNotBlank() || "$scopeKey|/api/session/update" in pending
-    val reasoningPending = reasoningSaving || "$scopeKey|/api/reasoning" in pending
     var query by rememberSaveable(chat.sessionId) { mutableStateOf("") }
     val catalog = data["picker:models"]
     val loading = catalog == null // a cached list is shown while the refresh runs
@@ -153,9 +158,8 @@ internal fun pinSelectedModel(models: List<JSONObject>, selectedId: String, inCu
         if (askHermes) vm.load("picker:model-current", "/api/model/current", mapOf("session_id" to chat.sessionId), quiet = true)
     }
     // The reasoning choices belong to the chat's model; they load beside the models so the level can be changed from the same sheet.
-    LaunchedEffect(chat.sessionId, chatModel, chatProvider) {
-        if (chat.sessionId.isNotBlank()) vm.load("picker:reasoning", if (vm.isBeaconConversation()) "/api/mobile/beacon/reasoning" else "/api/reasoning", mapOf("session_id" to chat.sessionId, "model" to chatModel, "provider" to chatProvider), quiet = true)
-    }
+    val loadReasoning = { if (chat.sessionId.isNotBlank()) vm.load("picker:reasoning", if (vm.isBeaconConversation()) "/api/mobile/beacon/reasoning" else "/api/reasoning", mapOf("session_id" to chat.sessionId, "model" to chatModel, "provider" to chatProvider), quiet = true); Unit }
+    LaunchedEffect(chat.sessionId, chatModel, chatProvider) { loadReasoning() }
     val hermesRow = data["picker:model-current"]?.takeIf { it.string("scope_key") == vm.client?.scope?.key && it.string("session_id") == chat.sessionId && it.string("provider") == chatProvider }?.string("provider_id").orEmpty()
     val currentProvider = currentPickerProvider(catalogGroups, chatProvider, chatModel, hermesRow)
     val groups = remember(catalog, query, currentProvider, chatModel) { catalog?.rows("groups").orEmpty().map { group ->
@@ -174,8 +178,8 @@ internal fun pinSelectedModel(models: List<JSONObject>, selectedId: String, inCu
             CurrentModelCard(
                 model = currentTitle, modelId = chatModel, provider = currentProviderLabel, applying = modelPending && modelSaving.isBlank(),
                 options = options, effort = effort, reasoningLoading = (reasoning == null && chat.sessionId.isNotBlank()) || ("picker:reasoning" in refreshing && options.isEmpty()),
-                reasoningFailed = reasoning != null && recordError(reasoning).isNotBlank(), automatic = reasoning != null && options.isEmpty() && reasoning.optBoolean("known"),
-                reasoningPending = reasoningPending, onEffort = vm::setReasoning, onRetry = { vm.openCatalog("Model & provider") },
+                reasoningFailed = reasoning != null && recordError(reasoning).isNotBlank() && "picker:reasoning" !in refreshing, automatic = reasoning != null && options.isEmpty() && reasoning.optBoolean("known"),
+                onEffort = vm::setReasoning, onRetry = loadReasoning,
             )
         }
         if (loading) item(key = "loading") { SettingsSection { Box(Modifier.testTag("models-loading")) { SettingsSkeletonRows(5) } } }
@@ -190,7 +194,7 @@ internal fun pinSelectedModel(models: List<JSONObject>, selectedId: String, inCu
                         val title = modelTitle(model.string("label"), id)
                         if (index > 0) HorizontalDivider(Modifier.padding(horizontal = 16.dp), color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = .45f))
                         ModelRow(title, modelSubtitle(title, id), selected = chatModel == id && currentProvider == provider, applying = modelSaving == "$provider:$id",
-                            enabled = !loading && !modelPending, tag = "model:$provider:$id") { vm.pickModel(id, provider) }
+                            enabled = !loading, tag = "model:$provider:$id") { vm.pickModel(id, provider) }
                     }
                 }
             }
@@ -237,7 +241,7 @@ internal val ReasoningSkeletonHeight = 32.dp
 /** The chat's model with its provider, and the reasoning level as segments that apply on tap. Spoken as one line; the segments stay separate controls. */
 @Composable private fun CurrentModelCard(
     model: String, modelId: String = "", provider: String, applying: Boolean, options: List<String>, effort: String, reasoningLoading: Boolean, reasoningFailed: Boolean,
-    automatic: Boolean, reasoningPending: Boolean, onEffort: (String) -> Unit, onRetry: () -> Unit,
+    automatic: Boolean, onEffort: (String) -> Unit, onRetry: () -> Unit,
 ) {
     val title = model.ifBlank { uiText("Profile default") }
     val spoken = listOf("${uiText("Current")}: $title", provider).filter { it.isNotBlank() }.joinToString(", ")
@@ -257,15 +261,20 @@ internal val ReasoningSkeletonHeight = 32.dp
                 SettingsDivider()
                 Column(Modifier.fillMaxWidth().padding(16.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
                     Text(uiText("Reasoning"), style = MaterialTheme.typography.bodyLarge, fontWeight = FontWeight.Medium)
-                    ReasoningChoice(options, effort, enabled = !reasoningPending, onPick = onEffort)
+                    ReasoningChoice(options, effort, enabled = true, onPick = onEffort)
                 }
             }
             reasoningFailed -> { SettingsDivider(); SettingsErrorRow(uiText("Couldn't load reasoning"), onRetry, uiText("Retry")) }
             // The label and four chip-shaped blocks, the shape the loaded control has, so nothing jumps when it arrives.
             reasoningLoading -> {
                 SettingsDivider()
+                val label = uiText("Reasoning")
+                val status = uiText("Preparing…")
                 Column(Modifier.fillMaxWidth().padding(16.dp).testTag("reasoning-loading"), verticalArrangement = Arrangement.spacedBy(12.dp)) {
-                    Text(uiText("Reasoning"), style = MaterialTheme.typography.bodyLarge, fontWeight = FontWeight.Medium)
+                    Text("$label · $status", Modifier.clearAndSetSemantics {
+                        contentDescription = "$label, $status"
+                        liveRegion = LiveRegionMode.Polite
+                    }, style = MaterialTheme.typography.bodyLarge, fontWeight = FontWeight.Medium)
                     FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
                         // The chat's own level shows at once; the blank chips hold the rest of the row until the list arrives.
                         if (effort.isNotBlank()) FilterChip(selected = true, onClick = {}, enabled = false, label = { Text(uiText(reasoningLevelLabel(effort))) }, modifier = Modifier.testTag("reasoning-current"))
@@ -397,7 +406,9 @@ internal fun sessionUsageFigures(usage: JSONObject): SessionUsageFigures {
         parse(key)?.takeIf { it > 0 }?.also { consumed += key }
     }
     // Hermes clamps occupancy to the window before display; an absent occupancy stays absent, so no bar is invented.
-    val used = number("context_used", "context_tokens", "last_prompt_tokens")?.let { value ->
+    // A resumed runtime says 0 before its first turn: with no window that is no reading, so the row hides as the composer's ring does.
+    val usedKeys = arrayOf("context_used", "context_tokens", "last_prompt_tokens")
+    val used = (if (window != null) number(*usedKeys) else counter(*usedKeys))?.let { value ->
         if (window != null) value.coerceIn(0, window) else value.coerceAtLeast(0)
     }
     return SessionUsageFigures(
@@ -411,6 +422,46 @@ internal fun sessionUsageFigures(usage: JSONObject): SessionUsageFigures {
         estimated = if (usage.has("context_estimated")) usage.optBoolean("context_estimated")
         else (usage.opt("context_source") as? String).orEmpty().let { it.isNotBlank() && it != "provider_usage" },
     )
+}
+
+// The model goes with the reading it was measured under, so a later answer can still be checked against the chat's model.
+private val usageReadingKeys = listOf("context_used", "context_tokens", "last_prompt_tokens", "context_max", "context_length", "context_window",
+    "context_percent", "context_source", "context_estimated", "model")
+private val usageCounterKeys = listOf("input_tokens", "output_tokens", "prompt_tokens", "completion_tokens", "input", "output", "prompt", "completion")
+
+/**
+ * Hermes reads a chat's context only off its loaded agent: a chat idle since Hermes started, or reaped, answers zeros and no window
+ * (gateway/session_usage.py `_context`), and a rebuilt agent that has not called the model yet answers 0 used, which Hermes itself shows as no
+ * reading (agent/context_breakdown.py `context_usage_fields`). Either answer keeps the chat's [saved] reading, unless Hermes compressed the chat
+ * or its model changed since.
+ */
+internal fun usageKeepingReading(saved: JSONObject?, fresh: JSONObject, model: String): JSONObject {
+    fun reading(usage: JSONObject) = (composerContextUsage(sessionUsageFigures(usage), hasReplies = false)?.used ?: 0L) > 0L
+    fun compressions(usage: JSONObject) = (usage.opt("compression_count") as? Number)?.toLong() ?: 0L
+    val savedModel = saved?.optString("model").orEmpty()
+    // Hermes' own answer may name a model this phone has not seen yet (another client switched it): either one differing ends the saved reading.
+    if (saved == null || reading(fresh) || !reading(saved) || compressions(fresh) > compressions(saved) ||
+        savedModel.isNotBlank() && listOf(model, fresh.optString("model")).any { it.isNotBlank() && it != savedModel }) return fresh
+    // No counters either (the stored row could not be read): the saved totals keep the ring from reading as an uncounted chat.
+    val keys = if (dev.hermes.android.data.liveUsageIsEmpty(fresh)) usageReadingKeys + usageCounterKeys else usageReadingKeys
+    return fresh.copy().apply { for (key in keys) if (saved.has(key)) put(key, saved.opt(key)) else remove(key) }
+}
+
+/**
+ * Hermes' own usage on a turn's open stream: a session.usage frame carries session.stats' dict beside its `usage` view, message.complete the view
+ * alone (gateway/session_usage.py usage_frame, tui_usage). Its reading replaces the chat's occupancy in place; null when it carries none.
+ */
+internal fun usageFromStream(previous: JSONObject?, event: JSONObject): JSONObject? {
+    val frame = event.has("context_tokens")
+    val live = if (frame) event else event.optJSONObject("usage") ?: return null
+    if ((composerContextUsage(sessionUsageFigures(live), hasReplies = false)?.used ?: 0L) <= 0L) return null
+    // message.complete's view leaves out the last reply's own tokens: it only fills a chat with no reading, never steps the closing frame's back.
+    if (!frame && previous != null && (composerContextUsage(sessionUsageFigures(previous), hasReplies = false)?.used ?: 0L) > 0L) return null
+    return (previous?.copy() ?: JSONObject()).apply {
+        for (key in usageReadingKeys) if (live.has(key)) put(key, live.opt(key)) else remove(key)
+        // A chat first read during this turn has no totals yet: the frame's keep the ring from reading as an uncounted chat.
+        if (previous == null || dev.hermes.android.data.liveUsageIsEmpty(previous)) for (key in usageCounterKeys) if (live.has(key)) put(key, live.opt(key))
+    }
 }
 
 /** The keys [sessionUsageFigures] interprets, so Details shows neither a second copy nor the lifetime totals it refuses as occupancy. */
@@ -524,12 +575,13 @@ internal fun formatContextPercent(percent: Int, locale: Locale = Locale.getDefau
     val usageKey = "native-usage:${ui.profile}:${chat.sessionId}"
     LaunchedEffect(page, ui.origin, ui.owner, ui.profile, chat.sessionId) {
         if (page == "Commands") vm.loadSlashCatalog()
-        if (page == "Session usage" && chat.sessionId.isNotBlank()) vm.load(usageKey, "/api/session/usage", mapOf("session_id" to chat.sessionId))
+        // The page says a failed read itself, so it raises no banner (an ended sign-in still does).
+        if (page == "Session usage" && chat.sessionId.isNotBlank()) vm.load(usageKey, "/api/session/usage", mapOf("session_id" to chat.sessionId), quiet = true)
     }
     Column(Modifier.fillMaxSize()) {
         Header(uiText(settingsLabel(page)), back = { vm.backFromSettings() }, menu = LocalOpenNavigationMenu.current, actions = {
             if (page == "Commands") IconButton(onClick = { vm.loadSlashCatalog(force = true) }, enabled = "slash:catalog" !in refreshing) { Icon(Icons.Rounded.Refresh, uiText("Refresh commands")) }
-            if (page == "Session usage") IconButton(onClick = { vm.load(usageKey, "/api/session/usage", mapOf("session_id" to chat.sessionId)) }, enabled = chat.sessionId.isNotBlank() && usageKey !in refreshing) { Icon(Icons.Rounded.Refresh, uiText("Refresh usage")) }
+            if (page == "Session usage") IconButton(onClick = { vm.load(usageKey, "/api/session/usage", mapOf("session_id" to chat.sessionId), quiet = true) }, enabled = chat.sessionId.isNotBlank() && usageKey !in refreshing) { Icon(Icons.Rounded.Refresh, uiText("Refresh usage")) }
         })
         when (page) {
             "Tools & commands" -> NativeToolSettings(vm, containedActions = true)
@@ -545,11 +597,13 @@ internal fun formatContextPercent(percent: Int, locale: Locale = Locale.getDefau
 /** Two rows: this chat's model, and the profile defaults it falls back to. */
 @Composable private fun ProvidersModelsPage(vm: BeaconViewModel) {
     val chat by vm.chat.collectAsStateWithLifecycle()
+    val data by vm.data.collectAsStateWithLifecycle()
     val hasChat = chat.sessionId.isNotBlank()
     SettingsList(testTag = "providers-page") {
         item { SettingsSection(title = uiText("This chat")) {
             SettingsNavRow(uiText("Model"), { openModelPicker(vm) }, icon = Icons.Rounded.Memory, enabled = hasChat,
-                value = if (!hasChat) uiText("Open a chat first") else chat.raw.string("model").ifBlank { uiText("Profile default") }, testTag = "providers-this-chat")
+                // Named as the composer's chip names it, never the raw id.
+                value = if (!hasChat) uiText("Open a chat first") else chatModelTitle(chat.raw.string("model"), data["picker:models"]?.rows("groups").orEmpty()).ifBlank { uiText("Profile default") }, testTag = "providers-this-chat")
         } }
         item { SettingsSection(title = uiText("Defaults")) {
             SettingsNavRow(uiText("Profile defaults"), { vm.more("Profiles") }, icon = Icons.Rounded.SmartToy, testTag = "providers-profile-defaults")
@@ -607,9 +661,11 @@ internal fun isBuiltInCommand(name: String): Boolean = slashCommandText(name, ""
     val error = recordError(usage)
     val locale = uiLocale()
     var details by rememberSaveable(usageKey) { mutableStateOf(false) }
-    val reload = { vm.load(usageKey, "/api/session/usage", mapOf("session_id" to chat.sessionId)); Unit }
+    val reload = { vm.load(usageKey, "/api/session/usage", mapOf("session_id" to chat.sessionId), quiet = true); Unit }
+    // Hermes refuses every read of a chat whose folder is gone, so Retry could not work there.
+    val retry = reload.takeUnless { error == dev.hermes.android.data.CHAT_FOLDER_MISSING_ERROR }
     // REVIEW-FIXCHAT-121 P3: the title follows the chat header's rule, and the model is named as the composer's chip names it (no raw ids).
-    val title = if (chat.title == "New conversation") uiText("New chat") else chat.title.ifBlank { uiText("Chat usage") }
+    val title = chatTitleText(chat.title).ifBlank { uiText("Chat usage") }
     // Hermes' own session.usage model is the live session's; the chat projection is only the fallback before it lands.
     val modelLine = chatModelTitle(usage?.string("model").orEmpty().ifBlank { chat.raw.string("model") }, data["picker:models"]?.rows("groups").orEmpty())
     SettingsList(refreshing = usage != null && usageKey in refreshing, testTag = "usage-page") {
@@ -620,7 +676,11 @@ internal fun isBuiltInCommand(name: String): Boolean = slashCommandText(name, ""
                 item { SettingsStatusHero(null, title, line = modelLine, icon = Icons.Rounded.BarChart, testTag = "usage-hero") }
                 item { SettingsSection { SettingsSkeletonRows(2) } }
             }
-            error.isNotBlank() && !sessionUsageReadable(usage) -> item { SettingsSection { SettingsErrorRow(uiText(error), reload, uiText("Retry")) } }
+            // The chat and its model stay on screen above the failure, as while the figures load.
+            error.isNotBlank() && !sessionUsageReadable(usage) -> {
+                item { SettingsStatusHero(null, title, line = modelLine, icon = Icons.Rounded.BarChart, testTag = "usage-hero") }
+                item { SettingsSection { SettingsErrorRow(uiText(error), retry, uiText("Retry")) } }
+            }
             else -> {
                 val figures = sessionUsageFigures(usage)
                 val breakdown = contextUsageBreakdown(usage)
@@ -683,7 +743,7 @@ internal fun isBuiltInCommand(name: String): Boolean = slashCommandText(name, ""
                     }
                 } }
                 // A failed refresh keeps the figures already read; its error sits under them.
-                if (error.isNotBlank()) item(key = "refresh-error") { SettingsSection { SettingsErrorRow(uiText(error), reload, uiText("Retry")) } }
+                if (error.isNotBlank()) item(key = "refresh-error") { SettingsSection { SettingsErrorRow(uiText(error), retry, uiText("Retry")) } }
             }
         }
     }

@@ -36,7 +36,8 @@ class ComposerSendRuleTest {
     @Test fun everyOtherReasonStillTurnsSendOff() {
         assertFalse(enabled(editable = false))
         assertFalse(enabled(preparing = true))
-        assertFalse(enabled(unconfirmedSend = true))
+        // queue-design-129 (Root msg_a9622bf3c1e8): a send on its way or in doubt keeps Send on; the tap waits in the box behind it (steer-129).
+        assertTrue(enabled(unconfirmedSend = true))
         assertFalse(enabled(callActive = true))
         assertFalse(enabled(readOnly = true))
     }

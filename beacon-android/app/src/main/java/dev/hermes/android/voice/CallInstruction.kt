@@ -32,7 +32,7 @@ internal object CallInstruction {
         "When you call a function, you may say one short sentence about what you are doing in the same turn; never say it without making " +
             "the call, and never repeat yourself.",
         "Every function result says what really happened. \"completed\" means it worked. \"handed_over\" means Hermes took the work and its " +
-            "result comes later. \"running\" or \"still_running\" means it is still going. \"hermes_unreachable\" means the phone cannot reach Hermes right now. \"lost_result\" means it ran but the answer has " +
+            "result comes later. \"running\" or \"still_running\" means it is still going. \"hermes_unreachable\" means the phone cannot reach Hermes right now; with kept true, the request is saved and goes by itself when Hermes is back. \"lost_result\" means it ran but the answer has " +
             "not arrived yet. \"failed\" means it did not work. Tell the owner the real situation in your own words when it matters to them, " +
             "say what you can do next, and never make up a result. Updates and final results arrive by themselves.",
         "When a request needs several steps or tools, or will take more than a few seconds, hand it to Hermes with hermes_work right away, " +

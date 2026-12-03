@@ -3,18 +3,23 @@ package dev.hermes.android
 import androidx.room.Room
 import androidx.test.core.app.ApplicationProvider
 import dev.hermes.android.core.Draft
+import dev.hermes.android.core.PendingSend
 import dev.hermes.android.core.QueuedMessage
 import dev.hermes.android.core.Scope
+import dev.hermes.android.core.copy
 import dev.hermes.android.core.digest
 import dev.hermes.android.core.json
 import dev.hermes.android.data.*
 import kotlinx.coroutines.runBlocking
 import org.junit.Assert.*
 import org.junit.Test
+import java.io.File
 import java.util.UUID
 import android.content.Context
 import android.content.ContextWrapper
+import android.database.sqlite.SQLiteConstraintException
 import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.async
 import kotlinx.coroutines.launch
 import okhttp3.Protocol
 import okhttp3.Response
@@ -26,6 +31,129 @@ private const val LEGACY_OPENING_KIND = "xara-opening" // This test verifies the
 
 /** Real Android SQLite + keystore regression; never touches the owner's installed database. */
 class NativeProjectionStorageTest {
+    @Test fun twoCachesShareOneClaimAndAStaleAnswerLeavesTheNewAttempt() = runBlocking {
+        val db = database()
+        try {
+            val first = ProjectionCache(db, AppCipher())
+            val second = ProjectionCache(db, AppCipher())
+            val scope = Scope("https://outbox.example", "synthetic-owner", "default", "synthetic-chat")
+            val queued = QueuedMessage("One saved row")
+            val send = PendingSend.create(scope, Draft(queued.text), queued).copy(state = SEND_PREPARING)
+            first.write(scope, "draft", Draft(queued = listOf(queued)).encode(), true)
+            val gate = CompletableDeferred<Unit>()
+            val contenders = listOf(first, second).map { cache -> async { gate.await(); cache.claimQueued(send) } }
+            gate.complete(Unit)
+            assertEquals(1, contenders.count { it.await() != null })
+            val claimed = second.readMany(scope, listOf("draft", "pending"))
+            assertEquals("sending", Draft.decodeStored(claimed.getValue("draft")).queued.single().state)
+            assertEquals(send.encode(), claimed["pending"])
+
+            val retry = queued.heldAgain()
+            second.changeBox(scope) { it?.copy(queued = listOf(retry)) }
+            assertNotNull(first.finishQueued(send, send.encode()) { null })
+            val retired = second.readMany(scope, listOf("draft", "pending"))
+            assertEquals(retry.submissionId, Draft.decodeStored(retired.getValue("draft")).queued.single().submissionId)
+            assertNull(retired["pending"])
+        } finally { db.close() }
+    }
+
+    @Test fun aFailedReceiptWriteRollsBackBothTheClaimAndTheRetirement() = runBlocking {
+        val db = database()
+        try {
+            val cache = ProjectionCache(db, AppCipher())
+            val scope = Scope("https://outbox.example", "synthetic-owner", "default", "synthetic-chat")
+            val queued = QueuedMessage("Queue kept on write failure")
+            val send = PendingSend.create(scope, Draft(queued.text), queued).copy(state = SEND_PREPARING)
+            val initial = Draft(queued = listOf(queued)).encode()
+            val kinds = listOf("draft", "pending", "earlier-evidence", "synthetic-evidence")
+            val sql = db.openHelper.writableDatabase
+            fun rejectInsert(kind: String) {
+                val key = "${scope.key}:${kind.digest()}"
+                sql.execSQL("CREATE TRIGGER reject_checkpoint BEFORE INSERT ON projections WHEN NEW.`key` = '$key' " +
+                    "BEGIN SELECT RAISE(ABORT, 'synthetic checkpoint write refused'); END")
+            }
+            fun dropTrigger() = sql.execSQL("DROP TRIGGER IF EXISTS reject_checkpoint")
+            cache.write(scope, "draft", initial, true)
+            try {
+                rejectInsert("pending")
+                val claim = runCatching { cache.claimQueued(send) }.exceptionOrNull()
+                assertTrue("$claim", claim is SQLiteConstraintException && claim.message.orEmpty().contains("synthetic checkpoint write refused"))
+                assertEquals(mapOf("draft" to initial), cache.readMany(scope, kinds))
+
+                dropTrigger()
+                assertTrue(checkNotNull(cache.claimQueued(send)).ready)
+                val claimed = cache.readMany(scope, kinds)
+                assertEquals(send.encode(), claimed["pending"])
+                rejectInsert("synthetic-evidence")
+                val evidence = mapOf("earlier-evidence" to "first write", "synthetic-evidence" to "refused write")
+                val retire = runCatching { cache.finishQueued(send, send.encode(), evidence) { null } }.exceptionOrNull()
+                assertTrue("$retire", retire is SQLiteConstraintException && retire.message.orEmpty().contains("synthetic checkpoint write refused"))
+                assertEquals(claimed, cache.readMany(scope, kinds))
+            } finally { dropTrigger() }
+        } finally { db.close() }
+    }
+
+    @Test fun anOversizedLegacyReceiptSettlesOnlyItsOwnRowWithoutWritingAReceipt() = runBlocking {
+        val db = database()
+        try {
+            val cache = ProjectionCache(db, AppCipher())
+            val scope = Scope("https://outbox.example", "synthetic-owner", "default", "synthetic-chat")
+            val queued = QueuedMessage("Legacy words", createdAt = 1)
+            val next = QueuedMessage("The next message", createdAt = 2)
+            cache.write(scope, "draft", Draft(queued = listOf(queued, next)).encode(), true)
+            val oversized = Draft("x".repeat(MAX_PROJECTION_BYTES))
+            val send = PendingSend.create(scope, Draft(queued.text), queued).copy(state = SEND_PREPARING, draft = oversized)
+            val claim = checkNotNull(cache.claimQueued(send))
+            assertFalse(claim.ready)
+            val rows = cache.readMany(scope, listOf("draft", "pending"))
+            assertNull(rows["pending"])
+            val saved = Draft.decodeStored(rows.getValue("draft")).queued
+            assertTrue(saved.first().notSent())
+            assertEquals(queued.text, saved.first().text)
+            assertEquals(next, saved.last())
+        } finally { db.close() }
+    }
+
+    @Test fun aKeptPickThatCrossesTheInlineBudgetSettlesOnlyItsOwnClaim() = runBlocking {
+        val db = database()
+        val source = File.createTempFile("claim-budget", ".bin", ApplicationProvider.getApplicationContext<Context>().cacheDir)
+        try {
+            val cache = ProjectionCache(db, AppCipher())
+            val scope = Scope("https://outbox.example", "synthetic-owner", "default", "synthetic-chat")
+            // Android quotes each base64 slash twice in a pending receipt. A small amount of text can tip this pick over.
+            source.writeBytes(ByteArray(3 * 1024 * 1024 - 2048) { 0xff.toByte() })
+            val kept = ChatAttachmentStore.picked(source, "picked.bin", "application/octet-stream", scope, null)
+            val inline = kept.copy().apply {
+                remove(INLINE_RECEIPT_BYTES)
+                remove("staged_file")
+                remove("size")
+                put("staged_base64", "")
+            }
+            fun receipt(row: QueuedMessage, attachment: org.json.JSONObject) =
+                PendingSend.create(scope, Draft(row.text, attachments = listOf(attachment)), row)
+                    .copy(state = SEND_PREPARING, sentAt = 3)
+
+            val pick = QueuedMessage("", attachments = listOf(kept), createdAt = 1)
+            val available = MAX_PROJECTION_BYTES - APP_CIPHER_OVERHEAD -
+                receipt(pick, inline).encode().toByteArray().size - kept.getInt(INLINE_RECEIPT_BYTES)
+            assertTrue(available in 1..16_384)
+            val over = pick.copy(text = "x".repeat(available + 1))
+            val under = QueuedMessage("x".repeat(available - 1), attachments = listOf(kept), createdAt = 2)
+            val claim = receipt(over, kept)
+            val next = receipt(under, kept)
+            cache.write(scope, "draft", Draft(queued = listOf(over, under)).encode(), true)
+
+            val refused = checkNotNull(cache.claimQueued(claim))
+            assertFalse("Claim accepted an over-budget kept receipt", refused.ready)
+            assertNull(cache.read(scope, "pending"))
+            assertTrue(refused.box.queued.first().notSent())
+            assertEquals(over.copy(state = "settled", outcome = "cancelled").encode().toString(), refused.box.queued.first().encode().toString())
+            assertEquals(under.encode().toString(), refused.box.queued.last().encode().toString())
+            assertTrue(checkNotNull(cache.claimQueued(next)).ready)
+            assertEquals(next.encode(), cache.read(scope, "pending"))
+        } finally { source.delete(); db.close() }
+    }
+
     @Test fun originalEncryptedCookieBearerAndLoopbackRecordsRemainReadableWithoutRewritingThem() = runBlocking {
         val app = ApplicationProvider.getApplicationContext<Context>()
         val name = "legacy-auth-fixture-${UUID.randomUUID()}"
@@ -158,9 +286,10 @@ class NativeProjectionStorageTest {
             val old = NativeBearerRecord("old-access", "old-refresh", 100, "https://native.example", "alice", "default", "basic")
             store.write(AuthContext(old.origin, emptyList(), old.owner, bearer = old, backend = "hermes-dashboard"))
             val capturedVersion = store.authorityEpoch.readVersion()
+            val capturedAdmission = store.read(old.origin).signInAdmission
             val replacement = old.copy(accessToken = "new-access", refreshToken = "new-refresh")
             store.write(AuthContext(old.origin, emptyList(), old.owner, bearer = replacement, backend = "hermes-dashboard"))
-            assertFalse(store.removeIfUnchanged(old.origin, capturedVersion))
+            assertFalse(store.removeIfUnchanged(old.origin, capturedVersion, capturedAdmission))
             assertEquals(replacement, store.read(old.origin).bearer)
         }
     }
@@ -286,7 +415,8 @@ class NativeProjectionStorageTest {
             assertTrue(cache.readMany(scope.copy(owner = "other-owner"), listOf(kind, "another")).isEmpty())
             val damaged = cipher.encrypt(text.toByteArray(), newKey).apply { this[lastIndex] = (this[lastIndex].toInt() xor 1).toByte() }
             db.rows().put(Projection(newKey, scope.key, damaged, 1234L, true, damaged.size.toLong()))
-            assertTrue(runCatching { cache.read(scope, kind) }.isFailure)
+            // AEAD (cbcf98e2, 30 Nov, Root-directed): a row whose tag does not verify is a cache miss, never an exception out of the caller's transaction.
+            assertNull("A damaged encrypted draft is a cache miss", cache.read(scope, kind))
             assertNotNull("Damaged draft must remain recoverable", db.rows().get(newKey))
         } finally { db.close() }
     }
@@ -340,7 +470,7 @@ class NativeProjectionStorageTest {
                 val draft = Draft.decode(saved!!)
                 assertEquals("Photo for chat $chat", draft.queued.single().text)
                 assertEquals("its photo is whole", photoChars, draft.queued.single().attachments.single().getString("staged_base64").length)
-                assertNotNull("the outbox still sends it", nextOfflineToSend(draft))
+                assertNotNull("the outbox still sends it", nextOutboxToSend(draft))
             }
             assertEquals("chat-$chats", cache.read(account, "selected-session"))
         } finally { db.close() }

@@ -124,9 +124,12 @@ class ProfileTurnOnTest {
             val body = JSONObject(okio.Buffer().also { request.body!!.writeTo(it) }.readUtf8())
             body.keys().asSequence().sorted().joinToString(",", "{", "}") { "$it=${body.get(it)}" }
         }
-        fun client(profile: String = "work"): BeaconClient {
-            val sockets = WebSocket.Factory { _, _ -> error("no socket is needed here") }
-            return BeaconClient(AuthContext("https://native.example", emptyList(), "owner", profile, backend = "hermes-dashboard"), null, sockets) { builder ->
+        fun client(
+            profile: String = "work", owner: String = "owner", origin: String = "https://native.example", admission: SignInAdmission? = null,
+            sockets: WebSocket.Factory = WebSocket.Factory { _, _ -> error("no socket is needed here") },
+        ): BeaconClient {
+            val auth = AuthContext(origin, emptyList(), owner, profile, backend = "hermes-dashboard").also { it.signInAdmission = admission }
+            return BeaconClient(auth, null, sockets) { builder ->
                 builder.addInterceptor { chain ->
                     val request = chain.request(); seen += request
                     val (code, body) = answer(request)
@@ -228,8 +231,7 @@ class ProfileTurnOnTest {
         } finally { client.closeNative() }
     }
 
-    @Test(timeout = 15_000) fun twoConcurrentRefusalsBothSucceed() = runBlocking {
-        // Each refused request asks by itself; the plugin serialises turn-ons and answers a repeat without writing (changed: false).
+    @Test(timeout = 15_000) fun concurrentRefusalsOnActiveAndDetachedClientsShareOneTurnOn() = runBlocking {
         val bothRefused = CountDownLatch(2)
         val turnOns = AtomicInteger()
         val on = java.util.concurrent.atomic.AtomicBoolean()
@@ -237,15 +239,239 @@ class ProfileTurnOnTest {
             when {
                 request.url.encodedPath == path -> { val first = turnOns.incrementAndGet() == 1; on.set(true); 200 to """{"ok":true,"enabled":true,"changed":$first}""" }
                 on.get() -> 200 to """{"ticket":"fixture-ticket"}"""
-                else -> { bothRefused.countDown(); bothRefused.await(5, TimeUnit.SECONDS); 403 to refusalBody }
+                else -> { bothRefused.countDown(); check(bothRefused.await(5, TimeUnit.SECONDS)); 403 to refusalBody }
+            }
+        }
+        val client = wire.client()
+        val detached = client.detached()
+        try {
+            val answers = listOf(client, detached).map { requester ->
+                async(Dispatchers.IO) { requester.nativeRequest(ticket, "POST", JSONObject()).string("ticket") }
+            }.awaitAll()
+            assertEquals(listOf("fixture-ticket", "fixture-ticket"), answers)
+            assertEquals(1, turnOns.get())
+        } finally { detached.closeNative(); client.closeNative() }
+    }
+
+    @Test(timeout = 15_000) fun aConfirmedDisabledReplyStaysWithTheExactProfileAndSignIn() = runBlocking {
+        val wire = Wire { request ->
+            if (request.url.encodedPath == path) 200 to """{"enabled":false}""" else 403 to refusalBody
+        }
+        val admission = SignInAdmission("saved")
+        val clients = listOf(
+            wire.client(admission = admission),
+            wire.client(admission = admission),
+            wire.client(profile = "other", admission = admission),
+            wire.client(admission = SignInAdmission(admission.id)),
+            wire.client(owner = "another-owner", admission = admission),
+            wire.client(origin = "https://another.example", admission = admission),
+        )
+        try {
+            for (client in clients) {
+                val failure = runCatching { client.nativeRequest(ticket, "POST", JSONObject()) }.exceptionOrNull()
+                assertEquals(offLine, beaconOffLine(checkNotNull(failure)))
+            }
+            assertEquals(5, wire.bodies().size)
+        } finally { clients.forEach(BeaconClient::closeNative) }
+    }
+
+    @Test(timeout = 15_000) fun explicitTurnOnAndRetryBypassAndClearAConfirmedDisabledReply() = runBlocking {
+        val wire = Wire { request ->
+            if (request.url.encodedPath == path) 200 to """{"enabled":false}""" else 403 to refusalBody
+        }
+        val client = wire.client()
+        suspend fun refused() {
+            val failure = runCatching { client.nativeRequest(ticket, "POST", JSONObject()) }.exceptionOrNull()
+            assertEquals(offLine, beaconOffLine(checkNotNull(failure)))
+        }
+        try {
+            refused()
+            refused()
+            assertEquals(listOf("{auto=true,profile=work}"), wire.bodies())
+            assertEquals(false, client.turnOnBeaconForProfile(auto = false).opt("enabled"))
+            refused()
+            assertEquals(false, client.turnOnBeaconForProfile(auto = true).opt("enabled"))
+            refused()
+            assertEquals(listOf("{auto=true,profile=work}", "{profile=work}", "{auto=true,profile=work}",
+                "{auto=true,profile=work}", "{auto=true,profile=work}"), wire.bodies())
+        } finally { client.closeNative() }
+    }
+
+    private fun gatewayTicket() = json(
+        "canonical" to true, "profile" to "work", "path" to CANONICAL_SOCKET_PATH, "expires_in" to 25, "ticket" to "fixture-ticket",
+    )
+
+    private suspend fun assertConfirmedDisabled(client: BeaconClient) {
+        val failure = runCatching { client.nativeRequest(ticket, "POST", JSONObject()) }.exceptionOrNull()
+        assertTrue("$failure", failure is BeaconOffFailure && failure.reason == null)
+    }
+
+    @Test(timeout = 15_000) fun aVerifiedGatewayTicketClearsThePreviousDisabledReply() = runBlocking {
+        var available = false
+        val wire = Wire { request ->
+            when {
+                request.url.encodedPath == path -> 200 to """{"enabled":false}"""
+                available -> 200 to gatewayTicket().toString()
+                else -> 403 to refusalBody
+            }
+        }
+        val sockets = NativeOperationsTest.Fixture(canonical = true, profile = "work")
+        val client = wire.client(sockets = sockets)
+        try {
+            assertConfirmedDisabled(client)
+            available = true
+            client.nativeRpc("status")
+            assertTrue("The verified ticket opened the gateway", "status" in sockets.methods)
+            available = false
+            assertConfirmedDisabled(client)
+            assertEquals(listOf("{auto=true,profile=work}", "{auto=true,profile=work}"), wire.bodies())
+        } finally { client.closeNative() }
+    }
+
+    private fun rejectedGatewayTicketKeepsDisabledReply(reply: JSONObject) = runBlocking {
+        var available = false
+        val wire = Wire { request ->
+            when {
+                request.url.encodedPath == path -> 200 to """{"enabled":false}"""
+                available -> 200 to reply.toString()
+                else -> 403 to refusalBody
             }
         }
         val client = wire.client()
         try {
-            val answers = (1..2).map { async(Dispatchers.IO) { client.nativeRequest(ticket, "POST", JSONObject()).string("ticket") } }.awaitAll()
-            assertEquals(listOf("fixture-ticket", "fixture-ticket"), answers)
-            assertTrue("${turnOns.get()}", turnOns.get() in 1..2)
+            assertConfirmedDisabled(client)
+            assertEquals(1, wire.bodies().size)
+            available = true
+            val failure = runCatching { client.nativeRpc("status") }.exceptionOrNull()
+            assertTrue("$reply: $failure", failure is IllegalArgumentException)
+            available = false
+            assertConfirmedDisabled(client)
+            assertEquals("Automatic Turn on after rejected ticket", 1, wire.bodies().size)
         } finally { client.closeNative() }
+    }
+
+    @Test(timeout = 15_000) fun aGatewayTicketWithoutPathKeepsTheDisabledReply() =
+        rejectedGatewayTicketKeepsDisabledReply(gatewayTicket().apply { remove("path") })
+
+    @Test(timeout = 15_000) fun aGatewayTicketWithTheWrongPathKeepsTheDisabledReply() =
+        rejectedGatewayTicketKeepsDisabledReply(gatewayTicket().put("path", "/api/ws"))
+
+    @Test(timeout = 15_000) fun aGatewayTicketWithoutExpiryKeepsTheDisabledReply() =
+        rejectedGatewayTicketKeepsDisabledReply(gatewayTicket().apply { remove("expires_in") })
+
+    @Test(timeout = 15_000) fun aGatewayTicketWithExpiryOutOfRangeKeepsTheDisabledReply() =
+        rejectedGatewayTicketKeepsDisabledReply(gatewayTicket().put("expires_in", 26))
+
+    @Test(timeout = 15_000) fun aGatewayTicketWithBadSyntaxKeepsTheDisabledReply() =
+        rejectedGatewayTicketKeepsDisabledReply(gatewayTicket().put("ticket", "fixture,other-protocol"))
+
+    @Test(timeout = 15_000) fun aVerifiedFileTicketClearsThePreviousDisabledReply() =
+        fileTicketTurnOn("file", expectedPosts = 2)
+
+    @Test(timeout = 15_000) fun aFileTicketWithTheWrongPurposeKeepsTheDisabledReply() =
+        fileTicketTurnOn("chat", expectedPosts = 1)
+
+    private fun fileTicketTurnOn(purpose: String, expectedPosts: Int) = runBlocking {
+        val chatReply = gatewayTicket().put("attach_frame_limit", 384L * 1024 * 1024)
+            .put("attach_pieces", ATTACHMENT_PIECES_FORM).put("attach_file_limit", 256L * 1024 * 1024)
+        var refuseChatTicket = false
+        val wire = Wire { request ->
+            val file = request.body?.let { JSONObject(okio.Buffer().also(it::writeTo).readUtf8()).opt("purpose") } == "file"
+            when {
+                request.url.encodedPath == path -> 200 to """{"enabled":false}"""
+                file -> 200 to gatewayTicket().put("purpose", purpose).toString()
+                refuseChatTicket -> 403 to refusalBody
+                else -> 200 to chatReply.toString()
+            }
+        }
+        val sockets = NativeOperationsTest.Fixture(canonical = true, profile = "work").apply { relayPieces = true }
+        val client = wire.client(sockets = sockets)
+        val file = kotlin.io.path.createTempFile("synthetic", ".pdf").toFile()
+        try {
+            file.writeText("Synthetic file")
+            val binding = client.nativeSession("stored-a")
+            val lease = client.nativeTurnLease(binding.storedSessionId, binding.runtimeSessionId)
+            refuseChatTicket = true
+            assertConfirmedDisabled(client)
+            assertEquals(1, wire.bodies().size)
+            val staged = runCatching {
+                client.nativeTurnRpc(lease, "file.attach", json("session_id" to binding.runtimeSessionId, "name" to "fixture.pdf"),
+                    InlineFile(file, "data_url", "data:application/pdf;base64,"))
+            }
+            if (purpose == "file") {
+                assertEquals("@file:attachments/fixture.pdf", staged.getOrThrow().getString("ref_text"))
+            } else {
+                val failure = staged.exceptionOrNull()
+                assertTrue("$failure", failure is AttachmentStalled)
+                assertEquals("Invalid file connection admission", failure?.cause?.cause?.message)
+                assertFalse("file.attach" in sockets.methods)
+            }
+            assertConfirmedDisabled(client)
+            assertEquals("Automatic Turn on after file ticket", expectedPosts, wire.bodies().size)
+        } finally { client.closeNative(); file.delete() }
+    }
+
+    @Test(timeout = 15_000) fun aTicketFromAReplacedSignInClearsNeitherDisabledReply() = runBlocking {
+        val original = SignInAdmission("saved")
+        val replacement = SignInAdmission(original.id)
+        lateinit var client: BeaconClient
+        var available = false
+        val wire = Wire { request ->
+            when {
+                request.url.encodedPath == path -> 200 to """{"enabled":false}"""
+                available -> {
+                    client.markAuthPersisted(replacement)
+                    200 to gatewayTicket().toString()
+                }
+                else -> 403 to refusalBody
+            }
+        }
+        val sockets = NativeOperationsTest.Fixture(canonical = true, profile = "work")
+        client = wire.client(admission = original, sockets = sockets)
+        val originalPeer = client.detached()
+        try {
+            assertConfirmedDisabled(originalPeer)
+            val replacementPeer = wire.client(admission = replacement)
+            try { assertConfirmedDisabled(replacementPeer) } finally { replacementPeer.closeNative() }
+            assertEquals(2, wire.bodies().size)
+            available = true
+            client.nativeRpc("status")
+            assertSame(replacement, client.capturedSignInAdmission())
+            assertTrue("The late ticket reached the gateway", "status" in sockets.methods)
+            available = false
+            assertConfirmedDisabled(originalPeer)
+            assertConfirmedDisabled(client)
+            assertEquals(2, wire.bodies().size)
+        } finally { originalPeer.closeNative(); client.closeNative() }
+    }
+
+    @Test(timeout = 15_000) fun aLateRefusalDoesNotAskAgainWhileTheOwnersTurnOnIsWaiting() = runBlocking {
+        val ownerStarted = CountDownLatch(1)
+        val releaseOwner = CountDownLatch(1)
+        val wire = Wire { request ->
+            val body = request.body?.let { JSONObject(okio.Buffer().also(it::writeTo).readUtf8()) }
+            when {
+                request.url.encodedPath != path -> 403 to refusalBody
+                body?.optBoolean("auto") == true -> 200 to """{"enabled":false}"""
+                else -> {
+                    ownerStarted.countDown()
+                    check(releaseOwner.await(5, TimeUnit.SECONDS))
+                    200 to """{"enabled":true}"""
+                }
+            }
+        }
+        val client = wire.client()
+        val detached = client.detached()
+        try {
+            assertTrue(runCatching { client.nativeRequest(ticket, "POST", JSONObject()) }.exceptionOrNull() is BeaconOffFailure)
+            val owner = async(Dispatchers.IO) { client.turnOnBeaconForProfile(auto = false) }
+            try {
+                assertTrue(ownerStarted.await(5, TimeUnit.SECONDS))
+                assertTrue(runCatching { detached.nativeRequest(ticket, "POST", JSONObject()) }.exceptionOrNull() is BeaconOffFailure)
+                assertEquals(listOf("{auto=true,profile=work}", "{profile=work}"), wire.bodies())
+            } finally { releaseOwner.countDown() }
+            assertEquals(true, owner.await().opt("enabled"))
+        } finally { detached.closeNative(); client.closeNative() }
     }
 
     @Test(timeout = 15_000) fun anEndedSignInDuringTheTurnOnIsTheSignInPromptNotTheRetryLine() = runBlocking {

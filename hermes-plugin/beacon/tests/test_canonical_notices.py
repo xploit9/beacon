@@ -6,9 +6,12 @@ import importlib.util
 import json
 from pathlib import Path
 import sys
+import threading
+import time
 from types import SimpleNamespace
 
 import pytest
+from store_fixtures import session_authority
 from test_mobile import harness
 from test_canonical_same_chat import canonical_call, subject
 
@@ -17,8 +20,9 @@ from test_canonical_same_chat import canonical_call, subject
 def native_notice(canonical_call, monkeypatch, tmp_path):
     import hermes_constants
     from hermes_cli import profiles
-    from hermes_state import SessionDB
-    from hermes_state_runtime import RuntimeStoreError, begin_runtime_epoch, claim_session_input, settle_session_input
+    from store_fixtures import native_handle, open_db
+    from store_fixtures import runtime_error, begin_runtime_epoch, claim_session_input, settle_session_input
+    RuntimeStoreError = runtime_error()
     from gateway.config import Platform
     from gateway.session import SessionSource
     from gateway.session_authority import LiveSession, SessionAuthority
@@ -30,13 +34,13 @@ def native_notice(canonical_call, monkeypatch, tmp_path):
     api, client, cfg, sessions, make_session, _, server = canonical_call
     observer = sys.modules['beacon_observers']
     transport = sys.modules['beacon_canonical_transport']
-    db = SessionDB(tmp_path / 'notice-native.sqlite')
+    db = open_db(tmp_path / 'state.db')
     db.create_session('same-chat', 'local', user_id=subject())
     epoch = begin_runtime_epoch(db, instance_id='notice-instance')
     runner = SimpleNamespace(config=SimpleNamespace(multiplex_profiles=False), _draining=False,
                              _voice_key_for_source=lambda source: 'test-route', _adapter_for_source=lambda source: None,
                              session_runtime_descriptor={'state': 'ready', 'instance_id': 'notice-instance', 'authority_epoch': epoch})
-    authority = SessionAuthority(runner, profile_id=str(tmp_path), instance_id='notice-instance', db=db, epoch=epoch)
+    authority = session_authority(runner, profile_id=str(tmp_path), instance_id='notice-instance', db=db, epoch=epoch)
     runner.session_authority = authority
     live = LiveSession(SessionSource(platform=Platform.LOCAL, chat_id='same-chat', user_id=subject(), chat_type='dm'), 'test-route')
     authority.sessions['same-chat'] = live
@@ -51,7 +55,7 @@ def native_notice(canonical_call, monkeypatch, tmp_path):
     @contextmanager
     def profile_db(params, **kwargs):
         assert params['profile'] == 'default'
-        yield db
+        yield native_handle(db)
     monkeypatch.setattr(server, '_profile_db', profile_db)
     monkeypatch.setattr(hermes_constants, 'get_hermes_home', lambda: tmp_path)
     monkeypatch.setattr(profiles, 'profile_matches_home', lambda profile, home: profile == 'default' and home == tmp_path)
@@ -94,6 +98,19 @@ def native_notice(canonical_call, monkeypatch, tmp_path):
         tokens = approval_context.set_current_observability_context(turn_id=claimed['admission_id'], tool_call_id='synthetic-call', session_id='same-chat')
         try:
             with human_input_request(kind, prompt='Synthetic question?', **({'session_key': 'synthetic-key'} if kind == 'approval' else {})) as human:
+                if drive.publish:
+                    stamp = {'authority_epoch': epoch, 'admission_id': claimed['admission_id'], 'execution_generation': claimed['generation']}
+                    # The native claim normally stamps the stream before the hook. Tests claim their own row.
+                    assert live.event_stream.execution == stamp
+                    entry = SimpleNamespace(clarify_id='canonical-card', question='Synthetic question?', choices=['Blue'],
+                                            multi_select=False, event=threading.Event())
+                    monkeypatch.setitem(sys.modules, 'gateway.run', SimpleNamespace(_redact_approval_command=lambda text: text))
+                    live.controls.register_clarify('same-chat', claimed['generation'], entry)
+                    deadline = time.monotonic() + 2
+                    while not notice_rows(api) and time.monotonic() < deadline: time.sleep(0.01)
+                    with api.mobile.connect() as conn:
+                        drive.projected = [dict(r) for r in conn.execute('SELECT * FROM notices')]
+                    entry.event.set()  # another native surface settled the underlying waiter
                 waits.append(notice_rows(api))
                 api.activity.sync(api.mobile, api.native, 'owner', 'basic', 'default')  # the dashboard watcher's pass meanwhile
                 waits.append(notice_rows(api))
@@ -158,6 +175,9 @@ def native_notice(canonical_call, monkeypatch, tmp_path):
             async def handle(event):
                 assert event.source.user_id in (subject(),api.native.execution_subject('owner','basic',subject())) and event.text == 'Synthetic text task'
                 if asks:
+                    if drive.publish:
+                        live.event_stream.execution = {'authority_epoch': epoch, 'admission_id': claimed['admission_id'],
+                                                       'execution_generation': claimed['generation']}
                     ask(asks, claimed)
                 else:
                     emit()
@@ -181,6 +201,7 @@ def native_notice(canonical_call, monkeypatch, tmp_path):
             await asyncio.gather(relay, return_exceptions=True)
             authority.executing.pop('same-chat', None)
     drive.waits = waits
+    drive.publish = False
     try:
         yield api, client, sessions, make_session, seen, drive
     finally:
@@ -191,6 +212,18 @@ def notice_rows(api):
     with api.mobile.connect() as conn:
         return [(row['id'], row['kind'], row['state'], row['principal'], row['conversation'], row['activity_key'])
                 for row in conn.execute('SELECT * FROM notices ORDER BY seq')]
+
+
+def test_hook_uuid_is_independent_of_the_canonical_notice_and_external_settlement(native_notice):
+    api, _, _, _, _, drive = native_notice
+    drive.publish = True
+    asyncio.run(drive(asks='clarify'))
+    row, = drive.projected
+    assert (row['request_id'], row['conversation'], row['runtime'], row['principal']) == ('canonical-card', 'same-chat', 'same-chat', subject())
+    deadline = time.monotonic() + 2
+    while len(notice_rows(api)) < 2 and time.monotonic() < deadline: time.sleep(.01)
+    assert [(r[1], r[2], r[5]) for r in notice_rows(api)] == [
+        ('clarify', 'settled', row['id']), ('activity_end', 'pending', row['id'])]
 
 
 @pytest.mark.parametrize('live_call', [False, True])  # the call screen cannot show it, so a question in the call's chat alerts too

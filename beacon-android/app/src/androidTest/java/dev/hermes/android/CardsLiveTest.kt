@@ -56,6 +56,13 @@ class CardsLiveTest {
         var createdScope: Scope? = null
         val title = "Beacon cards QA ${UUID.randomUUID()}"
         val directory = File(app.filesDir, "cards-live").apply { mkdirs() }
+        val answerCase = InstrumentationRegistry.getArguments().getString("beaconAnswerCase")
+        val restartStage = answerCase == "send-kill" && InstrumentationRegistry.getArguments().getString("beaconRestartFixture") == "1"
+        require(answerCase != "send-kill" || restartStage)
+        var restartReady = false
+        val answerProbe = answerCase?.let { AnswersLiveProbe(compose, vm) }
+        val steerCases = InstrumentationRegistry.getArguments().getString("beaconSteerCases")?.split(',')?.filter(String::isNotBlank)
+        val steerProbe = steerCases?.let { SteerLiveProbe(compose, vm) }
         fun shot(name: String) {
             compose.waitForIdle()
             val bitmap = InstrumentationRegistry.getInstrumentation().uiAutomation.takeScreenshot() ?: return
@@ -64,15 +71,32 @@ class CardsLiveTest {
         }
         try {
             loginLiveTest(app, origin, credentials)
+            answerProbe?.observeSockets(app)
+            steerProbe?.observeSockets(app)
             withContext(Dispatchers.Main.immediate) { vm.connect(origin) }.join()
-            await("connected") { vm.ui.value.connected && vm.client != null }
+            await("connected") { vm.ui.value.connected && vm.client != null && !vm.ui.value.restoringSession }
             withContext(Dispatchers.Main.immediate) { vm.finishSetupWizard(keepConnected = false) }
+            withContext(Dispatchers.Main.immediate) { vm.initialChatOpening() }?.join()
+            await("setup selection to settle") { !vm.ui.value.newChatOpening && !vm.ui.value.restoringSession }
             val previous = vm.chat.value.sessionId
+            answerProbe?.expectedTitle = title
+            steerProbe?.expectedTitle = title
             withContext(Dispatchers.Main.immediate) { vm.newChat(json("title" to title, "model" to "command-code/deepseek-deepseek-v4.1-flash", "model_provider" to "custom:opencodex")) }.join()
-            await("the QA chat") { vm.chat.value.sessionId.isNotBlank() && vm.chat.value.sessionId != previous && vm.chat.value.title == title && vm.chat.value.projectionReady }
+            await("the QA chat") { vm.chat.value.sessionId.isNotBlank() && vm.chat.value.sessionId != previous &&
+                (vm.chat.value.title == title || vm.chat.value.sessionId == answerProbe?.createdSession) &&
+                vm.chat.value.projectionReady && vm.authenticatedScope()?.session == vm.chat.value.sessionId }
             val scope = requireNotNull(vm.authenticatedScope())
             require(app.cache.read(scope, "client-created-shell") != null) { "The QA chat was not proven to be newly created" }
             createdScope = scope
+            if (answerProbe != null) {
+                answerProbe.run(requireNotNull(answerCase), scope)
+                restartReady = restartStage
+                return@runBlocking
+            }
+            if (steerProbe != null) {
+                steerProbe.run(requireNotNull(steerCases), scope)
+                return@runBlocking
+            }
             say("chat created, model command-code/deepseek-deepseek-v4.1-flash via custom:opencodex")
 
             // The check's own folder for the writes Hermes asks about (a literal relative path; both are denied, so it is never made).
@@ -135,7 +159,10 @@ class CardsLiveTest {
             shot("4-after")
             say("CARDS_LIVE_RESULT cardStayed=$cardStayed")
         } finally {
-            for (command in listOf("svc wifi enable", "svc data enable")) try { shell(command) } catch (_: Throwable) {}
+            // The leased runner force-stops this process. The verifier owns this one synthetic chat and its cleanup.
+            if (restartReady) return@runBlocking
+            if (answerProbe != null) vm = answerProbe.currentModel
+            if (answerProbe == null) for (command in listOf("svc wifi enable", "svc data enable")) try { shell(command) } catch (_: Throwable) {}
             File(directory, "log.txt").writeText(log.toString())
             try {
                 val scope = createdScope
@@ -143,14 +170,24 @@ class CardsLiveTest {
                     if (vm.chat.value.streamId.isNotBlank()) withContext(Dispatchers.Main.immediate) { vm.cancel() }.join()
                     withTimeoutOrNull(20_000) { while (vm.chat.value.streamId.isNotBlank()) delay(100) }
                     val current = requireNotNull(vm.client).get("/api/session", mapOf("session_id" to scope.session))
-                    require(current.string("session_id") == scope.session && current.string("title") == title) { "The QA conversation identity changed; it was not deleted" }
-                    withContext(Dispatchers.Main.immediate) { vm.action("/api/session/delete", json("session_id" to scope.session), refresh = false, successNotice = "") }.join()
-                    val gone = runCatching { requireNotNull(vm.client).get("/api/session", mapOf("session_id" to scope.session)) }.exceptionOrNull()
-                    say("cleanup: deleted=${gone is ApiFailure && gone.status == 404}")
+                    require(current.string("session_id") == scope.session && (current.string("title") == title || answerProbe?.createdSession == scope.session || steerProbe?.createdSession == scope.session)) { "The QA conversation identity changed; it was not deleted" }
+                    val gone = if (answerProbe != null) answerProbe.deleteQaChat(scope, title) else {
+                        withContext(Dispatchers.Main.immediate) { vm.action("/api/session/delete", json("session_id" to scope.session), refresh = false, successNotice = "") }.join()
+                        val error = runCatching { requireNotNull(vm.client).get("/api/session", mapOf("session_id" to scope.session)) }.exceptionOrNull()
+                        error is ApiFailure && error.status == 404
+                    }
+                    say("cleanup: deleted=$gone")
+                    steerProbe?.record("cleanup session=${scope.session} gone=$gone")
+                    if (answerProbe != null) {
+                        answerProbe.record("cleanup session=${scope.session} gone=$gone")
+                        check(gone) { "Demo chat cleanup requires verification" }
+                    }
                     (listOf("draft", "pending", "session", "running-turn")).forEach { app.cache.delete(scope, it) }
                     File(directory, "log.txt").writeText(log.toString())
                 }
             } finally {
+                answerProbe?.closeNoticeActivity()
+                if (answerProbe != null || steerProbe != null) vm.profileSwitchClientFactoryForTest = null
                 try { app.auth.remove(origin) } finally { app.preferences.updateData { prior } }
             }
         }
@@ -158,7 +195,7 @@ class CardsLiveTest {
 
     private fun state(vm: BeaconViewModel): String {
         val chat = vm.chat.value; val ui = vm.ui.value
-        return "connected=${ui.connected} error='${ui.error}' notice='${ui.notice}' stream='${chat.streamId}' status='${chat.status}' approval='${chat.approval?.string("approval_id", "")}' messages=${chat.messages.size}"
+        return "connected=${ui.connected} tab=${ui.tab} opening=${ui.newChatOpening} createError=${ui.newChatError.isNotBlank()} botMode=${ui.botModeEnabled} selected=${chat.sessionId.isNotBlank()} ready=${chat.projectionReady} error=${ui.error.isNotBlank()} stream=${chat.streamId.isNotBlank()} approval=${chat.approval != null} messages=${chat.messages.size}"
     }
     private fun androidx.compose.ui.test.junit4.ComposeTestRule.onAllNodesWithTextSafe(text: String): Boolean = onAllNodesWithText(text).fetchSemanticsNodes().isNotEmpty()
 }

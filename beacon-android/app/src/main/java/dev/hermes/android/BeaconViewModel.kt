@@ -4,6 +4,7 @@ import android.app.Application
 import android.Manifest
 import android.app.NotificationManager
 import android.content.Context
+import android.content.SharedPreferences
 import android.content.pm.PackageManager
 import android.net.Uri
 import android.os.Build
@@ -18,8 +19,11 @@ import androidx.lifecycle.SavedStateHandle
 import androidx.lifecycle.viewModelScope
 import dev.hermes.android.core.*
 import dev.hermes.android.data.*
+import dev.hermes.android.push.noticeReviewId
+import dev.hermes.android.push.noticeReviewEnded
 import dev.hermes.android.ui.AttachedMedia
 import dev.hermes.android.ui.CommandReport
+import dev.hermes.android.ui.KanbanHandOff
 import dev.hermes.android.ui.commandNoticeText
 import dev.hermes.android.ui.commandRanClearsDraft
 import dev.hermes.android.ui.commandReportIsLong
@@ -43,9 +47,10 @@ import dev.hermes.android.voice.failedCallConversation
 import dev.hermes.android.voice.transcriptsFor
 import dev.hermes.android.voice.deriveCallEndTitle
 import dev.hermes.android.voice.renameCallChat
-import dev.hermes.android.voice.interleaveCallMessages
 import kotlinx.coroutines.*
+import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.flow.*
+import kotlinx.coroutines.selects.select
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.sync.withPermit
@@ -54,17 +59,63 @@ import org.json.JSONObject
 import java.io.File
 
 private val streamIdPattern = Regex("[A-Za-z0-9_.:-]{1,256}")
+
+/** A chat id as the cache and the fixture spell it. */
+private val storedChatId = Regex("[A-Za-z0-9][A-Za-z0-9_.:-]{0,255}")
+/** The chats a profile's saved previews name, by the "profile:chat" key each entry is stored under. */
+/**
+ * REVIEW-DELTA6-129 NIT 2: the admission a closed chat's done frame ended, when it says the turn was interrupted. Null for any other frame; "" when
+ * the frame's two admission stamps name different turns (it settles none).
+ */
+internal fun interruptedFrameAdmission(event: SseEvent): String? {
+    if (event.type != "done") return null
+    val payload = event.payload()
+    if (payload.string("status") != "interrupted") return null
+    val stamp = payload.string("turn_admission_id")
+    val named = payload.string("admission_id")
+    return if (stamp.isBlank() || named.isBlank() || stamp == named) stamp.ifBlank { named } else ""
+}
+
+/** The copies a stopped turn's frame settles: Hermes accepted this queue copy and no row proves it arrived. */
+internal fun interruptedCopySettledBy(row: QueuedMessage, admission: String): Boolean =
+    admission.isNotBlank() && row.kind == "queue" && row.state == "accepted" && row.admissionId == admission
+
+/** The open chat's copy that [settleOpenRun] reads again once its admission is settled: matched by admission only. */
+internal fun openRunCopyAwaitingSettlement(row: QueuedMessage): Boolean =
+    row.kind == "queue" && row.state in setOf("accepted", "unknown") && row.rowId.isBlank() && row.admissionId.isNotBlank()
+
+internal fun glanceChatIds(raw: String?): Set<String> =
+    raw?.let { runCatching { JSONObject(it) }.getOrNull() }?.optJSONObject("rows")?.keys()?.asSequence().orEmpty()
+        .mapNotNull { key -> key.substringAfterLast(':').takeIf { it.matches(storedChatId) } }.toSet()
+
 private const val MAX_CHAT_ATTACHMENT_BYTES = 12L * 1024 * 1024
 private const val LOCAL_CHECKPOINT_LIMIT_BYTES = 16L * 1024 * 1024
+
+/** A chat file can be staged locally while the connection's limits are unavailable. */
+internal suspend fun pickedChatAttachmentLimits(active: BeaconClient?): Pair<Boolean, AttachmentLimits>? {
+    if (active == null || active.scope.origin in HermesReach.origins.value) return null
+    return try { withTimeoutOrNull(REACH_PROBE_MS) { active.nativeAttachmentLimits() } }
+    catch (e: CancellationException) { throw e }
+    catch (_: Exception) { null }
+}
+
 /** Value of the client-created-shell marker for a chat opened with options; a plain one keeps "1". */
 private const val KEPT_APART_SHELL = "apart"
 /** S1: how long the box's Send waits for Hermes' answer about the turn before it says it could not reach Hermes. */
 internal const val EXPLICIT_DRAIN_LOOK_MS = 10_000L
+/**
+ * steer-129 part 6: how long the chat's own socket stays open, bound, after the app goes to the background, so a quick return needs no new
+ * socket and no cold resume (Hermes parks a chat with no viewer for about 20 s, then a reopen pays its full resume). No wakelock or service:
+ * a frozen app keeps the socket as it is, and the first request after the return checks it ([dev.hermes.android.data.NATIVE_KEPT_CHECK_MS]).
+ */
+internal const val BACKGROUND_KEEP_MS = 90_000L
 /** Tries (and the wait between them) the command list takes to load again after a profile switch. */
 internal const val COMMAND_RELOAD_TRIES = 3
 internal const val COMMAND_RELOAD_DELAY_MS = 2_000L
 /** Per-conversation marker (the cache is scoped by origin, account, profile and session): Beacon delivered a prompt here and has not seen that reply end. It survives process death and expires with the cache. */
 private const val RUN_MARKER = "running-turn"
+/** A Stop whose interrupt frame has not arrived when this process ends: the chat that reopens settles that admission, so no accepted row outlives its turn. */
+internal const val STOP_MARKER = "stopped-turn"
 /** R2C: the turn the open chat shows ({"stream_id", "submission_id"}), kept with the chat so a cold start paints it on its first frame. */
 internal const val LIVE_TURN = "live-turn"
 /** How many finished turns a thread's wanted name is asked for when Hermes refuses it for a reason other than "that title is taken". */
@@ -375,10 +426,15 @@ data class Message(val id: String, val role: String, val text: String, val reaso
             // they typed; the stored content still names the file when a display text hides the note.
             val typed = if (role == "user" && mentionsHermesNote(shown)) splitAttachedMedia(shown) else null
             val stored = if (role == "user" && typed == null) messageContentText("user", o.opt("content")).takeIf { it != shown && mentionsHermesNote(it) }?.let { splitAttachedMedia(it).media }.orEmpty() else emptyList()
+            // Older locally retained replies stored a guessed clock under "timestamp".
+            val serverTime = if (o.string("display_kind") == "unconfirmed_reply" && o.string("id").startsWith("unconfirmed")) 0L
+                else recordedMessageTime(o.opt("timestamp"))
+            val tapped = if (role == "user") recordedMessageTime(o.opt("_sent_at")) else 0L
+            val at = tapped.takeIf { it > 0 } ?: serverTime.takeIf { it > 0 } ?: recordedMessageTime(o.opt("_observed_at"))
             val text = typed?.text ?: shown
             val media = (typed?.media.orEmpty() + stored).distinctBy { it.path }
             val snapshots = o.optJSONObject("_media_snapshots")?.let { values -> values.keys().asSequence().take(256).mapNotNull { path -> values.optString(path).takeIf(::validMediaSnapshot)?.takeIf { path.length in 1..8192 && path.none { it.code < 32 || it.code == 127 } }?.let { path to it.lowercase() } }.toMap() }.orEmpty()
-            return Message(o.string("id", o.string("message_id", o.string("row_id", o.string("_row_id", o.string("tool_call_id", "${o.string("role")}:$index"))))), role, text, o.string("reasoning", o.string("reasoning_content")), o.rows("tool_calls"), o.rows("attachments") + parts.filter { it.string("type").contains("image") }, snapshots, sessionId, o.optBoolean("interrupted") || o.optJSONObject("display_metadata")?.optBoolean("interrupted") == true || o.string("finish_reason") == "cancelled", o.optJSONObject("display_metadata")?.optString("channel") == "voice", recordedAt = recordedMessageTime(o.opt("timestamp")), displayKind = o.string("display_kind"), media = media,
+            return Message(o.string("id", o.string("message_id", o.string("row_id", o.string("_row_id", o.string("tool_call_id", "${o.string("role")}:$index"))))), role, text, o.string("reasoning", o.string("reasoning_content")), o.rows("tool_calls"), o.rows("attachments") + parts.filter { it.string("type").contains("image") }, snapshots, sessionId, o.optBoolean("interrupted") || o.optJSONObject("display_metadata")?.optBoolean("interrupted") == true || o.string("finish_reason") == "cancelled", o.optJSONObject("display_metadata")?.optString("channel") == "voice", recordedAt = at, displayKind = o.string("display_kind"), media = media,
                 failure = o.optJSONObject("display_metadata")?.optJSONObject("error_surface")?.takeIf { o.string("display_kind") == "failed_turn" }?.toString().orEmpty(),
                 submission = if (role == "user") rowSubmissionId(o) else "")
         }
@@ -405,6 +461,38 @@ internal fun decodeChatAlerts(raw: String): List<ChatAlert> = runCatching { JSON
 
 internal fun stoppingNoticeAfterEvent(notice: String, event: String): String =
     if (notice == "Stopping…" && event in setOf("done", "state_saved", "cancel", "stream_end", "error", "apperror")) "" else notice
+
+private const val LEARNING_NOTICE_MEMORY = 20
+private val learningSkillLine = Regex("^Skill '.*' (created|rewritten|patched|written|removed|deleted)\\b")
+/**
+ * Hermes' background self-improvement review, in its own words: "Self-improvement review: Skill 'x' patched".
+ * The chat draws the status row's own glyph, so the leading emoji Hermes sends with it is dropped here.
+ * Null for every other status line, which keeps Hermes' ordinary warnings unchanged.
+ */
+internal fun learningNoticeLine(value: String): String? {
+    val text = value.trim()
+    if (text.isBlank()) return null
+    val learning = text.contains("Self-improvement review:", ignoreCase = true) ||
+        text.startsWith("Memory updated", ignoreCase = true) || text.startsWith("User profile updated", ignoreCase = true) ||
+        learningSkillLine.containsMatchIn(text)
+    return if (learning) text.replaceFirst(Regex("^[^\\p{L}\\p{N}]+"), "").trim().ifBlank { null } else null
+}
+/**
+ * A learning line waits while this chat's reply streams; once it settles, [releaseTerminalChat] shows the last one
+ * that was not shown before. A line for another chat never reaches this chat's status, and a repeat is dropped.
+ */
+internal fun ChatState.learningWarning(eventSession: String, chatSession: String, value: String): ChatState? {
+    if (eventSession.isNotBlank() && eventSession != chatSession) return this
+    val line = learningNoticeLine(value) ?: return null
+    if (line in shownLearning) return this
+    return if (streamId.isNotBlank()) copy(heldLearning = line)
+    else copy(status = line, shownLearning = (shownLearning + line).takeLast(LEARNING_NOTICE_MEMORY))
+}
+/** The turn is over: show its held learning line once, unless it was already shown in this chat. */
+internal fun ChatState.revealLearning(): ChatState {
+    val line = heldLearning.takeIf { it.isNotBlank() && it !in shownLearning } ?: return copy(heldLearning = "")
+    return copy(status = line, heldLearning = "", shownLearning = (shownLearning + line).takeLast(LEARNING_NOTICE_MEMORY))
+}
 
 /** Status after a history render. A refresh during an in-flight send keeps it in flight (otherwise the unknown-outcome banner would flash). */
 /** Errors that end the native sign-in. A plugin's 401 is not one: a no-account loopback dashboard answers 401 to plugin routes. */
@@ -472,10 +560,23 @@ internal fun sendArrived(rowId: String, messages: List<Message>): Boolean =
  * CHATQA-121 follow-up 5: Hermes' own user row for [submissionId] among history [rows]: the turn saves the client's submission id in the row's display
  * metadata (gateway/session_display.py:65-82 submission_turn_scope). Null when no row carries it.
  */
-internal fun submissionRowId(rows: List<JSONObject>, submissionId: String): String? = submissionId.takeIf(String::isNotBlank)?.let { id ->
-    rows.lastOrNull { row -> row.string("role") == "user" && (row.optJSONObject("display_metadata")
-        ?: (row.opt("display_metadata") as? String)?.let { runCatching { JSONObject(it) }.getOrNull() })?.opt("submission_id") == id }
-        ?.let { row -> row.string("row_id", row.string("_row_id", row.string("id"))).takeIf(String::isNotBlank) }
+internal fun submissionRowId(rows: List<JSONObject>, submissionId: String): String? =
+    savedSendRow(rows, submissionId, "", "")
+
+/** Hermes persists the client's request id in display metadata and its own admission id as the platform message id. */
+private fun savedSendRow(rows: List<JSONObject>, submission: String, admission: String, rowId: String): String? {
+    fun id(row: JSONObject) = row.string("row_id", row.string("_row_id", row.string("id")))
+    val users = rows.filter { it.string("role") == "user" }
+    val named = users.filter { submission.isNotBlank() && rowSubmissionId(it) == submission ||
+        admission.isNotBlank() && it.string("platform_message_id") == admission }
+    // A transcript rewrite can assign the same message a new SQLite row number.
+    val match = if (named.isNotEmpty()) named.singleOrNull() else users.singleOrNull { rowId.isNotBlank() && id(it) == rowId }
+    if (match == null) return null
+    val stamp = rowSubmissionId(match)
+    val platform = match.string("platform_message_id")
+    if (submission.isNotBlank() && stamp.isNotBlank() && stamp != submission ||
+        admission.isNotBlank() && platform.isNotBlank() && platform != admission) return null
+    return id(match).takeIf { it.isNotBlank() }
 }
 /** Follow-up 5: the request may have reached Hermes and only its answer was lost (the gateway cannot tell whether the bytes left). */
 internal fun answerLost(e: Throwable): Boolean = generateSequence(e) { it.cause }.take(8).any { it.message == NATIVE_OUTCOME_UNKNOWN }
@@ -486,7 +587,18 @@ internal fun answerLost(e: Throwable): Boolean = generateSequence(e) { it.cause 
 internal fun admissionConflict(e: Throwable): Boolean = generateSequence(e) { it.cause }.take(8)
     .any { it is NativeRefusal && it.message == "admission_conflict" && it.field == "request_id" }
 /** Follow-up 5: a send whose answer was lost can be asked again only with exactly its first payload: text alone, or with the staged attachments that payload carried. */
-internal fun askableAgain(send: PendingSend): Boolean = send.submissionSaved && send.submissionId.isNotBlank() && (send.draft.attachments.isEmpty() || send.staged.isNotBlank())
+internal fun askableAgain(send: PendingSend): Boolean = send.deletedRetryChat.isBlank() &&
+    send.state !in setOf("legacy", SEND_PREPARING, SEND_ADMITTED) && send.submissionSaved &&
+    send.submissionId.isNotBlank() && (send.draft.attachments.isEmpty() || send.staged.isNotBlank())
+/** fixrev-send-129 (REVIEW-5LANES-129 MUST 1): a send's record before its write (files staging, chat binding). Nothing of it reached Hermes. */
+internal const val SEND_PREPARING = "preparing"
+private const val SEND_ADMITTED = "admitted"
+/** The submission ids whose pre-write phase runs in this process now; process-wide, as the assist overlay has its own view model on the same cache. */
+internal val sendsBeforeWrite: MutableSet<String> = java.util.concurrent.ConcurrentHashMap.newKeySet()
+private val sendsOnTheirWay: MutableSet<String> = java.util.concurrent.ConcurrentHashMap.newKeySet()
+/** fixrev-send-129: a send Hermes can never name: no row id or admission, and a route that stamps nothing (legacy) or no saved submission id. */
+internal inline fun sendNobodyCanName(send: PendingSend, authority: () -> Boolean = { true }): Boolean = send.rowId.isBlank() && send.admissionId.isBlank() &&
+    when (send.state) { "legacy" -> true; "canonical", SEND_PREPARING, SEND_ADMITTED -> false; else -> !send.submissionSaved || !authority() }
 /**
  * Follow-up 5: the request the first attempt made (send() and the outbox build it the same way), asked again under its submission id. Hermes
  * answers with the admission it holds under that id, or admits it once if it never arrived (hermes_state_runtime.py admit_session_input).
@@ -709,6 +821,18 @@ internal fun steersPairedOnRender(queued: List<QueuedMessage>, rows: List<JSONOb
 }
 /** A steer bubble still waiting for its saved row. */
 internal fun QueuedMessage.openSteer(): Boolean = kind == "steer" && rowId.isBlank() && state in setOf("accepted", "unknown")
+/** steer-129 part 4 (delta3 MUST 5): a steer whose turn receipt could not be read: it may have arrived. It names the turn it went into, to be asked again. */
+internal fun QueuedMessage.unconfirmedSteer(): Boolean = kind == "steer" && rowId.isBlank() && state == "settled" && outcome == UNCONFIRMED_OUTCOME && steeredTurn.isNotBlank()
+/**
+ * steer-129 part 4 (delta3 MUST 5): [copy], a steer that may have arrived, settled by the receipt of the turn it went into, now readable, with that turn's
+ * saved steer rows ([turnSteers]): as [steerAfterTurn] settles an open steer (a handback is one queue row, a saved row is that row, a receipt without
+ * either is Not sent). Where Hermes runs a leftover itself (steer_followup) nothing is proven, so the copy stays as it was.
+ */
+internal fun recheckedSteer(copy: QueuedMessage, receipt: JSONObject, turnSteers: List<Pair<String, String>>): QueuedMessage {
+    if (!copy.unconfirmedSteer()) return copy
+    val after = steerAfterTurn(copy.copy(state = "accepted", outcome = ""), receipt, turnSteers)
+    return if (after.openSteer()) copy else after
+}
 /** Hermes joins the steers it takes together with a newline (agent/interrupt_control.steer): [text] is one of them when it is a whole line of [joined]. */
 internal fun steerLine(joined: String, text: String): Boolean = "\n$joined\n".contains("\n${text.trim()}\n")
 /** The steer rows Hermes saved in the turn that just ended (after its prompt: the receipt's first user row, else the newest prompt), as row id to words. */
@@ -723,12 +847,17 @@ internal fun turnSteerRows(rows: List<JSONObject>, proofUserRows: List<Long>): L
  * R3-F5: a steer still open when its turn ended. Hermes folds a steer in only after a tool step; one that came later is handed back
  * (`pending_steer`) and goes as the next turn by itself, as Hermes' own CLI sends it. Several folded during one step are saved as ONE steer row
  * of the turn ([turnSteers]: row id to its words): a copy that is a line of one is that row. Where Hermes runs a leftover itself
- * (`steer_followup`) the copy stays. Anything else Hermes did not take: it waits in the box as Not sent.
+ * (`steer_followup`) the copy stays. Anything else the receipt shows Hermes did not take waits in the box as Not sent. With no readable
+ * receipt the steer may have arrived (steer-129 part 3).
  */
 internal fun steerAfterTurn(copy: QueuedMessage, receipt: JSONObject?, turnSteers: List<Pair<String, String>> = emptyList()): QueuedMessage {
     if ((receipt?.opt("pending_steer") as? String)?.let { steerLine(it, copy.text) } == true) return copy.heldAgain()
     turnSteers.firstOrNull { steerLine(it.second, copy.text) }?.let { return copy.copy(rowId = it.first, state = "sent") }
-    return if (receipt?.optBoolean("steer_followup") == true) copy else copy.copy(kind = "queue", state = "settled", outcome = NOT_SENT_OUTCOMES.first())
+    if (receipt?.optBoolean("steer_followup") == true) return copy
+    // steer-129 part 3 (review MUST 4): only a receipt Hermes answered proves "not taken". One that could not be read may hide a follow-up Hermes holds,
+    // so the steer may have arrived: one grey tick, never Retry (a new id would run it twice).
+    if (receipt == null) return copy.copy(state = "settled", outcome = UNCONFIRMED_OUTCOME)
+    return copy.copy(kind = "queue", state = "settled", outcome = NOT_SENT_OUTCOMES.first())
 }
 /**
  * The phone's submission id Hermes stamped on a saved user row, or "". A session authority writes it on the row an admission's turn saves
@@ -740,6 +869,26 @@ internal fun rowSubmissionId(row: JSONObject): String {
     val fields = meta as? JSONObject ?: (meta as? String)?.let { runCatching { JSONObject(it) }.getOrNull() }
     return fields?.opt("submission_id") as? String ?: ""
 }
+internal fun QueuedMessage.offlineAccepted(record: PendingSend, receipt: JSONObject) =
+    copy(state = "accepted", outcome = "", admissionId = receipt.string("admission_id"), rowId = receipt.string("user_row_id"), sentAt = record.sentAt)
+
+private fun QueuedMessage.keepUnconfirmed(send: PendingSend) =
+    copy(state = "settled", outcome = UNCONFIRMED_OUTCOME, held = "", afterRowId = afterRowId ?: send.afterRowId)
+
+private fun submissionTimeKey(id: String) = "message-time:submission:$id"
+private fun rowTimeKey(row: JSONObject) = "message-time:${row.string("role")}:${row.string("row_id", row.string("_row_id", row.string("id")))}"
+internal fun MutableMap<String, String>.putOutboxSendTime(send: PendingSend, rowId: String) {
+    if (send.sentAt <= 0) return
+    val key = if (rowId.isBlank()) submissionTimeKey(send.submissionId) else "message-time:user:$rowId"
+    put(key, send.sentAt.toString())
+}
+internal fun observedRowTime(row: JSONObject, times: Map<String, String>): Long {
+    val byRow = times[rowTimeKey(row)]?.toLongOrNull()
+    if (byRow != null && byRow > 0) return byRow
+    if (row.string("role") != "user") return 0
+    return times[submissionTimeKey(rowSubmissionId(row))]?.toLongOrNull() ?: 0
+}
+
 /**
  * The saved row of each phone copy Hermes accepted (copy id to row id), as Hermes names it: the one user row stamped with the copy's submission id.
  * Hermes saves that row when the turn starts, before the model is asked (agent/turn_context._persist_turn_start), so it is the message's row from then on,
@@ -747,13 +896,13 @@ internal fun rowSubmissionId(row: JSONObject): String {
  * copy is left as it is.
  */
 internal fun submittedRowPairs(items: List<QueuedMessage>, rows: List<JSONObject>): Map<String, String> {
-    fun id(row: JSONObject) = row.string("row_id", row.string("_row_id"))
     val claimed = items.map { it.rowId }.filter(String::isNotBlank).toMutableSet()
     val pairs = linkedMapOf<String, String>()
     for (item in items) {
-        if (item.kind != "queue" || item.rowId.isNotBlank() || item.submissionId.isBlank() || item.state !in setOf("accepted", "settled") ||
+        if (item.kind != "queue" || item.rowId.isNotBlank() || item.submissionId.isBlank() || item.state !in setOf("accepted", "settled", "unknown") ||
             items.count { it.submissionId == item.submissionId } != 1) continue
-        val row = rows.filter { it.string("role") == "user" && rowSubmissionId(it) == item.submissionId }.singleOrNull()?.let(::id)
+        if (item.admissionId.isNotBlank() && items.count { it.admissionId == item.admissionId } > 1) continue
+        val row = savedSendRow(rows, item.submissionId, item.admissionId, "")
             ?.takeIf { (it.toLongOrNull() ?: 0L) > 0 && it !in claimed } ?: continue
         claimed += row; pairs[item.id] = row
     }
@@ -764,7 +913,8 @@ internal fun submittedRowPairs(items: List<QueuedMessage>, rows: List<JSONObject
  * ([linkedQueuedInputRow], [completedQueuedInputRow]); meanwhile the chat shows Hermes' row in its place ([chatTimelineMessages]).
  */
 internal fun namedCopy(q: QueuedMessage, row: String): QueuedMessage =
-    if (q.kind != "queue" || q.rowId.isNotBlank() || q.state !in setOf("accepted", "settled")) q else q.copy(rowId = row)
+    if (q.kind != "queue" || q.rowId.isNotBlank() || q.state !in setOf("accepted", "settled", "unknown")) q
+    else q.copy(rowId = row, state = if (q.state == "unknown") "sent" else q.state)
 /**
  * The saved row of each phone copy still waiting for one (copy id to row id). Hermes can accept a turn (a photo, whose note it writes first) without naming its
  * row, so the copy keeps none while the turn runs, and a history load then shows the copy beside the row. Hermes saves the phone's own row as the first user row
@@ -774,31 +924,54 @@ internal fun namedCopy(q: QueuedMessage, row: String): QueuedMessage =
  * whose turn was stopped, failed, interrupted or rejected (Hermes settles those only for a turn it started), can pair; a completed one is tied by its receipt, not by words. A copy whose outcome is unknown, one
  * with no known place to look from, and one nothing matches stay on screen: nothing is hidden on doubt, and nothing is sent again here. Each row pairs once.
  * A row Hermes stamped with a submission id ([rowSubmissionId]) is that send's row: it pairs only by its stamp ([submittedRowPairs]), never by words.
+ * A kept copy with no place to look from ([keptWithoutPlace]: a record saved before 1.1.33, or an outbox send) pairs only when exactly one unpaired row with its words was
+ * saved by Hermes within [LEGACY_COPY_WINDOW_MS] of its tap, after the last row this phone itself sent before the tap ([phoneTimes], its sent-time receipts).
  */
-internal fun acceptedRowPairs(items: List<QueuedMessage>, rows: List<JSONObject>): Map<String, String> {
+internal fun acceptedRowPairs(items: List<QueuedMessage>, rows: List<JSONObject>, phoneTimes: Map<String, String> = emptyMap()): Map<String, String> {
     val open = items.filter { it.kind == "queue" && it.rowId.isBlank() && it.afterRowId != null &&
         (it.state == "accepted" || it.state == "settled" && it.outcome != "completed") }
         // A send still running takes its row before a stopped copy does: a queued message cancelled before it ran was never saved, and must not take the row of the same words sent again.
         .sortedWith(compareBy<QueuedMessage>({ it.state != "accepted" }, { it.createdAt }))
-    if (open.isEmpty()) return emptyMap()
+    val placeless = items.filter(::keptWithoutPlace).sortedBy { it.createdAt }
+    if (open.isEmpty() && placeless.isEmpty()) return emptyMap()
     fun id(row: JSONObject) = row.string("row_id", row.string("_row_id"))
     val claimed = items.map { it.rowId }.filter(String::isNotBlank).toMutableSet()
-    val pairs = linkedMapOf<String, String>()
-    for (item in open) {
-        val from = if (item.afterRowId == "") 0 else rows.indexOfFirst { id(it) == item.afterRowId }.takeIf { it >= 0 }?.plus(1) ?: continue
-        val row = rows.drop(from).firstOrNull { row ->
-            row.string("role") == "user" && row.string("display_kind") !in setOf("steer", "hidden") && id(row).isNotBlank() && id(row) !in claimed &&
-                rowSubmissionId(row).isBlank() && !isSteeringText(messageContentText("user", historyRowContent(row)))
-        } ?: continue
+    fun freeUserRow(row: JSONObject) = row.string("role") == "user" && row.string("display_kind") !in setOf("steer", "hidden") && id(row).isNotBlank() &&
+        id(row) !in claimed && !isSteeringText(messageContentText("user", historyRowContent(row)))
+    fun stamped(row: JSONObject) = rowSubmissionId(row).isNotBlank() || row.string("platform_message_id").isNotBlank()
+    fun sameMessage(row: JSONObject, item: QueuedMessage): Boolean {
         val content = messageContentText("user", historyRowContent(row))
         val shown = if (mentionsHermesNote(content)) splitAttachedMedia(content) else null
         val words = sameWords(shown?.text ?: content)
         val carriesMedia = shown?.media?.isNotEmpty() == true || row.rows("attachments").isNotEmpty()
-        if (words != sameWords(item.text) || carriesMedia != item.attachments.isNotEmpty() || words.isBlank() && !carriesMedia) continue
+        return words == sameWords(item.text) && carriesMedia == item.attachments.isNotEmpty() && (words.isNotBlank() || carriesMedia)
+    }
+    val pairs = linkedMapOf<String, String>()
+    for (item in open) {
+        val from = if (item.afterRowId == "") 0 else rows.indexOfFirst { id(it) == item.afterRowId }.takeIf { it >= 0 }?.plus(1) ?: continue
+        val row = rows.drop(from).firstOrNull(::freeUserRow) ?: continue
+        if (stamped(row) || !sameMessage(row, item)) continue
+        claimed += id(row); pairs[item.id] = id(row)
+    }
+    // fixrev-send-129 part 5 (REREVIEW NIT 6): never by words anywhere. One candidate only, by Hermes' own time; a row this phone sent is another send's, and
+    // one without a time, or a stamped one, makes it ambiguous (the copy stays).
+    for (item in placeless) {
+        val tap = item.sentAt.takeIf { it > 0 } ?: item.createdAt
+        if (tap <= 0) continue
+        fun sentHere(row: JSONObject) = phoneTimes[rowTimeKey(row)]?.toLongOrNull()?.takeIf { it > 0 }
+        val from = rows.indexOfLast { row -> sentHere(row)?.let { it < tap } == true } + 1
+        val candidates = rows.drop(from).filter { row -> freeUserRow(row) && sentHere(row) == null && sameMessage(row, item) &&
+            recordedMessageTime(row.opt("timestamp")).let { at -> at == 0L || at in tap..tap + LEGACY_COPY_WINDOW_MS } }
+        val row = candidates.singleOrNull()?.takeIf { recordedMessageTime(it.opt("timestamp")) > 0 && !stamped(it) } ?: continue
         claimed += id(row); pairs[item.id] = id(row)
     }
     return pairs
 }
+/** A kept copy that never learned the row the chat ended on (a record saved before 1.1.33, or an outbox send): nothing tells where its row is. */
+internal fun keptWithoutPlace(q: QueuedMessage) =
+    q.kind == "queue" && q.rowId.isBlank() && q.afterRowId == null && q.state == "settled" && q.outcome == UNCONFIRMED_OUTCOME
+/** How long after its tap Hermes can have saved the row of a copy kept without a place. */
+internal const val LEGACY_COPY_WINDOW_MS = 120_000L
 /**
  * Marks a phone copy whose row id was found by words (acceptedRowPairs), not named by Hermes: a completed turn's receipt may still correct it, a row Hermes named itself never is.
  * It stands in the copy's outcome while the turn runs (the copy is "sent"); the receipt's own outcome replaces it.
@@ -927,6 +1100,14 @@ internal fun drainsQueueAfterTerminal(replyConfirmed: Boolean, terminalAlreadyOb
 internal fun holdFollowUps(queued: List<QueuedMessage>, reason: String): List<QueuedMessage> =
     queued.map { if (it.kind == "queue" && it.state == "queued" && it.held.isBlank()) it.copy(held = reason) else it }
 /** A held message is never sent by a passive drain, only by the owner's Send. */
+
+/**
+ * REVIEW-DELTA5-129 SHOULD 4: the Stop hold is saved before the interrupt, so it survives a restart; the admission it interrupted is settled from
+ * Hermes when that chat opens again, because the frame which would have settled it never reached this process. [stoppedTurnId] is that saved fact:
+ * the admission the interrupted turn ran under, or empty when nothing is saved or the row is unreadable.
+ */
+internal fun stoppedTurnId(raw: String?): String = raw?.trim()?.takeIf { it.matches(Regex("[A-Za-z0-9_.:-]{1,256}")) }.orEmpty()
+
 internal fun passiveDrainSkips(item: QueuedMessage, explicit: Boolean): Boolean = item.held.isNotBlank() && !explicit
 /**
  * TURN's drain rule for a chat that is not open (the outbox, P2-3; Root msg_333cceb80261): its last turn's line and end time when that turn
@@ -1019,7 +1200,10 @@ internal fun paintedTurn(chat: ChatState, record: JSONObject?, frame: JSONObject
     val owner = shown.ifBlank { bound }
     val live = frame?.takeIf { owner.isBlank() || it.string("submission_id") == owner }
     if (live?.optBoolean("terminal") == true) return null
-    return restoredLive(chat.copy(status = "Working"), live, stream)
+    val row = record.string("user_row_id")
+    val restored = if (bound.isNotBlank() && row.isNotBlank()) chat.copy(
+        raw = chat.raw.copy().put("_display_submission_id", bound), acknowledgedPrompt = bound to row) else chat
+    return restoredLive(restored.copy(status = "Working"), live, stream)
 }
 /**
  * chat-live: a followed turn's socket may keep running while Beacon is in the background only when Keep connected's foreground service
@@ -1033,7 +1217,13 @@ internal fun cachedChatAddsRows(saved: JSONObject, shown: ChatState): Boolean {
     if (shown.sessionId != chat.string("session_id")) return true
     fun key(row: JSONObject): String = row.string("row_id", row.string("_row_id", row.string("id")))
     val known = shown.raw.rows("messages").map(::key).filter(String::isNotBlank).toSet()
-    return chat.rows("messages").map(::key).any { it.isNotBlank() && it !in known }
+    val cached = chat.rows("messages").map(::key).filter(String::isNotBlank)
+    val newestShown = known.mapNotNull(String::toLongOrNull).maxOrNull()
+    if (newestShown != null && (cached.mapNotNull(String::toLongOrNull).maxOrNull() ?: 0L) < newestShown) return false
+    val firstCached = cached.firstOrNull()?.toLongOrNull()
+    val cachedIds = cached.toSet()
+    if (known.any { it !in cachedIds && (firstCached == null || (it.toLongOrNull() ?: Long.MAX_VALUE) >= firstCached) }) return false
+    return cached.any { it !in known }
 }
 /**
  * R2C: a history read that names no running stream (Beacon's native reads never do: history is passive) does not end the turn the chat shows while
@@ -1049,7 +1239,12 @@ internal fun passiveReadKeepsTurn(shownStream: String, namesStream: Boolean, row
  */
 internal fun liveTurnRecordChange(left: Pair<String, String>?, shown: ChatState, connected: Boolean): String? = when {
     shown.sessionId.isBlank() -> null
-    shown.streamId.isNotBlank() -> json("stream_id" to shown.streamId, "submission_id" to shown.raw.string("_display_submission_id")).toString()
+    shown.streamId.isNotBlank() -> {
+        val submission = shown.raw.string("_display_submission_id")
+        val record = json("stream_id" to shown.streamId, "submission_id" to submission)
+        shown.acknowledgedPrompt?.takeIf { it.first == submission }?.let { record.put("user_row_id", it.second) }
+        record.toString()
+    }
     left != null && left.first == shown.sessionId -> if (left.second.isNotBlank()) "" else null
     connected -> ""
     else -> null
@@ -1058,7 +1253,13 @@ internal fun liveTurnRecordChange(left: Pair<String, String>?, shown: ChatState,
  * The queued copy and the ids a finished stream belongs to. The done event names the admission; a turn settled without it (the stream went quiet and Hermes
  * was asked) is the one the chat followed, so the ids the chat displays stand in. Without a queued copy the ids count only when they are the displayed ones.
  */
-internal fun finishedTurnIdentity(queued: List<QueuedMessage>, completion: JSONObject?, displaySubmission: String, displayAdmission: String): Pair<QueuedMessage?, TurnIdentity> {
+internal fun finishedTurnIdentity(queued: List<QueuedMessage>, completion: JSONObject?, displaySubmission: String, displayAdmission: String,
+    alreadyEnded: Boolean = false): Pair<QueuedMessage?, TurnIdentity> {
+    // steer-129 part 4 (UX review P0-2): a chat opened again after its turn ended ([alreadyEnded]: before this stream began) has no end event and
+    // no display ids, so the turn is named by the one send Hermes accepted from this phone. Only that send's own receipt can prove it.
+    if (alreadyEnded && completion == null && displaySubmission.isBlank() && displayAdmission.isBlank())
+        queued.singleOrNull { it.kind == "queue" && it.state == "accepted" && it.submissionId.isNotBlank() && it.admissionId.isNotBlank() }
+            ?.let { return it to TurnIdentity(it.submissionId, it.admissionId) }
     val submission = completion?.optJSONObject("persisted_turn")?.string("submission_id").orEmpty().ifBlank { displaySubmission }
     val admission = completion?.string("admission_id").orEmpty().ifBlank { displayAdmission }
     val item = if (admission.isBlank()) null else queued.singleOrNull { it.submissionId == submission && it.admissionId == admission }
@@ -1129,7 +1330,16 @@ internal fun observedRunningTurn(inventory: JSONObject?, storedSessionId: String
 }
 data class ChatState(val sessionId: String = "", val title: String = "New conversation", val messages: List<Message> = emptyList(), val raw: JSONObject = JSONObject(), val streamId: String = "", val liveText: String = "", val liveReasoning: String = "", val liveTools: List<JSONObject> = emptyList(), val status: String = "", val approval: JSONObject? = null, val clarification: JSONObject? = null, val uncertain: String = "", val queued: List<QueuedMessage> = emptyList(), val anchor: Int = 0, val anchorOffset: Int = 0, val anchorId: String = "", val callMessages: List<CallTranscript> = emptyList(), val alerts: List<ChatAlert> = emptyList(), val projectionReady: Boolean = true, val sessionReasoningEffort: String = "", val waitingApprovals: List<JSONObject> = emptyList(), val waitingClarifications: List<JSONObject> = emptyList(), val lastAnswerAt: Long? = null, val endedPrompts: List<Pair<String, Long>> = emptyList(), val liveSealed: List<String> = emptyList(), val liveSealedAt: List<Int> = emptyList(), val liveBase: Int = 0, val liveBasePrompt: String = "", val liveOrdinal: Int = 0,
     /** Hermes lost this chat's reply in a restart and the owner's messages wait behind it: the chat offers to send them ([lostChoiceShown]). */
-    val lostWaiting: Boolean = false)
+    val lostWaiting: Boolean = false,
+    val confirmedDeleted: Boolean = false,
+    val historySettlementFailed: Boolean = false,
+    /** A learning line that arrived while this chat's reply streamed; [releaseTerminalChat] shows it once the turn settles. */
+    val heldLearning: String = "",
+    /** Learning lines this chat already showed, so a repeated review summary stays quiet. */
+    val shownLearning: List<String> = emptyList(),
+    val reviewedPrompt: Pair<String, String>? = null,
+    /** Submission and user row ID from the send acknowledgement, including on unstamped legacy runtimes. */
+    val acknowledgedPrompt: Pair<String, String>? = null)
 internal fun sessionCanStillBeUnpersisted(clientCreated: Boolean, chat: ChatState): Boolean =
     clientCreated && chat.messages.isEmpty() && chat.callMessages.isEmpty() && chat.liveText.isBlank() && chat.streamId.isBlank() && chat.raw.optInt("message_count") == 0
 /** The open chat is a phone-created one that was never sent, so New conversation keeps it instead of adding another empty row.
@@ -1151,11 +1361,21 @@ internal val SEND_REFUSALS = setOf(
     "Couldn't save the message. Keep the draft open and try again.",
     // The same refusal on a full phone (R2 #9), in words that say why.
     DRAFT_STORE_FULL_ERROR,
+    QUEUE_RECEIPT_TOO_LARGE_LINE,
     "The model changed. Pick this message's model to send it.",
 )
 internal const val OFFLINE_SEND_NOTICE = "Not sent yet. It goes when Hermes is back."
 /** A send Hermes or the phone refused with its own words (the model, saving, a refused file by name): never "offline", never sent again by itself. */
-internal fun refusedWithItsOwnWords(e: Throwable): Boolean = waitsForOwner(e) || e is NativeTurnNotSent && e.message in SEND_REFUSALS
+internal fun refusedWithItsOwnWords(e: Throwable): Boolean =
+    waitsForOwner(e) || e is NativePromptRefused || e is NativeTurnNotSent && e.message in SEND_REFUSALS
+
+private fun queueDeliveryRefused(error: Throwable, item: QueuedMessage): QueuedMessage? = when {
+    error is AttachmentRefused || error is AttachmentStalled ||
+        error is NativeTurnNotSent && error.message == "The attached file is no longer on this phone" ->
+        item.copy(state = "queued", outcome = FILE_NOT_SENT_OUTCOME, held = "")
+    error is NativePromptRefused || error is QueueReceiptTooLarge || waitsForOwner(error) -> item.copy(state = "settled", outcome = "cancelled", held = "")
+    else -> null
+}
 /**
  * CHAT-121 follow-up 11 (backlog 82, Root msg_ec3f92a4d60a): the send never left the phone because the link could not carry it now, while Hermes
  * itself answers: its connection was not ready within the admission's 15 s (a call warm-up's 43 KB ahead of it in the phone's one upload queue,
@@ -1180,7 +1400,6 @@ internal fun nextLinkTryPause(failedTries: Int): Long? =
 internal const val ARCHIVED_HERE_AT = "_archived_here_at"
 internal const val ARCHIVE_SETTLE_MS = 10_000L
 /** P2-3: how long a closed chat's next waiting message waits for that chat's reply to end before it is left for the next time Hermes answers. */
-internal const val OUTBOX_IDLE_WAIT_MS = 60 * 60_000L
 /** Only the automatic open and a bare New conversation ask for a plain chat; any option makes the chat its own. */
 internal fun plainChatRequest(body: JSONObject): Boolean = body.keys().asSequence().all { it == "worktree" && !body.optBoolean(it) }
 private fun reasoningQuery(sessionId: String, row: JSONObject) =
@@ -1199,9 +1418,19 @@ internal fun reloadedEffort(old: ChatState, sessionId: String, row: JSONObject, 
  *  until the fresh projection replaces them; another chat starts closed until its own read completes. "Refresh question" re-reads through
  *  this too and must not remove the question before the reload has brought a snapshot: if the read then fails (offline, timeout) the card
  *  stays and Hermes is still waiting for the answer. Opening another chat never carries a question over. */
-internal fun chatOnSelection(previous: ChatState, id: String, titleHint: String, previousEffort: String): ChatState =
+internal fun chatOnSelection(previous: ChatState, id: String, titleHint: String, previousEffort: String, kept: ChatState? = null): ChatState =
     if (previous.sessionId == id) previous
-    else ChatState(sessionId = id, title = titleHint.ifBlank { "New conversation" }, projectionReady = false, sessionReasoningEffort = previousEffort)
+    // P2-11: a chat shown earlier in this run is drawn as it last looked, in the first frame; its own reads then refresh it. Only its drawn rows come back:
+    // its turn, sends, box and prompts start as a fresh open's do, so the open asks about them as before. It is not ready until its saved draft and box
+    // are read back: the composer, the send and draftScope wait on readiness, so nothing typed or saved meanwhile can replace them.
+    else kept?.takeIf { it.sessionId == id }?.let { ChatState(sessionId = id, title = it.title, messages = it.messages, raw = it.raw, anchor = it.anchor,
+        anchorOffset = it.anchorOffset, anchorId = it.anchorId, callMessages = it.callMessages, alerts = it.alerts, lastAnswerAt = it.lastAnswerAt,
+        shownLearning = it.shownLearning, projectionReady = false, sessionReasoningEffort = it.sessionReasoningEffort.ifBlank { previousEffort }) }
+        ?: ChatState(sessionId = id, title = titleHint.ifBlank { "New conversation" }, projectionReady = false, sessionReasoningEffort = previousEffort)
+/** P2-11: a chat being left keeps its look for the next open only when that look is settled: Hermes has saved rows of it, and no turn, send or box row of
+ *  it is still on its way. An unsettled chat opens as a fresh open does, so the open's own checks (sessionCanStillBeUnpersisted, the box) decide on it. */
+internal fun chatKeepsLook(chat: ChatState, sendPending: Boolean): Boolean = chat.projectionReady && chat.sessionId.isNotBlank() && chat.raw.optInt("message_count") > 0 &&
+    chat.streamId.isBlank() && chat.uncertain.isBlank() && chat.queued.isEmpty() && !sendPending
 
 /** The selection the person tapped, before Hermes has answered; the picker and composer read it at once. */
 internal fun chatWithModelSelection(state: ChatState, model: String, provider: String): ChatState =
@@ -1217,7 +1446,14 @@ internal fun restoreModelSelection(state: ChatState, model: String, provider: St
 }
 
 internal fun chatWithReasoningSelection(state: ChatState, effort: String): ChatState =
-    state.copy(raw = state.raw.copy().put("reasoning_effort", effort))
+    state.copy(sessionReasoningEffort = effort, raw = state.raw.copy().put("reasoning_effort", effort))
+
+/** One setting's taps: the first is sent at once; while Hermes answers, only the newest waits, and it is sent after that answer. */
+internal data class LatestTaps<T>(val sending: T? = null, val waiting: T? = null) {
+    fun tap(choice: T): LatestTaps<T> = if (sending == null) copy(sending = choice) else copy(waiting = choice)
+    /** The answer landed: the newest waiting tap is the one to send next, or the chain is idle. */
+    fun settle(): Pair<LatestTaps<T>, T?> = LatestTaps(sending = waiting) to waiting
+}
 
 /** A refused reasoning change restores the old level only while the chat still shows the optimistic one. */
 internal fun restoreReasoningSelection(state: ChatState, effort: String, previous: Any?): ChatState {
@@ -1241,12 +1477,19 @@ internal const val PROMPT_ENDED_NOTICE = "This request has ended."
  * Hermes can hold several open prompts for one chat (parallel tool calls wait on their own approvals). The chat shows one card per kind at a time (the first),
  * and the others wait behind it, oldest first, each known by its own prompt id; answering or a settle shows the next, and none is dropped or answered for another.
  */
-private fun promptKeys(prompt: JSONObject) = listOf("id", "approval_id", "clarify_id").map { prompt.string(it) }.filter(String::isNotBlank)
+private fun promptKeys(prompt: JSONObject) = listOf("id", "prompt_id", "request_id", "approval_id", "clarify_id").map { prompt.string(it) }.filter(String::isNotBlank)
 private fun promptIs(prompt: JSONObject, id: String) = id.isNotBlank() && id in promptKeys(prompt)
 /** The same request: they share an id. A prompt with no id at all can only be matched with another one that has none. */
 private fun sameRequest(a: JSONObject, b: JSONObject) = promptKeys(a).let { keys -> if (keys.isEmpty()) promptKeys(b).isEmpty() else keys.any { it in promptKeys(b) } }
 private fun ChatState.promptsOf(kind: String): List<JSONObject> =
     if (kind == "approval") listOfNotNull(approval) + waitingApprovals else listOfNotNull(clarification) + waitingClarifications
+internal fun ChatState.reviewPrompt(kind: String, requestId: String?, now: Long): ChatState? {
+    if (requestId == null) return this
+    val live = promptsPruned(now)
+    val all = live.promptsOf(kind)
+    if (all.count { promptIs(it, requestId) } != 1) return null
+    return live.copy(reviewedPrompt = kind to requestId).withPrompts(kind, all, now)
+}
 /** When the phone first got a prompt, and when it took the front from another card (elapsed-realtime ms, kept inside the prompt itself). */
 internal const val PROMPT_SEEN_AT = "_seen_at"
 internal const val PROMPT_PROMOTED_AT = "_promoted_at"
@@ -1272,11 +1515,17 @@ private fun expiresAt(prompt: JSONObject): Long? {
 private fun ChatState.withPrompts(kind: String, all: List<JSONObject>, now: Long): ChatState {
     val before = if (kind == "approval") approval else clarification
     val live = all.filterNot { prompt -> expiresAt(prompt)?.let { it <= now } == true }.map { if (it.has(PROMPT_SEEN_AT)) it else it.copy().put(PROMPT_SEEN_AT, now) }
-    val front = live.firstOrNull()
+    val requested = reviewedPrompt?.takeIf { it.first == kind }
+    val selected = requested?.let { (_, id) -> live.singleOrNull { promptIs(it, id) } }
+    val ordered = if (selected == null || selected === live.firstOrNull()) live else listOf(selected) + (live - selected)
+    val front = ordered.firstOrNull()
     val answeredJustBefore = lastAnswerAt?.let { now - it in 0L until PromptGuard.windowMs } == true
-    val ready = if (front != null && (before != null && !sameRequest(before, front) || before == null && answeredJustBefore)) listOf(front.copy().put(PROMPT_PROMOTED_AT, now)) + live.drop(1) else live
-    return if (kind == "approval") copy(approval = ready.firstOrNull(), waitingApprovals = ready.drop(1)) else copy(clarification = ready.firstOrNull(), waitingClarifications = ready.drop(1))
+    val ready = if (front != null && (before != null && !sameRequest(before, front) || before == null && answeredJustBefore)) listOf(front.copy().put(PROMPT_PROMOTED_AT, now)) + ordered.drop(1) else ordered
+    val review = reviewedPrompt.takeUnless { requested != null && selected == null }
+    return if (kind == "approval") copy(approval = ready.firstOrNull(), waitingApprovals = ready.drop(1), reviewedPrompt = review)
+    else copy(clarification = ready.firstOrNull(), waitingClarifications = ready.drop(1), reviewedPrompt = review)
 }
+
 /** The owner answered a card (the tap, and again when the answer lands). */
 internal fun ChatState.answerTapped(now: Long): ChatState = copy(lastAnswerAt = now)
 /** Hermes asked [prompt] (null = it holds none). A prompt already known keeps its place and its arrival, and takes the newer content. */
@@ -1406,10 +1655,9 @@ internal fun mergeChatProjection(previous: JSONObject, incoming: JSONObject, all
             if (last != null && !(allowRemoval && (rowId(last) in removedRows || parent == removedUserRowId)) &&
                 currentRows.none { rowId(it) == rowId(last) && it.string("role") == "assistant" }) {
                 val id = "unconfirmed-history:${rowId(last)}"
-                // A row Hermes recorded no time on keeps the turn boundary instead of none: the bubble must still say when it was said.
-                val keptAt = recordedMessageTime(last.opt("timestamp")).takeIf { it > 0 } ?: retained[id]?.let { recordedMessageTime(it.opt("timestamp")) }?.takeIf { it > 0 } ?: System.currentTimeMillis()
+                val keptAt = recordedMessageTime(last.opt("timestamp")).takeIf { it > 0 } ?: recordedMessageTime(last.opt("_observed_at"))
                 retained[id] = json("id" to id, "role" to "assistant", "display_kind" to "unconfirmed_reply", "actionable" to false,
-                    "session_id" to incoming.string("session_id"), "_history_row_id" to rowId(last), "_history_user_row_id" to parent, "timestamp" to keptAt,
+                    "session_id" to incoming.string("session_id"), "_history_row_id" to rowId(last), "_history_user_row_id" to parent, "_observed_at" to keptAt,
                     "text" to messageContentText("assistant", historyRowContent(last)), "reasoning" to last.string("reasoning", last.string("reasoning_content")))
             }
         }
@@ -1482,27 +1730,38 @@ internal fun keptTurnPrompt(row: JSONObject, rows: List<JSONObject>): String {
     return rows.drop(start).firstOrNull(::isPromptRow)?.let { it.string("row_id", it.string("_row_id", it.string("id"))) }.orEmpty()
 }
 
-/**
- * The clock of the turn a kept copy belongs to, so its bubble shows a time and it sits where it was said: the time Hermes recorded on the question that
- * began the turn, else the phone's own send time for that turn, else the moment it was kept. A turn boundary does not move, so re-keeping the same copy
- * never changes its time.
- */
-internal fun keptTurnTime(chat: ChatState, prompt: String, now: Long): Long {
-    val question = chat.raw.rows("messages").firstOrNull {
-        prompt.isNotBlank() && it.string("row_id", it.string("_row_id", it.string("id"))) == prompt
-    }
-    recordedMessageTime(question?.opt("timestamp")).takeIf { it > 0 }?.let { return it }
-    val submission = chat.raw.string("_display_submission_id")
-    chat.queued.firstOrNull { submission.isNotBlank() && it.submissionId == submission }?.createdAt?.takeIf { it > 0 }?.let { return it }
-    return now
-}
-
 /** The rows of the turn whose prompt is the held row [prompt]: after it, up to the next question (a steer continues the turn); null when [rows] do not hold it. */
 internal fun turnRowsAfter(rows: List<JSONObject>, prompt: String): List<JSONObject>? {
     if (prompt.isBlank()) return null
     val at = rows.indexOfFirst { it.string("role") == "user" && (it.string("row_id", it.string("_row_id", it.string("id"))) == prompt) }
     if (at < 0) return null
     return rows.drop(at + 1).takeWhile { !(it.string("role") == "user" && it.string("display_kind") != "steer" && !isSteeringText(messageContentText("user", historyRowContent(it)))) }
+}
+
+/** A turn's saved [rows] end in its final answer: a model message with words and no tool call (a segment the model said before a tool step names its calls). */
+internal fun finalAnswerSaved(rows: List<JSONObject>?): Boolean = rows?.lastOrNull()?.let {
+    it.string("role") == "assistant" && it.string("display_kind").isBlank() && it.rows("tool_calls").isEmpty() && messageContentText("assistant", historyRowContent(it)).isNotBlank()
+} == true
+
+internal fun recoveredReplySaved(shown: ChatState, rows: List<JSONObject>): Boolean {
+    val submission = shown.raw.string("_display_submission_id")
+    val admission = shown.raw.string("_display_admission_id")
+    if (submission.isBlank() && admission.isBlank()) return false
+    val acknowledged = shown.acknowledgedPrompt?.takeIf { it.first == submission }?.second.orEmpty()
+    val prompt = savedSendRow(rows, submission, admission, acknowledged.ifBlank { knownTurnRow(ownSend(shown)) }) ?: return false
+    if (acknowledged.isNotBlank() && prompt != acknowledged) return false
+    return finalAnswerSaved(turnRowsAfter(rows, prompt))
+}
+
+/**
+ * qafix-a row 3: [chat] holds the end's own read of the saved chat, made after message.complete. Hermes saves a turn's messages before it emits that
+ * (tui_gateway/prompt_turn.py), so live words of this phone's own turn placed past the turn's saved final answer are that answer: they take its place.
+ */
+internal fun placedOnSavedFinal(chat: ChatState): ChatState {
+    if (ownSend(chat) == null) return chat
+    val turn = runningTurnRows(chat, chat.raw.rows("messages")) ?: return chat
+    val saved = savedWordRows(turn)
+    return if (finalAnswerSaved(turn) && chat.liveOrdinal > saved) chat.copy(liveOrdinal = saved) else chat
 }
 
 /** How many model messages with words Hermes holds in a turn's [rows]: it saves one per word segment the model said (Hermes' own notes never count). */
@@ -1594,7 +1853,7 @@ internal fun wordsBegan(s0: ChatState, text: String, previousClosed: Boolean): C
  * One row per word segment (sealed ones first, then the live one), each with the tool cards said after it; cards said before any words go with the first.
  * Kept rows have no live stream, tool capability or native message identity. Reasoning or tool steps alone are never kept: a reply that never came leaves no bubble.
  */
-internal fun retainUnconfirmedReply(chat: ChatState): ChatState {
+internal fun retainUnconfirmedReply(chat: ChatState, completedAt: Long = 0L): ChatState {
     val sealed = chat.liveSealed.zip(chat.sealedPlaces()).filter { it.first.isNotBlank() }
     val segments = sealed.map { it.first } + listOfNotNull(chat.liveText.takeIf(String::isNotBlank))
     if (segments.isEmpty()) return chat
@@ -1615,13 +1874,12 @@ internal fun retainUnconfirmedReply(chat: ChatState): ChatState {
     // A kept reply is a message of its turn and shows that turn's time (owner, 25 Nov: a kept reply had no time and drew below a newer chat).
     // The turn's clock does not move, so keeping the same copy again leaves its time alone.
     val kept = chat.raw.rows(UNCONFIRMED_REPLIES).associateBy { it.string("id") }
-    val keptAt = keptTurnTime(chat, prompt, System.currentTimeMillis())
     val rows = segments.mapIndexed { j, words ->
         json("id" to "$key$j", "text" to words, "reasoning" to if (j == segments.lastIndex) chat.liveReasoning else "", "role" to "assistant",
             "session_id" to chat.sessionId, "actionable" to false, "display_kind" to "unconfirmed_reply", "_history_user_row_id" to prompt, "_after_prompt" to afterPrompt, "_segment" to if (!placed) 0 else if (exact) places[j] else chat.liveOrdinal - segments.lastIndex + j,
             "live_tools_before" to if (j == 0) cards(-1) else JSONArray(), "live_tools" to cards(j),
             "submission_id" to chat.raw.string("_display_submission_id"), "admission_id" to chat.raw.string("_display_admission_id"),
-            "timestamp" to (recordedMessageTime(kept["$key$j"]?.opt("timestamp")).takeIf { it > 0 } ?: keptAt))
+            "_observed_at" to (kept["$key$j"]?.optLong("_observed_at")?.takeIf { it > 0 } ?: if (j == segments.lastIndex) completedAt else 0L))
     }
     return chat.copy(raw = chat.raw.copy().put(UNCONFIRMED_REPLIES,
         // Judged at once against the rows the phone holds: a reply whose saved copy is already here is not kept twice (an end Hermes' receipt did not prove).
@@ -1662,16 +1920,20 @@ internal fun rowAboveWindow(row: String?, messages: List<Message>): Boolean {
 /** R2C: the finished copies a history render retires: Hermes holds their row above the loaded window, where their turn can never be proven again. */
 internal fun copiesAboveWindow(queued: List<QueuedMessage>, messages: List<Message>): List<QueuedMessage> =
     queued.filter { it.kind == "queue" && it.state == "settled" && rowAboveWindow(it.rowId, messages) }
-internal fun chatTimelineMessages(messages: List<Message>, queued: List<QueuedMessage>): List<Message> {
+/** The messages the chat draws as the phone's own copy (`queued:<id>`): on their way, and not (yet) Hermes' saved row. */
+internal fun localCopies(messages: List<Message>, queued: List<QueuedMessage>): List<QueuedMessage> {
     // A queued message waits in the box above the composer, and so does one Hermes did not take ("Not sent"): neither is a chat bubble. A copy whose row
     // is above the loaded window is that history row, never a bubble (owner, 22 Nov: a 17 Nov "done" drew below today's rows).
     // P1-3: a copy whose row Hermes stamped with its submission id is that row the moment the row is drawn, never beside it until the copy is paired.
-    val stamped = messages.filter { it.role == "user" && it.submission.isNotBlank() }.map { it.submission }.toSet()
-    val local = queued.filter { !it.inBox() && !rowAboveWindow(it.rowId, messages) && (it.rowId.isBlank() || messages.none { row -> row.id == it.rowId && row.role == "user" }) &&
-        !(it.kind == "queue" && it.submissionId in stamped) }
+    val stamped = messages.filter { it.role == "user" && it.submission.isNotBlank() }.groupingBy { it.submission }.eachCount()
+    return queued.filter { !it.inBox() && !rowAboveWindow(it.rowId, messages) && (it.rowId.isBlank() || messages.none { row -> row.id == it.rowId && row.role == "user" }) &&
+        !(it.kind == "queue" && stamped[it.submissionId] == 1 && queued.count { other -> other.submissionId == it.submissionId } == 1) }
+}
+internal fun chatTimelineMessages(messages: List<Message>, queued: List<QueuedMessage>): List<Message> {
+    val local = localCopies(messages, queued)
     val placed = local.filter { it.afterRowId != null }
     fun bubble(item: QueuedMessage) = Message("queued:${item.id}", "user", item.text, attachments = item.attachments,
-        recordedAt = item.createdAt, displayKind = "local_input")
+        recordedAt = item.sentAt, displayKind = "local_input")
     val anchored = buildList {
         placed.filter { it.afterRowId == "" }.forEach { add(bubble(it)) }
         for (message in messages) {
@@ -1680,12 +1942,22 @@ internal fun chatTimelineMessages(messages: List<Message>, queued: List<QueuedMe
         }
     }
     val fallback = local.filter { it !in placed || it.afterRowId != "" && messages.none { row -> row.id == it.afterRowId } }
-    // R2C: sent after a row above the loaded window, so older than every loaded row: it comes first, never after newer ones.
-    val early = fallback.filter { rowAboveWindow(it.afterRowId, messages) }
-    val clearClock = anchored.all { it.recordedAt > 0 } && anchored.zipWithNext().all { (left, right) -> left.recordedAt <= right.recordedAt }
-    val timed = fallback.filter { it !in early && it.createdAt > 0 && clearClock && anchored.none { row -> row.recordedAt == it.createdAt } }
-    return early.sortedBy { it.createdAt }.map(::bubble) + interleaveCallMessages(anchored, timed.sortedBy { it.createdAt }.map(::bubble)) +
-        fallback.filter { it !in timed && it !in early }.map { bubble(it).copy(displayKind = "local_input_unresolved") }
+    if (fallback.isEmpty()) return anchored
+    val slots = fallback.groupBy { item ->
+        val rowId = item.rowId.toLongOrNull()?.takeIf { it > 0 }
+        when {
+            rowId != null -> anchored.indexOfFirst { (it.id.toLongOrNull() ?: 0L) > rowId }.let { if (it < 0) anchored.size else it }
+            rowAboveWindow(item.afterRowId, messages) -> 0
+            else -> if (item.sentAt > 0) anchored.indexOfFirst { it.recordedAt > item.sentAt } else -1
+        }
+    }
+    return buildList {
+        for (index in 0..anchored.size) {
+            slots[index]?.forEach { add(bubble(it)) }
+            if (index < anchored.size) add(anchored[index])
+        }
+        slots[-1]?.forEach { add(bubble(it).copy(displayKind = "local_input_unresolved")) }
+    }
 }
 
 /** How many of the newest rows a chat-list preview reads, at most how many bytes, and for how many of the top chats. */
@@ -1737,10 +2009,18 @@ internal fun waitsForOwner(error: Throwable): Boolean =
  */
 internal suspend fun createWithRetryIdentity(kept: Boolean, renew: suspend () -> Unit, create: suspend () -> JSONObject): JSONObject {
     try { return create() }
-    catch (e: Exception) { if (!kept || e is CancellationException || !beaconOpeningRetryRefused(e)) throw e }
+    catch (e: Exception) { if (!kept || e is CancellationException || storageRefusedChat(e) || !beaconOpeningRetryRefused(e)) throw e }
     renew()
     return create()
 }
+
+private fun storageRefusedChat(error: Throwable): Boolean = generateSequence(error) { it.cause }.take(8).any {
+    it is ApiFailure && !it.plugin && it.detail == "storage_unavailable"
+}
+
+private const val INITIAL_CREATE_FAILED = "Couldn't open the chat."
+private const val INITIAL_CREATE_FAILED_WITH_DRAFT = "Couldn't open the chat. Your draft is kept."
+private fun initialCreateFailed(line: String) = line == INITIAL_CREATE_FAILED || line == INITIAL_CREATE_FAILED_WITH_DRAFT
 
 /**
  * Chat join (TURN follow-up 4 with WEDGE follow-up 3): a stream left on a cut turn, released when the lost reply's choice comes up, lets go of its live
@@ -1752,8 +2032,6 @@ internal fun releaseCutStream(chat: ChatState, stream: String): ChatState =
         retainUnconfirmedReply(chat).copy(streamId = "", liveText = "", liveReasoning = "", liveTools = emptyList(), liveSealed = emptyList(), liveSealedAt = emptyList(),
             liveBase = 0, liveBasePrompt = "", liveOrdinal = 0)
     else chat
-internal fun attachmentFitsLocalCheckpoint(send: PendingSend): Boolean =
-    send.encode().toByteArray().size.toLong() + APP_CIPHER_OVERHEAD <= LOCAL_CHECKPOINT_LIMIT_BYTES
 /** rules24 (b): a live copy (words, reasoning, steps) no stream is bound to. The chat would draw it with Working beside an idle composer: it must not stay. */
 internal fun liveCopyUnbound(chat: ChatState): Boolean = chat.streamId.isBlank() &&
     (chat.liveText.isNotBlank() || chat.liveReasoning.isNotBlank() || chat.liveTools.isNotEmpty() || chat.liveSealed.isNotEmpty())
@@ -1768,12 +2046,40 @@ internal fun savedTurnHoldsReply(rows: List<JSONObject>): Boolean = runningTurnM
  */
 internal fun unboundReleaseConfirmed(chat: ChatState, savedHoldsReply: Boolean): Boolean =
     if (chat.liveOrdinal > 0 || chat.liveSealed.isNotEmpty()) false else savedHoldsReply
+
+private fun stagedAttachmentIds(items: Iterable<JSONObject>): List<String> =
+    items.filter { it.optBoolean("staged_file") }.map { it.string("id") }
+
+private fun Draft.stagedAttachmentIds(): List<String> =
+    stagedAttachmentIds(attachments) + queued.flatMap { stagedAttachmentIds(it.attachments) }
+
+private suspend fun ProjectionCache.removedAttachmentIds(owner: Scope, chats: Set<String>): Set<String> = edit {
+    suspend fun carrier(scope: Scope, kind: String): String? = try { read(scope, kind, protectedOnly = true) }
+    catch (e: CancellationException) { throw e }
+    catch (_: Exception) { null }
+
+    fun String?.draftFiles(): List<String> = this?.let { runCatching { Draft.decodeStored(it).stagedAttachmentIds() }.getOrNull() }.orEmpty()
+
+    val ids = linkedSetOf<String>()
+    for (kind in listOf("initial-draft", BEACON_DRAFT_TRANSFER)) ids += carrier(owner, kind).draftFiles()
+    for (id in chats) {
+        val scope = owner.session(id)
+        ids += carrier(scope, "draft").draftFiles()
+        val pending = carrier(scope, "pending")?.let { runCatching { PendingSend.decode(scope, it) }.getOrNull() }
+        ids += pending?.draft?.stagedAttachmentIds().orEmpty()
+    }
+    ids
+}
+
 /**
- * Sign-out, account change and a phone removed on the computer (Root, 18 Nov): the account's saved chats leave the phone, with its screens. For each of
- * [profiles]: the transcripts of the chats it lists or last opened and the rows that name them (the chat that was open, the Beacon chat, the new-chat shell,
- * the chat settings), then its chat glances and list. Drafts stay: they are the person's own unsent words. The view model's sweep and the push side's
- * (REVIEW-JOIN-121 P3-6: no view model may be alive) both run this one. [found] keeps, per profile, the chats a sweep found: sign-out sweeps twice (a write
- * that was already running can land after the first). The account row naming the profiles goes only when it was [recorded] (read) and every list went.
+ * Sign-out and a phone removed on the computer: the account's saved chats leave the phone, with its screens. For each of [profiles]: the transcripts of
+ * the chats it lists or last opened and the rows that name them (the chat that was open, the Beacon chat, the new-chat shell, the chat settings), then
+ * its chat glances and list. A change of account keeps them on the phone, scoped to the account that saved them (the owner's rule, 25 Oct: caches are
+ * per origin, owner and profile, and never show one account's data in another). Drafts stay through both: they are the person's own unsent words. The
+ * view model's sweep and the push side's (REVIEW-JOIN-121 P3-6: no view model may be alive) both run this one. [found] keeps, per profile, the chats a
+ * sweep found: sign-out sweeps twice (a write that was already running can land after the first). The account row naming the profiles goes only when it
+ * was [recorded] (read) and every list went. [chats] is false for an account change, which drops only what is not the chats' own (screens, call
+ * history, received files).
  */
 internal suspend fun forgetAccountChats(cache: ProjectionCache, account: Scope, profiles: List<Scope>, removal: DeviceRemovalAuthority?, chats: Boolean = true,
     recorded: Boolean = true, found: MutableMap<String, MutableSet<String>> = mutableMapOf()) {
@@ -1783,14 +2089,25 @@ internal suspend fun forgetAccountChats(cache: ProjectionCache, account: Scope, 
     var wiped = recorded
     for (profile in profiles) {
         if (chats) {
+            val pointers = listOf(BEACON_SESSION_CACHE_KIND, LEGACY_BEACON_SESSION_CACHE_KIND, "selected-session", "new-chat-shell")
             val listed = try {
-                savedChatIds(cache.read(profile, "conversation-index"), listOf(BEACON_SESSION_CACHE_KIND, LEGACY_BEACON_SESSION_CACHE_KIND, "selected-session", "new-chat-shell").map { cache.read(profile, it) })
+                val indexes = if (removal == null) emptyList() else listOf("chat-glances", QUEUED_OUTBOX_KIND, OFFLINE_OUTBOX_KIND)
+                val saved = cache.readMany(profile, listOf("conversation-index", DELETED_HISTORY_KIND) + pointers + indexes)
+                savedChatIds(saved["conversation-index"], pointers.map(saved::get)) + glanceChatIds(saved["chat-glances"]) +
+                    outboxIds(saved[QUEUED_OUTBOX_KIND]) + outboxIds(saved[OFFLINE_OUTBOX_KIND]) +
+                    decodeDeletedHistory(saved[DELETED_HISTORY_KIND]).map { it.id }
             } catch (e: CancellationException) { throw e } catch (_: Exception) { emptySet() }
-            for (id in found.getOrPut(profile.key) { linkedSetOf() }.also { it += listed }.toList()) {
+            val known = found.getOrPut(profile.key) { linkedSetOf() }.also { it += listed }.toSet()
+            if (removal != null && removal.ifCurrent {}) quietly {
+                val legacy = cache.removedAttachmentIds(profile, known)
+                withContext(Dispatchers.IO) { ChatAttachmentStore.clear(removal, legacy) }
+            }
+            for (id in known) {
                 quietly { cache.deleteUnprotected(profile.session(id), removal) }
                 for (kind in listOf("client-created-shell", "side-question")) quietly { forget(profile.session(id), kind) }
             }
             quietly { cache.deleteUnprotected(profile, removal) }
+            if (!quietly { forget(profile, DELETED_HISTORY_KIND) }) wiped = false
             for (kind in listOf("session", "selected-session", "profile-settings", "new-chat-shell", "new-chat-attempt", "chat-preferences", "read-invalidated-at", "beacon-opening", LEGACY_BEACON_OPENING_CACHE_KIND, BEACON_SESSION_CACHE_KIND, LEGACY_BEACON_SESSION_CACHE_KIND))
                 quietly { forget(profile, kind) }
         }
@@ -1811,11 +2128,13 @@ internal suspend fun forgetRemovedAccountData(app: BeaconApplication, scope: Sco
 private val LINK_WAIT_LINES = setOf("Reconnecting…", "Couldn't check the reply · your messages are kept")
 /** UX-121 P3-17: the lines that are the only word on a cut or lost reply are read at body size, not as a small status. */
 internal fun lostReplyLine(status: String): Boolean = status in LINK_WAIT_LINES || isRestartLine(status)
-internal fun releaseTerminalChat(chat: ChatState, stream: String, replyConfirmed: Boolean, terminalStatus: String, submission: String? = null): ChatState {
+/** [savedChatRead]: the end rendered its own read of the saved chat after the turn's end (qafix-a row 3, [placedOnSavedFinal]); without it the kept copy keeps its place. */
+internal fun releaseTerminalChat(chat: ChatState, stream: String, replyConfirmed: Boolean, terminalStatus: String, submission: String? = null, completedAt: Long = 0L, savedChatRead: Boolean = false): ChatState {
     // The turn's own end also releases what it painted after its stream id went blank (rules24 (b)); a chat that follows another stream keeps its own.
     if (chat.streamId != stream && !liveCopyUnbound(chat) || submission != null && chat.raw.string("_display_submission_id") != submission) return chat
-    return if (replyConfirmed) chat.copy(streamId = "", liveText = "", liveReasoning = "", liveTools = emptyList(), liveSealed = emptyList(), liveSealedAt = emptyList(), liveBase = 0, liveBasePrompt = "", liveOrdinal = 0, status = terminalStatus)
-    else retainUnconfirmedReply(chat).copy(streamId = "", liveText = "", liveReasoning = "", liveTools = emptyList(), liveSealed = emptyList(), liveSealedAt = emptyList(), liveBase = 0, liveBasePrompt = "", liveOrdinal = 0)
+    val released = if (replyConfirmed) chat.copy(streamId = "", liveText = "", liveReasoning = "", liveTools = emptyList(), liveSealed = emptyList(), liveSealedAt = emptyList(), liveBase = 0, liveBasePrompt = "", liveOrdinal = 0, status = if (terminalStatus.isBlank() && chat.status in chat.shownLearning) chat.status else terminalStatus)
+    else retainUnconfirmedReply(if (savedChatRead) placedOnSavedFinal(chat) else chat, completedAt).copy(streamId = "", liveText = "", liveReasoning = "", liveTools = emptyList(), liveSealed = emptyList(), liveSealedAt = emptyList(), liveBase = 0, liveBasePrompt = "", liveOrdinal = 0)
+    return if (terminalStatus.isBlank()) released.revealLearning() else released.copy(heldLearning = "")
 }
 
 /** The chat without the live segment and tool cards the saved [rows] already hold; the turn itself is not ended here. */
@@ -1883,7 +2202,8 @@ internal fun liveAfterEvent(s: ChatState, type: String, o: JSONObject, previousC
         val projected = o.optJSONObject("session")?.let { session ->
             liveAfterEvent(s, "state_saved", json("session" to session), previousClosed, next)
         } ?: s
-        val finalText = messageContentText("assistant", o.opt("text") ?: o.opt("content"))
+        // Hermes' "(empty)" placeholder is no words: it never reaches the live bubble (the saved row is hidden the same way).
+        val finalText = messageContentText("assistant", o.opt("text") ?: o.opt("content")).takeUnless { it.trim() == "(empty)" }.orEmpty()
         val shownText = when {
             // A stopped or failed turn's final text is Hermes' own stop or failure copy ("Operation interrupted: retrying…"), not words of the reply.
             o.string("status") in setOf("interrupted", "error") -> projected.liveText
@@ -1934,11 +2254,17 @@ data class EditorState(val scope: Scope? = null, val path: String = "", val text
 data class SideQuestion(val scope: Scope, val question: String, val sessionId: String, val streamId: String, val text: String = "", val status: String = "Responding", val cursor: String = "", val error: String = "")
 /** How often a phone that cannot reach Hermes asks again while Beacon is on screen. */
 internal const val REACH_CHECK_MS = 5_000L
+private const val COLD_BOOTSTRAP_MS = 6_000L
+/** How soon, then how often, a first chat that met a down gateway asks again by itself. */
+internal const val INITIAL_CHAT_RECHECK_FIRST_MS = 3_000L
+internal const val INITIAL_CHAT_RECHECK_MS = 10_000L
 data class AppState(val origin: String = BuildConfig.DEFAULT_ORIGIN, val authenticated: Boolean = false, val profile: String = "default", val chatProfile: String = "", val owner: String = "", val tab: String = "Chat", val connected: Boolean = false, val loading: Boolean = false, val error: String = "", val notice: String = "", val bootstrap: JSONObject = JSONObject(), val sessions: List<JSONObject> = emptyList(), val query: String = "", val showSessions: Boolean = false, val morePage: String = "", val beaconOpening: Boolean = false, val beaconError: String = "", val newChatOpening: Boolean = false, val newChatError: String = "", val initialChatReady: Boolean = false, val restoringSession: Boolean = true, val botModeEnabled: Boolean = false, val botModeSwitching: Boolean = false, val setupWizard: Boolean = false, val setupComplete: Boolean = false, val setupStep: String = "connect", val setupPluginMessage: String = "", val setupOrigin: String = "", val historyLoading: Boolean = false, val assistantSessionId: String = "", val historyUnreadable: List<String> = emptyList(),
     /** "profile:chat" for the listed chats whose reply Hermes lost in a restart (Beacon's read-only route). */
     val lostChats: Set<String> = emptySet(),
     /** Bot profile to its Bot Chat id, for the bots whose Bot Chat the same route last found holding a lost reply. */
-    val lostBotChats: Map<String, String> = emptyMap())
+    val lostBotChats: Map<String, String> = emptyMap(),
+    val localDeletedChats: List<JSONObject> = emptyList(),
+    val launchRestore: Boolean = restoringSession)
 internal fun voiceKeySetupPage(): String = "Beacon"
 internal data class VoiceCallRequest(val scope:Scope,val conversationId:String)
 
@@ -2021,8 +2347,10 @@ internal fun withKeptThumbnails(receipts: JSONArray, picked: List<JSONObject>, t
         }
     })
 }
-internal suspend fun keptAttachmentReceipts(result: JSONObject, draft: Draft): JSONArray? =
-    sentAttachmentReceipts(result, draft)?.let { receipts -> withContext(Dispatchers.Default) { withKeptThumbnails(receipts, draft.attachments, ::attachmentThumbnail) } }
+internal suspend fun keptAttachmentReceipts(result: JSONObject, send: PendingSend): JSONArray? =
+    sentAttachmentReceipts(result, send.draft)?.let { receipts ->
+        withContext(Dispatchers.IO) { withKeptThumbnails(receipts, send.draft.attachments) { attachmentThumbnail(it, send.scope) } }
+    }
 
 /**
  * Follow-up 6: the files a send carried wait under the send's own submission id until Hermes' row for that submission is linked.
@@ -2064,17 +2392,13 @@ internal fun keptAttachmentKinds(rows: List<JSONObject>): List<String> =
     rows.filter { it.string("role") == "user" }.map { it.string("row_id", it.string("_row_id")) }.filter { id -> (id.toLongOrNull() ?: 0L) > 0 }.map { "attachments:$it" }.distinct()
 
 /** A photo's picked file as a small JPEG (at most 256 px a side), base64; null for anything that is not a readable photo. */
-private fun attachmentThumbnail(file: JSONObject): String? {
-    if (!dev.hermes.android.ui.imageMimeType(file.string("mime"))) return null
-    val encoded = file.string("staged_base64").takeIf { it.isNotBlank() && it.length <= 24 * 1024 * 1024 } ?: return null
-    val bytes = runCatching { android.util.Base64.decode(encoded, android.util.Base64.DEFAULT) }.getOrNull() ?: return null
-    val bounds = android.graphics.BitmapFactory.Options().apply { inJustDecodeBounds = true }
-    android.graphics.BitmapFactory.decodeByteArray(bytes, 0, bytes.size, bounds)
-    if (bounds.outWidth <= 0 || bounds.outHeight <= 0) return null
-    var sample = 1
-    while (bounds.outWidth / sample > 256 || bounds.outHeight / sample > 256) sample *= 2
-    val bitmap = android.graphics.BitmapFactory.decodeByteArray(bytes, 0, bytes.size, android.graphics.BitmapFactory.Options().apply { inSampleSize = sample }) ?: return null
-    return java.io.ByteArrayOutputStream().also { bitmap.compress(android.graphics.Bitmap.CompressFormat.JPEG, 80, it) }.toByteArray().let { android.util.Base64.encodeToString(it, android.util.Base64.NO_WRAP) }
+private fun attachmentThumbnail(file: JSONObject, chat: Scope): String? {
+    val bitmap = dev.hermes.android.ui.decodeChatAttachmentBitmap(file, chat, 256) ?: return null
+    return try {
+        val output = java.io.ByteArrayOutputStream()
+        bitmap.compress(android.graphics.Bitmap.CompressFormat.JPEG, 80, output)
+        android.util.Base64.encodeToString(output.toByteArray(), android.util.Base64.NO_WRAP)
+    } finally { bitmap.recycle() }
 }
 
 /**
@@ -2225,18 +2549,26 @@ class BeaconViewModel(application: Application, private val saved: SavedStateHan
     private val uploadSlots = kotlinx.coroutines.sync.Semaphore(2)
     private val chatAttachmentLock = Mutex()
     private val uploadJobs = mutableMapOf<String, Job>()
+    // Root msg_2d68488dc12c: files a no-client reopen kept (they may say "The chat changed" signed out), and when that reopen's wait ends.
+    private val uploadsAcrossReopen = mutableSetOf<String>()
+    // REVIEW-DELTA13 item 7: chat files picked with no client, which the bootstrap's reselect of the same chat keeps.
+    private val uploadsWithoutClient = mutableSetOf<String>()
+    private var reopenWaitUntil = 0L
+    /** Chat uploads the owner removed while they were preparing: those end without a word. */
+    private val ownerRemovedUploads = mutableSetOf<String>()
     private val _data = MutableStateFlow<Map<String, JSONObject>>(emptyMap())
     val data = _data.asStateFlow()
     private val _refreshing = MutableStateFlow<Set<String>>(emptySet())
     val refreshing = _refreshing.asStateFlow()
     private val _reasoningSaving = MutableStateFlow(false)
     val reasoningSaving = _reasoningSaving.asStateFlow()
-    private var reasoningChange: Job? = null
+    private data class ReasoningPick(val effort: String, val path: String, val query: Map<String, String>)
+    private val reasoningSaves = mutableMapOf<Scope, PickerSave<ReasoningPick, Pair<Any?, String>>>()
     private var reasoningReadOrder = 0L
     private val appliedReasoningReads = mutableMapOf<String, Long>()
     private val _modelSaving = MutableStateFlow("")
     val modelSaving = _modelSaving.asStateFlow()
-    private var modelChange: Job? = null
+    private val modelSaves = mutableMapOf<Scope, PickerSave<Pair<String, String>, JSONObject>>()
     private val conversationChanges = mutableMapOf<String, Job>()
     private val _conversationPending = MutableStateFlow<Set<String>>(emptySet())
     val conversationPending = _conversationPending.asStateFlow()
@@ -2271,25 +2603,70 @@ class BeaconViewModel(application: Application, private val saved: SavedStateHan
     private var sideJob: Job? = null
     private var sideCheckpointJob: Job? = null
     private val liveFrames = java.util.concurrent.ConcurrentHashMap<String, JSONObject>()
+    /** P2-11: how the last few chats looked when they were left, by chat scope, so opening one again draws it whole at once (main thread only). */
+    private val shownChats = object : LinkedHashMap<String, ChatState>(8, .75f, true) { override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, ChatState>) = size > 6 }
     private var editorCheckpoint: Job? = null
+    /** Set only while [publishClient] writes the field under the store's admission lock. */
+    private var publishingClient = false
     @Volatile var client: BeaconClient? = null
         private set(value) {
-            if (value == null || field?.scope?.let { !it.sameAccount(value.scope) } == true) { botMode.clear(); pluginInstall.reset(); pluginRepair.reset(); profileAdmin.reset() }
-            if (value != null && field?.scope?.let { !it.sameAccount(value.scope) } == true) {
-                normalModeReturn = null
-                _ui.update { it.copy(botModeEnabled = false, botModeSwitching = false) }
-            }
-            val previous = field
-            field=value; app.calls.ownerScope=value?.scope
-            // S1d (R3 #4): a replaced own client's socket is no one's now; it would hold one of the plugin's 8 for good (S1's budget skips own
-            // clients). One a direct send still waits on is closed once its answer is in (ownSendDone). Settings closes its own the same way.
-            if (previous != null && previous !== value && previous !== settingsClient && !ownSendsOnTheirWay.containsKey(previous)) previous.closeNative()
+            // A publication writes the field under the store's admission lock (publishClient); its teardown of the replaced client runs after that lock.
+            if (publishingClient) { field = value; return }
+            val previous = prepareClientInstall(value)
+            field = value
+            adoptClient(previous, value)
         }
+    /** The account-dependent state a new client clears, before the field write as the setter always did. */
+    private fun prepareClientInstall(value: BeaconClient?): BeaconClient? {
+        val previous = client
+        if (value == null || previous?.scope?.let { !it.sameAccount(value.scope) } == true) { botMode.clear(); pluginInstall.reset(); pluginRepair.reset(); profileAdmin.reset() }
+        if (value != null && previous?.scope?.let { !it.sameAccount(value.scope) } == true) {
+            normalModeReturn = null
+            _ui.update { it.copy(botModeEnabled = false, botModeSwitching = false) }
+        }
+        return previous
+    }
+    /** The rest of the setter, after the field holds [value]. */
+    private fun adoptClient(previous: BeaconClient?, value: BeaconClient?) {
+        app.calls.ownerScope = value?.scope
+        // REVIEW-DELTA8-129 S1: a new own client's socket follows this model's chat from its first request, as publishShownChat keeps it.
+        value?.nativeKeptChat(viewedChat())
+        // S1d (R3 #4): a replaced own client's socket is no one's now; it would hold one of the plugin's 8 for good (S1's budget skips own
+        // clients). One a direct send still waits on is closed once its answer is in (ownSendDone). Settings closes its own the same way.
+        if (previous != null && previous !== value && previous !== settingsClient && !ownSendsOnTheirWay.containsKey(previous)) previous.closeNative()
+    }
+    /**
+     * Installs [value] only while the store still holds [admission]: the comparison and the field write share the store's admission lock. The replaced
+     * client is torn down after that lock, because a gateway lock held while it reads an admission would otherwise invert against this assignment.
+     */
+    private fun publishClient(value: BeaconClient, admission: SignInAdmission?): Boolean {
+        val previous = prepareClientInstall(value)
+        publishingClient = true
+        val published = try { app.auth.withCurrentSignIn(value.auth.origin, admission) { client = value } } finally { publishingClient = false }
+        if (!published) return false
+        adoptClient(previous, value)
+        return true
+    }
     internal var profileSwitchClientFactoryForTest: ((AuthContext) -> BeaconClient)? = null
+    /** Tests only (REVIEW-DELTA2-129 finding 4): runs right after a restore read the chat's saved records, where a test holds a reopen. */
+    @Volatile internal var restoreReadGateForTest: (suspend (Scope) -> Unit)? = null
+    /** Tests hold the metadata read and sample the first box projection. */
+    @Volatile internal var afterRestoredBoxPaintForTest: (suspend (Scope) -> Unit)? = null
+    /** Tests only (REVIEW-DELTA11-129 MUST 2): the last suspension between a sign-in's proof and its publication, where a refresh can retire or replace it. */
+    @Volatile internal var beforeClientInstallForTest: (suspend () -> Unit)? = null
+    /** Tests only (REVIEW-DELTA12-129 MUST 3): holds a profile switch after its write proved the admission and before the read-back that would install a different one. */
+    @Volatile internal var beforeProfileSwitchReadForTest: (suspend () -> Unit)? = null
+    /** Tests only (REVIEW-DELTA9-129 MUST 3): holds the prepared draft before its transaction commits. */
+    @Volatile internal var beforeUnsentBoxCommitForTest: (suspend (PendingSend) -> Unit)? = null
+    /** REVIEW-DELTA11-129 SHOULD 4: holds an answered lost-turn look before it is applied, where a test lands a successor and its refusal. */
+    @Volatile internal var afterLostTurnAnswerForTest: (suspend () -> Unit)? = null
+    /** Tests only (REVIEW-DELTA8-129 M4): runs in a render right after its receipts read (with the revision it expects), where a test lands another render of the chat. */
+    @Volatile internal var renderReceiptsReadForTest: (suspend (Scope, Long?) -> Unit)? = null
+    /** Tests only (REVIEW-DELTA8-129 M4): another reader's own render of the open chat. */
+    internal suspend fun renderSessionForTest(response: JSONObject, scope: Scope) { renderSession(response, scope) }
     @Volatile private var sourceScope: Scope? = null
     private var cachedOwnerScope: Scope? = null
-    /** The open chat whose selection a 404 let go while it held no words (REVIEW-FIXCHAT-121 P2): words saved into it make it the selection again. */
-    private var forgottenGone: Scope? = null
+    private var cachedOwnerAdmission: SignInAdmission? = null
     private var checkpointJob: Job? = null
     private var selectionJob: Job? = null
     private var startupJob: Job? = null
@@ -2300,6 +2677,8 @@ class BeaconViewModel(application: Application, private val saved: SavedStateHan
     private val beaconResolveLock = Mutex()
     private var recoveryJob: Job? = null
     private var sessionWatch: Job? = null
+    /** The account's list, not the open chat's stream: every row stays current while the app is in front. */
+    private var sessionSync: Job? = null
     private var connectionProbe: Job? = null
     private var renderedServerProjection: Pair<Scope, String>? = null
     private var callReconcile: Job? = null
@@ -2313,21 +2692,94 @@ class BeaconViewModel(application: Application, private val saved: SavedStateHan
     /** A stream silent this long asks Hermes about its turn, checked this often; fields so a device case can shorten them. */
     @Volatile private var streamSilenceMs = STREAM_QUIET_START_MS
     @Volatile private var streamWatchMs = STREAM_QUIET_CHECK_MS
+    private val _turnLook = MutableStateFlow<Pair<String, String>?>(null)
+    /** steer-129 part 4 (UX review P0-2): a reopened chat's waiting row (scope key, row id) while the chat asks whether the reply before it ended; it shows its running line. */
+    val turnLook: StateFlow<Pair<String, String>?> = _turnLook
+    private fun startTurnLook(scope: Scope) {
+        _turnLook.value = _chat.value.queued.filter { it.kind == "queue" && it.state == "queued" && !passiveDrainSkips(it, false) && !it.fileNotSent() }
+            .minByOrNull { it.createdAt }?.let { scope.key to it.id }
+    }
+    private fun endTurnLook(scope: Scope) = _turnLook.update { if (it?.first == scope.key) null else it }
     private val drafts = mutableMapOf<String, Draft>()
     private val persistedDrafts = mutableMapOf<String, String>()
     private val draftWriteLock = Mutex()
     private var composerRevision = 0L
     private val initialShells = mutableMapOf<String, String>()
     private val clientCreatedSessions = mutableSetOf<String>()
+    /** qafix-a row 5: whether opening [session] reads the ring's stored totals ([dev.hermes.android.ui.contextRingReadsStoredTotals]); a chat that is not open reads them. */
+    internal fun ringReadsStoredTotals(session: String): Boolean {
+        val shown = _chat.value.takeIf { it.sessionId == session } ?: return true
+        return !shown.confirmedDeleted && dev.hermes.android.ui.contextRingReadsStoredTotals(client?.scope?.session(session)?.key?.let(clientCreatedSessions::contains) == true, shown.messages)
+    }
     /** Phone-created chats opened with a title, workspace or model: plain New conversation never reuses them. Persisted as the shell marker's value. */
     private val keptApartShells = mutableSetOf<String>()
     private val registeredAssistantChats = java.util.Collections.synchronizedSet(mutableSetOf<String>())
     private val initialCreateAttempts = mutableMapOf<String, String>()
     private val newChatJobs = mutableMapOf<String, Job>()
-    private val initialCreateError = "Couldn't open the chat. Your draft is kept."
+    private val initialCreateError: String get() = firstChatErrorLine(INITIAL_CREATE_FAILED, draft())
+    internal fun firstChatErrorLine(line: String, draft: Draft) = when {
+        !initialCreateFailed(line) -> line
+        draft.hasUnsentWords() -> INITIAL_CREATE_FAILED_WITH_DRAFT
+        else -> INITIAL_CREATE_FAILED
+    }
+    internal fun hasFirstChatDraft(draft: Draft) = draft.hasUnsentWords()
     private val pending = mutableMapOf<String, PendingSend>()
     private val pendingStored = mutableMapOf<String, Pair<PendingSend, String>>()
-    private val sentComposerRevision = mutableMapOf<String, Pair<String, Long>>()
+    /** steer-129 part 3 (review MUST 2): edits of the composer's words only. A cursor move is not one, so retyping a send's words is a new message and moving the cursor is not. */
+    private var composerEdits = 0L
+    /**
+     * The composer's edit count when a direct send took its words, by chat (the send's id to that count). Every "nothing was edited since the tap"
+     * decision (heldBySend, clearing the sent words) reads it, and it is released with the send (steer-129 part 4, delta3 NIT 10).
+     */
+    private val sentComposerEdits = mutableMapOf<String, Pair<String, Long>>()
+    /** What a Send or Queue tap takes: the chat, the words and files it sends, and the edit they came from. A cursor move changes none (delta3 MUST 2). */
+    private data class ComposerKey(val scope: String?, val text: String, val files: List<String>, val edits: Long)
+    /** One Send or Queue tap taking the composer's [key]. A second tap on the same draft is the same message, so it is ignored: never a second row or id. */
+    private class ComposerTake(var key: ComposerKey)
+    private var composerTake: ComposerTake? = null
+    /** The composer can still be edited while its queue write holds the Send action. */
+    private val savingQueue = mutableSetOf<String>()
+    private data class QueuedFileWrite(val scope: Scope, val ids: Set<String>, val done: CompletableDeferred<Unit> = CompletableDeferred())
+    private val queuedFileWrites = mutableMapOf<String, QueuedFileWrite>()
+
+    private fun pinQueuedFiles(scope: Scope, files: List<JSONObject>) {
+        val ids = stagedAttachmentIds(files).toSet()
+        if (ids.isNotEmpty()) queuedFileWrites[scope.key] = QueuedFileWrite(scope, ids)
+    }
+
+    private fun finishQueueWrite(scope: Scope) {
+        savingQueue.remove(scope.key)
+        queuedFileWrites.remove(scope.key)?.done?.complete(Unit)
+    }
+
+    private fun composerKey() = ComposerKey(sourceScope?.key, _composer.value.text, _attachments.value.map { it.toString() }, composerEdits)
+    private fun takeComposer(): ComposerTake? = composerKey()
+        .let { key -> if (key.scope in savingQueue || composerTake?.key == key) null else ComposerTake(key).also { composerTake = it } }
+    /** steer-129 part 4 (delta3 MUST 3): the turn each chat shows, as its own frames name it (admission and execution generation). */
+    private val turnStamps = java.util.concurrent.ConcurrentHashMap<String, Pair<String, Long>>()
+    private fun noteTurnStamp(scope: Scope, stream: String, event: SseEvent) {
+        val frame = event.payload()
+        val admission = frame.string("turn_admission_id").ifBlank { return }
+        val generation = (frame.opt("turn_generation") as? Number)?.toLong() ?: return
+        turnStamps[scope.key] = admission to generation
+        if (event.type != "server_turn_started" || frame.string("stream_id") != stream) return
+        val key = "${scope.key}:$stream"
+        val previous = bindTurnStarts[key]
+        if (previous != null && (previous.admission == admission || generation <= previous.generation)) return
+        val shown = _chat.value
+        val displayed = displayedExecution(scope, shown)
+        val displayedAdmission = shown.raw.string("_display_admission_id")
+        val predecessorStillShown = previous != null &&
+            (displayed.isBlank() || displayedAdmission == previous.admission ||
+                displayed == previous.execution || displayed == previous.previousDisplay)
+        val execution = if (displayedAdmission == admission && displayed.isNotBlank()) displayed else admission
+        // The active runtime can start its successor before the saved chat projection catches up.
+        bindTurnStarts[key] = BindTurnStart(admission, generation, execution, displayed.takeIf { predecessorStillShown })
+        if (previous != null) forgivenBindRefusals.remove(key)
+    }
+    private fun releaseComposer(take: ComposerTake?) { if (take != null && composerTake === take) composerTake = null }
+    /** The take is released however the tap's work ends: a refusal, a failure, a cancel or done. */
+    private suspend fun holdComposerUntilDone(take: ComposerTake?) { if (take != null) currentCoroutineContext()[Job]?.invokeOnCompletion { releaseComposer(take) } }
     private val queueDrains = mutableMapOf<String, Job>()
     private val lostTurnRecoveries = mutableMapOf<String, Job>()
     /** Chats whose lost reply was already looked at since they were opened and left as it is (waiting for the owner, or Hermes refused): no more passive looks. */
@@ -2435,37 +2887,102 @@ class BeaconViewModel(application: Application, private val saved: SavedStateHan
 
     @Volatile private var networkValidated = false
     private var networkCallback: android.net.ConnectivityManager.NetworkCallback? = null
+    private val _reachNetwork = MutableStateFlow(dev.hermes.android.data.ReachNetwork())
+    internal val reachNetwork = _reachNetwork.asStateFlow()
+    private var reachNetworkCallback: android.net.ConnectivityManager.NetworkCallback? = null
     /** Reconnects once when Android reports a validated network again while Beacon shows its saved history offline. */
     private fun reconnectWhenNetworkReturns() {
         val manager = app.getSystemService(android.net.ConnectivityManager::class.java) ?: return
+        _reachNetwork.value = runCatching { dev.hermes.android.data.readReachNetwork(app) }.getOrDefault(dev.hermes.android.data.ReachNetwork())
+        val allNetworks = object : android.net.ConnectivityManager.NetworkCallback() {
+            private val seen = mutableMapOf<android.net.Network, android.net.NetworkCapabilities>()
+            override fun onCapabilitiesChanged(network: android.net.Network, capabilities: android.net.NetworkCapabilities) {
+                seen[network] = capabilities
+                _reachNetwork.value = dev.hermes.android.data.reachNetwork(seen.values)
+            }
+            override fun onLost(network: android.net.Network) {
+                seen.remove(network)
+                _reachNetwork.value = dev.hermes.android.data.reachNetwork(seen.values)
+            }
+        }
+        runCatching {
+            // clearCapabilities is Android 11+; on Android 10 dropping NOT_VPN is what lets the request see a Tailscale VPN beside the others.
+            val everyNetwork = android.net.NetworkRequest.Builder().apply {
+                if (android.os.Build.VERSION.SDK_INT >= 30) clearCapabilities() else removeCapability(android.net.NetworkCapabilities.NET_CAPABILITY_NOT_VPN)
+            }.build()
+            manager.registerNetworkCallback(everyNetwork, allNetworks)
+            reachNetworkCallback = allNetworks
+        }
         networkValidated = manager.getNetworkCapabilities(manager.activeNetwork)?.hasCapability(android.net.NetworkCapabilities.NET_CAPABILITY_VALIDATED) == true
         val callback = object : android.net.ConnectivityManager.NetworkCallback() {
             override fun onCapabilitiesChanged(network: android.net.Network, capabilities: android.net.NetworkCapabilities) {
                 val returned = !networkValidated && capabilities.hasCapability(android.net.NetworkCapabilities.NET_CAPABILITY_VALIDATED)
                 networkValidated = capabilities.hasCapability(android.net.NetworkCapabilities.NET_CAPABILITY_VALIDATED)
-                if (returned) viewModelScope.launch { if (reconnectOnNetworkReturn(_ui.value)) connect(_ui.value.origin) else { hermesAnsweredAgain(); followMutedReply(); drainOpenQueue(); drainOfflineOutbox() } }
+                if (returned) viewModelScope.launch {
+                    client?.nativeMarkKept()
+                    if (reconnectOnNetworkReturn(_ui.value)) {
+                        val stalls = client?.stallPermit() ?: coldRetryStalls()
+                        if (stalls != null) connect(_ui.value.origin, null, retryStalls = stalls)
+                    } else { hermesAnsweredAgain(); followMutedReply(); drainOpenQueue(); drainOfflineOutbox() }
+                }
             }
-            override fun onLost(network: android.net.Network) { networkValidated = false }
+            // steer-129 part 7: the network changed or went, so the app's socket may be dead without word: it answers a check before its next use.
+            override fun onAvailable(network: android.net.Network) { viewModelScope.launch { client?.nativeMarkKept() } }
+            override fun onLost(network: android.net.Network) { networkValidated = false; viewModelScope.launch { client?.nativeMarkKept() } }
         }
         try { manager.registerDefaultNetworkCallback(callback); networkCallback = callback }
         catch (_: Exception) { /* Reconnect stays a tap if Android refuses the callback. */ }
     }
 
     private var reachProbe: Job? = null
+    @Volatile internal var reachRetryDelayForTest: (suspend () -> Unit)? = null
+    private var connectJob: Job? = null
+    private var connectIsCold = false
+    private var signingOut: Job? = null
+    private fun coldRetryStalls(): StallPermit? = connectAttempt?.takeIf {
+        it.generation == originGeneration && it.owner?.origin == _ui.value.origin
+    }?.stalls
+    private fun StallPermit.currentForRetry() = link.isCurrent() && signIn {}
     /**
      * While Hermes is out of reach, ask it quietly every few seconds (only on screen); its first answer clears "Can't reach Hermes".
      * Nothing else: refreshing the open chat from here raised errors of its own (KeepConnectedUiTest). [now] asks at once (Retry).
      */
     fun checkHermesReach(now: Boolean = false) {
+        if (!foreground || signingOut?.isActive == true) return
         if (reachProbe?.isActive == true && !now) return
         reachProbe?.cancel()
+        val origin = _ui.value.origin
+        if (now && client == null) {
+            if (_ui.value.authenticated) connect(origin)
+            return
+        }
+        val stalls = client?.stallPermit() ?: coldRetryStalls() ?: return
+        var generation = originGeneration
+        fun current() = foreground && signingOut?.isActive != true && origin == _ui.value.origin &&
+            generation == originGeneration && stalls.currentForRetry()
         reachProbe = viewModelScope.launch {
-            var wait = !now
-            while (_ui.value.origin in HermesReach.origins.value) {
-                if (wait) delay(REACH_CHECK_MS)
-                wait = true
-                if (!foreground) continue
-                val active = client ?: continue
+            var waitMs = if (now) 0L else REACH_CHECK_MS
+            while (current() && origin in HermesReach.origins.value) {
+                if (waitMs > 0) reachRetryDelayForTest?.invoke() ?: delay(waitMs)
+                waitMs = REACH_CHECK_MS
+                if (!current()) return@launch
+                val active = client
+                if (active == null) {
+                    // A check due during an existing attempt can act as soon as its window closes.
+                    val connecting = connectJob
+                    connecting?.join()
+                    if (!current() || connectJob !== connecting) return@launch
+                    val ui = _ui.value
+                    if (origin in HermesReach.origins.value && ui.authenticated && !ui.connected && !ui.loading) {
+                        val startedAt = android.os.SystemClock.elapsedRealtime()
+                        val retry = connect(origin, null, retryStalls = stalls)
+                        retry.join()
+                        if (connectJob !== retry) return@launch
+                        generation = originGeneration
+                        waitMs = (REACH_CHECK_MS - (android.os.SystemClock.elapsedRealtime() - startedAt)).coerceAtLeast(0)
+                    }
+                    continue
+                }
                 val c = active.detached()
                 try { c.get("/api/status") } catch (e: CancellationException) { throw e } catch (_: Exception) { } finally { runCatching { c.closeNative() } }
             }
@@ -2476,7 +2993,8 @@ class BeaconViewModel(application: Application, private val saved: SavedStateHan
         reconnectWhenNetworkReturns()
         viewModelScope.launch { HermesReach.origins.collect {
             if (_ui.value.origin in it) { hermesWasUnreachable = true; checkHermesReach() }
-            else { if (hermesWasUnreachable) { hermesWasUnreachable = false; hermesAnsweredAgain() }; followMutedReply(); drainOpenQueue(); drainOfflineOutbox() }
+            // tailnet-129: Hermes is back: the open chat is read again once (what came while it was out of reach), then waiting messages go.
+            else { val back = hermesWasUnreachable; if (hermesWasUnreachable) { hermesWasUnreachable = false; hermesAnsweredAgain() }; if (back) sourceScope?.let(::refreshPostedConversation); followMutedReply(); drainOpenQueue(); drainOfflineOutbox() }
         } }
         viewModelScope.launch {
             app.push.emailAlerts.collect { scope -> if (scope == sourceScope) client?.let { refreshChatAlerts(scope, it) } }
@@ -2491,6 +3009,7 @@ class BeaconViewModel(application: Application, private val saved: SavedStateHan
                 projectCallTranscripts(call)
                 val finals = call.transcripts.filter { it.final && it.text.isNotBlank() }
                 if (finals != previousFinals && finals.isNotEmpty() || wasActive && !call.active) reconcileCallConversation(call)
+                if (wasActive && !call.active) showKeptCallWork(call)
                 previousFinals = finals; wasActive = call.active
             }
         }
@@ -2532,6 +3051,9 @@ class BeaconViewModel(application: Application, private val saved: SavedStateHan
         }
     }
     fun clearMessage() { _archiveUndo.value = null; _ui.update { it.copy(error = "", notice = "") } }
+    fun clearError() { _ui.update { it.copy(error = "") } }
+    /** UX-REVIEW2-129 P1-3: the offline banner already says it; the connection line is dropped, nothing else. */
+    fun clearConnectionError() { _ui.update { if (it.error == APP_CONNECTION_ERROR) it.copy(error = "") else it } }
     private suspend fun optionalLocalSave(block: suspend () -> Unit) {
         try { block() } catch (e: Exception) { if (e is CancellationException) throw e; notice("Couldn't save a local copy. Refresh before leaving.") }
     }
@@ -2670,7 +3192,7 @@ class BeaconViewModel(application: Application, private val saved: SavedStateHan
             app.preferences.edit { prefs -> values.keys().forEach { key -> if (key in setOf("theme", "skin")) prefs[stringPreferencesKey(key)] = values.opt(key)?.toString().orEmpty() } }
         val owner = client?.scope ?: cachedOwnerScope ?: return@launch
         try { nativePreferencesLock.withLock {
-        val chat = app.cache.read(owner, "chat-preferences")?.let(::JSONObject) ?: json("render_user_markdown" to true, "send_key" to "enter")
+        val chat = app.cache.read(owner, "chat-preferences")?.let(::JSONObject) ?: json("render_user_markdown" to false, "send_key" to "enter")
         for (key in setOf("render_user_markdown", "show_thinking", "send_key", "auto_scroll_follow", "animate_background")) if (values.has(key)) {
             if (key != "send_key") chat.put(key, values.getBoolean(key))
             else { require(values.getString(key) in setOf("enter", "ctrl_enter")) { "Choose what the Enter key does." }; chat.put(key, values.getString(key)) }
@@ -2715,6 +3237,9 @@ class BeaconViewModel(application: Application, private val saved: SavedStateHan
     }
     private var alertsGeneration = 0
     private val _alertFocus = MutableStateFlow<Pair<Scope, String>?>(null)
+    private val _promptFocus = MutableStateFlow<Triple<Scope, String, String>?>(null)
+    internal val promptFocus = _promptFocus.asStateFlow()
+    internal fun consumePromptFocus(target: Triple<Scope, String, String>) { _promptFocus.compareAndSet(target, null) }
     /** The alert a tapped notification names; the chat scrolls to it once, then [consumeAlertFocus]. */
     val alertFocus: StateFlow<Pair<Scope, String>?> = _alertFocus
     fun consumeAlertFocus(target: Pair<Scope, String>) { _alertFocus.compareAndSet(target, null) }
@@ -2752,21 +3277,41 @@ class BeaconViewModel(application: Application, private val saved: SavedStateHan
     private suspend fun savedNativeSessionValid(auth: AuthContext?): Boolean = withContext(Dispatchers.IO) {
         auth?.let { if (it.bearer == null) true else app.auth.read(it.origin).let { saved -> saved.scope().sameAccount(it.scope()) && saved.bearer != null } } ?: true
     }
+    // Hermes refused this account's sign-in to any client of this app (a background read, or the open chat's own poll that swallows it): ask to sign in now.
+    init { viewModelScope.launch { app.auth.retiredSignIns.collect { retired ->
+        val attempt = connectAttempt?.takeIf { !it.ended && it.generation == originGeneration }
+        val scope = client?.scope ?: cachedOwnerScope ?: attempt?.owner ?: return@collect
+        val admission = client?.capturedSignInAdmission() ?: cachedOwnerAdmission ?: attempt?.admission
+        if (scope.origin == retired.origin && admission === retired.admission) {
+            if (connectIsCold && client == null) connectJob?.cancel()
+            fail(NativeAuthExpiredException(retired.authority))
+        }
+    } } }
     fun foreground(active: Boolean) {
         val changed = foreground != active
         foreground = active
+        if (!active) {
+            reachProbe?.cancel()
+            if (client == null && connectIsCold && connectJob?.isActive == true) {
+                connectJob?.cancel()
+                _ui.update { it.copy(loading = false, restoringSession = false) }
+            }
+        } else if (changed && _ui.value.origin in HermesReach.origins.value) checkHermesReach()
+        // steer-129 part 6: going away, the grace starts before the chat is published, so its socket stays.
+        if (changed) keepAcrossBackground(active)
         publishShownChat()
         // A phone that slept while a prompt's wait ran out shows no dead card on waking (the timer runs on awake time, the wait on the phone's own clock).
         if (active) _chat.update { it.promptsPruned(clockNow()) }
         if (active && _ui.value.authenticated) {
             val generation = originGeneration
             val currentClient = client
+            val retryStalls = if (currentClient == null) coldRetryStalls() else null
             viewModelScope.launch {
                 if (!savedNativeSessionValid(currentClient?.auth)) {
                     if (generation == originGeneration && client === currentClient && _ui.value.authenticated) fail(NativeAuthExpiredException())
                     return@launch
                 }
-                if (generation != originGeneration || client !== currentClient || !foreground) return@launch
+                if (generation != originGeneration || client !== currentClient || !foreground || signingOut?.isActive == true) return@launch
                 if (!changed) return@launch
                 if (keptTurnStream) {
                     keptTurnStream = false
@@ -2775,9 +3320,12 @@ class BeaconViewModel(application: Application, private val saved: SavedStateHan
                 }
                 // chat-live: what the phone last saved is on screen before any network read on a return.
                 try { paintSavedChat(generation) } catch (e: CancellationException) { throw e } catch (_: Exception) { /* The saved copy is optional; recovery still runs. */ }
-                if (client == null && !_ui.value.loading) connect(_ui.value.origin)
+                if (generation != originGeneration || client !== currentClient || !foreground || signingOut?.isActive == true) return@launch
+                if (client == null && !_ui.value.loading) {
+                    if (retryStalls != null) connect(_ui.value.origin, null, retryStalls = retryStalls)
+                }
                 // R2C: the open chat's own recovery starts before the warm-up reads, so they do not hold up its stream.
-                else { recoverForeground(); prepareStartup(); if (sourceScope == null) openInitialChat() }
+                else { recoverForeground(); drainOfflineOutbox(openQueue = false); prepareStartup(); if (sourceScope == null) openInitialChat() }
             }
             return
         }
@@ -2786,16 +3334,41 @@ class BeaconViewModel(application: Application, private val saved: SavedStateHan
             refreshSecurePrompt(); cancelStartup(); recoveryJob?.cancel(); sessionWatch?.cancel(); sideJob?.cancel()
             // chat-live: a followed turn keeps its socket only while Keep connected's foreground service keeps this process alive
             // (Android freezes a cached process and the socket would die); its checkpoints then save the reply while the app is away.
-            val held = sourceScope?.let { dev.hermes.android.push.KeepConnectedService.isEnabledFor(app, it.copy(session = "")) } == true
-            val following = _chat.value.streamId.isNotBlank() && streams.values.any { it.isActive }
+            val held = client?.scope?.let { dev.hermes.android.push.KeepConnectedService.isHoldingProcessFor(app, it.copy(session = "")) } == true
+            val following = streams.values.any { it.isActive }
             if (keepsFollowedStream(held, following)) keptTurnStream = true else { keptTurnStream = false; streams.values.toList().forEach(Job::cancel) }
+            if (!held) outboxWaiters.values.toList().forEach { it.close() }
             val shownOwner = client?.scope ?: cachedOwnerScope
             viewModelScope.launch {
                 runCatching { checkpointVisible() }.onFailure(::fail)
+                if (held && !foreground) drainOfflineOutbox(openQueue = false)
                 if (shownOwner != null) withContext(Dispatchers.Default) { screens.flush(shownOwner) }
             }
         }
     }
+    private var backgroundKeep: Job? = null
+    /** This model's own grace job (REVIEW-DELTA7-129 SHOULD 3): the overlay's model and the activity's never share one. */
+    private var backgroundKeepJob: Int? = null
+    /** Test seam: the job a frozen app's timer substitutes for this model's own delay ([theGraceEndsByItsJobWhenTheAppsTimerCannotRun]). */
+    internal val backgroundKeepJobForTest: Int? get() = backgroundKeepJob
+    /**
+     * steer-129 part 6: for [BACKGROUND_KEEP_MS] after the app goes to the background, the chat it would show keeps its own socket, bound
+     * ([publishShownChat]); then that socket closes as before. Either way the socket answers a quick check before its next use ([BeaconClient.nativeMarkKept]),
+     * and on the return that check starts at once.
+     */
+    private fun keepAcrossBackground(active: Boolean) {
+        backgroundKeep?.cancel(); backgroundKeep = null
+        val job = backgroundKeepJob ?: dev.hermes.android.push.BackgroundKeepJob.newId().also { backgroundKeepJob = it }
+        dev.hermes.android.push.BackgroundKeepJob.cancel(app, job)
+        client?.nativeMarkKept()
+        if (active) { client?.let { c -> viewModelScope.launch { c.nativeCheckKept() } }; return }
+        backgroundKeep = viewModelScope.launch { delay(BACKGROUND_KEEP_MS); endBackgroundKeep() }
+        // A frozen app runs no timer: the job ends the grace then (it thaws the app once), so the socket never outlives it for long.
+        dev.hermes.android.push.BackgroundKeepJob.hold(job, keepEnd)
+        dev.hermes.android.push.BackgroundKeepJob.schedule(app, job, BACKGROUND_KEEP_MS)
+    }
+    private val keepEnd: () -> Unit = { endBackgroundKeep() }
+    private fun endBackgroundKeep() { backgroundKeep?.cancel(); backgroundKeep = null; publishShownChat() }
     /** An update notification opens the update screen, which downloads and verifies the release from GitHub. */
     fun downloadAppUpdate(notificationToken: String) {
         if (_ui.value.authenticated) { tab("More"); more("App updates") }
@@ -2821,7 +3394,7 @@ class BeaconViewModel(application: Application, private val saved: SavedStateHan
         recoveryJob?.cancel()
         recoveryJob = viewModelScope.launch {
             selectionJob?.join()
-            if (!foreground) return@launch
+            if (!foreground || _chat.value.confirmedDeleted) return@launch
             val active = client ?: return@launch
             val scope = sourceScope ?: return@launch
             val request = ScopeSettlement(scope, active, originGeneration, sessionGeneration)
@@ -2830,9 +3403,13 @@ class BeaconViewModel(application: Application, private val saved: SavedStateHan
                 // R2C: the turn on screen is followed again first (Hermes' answer, then the stream from its saved place), so its words go on at once; the
                 // history read after it only adds what was saved meanwhile.
                 val stream = _chat.value.streamId
+                // steer-129 part 6: the return's looks run on the chat's own socket when nothing waits on it, or when it is still bound to this chat
+                // (kept through a short stay away: the look only reads there, beside the return's other reads, and binds nothing); otherwise on a
+                // socket of their own, as before.
+                fun lookClient() = client?.takeIf { it.nativeQuiet() || it.nativeChatBound(scope.session) } ?: active.detached()
                 // It is only a head start: on any failure the return takes its old path below (the history read first), which words a failure itself.
                 if (stream.isNotBlank() && !followsHere(scope) &&
-                    !(try { followRunningTurn(active.detached(), scope, stream, request) } catch (e: Throwable) { if (e is CancellationException) throw e; true })) return@launch
+                    !(try { followRunningTurn(lookClient(), scope, stream, request, oneRead = true) } catch (e: Throwable) { if (e is CancellationException) throw e; true })) return@launch
                 if (!request.current() || !foreground) return@launch
                 // A followed turn reads its own history (its settle, its reconnects), as watchSession leaves it to: a second read here raced its settle and left a stale line.
                 if (!followsHere(scope)) {
@@ -2846,8 +3423,17 @@ class BeaconViewModel(application: Application, private val saved: SavedStateHan
                 reconcile(scope, c)
                 if (!request.current() || !foreground) return@launch
                 val shown = _chat.value.streamId
-                if (shown.isNotBlank() && !followsHere(scope) && !followRunningTurn(c, scope, shown, request)) return@launch
-                if (!reattachMarkedRun(c.detached(), scope, request)) return@launch
+                val execution = turnExecution(scope, shown)
+                // The follow after the history read is the same head start: one refused resume leaves the turn on screen and watchSession's next look asks again.
+                // Anything else, and a refusal already forgiven once, takes the usual failure path below (REVIEW-DELTA8-129 S4).
+                if (shown.isNotBlank() && !followsHere(scope) &&
+                    !(try { followRunningTurn(lookClient(), scope, shown, request, oneRead = true) } catch (e: Throwable) {
+                        if (e is CancellationException) throw e
+                        if (request.current() && _chat.value.streamId == shown && turnExecution(scope, shown) == execution &&
+                            !forgivesRefusedBind(e, "${scope.key}:$shown", execution)) throw e
+                        true
+                    })) return@launch
+                if (!reattachMarkedRun(lookClient(), scope, request, oneRead = true)) return@launch
                 watchSession(c, scope)
                 if (_chat.value.streamId.isBlank()) drainQueued(scope, active, request.sessionGeneration, request.originGeneration)
                 _side.value?.takeIf { it.scope == scope && it.status !in setOf("Complete", "Stopped") }?.let { resumeSideQuestion() }
@@ -2863,15 +3449,47 @@ class BeaconViewModel(application: Application, private val saved: SavedStateHan
      * Hermes says whether the turn ended, which is settled from its saved history, or still runs, which is subscribed to again.
      * False when the chat moved on meanwhile.
      */
+    /**
+     * qafix-b row 9 / REVIEW-DELTA8-129 S4: the streams ("scope key:stream id") whose refused bind a return's head start already forgave. One refused resume
+     * is the head start failing and the next look asks again; a second before a subscription or the turn's end goes through is a refusal for good, and it is said.
+     */
+    private val forgivenBindRefusals: MutableMap<String, String> = java.util.concurrent.ConcurrentHashMap()
+    private data class BindTurnStart(val admission: String, val generation: Long, val execution: String, val previousDisplay: String?)
+    private val bindTurnStarts = java.util.concurrent.ConcurrentHashMap<String, BindTurnStart>()
+    private fun displayedExecution(scope: Scope, shown: ChatState): String {
+        if (sourceScope != scope || shown.sessionId != scope.session) return ""
+        return shown.raw.string("_display_submission_id").ifBlank { shown.raw.string("_display_admission_id") }
+    }
+    /** Use the stamped successor while the display still names the execution it replaced. */
+    private fun turnExecution(scope: Scope, stream: String, shown: ChatState = _chat.value): String {
+        val displayed = displayedExecution(scope, shown)
+        if (sourceScope != scope || shown.sessionId != scope.session) return displayed
+        val start = bindTurnStarts["${scope.key}:$stream"] ?: return displayed
+        return if (shown.raw.string("_display_admission_id") == start.admission || displayed == start.previousDisplay) start.execution else displayed
+    }
+    /** Only a stamped successor or a matching terminal observation renews this runtime's allowance. */
+    private fun forgivesRefusedBind(e: Throwable, stream: String, execution: String): Boolean {
+        if (e !is ApiFailure || e.status != 403 || e.plugin) return false
+        return forgivenBindRefusals.putIfAbsent(stream, execution) == null
+    }
     /** rules24 (b): the submission each chat's stream job follows (its owned end is the one for the submission the chat displays). */
     private val streamSubmissions = java.util.concurrent.ConcurrentHashMap<String, String>()
     /** rules24 (b): the check of a live copy left with no stream bound, one per chat at a time. */
     private val unboundLiveChecks = mutableMapOf<String, Job>()
     init { viewModelScope.launch { _chat.map { it.sessionId to liveCopyUnbound(it) }.distinctUntilChanged().collect { (_, unbound) -> if (unbound) reconcileUnboundLive() } } }
+    /** The chat this model's screen shows: Beacon's chat tab with the chat open and nothing over it. */
+    private fun openChat(): Scope? {
+        val ui = _ui.value
+        return sourceScope?.takeIf { ui.tab in setOf("Chat", "Beacon") && ui.morePage.isBlank() && !ui.showSessions && it.session == _chat.value.sessionId }
+    }
+    /** REVIEW-DELTA8-129 S1: the chat this model's own socket stays open for: on screen while in front, or kept through its grace after the app went away. */
+    private fun viewedChat(): Scope? = openChat()?.takeIf { foreground || backgroundKeep != null }
     /** R3-F4: the chat the screen shows, for the alerts: Beacon in front with the chat open and nothing over it. */
     private fun publishShownChat() {
-        val ui = _ui.value
-        dev.hermes.android.push.ShownChat.scope = sourceScope?.takeIf { foreground && ui.tab in setOf("Chat", "Beacon") && ui.morePage.isBlank() && !ui.showSessions && it.session == _chat.value.sessionId }
+        dev.hermes.android.push.ShownChat.scope = openChat()?.takeIf { foreground }
+        client?.nativeKeptChat(viewedChat())
+        // steer-129 part 5: the chat's own socket stays open, bound, only while that chat is on screen.
+        client?.nativeShownChanged()
     }
     init { viewModelScope.launch { kotlinx.coroutines.flow.merge(_ui.map { listOf(it.tab, it.morePage, it.showSessions) }.distinctUntilChanged(), _chat.map { it.sessionId }.distinctUntilChanged()).collect { publishShownChat() } } }
     /**
@@ -2881,7 +3499,7 @@ class BeaconViewModel(application: Application, private val saved: SavedStateHan
     init {
         viewModelScope.launch {
             var before: Pair<String, String>? = null
-            _chat.distinctUntilChangedBy { it.sessionId to it.streamId }.collect { shown ->
+            _chat.distinctUntilChangedBy { Triple(it.sessionId, it.streamId, it.acknowledgedPrompt) }.collect { shown ->
                 val left = before
                 before = shown.sessionId to shown.streamId
                 val change = liveTurnRecordChange(left, shown, connected = client != null) ?: return@collect
@@ -2937,19 +3555,85 @@ class BeaconViewModel(application: Application, private val saved: SavedStateHan
         unboundLiveChecks[scope.key] = job
         job.invokeOnCompletion { if (unboundLiveChecks[scope.key] === job) unboundLiveChecks.remove(scope.key) }
     }
-    private suspend fun followRunningTurn(c: BeaconClient, scope: Scope, stream: String, request: ScopeSettlement): Boolean {
-        val status = try { c.lookAtTurn(scope, lostCloseFor(scope))?.second }
-        catch (e: Throwable) { if (e is CancellationException || e is ApiFailure && e.status in setOf(401, 403) || missingNativeConversation(e)) { c.closeNative(); throw e }; null }
-        val current = request.current() && foreground
-        // The shown reply was lost in a restart and the owner's messages wait behind it: no stream to follow, the chat offers the choice.
-        if (status == "lost") { c.closeNative(); if (current && _chat.value.streamId == stream) showLostChoice(scope, stream); return current }
-        // Settled or followed by another path while Hermes was asked: nothing is left to do here.
-        val stale = !current || _chat.value.streamId != stream || followsHere(scope)
-        if (!stale) attachStream(c, scope, stream, terminalAlreadyObserved = status == "idle")
-        // S1: the look's socket resumed the chat, so Hermes sends it every frame of the turn, and the stream runs on a copy of its own: the look's
-        // socket is closed whatever the attach did. Left open it stayed until 256 frames overflowed it, or for good after a short turn.
-        if (c !== client && streamClients.values.none { it === c }) c.closeNative()
-        return current
+    private suspend fun followRunningTurn(c: BeaconClient, scope: Scope, stream: String, request: ScopeSettlement, oneRead: Boolean = false): Boolean {
+        val execution = turnExecution(scope, stream)
+        fun current() = request.current() && foreground
+        fun sameTurn() = _chat.value.streamId == stream && turnExecution(scope, stream) == execution
+        fun unfollowed() = current() && sameTurn() && !followsHere(scope)
+        try {
+            val answer = try { c.lookAtTurn(scope, lostCloseFor(scope), oneRead) }
+            catch (e: Throwable) { if (e is CancellationException || e is ApiFailure && e.status in setOf(401, 403) || missingNativeConversation(e)) throw e; null }
+            val status = answer?.second
+            if (status == "lost") { if (current() && sameTurn()) showLostChoice(scope, stream); return current() }
+            val stale = !unfollowed()
+            if (stale || status != "idle") endTurnLook(scope)
+            if (!stale && answer != null && answer.first != stream) {
+                recoverReplacementRuntime(c, scope, stream, answer, request, ::unfollowed)
+                if (current()) endTurnLook(scope)
+            } else if (!stale && !attachStream(c, scope, stream, terminalAlreadyObserved = status == "idle" && answer.first == stream)) endTurnLook(scope)
+            return current()
+        } finally {
+            // S1: the look's socket receives turn frames even though the stream runs on another connection.
+            if (c !== client && streamClients.values.none { it === c }) c.closeNative()
+        }
+    }
+
+    private suspend fun recoverReplacementRuntime(c: BeaconClient, scope: Scope, stream: String, answer: Pair<String, String?>,
+        request: ScopeSettlement, unfollowed: () -> Boolean) {
+        if (coldRunAction(answer.second) == ColdRun.Keep) return
+        val shown = _chat.value
+        val revision = chatHistoryRevision
+        val response = try { c.get("/api/session", mapOf("session_id" to scope.session)) }
+        catch (e: Exception) {
+            if (e is CancellationException || missingNativeConversation(e)) throw e
+            if (e is ApiFailure && e.status in setOf(401, 403)) { if (unfollowed()) fail(e); return }
+            null
+        }
+        if (!unfollowed()) return
+        val rendered = response?.takeIf { recoveredReplySaved(shown, (it.optJSONObject("session") ?: it).rows("messages")) }
+            ?.let { renderSession(it, scope, revision, recoveringTurn = unfollowed) }
+        if (!unfollowed()) return
+        // A successor can start while the older reply is being read. Leave the displayed stream bound until that read and a fresh look agree.
+        val latest = if (answer.second == "idle") {
+            if (rendered == null) return
+            val checked = try { c.lookAtTurn(scope, lostCloseFor(scope), oneRead = true) }
+            catch (e: Exception) {
+                // This optional confirmation is about the replacement, so a refusal cannot spend the old stream's bind allowance.
+                if (e is CancellationException || e is ApiFailure && e.status == 401 || missingNativeConversation(e)) throw e
+                null
+            }
+            checked ?: return
+        } else answer
+        if (!unfollowed() || latest.first == stream) return
+        if (latest.second == "lost") { showLostChoice(scope, stream); return }
+        val follow = coldRunAction(latest.second) == ColdRun.Follow
+        val replySaved = rendered != null && rendered == chatHistoryRevision
+        if (!follow && !(latest.second == "idle" && replySaved)) return
+
+        val submission = shown.raw.string("_display_submission_id")
+        _chat.update { chat ->
+            val retired = if (replySaved) releaseTerminalChat(chat, stream, replyConfirmed = true, terminalStatus = "") else releaseCutStream(chat, stream)
+            if (!follow) retired else retired.copy(streamId = latest.first, status = "Working", acknowledgedPrompt = null,
+                raw = retired.raw.copy().apply { remove("_display_submission_id"); remove("_display_admission_id") })
+        }
+        if (follow) attachStream(c, scope, latest.first)
+        val key = "${scope.key}:$stream"
+        val frame = liveFrames.remove(key)
+        liveBoundaries.remove(key)
+        persistedTurns.remove(key)
+        val projectionRevision = chatHistoryRevision
+        optionalLocalSave {
+            if (replySaved && submission.isNotBlank()) app.cache.delete(scope, RUN_MARKER, submission)
+            if (frame != null) app.cache.delete(scope, "live:$stream", frame.toString())
+            if (request.current() && projectionRevision == chatHistoryRevision && (replySaved || _chat.value.raw.has(UNCONFIRMED_REPLIES))) {
+                val projection = encodeProjection(_chat.value.raw)
+                if (request.current() && projectionRevision == chatHistoryRevision) app.cache.writeSession(scope, projection)
+            }
+        }
+        if (!follow && request.current() && foreground) {
+            showQuietLostClose(scope)
+            client?.let { drainQueued(scope, it) }
+        }
     }
     /**
      * Hermes lost this chat's reply in a restart and holds the chat until that turn is let go. Hermes keeps what waits behind it for the owner's
@@ -2964,6 +3648,8 @@ class BeaconViewModel(application: Application, private val saved: SavedStateHan
         val active = client ?: return
         val request = ScopeSettlement(scope, active, originGeneration, sessionGeneration)
         if (!foreground || !request.current()) return
+        val lookedAt = _chat.value
+        val lostExecution = turnExecution(scope, lookedAt.streamId, lookedAt)
         val job = viewModelScope.launch {
             val mode = lostCloseFor(scope, decided)
             if (sourceScope == scope) _chat.update {
@@ -2973,8 +3659,11 @@ class BeaconViewModel(application: Application, private val saved: SavedStateHan
             val answer = try { probe.lookAtTurn(scope, mode) }
             catch (e: Throwable) { if (e is CancellationException) throw e; if (e is ApiFailure && e.status in setOf(401, 403) && request.current()) fail(e); null }
             finally { probe.closeNative() }
-            if (!request.current() || !foreground) return@launch
             val runtime = answer?.first.orEmpty()
+            afterLostTurnAnswerForTest?.invoke()
+            if (!request.current() || !foreground || turnExecution(scope, lookedAt.streamId) != lostExecution) return@launch
+            val visibleRuntime = _chat.value.streamId
+            if (visibleRuntime.isNotBlank() && visibleRuntime != lookedAt.streamId && visibleRuntime != runtime) return@launch
             // Both closed answers go through a fresh stream: it replaces the job still subscribed to the cut turn, which would otherwise paint the
             // next turn on this runtime and never settle it (it follows the cut turn's submission). Live run 16 Nov: a stale "OK" and "Working".
             when (answer?.second) {
@@ -2987,7 +3676,9 @@ class BeaconViewModel(application: Application, private val saved: SavedStateHan
                 "idle" -> {
                     _chat.update { it.copy(status = if (it.status == LOST_REPLY_STATUS) "" else it.status, lostWaiting = false) }
                     // A look that closed a lone lost reply gets the plain line when this settle ends ([showQuietLostClose]); after the owner's Send nothing more is said.
-                    if (!attachStream(active, scope, runtime, terminalAlreadyObserved = true)) showQuietLostClose(scope)
+                    val matchesRuntime = lookedAt.streamId.isBlank() || lookedAt.streamId == runtime
+                    if (matchesRuntime) forgivenBindRefusals.remove("${scope.key}:$runtime", lostExecution)
+                    if (!attachStream(active, scope, runtime, terminalAlreadyObserved = matchesRuntime)) showQuietLostClose(scope)
                 }
                 // The owner's messages wait behind the lost reply: they are sent only when the owner says so.
                 "lost" -> { lostTurnLooked += scope.key; showLostChoice(scope) }
@@ -3013,11 +3704,12 @@ class BeaconViewModel(application: Application, private val saved: SavedStateHan
      * REVIEW-JOIN-121 P1: so is the one rule that brings a card back. Hermes says the turn waits on the owner and no card shows (a replay that could not
      * carry the request, a reconnect that emptied the chat, a cold start): its pending prompts are read. A card on screen asks nothing more.
      */
-    private suspend fun BeaconClient.lookAtTurn(scope: Scope, mode: LostTurnClose): Pair<String, String?>? {
+    private suspend fun BeaconClient.lookAtTurn(scope: Scope, mode: LostTurnClose, oneRead: Boolean = false): Pair<String, String?>? {
         var closed = false
-        return recoveredNativeSession(scope.session, mode) { closed = true; markLostChats(scope.profile, listOf(scope.session), emptySet()) }
+        return recoveredNativeSession(scope.session, mode, { closed = true; markLostChats(scope.profile, listOf(scope.session), emptySet()) }, oneRead)
             .also { if (closed && mode == LostTurnClose.WhenAlone && it?.second == "idle") quietLostCloses += scope.key }
-            .also { if (it?.second == "waiting" && sourceScope == scope && _chat.value.approval == null && _chat.value.clarification == null) pollPrompts(this, scope) }
+            // steer-129 part 5: on the socket this look just bound, so the waiting card needs no socket or resume of its own.
+            .also { if (it?.second == "waiting" && sourceScope == scope && _chat.value.approval == null && _chat.value.clarification == null) pollPrompts(this, scope, onSource = true) }
     }
     /**
      * Opening a chat asks Beacon's read-only route whether Hermes holds a reply its restart cut; nothing is resumed. With messages waiting
@@ -3140,8 +3832,9 @@ class BeaconViewModel(application: Application, private val saved: SavedStateHan
      * Browsing is passive, so only this evidence earns one lazy resume. A reply still running is shown and followed again (replay skips what the saved live frame already holds),
      * one that ended is settled from history, and an unreadable answer leaves the chat and the marker alone. False when the chat moved on meanwhile.
      */
-    private suspend fun reattachMarkedRun(c: BeaconClient, scope: Scope, request: ScopeSettlement): Boolean {
+    private suspend fun reattachMarkedRun(c: BeaconClient, scope: Scope, request: ScopeSettlement, oneRead: Boolean = false): Boolean {
         var handedOver = false
+        var settling = false
         try {
             val marker = try { app.cache.read(scope, RUN_MARKER) } catch (e: Exception) { if (e is CancellationException) throw e; null }
             if (!request.current() || !foreground) return false
@@ -3156,7 +3849,7 @@ class BeaconViewModel(application: Application, private val saved: SavedStateHan
                 if (lostLook == LostOnOpen.Closed && marker != null) optionalLocalSave { app.cache.delete(scope, RUN_MARKER, marker) }
                 return true
             }
-            val answer = try { c.lookAtTurn(scope, lostCloseFor(scope)) }
+            val answer = try { c.lookAtTurn(scope, lostCloseFor(scope), oneRead) }
             catch (e: Throwable) { if (e is CancellationException || e is ApiFailure && e.status in setOf(401, 403) || missingNativeConversation(e)) throw e; null }
             // Another account, profile or chat was opened while Hermes was asked, or a send already follows its own stream.
             if (!request.current() || !foreground) return false
@@ -3167,8 +3860,9 @@ class BeaconViewModel(application: Application, private val saved: SavedStateHan
             val runtime = answer?.first.orEmpty()
             if (action == ColdRun.Follow) _chat.update { it.copy(streamId = runtime, status = "Working") }
             handedOver = attachStream(c, scope, runtime, terminalAlreadyObserved = action == ColdRun.Settle)
+            settling = handedOver && action == ColdRun.Settle
             return true
-        } finally { if (!handedOver) c.closeNative() }
+        } finally { if (!handedOver && c !== client) c.closeNative(); if (!settling) endTurnLook(scope) }
     }
     /**
      * CHATQA-121 follow-up 3: Hermes runs a reply in the open chat that no stream on this phone follows and no run marker names (the background outbox,
@@ -3369,21 +4063,30 @@ class BeaconViewModel(application: Application, private val saved: SavedStateHan
         catch (e: Throwable) { if (e is CancellationException) throw e; notice("This draft is too large to keep. Shorten it.") }
     }
     internal suspend fun restorePhoneSettings(active: BeaconClient) {
+        val admission = active.capturedSignInAdmission()
+        val scope = active.scope
         phoneSettings.bind()
         val version = settingsAuthority
+        fun current() = settingsProfileCurrent(active, version) && active.scope == scope && app.auth.signInCurrent(scope.origin, admission)
         try {
-            val snapshot = app.cache.read(active.scope, "phone-editors")
-            if (settingsProfileCurrent(active, version) && snapshot != null) phoneSettings.restoreDraft(JSONObject(snapshot))
+            val snapshot = app.cache.read(scope, "phone-editors")
+            if (current() && snapshot != null)
+                app.auth.withCurrentSignIn(scope.origin, admission) { phoneSettings.restoreDraft(JSONObject(snapshot)) }
         } catch (e: Exception) {
             if (e is CancellationException) throw e
-            if (settingsProfileCurrent(active, version)) notice("Couldn't restore your unsaved settings.")
+            if (current()) notice("Couldn't restore your unsaved settings.")
         }
     }
     private suspend fun checkpointVisible() { checkpointNow(); checkpointEditorNow(); checkpointPhoneSettingsNow(); retainSideQuestion() }
     private fun retireSavedDrafts(active: Scope? = draftScope()) = pruneSavedDrafts(drafts, persistedDrafts, active?.key)
-    private fun savedDraft(scope: Scope, encoded: String) { persistedDrafts[scope.key] = encoded; retireSavedDrafts() }
+    private fun savedDraft(scope: Scope, saved: Draft) {
+        persistedDrafts[scope.key] = saved.encode()
+        retireSavedDrafts()
+    }
     private fun cancelNewChatWork() { newChatJobs.values.toList().forEach(Job::cancel); _ui.update { it.copy(newChatOpening = false, newChatError = if (sourceScope == null && initialCreateAttempts.containsKey((client?.scope ?: cachedOwnerScope)?.key)) initialCreateError else it.newChatError) } }
-    private fun clearDetails() { cancelSecurePrompt(); loadedAt.clear(); appliedReasoningReads.clear(); _data.update { withoutOtherChatKeys(it - "picker:reasoning" - "picker:approvals" - "profile-defaults", sourceScope?.session.orEmpty()) }; reasoningChange = null; _reasoningSaving.value = false; modelChange = null; _modelSaving.value = ""; recoveryJob?.cancel(); stopReadAloud(); pasteJob?.cancel(); uploadJobs.values.toList().forEach(Job::cancel); uploadJobs.clear(); _attachmentPreparation.value = emptyList(); sideCheckpointJob?.cancel(); _editor.value = EditorState(); _form.value = null; _side.value = null; _commandReport.value = null; _catalog.value = ""; sideJob?.cancel() }
+    // This run's reads of a chat's own answer (its project) stay current across a switch, so opening the chat again uses the answer it has; each names
+    // its chat, so no other chat can take it. Every other read is asked again for the chat now open.
+    private fun clearDetails(keepUpload: (String) -> Boolean = { false }) { cancelSecurePrompt(); loadedAt.keys.retainAll(loadRequests.filterKeys(::isChatScreenKey).values.toSet()); appliedReasoningReads.clear(); _data.update { withoutOtherChatKeys(it - "picker:reasoning" - "picker:approvals" - "profile-defaults", sourceScope?.session.orEmpty()) }; _reasoningSaving.value = false; _modelSaving.value = ""; recoveryJob?.cancel(); stopReadAloud(); pasteJob?.cancel(); uploadJobs.keys.filterNot(keepUpload).forEach { uploadJobs.remove(it)?.cancel() }; _attachmentPreparation.update { rows -> rows.filter { it.string("id") in uploadJobs } }; sideCheckpointJob?.cancel(); _editor.value = EditorState(); _form.value = null; _side.value = null; _commandReport.value = null; _catalog.value = ""; sideJob?.cancel() }
     fun loadChatApprovals(passive: Boolean = _chat.value.raw.string("runtime_session_id").isBlank(), force: Boolean = false): Job {
         sourceScope?.takeIf { it.session == _chat.value.sessionId && it.copy(session = "") == client?.scope }
             ?: return viewModelScope.launch {}
@@ -3391,6 +4094,12 @@ class BeaconViewModel(application: Application, private val saved: SavedStateHan
     }
     private fun reasoningPath() = if (isBeaconConversation()) "/api/mobile/beacon/reasoning" else "/api/reasoning"
     internal val reasoningSelection get() = sessionGeneration
+    /** The reasoning level a chat last showed (its saved reasoning answer, under whichever model it ran), so a switch shows it before the chat's own data is back. */
+    private fun savedChatEffort(owner: Scope, id: String): String {
+        val chat = JSONArray(listOf(id)).toString().removeSuffix("]") + ","
+        return listOf("/api/reasoning&", "/api/mobile/beacon/reasoning&").mapNotNull { screens.newest(owner, "picker:reasoning", it + chat) }
+            .maxByOrNull { it.at }?.value?.string("value").orEmpty()
+    }
     internal fun savedReasoning(live: JSONObject?, includeLevelOnly: Boolean = false): JSONObject? {
         val scope = sourceScope ?: return null
         val owner = client?.scope ?: restoredScope() ?: return null
@@ -3403,7 +4112,12 @@ class BeaconViewModel(application: Application, private val saved: SavedStateHan
         return saved?.takeIf { includeLevelOnly || query["model"].isNullOrBlank() || it.has("options") || it.has("_error") }
     }
     private fun showChatEffort(active: BeaconClient, path: String, query: Map<String, String>, answer: JSONObject) {
-        storeData("picker:reasoning", answer.copy().put("_request_key", loadRequestId(active, path, query)))
+        val request = loadRequestId(active, path, query)
+        val shown = answer.copy().put("_request_key", request)
+        // For a chat with its own model a level read alone does not answer a failed read of the choices: the sheet keeps that failure and its
+        // Retry, not the skeleton. Without a model the level is the whole answer, so it clears the failure.
+        _data.value["picker:reasoning"]?.takeIf { !query["model"].isNullOrBlank() && !shown.has("options") && it.has("_error") && it.optString("_request_key") == request }?.let { shown.put("_error", it.string("_error")) }
+        storeData("picker:reasoning", shown)
         _chat.update { it.copy(sessionReasoningEffort = reloadedEffort(it, it.sessionId, it.raw, answer)) }
     }
 
@@ -3421,6 +4135,7 @@ class BeaconViewModel(application: Application, private val saved: SavedStateHan
     }
 
     internal suspend fun refreshChatEffort() {
+        if (_chat.value.confirmedDeleted) return
         val active = client ?: return
         val scope = sourceScope?.takeIf { it.copy(session = "") == active.scope && it.session == _chat.value.sessionId } ?: return
         val selection = ScopeSettlement(scope, active, originGeneration, sessionGeneration)
@@ -3453,64 +4168,131 @@ class BeaconViewModel(application: Application, private val saved: SavedStateHan
         val query = reasoningQuery(_chat.value.sessionId, _chat.value.raw)
         // Options already read for this chat's model show at once while Hermes is asked again; another chat's or model's are dropped.
         if (!dev.hermes.android.ui.reasoningKeptOnOpen(_data.value["picker:reasoning"], client?.let { loadRequestId(it, path, query) }.orEmpty())) _data.update { it - "picker:reasoning" }
-        load("picker:reasoning", path, query) } } }
+        // The sheet shows its own failure with Retry, so no banner rises behind it.
+        load("picker:reasoning", path, query, quiet = true) } } }
     /** The identity [load] gives a read: account, path, query, connection generation, read version and (for a chat's read) the selection. */
     private fun loadRequestId(active: BeaconClient, path: String, query: Map<String, String>): String =
         "${screenReadIdentity(active.scope, path, query, originGeneration)}:${screens.readVersion(active.scope, path)}:${if (query["session_id"] == null) "" else sessionGeneration}"
-    fun setReasoning(effort: String) {
-        if (!admitConversation() || _reasoningSaving.value) return
-        if (conversationChanges["${sourceScope?.key}|/api/reasoning"]?.isCompleted == false) return
-        val scope = sourceScope ?: return
-        if (_chat.value.sessionId != scope.session) return
-        val previous = _chat.value.raw.opt("reasoning_effort")
-        // The tapped level is the state Hermes is asked for; a refusal puts the old one back.
-        _chat.update { chatWithReasoningSelection(it, effort) }
-        closeCatalog()
-        notice("Applying…")
-        _reasoningSaving.value = true
-        val path = reasoningPath()
-        val query = reasoningQuery(_chat.value.sessionId, _chat.value.raw)
-        val request = screenRequest(path, query)
-        val job = action("/api/reasoning", json("session_id" to _chat.value.sessionId, "effort" to effort), refresh = false, successNotice = "Reasoning updated for this chat") { active, result ->
-            val effective = result.getString("value")
-            val answer = (screens.exact(active.scope, "picker:reasoning", request)?.value?.copy() ?: JSONObject()).put("value", effective)
-            val visible = sourceScope == active.scope.session(query.getValue("session_id")) && path == reasoningPath() &&
-                query == reasoningQuery(_chat.value.sessionId, _chat.value.raw)
-            if (visible) screens.invalidate(active.scope, path, request)
-            screens.set(active.scope, "picker:reasoning", answer, request)
-            if (visible) {
-                _chat.update { it.copy(raw = it.raw.copy().put("reasoning_effort", effective)) }
-                showChatEffort(active, path, query, answer)
-                if (_catalog.value == "Reasoning") closeCatalog()
-            }
-            withContext(Dispatchers.Default) { screens.flush(active.scope) }
+    /** A pending picker belongs to the sign-in and chat that admitted its first tap. */
+    private inner class PickerSave<T, R>(val scope: Scope, first: T, var rollback: R) {
+        private val connection = client
+        private val generation = originGeneration
+        var taps = LatestTaps(sending = first)
+        fun sameConnection() = client === connection && originGeneration == generation
+        fun visible() = sameConnection() && sourceScope == scope && _chat.value.sessionId == scope.session
+    }
+
+    private fun showPickerSaves() {
+        _reasoningSaving.value = reasoningSaves[sourceScope]?.sameConnection() == true
+        val taps = modelSaves[sourceScope]?.takeIf { it.sameConnection() }?.taps
+        _modelSaving.value = (taps?.waiting ?: taps?.sending)?.let { (model, provider) -> "$provider:$model" }.orEmpty()
+    }
+
+    private fun <T : Any, R> queuePick(
+        saves: MutableMap<Scope, PickerSave<T, R>>, scope: Scope, path: String, pick: T,
+        rollback: () -> R, show: (T) -> Unit, send: suspend (PickerSave<T, R>, T) -> Unit,
+    ) {
+        show(pick)
+        val running = saves[scope]
+        if (running != null && running.sameConnection()) {
+            running.taps = running.taps.tap(pick)
+            showPickerSaves()
+            return
         }
-        reasoningChange = job
-        job.invokeOnCompletion { cause ->
-            if (reasoningChange === job) _reasoningSaving.value = false
-            if (cause != null && sourceScope == scope && _chat.value.sessionId == scope.session) {
-                _chat.update { state -> restoreReasoningSelection(state, effort, previous) }
+        val chain = PickerSave(scope, pick, rollback())
+        saves[scope] = chain
+        showPickerSaves()
+        val earlierAction = conversationChanges["${scope.key}|$path"]
+        viewModelScope.launch {
+            try {
+                var showNext = earlierAction != null
+                if (earlierAction != null) {
+                    earlierAction.join()
+                    // While another sheet was saving, none of our picks went out. Send just the newest.
+                    if (chain.taps.waiting != null) chain.taps = chain.taps.settle().first
+                }
+                while (chain.sameConnection()) {
+                    val next = chain.taps.sending ?: break
+                    if (showNext && chain.visible()) show(next)
+                    send(chain, next)
+                    showNext = true
+                    chain.taps = chain.taps.settle().first
+                }
+            } finally {
+                if (saves[scope] === chain) {
+                    saves.remove(scope)
+                    if (sourceScope == scope) showPickerSaves()
+                }
             }
         }
     }
+
+    fun setReasoning(effort: String) {
+        if (!admitConversation()) return
+        val scope = sourceScope ?: return
+        val previous = _chat.value
+        if (previous.sessionId != scope.session) return
+        val pick = ReasoningPick(effort, reasoningPath(), reasoningQuery(scope.session, previous.raw))
+        closeCatalog()
+        queuePick(reasoningSaves, scope, pick.path, pick, { previous.raw.opt("reasoning_effort") to previous.sessionReasoningEffort },
+            show = { next -> _chat.update { chatWithReasoningSelection(it, next.effort) }; notice("Applying…") }, send = ::sendReasoningSave)
+    }
     fun closeCatalog() { _catalog.value = "" }
     fun pickModel(model: String, provider: String) {
-        if (!admitConversation() || _modelSaving.value.isNotBlank()) return
+        if (!admitConversation()) return
         val scope = sourceScope ?: return
-        if (conversationChanges["${scope.key}|/api/session/update"]?.isCompleted == false) return
-        if (_chat.value.sessionId != scope.session) return
-        val previous = _chat.value.raw.copy()
-        val shownProvider = provider.ifBlank { previous.string("model_provider") }
-        // Move the checkmark and the composer at the tap; Hermes' answer settles or rolls it back.
-        _chat.update { chatWithModelSelection(it, model, shownProvider) }
-        _modelSaving.value = "$provider:$model"
-        notice("Applying model…")
-        val job = action("/api/session/update", json("session_id" to scope.session, "model" to model, "model_provider" to provider.ifBlank { null }), successNotice = "Model updated for this chat") { _, _ -> saved["model_pick:${scope.key}"] = true; closeCatalog() }
-        modelChange = job
-        job.invokeOnCompletion { cause ->
-            if (modelChange === job) _modelSaving.value = ""
-            if (cause != null && sourceScope == scope && _chat.value.sessionId == scope.session) {
-                _chat.update { state -> restoreModelSelection(state, model, shownProvider, previous) }
+        val previous = _chat.value
+        if (previous.sessionId != scope.session) return
+        val shownProvider = provider.ifBlank { previous.raw.string("model_provider") }
+        closeCatalog()
+        queuePick(modelSaves, scope, "/api/session/update", model to shownProvider, { previous.raw.copy() },
+            show = { (name, source) -> _chat.update { chatWithModelSelection(it, name, source) }; notice("Applying model…") }, send = ::sendModelSave)
+    }
+
+    private suspend fun sendModelSave(chain: PickerSave<Pair<String, String>, JSONObject>, pick: Pair<String, String>) {
+        val (model, provider) = pick
+        val scope = chain.scope
+        var accepted = false
+        action("/api/session/update", json("session_id" to scope.session, "model" to model, "model_provider" to provider.ifBlank { null }),
+            pickerScope = scope, successNotice = "Model updated for this chat", onFailure = { accepted = false }) { _, result ->
+            saved["model_pick:${scope.key}"] = true
+            val session = result.optJSONObject("session")
+            chain.rollback = JSONObject().apply {
+                put("model", session?.string("model").orEmpty().ifBlank { model })
+                (session?.string("model_provider") ?: provider).takeIf(String::isNotBlank)?.let { put("model_provider", it) }
+            }
+            accepted = true
+        }.join()
+        if (!accepted && chain.visible() && chain.taps.waiting == null) {
+            _chat.update { restoreModelSelection(it, model, provider, chain.rollback) }
+        }
+    }
+
+    private suspend fun sendReasoningSave(chain: PickerSave<ReasoningPick, Pair<Any?, String>>, pick: ReasoningPick) {
+        val (effort, path, query) = pick
+        val scope = chain.scope
+        val request = screenRequest(path, query)
+        var accepted = false
+        action(path, json("session_id" to scope.session, "effort" to effort), pickerScope = scope, refresh = false,
+            successNotice = "Reasoning updated for this chat", onFailure = { accepted = false }) { active, result ->
+            val effective = result.getString("value")
+            val answer = (screens.exact(active.scope, "picker:reasoning", request)?.value?.copy() ?: JSONObject()).put("value", effective)
+            val visible = chain.visible() && path == reasoningPath() && query == reasoningQuery(scope.session, _chat.value.raw)
+            if (visible) screens.invalidate(active.scope, path, request)
+            screens.set(active.scope, "picker:reasoning", answer, request)
+            chain.rollback = effective to effective
+            accepted = true
+            if (visible && chain.taps.waiting == null) {
+                _chat.update { it.copy(raw = it.raw.copy().put("reasoning_effort", effective)) }
+                showChatEffort(active, path, query, answer)
+            }
+            withContext(Dispatchers.Default) { screens.flush(active.scope) }
+        }.join()
+        if (!accepted && chain.visible() && chain.taps.waiting == null) {
+            val (previous, previousShown) = chain.rollback
+            _chat.update { state ->
+                val restored = restoreReasoningSelection(state, effort, previous)
+                if (restored === state) state else restored.copy(sessionReasoningEffort = previousShown)
             }
         }
     }
@@ -3540,7 +4322,7 @@ class BeaconViewModel(application: Application, private val saved: SavedStateHan
                     runCatching {
                         draftWriteLock.withLock {
                             val current = drafts[draftScope.key] ?: retainedDraft
-                            val encoded = current.encode(); app.cache.write(draftScope, draftKind(draftScope), encoded, current.text.isNotBlank() || current.attachments.isNotEmpty() || current.queued.isNotEmpty()); savedDraft(draftScope, encoded)
+                            checkpointDraft(draftScope, current)
                         }
                         if (retainedEditor.scope != null && retainedEditor.path.isNotBlank()) app.cache.write(retainedEditor.scope, "editor:${retainedEditor.path}", json("text" to retainedEditor.text.text, "start" to retainedEditor.text.selection.start, "end" to retainedEditor.text.selection.end).toString(), retainedEditor.dirty || retainedEditor.saving)
                     }.onFailure { if (originGeneration == invalidation) notice("Couldn't save on this phone.") }
@@ -3559,6 +4341,8 @@ class BeaconViewModel(application: Application, private val saved: SavedStateHan
             clearSettingsProfile()
             val loopbackRestart = error is LoopbackSessionRefreshFailed
             val origin = client?.auth?.origin ?: cachedOwnerScope?.origin ?: runCatching { trustedOrigin(_ui.value.origin) }.getOrNull()
+            val admission = (error as? LoopbackSessionRefreshFailed)?.admission ?: client?.capturedSignInAdmission() ?:
+                cachedOwnerAdmission ?: connectAttempt?.takeIf { it.generation == originGeneration }?.admission
             val draftScope = draftScope()
             val retainedDraft = draft()
             val retainedEditor = _editor.value
@@ -3572,7 +4356,7 @@ class BeaconViewModel(application: Application, private val saved: SavedStateHan
                     runCatching {
                         draftWriteLock.withLock {
                             val current = drafts[draftScope.key] ?: retainedDraft
-                            val encoded = current.encode(); app.cache.write(draftScope, draftKind(draftScope), encoded, current.text.isNotBlank() || current.attachments.isNotEmpty() || current.queued.isNotEmpty()); savedDraft(draftScope, encoded)
+                            checkpointDraft(draftScope, current)
                         }
                         if (retainedEditor.scope != null && retainedEditor.path.isNotBlank()) app.cache.write(retainedEditor.scope, "editor:${retainedEditor.path}", json("text" to retainedEditor.text.text, "start" to retainedEditor.text.selection.start, "end" to retainedEditor.text.selection.end).toString(), retainedEditor.dirty || retainedEditor.saving)
                     }.onFailure { if (originGeneration == invalidation) notice("Couldn't save on this phone.") }
@@ -3583,7 +4367,7 @@ class BeaconViewModel(application: Application, private val saved: SavedStateHan
             lapsedAccount = client?.scope ?: cachedOwnerScope ?: lapsedAccount
             client = null; cachedOwnerScope = null; sourceScope = null
             val message = if (loopbackRestart) appErrorText(error) else "Sign in again. Your draft is kept."
-            origin?.let { revoked -> val version = app.auth.authorityEpoch.readVersion(); viewModelScope.launch { runCatching { app.auth.removeIfUnchanged(revoked, version) }.onFailure { if (originGeneration == invalidation) notice("Couldn't remove the sign-in from this phone.") } } }
+            origin?.let { revoked -> val version = app.auth.authorityEpoch.readVersion(); viewModelScope.launch { runCatching { app.auth.removeIfUnchanged(revoked, version, admission) }.onFailure { if (originGeneration == invalidation) notice("Couldn't remove the sign-in from this phone.") } } }
             _ui.update { it.copy(authenticated = false, connected = false, loading = false, restoringSession = false, setupWizard = true, setupComplete = false, setupStep = if (loopbackRestart) "connect" else "signin", setupOrigin = if (loopbackRestart) origin ?: it.setupOrigin else it.setupOrigin, beaconOpening = false, beaconError = "", newChatOpening = false, newChatError = "", initialChatReady = false, owner = "", query = "", sessions = emptyList(), bootstrap = JSONObject(), error = message) }
             saveSetupProgress(if (loopbackRestart) "connect" else "signin", complete = false, setupOrigin = if (loopbackRestart) origin else null)
             _chat.value = ChatState(); _composer.value = TextFieldValue(); _attachments.value = emptyList(); _data.value = emptyMap(); clearDetails()
@@ -3602,76 +4386,158 @@ class BeaconViewModel(application: Application, private val saved: SavedStateHan
         }
     }
     fun connect(input: String) = connect(input, null)
-    private fun connect(input: String, initialAuth: AuthContext?) = viewModelScope.launch {
+    private fun connect(input: String, initialAuth: AuthContext?, replace: Boolean = false, retryStalls: StallPermit? = null): Job {
+        if (signingOut?.isActive == true || initialAuth == null && !foreground || retryStalls?.currentForRetry() == false)
+            return Job().apply { complete() }
+        if (initialAuth == null && pushOpening?.isActive == true) {
+            connectAfterPush = input to retryStalls
+            return Job().apply { complete() }
+        }
+        val previous = connectJob?.takeUnless { it.isCompleted }
+        if (previous?.isActive == true) {
+            if (!replace && initialAuth == null) return previous
+            previous.cancel()
+        }
+        return viewModelScope.launch(start = CoroutineStart.LAZY) {
+            try {
+                previous?.join()
+                connectOnScreen(input, initialAuth, retryStalls)
+            }
+            finally {
+                if (connectJob === currentCoroutineContext()[Job] && pushOpening?.isActive != true)
+                    _ui.update { it.copy(loading = false, restoringSession = false) }
+            }
+        }.also { job ->
+            connectIsCold = initialAuth == null
+            connectJob = job
+            reopenWaitUntil = clockNow() + 20_000
+            _ui.update { it.copy(loading = true, restoringSession = true, launchRestore = it.launchRestore && it.restoringSession) }
+            job.start()
+        }
+    }
+
+    private suspend fun connectOnScreen(input: String, initialAuth: AuthContext?, retryStalls: StallPermit?) {
+        fun retryCurrent() = retryStalls?.currentForRetry() != false
+        if (!retryCurrent()) return
         val setupFlow = _ui.value.setupWizard
         modeTransition?.cancelAndJoin()
         val restoreSettings = _ui.value.tab == "More" && saved.get<String>("settings-edit-profile") != null
-        checkpointPhoneSettingsNow()
+        val startingAccount = client
+        if (startingAccount == null || app.auth.signInCurrent(startingAccount.scope.origin, startingAccount.capturedSignInAdmission())) checkpointPhoneSettingsNow()
         // R3-F7: a notification opened meanwhile owns what shows next (its open sets up its own client); this connect, already on its way (a start,
         // a return, the network back), would bump the generation after it, end the open without a word and reopen the last chat.
-        if (initialAuth == null && pushOpening?.isActive == true) { connectAfterPush = input; return@launch }
+        if (!retryCurrent()) return
+        if (initialAuth == null && pushOpening?.isActive == true) { connectAfterPush = input to retryStalls; return }
         clearSettingsProfile(forget = !restoreSettings)
         if (restoreSettings) _settingsProfileRestoring.value = true
         val generation = ++originGeneration
         cancelStartup()
         cancelNewChatWork()
-        try { checkpointVisible() } catch (e: Throwable) { _ui.update { it.copy(restoringSession = false) }; fail(e); return@launch }
-        if (generation != originGeneration) return@launch
-        sessionWatch?.cancel(); selectionJob?.cancel(); ++sessionGeneration
-        streams.values.forEach(Job::cancel); streams.clear()
-        _ui.update { it.copy(loading = true, restoringSession = true, error = "", beaconOpening = false, beaconError = "", newChatOpening = false, newChatError = "", initialChatReady = false, authenticated = false, connected = false, owner = "", query = "", sessions = emptyList(), bootstrap = JSONObject()) }
-        val previousAccount = client?.scope ?: cachedOwnerScope ?: lapsedAccount
-        // The page asks to restore as soon as it is marked restoring, while this sign-in still reads connected; a restore that attached to the client dropped below must not outlive it.
-        if (settingsOwner != null) clearSettingsProfile(forget = !restoreSettings)
-        _chat.value = ChatState(); _composer.value = TextFieldValue(); _attachments.value = emptyList(); _data.value = emptyMap(); forgetKeptData(); chatsToForget.clear(); clearDetails(); sourceScope = null; cachedOwnerScope = null; client = null
         var restoringClient: BeaconClient? = null
         var restoringScope: Scope? = null
+        var openingClient: BeaconClient? = null
         val credentialVersion = app.auth.authorityEpoch.readVersion()
+        // Said only while this attempt is still the current one; a replaced attempt says nothing.
+        fun signInChanged() {
+            if (generation == originGeneration) {
+                app.calls.hangup(); cachedOwnerScope = null; cachedOwnerAdmission = null; sourceScope = null
+                if (client === openingClient) client = null
+                _chat.value = ChatState(); _composer.value = TextFieldValue(); _attachments.value = emptyList(); _data.value = emptyMap()
+                _ui.update { it.copy(authenticated = false, connected = false, loading = false, owner = "", sessions = emptyList(),
+                    error = "Sign-in changed while reconnecting. Reconnect to use the current account.") }
+            }
+        }
         try {
             val origin = trustedOrigin(input)
-            _ui.update { it.copy(origin = origin) }
             val auth = initialAuth?.also { require(it.origin == origin) } ?: withContext(Dispatchers.IO) { app.auth.read(origin) }
-            if (generation != originGeneration) return@launch
+            if (generation != originGeneration || !retryCurrent()) return
+            val visibleOwner = client?.scope ?: cachedOwnerScope
+            val visibleAdmission = client?.capturedSignInAdmission() ?: cachedOwnerAdmission
+            val replacedScreen = initialAuth == null && visibleOwner?.sameAccount(auth.scope()) == true &&
+                visibleAdmission !== auth.signInAdmission
+            if (replacedScreen) {
+                checkpointJob?.cancel(); editorCheckpoint?.cancel()
+                draftScope()?.let { drafts.remove(it.key); persistedDrafts.remove(it.key) }
+                shownChats.clear()
+            } else try { checkpointVisible() } catch (e: Throwable) { if (e is CancellationException) throw e; fail(e); return }
+            if (generation != originGeneration) return
+            sessionWatch?.cancel(); selectionJob?.cancel(); ++sessionGeneration
+            streams.values.forEach(Job::cancel); streams.clear()
+            val previousAccount = visibleOwner ?: lapsedAccount
+            // A settings restore that attached to the dropped client must not outlive it.
+            if (settingsOwner != null) clearSettingsProfile(forget = !restoreSettings)
+            val offlineReopen = client == null && initialAuth == null
+            val trustedCache = auth.cachedScopeFor(origin, replacingAccount = false)
+            val openChat = sourceScope
+            val sameScreen = if (openChat == null) visibleOwner == trustedCache && _chat.value.sessionId.isBlank()
+                else openChat.copy(session = "") == trustedCache && openChat.session == _chat.value.sessionId
+            val keepScreen = initialAuth == null && trustedCache != null && _ui.value.authenticated && sameScreen &&
+                visibleAdmission === auth.signInAdmission && app.auth.withCurrentSignIn(origin, visibleAdmission) {
+                cachedOwnerScope = trustedCache; cachedOwnerAdmission = visibleAdmission
+                _ui.update { it.copy(connected = false, error = "") }
+            }
+            if (!keepScreen) {
+                _ui.update { it.copy(origin = origin, error = "", beaconOpening = false, beaconError = "", newChatOpening = false, newChatError = "", initialChatReady = false, authenticated = false, connected = false, owner = "", query = "", sessions = emptyList(), bootstrap = JSONObject()) }
+                _chat.value = ChatState(); _composer.value = TextFieldValue(); _attachments.value = emptyList(); _data.value = emptyMap(); forgetKeptData(); chatsToForget.clear()
+                cachedOwnerScope = null; cachedOwnerAdmission = null
+            }
+            // Root msg_45e9658ae54a: pending files across an offline reopen still owe the picker a result, including when the sign-in changed.
+            if (offlineReopen) uploadsAcrossReopen += uploadJobs.keys
+            clearDetails { offlineReopen && !replacedScreen }
+            if (!keepScreen) sourceScope = null
+            client = null
             // Fresh sign-in and native bootstrap's first verified legacy issuer install new authority.
             val snapshot = initialAuth == null && auth.nativeProvider.isNotBlank()
             val next = profileSwitchClientFactoryForTest?.invoke(auth) ?: BeaconClient(auth, app.auth, persistContext = false)
-            val trustedCache = auth.cachedScopeFor(origin, replacingAccount = false)
+            openingClient = next
             if (!keepsRestoredCall(app.calls.state.value.conversationScope, trustedCache, false)) app.calls.hangup()
             restoringClient = next.takeIf { trustedCache != null }
             restoringScope = trustedCache
             // A call press's start-over keeps this attempt's sign-in rotation before it supersedes it (REVIEW-F7 P3-2), and reads its progress (P3-3).
-            connectAttempt = ConnectAttempt(generation, next, trustedCache, credentialVersion)
-            if (trustedCache != null) restoreCachedOwner(trustedCache, generation)
-            if (generation != originGeneration) return@launch
+            connectAttempt = ConnectAttempt(generation, next, trustedCache, credentialVersion, auth.signInAdmission, retryStalls ?: next.stallPermit())
+            if (keepScreen) {
+                app.calls.ownerScope = trustedCache
+                if (openChat != null && !_chat.value.projectionReady)
+                    restoreCachedSelection(openChat.copy(session = ""), openChat.session, generation, sessionGeneration, auth.signInAdmission)
+            } else if (trustedCache != null && !replacedScreen) restoreCachedOwner(trustedCache, generation, auth.signInAdmission)
+            if (generation != originGeneration) return
+            if (initialAuth == null && auth.signInAdmission != null && !app.auth.signInCurrent(origin, auth.signInAdmission)) { signInChanged(); return }
+            if (!retryCurrent()) return
             // Local encrypted recovery settles the splash; the network may still be offline.
             _ui.update { it.copy(restoringSession = false) }
-            val bootstrap = next.bootstrap()
-            if (generation != originGeneration) return@launch
+            val bootstrap = if (initialAuth != null) next.bootstrap() else
+                withTimeoutOrNull(COLD_BOOTSTRAP_MS) { next.bootstrap() } ?: throw java.io.IOException("Hermes did not answer while reconnecting")
+            currentCoroutineContext().ensureActive()
+            if (generation != originGeneration || !retryCurrent()) return
             trustedCache?.let(next.auth::requireCachedIdentity)
             val beacon = readBeaconCache(next.scope)
-            if (generation != originGeneration) return@launch
+            if (generation != originGeneration) return
             beacon?.let { writeBeaconSessionHandle(next.scope, it) }
-            if (!persistAuthIfCurrent(next.auth, credentialVersion, snapshot = snapshot, selectProfileIf = { generation == originGeneration })) {
-                if (generation == originGeneration) {
-                    app.calls.hangup(); cachedOwnerScope = null; sourceScope = null
-                    _ui.update { it.copy(authenticated = false, loading = false, owner = "", error = "Sign-in changed while reconnecting. Reconnect to use the current account.") }
-                }
-                return@launch
-            }
-            next.markAuthPersisted()
-            if (generation != originGeneration) return@launch
+            val savedAuth = retainedAuthForInstall(
+                next.auth, initialAuth == null, next.capturedSignInAdmission(),
+                persist = { app.auth.persistWithAdmissionIfUnchanged(next.auth, credentialVersion, snapshot, selectProfileIf = { generation == originGeneration }) },
+                read = { withContext(Dispatchers.IO) { app.auth.read(origin) } },
+            )
+            if (savedAuth != null) next.markAuthPersisted(savedAuth.signInAdmission.takeUnless { snapshot })
+            if (savedAuth == null || !next.holdsSignInAdmission()) { signInChanged(); return }
+            if (generation != originGeneration) return
             app.preferences.edit { it[stringPreferencesKey("origin")] = origin }
-            if (generation != originGeneration) return@launch
-            client = next; cachedOwnerScope = null; retireSavedDrafts(null)
+            if (generation != originGeneration) return
+            beforeClientInstallForTest?.invoke()
+            if (!publishClient(next, next.capturedSignInAdmission())) { signInChanged(); return }
+            cachedOwnerScope = null; cachedOwnerAdmission = null; retireSavedDrafts(null)
             // Follow-up 5: connected again; a lost answer is asked once more (by the chat's selection, or below).
             bumpReachEpoch()
             // Another account (R2 #8): the first account's message cannot go from this one, so its "Not sent yet" goes; the same account's reconnect keeps it.
-            previousAccount?.takeIf { !it.sameAccount(next.scope) }?.let { dropNotSentYet(); forgetScreens(it, chats = true) }
+            // Its cached chats stay (the owner's, 30 Nov: switching accounts and back shows them at once); only a sign-out or a phone removed on the
+            // computer takes them, so switching back to it draws them from this phone before Hermes answers.
+            previousAccount?.takeIf { !it.sameAccount(next.scope) }?.let { dropNotSentYet(); forgetScreens(it, chats = false) }
             lapsedAccount = null
             hydrateScreens(next.scope)
             restoreBotMode(next.scope)
             restorePhoneSettings(next)
-            if (generation != originGeneration || client !== next) return@launch
+            if (generation != originGeneration || client !== next) return
+            if (!app.auth.signInCurrent(origin, next.capturedSignInAdmission())) { signInChanged(); return }
             if (app.firebaseConfigured && (app.push.registeredTarget(next.scope) != null || app.push.hasUnstampedPush(next.scope))) {
                 viewModelScope.launch { runCatching { app.push.register(next.detached()) } }
             }
@@ -3692,22 +4558,25 @@ class BeaconViewModel(application: Application, private val saved: SavedStateHan
             prepareStartup()
             replayEarlyReads(next)
             if (_ui.value.tab == "Beacon") openBeacon() else if (assistantReturn() != null) returnFromAssistant() else {
-                val selected = chatTabSelection(saved.get<String>("session:${next.scope.key}") ?: sourceScope?.takeIf { it.copy(session = "") == next.scope }?.session ?:
+                val currentSelection = sourceScope?.takeIf { it.copy(session = "") == next.scope }?.session
+                val savedSelection = if (replacedScreen) app.cache.read(next.scope, "selected-session") else saved.get<String>("session:${next.scope.key}")
+                val selected = chatTabSelection(currentSelection.takeIf { keepScreen } ?: savedSelection ?: currentSelection ?:
                     try { app.cache.authorizedLegacySelection(next) } catch (error: Throwable) {
                         if (error is CancellationException) throw error
                         if (endsSignIn(error) || error is NativeAuthExpiredException) throw error
                         null
                     }, readBeaconSessionHandle(next.scope))
                 val shell = app.cache.read(next.scope, "new-chat-shell")
-                if (generation != originGeneration || client !== next) return@launch
+                if (generation != originGeneration || client !== next || !app.auth.signInCurrent(origin, next.capturedSignInAdmission())) return
                 shell?.let { initialShells[next.scope.key] = it }
                 if (!selected.isNullOrBlank()) {
                     // A new chat asked for once the app read connected goes first, and a chat opened since (that new chat or another) is newer
                     // than the one this start reopens. Selecting the restored chat over it made the new chat on Hermes and never opened it
                     // (CHAT-121, a New chat within about half a second). A new chat that did not open leaves the restored chat to reopen here.
                     newChatJobs[next.scope.key]?.takeIf { it.isActive }?.join()
-                    if (generation == originGeneration && client === next && sessionGeneration == selectionAtConnect) selectSession(selected, reopen = true)
-                } else restoreInitialDraft(next.scope, generation)
+                    if (generation == originGeneration && client === next && sessionGeneration == selectionAtConnect)
+                        selectSession(selected, reopen = true, fromSignIn = true, requireAdmission = next.capturedSignInAdmission())
+                } else restoreInitialDraft(next.scope, generation, requireAdmission = next.capturedSignInAdmission())
             }
             // P2-3: connected again; the waiting messages of every chat go.
             askAgainUnconfirmed()
@@ -3715,6 +4584,7 @@ class BeaconViewModel(application: Application, private val saved: SavedStateHan
         } catch (e: Throwable) {
             // Ended: from here only this catch keeps its rotation, never a call press's start-over (it may run inline with the update below).
             connectAttempt?.takeIf { it.generation == generation }?.ended = true
+            if (e is CancellationException) throw e
             if (generation == originGeneration) {
                 // /auth/me may rotate cookies before plugin bootstrap fails. Keep that rotation,
                 // never rejected authority, so the next retry does not reuse a spent refresh token.
@@ -3734,7 +4604,7 @@ class BeaconViewModel(application: Application, private val saved: SavedStateHan
                         }
                     }
                 }
-                if (generation != originGeneration) return@launch
+                if (generation != originGeneration) return
                 _ui.update { it.copy(loading = false, restoringSession = false) }
                 if (cachedOwnerScope == null) client = null
                 // R2C: a turn painted from the saved chat cannot be asked about yet: it says so instead of looking like it is working.
@@ -3743,6 +4613,7 @@ class BeaconViewModel(application: Application, private val saved: SavedStateHan
             }
         } finally {
             connectAttempt?.takeIf { it.generation == generation }?.ended = true
+            if (openingClient !== client) openingClient?.closeNative()
             if (generation == originGeneration) _ui.update { it.copy(restoringSession = false) }
         }
     }
@@ -3791,10 +4662,18 @@ class BeaconViewModel(application: Application, private val saved: SavedStateHan
         openInitialChat()
         openSettings?.let { tab("More"); more(it) }
     }
-    private suspend fun persistAuthIfCurrent(auth: AuthContext, version: Long?, snapshot: Boolean, selectProfileIf: (() -> Boolean)? = null): Boolean {
-        if (app.auth.persistIfUnchanged(auth, version, snapshot, selectProfileIf)) return true
-        return withContext(Dispatchers.IO) { app.auth.read(auth.origin).continuesSignInOf(auth) }
-    }
+    private suspend fun persistAuthIfCurrent(auth: AuthContext, version: Long?, snapshot: Boolean, selectProfileIf: (() -> Boolean)? = null): Boolean =
+        persistedAuthIfCurrent(auth, version, snapshot, selectProfileIf) != null
+
+    private suspend fun persistedAuthIfCurrent(
+        auth: AuthContext, version: Long?, snapshot: Boolean, selectProfileIf: (() -> Boolean)?,
+        requireAdmission: SignInAdmission? = null,
+    ): AuthContext? =
+        app.auth.persistWithAdmissionIfUnchanged(auth, version, snapshot, selectProfileIf, requireAdmission)
+            ?: withContext(Dispatchers.IO) {
+                val stored = app.auth.read(auth.origin)
+                auth.takeIf { (requireAdmission == null || stored.signInAdmission === requireAdmission) && stored.continuesSignInOf(it) }
+            }
     private fun saveSetupProgress(step: String, complete: Boolean? = null, active: Boolean? = true, setupOrigin: String? = null) {
         viewModelScope.launch {
             app.preferences.edit { values ->
@@ -3934,10 +4813,12 @@ class BeaconViewModel(application: Application, private val saved: SavedStateHan
         } catch (error: CancellationException) { throw error }
         catch (error: Throwable) { _ui.update { it.copy(loading = false, error = signInErrorText(error)) } }
     }
-    private suspend fun restoreCachedOwner(scope: Scope, generation: Int) {
+    private suspend fun restoreCachedOwner(scope: Scope, generation: Int, admission: SignInAdmission?) {
+        fun current() = generation == originGeneration && app.auth.signInCurrent(scope.origin, admission)
         // One storage pass for the small rows the first frame needs; each separate read takes the cache lock and a transaction.
         val cached = app.cache.readMany(scope, listOf("conversation-index", "profile-settings", "selected-session", "new-chat-shell"))
-        openGlances(scope.copy(session = ""))
+        if (!current()) return
+        openGlances(scope.copy(session = ""), ::current)
         val beacon = readBeaconCache(scope)
         val (index, settings) = withContext(Dispatchers.Default) {
             (cached["conversation-index"]?.let(::JSONObject)) to (cached["profile-settings"]?.let(::JSONObject))
@@ -3946,39 +4827,71 @@ class BeaconViewModel(application: Application, private val saved: SavedStateHan
         val shell = cached["new-chat-shell"]
         // The screen row is opened now for the composer's first-frame approvals; the rest of it hydrates after the chat is on screen.
         val screenData = cachedScreens(scope, prepareMemory = false)
-        if (generation != originGeneration) return
-        cachedOwnerScope = scope
-        restoreBotMode(scope)
-        app.calls.ownerScope = scope
-        if (beacon != null) writeBeaconSessionHandle(scope, beacon)
-        shell?.let { initialShells[scope.key] = it }
+        val mode = app.cache.read(modeCacheScope(scope), "bot-mode-return")
+        if (!current() || !app.auth.withCurrentSignIn(scope.origin, admission) {
+            cachedOwnerScope = scope; cachedOwnerAdmission = admission
+            paintBotMode(scope, mode)
+            app.calls.ownerScope = scope
+            if (beacon != null) writeBeaconSessionHandle(scope, beacon)
+            shell?.let { initialShells[scope.key] = it }
+        }) return
         val id = if (_ui.value.tab == "Beacon") beacon else selected
+        if (!current()) return
         _data.update { screenData + screens.composer(scope.session(id.orEmpty())) + it }
         // Skills, Memory and the Server pages open from their saved copy while the app reconnects, so they are pointed at the restored account now.
         phoneSettings.bind(); phoneSettings.seedSaved()
         settings?.let { _data.update { data -> data + ("profile-settings" to it) } }
-        _ui.update { it.copy(origin = scope.origin, owner = scope.owner, profile = scope.profile, authenticated = true, connected = false, sessions = index?.rows("sessions").orEmpty()) }
+        val selection = if (id.isNullOrBlank()) sessionGeneration else ++sessionGeneration
         if (!id.isNullOrBlank()) {
             sourceScope = scope.session(id)
-            val selection = ++sessionGeneration
-            _chat.value = ChatState(sessionId = id, status = "Saved copy · reconnecting")
-            // R2C: a painted turn keeps its own line; the saved-copy line is for an idle chat.
-            if (restoreCachedConversation(scope.session(id), selection, paintTurn = true) && generation == originGeneration && sourceScope == scope.session(id)) _chat.update { if (it.streamId.isBlank()) it.copy(status = "Saved copy · reconnect to update") else it }
-        } else restoreInitialDraft(scope, generation)
+            // Publish the composer scope before showing the account. Its draft stays protected until the local read finishes.
+            _chat.value = ChatState(sessionId = id, status = "Saved copy · reconnecting", projectionReady = false)
+        }
+        _ui.update { it.copy(origin = scope.origin, owner = scope.owner, profile = scope.profile, authenticated = true, connected = false, sessions = index?.rows("sessions").orEmpty()) }
+        restoreCachedSelection(scope, id, generation, selection, admission)
+        // The chat is on screen: Memory's saved notes are prepared now (off the first frame, as cachedScreens above skipped it), so its page draws them at
+        // once even while Hermes cannot be reached; a connect prepares them again through hydrateScreens.
+        viewModelScope.launch { phoneSettings.prepareSavedMemory(scope) { current() && (client?.scope ?: cachedOwnerScope) == scope } }
     }
-    private suspend fun restoreInitialDraft(owner: Scope, generation: Int = originGeneration, open: Boolean = true) {
+    private suspend fun restoreCachedSelection(scope: Scope, id: String?, generation: Int, startedSelection: Int, admission: SignInAdmission?) {
+        var selection = startedSelection
+        fun current() = generation == originGeneration && selection == sessionGeneration && app.auth.signInCurrent(scope.origin, admission) &&
+            (id.isNullOrBlank() || sourceScope == scope.session(id) && _chat.value.sessionId == id)
+        refreshLocalDeletedHistory()
+        if (!current()) return
+        if (id.isNullOrBlank()) {
+            restoreInitialDraft(scope, generation, requireAdmission = admission)
+            return
+        }
+        if (_ui.value.tab == "Chat" && _ui.value.localDeletedChats.any { sessionRowId(it) == id }) {
+            selection++
+            selectSession(id, closeMenu = false, requireAdmission = admission, localOnly = true)
+            selectionJob?.join()
+            if (!current() || _chat.value.confirmedDeleted) return
+        }
+        // R2C: a painted turn keeps its own line; the saved-copy line is for an idle chat.
+        if (restoreCachedConversation(scope.session(id), selection, paintTurn = true, requireAdmission = admission) && current())
+            _chat.update { it.copy(projectionReady = true, status = if (it.streamId.isBlank()) "Saved copy · reconnect to update" else it.status) }
+    }
+    private suspend fun restoreInitialDraft(owner: Scope, generation: Int = originGeneration, open: Boolean = true, requireAdmission: SignInAdmission? = null) {
         val activeValue = _composer.value
         val attemptBefore = initialCreateAttempts[owner.key]
         val shellBefore = initialShells[owner.key]
         val jobBefore = newChatJobs[owner.key]
         val local = drafts[owner.key] ?: app.cache.read(owner, "initial-draft")?.let(Draft::decode) ?: Draft()
         val attempt = app.cache.read(owner, "new-chat-attempt")
-        fun current() = generation == originGeneration && (client?.scope ?: cachedOwnerScope) == owner && sourceScope == null && _chat.value.sessionId.isBlank()
+        fun current() = generation == originGeneration && (client?.scope ?: cachedOwnerScope) == owner && sourceScope == null &&
+            _chat.value.sessionId.isBlank() && (requireAdmission == null || app.auth.signInCurrent(owner.origin, requireAdmission))
         if (!current()) return
         if (initialCreateAttempts[owner.key] == attemptBefore && initialShells[owner.key] == shellBefore && newChatJobs[owner.key] === jobBefore) {
             if (attempt != null) initialCreateAttempts[owner.key] = attempt else initialCreateAttempts.remove(owner.key)
         }
-        val latest = drafts[owner.key] ?: local
+        var latest = drafts[owner.key] ?: local
+        firstChatFiles?.takeIf { it.owner == owner && !it.permit {} }?.let { transfer ->
+            latest = transfer.withoutFiles(latest)
+            _attachments.update { it.filterNot(transfer::owns) }
+            firstChatFiles = null
+        }
         if (_composer.value == activeValue) { drafts[owner.key] = latest; restoreDraft(latest) } else checkpointNow()
         if (current()) {
             _ui.update { it.copy(newChatError = if (initialCreateAttempts.containsKey(owner.key)) initialCreateError else "", initialChatReady = true) }
@@ -3999,9 +4912,13 @@ class BeaconViewModel(application: Application, private val saved: SavedStateHan
         try { restoreInitialDraft(owner, generation) } finally { preparingInitialChat = false }
     }
     /** The saved selection (this run's and the saved row) stops naming chat [id], so the next start does not reopen it; false when the row could not be cleared. */
-    private suspend fun forgetSelection(owner: Scope, id: String): Boolean {
+    private suspend fun forgetSelection(owner: Scope, id: String, commitIf: () -> Boolean = { true }): Boolean {
+        if (!commitIf()) return false
         if (saved.get<String>("session:${owner.key}") == id) saved.remove<String>("session:${owner.key}")
-        return try { if (app.cache.read(owner, "selected-session") == id) app.cache.delete(owner, "selected-session"); true }
+        return try {
+            val selected = app.cache.read(owner, "selected-session")
+            commitIf() && (selected != id || app.cache.delete(owner, "selected-session", id, commitIf))
+        }
         catch (error: Throwable) { if (error is CancellationException) throw error; false }
     }
     /** A first-turn chat can live only in Hermes' runtime. Both it and the store must report the id absent. */
@@ -4069,71 +4986,212 @@ class BeaconViewModel(application: Application, private val saved: SavedStateHan
         if (_ui.value.tab == "Beacon" && (client?.scope ?: cachedOwnerScope) == scope.copy(session = "")) openBeacon()
     }
 
-    private suspend fun recoverMissingInitialShell(owner: Scope, id: String, current: () -> Boolean) {
+    private suspend fun forgetMissingInitialShell(owner: Scope, id: String, commitIf: () -> Boolean = { true }): Boolean {
+        if (!commitIf()) return false
+        if (initialShells[owner.key] != id) return true
+        val attempt = initialCreateAttempts[owner.key]
+        val cleared = try {
+            val savedAttempt = attempt ?: app.cache.read(owner, "new-chat-attempt")
+            val shellCleared = app.cache.delete(owner, "new-chat-shell", id, commitIf)
+            shellCleared && (savedAttempt == null || app.cache.delete(owner, "new-chat-attempt", savedAttempt, commitIf))
+        } catch (e: CancellationException) { throw e }
+        catch (_: Exception) { false }
+        if (commitIf() && initialShells.remove(owner.key, id) && attempt != null) initialCreateAttempts.remove(owner.key, attempt)
+        return cleared
+    }
+
+    private class FirstChatFiles(val source: Scope, val ids: Set<String>, val permit: SignInPermit) {
+        val owner = source.copy(session = "")
+        private val sourceKey = source.key
+        fun owns(item: JSONObject) = item.string("scope_key") == sourceKey && item.string("id") in ids
+        fun withoutFiles(draft: Draft) = draft.copy(attachments = draft.attachments.filterNot(::owns))
+    }
+    private class FirstChatTransferEnded : IllegalStateException()
+    private var firstChatFiles: FirstChatFiles? = null
+
+    private fun chatRecoveryPermit(active: BeaconClient, owner: Scope, origin: Int, admission: SignInAdmission?, link: NativePairing.Link): SignInPermit {
+        return { action ->
+            var applied = false
+            if (client === active && active.scope == owner && originGeneration == origin && active.capturedSignInAdmission() === admission) {
+                app.auth.withCurrentSignIn(owner.origin, admission) { applied = link.ifCurrent(action) }
+            }
+            applied
+        }
+    }
+
+    private suspend fun prepareFirstChatFiles(scope: Scope, permit: SignInPermit?, current: () -> Boolean) {
+        val transfer = firstChatFiles?.takeIf { it.owner == scope.copy(session = "") && it.source != scope }
+        if (transfer == null) {
+            // A process can stop after the restamped draft is saved and before the old initial draft is cleared.
+            if (_attachments.value.isNotEmpty() || permit == null) return
+            val saved = app.cache.edit { read(scope, "draft", protectedOnly = true) }?.let(Draft::decodeStored)
+            val files = saved?.attachments.orEmpty().filter { it.string("scope_key") == scope.key }
+            if (files.isNotEmpty() && current() && _attachments.value.isEmpty()) permit { _attachments.value = files }
+            return
+        }
+        val picked = _attachments.value.filter(transfer::owns)
+        val stamped = picked.associate { it.string("id") to it.attachmentIn(scope) }
+        fun restamp(files: List<JSONObject>) = files.map { file ->
+            if (transfer.owns(file)) stamped[file.string("id")] ?: file else file
+        }
+        val input = draft()
+        val stored = if (picked.isEmpty()) null else try {
+            app.cache.edit {
+                fun checkCurrent() {
+                    if (!current() || !transfer.permit {} || _attachments.value.filter(transfer::owns) != picked) throw FirstChatTransferEnded()
+                }
+                val previous = read(scope, "draft")?.let(Draft::decodeStored)
+                checkCurrent()
+                val saved = input.copy(attachments = restamp(input.attachments), queued = previous?.queued.orEmpty())
+                write(scope, "draft", saved.encode(), protected = true)
+                checkCurrent()
+                saved
+            }
+        } catch (_: FirstChatTransferEnded) { null }
         if (!current()) return
+        if (stored != null && transfer.permit {
+            val take = composerTake?.takeIf { it.key == composerKey() }
+            _attachments.update(::restamp)
+            if (take != null) take.key = take.key.copy(files = _attachments.value.map { it.toString() })
+        }) savedDraft(scope, stored)
+        else _attachments.update { it.filterNot(transfer::owns) }
+        drafts[transfer.owner.key]?.let { drafts[transfer.owner.key] = transfer.withoutFiles(it) }
+        if (firstChatFiles === transfer) firstChatFiles = null
+    }
+
+    private fun firstChatCleanupNotice(input: Draft) =
+        notice(if (hasFirstChatDraft(input)) "Your draft is safe. Refresh to finish." else "Refresh to finish.")
+
+    private var confirmedHistoryCurrent: (() -> Boolean)? = null
+
+    private fun clearConfirmedDeletedProjection(permit: SignInPermit, current: () -> Boolean, deletedTitle: String? = null): Boolean {
+        var cleared = false
+        permit {
+            if (current()) {
+                val shown = _chat.value.sessionId
+                sourceScope?.let {
+                    shownChats.remove(it.key)
+                    if (deletedTitle != null) {
+                        app.cache.forgetRecentSession(it)
+                        if (renderedServerProjection?.first == it) renderedServerProjection = null
+                        loads["native-usage:${it.profile}:${it.session}"]?.cancel()
+                    }
+                }
+                val retained = draft()
+                if (deletedTitle != null) {
+                    ++chatHistoryRevision
+                    confirmedHistoryCurrent = { current() }
+                    _chat.value = retainedChatState(shown, unavailableChatLine(retained.hasUnsentWords()), retained)
+                        .copy(title = deletedTitle, confirmedDeleted = true)
+                } else _chat.value = retainedChatState(shown, "", retained)
+                cleared = true
+            }
+        }
+        return cleared
+    }
+
+    private suspend fun recoverMissingInitialShell(owner: Scope, id: String, admission: SignInAdmission?, link: NativePairing.Link,
+        permit: SignInPermit, current: () -> Boolean) {
         val active = client ?: return
+        fun admitted() = current() && active.capturedSignInAdmission() === admission &&
+            app.auth.signInCurrent(owner.origin, admission) && link.isCurrent()
+        if (!clearConfirmedDeletedProjection(permit, ::admitted)) return
         val origin = originGeneration
         val scope = owner.session(id)
         var retained = draft()
+        var files: FirstChatFiles? = null
         // Hermes forgot the pinned Beacon conversation before its first turn: resolve a fresh one there instead of bouncing to Chat forever.
         val pinned = readBeaconSessionHandle(owner) == id || preparedBeacon?.let { it.first == owner && it.second == id } == true ||
             runCatching { readBeaconCache(owner) == id }.getOrDefault(false)
+        if (!admitted()) return
         if (pinned) {
-            if (_ui.value.tab == "Beacon") { recoverGoneBeaconChat(scope, current); return }
+            if (_ui.value.tab == "Beacon") { recoverGoneBeaconChat(scope, ::admitted); return }
             clearBeaconSessionHandle(owner)
             if (preparedBeacon?.second == id) preparedBeacon = null
-            try { app.cache.delete(owner, BEACON_SESSION_CACHE_KIND); app.cache.delete(owner, LEGACY_BEACON_SESSION_CACHE_KIND); app.cache.delete(scope, "client-created-shell"); app.cache.delete(scope, "session") }
-            catch (error: Throwable) { if (error is CancellationException) throw error; notice("Your draft is safe. Refresh to finish.") }
-            if (!current()) return
+            try {
+                app.cache.delete(owner, BEACON_SESSION_CACHE_KIND, id, ::admitted)
+                app.cache.delete(owner, LEGACY_BEACON_SESSION_CACHE_KIND, id, ::admitted)
+            } catch (error: Throwable) { if (error is CancellationException) throw error; if (admitted()) firstChatCleanupNotice(draft()) }
         }
         try {
             draftWriteLock.withLock {
-                if (!current()) return@withLock
+                if (!admitted()) return@withLock
                 retained = draft()
-                val encoded = retained.encode(); app.cache.write(owner, "initial-draft", encoded, retained.text.isNotBlank() || retained.attachments.isNotEmpty() || retained.queued.isNotEmpty()); savedDraft(owner, encoded)
+                val ids = retained.attachments.filter { it.string("scope_key") == scope.key }.map { it.string("id") }.toSet()
+                val transfer = FirstChatFiles(scope, ids, permit)
+                val durable = app.cache.edit {
+                    fun checkAdmission() { if (!admitted()) throw FirstChatTransferEnded() }
+                    checkAdmission()
+                    if (ids.isNotEmpty() && sourceScope == scope) {
+                        val previous = read(scope, "draft")?.let(Draft::decodeStored)
+                        saveBox(scope, retained.copy(queued = previous?.queued.orEmpty()))
+                    }
+                    val previous = read(owner, "initial-draft")?.let(Draft::decodeStored)
+                    checkAdmission()
+                    transfer.withoutFiles(retained).copy(queued = previous?.queued.orEmpty()).also {
+                        saveBox(owner, it)
+                        checkAdmission()
+                    }
+                }
+                if (!admitted() || !permit { savedDraft(owner, durable) }) return@withLock
+                // Until a replacement exists, only this model can carry the old chip forward.
+                if (ids.isNotEmpty() && permit {}) {
+                    files = transfer
+                    retained = durable.copy(attachments = retained.attachments)
+                } else retained = durable
             }
-        } catch (error: Throwable) {
+        } catch (_: FirstChatTransferEnded) { return }
+        catch (error: Throwable) {
             if (error is CancellationException) throw error
-            if (current()) { _chat.update { it.copy(status = "Draft kept · couldn't start a new chat") }; notice(appErrorText(error)) }
+            if (admitted()) permit { _chat.update { it.copy(status = "Draft kept · couldn't start a new chat") }; notice(appErrorText(error)) }
             return
         }
-        if (!current()) return
-        var cleanupFailed = !forgetSelection(owner, id)
-        if (!current()) return
-        if (initialShells[owner.key] == id) {
-            // Hermes confirmed this shell is gone, so the create attempt that produced it is settled even when only memory held the pointer.
-            try {
-                if (app.cache.read(owner, "new-chat-shell") == id) app.cache.delete(owner, "new-chat-shell")
-                app.cache.delete(owner, "new-chat-attempt")
-            }
-            catch (error: Throwable) { if (error is CancellationException) throw error; cleanupFailed = true }
-            initialShells.remove(owner.key)
-            initialCreateAttempts.remove(owner.key)
+        if (!admitted()) return
+        if (!forgetSelection(owner, id, ::admitted)) {
+            if (admitted()) permit { firstChatCleanupNotice(retained) }
+            return
         }
-        try { app.cache.delete(scope, "client-created-shell"); app.cache.delete(scope, "session") }
+        if (!admitted()) return
+        var cleanupFailed = !forgetMissingInitialShell(owner, id, ::admitted)
+        try {
+            val marker = app.cache.read(scope, "client-created-shell")
+            if (marker != null && !app.cache.delete(scope, "client-created-shell", marker, ::admitted)) cleanupFailed = true
+            app.cache.delete(scope, "session", null, ::admitted)
+        }
         catch (error: Throwable) { if (error is CancellationException) throw error; cleanupFailed = true }
-        if (!current()) return
+        if (!admitted()) return
         val running = currentCoroutineContext()[Job]
-        if (newChatJobs[owner.key] === running) newChatJobs.remove(owner.key)
-        drafts[owner.key] = retained
         val botReturn = normalModeReturn?.takeIf { it.string("session") == id }
         if (botReturn != null) {
-            normalModeReturn = null
-            try { app.cache.delete(modeCacheScope(owner), "bot-mode-return") }
+            try { if (!app.cache.delete(modeCacheScope(owner), "bot-mode-return", botReturn.toString(), ::admitted)) cleanupFailed = true }
             catch (error: Throwable) { if (error is CancellationException) throw error; cleanupFailed = true }
         }
-        clearPendingVoiceKeyRequestsIfLeavingVoiceKeyPage("Chat", "")
-        ++navigationGeneration; ++sessionGeneration
-        sessionWatch?.cancel(); sourceScope = null; clearDetails(); _chat.value = ChatState()
-        saved.remove<String>("settings-navigation")
-        saved["tab"] = "Chat"; saved["more"] = ""
-        _ui.update { it.copy(tab = "Chat", morePage = "", showSessions = false, initialChatReady = false, newChatOpening = false, newChatError = "", botModeEnabled = if (botReturn != null) false else it.botModeEnabled, botModeSwitching = if (botReturn != null) false else it.botModeSwitching, beaconOpening = false, beaconError = "") }
-        if (cleanupFailed) notice("Your draft is safe. Refresh to finish.")
-        if (client !== active || originGeneration != origin) return
-        restoreInitialDraft(owner, origin, open = false)
-        if (client === active && originGeneration == origin && canComposeInitialChat() && newChatJobs[owner.key]?.isActive != true) createNewChat(json("worktree" to false), initial = true)
+        if (!admitted() || !permit {
+            if (newChatJobs[owner.key] === running) newChatJobs.remove(owner.key)
+            firstChatFiles = files
+            drafts[owner.key] = retained
+            if (normalModeReturn === botReturn) normalModeReturn = null
+            clearPendingVoiceKeyRequestsIfLeavingVoiceKeyPage("Chat", "")
+            ++navigationGeneration; ++sessionGeneration
+            sessionWatch?.cancel(); sourceScope = null; clearDetails(); _chat.value = ChatState()
+            saved.remove<String>("settings-navigation")
+            saved["tab"] = "Chat"; saved["more"] = ""
+            _ui.update { it.copy(tab = "Chat", morePage = "", showSessions = false, initialChatReady = false, newChatOpening = false, newChatError = "", botModeEnabled = if (botReturn != null) false else it.botModeEnabled, botModeSwitching = if (botReturn != null) false else it.botModeSwitching, beaconOpening = false, beaconError = "") }
+            if (cleanupFailed) firstChatCleanupNotice(retained)
+        }) return
+        restoreInitialDraft(owner, origin, open = false, requireAdmission = admission)
+        if (permit {} && canComposeInitialChat() && newChatJobs[owner.key]?.isActive != true)
+            createNewChat(json("worktree" to false), initial = true, requireAdmission = admission, requireCurrent = { permit {} })
     }
-    fun logout() = viewModelScope.launch {
+    fun logout() = viewModelScope.launch(start = CoroutineStart.LAZY) {
+        val pendingOwner = connectAttempt?.takeIf { it.generation == originGeneration }?.owner
+        // Keep cancellation quiet even if the provider returns after sign-out has finished.
+        ownerRemovedUploads += uploadJobs.keys
+        connectJob?.cancel()
+        // Root msg_733f4026d2c0: a deliberate sign-out stays quiet, also for a file an earlier reopen kept.
+        uploadsAcrossReopen.clear()
+        reachProbe?.cancel()
+        val signOutOrigin = _ui.value.origin
         linkOnNextStartup = false
         clearPendingVoiceKeyRequests()
         setupProbeJob?.cancel(); ++setupProbeGeneration
@@ -4143,7 +5201,9 @@ class BeaconViewModel(application: Application, private val saved: SavedStateHan
         val credentialVersion = app.auth.authorityEpoch.readVersion()
         cancelStartup()
         cancelNewChatWork()
-        val cached = cachedOwnerScope
+        val cached = cachedOwnerScope ?: pendingOwner ?: signOutOrigin.takeIf { it.isNotBlank() }?.let { origin ->
+            withContext(Dispatchers.IO) { app.auth.read(origin).cachedScopeFor(origin, replacingAccount = false) }
+        }
         val current = client?.detachedForLogout() ?: cached?.let { owner ->
             withContext(Dispatchers.IO) { runCatching { BeaconClient(app.auth.read(owner.origin).also { it.requireCachedIdentity(owner) }, persistContext = false).detachedForLogout() }.getOrNull() }
         }
@@ -4161,12 +5221,11 @@ class BeaconViewModel(application: Application, private val saved: SavedStateHan
             retirement = retired?.authority
         } catch (e: Throwable) { fail(e); return@launch }
         if (generation != originGeneration) return@launch
-        (current?.scope ?: cached)?.let { owner -> retirement?.let { forgetScreens(owner, it, chats = true) } }
+        (current?.scope ?: cached)?.let { owner -> retirement?.let { forgetScreens(owner, it) } }
         if (generation != originGeneration || retirement?.ifCurrent {} == false) return@launch
         // Pictures and files shown for this account stay in memory only while it is signed in.
         dev.hermes.android.ui.MediaCache.clear()
         dev.hermes.android.ui.CallHistoryMemory.clear()
-        withContext(Dispatchers.IO) { ChatAttachmentStore.clear() }
         val pushRevocations = runCatching { current?.let { active -> retirement?.let { app.push.prepareOwnerRevocation(active.scope, it) } }.orEmpty() }
             .getOrElse {
                 notice("Signed out. Notifications may still arrive for a while.")
@@ -4190,13 +5249,13 @@ class BeaconViewModel(application: Application, private val saved: SavedStateHan
         }
         client = null; cachedOwnerScope = null; sourceScope = null; retireSavedDrafts(null); _chat.value = ChatState(); _composer.value = TextFieldValue(); _data.value = emptyMap(); forgetKeptData(); _attachments.value = emptyList(); clearDetails()
         // REVIEW-JOIN-121 P3-5: the live reply words held in memory go with the account too.
-        liveFrames.clear(); liveBoundaries.clear(); persistedTurns.clear()
+        liveFrames.clear(); liveBoundaries.clear(); persistedTurns.clear(); shownChats.clear()
         val setupStep = if (loopback) "connect" else "signin"
         _ui.update { it.copy(authenticated = false, connected = false, loading = false, restoringSession = false, setupWizard = true, setupComplete = false, setupStep = setupStep, setupOrigin = if (loopback) origin.orEmpty() else it.setupOrigin, beaconOpening = false, beaconError = "", newChatOpening = false, newChatError = "", initialChatReady = false, sessions = emptyList(), query = "", owner = "", bootstrap = JSONObject()) }
         saveSetupProgress(setupStep, complete = false, setupOrigin = if (loopback) origin else null)
         // A load that began between the generation bump and here may have reopened the account; nothing can reopen it now.
-        (current?.scope ?: cached)?.let { owner -> retirement?.let { forgetScreens(owner, it, chats = true) } }
-    }
+        (current?.scope ?: cached)?.let { owner -> retirement?.let { forgetScreens(owner, it) } }
+    }.also { signingOut = it; it.start() }
     fun tab(value: String) { if (_ui.value.botModeSwitching) return; botMode.back(); tab(value, resumeDraft = true) }
     private fun tab(value: String, resumeDraft: Boolean): Job? {
         val previous = _ui.value.tab
@@ -4338,7 +5397,10 @@ class BeaconViewModel(application: Application, private val saved: SavedStateHan
      * [ended] once its own catch or finally began: an ended attempt's rotation is its catch's to keep (an IOException), or never (a refused
      * sign-in), so a start-over keeps nothing for it.
      */
-    private class ConnectAttempt(val generation: Int, val client: BeaconClient, val owner: Scope?, val credentialVersion: Long?) {
+    private class ConnectAttempt(
+        val generation: Int, val client: BeaconClient, val owner: Scope?, val credentialVersion: Long?,
+        val admission: SignInAdmission?, val stalls: StallPermit,
+    ) {
         @Volatile var ended = false
     }
     @Volatile private var connectAttempt: ConnectAttempt? = null
@@ -4354,7 +5416,7 @@ class BeaconViewModel(application: Application, private val saved: SavedStateHan
         val superseded = connectAttempt?.takeIf { it.generation == originGeneration && !it.ended }
         superseded?.let { a -> keepSupersededRotation(a.client, a.owner) { auth -> persistAuthIfCurrent(auth, a.credentialVersion, snapshot = true) } }
         if (client != null || superseded != null && superseded.generation != originGeneration) return false
-        connect(origin)
+        connect(origin, null, replace = true)
         return true
     }
     /** Where a Beacon call is: opening its chat, watching the start it asked for, or deciding after that start was refused ([callBeacon]). */
@@ -4569,22 +5631,31 @@ class BeaconViewModel(application: Application, private val saved: SavedStateHan
             val bootstrap = c.bootstrap()
             require(c.scope.sameAccount(oldScope)) { "Profile switch changed account identity. Sign in again." }
             if (generation != originGeneration || client?.scope != oldScope) return@launch
-            if (!persistAuthIfCurrent(c.auth, credentialVersion, snapshot = true, selectProfileIf = { generation == originGeneration })) {
-                signInChanged()
-                return@launch
+            // The read-back must be the very sign-in the write stored: a fresh same-account sign-in that committed while this
+            // read was pending is a different admission, and the switch must say so instead of publishing it (REVIEW-DELTA12-129 MUST 3).
+            // The issuing client's captured admission is required inside the snapshot transaction itself, so a replacement that landed
+            // during the switch's catalog and bootstrap is never copied into the saved record either (REVIEW-DELTA13-129 MUST 3).
+            val provenAdmission = c.capturedSignInAdmission()?.let { captured ->
+                persistedAuthIfCurrent(c.auth, credentialVersion, snapshot = true, selectProfileIf = { generation == originGeneration }, requireAdmission = captured)?.signInAdmission
             }
+            if (provenAdmission == null) { signInChanged(); return@launch }
             if (generation != originGeneration || client?.scope != oldScope) return@launch
-            val switchedAuth = withContext(Dispatchers.IO) { app.auth.read(c.auth.origin) }.takeIf { it.scope() == c.scope }
+            beforeProfileSwitchReadForTest?.invoke()
+            val switchedAuth = withContext(Dispatchers.IO) { app.auth.read(c.auth.origin) }.takeIf { it.scope() == c.scope && it.signInAdmission === provenAdmission }
             if (switchedAuth == null) { signInChanged(); return@launch }
             val destination = switchedAuth.scope()
             val screenData = cachedScreens(destination)
             val index = try { app.cache.read(destination, "conversation-index")?.let(::JSONObject) }
                 catch (e: CancellationException) { throw e } catch (_: Exception) { null }
             if (generation != originGeneration || client?.scope != oldScope) return@launch
+            // REVIEW-DELTA13-129 SHOULD 6: the previous chat's teardown waits for publication; a refused switch leaves it exactly as it was.
+            val switched = profileSwitchClientFactoryForTest?.invoke(switchedAuth) ?: BeaconClient(switchedAuth, app.auth, persistContext = false)
+            if (!switched.holdsSignInAdmission()) { switched.closeNative(); signInChanged(); return@launch }
+            beforeClientInstallForTest?.invoke()
+            if (!publishClient(switched, provenAdmission)) { switched.closeNative(); signInChanged(); return@launch }
             left = true
             sessionWatch?.cancel(); selectionJob?.cancel(); sourceScope = null; ++sessionGeneration
             dropNotSentYet()
-            client = profileSwitchClientFactoryForTest?.invoke(switchedAuth) ?: BeaconClient(switchedAuth, app.auth, persistContext = false)
             cachedOwnerScope = null; retireSavedDrafts(null)
             val restoredClient = client ?: return@launch
             _data.value = screenData + swapProfileData(oldScope, destination); _chat.value = ChatState(); _composer.value = TextFieldValue(); _attachments.value = emptyList(); clearDetails()
@@ -4647,7 +5718,11 @@ class BeaconViewModel(application: Application, private val saved: SavedStateHan
     }
     private fun modeCacheScope(owner: Scope) = owner.copy(profile = "default", session = "")
     private suspend fun restoreBotMode(owner: Scope) {
+        val admission = client?.capturedSignInAdmission()
         val encoded = app.cache.read(modeCacheScope(owner), "bot-mode-return")
+        app.auth.withCurrentSignIn(owner.origin, admission) { paintBotMode(owner, encoded) }
+    }
+    private fun paintBotMode(owner: Scope, encoded: String?) {
         normalModeReturn = encoded?.let { runCatching { JSONObject(it) }.getOrNull() }?.takeIf {
             it.string("origin") == owner.origin && it.string("owner") == owner.owner && it.string("profile").isNotBlank()
         }
@@ -4661,6 +5736,9 @@ class BeaconViewModel(application: Application, private val saved: SavedStateHan
         modeTransition?.takeIf { it.isActive }?.let { return it }
         val active = client ?: return viewModelScope.launch { notice("Reconnect before switching modes. Your drafts are kept.") }
         val owner = active.scope
+        val admission = active.capturedSignInAdmission()
+        fun admitted() = app.auth.signInCurrent(owner.origin, admission)
+        if (!admitted()) return Job().apply { complete() }
         val enabling = !_ui.value.botModeEnabled
         ++navigationGeneration
         botMode.pause()
@@ -4669,7 +5747,9 @@ class BeaconViewModel(application: Application, private val saved: SavedStateHan
             try {
                 cancelNewChatWork()
                 selectionJob?.cancelAndJoin()
+                if (!admitted()) return@launch
                 checkpointVisible()
+                if (!admitted()) return@launch
                 require(client?.scope == owner) { "The account changed. Try switching modes again." }
                 if (enabling) {
                     val current = _ui.value
@@ -4677,6 +5757,7 @@ class BeaconViewModel(application: Application, private val saved: SavedStateHan
                         "session" to _chat.value.sessionId, "tab" to current.tab, "page" to current.morePage,
                         "query" to current.query, "archived" to sessionIndexArchived, "threads" to sessionIndexThreads)
                     app.cache.write(modeCacheScope(owner), "bot-mode-return", target.toString(), protected = true)
+                    if (!admitted()) return@launch
                     normalModeReturn = target
                     clearPendingVoiceKeyRequestsIfLeavingVoiceKeyPage("More", "Bots")
                     _ui.update { it.copy(botModeEnabled = true, tab = "More", morePage = "Bots") }
@@ -4689,42 +5770,41 @@ class BeaconViewModel(application: Application, private val saved: SavedStateHan
                         val switching = switchProfile(target.string("profile"), true)
                         try { switching.join() } catch (error: CancellationException) { switching.cancel(); throw error }
                     }
+                    if (!admitted()) return@launch
                     val restored = requireNotNull(client)
                     val restoredGeneration = originGeneration
                     require(restored.scope == owner.copy(profile = target.getString("profile"))) { "Your original profile could not be restored. Try again." }
                     val id = target.string("session")
                     if (id.isNotBlank()) {
                         val hydrated = CompletableDeferred<Unit>()
-                        selectSession(id, closeMenu = false, onCachedReady = { hydrated.complete(Unit) })
+                        selectSession(id, closeMenu = false, onCachedReady = { hydrated.complete(Unit) }, requireAdmission = admission)
                         val selection = selectionJob
-                        val selectedNavigation = navigationGeneration
                         try { kotlinx.coroutines.selects.select<Unit> { hydrated.onAwait { }; selection?.onJoin { } } } catch (error: CancellationException) { selection?.cancel(); throw error }
-                        // Leaving Bot Mode must always succeed: an unsent new chat has no history yet, and a load failure stays in the chat with its retry.
-                        require(client === restored && originGeneration == restoredGeneration && navigationGeneration == selectedNavigation &&
-                            sourceScope == restored.scope.session(id) && _chat.value.sessionId == id) {
-                            "Couldn't reopen your chat. Its draft is kept."
-                        }
+                        // A missing chat can change the landing. Finish leaving Bot Mode after that fallback.
                     }
                     else {
                         sessionWatch?.cancel(); ++sessionGeneration; sourceScope = null
                         _chat.value = ChatState(); _composer.value = TextFieldValue(); _attachments.value = emptyList()
-                        restoreInitialDraft(restored.scope)
+                        restoreInitialDraft(restored.scope, requireAdmission = admission)
                     }
+                    if (!admitted()) return@launch
                     require(client === restored && originGeneration == restoredGeneration) { "The account changed while restoring your chat." }
-                    app.cache.delete(modeCacheScope(owner), "bot-mode-return")
+                    if (!app.cache.delete(modeCacheScope(owner), "bot-mode-return", target.toString(), ::admitted)) return@launch
                     currentCoroutineContext().ensureActive()
                     if (client !== restored || originGeneration != restoredGeneration) return@launch
-                    normalModeReturn = null
                     val tab = migratedTab(target.string("tab", "Chat"))
                     val page = target.string("page")
-                    _ui.update { it.copy(botModeEnabled = false, tab = tab, morePage = page, query = target.string("query")) }
-                    saved["tab"] = tab; saved["more"] = page
+                    if (!app.auth.withCurrentSignIn(owner.origin, admission) {
+                        normalModeReturn = null
+                        _ui.update { it.copy(botModeEnabled = false, tab = tab, morePage = page, query = target.string("query")) }
+                        saved["tab"] = tab; saved["more"] = page
+                    }) return@launch
                     openInitialChat()
                     refreshSessions(target.string("query"), target.optBoolean("archived"), threads = target.optBoolean("threads"))
                 }
             } catch (error: Exception) {
                 if (error is CancellationException) throw error
-                notice(appErrorText(error))
+                if (admitted()) notice(appErrorText(error))
             } finally { _ui.update { it.copy(botModeSwitching = false) }; if (enabling && _ui.value.botModeEnabled) botMode.resume() }
         }.also { modeTransition = it }
     }
@@ -4775,7 +5855,7 @@ class BeaconViewModel(application: Application, private val saved: SavedStateHan
         botMode.selectSpace(id)
     }
     private fun cancelStartup() {
-        startupJob?.cancel(); startupIndex?.cancel(); startupSettings?.cancel(); optionalProbe?.cancel(); prefetchJob?.cancel()
+        startupJob?.cancel(); startupIndex?.cancel(); startupSettings?.cancel(); optionalProbe?.cancel(); prefetchJob?.cancel(); sessionSync?.cancel()
         preloadJobs.toList().forEach(Job::cancel); preloadJobs.clear()
         loads.values.toList().forEach(Job::cancel)
         ++sessionIndexRequest
@@ -4789,6 +5869,7 @@ class BeaconViewModel(application: Application, private val saved: SavedStateHan
         val generation = originGeneration
         fun current() = generation == originGeneration && client === active && _ui.value.authenticated && foreground
         if (!current()) return
+        watchSessions(active)
         // Native chat/history are already established; the optional plugin probe only adds features.
         if (optionalFeaturesPending(_ui.value.bootstrap, owner)) optionalProbe = viewModelScope.launch {
             val optional = try { c.probeOptionalFeatures() } catch (e: Exception) { if (e is CancellationException) throw e; return@launch }
@@ -4798,7 +5879,7 @@ class BeaconViewModel(application: Application, private val saved: SavedStateHan
             // The plugin is there: signing in is what links this phone, with nothing for the user to do.
             if (optional.string("plugin") in setOf("available", "unauthorized")) linkThisPhone(active)
         }
-        viewModelScope.launch { try { val prefs = app.cache.read(owner, "chat-preferences")?.let(::JSONObject) ?: json("render_user_markdown" to true, "send_key" to "enter"); if (current()) storeData("profile-settings", prefs) } catch (e: Exception) { if (e is CancellationException) throw e; if (current()) fail(e) } }
+        viewModelScope.launch { try { val prefs = app.cache.read(owner, "chat-preferences")?.let(::JSONObject) ?: json("render_user_markdown" to false, "send_key" to "enter"); if (current()) storeData("profile-settings", prefs) } catch (e: Exception) { if (e is CancellationException) throw e; if (current()) fail(e) } }
         phoneSettings.loadSkills(force = false)
         phoneSettings.loadMemory(force = false)
         botMode.refresh(silent = true)
@@ -4952,12 +6033,14 @@ class BeaconViewModel(application: Application, private val saved: SavedStateHan
     private val previewsRead = HashMap<String, Long>()
     private var previewPrefetch: Job? = null
     /** Loads a profile's stored glances once per account; a different account starts empty. Unreadable storage is the same as none. */
-    private suspend fun openGlances(profileScope: Scope) = glanceLock.withLock {
+    private suspend fun openGlances(profileScope: Scope, current: () -> Boolean = { true }) = glanceLock.withLock {
+        if (!current()) return@withLock
         val account = profileScope.copy(profile = "", session = "").key
         if (glanceAccount != account) { glanceAccount = account; glanceLoaded.clear(); glanceRecorded.clear(); glanceDirty.clear(); _glances.value = ChatGlances(account = account) }
         if (glanceLoaded.put(profileScope.key, profileScope) == null) {
             val stored = try { app.cache.read(profileScope, "chat-glances")?.let { decodeGlances(profileScope.profile, it) } }
                 catch (e: Exception) { if (e is CancellationException) { glanceLoaded.remove(profileScope.key); throw e }; null }
+            if (!current()) { glanceLoaded.remove(profileScope.key); return@withLock }
             if (stored != null) {
                 _glances.update { it.merged(stored) }
                 // Rows written before the account row existed are named as soon as their profile is opened.
@@ -5090,6 +6173,40 @@ class BeaconViewModel(application: Application, private val saved: SavedStateHan
     private var indexFetch: Job? = null
     private var indexFetchKey = ""
     private var indexReadAt = 0L
+    private var localDeletedRead = 0
+    private var localDeletedLink: NativePairing.Link? = null
+    private val historyPairing = app.getSharedPreferences("native-pairing", Context.MODE_PRIVATE)
+    private val historyPairingChanged = SharedPreferences.OnSharedPreferenceChangeListener { prefs, key ->
+        val link = localDeletedLink ?: return@OnSharedPreferenceChangeListener
+        val removalKey = NativePairing.unlinkedKey(link.scope)
+        // A delayed notification must check the link that published the rows.
+        if (key == removalKey && (prefs.getBoolean(removalKey, false) || !link.isCurrent())) {
+            localDeletedLink = null
+            val retired = link.scope.key
+            _ui.update { state -> state.copy(localDeletedChats = state.localDeletedChats.filterNot { it.string("_scope_key") == retired }) }
+        }
+    }
+    init { historyPairing.registerOnSharedPreferenceChangeListener(historyPairingChanged) }
+
+    private suspend fun refreshLocalDeletedHistory() {
+        val active = client
+        val owner = active?.scope ?: cachedOwnerScope ?: return
+        val read = ++localDeletedRead
+        val admission = active?.capturedSignInAdmission() ?: cachedOwnerAdmission
+        val link = NativePairing.capture(owner)
+        val rows = try {
+            if (link.unlinked) emptyList() else app.cache.deletedHistory(owner).filter { it.deviceId == link.deviceId }.map { it.row(owner) }
+        } catch (e: CancellationException) { throw e } catch (_: Exception) { return }
+        app.auth.withCurrentSignIn(owner.origin, admission) {
+            link.ifCurrent {
+                if (read == localDeletedRead && client === active && (active?.scope ?: cachedOwnerScope) == owner) {
+                    localDeletedLink = link.takeIf { rows.isNotEmpty() }
+                    _ui.update { it.copy(localDeletedChats = rows) }
+                }
+            }
+        }
+    }
+
     /** Defaults keep the drawer's current view (archived/threads), so a background refresh never swaps the list under it. */
     /** [joinActive]: a read of the same list already on its way is the answer (its loading row stays), as the drawer opening asks (D4). */
     fun refreshSessions(query: String = _ui.value.query, archived: Boolean = sessionIndexArchived, force: Boolean = true, threads: Boolean = sessionIndexThreads, allProfiles: Boolean = sessionIndexAllProfiles, joinActive: Boolean = false): Job {
@@ -5117,6 +6234,8 @@ class BeaconViewModel(application: Application, private val saved: SavedStateHan
         fun current() = client === active && generation == originGeneration && _ui.value.authenticated && sessionIndexCurrent(request, sessionIndexRequest, revision, sessionIndexRevision)
         return viewModelScope.launch {
           try { supervisorScope {
+            refreshLocalDeletedHistory()
+            if (!current()) return@supervisorScope
             val listedAfter = System.currentTimeMillis()
             val assistantScope = scope.copy(profile = preferences.value.assistantProfile)
             val assistantSessionId = readBeaconSession(assistantScope).orEmpty()
@@ -5146,12 +6265,7 @@ class BeaconViewModel(application: Application, private val saved: SavedStateHan
                 }
             }
             if (staleRequest || !current()) return@supervisorScope
-            if (query.isBlank() && !archived) serverRows.forEach { row ->
-                val rowScope = scope.copy(profile = row.string("profile", scope.profile))
-                val key = "${rowScope.key}:${sessionRowId(row)}"
-                val local = confirmedSessions[key]
-                if (local != null && row.optInt("message_count") >= local.optInt("message_count")) confirmedSessions.remove(key)
-            }
+            if (query.isBlank() && !archived) acknowledgeListedSessions(scope, serverRows, confirmedSessions)
             val confirmed = (if (allProfiles) profileIds.flatMap { profile -> confirmedSessions.filterKeys { it.startsWith("${scope.copy(profile = profile).key}:") }.values.toList().asReversed() }
                 else confirmedSessions.filterKeys { it.startsWith("${scope.key}:") }.values.toList().asReversed())
                 .filter { !threads || dev.hermes.android.ui.isThreadSource(it.string("source")) }
@@ -5168,8 +6282,11 @@ class BeaconViewModel(application: Application, private val saved: SavedStateHan
             if (current()) {
                 if (!persistAuthIfCurrent(c.auth, credentialVersion, snapshot = true) || !current()) return@supervisorScope
                 if (!allProfiles && query.isBlank() && !archived && !threads) {
+                    val migratedCachedWaits = indexCachedOutboxDrafts(scope)
                     app.cache.write(scope, "conversation-index", json("sessions" to JSONArray(rows)).toString())
                     noteIndexListed(scope, rows)
+                    val migratedListedWaits = indexOldOutboxDrafts(scope, serverRows.map { it.string("session_id", it.string("id")) }.filter(String::isNotBlank).toSet())
+                    if (migratedCachedWaits || migratedListedWaits) drainOfflineOutbox()
                     prefetchPreviews(c, scope, rows) { client === active && generation == originGeneration && _ui.value.authenticated }
                 }
             }
@@ -5177,6 +6294,79 @@ class BeaconViewModel(application: Application, private val saved: SavedStateHan
           } } catch (e: Throwable) { if (e is CancellationException) throw e; if (current()) fail(conversationActionFailure("/api/sessions", e)) }
           finally { if (request == sessionIndexRequest) _ui.update { it.copy(historyLoading = false) } }
         }.also { indexFetch = it }
+    }
+    /**
+     * Every chat's row, not only the open one: one list read per tick while the app is in front, cancelled beside [sessionWatch] when it
+     * is not. Quiet by design: no loading row, no snackbar on a failed tick (it waits longer), and the open chat is never touched.
+     */
+    private fun watchSessions(active: BeaconClient) {
+        if (sessionSync?.isActive == true) return
+        val generation = originGeneration
+        sessionSync = viewModelScope.launch {
+            var failures = 0
+            while (isActive && client === active && generation == originGeneration) {
+                delay(quietIndexWait(failures))
+                val ui = _ui.value
+                // A live call owns the phone's connection: the tick waits for it to end, as the preview reads already do.
+                if (!quietIndexDue(foreground, ui.authenticated, ui.showSessions, ui.query, sessionIndexArchived, sessionIndexThreads, app.calls.state.value.active)) { failures = 0; continue }
+                failures = try { refreshSessionsQuietly(active); 0 }
+                catch (e: CancellationException) { throw e }
+                // A sign-in that ended is the sign-in screen's to report; a tick never says it.
+                catch (e: Exception) { if (endsSignIn(e)) return@launch; failures + 1 }
+            }
+        }
+    }
+    private suspend fun refreshSessionsQuietly(active: BeaconClient) {
+        // The drawer is already reading its own list: that answer is newer than a second one started now.
+        if (indexFetch?.isActive == true) return
+        val c = active.detached()
+        val scope = c.scope
+        val generation = originGeneration
+        val request = sessionIndexRequest
+        val revision = sessionIndexRevision
+        val allProfiles = sessionIndexAllProfiles
+        fun eligible() = client === active && generation == originGeneration && _ui.value.authenticated && foreground && !app.calls.state.value.active
+        fun current() = eligible() && request == sessionIndexRequest && revision == sessionIndexRevision
+        try {
+            val listedAt = System.currentTimeMillis()
+            val hidden = preferences.value.historyHiddenSources.sorted().joinToString(",")
+            val order = preferences.value.historyOrder
+            // All profiles: the ones the drawer already lists, so a tick is one list read per profile and never a catalog read of its own.
+            val known = _data.value["navigation-profiles"]?.rows("profiles").orEmpty().map { it.string("name").trim() }.filter(::validNativeProfile)
+            val profiles = if (allProfiles) (listOf(scope.profile) + known).distinct() else listOf(scope.profile)
+            val listed = LinkedHashMap<String, List<JSONObject>>()
+            for (profile in profiles) {
+                if (!current()) return
+                val profileClient = if (profile == scope.profile) c else c.forAuthorizedProfile(profile)
+                try {
+                    val result = profileClient.get("/api/sessions", mapOf("profile" to profile, "include_archived" to "0", "hidden_sources" to hidden, "order" to order))
+                    listed[profile] = result.rows("sessions").ifEmpty { result.rows("results") }.map { it.copy().put("profile", profile) }
+                } catch (e: ApiFailure) {
+                    // A profile whose gateway never ran has no store; an unreadable profile keeps its shown rows and the rest still sync.
+                    if (e.status == 503 && e.detail.startsWith("Session store is not initialized")) continue
+                    if (profile != scope.profile && e.status in setOf(403, 404)) continue
+                    throw e
+                } finally { if (profileClient !== c) profileClient.closeNative() }
+            }
+            if (!current()) return
+            // A chat unarchived elsewhere comes back on a tick too, not only when the drawer next asks for its own list.
+            if (!allProfiles) forgetUnarchivedElsewhere(listed[scope.profile].orEmpty(), scope, listedAt)
+            val shown = _ui.value.sessions
+            val rows = buildList {
+                for (profile in profiles) {
+                    val serverRows = listed[profile]
+                    if (serverRows == null) addAll(shown.filter { it.string("profile", profile) == profile })
+                    else addAll(quietSessionRows(serverRows, confirmedSessions, scope.copy(profile = profile)))
+                }
+                addAll(shown.filter { it.string("profile", scope.profile) !in profiles })
+            }.let { withArchivedHere(it, scope, profiles, "", false) }
+            if (!sameSessionRows(shown, rows)) _ui.update { it.copy(sessions = rows) }
+            if (!allProfiles) {
+                noteIndexListed(scope, rows)
+                // A read already on its way owns the previews; the next tick starts a fresh one with the newest rows.
+                if (previewPrefetch?.isActive != true) prefetchPreviews(active, scope, rows, ::eligible)
+            }
+        } finally { c.closeNative() }
     }
     /** D5: chats archived from this phone (its account and profile, the row as listed). Hermes' hidden-chat scan is bounded and can lag, so they show under Archived at once and stay out of All; Unarchive drops them. */
     private val archivedHere = LinkedHashMap<String, Pair<Scope, JSONObject>>()
@@ -5233,8 +6423,12 @@ class BeaconViewModel(application: Application, private val saved: SavedStateHan
     internal fun openInitialChat(): Job? {
         val owner = client?.scope ?: return null
         val ui = _ui.value
-        return when (initialChatStep(unreachableCreateOwner == owner.key, ui.connected, foreground, canComposeInitialChat(), ui.setupWizard, ui.newChatOpening,
-            ui.newChatError.isNotBlank(), initialCreateAttempts.containsKey(owner.key), initialShells.containsKey(owner.key), selectionJob?.isActive == true)) {
+        if (ui.restoringSession) return null
+        val awaitingReconnect = unreachableCreateOwner == owner.key
+        // A refusal before create was written can recover on reconnect without making a second chat.
+        val needsRetry = ui.newChatError.isNotBlank() && !(awaitingReconnect && initialCreateFailed(ui.newChatError))
+        return when (initialChatStep(awaitingReconnect, ui.connected, foreground, canComposeInitialChat(), ui.setupWizard, ui.newChatOpening,
+            needsRetry, initialCreateAttempts.containsKey(owner.key), initialShells.containsKey(owner.key), selectionJob?.isActive == true)) {
             InitialChatStep.Wait -> null
             InitialChatStep.Resume -> resumeInitialChat()
             InitialChatStep.Create -> createNewChat(json("worktree" to false), true)
@@ -5250,16 +6444,40 @@ class BeaconViewModel(application: Application, private val saved: SavedStateHan
     }
     private fun openingInitialChat(): Job? {
         openInitialChat()?.let { return it }
-        val owner = (client?.scope ?: cachedOwnerScope) ?: return null
-        newChatJobs[owner.key]?.takeIf { !it.isCompleted }?.let { return it }
+        val owner = client?.scope ?: cachedOwnerScope
+        owner?.let { newChatJobs[it.key]?.takeIf { job -> !job.isCompleted } }?.let { return it }
         if (_ui.value.newChatOpening) return viewModelScope.launch { _ui.first { !it.newChatOpening } }
-        if (_ui.value.newChatError.isNotBlank()) notice(newChatOpenNotice(_ui.value.newChatError))
+        val error = _ui.value.newChatError
+        notice(when {
+            error.isBlank() -> "The chat changed. Attach it again."
+            draft().hasUnsentWords() -> newChatOpenNotice(error)
+            else -> firstChatErrorLine(error, Draft())
+        })
         return null
     }
     fun newChat(body: JSONObject = JSONObject()): Job {
         if (_ui.value.botModeEnabled) { showBotMode(); return viewModelScope.launch {} }
         botMode.back()
         val owner = initialDraftOwner()
+        // Setup may already be opening the unnamed chat. A named/workspace intent still needs its own create.
+        val openingClient = client
+        if (openingClient != null && !plainChatRequest(body)) {
+            val account = openingClient.scope
+            newChatJobs[account.key]?.takeIf { !it.isCompleted }?.let { opening ->
+                val options = body.copy()
+                val navigation = navigationGeneration
+                val origin = originGeneration
+                return viewModelScope.launch {
+                    opening.join()
+                    selectionJob?.join()
+                    val shell = initialShells[account.key]?.let { account.session(it) } ?: return@launch
+                    if (client === openingClient && originGeneration == origin && _ui.value.tab == "Chat" &&
+                        navigationGeneration in navigation..navigation + 1 && sourceScope == shell && shell.key !in keptApartShells) {
+                        newChat(options).join()
+                    }
+                }
+            }
+        }
         if (owner != null) {
             if (_ui.value.tab != "Chat") tab("Chat", resumeDraft = false)
             val active = client
@@ -5297,7 +6515,13 @@ class BeaconViewModel(application: Application, private val saved: SavedStateHan
                     // A legitimate New intent from Tasks/Spaces keeps the owner's unsent
                     // draft; explicit workspace/worktree/model options pass through intact.
                     if (options.length() > 0 || !initialShells.containsKey(owner.key)) createNewChat(options, initial = true).join()
-                } catch (e: Throwable) { if (client === active && originGeneration == origin && navigationGeneration == navigation && initialDraftOwner() == owner) fail(e) }
+                } catch (e: Throwable) {
+                    if (e is CancellationException) throw e
+                    if (client === active && originGeneration == origin && navigationGeneration == navigation && initialDraftOwner() == owner) {
+                        _ui.update { it.copy(newChatError = initialCreateError) }
+                        fail(e)
+                    }
+                }
             }
         }
         client?.scope?.key?.let { key -> newChatJobs[key]?.takeIf { !it.isCompleted }?.let { return it } }
@@ -5347,20 +6571,68 @@ class BeaconViewModel(application: Application, private val saved: SavedStateHan
     }
     /** Which project (if any) holds a conversation, as Hermes files it; read when a conversation menu opens. */
     // Keyed by its chat, so it is not tied to the open chat like session_id page reads are.
-    fun loadConversationProject(id: String, force: Boolean = true, quiet: Boolean = false) = load("project-of:$id", "/api/projects/for-session", mapOf("chat" to id), force = force, quiet = quiet)
+    fun loadConversationProject(id: String, force: Boolean = true, quiet: Boolean = false): Job {
+        val pending = client?.scope?.session(id)?.let(::projectMembershipKey)?.let(conversationChanges::get)
+        return pending?.takeIf { it.isActive }
+            ?: load("project-of:$id", CHAT_PROJECT_READ, mapOf("chat" to id), force = force, quiet = quiet)
+    }
+
+    internal class ProjectUndo(val target: Scope, val notice: String, val filing: JSONObject)
+    private val _projectUndo = MutableStateFlow<ProjectUndo?>(null)
+    internal val projectUndo = _projectUndo.asStateFlow()
+    internal fun clearProjectUndo() { _projectUndo.value = null }
+    internal fun undoProjectChange(undo: ProjectUndo) {
+        if (_projectUndo.value !== undo || client?.scope?.session(undo.target.session) != undo.target) return
+        clearProjectUndo()
+        conversationAction(undo.target.session, "/api/projects/undo", undo.filing, project = undo.filing.optJSONObject("project"))
+    }
+
     /** Pin, rename, archive, project and delete for any listed conversation; the open chat follows the change. */
-    fun conversationAction(id: String, path: String, body: JSONObject = JSONObject(), done: String = "Saved", profile: String = client?.scope?.profile.orEmpty()): Job {
-        val targetKey = client?.scope?.copy(profile = profile.ifBlank { client?.scope?.profile.orEmpty() }, session = id)?.key.orEmpty()
-        val pendingKey = "$targetKey|$path"
+    fun conversationAction(id: String, path: String, body: JSONObject = JSONObject(), done: String = "Saved", profile: String = client?.scope?.profile.orEmpty(), project: JSONObject? = null): Job {
+        val captured = client?.scope?.copy(profile = profile.ifBlank { client?.scope?.profile.orEmpty() }, session = id)
+        val projectChange = path in PROJECT_MEMBERSHIP_ACTIONS
+        val pendingKey = if (projectChange && captured != null) projectMembershipKey(captured) else "${captured?.key.orEmpty()}|$path"
         conversationChanges[pendingKey]?.takeIf { !it.isCompleted }?.let { return it }
+        if (projectChange) clearProjectUndo()
         notice(conversationPendingLabel(path))
         val job = viewModelScope.launch(start = CoroutineStart.LAZY) {
         val active = client ?: run { notice("Reconnect before changing this chat."); return@launch }
         val c = if (profile.isBlank() || profile == active.scope.profile) active.detached() else active.forAuthorizedProfile(profile)
         val target = c.scope.session(id)
+        val projectKey = "project-of:$id"
+        val prior = if (projectChange) _data.value[projectKey] else null
+        val optimistic = if (projectChange && target == active.scope.session(id)) {
+            loads[projectKey]?.cancel()
+            json("session_id" to id, "project" to project, "_project_pending" to true).also { storeData(projectKey, it) }
+        } else null
+        fun refreshProjectPages(vararg projects: JSONObject?) {
+            load("native-projects", "/api/projects", force = true, quiet = true)
+            projects.mapNotNull { it?.string("id")?.takeIf(String::isNotBlank) }.distinct().forEach {
+                loads["native-project:$it"]?.cancel()
+                loadNativeProjects(it, force = true)
+            }
+        }
         try {
             val result = c.call(path, method = "POST", data = body.copy().put("session_id", id).put("scope_key", target.key))
             if (client !== active) return@launch
+            if (projectChange) {
+                if (target != active.scope.session(id)) return@launch
+                val committed = result.optJSONObject("project")
+                val query = mapOf("chat" to id)
+                val request = screenRequest(CHAT_PROJECT_READ, query)
+                screens.invalidate(c.scope, CHAT_PROJECT_READ, request)
+                val record = json("session_id" to id, "project" to committed)
+                screens.set(c.scope, projectKey, record, request)
+                storeData(projectKey, record.copy().put("_cached_at", System.currentTimeMillis()))
+                if (sourceScope == target) {
+                    ++chatHistoryRevision
+                    _chat.update { it.copy(raw = it.raw.copy().put("workspace", result.getString("cwd"))) }
+                }
+                notice(done)
+                if (path != "/api/projects/undo") result.optJSONObject("undo")?.let { _projectUndo.value = ProjectUndo(target, done, it) }
+                refreshProjectPages(prior?.optJSONObject("project"), result.optJSONObject("undo")?.optJSONObject("project"), committed)
+                return@launch
+            }
             if (sourceScope == target) {
                 ++chatHistoryRevision
                 _chat.update { chat ->
@@ -5379,13 +6651,8 @@ class BeaconViewModel(application: Application, private val saved: SavedStateHan
             _ui.update { state -> state.copy(sessions = updatedHistoryRows(state.sessions, id, path, body, result, sessionIndexArchived, "", target.profile)) }
             _data.update { it - "history:search" }
             if (path == "/api/session/archive") confirmedSessions.remove(target.key)
-            if (path.startsWith("/api/projects/")) {
-                loadConversationProject(id)
-                // The open chat's working folder changed with its project; show the new one.
-                if (sourceScope == target) c.get("/api/session", mapOf("session_id" to id)).let { if (sourceScope == target && client === active) renderSession(it, target) }
-            }
             if (path == "/api/session/delete") {
-                confirmedSessions.remove(target.key); clientCreatedSessions.remove(target.key); archivedHere.remove(target.key)
+                confirmedSessions.remove(target.key); clientCreatedSessions.remove(target.key); archivedHere.remove(target.key); shownChats.remove(target.key)
                 val keptRows = if (sourceScope == target) _chat.value.raw.rows("messages") else null
                 optionalLocalSave { app.cache.delete(target, "client-created-shell"); forgetKeptAttachments(target, keptRows) }
             }
@@ -5395,7 +6662,18 @@ class BeaconViewModel(application: Application, private val saved: SavedStateHan
         } catch (e: Throwable) {
             if (e is CancellationException) throw e
             if (e is DeleteKeptWaiting) restoreWithdrawn(target, e.withdrawn)
-            if (client === active) fail(conversationActionFailure(path, e, body.optBoolean("pinned", true)))
+            if (client === active && projectChange && target == active.scope.session(id)) {
+                _data.update { values ->
+                    if (optimistic == null || values[projectKey] !== optimistic) values
+                    else if (prior == null) values - projectKey else values + (projectKey to prior)
+                }
+                load(projectKey, CHAT_PROJECT_READ, mapOf("chat" to id), force = true, quiet = true)
+                refreshProjectPages(prior?.optJSONObject("project"), project)
+                if (endsSignIn(e) || e is NativeAuthExpiredException || e is BeaconOffFailure || e is DeviceRemovedFailure) fail(e)
+                // Only this save's own pending line goes; a line set since (such as "The chat changed") shows after the error (Root msg_22c3d6485bbc).
+                else _ui.update { it.copy(error = if (e is java.io.IOException && e !is ApiFailure)
+                    "Couldn't confirm the save. Refresh to check." else "Couldn't save. Try again.", notice = it.notice.takeUnless { n -> n == conversationPendingLabel(path) }.orEmpty()) }
+            } else if (client === active && !projectChange) fail(conversationActionFailure(path, e, body.optBoolean("pinned", true)))
         } finally { c.closeNative() }
         }
         conversationChanges[pendingKey] = job
@@ -5411,7 +6689,25 @@ class BeaconViewModel(application: Application, private val saved: SavedStateHan
     internal fun beaconOffChatId(): String? = _chat.value.takeIf { it.sessionId.isNotBlank() && it.status in BeaconOffLines && sourceScope == null }?.sessionId
     /** True while the page shows a chat only because it cannot open now (Beacon off for the profile, or the open was refused): the composer keeps typing but Send is off there ([composerSendEnabled]). */
     internal fun onRetainedPage(): Boolean = retainedDraftScope(_chat.value, sourceScope, client?.scope ?: cachedOwnerScope) != null
-    fun retryInitialChat(): Job {
+    private var initialChatRecheck: Job? = null
+    /** True while the last first-chat failure was Hermes' gateway being down (not another refusal, which only Retry asks again). */
+    private var initialChatGatewayDown = false
+    /** The first chat could not open because Hermes' gateway was down: while the page still says so, it asks again by itself (Retry stays). */
+    private fun recheckInitialChat(owner: Scope) {
+        if (initialChatRecheck?.isActive == true) return
+        initialChatRecheck = viewModelScope.launch {
+            var wait = INITIAL_CHAT_RECHECK_FIRST_MS
+            while (true) {
+                delay(wait); wait = INITIAL_CHAT_RECHECK_MS
+                if (client?.scope != owner || !initialCreateFailed(_ui.value.newChatError) || !initialChatGatewayDown) break
+                // Only while the first-chat card is what the Chat tab shows: the same Retry the card offers, never a pull away from another page.
+                if (foreground && canComposeInitialChat() && newChatJobs[owner.key]?.isActive != true) retryInitialChat(preserveNotice = true).join()
+            }
+        }
+    }
+    fun retryInitialChat(): Job = retryInitialChat(preserveNotice = false)
+
+    private fun retryInitialChat(preserveNotice: Boolean): Job {
         // Turn on and Retry on such a chat open that chat again, never a new one.
         beaconOffChatId()?.let { id ->
             _ui.update { it.copy(newChatError = "", notice = "") }
@@ -5421,7 +6717,7 @@ class BeaconViewModel(application: Application, private val saved: SavedStateHan
         if (!canComposeInitialChat()) return viewModelScope.launch {}
         client?.scope?.key?.let { key -> newChatJobs[key]?.takeIf { !it.isCompleted }?.let { return it } }
         ++navigationGeneration
-        _ui.update { it.copy(newChatError = "", notice = "") }
+        _ui.update { it.copy(newChatError = "", notice = if (preserveNotice) it.notice else "") }
         return if (initialShells.containsKey((client?.scope ?: cachedOwnerScope)?.key)) resumeInitialChat() else createNewChat(json("worktree" to false), true)
     }
     /**
@@ -5467,10 +6763,26 @@ class BeaconViewModel(application: Application, private val saved: SavedStateHan
         if (marker == KEPT_APART_SHELL) keptApartShells.add(scope.key)
         return marker == "1" || marker == KEPT_APART_SHELL
     }
-    private fun createNewChat(body: JSONObject, initial: Boolean): Job {
-        val active = client ?: return viewModelScope.launch { notice("Reconnect to open a chat. Your draft is kept.") }
+    internal fun editFirstMessageInNewChat(expectedScope: Scope, text: String) {
+        val owner = client?.scope
+        if (owner == null || expectedScope.copy(session = "") != owner || sourceScope != expectedScope) {
+            notice("The chat changed. Try again.")
+            return
+        }
+        if (newChatJobs[owner.key]?.isCompleted == false) return
+        ++navigationGeneration
+        createNewChat(JSONObject(), initial = false, editorDraft = text)
+    }
+    private fun createNewChat(body: JSONObject, initial: Boolean, editorDraft: String? = null, requireAdmission: SignInAdmission? = null,
+        requireCurrent: () -> Boolean = { true }, onOpened: ((String) -> Unit)? = null): Job {
+        val active = client ?: return viewModelScope.launch {
+            if (initial && initialDraftOwner() != null) _ui.update { it.copy(newChatError = initialCreateError) }
+            notice(if (draft().hasUnsentWords()) "Reconnect to open a chat. Your draft is kept." else INITIAL_CREATE_FAILED)
+        }
         val owner = active.scope
+        val plain = editorDraft == null && plainChatRequest(body)
         newChatJobs[owner.key]?.takeIf { !it.isCompleted }?.let { return it }
+        if (initial && unreachableCreateOwner == owner.key) unreachableCreateOwner = null
         val selected = sourceScope
         val origin = originGeneration
         val credentialVersion = app.auth.authorityEpoch.readVersion()
@@ -5478,12 +6790,12 @@ class BeaconViewModel(application: Application, private val saved: SavedStateHan
         val navigation = navigationGeneration
         val tab = _ui.value.tab
         val c = active
-        fun current() = client === active && active.scope == owner && originGeneration == origin && sessionGeneration == selection && navigationGeneration == navigation && sourceScope == selected && _ui.value.tab == tab
+        fun current() = client === active && active.scope == owner && originGeneration == origin && sessionGeneration == selection && navigationGeneration == navigation && sourceScope == selected && _ui.value.tab == tab && requireCurrent()
         // The first chat's create carries its attempt as Hermes' retry identity: a Retry after a lost answer reuses the pending attempt, so Hermes returns the chat the first
         // create made instead of making another. A finished or cleared attempt has no marker, so the next first chat starts a new one.
         val keptAttempt = initial && initialCreateAttempts[owner.key] != null
         var attempt = if (initial) (initialCreateAttempts[owner.key] ?: java.util.UUID.randomUUID().toString()).also { initialCreateAttempts[owner.key] = it } else null
-        val request = JSONObject(body.toString()).apply { put("profile", owner.profile); selected?.session?.let { put("prev_session_id", it) }; attempt?.let { put("request_id", it) } }
+        val request = JSONObject(body.toString()).apply { put("profile", owner.profile); if (!_chat.value.confirmedDeleted) selected?.session?.let { put("prev_session_id", it) }; attempt?.let { put("request_id", it) } }
         val job = viewModelScope.launch {
             val running = currentCoroutineContext()[Job]
             if (current()) _ui.update { it.copy(newChatOpening = true, newChatError = "") }
@@ -5494,7 +6806,7 @@ class BeaconViewModel(application: Application, private val saved: SavedStateHan
                 checkpointNow()
                 if (!current()) return@launch
                 // A plain New chat opens the empty chat this phone already made for the account and profile, so Hermes does not collect one empty session per tap.
-                val standing = initialShells[owner.key]?.takeIf { !initial && plainChatRequest(body) }
+                val standing = initialShells[owner.key]?.takeIf { !initial && plain }
                 if (standing != null) {
                     val reusable = standingShellIsFresh(c, owner, standing)
                     if (!current()) return@launch
@@ -5521,10 +6833,11 @@ class BeaconViewModel(application: Application, private val saved: SavedStateHan
                 }) { c.post("/api/session/new", request) }
                 val id = (response.optJSONObject("session") ?: response).getString("session_id")
                 require(id.isNotBlank()) { "The server did not return a conversation ID" }
+                if (!requireCurrent()) return@launch
                 val createdScope = owner.session(id)
                 if (request.optBoolean("thread")) request.string("title").takeIf(String::isNotBlank)?.let { pendingThreadTitles[createdScope.key] = it }
                 clientCreatedSessions.add(createdScope.key)
-                if (!plainChatRequest(body)) keptApartShells.add(createdScope.key)
+                if (!plain) keptApartShells.add(createdScope.key)
                 optionalLocalSave { app.cache.write(createdScope, "client-created-shell", clientShellMarker(createdScope.key), protected = true) }
                 // An empty new chat joins History with its first message (accepted() publishes it); a named thread is listed at once.
                 if (client === active && originGeneration == origin && request.optBoolean("thread")) { publishConfirmedSession(owner, id, response); reserveThread(id) }
@@ -5533,19 +6846,23 @@ class BeaconViewModel(application: Application, private val saved: SavedStateHan
                     if (initialCreateAttempts[owner.key] == attempt) initialCreateAttempts.remove(owner.key)
                     runCatching { app.cache.write(owner, "new-chat-shell", id, protected = true); app.cache.delete(owner, "new-chat-attempt") }
                         .onFailure { if (it is CancellationException) throw it; if (current()) notice("Conversation opened; local recovery checkpoint failed") }
-                } else if (plainChatRequest(body)) {
+                } else if (plain) {
                     // The next plain New chat opens this one while it is still empty (its first sent message ends that: promptDelivered).
                     initialShells[owner.key] = id
                     optionalLocalSave { app.cache.write(owner, "new-chat-shell", id, protected = true) }
                 }
                 if (!current()) return@launch
                 var authRetained = false
-                optionalLocalSave { authRetained = persistAuthIfCurrent(c.auth, credentialVersion, snapshot = true) }
+                optionalLocalSave {
+                    authRetained = persistedAuthIfCurrent(c.auth, credentialVersion, snapshot = true,
+                        selectProfileIf = null, requireAdmission = requireAdmission) != null
+                }
                 if (!current()) return@launch
                 if (!authRetained) { notice("Chat opened. Reconnect to continue; your draft is kept."); return@launch }
                 clearPendingVoiceKeyRequestsIfLeavingVoiceKeyPage("Chat", "")
                 _ui.update { it.copy(tab = "Chat", connected = true, newChatError = "") }; saved["tab"] = "Chat"
-                selectSession(id, preserveInitialDraft = initial, initialResponse = response, closeMenu = !initial)
+                selectSession(id, editorDraft = editorDraft, preserveInitialDraft = initial, initialResponse = response, closeMenu = !initial, requireAdmission = requireAdmission)
+                onOpened?.invoke(id)
             } catch (e: Throwable) {
                 // A create that never left the phone cannot have made a chat, so nothing needs the unconfirmed-attempt marker or its Retry.
                 // Hermes refusing the plugin for this profile is a definite "not sent" too, but not an unreachable Hermes: the card says so with its button.
@@ -5561,7 +6878,8 @@ class BeaconViewModel(application: Application, private val saved: SavedStateHan
                         .onFailure { if (current()) notice("Couldn't save on this phone.") }
                 }
                 if (neverSent && !off) unreachableCreateOwner = owner.key
-                if (current() && e !is CancellationException) { _ui.update { it.copy(newChatError = if (off && attempt != null) beaconOffLine(e) else if (neverSent) "" else initialCreateError, connected = it.connected && (!neverSent || off)) }; if (!(off && attempt != null)) fail(e) }
+                if (initial && e !is CancellationException) { initialChatGatewayDown = dev.hermes.android.data.gatewayUnavailable(e); if (initialChatGatewayDown && current()) recheckInitialChat(owner) }
+                if (current() && e !is CancellationException) { _ui.update { it.copy(newChatError = if (off && attempt != null) beaconOffLine(e) else initialCreateError, connected = it.connected && (!neverSent || off)) }; if (!(off && attempt != null)) fail(e) }
             } finally {
                 if (newChatJobs[owner.key] === running) {
                     newChatJobs.remove(owner.key)
@@ -5610,12 +6928,15 @@ class BeaconViewModel(application: Application, private val saved: SavedStateHan
         val origin = originGeneration; val selection = sessionGeneration; val navigation = navigationGeneration
         val c = active
         val scope = owner.session(id)
+        val recoveryAdmission = active.capturedSignInAdmission()
+        val recoveryLink = NativePairing.capture(owner)
+        val recoveryPermit = chatRecoveryPermit(active, owner, origin, recoveryAdmission, recoveryLink)
         fun current() = client === active && active.scope == owner && originGeneration == origin && sessionGeneration == selection && navigationGeneration == navigation && canComposeInitialChat()
         suspend fun clientCreatedShell() = clientCreatedSessions.contains(scope.key) || try {
             readClientShell(scope)
         } catch (lookupError: Exception) {
             if (lookupError is CancellationException) throw lookupError
-            if (current()) notice("Your draft is kept.")
+            if (current() && draft().hasUnsentWords()) notice("Your draft is kept.")
             true
         }
         suspend fun readInitialSession() = try {
@@ -5647,12 +6968,16 @@ class BeaconViewModel(application: Application, private val saved: SavedStateHan
                     // The recovery forgets the remembered shell itself, so what it re-checks is that nobody replaced it (still this one, or already forgotten), never that it is still held:
                     // a check that needs the shell removes itself and ends the recovery after clearing the markers and before making the new chat.
                     fun recoveryCurrent() = shellRecoveryCurrent(current() && client === active && originGeneration == origin, initialShells[owner.key], id)
+                    if (ownsMissingShell() && current() && missingAfterStorageRefusal(active, scope, e)) {
+                        recoverMissingInitialShell(owner, id, recoveryAdmission, recoveryLink, recoveryPermit, ::recoveryCurrent)
+                        return@launch
+                    }
                     if (missingNativeConversation(e) && ownsMissingShell()) {
                         val clientCreated = clientCreatedShell()
                         val confirmedNativeMissing = nativeSessionNotFound(e)
                         // Hermes can keep a minted shell out of REST history until its first native resume.
                         if (confirmedNativeMissing) {
-                            recoverMissingInitialShell(owner, id) { recoveryCurrent() }
+                            recoverMissingInitialShell(owner, id, recoveryAdmission, recoveryLink, recoveryPermit, ::recoveryCurrent)
                             return@launch
                         }
                         if (clientCreated) {
@@ -5665,11 +6990,12 @@ class BeaconViewModel(application: Application, private val saved: SavedStateHan
                             return@launch
                         }
                         // A shell this phone did not create has no first-prompt ownership to protect: REST 404 is authoritative (F11).
-                        recoverMissingInitialShell(owner, id) { recoveryCurrent() }
+                        recoverMissingInitialShell(owner, id, recoveryAdmission, recoveryLink, recoveryPermit, ::recoveryCurrent)
                         return@launch
                     }
                     if (beaconOffForProfile(e)) { if (current()) _ui.update { it.copy(newChatError = beaconOffLine(e)) }; return@launch }
-                    val attempt = java.util.UUID.randomUUID().toString()
+                    if (!current()) return@launch
+                    val attempt = initialCreateAttempts[owner.key] ?: java.util.UUID.randomUUID().toString()
                     initialCreateAttempts[owner.key] = attempt
                     runCatching {
                         app.cache.write(owner, "new-chat-attempt", attempt, protected = true)
@@ -5685,6 +7011,11 @@ class BeaconViewModel(application: Application, private val saved: SavedStateHan
     }
     fun openConversation(row: JSONObject) {
         val id = sessionRowId(row)
+        if (row.optBoolean("_local_deleted")) {
+            if (row.string("_scope_key") == (client?.scope ?: cachedOwnerScope)?.key)
+                selectSession(id, localOnly = true)
+            return
+        }
         val currentProfile = (client?.scope ?: cachedOwnerScope)?.profile.orEmpty()
         val targetProfile = row.string("profile", currentProfile)
         if (targetProfile.isNotBlank() && targetProfile != currentProfile) {
@@ -5752,9 +7083,10 @@ class BeaconViewModel(application: Application, private val saved: SavedStateHan
         val record = JSONObject(transfer)
         require(record.getString("from") != id)
         val transferId = record.getString("transfer_id")
-        val stored = app.cache.read(scope, "draft")
-        if (stored == null || JSONObject(stored).string("beacon_transfer_id") != transferId) {
-            val kept = drafts[scope.key] ?: stored?.let(Draft::decode) ?: Draft()
+        val visible = drafts[scope.key]
+        val transferred = app.cache.changeBox(scope, beaconTransferId = transferId) { stored ->
+            val input = visible ?: stored ?: Draft()
+            val kept = input.copy(queued = stored?.queued.orEmpty())
             val incoming = Draft.decode(transfer)
             var merged = kept
             if (incoming.text.isNotEmpty() || incoming.attachments.isNotEmpty()) {
@@ -5763,12 +7095,10 @@ class BeaconViewModel(application: Application, private val saved: SavedStateHan
                 else kept.copy(queued = kept.queued + QueuedMessage(incoming.text, incoming.attachments, id = transferId, state = "settled", outcome = CHAT_GONE_OUTCOME))
             }
             merged = merged.copy(queued = (merged.queued + incoming.queued).distinctBy { it.id })
-            if (!current()) return@withLock
-            val encoded = merged.encode()
-            // The stamp and the draft share a write, so a restart before the handoff is cleared cannot merge it twice.
-            app.cache.write(scope, "draft", JSONObject(encoded).put("beacon_transfer_id", transferId).toString(),
-                protected = merged.text.isNotEmpty() || merged.attachments.isNotEmpty() || merged.queued.isNotEmpty())
-            drafts[scope.key] = merged; savedDraft(scope, encoded)
+            merged.takeIf { current() }
+        }
+        if (transferred != null) {
+            drafts[scope.key] = transferred; savedDraft(scope, transferred)
         }
         if (!current()) return@withLock
         app.cache.write(owner, BEACON_SESSION_CACHE_KIND, id, protected = true)
@@ -5825,39 +7155,114 @@ class BeaconViewModel(application: Application, private val saved: SavedStateHan
         val owner = client?.scope ?: cachedOwnerScope
         return canonicalConversationReady(owner, sourceScope, _chat.value.sessionId, true, owner?.let(::readBeaconSessionHandle), _ui.value.beaconOpening && !whileOpening, _ui.value.beaconError.isNotBlank(), preferences.value.assistantProfile)
     }
-    private fun admitConversation(): Boolean {
+    private fun conversationRefusal(): String? {
+        val ui = _ui.value
         val owner = client?.scope ?: cachedOwnerScope
-        val ready = canonicalConversationReady(owner, sourceScope, _chat.value.sessionId, _ui.value.tab == "Beacon", owner?.let(::readBeaconSessionHandle), _ui.value.beaconOpening, _ui.value.beaconError.isNotBlank(), preferences.value.assistantProfile)
-        if (!ready) notice(if (_ui.value.tab == "Beacon") "Open ${dev.hermes.android.data.currentAssistantName} first. Your draft is kept." else "Open a chat first.")
-        return ready
+        return when {
+            canonicalConversationReady(owner, sourceScope, _chat.value.sessionId, ui.tab == "Beacon", owner?.let(::readBeaconSessionHandle),
+                ui.beaconOpening, ui.beaconError.isNotBlank(), preferences.value.assistantProfile) -> null
+            ui.tab == "Beacon" -> "Open ${dev.hermes.android.data.currentAssistantName} first. Your draft is kept."
+            ui.tab == "Chat" && ui.authenticated && _chat.value.sessionId.isBlank() -> ui.newChatError.ifBlank { "Wait for this chat to load." }
+            else -> "Open a chat first."
+        }
+    }
+    private fun admitConversation(): Boolean {
+        val refusal = conversationRefusal() ?: return true
+        notice(refusal)
+        return false
     }
     /** Returns once the chat just selected has finished loading (its saved draft restored); the share hand-off adds to it only then. */
     internal suspend fun awaitSelection() { selectionJob?.join() }
-    fun selectSession(id: String, editorDraft: String? = null, preserveInitialDraft: Boolean = false, initialResponse: JSONObject? = null, closeMenu: Boolean = true, onCachedReady: (() -> Unit)? = null, titleHint: String = "", dropQuestion: Boolean = false, reopen: Boolean = false) {
+    internal fun selectSession(id: String, editorDraft: String? = null, preserveInitialDraft: Boolean = false, initialResponse: JSONObject? = null, closeMenu: Boolean = true, onCachedReady: (() -> Unit)? = null, titleHint: String = "", dropQuestion: Boolean = false, reopen: Boolean = false, focusPromptKind: String = "", focusPromptId: String? = null, fromSignIn: Boolean = false, requireAdmission: SignInAdmission? = null, localOnly: Boolean = false) {
+        val active = client
+        val ownerScope = active?.scope ?: cachedOwnerScope ?: return
+        fun admitted() = requireAdmission == null || app.auth.signInCurrent(ownerScope.origin, requireAdmission)
+        if (!admitted()) return
+        _promptFocus.value = null
         selectionJob?.cancel()
+        val leaving = sourceScope
+        if (leaving != null && leaving.session != id && (queueDrains[leaving.key]?.isActive == true || leaving.key in openQueueReceiptReads))
+            pausedClosedOutboxes += leaving.key
+        // steer-129 part 6: another chat opened while away (a notice): the socket kept for the chat left closes now, as without the grace, so the
+        // return opens the new chat's socket at once instead of after its look.
+        if (backgroundKeep != null && leaving?.session != id) endBackgroundKeep()
         val navigation = ++navigationGeneration
         val generation = ++sessionGeneration
-        val active = client
         val origin = originGeneration
-        val ownerScope = active?.scope ?: cachedOwnerScope ?: return
+        val recoveryAdmission = active?.capturedSignInAdmission() ?: cachedOwnerAdmission
+        val recoveryLink = NativePairing.capture(ownerScope)
+        val recoveryPermit = active?.let { chatRecoveryPermit(it, ownerScope, origin, recoveryAdmission, recoveryLink) }
+        val previouslyDeleted = _chat.value.confirmedDeleted && leaving == ownerScope.session(id)
         val c = active?.detached()
+        // REVIEW-DELTA8-129 S5 (Root msg_8dca6cfb5ef2): the open sign-in itself starts while setup shows (S3: no new chat at sign-in).
+        val signInOpen = fromSignIn && _ui.value.setupWizard
         selectionJob = viewModelScope.launch {
             try { checkpointVisible() } catch (e: Throwable) { fail(e); return@launch }
-            if (generation != sessionGeneration || client !== active || (client?.scope ?: cachedOwnerScope) != ownerScope || preserveInitialDraft && navigationGeneration != navigation) return@launch
+            if (!admitted() || generation != sessionGeneration || client !== active || (client?.scope ?: cachedOwnerScope) != ownerScope || preserveInitialDraft && navigationGeneration != navigation) return@launch
             sessionWatch?.cancel()
             val scope = ownerScope.session(id)
-            fun current() = generation == sessionGeneration && origin == originGeneration && navigation == navigationGeneration && sourceScope == scope && client === active
-            val previousEffort = _chat.value.takeIf { it.sessionId == id }?.sessionReasoningEffort.orEmpty()
+            fun current() = generation == sessionGeneration && origin == originGeneration && navigation == navigationGeneration && sourceScope == scope && client === active && admitted()
+            val previousEffort = _chat.value.takeIf { it.sessionId == id }?.sessionReasoningEffort ?: savedChatEffort(ownerScope, id)
+            if (!admitted()) return@launch
             clientCreatedSessions.removeAll { it != scope.key }; keptApartShells.removeAll { it != scope.key }
             var clientCreated = initialShells[ownerScope.key] == id || clientCreatedSessions.contains(scope.key)
             var nativeResumeAttempted = false
             var draftRestored = false
+            if (preserveInitialDraft) {
+                fun openingCurrent() = generation == sessionGeneration && origin == originGeneration && navigation == navigationGeneration &&
+                    client === active && (client?.scope ?: cachedOwnerScope) == ownerScope && sourceScope == leaving
+                try { prepareFirstChatFiles(scope, recoveryPermit, ::openingCurrent) }
+                catch (e: CancellationException) { throw e }
+                catch (e: Exception) { if (openingCurrent()) fail(e); return@launch }
+                if (!openingCurrent()) return@launch
+            }
             val initialDraft = if (preserveInitialDraft) draft() else null
             initialDraft?.let { drafts[scope.key] = it }
             val openPicker = _catalog.value.takeIf { reopen && sourceScope == scope && _chat.value.sessionId == id && it.isNotBlank() }
-            sourceScope = scope; clearDetails()
-            // P2-3: the chat just left may still hold waiting messages; they go from the background now.
-            drainOfflineOutbox(openQueue = false)
+            // REVIEW-DELTA13 item 7: the bootstrap reselecting the same chat keeps a file picked before Hermes was back; another chat cancels it.
+            val sameChat = sourceScope == scope
+            sourceScope = scope; clearDetails { sameChat && it in uploadsWithoutClient }
+            if (_ui.value.tab == "Chat") {
+                fun localCurrent() = current() && !recoveryLink.unlinked && recoveryLink.isCurrent() &&
+                    app.auth.signInCurrent(ownerScope.origin, recoveryAdmission)
+                val local = try {
+                    app.cache.edit {
+                        val entry = decodeDeletedHistory(read(ownerScope, DELETED_HISTORY_KIND)).firstOrNull {
+                            it.id == id && it.deviceId == recoveryLink.deviceId
+                        } ?: return@edit null
+                        val box = read(scope, "draft")?.let(Draft::decodeStored) ?: return@edit null
+                        if (!localCurrent() || box.queued.none(QueuedMessage::inBox)) return@edit null
+                        write(ownerScope, "selected-session", id, protected = true)
+                        if (!localCurrent()) throw CancellationException()
+                        entry to box
+                    }
+                } catch (e: CancellationException) { throw e }
+                catch (e: Exception) { if (current()) fail(e); return@launch }
+                if (local != null) {
+                    val permit: SignInPermit = { action ->
+                        var applied = false
+                        app.auth.withCurrentSignIn(ownerScope.origin, recoveryAdmission) { applied = recoveryLink.ifCurrent(action) }
+                        applied
+                    }
+                    if (!localCurrent()) return@launch
+                    permit {
+                        saved["session:${ownerScope.key}"] = id
+                        _chat.value = ChatState(sessionId = id)
+                        restoreDraft(local.second)
+                        drafts[scope.key] = local.second; savedDraft(scope, local.second)
+                        _ui.update { it.copy(showSessions = if (closeMenu) false else it.showSessions, newChatError = "") }
+                        clearConfirmedDeletedProjection(permit, ::localCurrent, local.first.title)
+                    }
+                    onCachedReady?.invoke()
+                    return@launch
+                }
+                if (!current()) return@launch
+                if (localOnly || previouslyDeleted) {
+                    sourceScope = leaving
+                    return@launch
+                }
+            }
+            pausedClosedOutboxes -= scope.key
             _data.update { it + screens.composer(scope) }
             // An authenticated disk restore can already have a picker open when bootstrap reselects this same chat.
             if (openPicker != null) openCatalog(openPicker)
@@ -5870,27 +7275,36 @@ class BeaconViewModel(application: Application, private val saved: SavedStateHan
             // output and composer until the refreshed projection replaces them: a working reply must not
             // blink out behind a loading skeleton or a typed draft vanish because the same chat is reloaded.
             val sameSession = _chat.value.sessionId == id
-            _chat.value = chatOnSelection(_chat.value, id, titleHint, previousEffort)
+            // A chat left unsettled forgets an older look too, so its next open never draws rows from before.
+            leaving?.takeIf { !sameSession && it.session == _chat.value.sessionId }?.let { left -> if (chatKeepsLook(_chat.value, pending[left.key] != null)) shownChats[left.key] = _chat.value else shownChats.remove(left.key) }
+            val listedTitle = titleHint.ifBlank { _ui.value.sessions.firstOrNull { it.string("session_id") == id }?.string("title").orEmpty() }
+            _chat.value = chatOnSelection(_chat.value, id, listedTitle, previousEffort, shownChats[scope.key])
+            showPickerSaves()
             if (!preserveInitialDraft && !sameSession) { _composer.value = TextFieldValue(); _attachments.value = emptyList() }
             else initialDraft?.let { restoreDraft(it, preserveActiveInput = true) }
+            outboxWaiters[scope.key]?.close()
+            drainOfflineOutbox(openQueue = false)
             // A transcript this process saved a moment ago draws in this frame, not after the disk reads below.
-            if (initialResponse != null) renderSession(initialResponse, scope)
-            else if (!sameSession) app.cache.recentSession(scope)?.let { raw -> withContext(Dispatchers.Default) { runCatching { JSONObject(raw) }.getOrNull() } }?.let { renderSession(it, scope) }
+            if (initialResponse != null) renderSession(initialResponse, scope, requireAdmission = requireAdmission)
+            else if (!sameSession) app.cache.recentSession(scope)?.let { raw -> withContext(Dispatchers.Default) { runCatching { JSONObject(raw) }.getOrNull() } }
+                ?.let { renderSession(it, scope, requireAdmission = requireAdmission) }
             try {
                 // Always read the marker: a known shell may still be one kept apart, and the write below must not turn it into a plain one.
                 val marked = readClientShell(scope)
                 clientCreated = clientCreated || marked ||
                     (readBeaconSessionHandle(ownerScope) == id && app.cache.read(scope, "session") == null)
+                if (!admitted()) return@launch
                 if (clientCreated) {
                     clientCreatedSessions.add(scope.key)
                     optionalLocalSave { app.cache.write(scope, "client-created-shell", clientShellMarker(scope.key), protected = true) }
                 }
                 if (preserveInitialDraft) checkpointNow()
                 if (!beaconChat) app.cache.write(ownerScope, "selected-session", id, protected = true)
-                if (!restoreCachedConversation(scope, generation, preserveActiveInput = preserveInitialDraft)) return@launch
+                val keepOpenInput = reopen && sameChat && sameSession
+                if (!restoreCachedConversation(scope, generation, preserveActiveInput = preserveInitialDraft || keepOpenInput, requireAdmission = requireAdmission)) return@launch
                 draftRestored = true
                 if (_chat.value.raw.length() > 0) onCachedReady?.invoke()
-                if (preserveInitialDraft && sourceScope == scope && generation == sessionGeneration && client === active) {
+                if (preserveInitialDraft && admitted() && sourceScope == scope && generation == sessionGeneration && client === active) {
                     app.cache.delete(ownerScope, "initial-draft")
                     if (sourceScope == scope && generation == sessionGeneration && client === active) drafts.remove(ownerScope.key).also { persistedDrafts.remove(ownerScope.key) }
                 }
@@ -5906,8 +7320,9 @@ class BeaconViewModel(application: Application, private val saved: SavedStateHan
                     val resumed = try { requireNotNull(active).nativeSession(id, lazy = true) }
                     catch (resumeError: Throwable) {
                         if (resumeError is CancellationException) throw resumeError
-                        if (nativeSessionNotFound(resumeError) && clientCreated && !(beaconChat && _ui.value.tab == "Beacon")) {
-                            recoverMissingInitialShell(ownerScope, id) { current() }
+                        if (clientCreated && !(beaconChat && _ui.value.tab == "Beacon") && current() &&
+                            (nativeSessionNotFound(resumeError) || missingAfterStorageRefusal(c, scope, resumeError))) {
+                            recoverMissingInitialShell(ownerScope, id, recoveryAdmission, recoveryLink, checkNotNull(recoveryPermit), ::current)
                             return@launch
                         }
                         throw resumeError
@@ -5934,7 +7349,8 @@ class BeaconViewModel(application: Application, private val saved: SavedStateHan
                     }
                 }
                 if (!current()) return@launch
-                renderSession(response, scope)
+                renderSession(response, scope, requireAdmission = requireAdmission)
+                if (!admitted()) return@launch
                 app.cache.writeSession(scope, encodeProjection(response))
                 client?.let { refreshChatAlerts(scope, it) }
                 val session = response.optJSONObject("session") ?: response
@@ -5943,7 +7359,24 @@ class BeaconViewModel(application: Application, private val saved: SavedStateHan
                     clientCreatedSessions.remove(scope.key)
                     optionalLocalSave { app.cache.delete(scope, "client-created-shell") }
                 }
-                if (asksPromptsAfterRead(dropQuestion, _chat.value.streamId, followsHere(scope))) pollPrompts(c, scope)
+                val readPrompts = focusPromptKind.isNotEmpty() || asksPromptsAfterRead(dropQuestion, _chat.value.streamId, followsHere(scope))
+                // steer-129 part 5 (Root msg_06a2dcdc77f7): with no prompt asked for by name, the prompts are read after the look below, on the chat's
+                // own socket the look bound (no socket or resume of their own). A notice's prompt keeps this order and client.
+                val promptsAfterLook = readPrompts && focusPromptKind.isEmpty()
+                val checked = readPrompts && !promptsAfterLook && pollPrompts(c, scope, focusPromptKind.takeIf { focusPromptId != null })
+                if (focusPromptId != null && !checked && current()) notice("Can't reach Hermes. Check your connection, then try again.")
+                if (focusPromptKind.isNotEmpty() && checked && current()) {
+                    val reviewed = _chat.value.reviewPrompt(focusPromptKind, focusPromptId, clockNow())
+                    if (reviewed == null) notice(PROMPT_ENDED_NOTICE) else _chat.value = reviewed
+                    val prompt = if (focusPromptKind == "approval") reviewed?.approval else reviewed?.clarification
+                    val key = prompt?.string("${focusPromptKind}_id", prompt.string("id")).orEmpty()
+                    if (key.isNotBlank()) {
+                        // The notice deliberately opens the prompt. Stop restoring the older reading position.
+                        anchor(0, 0, "")
+                        _promptFocus.value = Triple(scope, focusPromptKind, key)
+                    }
+                }
+                settleSavedStop(scope)
                 if (pending.containsKey(scope.key)) {
                     // Follow-up 5: a send this chat can ask about again is checked quietly; the ask below settles it.
                     val asking = pending[scope.key]?.let { askableAgain(it) && askedAgain[it.id] != reachEpoch && (_chat.value.uncertain == it.id || askedAgain.containsKey(it.id)) } == true &&
@@ -5952,20 +7385,39 @@ class BeaconViewModel(application: Application, private val saved: SavedStateHan
                     try { reconcile(scope, receiptClient, quiet = asking) } finally { if (streamClients.values.none { it === receiptClient }) receiptClient.closeNative() }
                     askAgainUnconfirmed()
                 }
+                // steer-129 part 4 (delta3 MUST 5): the chat opened, so a steer that may have arrived is asked about again.
+                recheckUnconfirmedSteers()
                 val active = (response.optJSONObject("session") ?: response).string("active_stream_id")
                 // R2C: a turn the chat still shows that nothing follows (painted from its saved record on a cold start, or kept while reselected) is asked about at once.
                 val shownTurn = _chat.value.streamId
+                if (active.isBlank()) startTurnLook(scope) else endTurnLook(scope)
+                // steer-129 part 5: the look runs on the chat's own socket when nothing waits on it (else on a socket of its own, as before), so the
+                // end it settles and the queued message's send reuse that socket and its binding: no new socket, one resume.
+                fun lookClient() = client?.takeIf { it.nativeQuiet() } ?: c.detached()
                 if (active.isNotBlank() && !followsHere(scope)) attachStream(c.detached(), scope, active)
-                else if (active.isBlank() && shownTurn.isNotBlank() && !followsHere(scope)) { if (!followRunningTurn(c.detached(), scope, shownTurn, ScopeSettlement(scope, client ?: return@launch, origin, generation))) return@launch }
-                else if (active.isBlank() && !reattachMarkedRun(c.detached(), scope, ScopeSettlement(scope, client ?: return@launch, origin, generation))) return@launch
+                else if (active.isBlank() && shownTurn.isNotBlank() && !followsHere(scope)) {
+                    if (!followRunningTurn(lookClient(), scope, shownTurn, ScopeSettlement(scope, client ?: return@launch, origin, generation), oneRead = true)) { endTurnLook(scope); return@launch }
+                }
+                else if (active.isBlank() && !reattachMarkedRun(lookClient(), scope, ScopeSettlement(scope, client ?: return@launch, origin, generation), oneRead = true)) { endTurnLook(scope); return@launch }
+                // On the chat's own socket (bound to this chat by the look, or binding it now, as a send would). Busy, or viewing another chat, it is
+                // left alone and the read takes a socket of its own, as before.
+                // Refresh question is the owner asking again: a malformed card on screen must be replaced by Hermes' own answer, not block the poll.
+                if (promptsAfterLook && current() && (dropQuestion || _chat.value.approval == null && _chat.value.clarification == null))
+                    client?.takeIf { it.nativeQuiet() && !it.nativeBoundElsewhere(scope.session) }?.let { pollPrompts(it, scope, onSource = true) } ?: pollPrompts(c, scope)
                 watchSession(c.detached(), scope)
                 // Browsing never resumes an agent: a reply Hermes lost in a restart is looked at only on evidence (the phone's run marker or receipt,
                 // the stream, Hermes' reconnect projection) or on the person's Send or Stop. Each open starts those looks afresh.
                 lostTurnLooked.remove(scope.key)
                 if (_chat.value.streamId.isBlank()) showLostOnOpen(c, scope, ScopeSettlement(scope, client ?: return@launch, origin, generation))
-                if (_chat.value.streamId.isBlank()) client?.let { drainQueued(scope, it, generation, origin) }
+                if (_chat.value.streamId.isBlank()) client?.let {
+                    // Nothing settles a turn now: the line stays only while the drain below looks at Hermes for a row that can go.
+                    // steer-129 part 5: a stream that settles the ended turn may follow the chat before it names its stream; the line is that stream's then.
+                    if (phoneQueueHead()?.state != "queued") { if (!followsHere(scope)) endTurnLook(scope) } else if (_turnLook.value?.first != scope.key) startTurnLook(scope)
+                    drainQueued(scope, it, generation, origin)
+                }
             } catch (e: Throwable) {
                 if (e is CancellationException) throw e
+                endTurnLook(scope)
                 if (current()) {
                     // Hermes refused Beacon for this profile and the client could not turn it on (its ticket is refused). The first chat the phone made for the profile is the profile's
                     // own card with the line. Any other chat stays that chat: its draft and attachments stay with it, it says so in one line with its button, and the button opens it
@@ -5991,18 +7443,159 @@ class BeaconViewModel(application: Application, private val saved: SavedStateHan
                         return@launch
                     }
                     if (!current()) return@launch
-                    _chat.update { it.copy(projectionReady = true, status = if (pendingFirstTurn) "" else when { missingNativeConversation(e) -> "Chat unavailable · draft kept"; e is ApiFailure && e.status in setOf(401, 403) -> ACCESS_DENIED_RETAINED; cached -> "Saved copy · couldn't refresh"; else -> "Couldn't load this chat · retry" }) }
+                    val missing = missingNativeConversation(e)
+                    val keepsDraft = draft().hasUnsentWords()
                     // A confirmed Beacon deletion returned above. An inconclusive open must keep its selection.
-                    val gone = !pendingFirstTurn && !(beaconChat && _ui.value.tab == "Beacon") && missingNativeConversation(e)
-                    // TRACE-COLD-121 fix 2: a chat Hermes no longer has stops being the saved selection, unless it holds the owner's unsent words or a send not
-                    // yet settled: then it stays (on screen with its line) so they are never lost.
-                    // Fix 3a (Root): the start-up reopen nobody asked for raises no app-wide error for a gone chat; its own line says so. An open the owner
-                    // asked for keeps the rule (NativeOperationPolicy). Shown before the selection is forgotten below, while this open is still current().
-                    if (!pendingFirstTurn && !(gone && reopen)) fail(e)
-                    if (gone && draft().let { it.text.isBlank() && it.attachments.isEmpty() && it.queued.isEmpty() } && pending[scope.key] == null && forgetSelection(ownerScope, id)) forgottenGone = scope
+                    val gone = !pendingFirstTurn && !(beaconChat && _ui.value.tab == "Beacon") && missing
+                    if (gone && keepsDraft && e is HistorySessionNotFound && active != null && ordinaryHistoryChat(scope)) {
+                        val check = readWaitingHistory(active, ScopeSettlement(scope, active, origin, generation), e, recoveryAdmission)
+                        val settled = check.result.await()
+                        if (!current() || !check.current()) return@launch
+                        if (settled.exceptionOrNull() is HistorySettlementFailure) showHistorySettlementFailure(check)
+                        return@launch
+                    }
+                    // S5 exits a confirmed missing chat with nothing unsent. Sign-in's own open (S3) keeps its selected chat until the next start.
+                    val quietlyGone = gone && !keepsDraft && pending[scope.key] == null && !signInOpen
+                    if (gone && (exactHistoryNotFound(e) || nativeSessionNotFound(e)) &&
+                        (recoveryPermit == null || !clearConfirmedDeletedProjection(recoveryPermit, ::current))) return@launch
+                    if (!pendingFirstTurn && !(gone && (reopen || quietlyGone))) fail(e)
+                    if (quietlyGone) {
+                        leaveMissingChat(scope) { current() }
+                    } else {
+                        _chat.update { it.copy(projectionReady = true, status = if (pendingFirstTurn) "" else when {
+                            missing -> unavailableChatLine(keepsDraft)
+                            e is ApiFailure && e.status in setOf(401, 403) -> ACCESS_DENIED_RETAINED
+                            cached -> "Saved copy · couldn't refresh"
+                            else -> "Couldn't load this chat · retry"
+                        }) }
+                    }
                 }
             }
         }
+    }
+    private fun Draft.hasUnsentWords(): Boolean = text.isNotBlank() || attachments.isNotEmpty() || queued.any { row ->
+        when (row.state) {
+            "sent" -> row.outcome == PAIRED_BY_WORDS
+            "settled" -> row.outcome == UNCONFIRMED_OUTCOME || row.rowId.isBlank() && row.outcome !in STARTED_OUTCOMES
+            else -> true
+        }
+    }
+    private fun unavailableChatLine(keepsDraft: Boolean): String = if (keepsDraft) "Chat unavailable · draft kept" else "Chat unavailable"
+
+    private class HistorySettlementFailure(cause: Exception) : Exception(cause)
+
+    private class WaitingHistoryCheck(
+        val request: ScopeSettlement,
+        val current: () -> Boolean,
+        val permit: SignInPermit,
+        val result: Deferred<Result<JSONObject>>,
+    )
+    private var waitingHistoryCheck: WaitingHistoryCheck? = null
+
+    private fun ordinaryHistoryChat(scope: Scope): Boolean =
+        _ui.value.tab == "Chat" && !_ui.value.setupWizard && scope.key !in clientCreatedSessions &&
+            initialShells[scope.copy(session = "").key] != scope.session
+
+    private fun waitingHistoryRow(row: QueuedMessage): Boolean = row.waitsBehindTurn() || row.waitingForConnection()
+
+    private fun showHistorySettlementFailure(check: WaitingHistoryCheck) {
+        check.permit {
+            if (check.current()) _chat.update {
+                it.copy(projectionReady = true, status = "Couldn't load this chat · retry", historySettlementFailed = true)
+            }
+        }
+    }
+
+    internal fun retryHistorySettlement() {
+        val check = waitingHistoryCheck ?: return
+        if (_chat.value.historySettlementFailed && check.current())
+            check.permit { selectSession(check.request.scope.session, reopen = true) }
+    }
+
+    /** Share the exact History read, including a confirmed deletion, for the current selection. */
+    private fun readWaitingHistory(active: BeaconClient, request: ScopeSettlement, missing: HistorySessionNotFound? = null,
+        admission: SignInAdmission? = active.capturedSignInAdmission()): WaitingHistoryCheck {
+        waitingHistoryCheck?.takeIf { it.request == request && it.current() }?.let { return it }
+        val scope = request.scope
+        val link = missing?.link ?: NativePairing.capture(active.scope)
+        val permit = chatRecoveryPermit(active, active.scope, request.originGeneration, admission, link)
+        // The predicate runs during the Room transaction, where it cannot take AuthStore's monitor.
+        fun current() = request.current() && _ui.value.tab == "Chat" && active.scope.session(scope.session) == scope &&
+            active.capturedSignInAdmission() === admission && app.auth.signInCurrent(scope.origin, admission) && link.isCurrent()
+        var exactMissing = false
+        val job = viewModelScope.async(start = CoroutineStart.LAZY) {
+            val result = if (missing != null) Result.failure(missing) else try {
+                Result.success(active.nativeGet("/api/sessions/${scope.session}", mapOf("profile" to scope.profile)))
+            } catch (e: CancellationException) { throw e } catch (e: Exception) { Result.failure(e) }
+            exactMissing = current() && result.exceptionOrNull()?.let(::exactHistoryNotFound) == true
+            if (exactMissing && draft().hasUnsentWords()) {
+                try {
+                    val title = _chat.value.title
+                    draftWriteLock.withLock {
+                        val saved = app.cache.confirmDeletedHistory(scope, title, link, ::current) ?: return@withLock
+                        permit {
+                            if (!current()) return@permit
+                            ++sessionIndexRevision
+                            confirmedSessions.remove(scope.key)
+                            _ui.update { state -> state.copy(sessions = state.sessions.filterNot {
+                                sessionRowId(it) == scope.session && it.string("profile", scope.profile) == scope.profile
+                            }) }
+                            _chat.update { it.copy(queued = saved.queued) }
+                            drafts[scope.key] = draft()
+                            savedDraft(scope, saved)
+                            clearConfirmedDeletedProjection(permit, ::current, title)
+                        }
+                    }
+                    if (current()) refreshLocalDeletedHistory()
+                } catch (e: CancellationException) { throw e }
+                catch (e: Exception) { return@async Result.failure(HistorySettlementFailure(e)) }
+            }
+            result
+        }
+        return WaitingHistoryCheck(request, ::current, permit, job).also { check ->
+            waitingHistoryCheck = check
+            job.invokeOnCompletion { if (!exactMissing && waitingHistoryCheck === check) waitingHistoryCheck = null }
+            job.start()
+        }
+    }
+
+    // A refused receipt and a real storage failure use the same native error. Only an exact,
+    // profile-scoped "Session not found" from History proves that the chat can be replaced.
+    private suspend fun missingAfterStorageRefusal(c: BeaconClient, scope: Scope, error: Throwable): Boolean {
+        if (c.scope.session(scope.session) != scope || !storageRefusedChat(error)) return false
+        return try {
+            c.nativeGet("/api/sessions/${scope.session}", mapOf("profile" to scope.profile))
+            false
+        } catch (e: CancellationException) { throw e }
+        catch (e: ApiFailure) { exactHistoryNotFound(e) }
+        catch (_: Exception) { false }
+    }
+    private suspend fun leaveMissingChat(scope: Scope, showListWithDraft: Boolean = false, current: () -> Boolean) {
+        val owner = scope.copy(session = "")
+        forgetSelection(owner, scope.session)
+        if (showListWithDraft && current()) forgetMissingInitialShell(owner, scope.session)
+        shownChats.remove(scope.key)
+        optionalLocalSave { app.cache.delete(scope, "session") }
+        if (!current()) return
+        _ui.update { state -> state.copy(sessions = state.sessions.filterNot {
+            sessionRowId(it) == scope.session && it.string("profile", scope.profile) == scope.profile
+        }) }
+        // Someone can type or queue a draft while the cache is being cleared.
+        val keepsDraft = draft().hasUnsentWords()
+        if (keepsDraft || pending[scope.key] != null) {
+            _chat.update { it.copy(projectionReady = true, status = unavailableChatLine(keepsDraft)) }
+            if (showListWithDraft) _ui.update { it.copy(showSessions = true) }
+            else {
+                saved["session:${owner.key}"] = scope.session
+                optionalLocalSave { app.cache.write(owner, "selected-session", scope.session, protected = true) }
+            }
+            return
+        }
+        sourceScope = null; _chat.value = ChatState(); _ui.update { it.copy(showSessions = true) }
+        // The new composer opens behind the list once the job that confirmed the deletion has finished.
+        currentCoroutineContext()[Job]?.invokeOnCompletion { viewModelScope.launch {
+            if (sourceScope == null && _chat.value.sessionId.isBlank()) { if (_ui.value.initialChatReady) openInitialChat() else prepareInitialChatIfNone() }
+        } }
     }
     /** The chat [id] cannot be opened now: its draft, attachments and editor are saved under it and stay in the composer, and the page shows [status] until the chat opens again. */
     private fun retainDraftAndLeave(scope: Scope, id: String, generation: Int, status: String) {
@@ -6014,7 +7607,7 @@ class BeaconViewModel(application: Application, private val saved: SavedStateHan
             runCatching {
                 draftWriteLock.withLock {
                     val current = drafts[scope.key] ?: retainedDraft
-                    val encoded = current.encode(); app.cache.write(scope, "draft", encoded, current.text.isNotBlank() || current.attachments.isNotEmpty() || current.queued.isNotEmpty()); savedDraft(scope, encoded)
+                    checkpointDraft(scope, current)
                 }
                 retainEditor(retainedEditor)
             }.onFailure { if (generation == sessionGeneration) notice(if (draftStoreFull(it)) DRAFT_STORE_FULL_ERROR else "Couldn't save the latest change. Your draft stays on this phone.") }
@@ -6041,7 +7634,7 @@ class BeaconViewModel(application: Application, private val saved: SavedStateHan
         if (generation != originGeneration || sourceScope != scope || followsHere(scope)) return false
         var painted = false
         saved?.takeIf { cachedChatAddsRows(it, _chat.value) }?.let { cachedSession ->
-            renderSession(cachedSession.apply { remove("runtime_session_id") }, scope)
+            renderSession(cachedSession.apply { remove("runtime_session_id") }, scope, markProjectionReady = false)
             painted = true
         }
         val stream = record?.string("stream_id")?.takeIf { it.matches(streamIdPattern) }
@@ -6052,37 +7645,15 @@ class BeaconViewModel(application: Application, private val saved: SavedStateHan
         }
         return painted
     }
-    private suspend fun restoreCachedConversation(scope: Scope, generation: Int, preserveActiveInput: Boolean = false, paintTurn: Boolean = false): Boolean {
-        fun current() = generation == sessionGeneration && sourceScope == scope && (client?.scope ?: cachedOwnerScope) == scope.copy(session = "")
-        val cached = app.cache.readMany(scope, listOf("draft", "side-question", "session", "pending", "alerts") + if (paintTurn) listOf(LIVE_TURN) else emptyList())
+    private suspend fun restoreCachedConversation(scope: Scope, generation: Int, preserveActiveInput: Boolean = false, paintTurn: Boolean = false, requireAdmission: SignInAdmission? = null): Boolean {
+        fun current() = generation == sessionGeneration && sourceScope == scope && (client?.scope ?: cachedOwnerScope) == scope.copy(session = "") &&
+            (requireAdmission == null || app.auth.signInCurrent(scope.origin, requireAdmission))
+        val cached = app.cache.readMany(scope, listOf("side-question", "session", "alerts") + if (paintTurn) listOf(LIVE_TURN) else emptyList())
+        restoreReadGateForTest?.invoke(scope)
         if (!current()) return false
         cached["alerts"]?.let { raw -> _chat.update { it.copy(alerts = decodeChatAlerts(raw)) } }
         // shortcut: 1.1.14 saved email alerts as a pinned "task-result" card; remove this once no 1.1.14 install remains.
         optionalLocalSave { app.cache.delete(scope, "task-result") }
-        if (!preserveActiveInput) {
-            val rawDraft = cached["draft"]
-            var localDraft = (drafts[scope.key] ?: rawDraft?.let(Draft::decode) ?: Draft()).let { saved ->
-                saved.copy(queued = saved.queued.map { if (it.state == "sending") it.copy(state = "unknown") else it })
-            }
-            val oldQueue = rawDraft?.let { JSONObject(it).optJSONArray("queue") }
-            val needsMigration = drafts[scope.key] == null && oldQueue != null && (0 until oldQueue.length()).any { index ->
-                val item = oldQueue.optJSONObject(index)
-                item == null || item.string("id").isBlank() || !item.has("created_at") || item.string("state") in setOf("saving", "sending")
-            }
-            if (needsMigration) try {
-                draftWriteLock.withLock {
-                    if (!current()) return@withLock
-                    localDraft = drafts[scope.key] ?: localDraft
-                    val encoded = localDraft.encode(); app.cache.write(scope, "draft", encoded, true); savedDraft(scope, encoded)
-                }
-            } catch (e: Throwable) {
-                if (e is CancellationException) throw e
-                localDraft = localDraft.copy(queued = localDraft.queued.map { it.copy(state = "unknown") })
-                if (current()) notice("Couldn't update saved messages. Review them before sending.")
-            }
-            if (!current()) return false
-            drafts[scope.key] = localDraft; restoreDraft(localDraft)
-        }
         val side = cached["side-question"]?.let(::JSONObject)
         if (!current()) return false
         if (side != null) {
@@ -6096,7 +7667,8 @@ class BeaconViewModel(application: Application, private val saved: SavedStateHan
         }
         if (!current()) return false
         // A cached runtime id is not a live binding; opening history must remain passive.
-        session?.let { renderSession(it.apply { remove("runtime_session_id") }, scope) }
+        session?.let { renderSession(it.apply { remove("runtime_session_id") }, scope, requireAdmission = requireAdmission, markProjectionReady = !paintTurn) }
+        if (!current()) return false
         // R2C: a cold start paints the turn the chat last showed, with its words so far; Hermes' answer settles it once connected (selectSession).
         val turnStream = record?.string("stream_id")?.takeIf { it.matches(streamIdPattern) }
         if (turnStream != null) {
@@ -6108,20 +7680,92 @@ class BeaconViewModel(application: Application, private val saved: SavedStateHan
         if (paintTurn) _chat.value.let { shown ->
             withContext(Dispatchers.Default) { runCatching { dev.hermes.android.ui.prepareBubbles(shown.messages.takeLast(12).map { dev.hermes.android.ui.bubbleDisplayText(it.role, it.text, it.displayKind) } + shown.liveSealed + shown.liveText) } }
         }
-        val receipt = cached["pending"]
+        // REVIEW-DELTA2-129 (4): read again after the suspensions above, so the record's phase now decides (a send that wrote meanwhile is never boxed).
+        val latest = app.cache.readMany(scope, listOf("draft", "pending"))
         if (!current()) return false
+        val rawDraft = latest["draft"]
+        val disk = rawDraft?.let(Draft::decodeStored)
+        val oldQueue = rawDraft?.let { JSONObject(it).optJSONArray("queue") }
+        val needsMigration = oldQueue != null && (0 until oldQueue.length()).any { index ->
+            val item = oldQueue.optJSONObject(index)
+            item == null || item.string("id").isBlank() || !item.has("created_at") || item.string("state") == "saving"
+        }
+        var savedBox = disk
+        if (needsMigration) try {
+            savedBox = draftWriteLock.withLock {
+                if (!current()) return@withLock disk
+                app.cache.changeBox(scope) { it }?.also { savedDraft(scope, it) }
+            }
+        } catch (e: Exception) {
+            if (e is CancellationException) throw e
+            savedBox = disk?.copy(queued = disk.queued.map { it.copy(state = "unknown") })
+            if (current()) notice("Couldn't update saved messages. Review them before sending.")
+        }
+        if (!current()) return false
+        val input = if (preserveActiveInput) draft() else drafts[scope.key] ?: savedBox ?: Draft()
+        val visible = input.copy(queued = savedBox?.queued.orEmpty().map { if (it.state == "sending") it.copy(state = "unknown") else it })
+        drafts[scope.key] = visible
+        restoreDraft(visible, preserveActiveInput)
+        afterRestoredBoxPaintForTest?.invoke(scope)
+        if (!current()) return false
+        val receipt = latest["pending"]
         if (receipt != null) {
             val send = PendingSend.decode(scope, receipt)
+            if (send.replacement != null) {
+                if (send.submissionId !in sendsBeforeWrite) recoverReplacement(send, receipt)
+                return current()
+            }
             pendingStored[scope.key] = send to receipt
-            pending[scope.key] = send; _chat.update { state -> state.copy(uncertain = send.id,
-                queued = if (send.queued) state.queued.map { if (it.id == send.id && it.state != "sent") it.copy(state = "unknown") else it } else state.queued) }
+            // fixrev-send-129 (MUST 1): the app died before this send's write (its files were staging): nothing reached Hermes, so it waits in the box.
+            // REVIEW-DELTA2-129 (4): the sender first, then the record (settledPreparing's order): a sender keeps its id until its last save, so a record
+            // unchanged once its sender is gone was never written.
+            if (send.state == SEND_PREPARING && send.submissionId !in sendsBeforeWrite && app.cache.read(scope, "pending") == receipt &&
+                returnedBeforeWrite(scope, send)) return current()
+            if (!current()) return false
+            pending[scope.key] = send
+            if (send.state == SEND_ADMITTED) return current()
+            _chat.update { state -> state.copy(uncertain = send.id,
+                queued = if (send.queued) state.queued.map { if (send.matches(it) && it.state != "sent") it.copy(state = "unknown") else it } else state.queued) }
         }
+        return true
+    }
+    /** fixrev-send-129 (MUST 1): a send cut before its write goes back to the box as Not sent (a box row waits again), and then its record goes. */
+    private suspend fun returnedBeforeWrite(scope: Scope, send: PendingSend, offline: Boolean = true, own: Boolean = false,
+        row: (QueuedMessage) -> QueuedMessage = { it.copy(state = "queued") }): Boolean {
+        try {
+            // REVIEW-DELTA2-129 (4): never while a sender holds this attempt before its write (a box row checks again under the draft lock); [own] is that
+            // sender itself, which keeps its id until it ends.
+            val free = { own || send.submissionId !in sendsBeforeWrite }
+            if (!free()) return false
+            if (send.queued) {
+                val expected = pendingStored[scope.key]?.takeIf { it.first == send }?.second ?: send.encode()
+                val saved = app.cache.finishQueued(send, expected, deletedRetryAccepted = false) {
+                    if (it.state in setOf("sending", "unknown")) row(it) else it
+                } ?: return false
+                publishOutboxRow(scope, send, saved)
+                if (send.deletedRetryChat.isNotBlank()) refreshLocalDeletedHistory()
+                pendingStored.remove(scope.key, send to expected)
+            } else returnUnsentWords(scope, send, offline = offline)
+        } catch (e: Throwable) { if (e is CancellationException) throw e; return false }
+        // The words wait in the box from here; a record that cannot go now is returned again on the next open, which finds the row by its id.
+        if (!send.queued) try { deletePending(send) } catch (e: Throwable) { if (e is CancellationException) throw e }
+        // REREVIEW-FIXES-129 MUST 1: nothing follows this send any more, so a copy of it held in memory (the chat reopened while it staged) goes too.
+        pending[scope.key]?.takeIf { it.id == send.id && it.submissionId == send.submissionId }?.let { pending.remove(scope.key, it) }
+        sentComposerEdits[scope.key]?.takeIf { it.first == send.id }?.let { sentComposerEdits.remove(scope.key) }
+        if (sourceScope == scope && _chat.value.uncertain == send.id) _chat.update { it.copy(uncertain = "", status = "") }
         return true
     }
     /** A transcript JSON is large: encode it away from the frame thread before it is compared or saved. */
     private suspend fun encodeProjection(value: JSONObject): String = withContext(Dispatchers.Default) { value.toString() }
-    private suspend fun renderSession(response: JSONObject, scope: Scope, expectedRevision: Long? = null, allowRemoval: Boolean = false, removedUserRowId: String = "") {
-        if (sourceScope != scope || expectedRevision != null && expectedRevision != chatHistoryRevision) return
+    /**
+     * Draws [response] as the open chat [scope]. Returns the history revision of the projection it installed, or null when it installed none (the chat moved on,
+     * or another render landed first). REVIEW-DELTA8-129 M4: that revision is a caller's only proof its own read is on screen, and only while it is still current.
+     * [recoveringTurn] fences a proven saved reply that should replace its live copy while the foreground look still owns the turn.
+     */
+    private suspend fun renderSession(response: JSONObject, scope: Scope, expectedRevision: Long? = null, allowRemoval: Boolean = false, removedUserRowId: String = "",
+        recoveringTurn: (() -> Boolean)? = null, requireAdmission: SignInAdmission? = null, markProjectionReady: Boolean = true): Long? {
+        fun admitted() = requireAdmission == null || app.auth.signInCurrent(scope.origin, requireAdmission)
+        if (!admitted() || sourceScope != scope || expectedRevision != null && expectedRevision != chatHistoryRevision) return null
         val o = mergeChatProjection(_chat.value.raw, storedSessionSettings(response.optJSONObject("session") ?: response), allowRemoval, removedUserRowId)
         val indexedRow = _ui.value.sessions.firstOrNull { it.string("session_id") == scope.session }
         val indexed = indexedRow?.opt("archived")
@@ -6132,19 +7776,38 @@ class BeaconViewModel(application: Application, private val saved: SavedStateHan
         // They never carry the pinned state either; archiving drops the chat's History row, so keep what was last known.
         (nativeSessionFlagOrNull(indexedRow, "pinned") ?: nativeSessionFlagOrNull(o, "pinned") ?: nativeSessionFlagOrNull(priorRaw, "pinned"))?.let { o.put("pinned", it) }
         val userRows = o.rows("messages").filter { it.string("role") == "user" && it.string("row_id", it.string("_row_id")).isNotBlank() }
-        val receipts = app.cache.readMany(scope, userRows.map { "attachments:${it.string("row_id", it.string("_row_id"))}" })
+        val undated = o.rows("messages").filter { it.string("role") in setOf("user", "assistant") && recordedMessageTime(it.opt("timestamp")) == 0L }
+        val stamped = userRows.groupBy(::rowSubmissionId).filter { (id, rows) -> id.isNotBlank() && rows.size == 1 }
+        val pendingSend = pending[scope.key]
+        val pendingRow = pendingSend?.let { send -> savedSendRow(userRows, if (send.submissionSaved) send.submissionId else "", send.admissionId, send.rowId) }
+        val receipts = app.cache.readMany(scope, userRows.map { "attachments:${it.string("row_id", it.string("_row_id"))}" } +
+            (undated + userRows).map(::rowTimeKey) + stamped.keys.map(::submissionTimeKey))
+        renderReceiptsReadForTest?.invoke(scope, expectedRevision)
+        if (!admitted()) return null
+        undated.forEach { row -> observedRowTime(row, receipts).takeIf { it > 0 }?.let { row.put("_observed_at", it) } }
+        for ((submission, rows) in stamped) {
+            val key = submissionTimeKey(submission)
+            val time = receipts[key] ?: continue
+            optionalLocalSave {
+                app.cache.write(scope, rowTimeKey(rows.single()), time)
+                app.cache.delete(scope, key, time)
+            }
+        }
         for (row in userRows) {
             val id = row.string("row_id", row.string("_row_id"))
+            row.remove("_sent_at")
+            val tapped = if (id == pendingRow && pendingSend != null) pendingSend.sentAt else observedRowTime(row, receipts)
+            if (tapped > 0) row.put("_sent_at", tapped)
             receipts["attachments:$id"]?.let(::JSONObject)?.takeIf { attachmentRecordFitsRow(it, row) }?.let { receipt ->
                 row.put("attachments", mergedRowAttachments(row, receipt, scope.key))
                 row.put("display_text", receipt.string("display_text"))
             }
         }
-        if (sourceScope != scope || expectedRevision != null && expectedRevision != chatHistoryRevision) return
+        if (!admitted() || sourceScope != scope || expectedRevision != null && expectedRevision != chatHistoryRevision) return null
         ++chatHistoryRevision
         val revision = chatHistoryRevision
         val encoded = encodeProjection(response)
-        if (sourceScope != scope || revision != chatHistoryRevision) return
+        if (sourceScope != scope || revision != chatHistoryRevision) return null
         renderedServerProjection = scope to encoded
         val held = heldTitle?.takeIf { it.first == scope }
         val loadedTitle = o.string("title")
@@ -6155,14 +7818,16 @@ class BeaconViewModel(application: Application, private val saved: SavedStateHan
         val rows = o.rows("messages")
         // Decoding a long transcript is not frame work.
         val mapped = withContext(Dispatchers.Default) { rows.mapIndexed { i, m -> Message.from(m, i, scope.session) } }
-        if (sourceScope != scope || revision != chatHistoryRevision) return
+        if (!admitted() || sourceScope != scope || revision != chatHistoryRevision || recoveringTurn?.invoke() == false) return null
         _chat.update { old ->
             val active = (o.opt("active_stream_id") as? String)?.takeIf { it.matches(streamIdPattern) }
             val boundary = liveBoundaries["${scope.key}:${old.streamId}"] ?: LiveAssistantBoundary()
             val proof = persistedTurns["${scope.key}:${old.streamId}"]
-            val live = settleLive(old, rows, active, boundary, proof?.string("final_assistant_row_id").orEmpty())
-            val ended = live.streamEnded && !(old.sessionId == scope.session && passiveReadKeepsTurn(old.streamId, o.has("active_stream_id"), rows))
-            old.copy(projectionReady = true,
+            val recovered = recoveringTurn != null
+            val live = if (recovered) LiveSettlement(true, "", "", emptyList()) else settleLive(old, rows, active, boundary, proof?.string("final_assistant_row_id").orEmpty())
+            val ended = live.streamEnded && !recovered && !(old.sessionId == scope.session && passiveReadKeepsTurn(old.streamId, o.has("active_stream_id"), rows))
+            // Painting rows during a cold restore must not unlock the composer before its own draft read.
+            old.copy(projectionReady = old.projectionReady || markProjectionReady,
                 sessionReasoningEffort = reloadedEffort(old, scope.session, o, picker),
                 sessionId = scope.session, title = shownTitle.ifBlank { old.title.takeIf { old.sessionId == scope.session } ?: "New conversation" }, messages = mapped,
                 raw = if (old.sessionId == scope.session) carryDisplayIdentity(o, old.raw) else o,
@@ -6178,7 +7843,7 @@ class BeaconViewModel(application: Application, private val saved: SavedStateHan
         // A steer Hermes already saved is not shown a second time while the turn still runs.
         if (_chat.value.queued.any { it.kind == "steer" && it.rowId.isBlank() && it.state in setOf("accepted", "unknown") }) pairSteerCopies(scope, emptyList(), rows) { sourceScope == scope }
         // The same for a message (a photo) Hermes accepted without naming its row: the saved row replaces the phone's copy instead of showing beside it.
-        if (_chat.value.queued.any { it.kind == "queue" && it.rowId.isBlank() && it.state in setOf("accepted", "settled") }) pairAcceptedCopies(scope, rows) { sourceScope == scope }
+        if (_chat.value.queued.any { it.kind == "queue" && it.rowId.isBlank() && it.state in setOf("accepted", "settled", "unknown") }) pairAcceptedCopies(scope, rows) { sourceScope == scope }
         // R2C (owner, 22 Nov): a finished copy whose row left the loaded window can never retire by its proof; Hermes holds the row, so the copy goes now.
         // This also heals a queue saved before the fix on its first load.
         for (stale in copiesAboveWindow(_chat.value.queued, _chat.value.messages)) {
@@ -6191,6 +7856,7 @@ class BeaconViewModel(application: Application, private val saved: SavedStateHan
             load("profile-defaults", PROFILE_DEFAULTS_PATH, mapOf("session_id" to scope.session))
         val cached = response.optJSONObject("session") ?: response
         for (key in listOf("voice_transcripts", UNCONFIRMED_REPLIES, "_display_submission_id", "_display_admission_id")) if (o.has(key)) cached.put(key, o.opt(key))
+        return revision
     }
     private val persistedTurns = mutableMapOf<String, JSONObject>()
     /** A deleted chat takes the small pictures kept for its photos with it (the open chat's rows, else the saved snapshot's). */
@@ -6223,12 +7889,12 @@ class BeaconViewModel(application: Application, private val saved: SavedStateHan
         val scope = sourceScope ?: return
         val active = client ?: return
         val chat = _chat.value
-        if (scope != posted || scope.copy(session = "") != active.scope || !foreground || chat.streamId.isNotBlank() || pending.containsKey(scope.key)) return
+        if (scope != posted || scope.copy(session = "") != active.scope || !foreground || chat.confirmedDeleted || chat.streamId.isNotBlank() || pending.containsKey(scope.key)) return
         val request = ScopeSettlement(scope, active, originGeneration, sessionGeneration)
         viewModelScope.launch {
             try {
                 val response = active.detached().get("/api/session", mapOf("session_id" to scope.session))
-                if (!foreground || !request.current() || _chat.value.streamId.isNotBlank() || pending.containsKey(scope.key)) return@launch
+                if (!foreground || !request.current() || _chat.value.confirmedDeleted || _chat.value.streamId.isNotBlank() || pending.containsKey(scope.key)) return@launch
                 renderSession(response, scope)
                 app.cache.writeSession(scope, encodeProjection(response))
             } catch (e: Throwable) { if (e is CancellationException) throw e }
@@ -6302,9 +7968,13 @@ class BeaconViewModel(application: Application, private val saved: SavedStateHan
     fun composer(value: TextFieldValue, fromEditor: Boolean = false) {
         if (value.text.length > 50_000) { notice("This message is too long. Shorten it."); return }
         // A new message replaces the words a send is taking, files included (those stay with the send).
-        if (heldBySend()) _attachments.value = emptyList()
+        val held = heldBySend()
+        if (held) _attachments.value = emptyList()
         val previous = _composer.value.text
         composerRevision++
+        // steer-129 part 4 (delta3 MUST 1): an edit is measured against what the field shows. While a send takes its words the field shows none, so the
+        // same words given again (a paste, dictation, a share or a quote) are a new message.
+        if (value.text != (if (held) "" else previous)) composerEdits++
         _composer.value = value; checkpoint()
         if (value.text.isNotBlank()) openInitialChat()
         val inserted = value.text.length - previous.length
@@ -6333,6 +8003,12 @@ class BeaconViewModel(application: Application, private val saved: SavedStateHan
     private fun draftScope(): Scope? = retainedDraftScope(_chat.value, sourceScope, client?.scope ?: cachedOwnerScope)
         ?: if (!_chat.value.projectionReady) null else sourceScope ?: (client?.scope ?: cachedOwnerScope)?.takeIf { _ui.value.authenticated && _chat.value.sessionId.isBlank() }
     private fun draftKind(scope: Scope) = if (scope.session.isBlank()) "initial-draft" else "draft"
+    private suspend fun checkpointDraft(scope: Scope, current: Draft): Draft {
+        currentCoroutineContext().ensureActive()
+        // A cancelled debounce must still account for a write that has reached storage.
+        val stored = firstChatFiles?.takeIf { it.owner == scope }?.withoutFiles(current) ?: current
+        return withContext(NonCancellable) { app.cache.checkpointBox(scope, stored).also { savedDraft(scope, it) } }
+    }
     private fun checkpoint() {
         val scope = draftScope() ?: return
         drafts[scope.key] = draft()
@@ -6341,10 +8017,7 @@ class BeaconViewModel(application: Application, private val saved: SavedStateHan
             delay(200)
             try { draftWriteLock.withLock {
                 val current = if (draftScope() == scope) draft() else drafts[scope.key] ?: return@withLock
-                val encoded = current.encode()
-                app.cache.write(scope, draftKind(scope), encoded, protected = current.text.isNotBlank() || current.attachments.isNotEmpty() || current.queued.isNotEmpty())
-                savedDraft(scope, encoded)
-                keepGoneChatWithWords(scope, current)
+                checkpointDraft(scope, current)
             } } catch (e: Throwable) { if (e is CancellationException) throw e; if (draftScope() == scope) fail(e) }
         }
     }
@@ -6354,108 +8027,204 @@ class BeaconViewModel(application: Application, private val saved: SavedStateHan
         draftWriteLock.withLock {
             val current = if (draftScope() == scope) draft() else drafts[scope.key] ?: return@withLock
             drafts[scope.key] = current
-            val encoded = current.encode(); app.cache.write(scope, draftKind(scope), encoded, current.text.isNotBlank() || current.attachments.isNotEmpty() || current.queued.isNotEmpty()); savedDraft(scope, encoded)
-            keepGoneChatWithWords(scope, current)
+            checkpointDraft(scope, current)
         }
         if (sourceScope == scope && _chat.value.raw.has(UNCONFIRMED_REPLIES)) app.cache.writeSession(scope, encodeProjection(_chat.value.raw))
     }
-    /** REVIEW-FIXCHAT-121 P2: the next start reopens a gone chat that holds the owner's words again (the 404 let its selection go while it was empty). */
-    private suspend fun keepGoneChatWithWords(scope: Scope, current: Draft) {
-        if (forgottenGone != scope || current.text.isBlank() && current.attachments.isEmpty() && current.queued.isEmpty()) return
-        val owner = scope.copy(session = "")
-        app.cache.write(owner, "selected-session", scope.session, protected = true); saved["session:${owner.key}"] = scope.session; forgottenGone = null
-    }
     private suspend fun savePending(send: PendingSend) {
+        val current = pendingStored[send.scope.key]?.takeIf { it.first.id == send.id && it.first.submissionId == send.submissionId }
+        if (current == null || !app.cache.replacePending(send.scope, current.second, send))
+            throw NativeTurnNotSent("This message changed before sending")
+        noteSavedPending(send)
+    }
+    private suspend fun noteSavedPending(send: PendingSend) {
         val encoded = send.encode()
-        app.cache.write(send.scope, "pending", encoded, true)
         pendingStored[send.scope.key] = send to encoded
+        if (send.submissionSaved && send.sentAt > 0) optionalLocalSave { app.cache.write(send.scope, submissionTimeKey(send.submissionId), send.sentAt.toString()) }
     }
     private suspend fun deletePending(send: PendingSend): Boolean {
         val stored = pendingStored[send.scope.key]
-        val expected = stored?.takeIf { it.first == send }?.second ?: send.encode()
+        val expected = savedPendingRaw(send)
         val deleted = app.cache.delete(send.scope, "pending", expected)
         if (deleted && pendingStored[send.scope.key] === stored) pendingStored.remove(send.scope.key)
         return deleted
     }
+    private fun savedPendingRaw(send: PendingSend): String =
+        pendingStored[send.scope.key]?.takeIf { it.first == send }?.second ?: send.encode()
+    private suspend fun sendOnDeletedHistory(scope: Scope, words: Draft, take: ComposerTake) {
+        val current = confirmedHistoryCurrent ?: return
+        if (!current() || composerTake !== take || words.text.isBlank() && words.attachments.isEmpty()) return
+        val link = NativePairing.capture(scope.copy(session = ""))
+        val title = _chat.value.title
+        try {
+            returnUnsentWords(scope, PendingSend.create(scope, words), offline = false, gone = true, take = take,
+                commitIf = { current() && link.isCurrent() && !link.unlinked }, deletedHistory = title to link)
+            if (current()) {
+                refreshLocalDeletedHistory()
+                if (current()) _ui.update { it.copy(showSessions = true) }
+            }
+        } catch (e: CancellationException) { throw e }
+        catch (e: Exception) { if (current()) fail(e) }
+    }
+
     fun send(queued: QueuedMessage? = null) = viewModelScope.launch {
+        // steer-129 part 3 (review MUST 2): a composer tap takes its revision before anything suspends; a second tap on the same draft does nothing.
+        // The take is released when this ends, and handed over when the words go to the box (queue()/steer() take it themselves).
+        val take = if (queued == null) takeComposer() ?: return@launch else null
+        holdComposerUntilDone(take)
         if (_attachmentPreparation.value.isNotEmpty()) { notice("Finish or remove attachments before sending"); return@launch }
+        if (take != null && canOpenOnSend()) {
+            val active = client ?: return@launch
+            val owner = active.scope
+            val origin = originGeneration
+            retryInitialChat().join()
+            newChatJobs[owner.key]?.join()
+            awaitSelection()
+            val opened = initialShells[owner.key]
+            if (opened == null || sourceScope != owner.session(opened) || _ui.value.tab != "Chat" ||
+                client !== active || originGeneration != origin || composerTake !== take ||
+                take.key.edits != composerEdits || take.key.text != _composer.value.text ||
+                take.key.files != _attachments.value.map { it.toString() }) return@launch
+        }
         if (!admitConversation()) return@launch
-        // P2-2: with no connection (an app started offline has no client) Send still works: the words wait as "Not sent" and go once Hermes is back.
-        val active = client ?: run { if (queued == null) queueOffline(); return@launch }
         val scope = sourceScope ?: run { notice("Open a chat first."); return@launch }
-        val c = if (clientCreatedSessions.contains(scope.key)) active else active.detached()
+        if (_chat.value.historySettlementFailed) { retryHistorySettlement(); return@launch }
+        if (_chat.value.confirmedDeleted) {
+            if (take != null && !app.calls.state.value.active) sendOnDeletedHistory(scope, draft().copy(queued = emptyList()), take)
+            return@launch
+        }
+        // P2-2: with no connection (an app started offline has no client) Send still works: the words wait as "Not sent" and go once Hermes is back.
+        val active = client ?: run { if (queued == null) queueOffline(take = checkNotNull(take)); return@launch }
+        var c = active
+        val stalls = active.stallPermit()
         val d = queued?.let { Draft(it.text, attachments = it.attachments) } ?: draft().copy(queued = emptyList())
         var generation = sessionGeneration
         val origin = originGeneration
         var request = ScopeSettlement(scope, active, origin, generation)
-        if (queued != null && phoneQueueHead()
-                ?.let { it.id == queued.id && it.submissionId == queued.submissionId && it.state == "queued" } != true) return@launch
-        if (_chat.value.raw.length() == 0) { notice("Wait for this chat to load."); return@launch }
-        if (app.calls.state.value.active || _chat.value.approval != null || _chat.value.clarification != null) { notice("Finish the call or answer the request first."); return@launch }
+        if (app.calls.state.value.active || queued != null && (_chat.value.approval != null || _chat.value.clarification != null)) { notice("Finish the call or answer the request first."); return@launch }
         if (_chat.value.raw.optBoolean("read_only") || _chat.value.raw.optBoolean("is_read_only")) { notice("This chat is read-only. Branch it to continue."); return@launch }
         if (d.text.isBlank() && d.attachments.isEmpty()) return@launch
-        if (pending[scope.key] != null) { notice("Check that your last message arrived first."); return@launch }
+        if (take != null && ordinaryHistoryChat(scope) &&
+            (waitingHistoryCheck?.request == request || _chat.value.queued.any(::waitingHistoryRow))) {
+            // Selection is already reading History. A cached view can still offer Send during that read.
+            val selecting = selectionJob?.takeIf { it.isActive }
+            val admission = active.capturedSignInAdmission()
+            val link = NativePairing.capture(active.scope)
+            selecting?.join()
+            if (!request.current() || !app.auth.signInCurrent(scope.origin, admission) || !link.isCurrent()) return@launch
+            val check = waitingHistoryCheck?.takeIf { it.request == request && it.current() }
+                ?: if (selecting == null) readWaitingHistory(active, request) else null
+            if (check != null) {
+                val result = try { check.result.await() }
+                catch (e: CancellationException) { throw e } catch (e: Exception) { if (check.current()) fail(e); return@launch }
+                if (!check.current()) return@launch
+                if (result.exceptionOrNull() is HistorySettlementFailure) { showHistorySettlementFailure(check); return@launch }
+            }
+            if (!request.current() || composerTake !== take || take.key.edits != composerEdits || take.key.text != _composer.value.text ||
+                take.key.files != _attachments.value.map { it.toString() }) return@launch
+            if (_chat.value.confirmedDeleted) { sendOnDeletedHistory(scope, d, take); return@launch }
+        }
+        if (_chat.value.raw.length() == 0) { notice("Wait for this chat to load."); return@launch }
+        if (pending[scope.key] != null || queued == null && _chat.value.streamId.isBlank() && (_chat.value.approval != null || _chat.value.clarification != null)) { if (queued == null) { releaseComposer(take); queue() } else notice("Wait for your last message first."); return@launch }
         if (_chat.value.streamId.isNotBlank()) {
             if (queued == null) {
                 val action = _busySendOverride.value ?: preferences.value.takeIf { it.busySendLoaded }?.busySendAction
-                if (d.attachments.isNotEmpty() || action == "queue") queue()
-                else if (action == "steer") steer() else notice("Chat settings are loading. Try again.")
+                if (d.attachments.isNotEmpty() || action == "queue") { releaseComposer(take); queue() }
+                else if (action == "steer") { releaseComposer(take); steer() } else notice("Chat settings are loading. Try again.")
             }
             return@launch
         }
-        if (queued == null && _chat.value.queued.any { it.kind == "queue" && it.state !in setOf("sent", "settled") }) { queue(); return@launch }
-        val send = PendingSend.create(scope, d, queued).copy(afterRowId = pendingSendBoundary(_chat.value.messages)).let { pending ->
+        if (queued == null && _chat.value.queued.any { it.kind == "queue" && it.state !in setOf("sent", "settled") }) { releaseComposer(take); queue(); return@launch }
+        val boundary = queued?.takeUnless { it.kind == "queue" }?.afterRowId ?: pendingSendBoundary(_chat.value.messages)
+        if (queued?.deletedRetryChat?.isNotBlank() == true && !queued.unclaimedDeletedHistoryRetry()) return@launch
+        var send = PendingSend.create(scope, d, queued).copy(afterRowId = boundary, state = SEND_PREPARING).let { pending ->
             if (queued == null) pending.copy(model = _chat.value.raw.string("model"), provider = _chat.value.raw.string("model_provider")) else pending
         }
+        val retryCurrent = deletedHistoryRetryPermit(active, send) ?: return@launch
+        if (!request.current() || !retryCurrent()) return@launch
+        if (!sendsBeforeWrite.add(send.submissionId)) return@launch
         pending[scope.key] = send
-        if (queued == null) sentComposerRevision[scope.key] = send.id to composerRevision
+        if (queued == null) sentComposerEdits[scope.key] = send.id to composerEdits
         var attempted = false
         var ownHeld = false
+        var ownsWire = false
+        var refusedAtBoundary = false
+        fun queuedMayWrite() = request.current() && retryCurrent() && foreground && !app.calls.state.value.active && _chat.value.let { state ->
+            state.approval == null && state.clarification == null && state.streamId.isBlank() &&
+                state.liveText.isBlank() && state.liveTools.isEmpty() && !state.raw.optBoolean("read_only") && !state.raw.optBoolean("is_read_only")
+        }
         if (sourceScope == scope) _chat.update { it.copy(uncertain = send.id, status = "Sending") }
         try {
-            // Nothing was sent if the receipt cannot be kept: settle the in-flight state instead of reporting an unknown outcome.
-            try { savePending(send) }
-            catch (e: Throwable) {
+            val claimed = try {
+                if (queued == null) withContext(Dispatchers.IO) {
+                    send.requireQueueReceiptFits()
+                    app.cache.replacePending(scope, null, send)
+                }
+                else app.cache.claimQueued(send)?.let { publishOutboxRow(scope, send, it.box); it.ready } ?: false
+            } catch (e: Throwable) {
                 if (e is CancellationException) throw e
                 pending.remove(scope.key, send)
                 if (sourceScope == scope && _chat.value.uncertain == send.id) _chat.update { it.copy(uncertain = "", status = "") }
-                throw NativeTurnNotSent(if (draftStoreFull(e)) DRAFT_STORE_FULL_ERROR else "Couldn't save the message. Keep the draft open and try again.", e)
+                sentComposerEdits[scope.key]?.takeIf { it.first == send.id }?.let { sentComposerEdits.remove(scope.key, it) }
+                if (request.current()) notice(
+                    if (e is QueueReceiptTooLarge) QUEUE_RECEIPT_TOO_LARGE_LINE
+                    else if (draftStoreFull(e)) DRAFT_STORE_FULL_ERROR else "Couldn't save the message. Keep the draft open and try again."
+                )
+                return@launch
             }
-            if (queued != null) {
-                var marked = false
-                val saved = updateQueued(scope, queued.id, { request.current() && phoneQueueHead()
-                    ?.let { it.id == queued.id && it.submissionId == queued.submissionId && it.state == "queued" } == true }) {
-                    if (it.submissionId == queued.submissionId && it.state == "queued") { marked = true; it.copy(state = "sending", outcome = "") } else it
-                }
-                if (!saved || !marked) {
-                    pending.remove(scope.key, send); deletePending(send)
-                    if (request.current() && _chat.value.uncertain == send.id) _chat.update { it.copy(uncertain = "", status = "") }
+            if (!claimed) {
+                pending.remove(scope.key, send)
+                sentComposerEdits[scope.key]?.takeIf { it.first == send.id }?.let { sentComposerEdits.remove(scope.key) }
+                if (request.current() && _chat.value.uncertain == send.id) _chat.update { it.copy(uncertain = "", status = "") }
+                return@launch
+            }
+            noteSavedPending(send)
+            if (!request.current() || !foreground || queued != null && !queuedMayWrite()) {
+                if (queued != null) {
+                    returnedBeforeWrite(scope, send, own = true)
+                    drainOfflineOutbox(openQueue = false)
                     return@launch
                 }
-            }
-            val state = _chat.value
-            val blocked = queued != null && (app.calls.state.value.active || state.approval != null || state.clarification != null ||
-                state.streamId.isNotBlank() || state.liveText.isNotBlank() || state.liveTools.isNotEmpty())
-            if (!request.current() || !foreground || blocked) {
-                if (queued != null) updateQueued(scope, queued.id) { if (it.submissionId == queued.submissionId && it.state == "sending") it.copy(state = "queued") else it }
                 // S1 (owner 17:07): a direct send stopped here never reached Hermes. It waits in its chat's box as Not sent, with its words and files and
                 // the line that says so, and goes by itself once the chat is followed again (its drain); it used to vanish back into the composer.
                 else try { returnUnsentWords(scope, send, offline = true) }
                     catch (save: Throwable) { if (save is CancellationException) throw save; if (sourceScope == scope) fail(save); return@launch }
                 pending.remove(scope.key, send); deletePending(send)
                 if (request.current() && _chat.value.uncertain == send.id) _chat.update { it.copy(uncertain = "", status = "") }
-                if (queued == null && sourceScope == scope) notice("Couldn't send it now. It's in the queue.")
+                if (sourceScope == scope) notice("Couldn't send it now. It's in the queue.")
                 return@launch
             }
             val model = queued?.model ?: _chat.value.raw.string("model")
             val provider = queued?.provider ?: _chat.value.raw.string("model_provider")
             if (queued == null) releaseSentComposer(scope, send, request)
+            // steer-129 part 5 (Root msg_77a94d1c1eeb): the chat's own socket also sends when nothing waits on it and it views no other chat: it binds to
+            // this chat here and keeps it, so the next send (a queued one) needs no socket or resume of its own.
+            c = if (clientCreatedSessions.contains(scope.key) || active.nativeChatBound(scope.session) || active.nativeQuiet() && !active.nativeBoundElsewhere(scope.session)) active else active.detached()
+            ownsWire = sendsOnTheirWay.add(send.submissionId)
+            if (!ownsWire) return@launch
             attempted = true
-            sendsOnTheirWay += send.submissionId
+            watchPendingReceipt(scope, active, send.id)
             if (c === active) { ownHeld = true; ownSendsOnTheirWay.merge(c, 1, Int::plus) }
-            val o = c.post("/api/chat/start", json("session_id" to scope.session, "message" to d.text, "attachments" to JSONArray(d.attachments), "profile" to scope.profile, "client_request_id" to send.submissionId, "model" to model.ifBlank { null }, "model_provider" to provider.ifBlank { null }, "queued_model_snapshot" to (queued != null), "explicit_model_pick" to (saved.get<Boolean>("model_pick:${scope.key}") == true)))
-            sendsOnTheirWay -= send.submissionId
+            val o = c.post("/api/chat/start", json("session_id" to scope.session, "message" to d.text, "attachments" to JSONArray(d.attachments), "profile" to scope.profile, "client_request_id" to send.submissionId, "model" to model.ifBlank { null }, "model_provider" to provider.ifBlank { null }, "queued_model_snapshot" to (queued != null), "explicit_model_pick" to (saved.get<Boolean>("model_pick:${scope.key}") == true))) { canonical, staged ->
+                fun requireQueuedScope() {
+                    if (queued != null && !queuedMayWrite()) {
+                        refusedAtBoundary = true
+                        throw NativeTurnNotSent("This conversation changed before sending")
+                    }
+                }
+                requireQueuedScope()
+                val prepared = send.copy(state = if (canonical) "canonical" else "legacy", staged = if (staged.length() > 0) staged.toString() else "")
+                if (queued == null) withContext(Dispatchers.IO) { prepared.requireQueueReceiptFits() }
+                else prepared.requireQueueReceiptFits()
+                if (pending[scope.key]?.let { it.id == send.id && it.submissionId == send.submissionId } != true)
+                    throw NativeTurnNotSent("This message changed before sending")
+                savePending(prepared)
+                send = prepared
+                pending[scope.key] = prepared
+                requireQueuedScope()
+            }
             if (ownHeld) { ownHeld = false; ownSendDone(c) }
+            if (!retryCurrent()) return@launch
             linkFailures.remove(send.submissionId)
             // Follow-up 11: the creating socket owns only the first prompt Hermes took. That is a fact about the chat, not the screen: a screen change
             // between the tap and the answer (which skips accepted() below) must not leave the chat "created here", or its next send rides the chat's own
@@ -6469,22 +8238,25 @@ class BeaconViewModel(application: Application, private val saved: SavedStateHan
                 pending[scope.key] = send
                 generation = sessionGeneration; request = ScopeSettlement(scope, active, origin, generation)
             }
-            if (sourceScope != scope || sessionGeneration != generation || originGeneration != origin || client !== active || pending[scope.key] !== send) return@launch
+            if (!request.current() || pending[scope.key] !== send) {
+                if (queued != null && settleOutboxAnswer(send, savedPendingRaw(send), o, closedDelivery = true)) drainOfflineOutbox(openQueue = false)
+                return@launch
+            }
             when (o.string("status")) {
                 "queued" -> acceptedWithoutRow(scope, o, send, request)
                 "terminal" -> {
                     acceptedWithoutRow(scope, o, send, request)
                     if (request.current()) {
-                        updateQueued(scope, send.id) { it.copy(state = "settled", outcome = o.string("outcome")) }
+                        if (!send.queued) updateQueued(scope, send.id, submissionId = send.submissionId) { it.copy(state = "settled", outcome = o.string("outcome")) }
                         drainQueued(scope, active, generation, origin)
                     }
                 }
                 "unknown" -> {
-                    if (queued != null) updateQueued(scope, queued.id) { it.copy(state = "unknown", admissionId = o.string("admission_id")) }
+                    if (queued != null) updateQueued(scope, queued.id, submissionId = queued.submissionId) { it.copy(state = "unknown", admissionId = o.string("admission_id")) }
                     val unknown = send.copy(admissionId = o.string("admission_id"))
                     savePending(unknown); pending[scope.key] = unknown
                     if (send.draft.attachments.isNotEmpty() || o.rows("attachment_receipts").isNotEmpty()) {
-                        val attachments = keptAttachmentReceipts(o, send.draft) ?: JSONArray()
+                        val attachments = keptAttachmentReceipts(o, send) ?: JSONArray()
                         val payload = attachmentRecord(attachments, send.draft.text, send.submissionId)
                         optionalLocalSave { app.cache.write(scope, pendingAttachmentsKind(send.submissionId), payload) }
                         if (o.string("user_row_id").isNotBlank()) {
@@ -6492,33 +8264,71 @@ class BeaconViewModel(application: Application, private val saved: SavedStateHan
                         }
                     }
                     if (sourceScope == scope) _chat.update { it.copy(status = "") }
+                    if (request.current()) reconcileSend()
                 }
                 else -> accepted(scope, c, o, send, request)
             }
         } catch (e: Throwable) {
-            sendsOnTheirWay -= send.submissionId
+            if (ownsWire) { sendsOnTheirWay -= send.submissionId; ownsWire = false }
             if (ownHeld) { ownHeld = false; ownSendDone(c) }
             if (e is CancellationException) throw e
+            if (refusedAtBoundary) {
+                returnedBeforeWrite(scope, send, own = true)
+                drainOfflineOutbox(openQueue = false)
+                return@launch
+            }
             // A send that could not reach Hermes says so in the app's banner too, not only by giving the draft back. A file that could not get through on its
             // own connection says nothing about Hermes being reachable (CHAT-121 follow-up 9).
-            if (e !is AttachmentStalled) HermesReach.failed(scope.origin, e)
+            if (e !is AttachmentStalled) c.noteReachFailure(e, stalls)
             // Follow-up 5: the answer was lost. Its staged attachments are saved with it (asking again re-sends them unchanged), the chat is listed so the
             // send is asked again even once the chat is left, and it is asked the next time Hermes answers (not before).
             // (Matched by identity: opening the chat again meanwhile restores the same send as a new object.)
             // Chat join (Root): a file that could not get through is never asked again, even when its one frame's answer was lost (AttachmentStalled
             // then wraps NATIVE_OUTCOME_UNKNOWN); it stays "Not sent" with its Send (fileNotSent).
-            val lostAnswer = attempted && answerLost(e) && e !is AttachmentStalled && pending[scope.key]?.id == send.id
+            val lostAnswer = attempted && answerLost(e) && e !is NativeTurnNotSent && e !is AttachmentStalled &&
+                pending[scope.key]?.let { it.id == send.id && it.submissionId == send.submissionId } == true
             if (lostAnswer) {
-                askedAgain[send.id] = reachEpoch
                 generateSequence(e) { it.cause }.take(8).filterIsInstance<NativeSubmitUnknown>().firstOrNull()?.takeIf { it.staged.length() > 0 }?.let { lost ->
                     val kept = send.copy(staged = lost.staged.toString())
                     try { savePending(kept); pending[scope.key] = kept } catch (save: Throwable) { if (save is CancellationException) throw save }
                 }
                 optionalLocalSave { rememberOutbox(scope) }
             }
-            if (sourceScope != scope || sessionGeneration != generation || originGeneration != origin || client !== active) { if (lostAnswer) lookForHermesAfterLostAnswer(scope.origin); return@launch }
+            if (e is NativePromptRefused) {
+                val historyGone = !send.queued && request.current() && _ui.value.tab == "Chat" && missingAfterStorageRefusal(active, scope, e)
+                val beaconGone = !send.queued && request.current() && beaconChatAbsent(active, scope, e)
+                val gone = historyGone || beaconGone
+                if (finishRefusedPrompt(send, send.encode(), gone)) {
+                    if (request.current() && gone) {
+                        if (historyGone) leaveMissingChat(scope, showListWithDraft = true) { request.current() && _ui.value.tab == "Chat" }
+                        else recoverGoneBeaconChat(scope) { request.current() }
+                    } else {
+                        if (!send.queued && request.current()) notice("Couldn't send the message. Review it and try again.")
+                        continueAfterPromptRefusal(scope)
+                    }
+                }
+                return@launch
+            }
+            // REREVIEW-FIXES-129 MUST 1 (case A): a send cut before its write never reached Hermes. Left or reselected meanwhile, its chat gets the words
+            // back in its box and the record goes now, so nothing is left to hold that chat when it opens again.
+            if (send.state == SEND_PREPARING && (e is NativeTurnNotSent || requestNeverSent(e)) &&
+                (sourceScope != scope || sessionGeneration != generation || originGeneration != origin || client !== active)) {
+                // REVIEW-DELTA2-129 (7): a box row is classified as the same-chat failure classifies it (failed() below): a broken upload is
+                // FILE_NOT_SENT and waits for the owner's Send, a refusal keeps its hold, anything else waits offline.
+                val refused = refusedWithItsOwnWords(e)
+                val hold = queuedHoldReason(e)
+                try {
+                    returnedBeforeWrite(scope, send, offline = !refused, own = true) {
+                        queueDeliveryRefused(e, it) ?: it.copy(state = "queued", outcome = if (!refused) OFFLINE_OUTCOME else it.outcome, held = hold.ifBlank { it.held })
+                    }
+                } catch (save: Throwable) { if (save is CancellationException) throw save }
+                return@launch
+            }
+            if (sourceScope != scope || sessionGeneration != generation || originGeneration != origin || client !== active) { if (lostAnswer) lookForHermesAfterLostAnswer(active); return@launch }
             if (attempted && pending[scope.key] !== send && !lostAnswer) return@launch
-            val gone = attempted && !lostAnswer && !requestNeverSent(e) && e !is AttachmentStalled && beaconChatAbsent(active, scope, e)
+            val historyGone = attempted && !lostAnswer && queued == null && _ui.value.tab == "Chat" &&
+                e is NativeTurnNotSent && missingAfterStorageRefusal(active, scope, e)
+            val gone = historyGone || attempted && !lostAnswer && !requestNeverSent(e) && e !is AttachmentStalled && beaconChatAbsent(active, scope, e)
             if (!request.current()) return@launch
             val notSent = gone || e is NativeTurnNotSent || requestNeverSent(e)
             // A file Hermes refused stays refused: a queued message with it waits for the owner instead of being asked again (each try would stage the
@@ -6539,14 +8349,18 @@ class BeaconViewModel(application: Application, private val saved: SavedStateHan
             val holdReason = if (queued != null) queuedHoldReason(e) else ""
             // CHAT-121 follow-up 9 (chat join): a file that could not get through is saved as "Not sent" (fileNotSent), never as offline, so neither the
             // outbox nor a drain sends it again by itself; only its row's Send does. One helper keeps the save and its in-memory fallback the same.
-            fun failed(item: QueuedMessage) = if (gone) item.copy(state = "settled", outcome = CHAT_GONE_OUTCOME, held = "") else item.copy(state = if (notSent) "queued" else "unknown",
+            fun failed(item: QueuedMessage) = if (gone) item.copy(state = "settled", outcome = CHAT_GONE_OUTCOME, held = "") else queueDeliveryRefused(e, item) ?: item.copy(state = if (notSent) "queued" else "unknown",
                 outcome = if (e is AttachmentStalled || linkSpent) FILE_NOT_SENT_OUTCOME else if (notSent && offline) OFFLINE_OUTCOME else item.outcome, held = holdReason.ifBlank { item.held })
             if (queued != null) {
-                try { updateQueued(scope, queued.id) { failed(it) } }
+                try {
+                    if (notSent) {
+                        if (finishClaim(send, deletedRetryAccepted = false, change = ::failed)) pending.remove(scope.key, send)
+                    } else updateQueued(scope, queued.id, submissionId = queued.submissionId, change = ::failed)
+                }
                 catch (save: Throwable) {
                     if (save is CancellationException) throw save
                     if (request.current()) {
-                        _chat.update { current -> current.copy(status = "", queued = current.queued.map { if (it.id == queued.id) failed(it) else it }) }
+                        _chat.update { it.copy(status = "") }
                         notice(if (draftStoreFull(save)) DRAFT_STORE_FULL_ERROR else "Couldn't save this change. Keep the chat open and check the message.")
                     }
                     return@launch
@@ -6554,16 +8368,18 @@ class BeaconViewModel(application: Application, private val saved: SavedStateHan
             }
             if (notSent) {
                 // The words go back first: if that cannot be saved, the receipt keeps them and the chat asks to check the message.
-                if (queued == null) try { returnUnsentWords(scope, send, offline, page = sendFailureView(e) == SendFailureView.BeaconOffPage, gone = gone) } catch (save: Throwable) { if (save is CancellationException) throw save; if (sourceScope == scope) fail(save); return@launch }
-                try {
-                    if (deletePending(send)) { pending.remove(scope.key, send); sentComposerRevision.remove(scope.key) }
+                if (queued == null) try {
+                    returnUnsentWords(scope, send, offline, page = sendFailureView(e) == SendFailureView.BeaconOffPage, gone = gone)
+                    if (deletePending(send)) { pending.remove(scope.key, send); sentComposerEdits.remove(scope.key) }
                 } catch (save: Throwable) { if (save is CancellationException) throw save; if (sourceScope == scope) fail(save); return@launch }
                 if (sourceScope == scope && pending[scope.key] == null) _chat.update { it.copy(uncertain = "", status = "") }
             }
             if (sourceScope == scope && _chat.value.uncertain == send.id) _chat.update { it.copy(status = "") }
-            if (sourceScope == scope && sessionGeneration == generation && originGeneration == origin && client === active) {
+            if (notSent && sourceScope == scope && sessionGeneration == generation && originGeneration == origin && client === active) {
                 if (gone) {
-                    recoverGoneBeaconChat(scope) { request.current() }
+                    if (historyGone) {
+                        leaveMissingChat(scope, showListWithDraft = true) { request.current() && _ui.value.tab == "Chat" }
+                    } else recoverGoneBeaconChat(scope) { request.current() }
                     return@launch
                 }
                 when (sendFailureView(e)) {
@@ -6582,14 +8398,19 @@ class BeaconViewModel(application: Application, private val saved: SavedStateHan
                         else notice(e.message?.takeIf { it in SEND_REFUSALS } ?: "Couldn't send the message. Review it and try again.")
                 }
             }
+            // Retry a lost canonical response under the original admission identity immediately, even if connectivity never changed.
+            if (!notSent && request.current() && askableAgain(send) && send.state == "canonical" && askAgainUnconfirmed() != null) return@launch
             if (!notSent && request.current()) {
                 val receiptClient = active.detached()
                 try { reconcile(scope, receiptClient) }
                 catch (read: Throwable) { if (read is CancellationException) throw read }
-                finally { receiptClient.closeNative() }
+                finally { if (streamClients.values.none { it === receiptClient }) receiptClient.closeNative() }
             }
             if (linkPause != null) retryAfterLink(scope, active, send.submissionId, linkPause)
-            if (lostAnswer) lookForHermesAfterLostAnswer(scope.origin)
+            if (lostAnswer) lookForHermesAfterLostAnswer(active)
+        } finally {
+            if (ownsWire) sendsOnTheirWay -= send.submissionId
+            sendsBeforeWrite -= send.submissionId
         }
     }
     /** Follow-up 11: the tries the link could not carry, by submission id (main thread; a restart starts again, as the outbox does when Hermes answers). */
@@ -6618,8 +8439,8 @@ class BeaconViewModel(application: Application, private val saved: SavedStateHan
     }
     /** D10: the composer lets go of the words being sent (they stay in [send]); edits made since the tap are the next message and are kept. */
     private suspend fun releaseSentComposer(scope: Scope, send: PendingSend, request: ScopeSettlement) {
-        val revision = sentComposerRevision[scope.key]?.takeIf { it.first == send.id }?.second ?: return
-        if (!request.current() || composerRevision != revision || _composer.value.text != send.draft.text ||
+        val edits = sentComposerEdits[scope.key]?.takeIf { it.first == send.id }?.second ?: return
+        if (!request.current() || composerEdits != edits || _composer.value.text != send.draft.text ||
             _attachments.value.map { it.toString() } != send.draft.attachments.map { it.toString() }) return
         _composer.value = TextFieldValue(); _attachments.value = emptyList(); composerRevision++
         checkpointNow()
@@ -6631,64 +8452,109 @@ class BeaconViewModel(application: Application, private val saved: SavedStateHan
      * never left the phone ([offline]) keeps its submission id and goes by itself once Hermes answers again, so it is never sent twice.
      * G3H ([page]): the Beacon-off page answers a send with its own line and Retry, and its words stay in (or go back to) the composer instead.
      */
-    private suspend fun returnUnsentWords(scope: Scope, send: PendingSend, offline: Boolean, page: Boolean = false, gone: Boolean = false) {
+    private suspend fun returnUnsentWords(scope: Scope, send: PendingSend, offline: Boolean, page: Boolean = false, gone: Boolean = false, unconfirmed: Boolean = false,
+        take: ComposerTake? = null, commitIf: (() -> Boolean)? = null, deletedHistory: Pair<String, NativePairing.Link>? = null) {
         val words = send.draft
         fun same(text: String, files: List<JSONObject>) = text == words.text && files.map { it.toString() } == words.attachments.map { it.toString() }
         val item = QueuedMessage(words.text, words.attachments, send.model, send.provider, id = send.id, createdAt = send.createdAt,
-            state = if (offline) "queued" else "settled", outcome = if (gone) CHAT_GONE_OUTCOME else if (offline) OFFLINE_OUTCOME else NOT_SENT_OUTCOMES.first(),
-            submissionId = send.submissionId, afterRowId = send.afterRowId)
+            state = if (offline) "queued" else "settled", outcome = if (unconfirmed) UNCONFIRMED_OUTCOME else if (gone) CHAT_GONE_OUTCOME else if (offline) OFFLINE_OUTCOME else NOT_SENT_OUTCOMES.first(),
+            submissionId = send.submissionId, afterRowId = send.afterRowId, sentAt = send.sentAt)
         if (sourceScope == scope) checkpointJob?.cancelAndJoin()
         draftWriteLock.withLock {
-            val saved = if (sourceScope == scope) draft() else drafts[scope.key] ?: app.cache.read(scope, draftKind(scope))?.let(Draft::decode) ?: Draft()
-            if (saved.queued.any { it.id == item.id }) return@withLock
-            val held = words.text.isNotEmpty() || words.attachments.isNotEmpty()
-            val leaves = held && same(saved.text, saved.attachments)
-            if (page && leaves) return@withLock
-            val back = page && saved.text.isBlank() && saved.attachments.isEmpty()
+            var leaves = false
+            var back = false
+            var edits = composerEdits
+            var generation = sessionGeneration
             val end = words.text.length
-            val next = if (back) saved.copy(text = words.text, selectionStart = end, selectionEnd = end, attachments = words.attachments)
-                else (if (leaves) saved.copy(text = "", selectionStart = 0, selectionEnd = 0, attachments = emptyList()) else saved).let { it.copy(queued = it.queued + item) }
-            // The open chat shows them at once (nothing runs between reading its composer and this); the saved copy follows.
-            if (sourceScope == scope) {
-                if (back) { _composer.value = TextFieldValue(words.text, TextRange(end)); _attachments.value = words.attachments; composerRevision++ }
-                else {
-                    if (leaves) { _composer.value = TextFieldValue(); _attachments.value = emptyList(); composerRevision++ }
-                    _chat.update { state -> if (state.queued.any { it.id == item.id }) state else state.copy(queued = state.queued + item) }
+            val next = app.cache.changeBox(scope, commitIf = commitIf, deletedHistory = deletedHistory) { stored ->
+                withContext(Dispatchers.Main.immediate) {
+                    val open = sourceScope == scope
+                    val visible = if (open) draft() else drafts[scope.key] ?: stored ?: Draft()
+                    val current = visible.copy(queued = stored?.queued.orEmpty())
+                    if (current.queued.any { it.id == item.id }) return@withContext null
+                    edits = composerEdits
+                    generation = sessionGeneration
+                    val held = !unconfirmed && (words.text.isNotEmpty() || words.attachments.isNotEmpty())
+                    leaves = held && if (take == null) same(current.text, current.attachments)
+                        else current.text == take.key.text && current.attachments.map { it.toString() } == take.key.files &&
+                            (!open || edits == take.key.edits)
+                    if (page && leaves) return@withContext null
+                    back = page && current.text.isBlank() && current.attachments.isEmpty()
+                    if (back) current.copy(text = words.text, selectionStart = end, selectionEnd = end, attachments = words.attachments)
+                    else if (leaves) current.copy(text = "", selectionStart = 0, selectionEnd = 0, attachments = emptyList(), queued = current.queued + item)
+                    else current.copy(queued = current.queued + item)
+                }.also { if (it != null) beforeUnsentBoxCommitForTest?.invoke(send) }
+            } ?: return@withLock
+            if (commitIf?.invoke() == false) return@withLock
+            val sameChat = sourceScope == scope
+            val sameGeneration = sameChat && sessionGeneration == generation
+            if (sameGeneration || sameChat && take != null) {
+                val textUnchanged = _composer.value.text == (take?.key?.text ?: words.text)
+                val filesUnchanged = _attachments.value.map { it.toString() } == (take?.key?.files ?: words.attachments.map { it.toString() })
+                if (composerEdits == edits && (back && _composer.value.text.isBlank() && _attachments.value.isEmpty() ||
+                        leaves && textUnchanged && filesUnchanged)) {
+                    _composer.value = TextFieldValue(next.text, TextRange(next.selectionEnd))
+                    _attachments.value = next.attachments
+                    composerRevision++
                 }
             }
-            val encoded = next.encode(); app.cache.write(scope, draftKind(scope), encoded, true); drafts[scope.key] = next; savedDraft(scope, encoded)
+            // A same-chat reopen can miss this commit. Carry only its waiting row across the generation boundary.
+            if (sameChat && !back && (sameGeneration || item.waitingForConnection())) _chat.update { state ->
+                if (state.queued.any { it.id == item.id || it.submissionId == item.submissionId }) state
+                else state.copy(queued = state.queued + item)
+            }
+            drafts[scope.key] = if (sameChat) draft().copy(queued = next.queued) else next
+            savedDraft(scope, next)
         }
-        if (offline) rememberOutbox(scope)
     }
     /**
      * P2-2: Send with no connection. The composer's words wait in the queue box as "Not sent" (a new submission id, so Hermes takes them
      * once) and go by themselves when Hermes answers again; [payload] is a Queue tap's own words.
      */
-    private suspend fun queueOffline(payload: String? = null) {
+    private suspend fun queueOffline(take: ComposerTake, payload: String? = null) {
         val scope = sourceScope ?: run { notice("Open a chat first."); return }
+        val admission = client?.capturedSignInAdmission() ?: cachedOwnerAdmission
+        fun admitted() = app.auth.signInCurrent(scope.origin, admission)
+        if (!admitted()) return
         val state = _chat.value
         if (state.raw.length() == 0) { notice("Wait for this chat to load."); return }
         if (state.raw.optBoolean("read_only") || state.raw.optBoolean("is_read_only")) { notice("This chat is read-only. Branch it to continue."); return }
         val before = draft()
-        val words = if (payload != null) Draft(payload) else before.copy(queued = emptyList())
-        if (words.text.isBlank() && words.attachments.isEmpty()) return
+        val words = if (payload == null) before.copy(queued = emptyList()) else Draft(payload, attachments = before.attachments)
+        if (words.text.isBlank() && words.attachments.isEmpty() || !savingQueue.add(scope.key)) return
+        pinQueuedFiles(scope, words.attachments)
         val send = PendingSend.create(scope, words).copy(model = state.raw.string("model"), provider = state.raw.string("model_provider"), afterRowId = pendingSendBoundary(state.messages))
-        // The composer lets go first, so the words go to the queue box (returnUnsentWords leaves words that are still in the composer there).
-        if (payload == null) { _composer.value = TextFieldValue(); _attachments.value = emptyList(); composerRevision++ }
-        try { returnUnsentWords(scope, send, offline = true) }
-        catch (e: Throwable) {
+        try {
+            returnUnsentWords(scope, send, offline = true, take = take, commitIf = ::admitted)
+            if (!admitted()) return
+            noticeNotSentYet(scope)
+            if (client?.scope == scope.copy(session = "")) drainOfflineOutbox()
+        } catch (e: Exception) {
             if (e is CancellationException) throw e
-            if (payload == null && _composer.value.text.isEmpty() && _attachments.value.isEmpty()) {
-                _composer.value = TextFieldValue(words.text, TextRange(words.text.length)); _attachments.value = words.attachments; composerRevision++
+            if (!admitted()) return
+            // A departure can overlap the transaction. Keep the unsent input with its own composer.
+            if (sourceScope != scope) {
+                val retained = drafts.getOrPut(scope.key) { before }
+                try { draftWriteLock.withLock { checkpointDraft(scope, drafts[scope.key] ?: retained) } }
+                catch (save: Exception) { if (save is CancellationException) throw save }
             }
-            notice(if (draftStoreFull(e)) DRAFT_STORE_FULL_ERROR else "Couldn't save the message. Keep the draft open and try again."); return
+            if (e is QueueReceiptTooLarge) notice(QUEUE_RECEIPT_TOO_LARGE_LINE)
+            else notice(if (draftStoreFull(e)) DRAFT_STORE_FULL_ERROR else "Couldn't save the message. Keep the draft open and try again.")
+        } finally {
+            finishQueueWrite(scope)
         }
-        noticeNotSentYet(scope)
     }
     /** "Not sent yet" is raised for the account and profile of [scope] (follow-up 3, Root): only that owner's state ends it, and leaving that owner clears it ([dropNotSentYet]). */
-    private fun noticeNotSentYet(scope: Scope) { offlineNoticeOwner = scope.copy(session = ""); notice(OFFLINE_SEND_NOTICE) }
+    private fun noticeNotSentYet(scope: Scope) {
+        offlineNoticeOwner = scope.copy(session = "")
+        // UX-REVIEW-FINAL-129 P1-4: the open chat's own row already says Offline, so the line is kept back; it is said once only other chats' messages
+        // wait ([endOfflineNoticeWhenNothingWaits]).
+        offlineNoticeKept = sourceScope == scope && _chat.value.queued.any { it.waitingForConnection() }
+        if (!offlineNoticeKept) notice(OFFLINE_SEND_NOTICE)
+    }
+    private var offlineNoticeKept = false
     /** The owner left the account or profile the notice was raised for (a profile switch, another account): it goes; that chat's row still says "Not sent". */
-    private fun dropNotSentYet() { offlineNoticeOwner = null; _ui.update { if (it.notice == OFFLINE_SEND_NOTICE) it.copy(notice = "") else it } }
+    private fun dropNotSentYet() { offlineNoticeOwner = null; offlineNoticeKept = false; _ui.update { if (it.notice == OFFLINE_SEND_NOTICE) it.copy(notice = "") else it } }
     private var offlineNoticeOwner: Scope? = null
     // P2-3: the chats of an account and profile that hold "Not sent" messages, saved so a restart keeps them.
     private val outboxLock = Mutex()
@@ -6697,223 +8563,703 @@ class BeaconViewModel(application: Application, private val saved: SavedStateHan
     private val askedAgain = mutableMapOf<String, Int>()
     /** The ask on its way per send: another report of the same return (network, reach check, reconnect) finds it and asks nothing more. */
     private val askJobs = mutableMapOf<String, Job>()
-    /** The submission ids whose first request is on its way now (a send, or the outbox's): they are never asked about until it answers. */
-    private val sendsOnTheirWay = mutableSetOf<String>()
     /** S1d: own clients a direct send waits on (a new chat's first prompt rides the client that made it); a replaced one closes once its answer is in. */
     private val ownSendsOnTheirWay = java.util.concurrent.ConcurrentHashMap<BeaconClient, Int>()
     private fun ownSendDone(c: BeaconClient) {
         if (ownSendsOnTheirWay.computeIfPresent(c) { _, n -> (n - 1).takeIf { it > 0 } } == null && c !== client && c !== settingsClient) c.closeNative()
     }
     private var hermesWasUnreachable = false
+    /**
+     * tailnet-129 (Root msg_93c0a9e8404d, C2): hand-overs a call saved in its chat's box (Hermes was out of reach when it ended) join the open chat's
+     * box, and the outbox sends them once Hermes answers (now, or when HermesReach clears).
+     */
+    private fun showKeptCallWork(call: dev.hermes.android.voice.CallState) {
+        val scope = call.conversationScope ?: return
+        viewModelScope.launch {
+            if (scope == sourceScope) app.cache.read(scope, draftKind(scope))?.let(Draft::decodeStored)?.let { saved ->
+                if (scope != sourceScope) return@let
+                // As publishOutboxRow: the open chat's own copy of the saved box, then its rows.
+                drafts[scope.key] = saved; savedDraft(scope, saved)
+                _chat.update { c -> c.copy(queued = c.queued + saved.queued.filter { row -> row.waitingForConnection() && c.queued.none { it.id == row.id } }) }
+            }
+            if (scope.origin !in HermesReach.origins.value) drainOfflineOutbox()
+        }
+    }
     private fun bumpReachEpoch() { reachEpoch++ }
-    private fun hermesAnsweredAgain() { bumpReachEpoch(); askAgainUnconfirmed() }
+    private fun hermesAnsweredAgain() { bumpReachEpoch(); askAgainUnconfirmed(); recheckUnconfirmedSteers() }
+    private val steerRechecks = mutableMapOf<String, Job>()
+    /**
+     * steer-129 part 4 (delta3 MUST 5): a steer whose turn receipt could not be read may have arrived, so it shows one grey tick and no Retry. When
+     * the chat opens, Hermes answers again or its bubble is checked, the receipt of the turn it went into is read again with the chat's saved rows:
+     * a handback comes back to the box as one row, a saved steer row is that row, and only a receipt Hermes answered without either makes it Not sent.
+     */
+    private fun recheckUnconfirmedSteers(): Job? {
+        val scope = sourceScope ?: return null
+        val active = client ?: return null
+        if (_chat.value.queued.none { it.unconfirmedSteer() } || steerRechecks[scope.key]?.isActive == true) return null
+        val request = ScopeSettlement(scope, active, originGeneration, sessionGeneration)
+        val job = viewModelScope.launch {
+            val reader = active.detached()
+            try {
+                val rows = reader.get("/api/session", mapOf("session_id" to scope.session)).let { it.optJSONObject("session") ?: it }.rows("messages")
+                for (copy in _chat.value.queued.filter { it.unconfirmedSteer() }) {
+                    if (!request.current()) return@launch
+                    val receipt = try { withTimeoutOrNull(RECEIPT_ASK_MS) { admissionReceipt(reader, scope, copy.submissionId, copy.steeredTurn, completedProof = true)?.first } }
+                        catch (e: Throwable) { if (e is CancellationException) throw e; null } ?: continue
+                    val turnUsers = receipt.optJSONObject("_confirmed_persisted_turn")?.optJSONArray("user_row_ids")
+                        ?.let { list -> (0 until list.length()).mapNotNull { (list.opt(it) as? Number)?.toLong() } }.orEmpty()
+                    val savedSteers = turnSteerRows(rows, turnUsers)
+                    updateQueued(scope, copy.id, { request.current() }) { q -> if (q.unconfirmedSteer()) recheckedSteer(q, receipt, savedSteers) else q }
+                }
+            } catch (e: Throwable) { if (e is CancellationException) throw e }
+            finally { reader.closeNative() }
+        }
+        steerRechecks[scope.key] = job
+        job.invokeOnCompletion { if (steerRechecks[scope.key] === job) steerRechecks.remove(scope.key) }
+        return job
+    }
+
     /** The chats whose waiting messages are going now, by scope key (main thread only). */
     private val outboxSends = mutableMapOf<String, Job>()
+    private val outboxWaiters = mutableMapOf<String, Channel<Boolean>>()
+    private val openQueueReceiptReads = mutableMapOf<String, Int>()
+    private val pausedClosedOutboxes = mutableSetOf<String>()
+    private val oldOutboxDraftsChecked = mutableMapOf<Scope, MutableSet<String>>()
+    private val oldOutboxCacheChecked = mutableSetOf<Scope>()
+
+    private suspend fun noteOutboxFrame(scope: Scope, stream: String, event: SseEvent) {
+        val terminal = event.type == "done" || event.type == "error"
+        if (event.type == "done" && outboxOwns(scope) && client?.scope == scope.copy(session = "")) {
+            val admission = interruptedFrameAdmission(event)
+            if (admission != null) {
+                val payload = event.payload()
+                val line = interruptedTurnLine(payload, stopsSentHere.remove("${scope.key}:$stream"))
+                holdOutboxRows(scope, line, payload.optLong("_live_completion_ms"), interruptedAdmission = admission)
+                // The Stop's own frame arrived, so the marker it saved is settled here and must not settle a later open twice.
+                if (admission.isNotBlank()) optionalLocalSave { app.cache.delete(scope, STOP_MARKER, admission) }
+                settleOpenRun(scope)
+            }
+            pausedClosedOutboxes -= scope.key
+        }
+        if (outboxWaiters[scope.key]?.trySend(terminal)?.isSuccess == true) return
+        if (terminal && outboxOwns(scope)) wakeClosedOutbox(scope)
+    }
     private suspend fun readOutbox(owner: Scope): List<String> =
-        app.cache.read(owner, OFFLINE_OUTBOX_KIND)?.let { raw -> runCatching { JSONArray(raw).let { a -> (0 until a.length()).map(a::optString) } }.getOrNull() }.orEmpty().filter(String::isNotBlank)
+        outboxIds(app.cache.read(owner, OFFLINE_OUTBOX_KIND))
     // CHATFIX-121 follow-up 1 (JOINBFIX's live check): "Not sent yet" goes once nothing waits any more, in the open chat's box or another chat's.
     // It is asked when the open chat's box stops waiting, and (follow-up 2) when another chat's last waiting message goes ([drainOfflineOutbox]).
     init { viewModelScope.launch { _chat.map { boxHoldsWaiting(it.queued) }.distinctUntilChanged().collect { waiting -> if (!waiting) endOfflineNoticeWhenNothingWaits() } } }
     private suspend fun endOfflineNoticeWhenNothingWaits() {
         val open = sourceScope ?: return
-        if (boxHoldsWaiting(_chat.value.queued) || _ui.value.notice != OFFLINE_SEND_NOTICE) return
+        if (boxHoldsWaiting(_chat.value.queued) || _ui.value.notice != OFFLINE_SEND_NOTICE && !offlineNoticeKept) return
         val outbox = try { readOutbox(open.copy(session = "")) } catch (e: Exception) { if (e is CancellationException) throw e; return }
         // Decided again after the read: the chat may have changed meanwhile, and its box is the one that must be empty.
-        if (sourceScope == open && offlineNoticeEnds(offlineNoticeOwner, open, boxHoldsWaiting(_chat.value.queued), outbox))
+        if (sourceScope == open && offlineNoticeEnds(offlineNoticeOwner, open, boxHoldsWaiting(_chat.value.queued), outbox)) {
+            offlineNoticeKept = false
             _ui.update { if (it.notice == OFFLINE_SEND_NOTICE) it.copy(notice = "") else it }
+        }
+        // P1-4: kept back while the open chat's own row said Offline; now only other chats' messages wait, so it is said.
+        else if (sourceScope == open && offlineNoticeKept && !boxHoldsWaiting(_chat.value.queued) && offlineNoticeOwner == open.copy(session = "")) {
+            offlineNoticeKept = false
+            notice(OFFLINE_SEND_NOTICE)
+        }
     }
-    private suspend fun rememberOutbox(scope: Scope) = outboxLock.withLock {
-        val owner = scope.copy(session = "")
-        val ids = readOutbox(owner)
-        if (scope.session !in ids) app.cache.write(owner, OFFLINE_OUTBOX_KIND, JSONArray(ids + scope.session).toString(), true)
+    private suspend fun rememberOutbox(scope: Scope) = app.cache.rememberOutbox(scope, OFFLINE_OUTBOX_KIND)
+
+    private suspend fun indexOldOutboxDrafts(owner: Scope, ids: Set<String>): Boolean {
+        val checked = oldOutboxDraftsChecked.getOrPut(owner) { mutableSetOf() }
+        val unchecked = ids - checked
+        if (unchecked.isEmpty()) return false
+        val changed = app.cache.indexWaitingDrafts(owner, unchecked)
+        checked.addAll(unchecked)
+        return changed
     }
-    private suspend fun forgetOutbox(scope: Scope) = outboxLock.withLock {
-        val owner = scope.copy(session = "")
-        val ids = readOutbox(owner)
-        if (scope.session in ids) app.cache.write(owner, OFFLINE_OUTBOX_KIND, JSONArray(ids - scope.session).toString(), true)
+
+    private suspend fun indexCachedOutboxDrafts(owner: Scope): Boolean {
+        if (owner in oldOutboxCacheChecked) return false
+        val pointers = listOf("selected-session", "new-chat-shell", BEACON_SESSION_CACHE_KIND, LEGACY_BEACON_SESSION_CACHE_KIND)
+        val saved = app.cache.readMany(owner, listOf("conversation-index") + pointers)
+        // The saved list and the four pointers, plus the ids the profile's preview row names: a hidden or unindexed chat is found there. Transcripts
+        // are saved per chat under the chat's own scope, so they cannot be read from the account (REVIEW-DELTA6-129 NIT 1 dropped the two kinds no
+        // writer puts there). A real chat this misses would need a walk of the draft scopes, which waits for a test.
+        val savedChats = app.cache.readMany(owner, listOf("chat-glances"))
+        val named = savedChatIds(saved["conversation-index"], pointers.map(saved::get)) + glanceChatIds(savedChats["chat-glances"])
+        val indexed = indexOldOutboxDrafts(owner, named)
+        oldOutboxCacheChecked += owner
+        return indexed
     }
-    /**
-     * P2-3: Hermes answers again. Every chat's "Not sent" messages go, open or not: the open chat's through its own queue, any other
-     * chat's here, each once (claimed before it goes, with its own submission id) and in order (the next waits until Hermes took the one before).
-     */
+
+    private fun outboxMayRun(owner: Scope) = foreground || dev.hermes.android.push.KeepConnectedService.isHoldingProcessFor(app, owner)
+
+    /** A foreground chat has its own drain. Every other listed chat waits on its own turn. */
     internal fun drainOfflineOutbox(openQueue: Boolean = true): Job? {
         val owner = client?.scope?.copy(session = "") ?: return null
         return viewModelScope.launch {
-            for (id in readOutbox(owner)) {
+            if (outboxClient(owner) == null) return@launch
+            indexCachedOutboxDrafts(owner)
+            val listed = readOutbox(owner) + outboxIds(app.cache.read(owner, QUEUED_OUTBOX_KIND))
+            for (id in listed.distinct()) {
                 if (outboxClient(owner) == null) return@launch
                 val scope = owner.session(id)
-                // The open chat goes through its own queue; every other chat on its own, side by side. A chat already going keeps going.
-                if (sourceScope == scope) { if (openQueue) drainOpenQueue(); continue }
-                if (outboxSends[scope.key]?.isActive == true) continue
-                val job = viewModelScope.launch {
-                    try { if (!sendWaiting(owner, scope)) { forgetOutbox(scope); endOfflineNoticeWhenNothingWaits() } }
-                    catch (e: Throwable) { if (e is CancellationException) throw e }
+                if (sourceScope == scope && foreground) {
+                    if (openQueue) drainOpenQueue()
+                    continue
                 }
-                outboxSends[scope.key] = job
-                job.invokeOnCompletion { if (outboxSends[scope.key] === job) outboxSends.remove(scope.key) }
+                startClosedOutbox(owner, scope)
             }
         }
     }
-    /** The client of the account and profile [owner] while it is the current one (a reconnect gives a new one; a switch away ends the outbox's work). */
-    private fun outboxClient(owner: Scope): BeaconClient? = client?.takeIf { it.scope.copy(session = "") == owner }
-    /** Sends the waiting messages of [scope], a chat that is not open, one by one; true while some still wait (Hermes out of reach again, or the chat opened). */
-    private suspend fun sendWaiting(owner: Scope, scope: Scope): Boolean {
-        while (true) {
-            if (outboxClient(owner) == null || sourceScope == scope) return true
-            // Follow-up 5: a send of this chat whose answer was lost settles first; until it does, nothing behind it goes.
-            if (!askAgainSaved(owner, scope)) return true
-            // A chat stays listed while any of its "Not sent" messages still waits (behind one Hermes must settle first) or is going now.
-            var stillWaiting = false
-            val waiting = editSavedDraft(scope) { draft ->
-                stillWaiting = draft.queued.any { it.kind == "queue" && (it.waitingForConnection() || it.state == "sending") }
-                nextOfflineToSend(draft) to draft
-            } ?: return sourceScope == scope || stillWaiting
-            // As the open chat's queue does, a message goes only once the chat's reply is over (a Hermes without session authority refuses one
-            // sent into a running turn), so the next one waits for the one before it.
-            if (!awaitChatIdle(owner, scope)) return true
-            val c = outboxClient(owner)?.detached() ?: return true
-            // TURN's drain rule (chat join): the turn this message waited behind failed, and retrying does not help now. The messages that waited
-            // are held with its line, as the open chat holds them; only their Send releases them.
-            val hold = try { failedTurnHold(c.get("/api/session", mapOf("session_id" to scope.session)).let { it.optJSONObject("session") ?: it }.rows("messages")) }
-                catch (e: Throwable) { if (e is CancellationException) throw e; c.closeNative(); return true }
-            if (hold != null) {
-                c.closeNative()
-                editSavedDraft(scope) { draft -> Unit to draft.copy(queued = holdBehindFailedTurn(draft.queued, hold.first, hold.second)) }
-                return true
-            }
-            // Claimed first: "sending" is saved before it goes, so a restart never sends it a second time (a reopened chat asks Hermes instead).
-            val item = editSavedDraft(scope) { draft ->
-                val next = nextOfflineToSend(draft)?.takeIf { it.id == waiting.id }
-                next to (if (next == null) draft else draft.copy(queued = draft.queued.map { if (it.id == next.id) it.copy(state = "sending") else it }))
-            } ?: run { c.closeNative(); return true }
-            // Follow-up 5: saved before it goes, as the open chat's send is, so a lost answer (or a restart) can be asked about again under this identity.
-            val record = PendingSend.create(scope, Draft(item.text, attachments = item.attachments), item)
-            optionalLocalSave { app.cache.write(scope, "pending", record.encode(), true) }
-            var lostAnswer = false
-            var lostStaged = ""
-            sendsOnTheirWay += item.submissionId
-            val after = try {
-                val o = c.post("/api/chat/start", json("session_id" to scope.session, "message" to item.text, "attachments" to JSONArray(item.attachments), "profile" to scope.profile,
-                    "client_request_id" to item.submissionId, "model" to item.model.ifBlank { null }, "model_provider" to item.provider.ifBlank { null }, "queued_model_snapshot" to true))
-                if (o.string("status") == "unknown") item.copy(state = "unknown", admissionId = o.string("admission_id"))
-                else item.copy(state = "accepted", outcome = "", admissionId = o.string("admission_id"))
-            } catch (e: Throwable) {
-                if (e is CancellationException) throw e
-                val refused = refusedWithItsOwnWords(e)
-                if (!refused && (e is NativeTurnNotSent || requestNeverSent(e))) item.copy(state = "queued", outcome = OFFLINE_OUTCOME)
-                else if (refused) item.copy(state = "settled", outcome = NOT_SENT_OUTCOMES.first())
-                else {
-                    lostAnswer = answerLost(e)
-                    lostStaged = generateSequence(e) { it.cause }.take(8).filterIsInstance<NativeSubmitUnknown>().firstOrNull()?.staged?.takeIf { it.length() > 0 }?.toString().orEmpty()
-                    item.copy(state = "unknown")
-                }
-            } finally { c.closeNative(); sendsOnTheirWay -= item.submissionId }
-            // The record goes once Hermes answered either way; a lost answer keeps it (with its staged attachments) to be asked again the next time Hermes answers.
-            if (lostAnswer) { askedAgain[record.id] = reachEpoch; optionalLocalSave { app.cache.write(scope, "pending", record.copy(staged = lostStaged).encode(), true) } }
-            else optionalLocalSave { app.cache.delete(scope, "pending", record.encode()) }
-            // The chat may have opened meanwhile: its own queue then shows the outcome and settles it with Hermes.
-            // Follow-up 5: opened while this went, the chat restored its saved record as unconfirmed; asked now, Hermes' answer settles it.
-            if (sourceScope == scope) { updateQueued(scope, item.id) { if (it.id == item.id) after else it }; askAgainUnconfirmed(); return true }
-            // Hermes took it: it is the chat's now (its history shows it), so it leaves the box; any other outcome stays for the chat to settle.
-            editSavedDraft(scope) { draft -> Unit to draft.copy(queued = if (after.state == "accepted") draft.queued.filterNot { it.id == item.id } else draft.queued.map { if (it.id == item.id) after else it }) }
-            // Follow-up 3: Hermes took it, so this phone has a run in that chat it has not seen end, as after the open chat's send; opening the chat asks about it.
-            if (after.state == "accepted") optionalLocalSave { app.cache.write(scope, RUN_MARKER, item.submissionId) }
-            if (lostAnswer) return true
-            if (after.state != "accepted") return after.waitingForConnection()
+
+    private fun startClosedOutbox(owner: Scope, scope: Scope) {
+        if (outboxSends[scope.key]?.isActive == true) return
+        if (scope.key in pausedClosedOutboxes) return
+        val job = viewModelScope.launch(start = CoroutineStart.LAZY) {
+            try {
+                sendWaiting(owner, scope)
+                app.cache.forgetEmptyOutbox(scope)
+                endOfflineNoticeWhenNothingWaits()
+            } catch (e: CancellationException) { throw e } catch (_: Exception) { /* The saved row and receipt still own delivery. */ }
+        }
+        outboxSends[scope.key] = job
+        job.invokeOnCompletion { if (outboxSends[scope.key] === job) outboxSends.remove(scope.key) }
+        job.start()
+    }
+
+    private fun wakeClosedOutbox(scope: Scope) {
+        val owner = scope.copy(session = "")
+        if (!outboxOwns(scope) || outboxClient(owner) == null) return
+        val previous = outboxSends[scope.key]
+        viewModelScope.launch {
+            previous?.join()
+            if (outboxOwns(scope) && outboxClient(owner) != null) startClosedOutbox(owner, scope)
         }
     }
-    /**
-     * Follow-up 5: the outbox's side of the ask. A chat that is not open and holds a saved send whose answer was lost asks Hermes once more under the
-     * same identity (once per time Hermes answers again). True when nothing waits on such a send any more.
-     */
-    private suspend fun askAgainSaved(owner: Scope, scope: Scope): Boolean {
-        val raw = app.cache.read(scope, "pending") ?: return true
-        val send = runCatching { PendingSend.decode(scope, raw) }.getOrNull() ?: return false
-        if (!askableAgain(send) || send.submissionId in sendsOnTheirWay || askedAgain[send.id] == reachEpoch) return false
-        askedAgain[send.id] = reachEpoch
-        val c = outboxClient(owner)?.detached() ?: return false
-        val answered = try {
-            if (!c.nativeSessionAuthority()) return false
-            c.post("/api/chat/start", askAgainBody(scope, send)).let { o ->
-                // Hermes holds it but its outcome is unknown: it stays unconfirmed (with its admission) until Hermes answers again.
-                if (o.string("status") != "unknown") true
-                else { optionalLocalSave { app.cache.write(scope, "pending", send.copy(admissionId = o.string("admission_id")).encode(), true) }; false }
+
+    private fun outboxClient(owner: Scope): BeaconClient? =
+        client?.takeIf { it.scope.copy(session = "") == owner && outboxMayRun(owner) }
+
+    private fun outboxOwns(scope: Scope) = sourceScope != scope || !foreground
+
+    internal suspend fun prepareReplacementSend(scope: Scope, words: Draft, rewind: ReplacementRewind): PendingSend? {
+        if (scope != sourceScope || scope.copy(session = "") != client?.scope || rewind.targetRowId <= 0 || rewind.tailRowId <= 0 ||
+            words.text.isBlank() && words.attachments.isEmpty()) return null
+        val raw = _chat.value.raw
+        val rows = raw.rows("messages").filter { it.opt("archived") != true }
+        val target = rows.indexOfLast { it.string("row_id", it.string("_row_id")).toLongOrNull() == rewind.targetRowId }
+        val before = rows.getOrNull(target - 1)?.let { it.string("row_id", it.string("_row_id")) }
+        val carrier = PendingSend.create(scope, words.copy(queued = emptyList())).copy(state = SEND_PREPARING,
+            model = raw.string("model"), provider = raw.string("model_provider"), afterRowId = before, replacement = rewind)
+        sendsBeforeWrite += carrier.submissionId
+        var kept = false
+        try {
+            kept = app.cache.replacePending(scope, null, carrier)
+            if (!kept) return null
+            currentCoroutineContext()[Job]?.invokeOnCompletion { sendsBeforeWrite -= carrier.submissionId }
+            return carrier
+        } finally {
+            if (!kept) sendsBeforeWrite -= carrier.submissionId
+        }
+    }
+
+    internal suspend fun discardReplacementSend(carrier: PendingSend): Boolean =
+        try { app.cache.finishReplacement(carrier, carrier.encode(), ReplacementDisposition.DISCARD) != null }
+        finally { sendsBeforeWrite -= carrier.submissionId }
+
+    /** Continue a confirmed rewind from the carrier's own chat, even if another chat is open now. */
+    internal fun send(words: Draft, carrier: PendingSend, afterRow: String? = carrier.afterRowId): Job = viewModelScope.launch {
+        require(carrier.replacement != null && words.copy(queued = emptyList()).encode() == carrier.draft.encode())
+        val scope = carrier.scope
+        try {
+            val saved = app.cache.finishReplacement(carrier, carrier.encode(), ReplacementDisposition.QUEUE, afterRow) ?: return@launch
+            publishReplacementRow(carrier, saved)
+            drainOfflineOutbox()
+        } catch (e: CancellationException) { throw e } catch (e: Exception) {
+            if (sourceScope == scope) fail(e)
+        } finally {
+            sendsBeforeWrite -= carrier.submissionId
+        }
+    }
+
+    private fun publishReplacementRow(carrier: PendingSend, saved: Draft) {
+        val scope = carrier.scope
+        drafts[scope.key] = saved
+        savedDraft(scope, saved)
+        if (sourceScope == scope) saved.queued.firstOrNull(carrier::matches)?.let { row ->
+            _chat.update { if (it.queued.any(carrier::matches)) it else it.copy(queued = it.queued + row) }
+        }
+    }
+
+    private suspend fun recoverReplacement(carrier: PendingSend, expected: String): Boolean {
+        val rewind = carrier.replacement ?: return false
+        if (!sendsBeforeWrite.add(carrier.submissionId)) return false
+        val scope = carrier.scope
+        val generation = sessionGeneration
+        val revision = composerRevision
+        try {
+            val reader = client?.takeIf { it.scope == scope.copy(session = "") }?.detached()
+            val rows = if (reader == null) null else try {
+                reader.get("/api/session", mapOf("session_id" to scope.session)).let { (it.optJSONObject("session") ?: it).rows("messages") }
+            } catch (e: CancellationException) { throw e } catch (_: Exception) { null }
+            finally { reader.closeNative() }
+            val choice = replacementResumeDisposition(rewind, rows)
+            val choiceWithCurrentInput = if (choice == ReplacementDisposition.RESTORE_EDIT && sourceScope == scope && composerRevision != revision)
+                ReplacementDisposition.RETRY else choice
+            val saved = app.cache.finishReplacement(carrier, expected, choiceWithCurrentInput) ?: return false
+            publishReplacementRow(carrier, saved)
+            if (choiceWithCurrentInput == ReplacementDisposition.RESTORE_EDIT && saved.queued.none(carrier::matches) &&
+                sourceScope == scope && generation == sessionGeneration && composerRevision == revision)
+                restoreDraft(saved)
+            return true
+        } finally { sendsBeforeWrite -= carrier.submissionId }
+    }
+
+    /** Only paint the attempt changed on disk. The open composer and a newer retry can have changed while Room was suspended. */
+    private fun publishOutboxRow(scope: Scope, send: PendingSend, saved: Draft) {
+        drafts[scope.key] = saved
+        savedDraft(scope, saved)
+        if (sourceScope != scope) return
+        val row = saved.queued.firstOrNull(send::matches)
+        _chat.update { current ->
+            val queued = if (row != null && current.queued.none { it.id == send.id }) current.queued + row
+                else current.queued.mapNotNull { if (send.matches(it)) row else it }
+            current.copy(queued = queued)
+        }
+    }
+
+    private suspend fun holdOutboxRows(scope: Scope, line: String, endedAt: Long, attempts: Map<String, String>? = null,
+        interruptedAdmission: String = ""): Draft? =
+        draftWriteLock.withLock {
+            fun interruptedCopy(row: QueuedMessage) = interruptedCopySettledBy(row, interruptedAdmission)
+            val saved = app.cache.changeBox(scope) { draft ->
+                draft?.copy(queued = draft.queued.map { row ->
+                    when {
+                        interruptedCopy(row) -> row.copy(state = "settled", outcome = "interrupted", admissionStatus = "")
+                        attempts == null || attempts[row.id] == row.submissionId -> holdBehindFailedTurn(listOf(row), line, endedAt).single()
+                        else -> row
+                    }
+                })
+            } ?: return@withLock null
+            drafts[scope.key] = saved
+            savedDraft(scope, saved)
+            if (sourceScope == scope) {
+                val holds = saved.queued.associateBy(QueuedMessage::id)
+                _chat.update { current -> current.copy(queued = current.queued.map { row ->
+                    val savedRow = holds[row.id]?.takeIf { it.submissionId == row.submissionId }
+                    when {
+                        savedRow == null -> row
+                        interruptedCopy(row) && savedRow.state == "settled" -> savedRow
+                        row.state == "queued" && savedRow.held.isNotBlank() -> row.copy(held = savedRow.held)
+                        else -> row
+                    }
+                }) }
             }
-        } catch (e: Throwable) {
-            if (e is CancellationException) throw e
-            // admission_conflict: Hermes holds a send under that id, so its own row is the message; anything else is lost again.
-            admissionConflict(e)
-        } finally { c.closeNative() }
-        if (!answered || sourceScope == scope) return false
-        // Hermes has it: the record and the box's copy go (its history shows the message), and opening the chat follows its reply.
-        app.cache.delete(scope, "pending", raw)
-        pending[scope.key]?.takeIf { it.id == send.id }?.let { pending.remove(scope.key, it) }
-        if (send.queued) editSavedDraft(scope) { draft -> Unit to draft.copy(queued = draft.queued.filterNot { it.id == send.id }) }
-        optionalLocalSave { app.cache.write(scope, RUN_MARKER, send.submissionId) }
+            saved
+        }
+
+    private suspend fun finishClaim(send: PendingSend, deletedRetryAccepted: Boolean? = null, change: (QueuedMessage) -> QueuedMessage?): Boolean {
+        val scope = send.scope
+        val stored = pendingStored[scope.key]
+        val expected = savedPendingRaw(send)
+        val saved = app.cache.finishQueued(send, expected, deletedRetryAccepted = deletedRetryAccepted, change = change) ?: return false
+        if (pendingStored[scope.key] === stored) pendingStored.remove(scope.key)
+        publishOutboxRow(scope, send, saved)
+        if (deletedRetryAccepted != null && send.deletedRetryChat.isNotBlank()) refreshLocalDeletedHistory()
         return true
     }
-    /**
-     * The chat [scope] has no reply running on Hermes. Asked again with a growing pause (3 s up to 30 s, at most [OUTBOX_IDLE_WAIT_MS]): a reply
-     * that runs long, or a state Hermes cannot name yet (a turn just settling), is waited out. False once Hermes is out of reach or the chat opened.
-     */
-    private suspend fun awaitChatIdle(owner: Scope, scope: Scope): Boolean {
-        val deadline = android.os.SystemClock.elapsedRealtime() + OUTBOX_IDLE_WAIT_MS
-        var pause = 3_000L
-        while (true) {
-            if (sourceScope == scope) return false
-            val probe = outboxClient(owner)?.detached() ?: return false
-            // A look at the turn (WEDGE): a lost reply is closed only as lostCloseFor lets it (never while this chat's saved box holds the owner's
-            // messages), and a lost one ends the wait at once: the chat's own choice decides what goes next (R7).
-            val status = try { probe.recoveredNativeSessionStatus(scope.session, lostCloseFor(scope)) }
-                catch (e: Throwable) { if (e is CancellationException) throw e; return false }
-                finally { probe.closeNative() }
-            if (status == "idle") return true
-            if (status == "lost") return false
-            if (android.os.SystemClock.elapsedRealtime() > deadline) return false
-            delay(pause); pause = minOf(pause * 2, 30_000L)
+
+    /** The request proved this attempt never entered Hermes. Only that receipt can authorize settlement. */
+    private suspend fun finishRefusedPrompt(send: PendingSend, expected: String, gone: Boolean = false): Boolean {
+        val scope = send.scope
+        val saved = try {
+            app.cache.finishQueued(send, expected, deletedRetryAccepted = false) {
+                it.copy(state = "settled", outcome = if (gone) CHAT_GONE_OUTCOME else "cancelled", held = "")
+            }
+        } catch (e: CancellationException) {
+            throw e
+        } catch (_: Exception) {
+            return false
+        } ?: return false
+        if (pendingStored[scope.key]?.second == expected) pendingStored.remove(scope.key)
+        pending[scope.key]?.takeIf { it.id == send.id && it.submissionId == send.submissionId }?.let { pending.remove(scope.key, it) }
+        sentComposerEdits[scope.key]?.takeIf { it.first == send.id }?.let { sentComposerEdits.remove(scope.key, it) }
+        publishOutboxRow(scope, send, saved)
+        if (send.deletedRetryChat.isNotBlank()) refreshLocalDeletedHistory()
+        if (sourceScope == scope && _chat.value.uncertain == send.id) _chat.update { it.copy(uncertain = "", status = "") }
+        return true
+    }
+
+    private fun continueAfterPromptRefusal(scope: Scope) {
+        val previous = queueDrains[scope.key]
+        viewModelScope.launch {
+            previous?.join()
+            if (sourceScope == scope && foreground) drainOpenQueue()
+            else {
+                pausedClosedOutboxes -= scope.key
+                wakeClosedOutbox(scope)
+            }
         }
     }
-    /** Changes the saved draft of [scope], a chat that is not open, under the draft lock; null (nothing changed) once it is open. */
-    private suspend fun <T> editSavedDraft(scope: Scope, change: (Draft) -> Pair<T?, Draft>): T? = draftWriteLock.withLock {
-        if (sourceScope == scope) return@withLock null
-        val saved = drafts[scope.key] ?: app.cache.read(scope, draftKind(scope))?.let(Draft::decode) ?: return@withLock null
-        val (value, next) = change(saved)
-        if (next != saved) { val encoded = next.encode(); app.cache.write(scope, draftKind(scope), encoded, true); drafts[scope.key] = next; savedDraft(scope, encoded) }
-        value
+
+    private suspend fun sendWaiting(owner: Scope, scope: Scope) {
+        while (outboxOwns(scope) && scope.key !in pausedClosedOutboxes) {
+            val active = outboxClient(owner) ?: return
+            val raw = app.cache.read(scope, "pending")
+            if (raw != null) {
+                if (!askAgainSaved(owner, scope, raw)) return
+                continue
+            }
+            val draft = app.cache.read(scope, draftKind(scope))?.let(Draft::decodeStored) ?: return
+            val interrupted = outboxHead(draft)?.takeIf { it.state == "sending" }
+            if (interrupted != null) {
+                if (!recoverMissingQueueReceipt(active, scope, interrupted)) return
+                continue
+            }
+            val waiting = nextOutboxToSend(draft) ?: return
+            if (waiting.deletedRetryChat.isNotBlank() && !waiting.unclaimedDeletedHistoryRetry()) return
+            var record = PendingSend.create(scope, Draft(waiting.text, attachments = waiting.attachments), waiting)
+                .copy(state = SEND_PREPARING, afterRowId = waiting.afterRowId)
+            val retryCurrent = deletedHistoryRetryPermit(active, record) ?: return
+            if (!awaitChatIdle(owner, scope)) return
+            val generation = sessionGeneration
+            val origin = originGeneration
+            fun current() = outboxClient(owner) === active && outboxOwns(scope) && scope.key !in pausedClosedOutboxes &&
+                generation == sessionGeneration && origin == originGeneration && retryCurrent()
+            if (!current()) continue
+            val c = active.detached()
+            if (!sendsBeforeWrite.add(record.submissionId)) { c.closeNative(); return }
+            var posting = false
+            try {
+                val history = c.get("/api/session", mapOf("session_id" to scope.session)).let { it.optJSONObject("session") ?: it }
+                if (!current()) continue
+                val hold = failedTurnHold(history.rows("messages"))
+                if (hold != null) {
+                    val attempts = draft.queued.associate { it.id to it.submissionId }
+                    val held = holdOutboxRows(scope, hold.first, hold.second, attempts) ?: return
+                    if (nextOutboxToSend(held) == null) return
+                }
+                val claim = app.cache.claimQueued(record, closed = true) ?: continue
+                publishOutboxRow(scope, record, claim.box)
+                if (!claim.ready) continue
+                var refusedAtBoundary = false
+                posting = sendsOnTheirWay.add(record.submissionId)
+                if (!posting) return
+                val result = try {
+                    c.post("/api/chat/start", askAgainBody(scope, record).apply { remove("resubmit") }) { canonical, staged ->
+                        fun requireCurrent() {
+                            if (!current()) {
+                                refusedAtBoundary = true
+                                throw NativeTurnNotSent("This conversation changed before sending")
+                            }
+                        }
+                        requireCurrent()
+                        val prepared = record.copy(state = if (canonical) "canonical" else "legacy", staged = staged.takeIf { it.length() > 0 }?.toString().orEmpty())
+                        prepared.requireQueueReceiptFits()
+                        if (!app.cache.replacePending(scope, record.encode(), prepared)) throw NativeTurnNotSent("This message changed before sending")
+                        record = prepared
+                        requireCurrent()
+                    }
+                } catch (e: CancellationException) { throw e } catch (e: Throwable) {
+                    val rowFailure = queueDeliveryRefused(e, waiting)
+                    val notSent = refusedAtBoundary || rowFailure != null || e is NativeTurnNotSent || requestNeverSent(e)
+                    if (notSent) {
+                        val saved = app.cache.finishQueued(record, record.encode(), deletedRetryAccepted = false) {
+                            when {
+                                refusedAtBoundary -> it.copy(state = "queued")
+                                rowFailure != null -> it.copy(state = rowFailure.state, outcome = rowFailure.outcome, held = rowFailure.held)
+                                refusedWithItsOwnWords(e) -> it.copy(state = "settled", outcome = "cancelled")
+                                else -> it.copy(state = "queued", outcome = OFFLINE_OUTCOME)
+                            }
+                        } ?: return
+                        publishOutboxRow(scope, record, saved)
+                        if (refusedAtBoundary || rowFailure != null) continue
+                    } else {
+                        askedAgain[record.submissionId] = reachEpoch
+                        if (answerLost(e)) lookForHermesAfterLostAnswer(active)
+                    }
+                    return
+                }
+                if (!retryCurrent() || !settleOutboxAnswer(record, record.encode(), result, closedDelivery = true)) return
+            } finally {
+                c.closeNative()
+                if (posting) sendsOnTheirWay -= record.submissionId
+                sendsBeforeWrite -= record.submissionId
+            }
+        }
+    }
+
+    private suspend fun recoverMissingQueueReceipt(active: BeaconClient, scope: Scope, item: QueuedMessage): Boolean {
+        val send = PendingSend.create(scope, Draft(item.text, attachments = item.attachments), item)
+        if (send.submissionId in sendsOnTheirWay || !sendsBeforeWrite.add(send.submissionId)) return false
+        val reader = active.detached()
+        try {
+            val payload = reader.get("/api/session", mapOf("session_id" to scope.session))
+            val rows = (payload.optJSONObject("session") ?: payload).rows("messages")
+            val found = savedSendRow(rows, item.submissionId, item.admissionId, item.rowId)
+            val canonical = reader.nativeSessionAuthority()
+            val saved = app.cache.resolveMissingQueueReceipt(send) {
+                when {
+                    found != null -> null
+                    canonical && item.attachments.isEmpty() -> it.copy(state = "queued")
+                    else -> it.copy(state = "settled", outcome = UNCONFIRMED_OUTCOME)
+                }
+            } ?: return false
+            publishOutboxRow(scope, send, saved)
+            if (found != null) releaseKeptFiles(scope, send.draft.attachments)
+            return true
+        } finally {
+            reader.closeNative()
+            sendsBeforeWrite -= send.submissionId
+        }
+    }
+
+    private suspend fun settleOutboxAnswer(send: PendingSend, raw: String, result: JSONObject, closedDelivery: Boolean = false,
+        commitIf: (() -> Boolean)? = null): Boolean {
+        val scope = send.scope
+        val status = result.string("status")
+        if (status == "unknown") {
+            val unknown = send.copy(admissionId = result.string("admission_id"))
+            app.cache.replacePending(scope, raw, unknown, commitIf = commitIf)
+            return false
+        }
+        val row = result.string("user_row_id")
+        val outcome = result.string("outcome")
+        val admissionId = result.string("admission_id").ifBlank { send.admissionId }
+        val cancelled = status == "terminal" && outcome in NOT_SENT_OUTCOMES && row.isBlank()
+        val evidence = buildMap {
+            if (!cancelled) {
+                putOutboxSendTime(send, row)
+                if (status != "terminal") put(RUN_MARKER, send.submissionId)
+                if (send.draft.attachments.isNotEmpty() || result.rows("attachment_receipts").isNotEmpty()) {
+                    val kind = pendingAttachmentsKind(send.submissionId)
+                    val previous = if (send.state == SEND_ADMITTED && result.rows("attachment_receipts").isEmpty()) app.cache.read(scope, kind) else null
+                    val payload = previous ?: attachmentRecord(keptAttachmentReceipts(result, send) ?: JSONArray(), send.draft.text, send.submissionId)
+                    put(kind, payload)
+                    if (row.isNotBlank()) put("attachments:$row", payload)
+                }
+            }
+        }
+        val opened = sourceScope == scope
+        // An admission with no user row can still be cancelled before Hermes starts it. A closed answer that names neither the admission nor the row leaves
+        // the words unnamed: it keeps the row and its receipt with an empty admission, so the copy is never deleted on a shape this build cannot settle.
+        val admitted = if ((closedDelivery || !opened || !foreground || send.state == SEND_ADMITTED) && row.isBlank() &&
+            status in setOf("queued", "started") && (admissionId.isNotBlank() || closedDelivery))
+            send.copy(state = SEND_ADMITTED, admissionId = admissionId, queued = true) else null
+        val retryAccepted = if (cancelled) false else if (admitted != null) null else true
+        val saved = app.cache.finishQueued(send, raw, evidence, admitted, deletedRetryAccepted = retryAccepted, commitIf = commitIf) { item ->
+            val accepted = item.offlineAccepted(send, result).copy(admissionId = admissionId, admissionStatus = admissionStatusOf(status))
+            when {
+                cancelled -> item.copy(state = "settled", outcome = outcome, admissionId = admissionId)
+                opened && status == "terminal" -> accepted.copy(state = "settled", outcome = outcome)
+                opened && row.isNotBlank() -> accepted.copy(state = "sent")
+                opened || admitted != null -> accepted.copy(afterRowId = item.afterRowId ?: send.afterRowId)
+                else -> null
+            }
+        } ?: return false
+        pendingStored[scope.key]?.takeIf { it.second == raw }?.let { pendingStored.remove(scope.key, it) }
+        publishOutboxRow(scope, send, saved)
+        if (retryAccepted != null && send.deletedRetryChat.isNotBlank()) refreshLocalDeletedHistory()
+        if (admitted != null && saved.queued.any(send::matches)) {
+            if (sourceScope == scope) {
+                pendingStored[scope.key] = admitted to admitted.encode()
+                pending[scope.key] = admitted
+            }
+            return true
+        }
+        val held = pending[scope.key]
+        if (held != null && held.id == send.id && held.submissionId == send.submissionId) {
+            pending.remove(scope.key, held)
+            if (sourceScope == scope && _chat.value.uncertain == send.id) _chat.update { it.copy(uncertain = "", status = "") }
+        }
+        if (!cancelled && (send.deletedRetryChat.isBlank() || retryAccepted == true))
+            releaseKeptFiles(scope, send.draft.attachments, send.deletedRetryChat.takeIf(String::isNotBlank)?.let { scope.copy(session = it) })
+        return true
+    }
+
+    /** A cold preparing claim can be released; a written canonical claim keeps its original submission id. */
+    private suspend fun askAgainSaved(owner: Scope, scope: Scope, raw: String): Boolean {
+        val send = runCatching { PendingSend.decode(scope, raw) }.getOrNull() ?: return false
+        if (send.replacement != null) return recoverReplacement(send, raw)
+        val active = outboxClient(owner) ?: return false
+        val retryReceipt = send.deletedRetryChat.isNotBlank() && send.state != SEND_PREPARING
+        val retryCurrent = deletedHistoryRetryPermit(active, send, receiptOnly = retryReceipt) ?: return false
+        if (!sendsBeforeWrite.add(send.submissionId)) return false
+        try {
+            if (send.state == SEND_PREPARING) {
+                if (!send.queued) return false
+                val saved = app.cache.finishQueued(send, raw, deletedRetryAccepted = false, commitIf = retryCurrent) {
+                    it.copy(state = "queued")
+                } ?: return false
+                publishOutboxRow(scope, send, saved)
+                return true
+            }
+            if (send.state == SEND_ADMITTED || retryReceipt) return settleClosedAdmission(owner, send, raw, active, retryCurrent)
+            if (!askableAgain(send)) return settleClosedUnreplayable(owner, send, raw)
+            if (askedAgain[send.submissionId] == reachEpoch) return false
+            val generation = sessionGeneration
+            val origin = originGeneration
+            fun current() = outboxClient(owner) === active && outboxOwns(scope) && scope.key !in pausedClosedOutboxes &&
+                generation == sessionGeneration && originGeneration == origin && retryCurrent()
+            val c = active.detached()
+            if (!sendsOnTheirWay.add(send.submissionId)) { c.closeNative(); return false }
+            askedAgain[send.submissionId] = reachEpoch
+            val result = try {
+                if (!c.nativeSessionAuthority()) return false
+                c.post("/api/chat/start", askAgainBody(scope, send)) { canonical, _ ->
+                    if (!canonical || app.cache.read(scope, "pending") != raw || !current())
+                        throw NativeTurnNotSent("This conversation changed before sending")
+                }
+            } catch (e: CancellationException) { throw e } catch (e: Throwable) {
+                if (e is NativePromptRefused) return finishRefusedPrompt(send, raw)
+                if (!admissionConflict(e)) return false
+                val saved = app.cache.finishQueued(send, raw, deletedRetryAccepted = false) { null } ?: return false
+                publishOutboxRow(scope, send, saved)
+                return true
+            } finally { c.closeNative(); sendsOnTheirWay -= send.submissionId }
+            return settleOutboxAnswer(send, raw, result, closedDelivery = true)
+        } finally { sendsBeforeWrite -= send.submissionId }
+    }
+
+    /**
+     * REVIEW-DELTA5-129 SHOULD 4: the admission is settled, so the copy the open chat showed as that turn goes on from it now instead of waiting for a
+     * later frame. The copy is matched by its admission only, so a submit id this app rewrote meanwhile cannot hide it.
+     */
+    private suspend fun settleOpenRun(scope: Scope) {
+        if (sourceScope != scope) return
+        val active = client ?: return
+        val request = ScopeSettlement(scope, active, originGeneration, sessionGeneration)
+        for (copy in _chat.value.queued.filter(::openRunCopyAwaitingSettlement)) {
+            readAdmittedRow(active, scope, copy.admissionId, request, listOf(0L))
+        }
+    }
+
+    /**
+     * REVIEW-DELTA5-129 SHOULD 4: this chat was stopped and this process ended before the interrupt frame arrived. The turn is over, so the copy
+     * Hermes accepted for it cannot stay accepted: it is settled as interrupted here, before the chat drains anything, and the saved Stop goes.
+     */
+    private suspend fun settleSavedStop(scope: Scope) {
+        val admission = stoppedTurnId(app.cache.read(scope, STOP_MARKER))
+        if (admission.isBlank()) { app.cache.delete(scope, STOP_MARKER); return }
+        val copy = _chat.value.queued.firstOrNull { it.kind == "queue" && it.admissionId == admission && it.state in setOf("accepted", "unknown") }
+        if (copy != null) updateQueued(scope, copy.id) { row ->
+            if (row.admissionId == admission && row.state in setOf("accepted", "unknown")) row.afterReceipt("settled", "interrupted", "terminal") else row
+        }
+        app.cache.delete(scope, STOP_MARKER)
+    }
+
+    private suspend fun settleClosedAdmission(owner: Scope, send: PendingSend, raw: String, active: BeaconClient,
+        retryCurrent: () -> Boolean): Boolean {
+        fun current() = outboxClient(owner) === active && retryCurrent()
+        val scope = send.scope
+        if (!current() || (send.deletedRetryChat.isNotBlank() && app.cache.snapshot(scope, "pending").value != raw)) return false
+        val reader = active.detached()
+        suspend fun proof(): JSONObject? {
+            if (!current()) return null
+            val receipt = try { admissionReceipt(reader, scope, send.submissionId, send.admissionId)?.first }
+                catch (e: CancellationException) { throw e } catch (_: Exception) { null }
+            if (!current()) return null
+            if (receipt?.string("status") == "terminal" || receipt?.string("user_row_id")?.isNotBlank() == true) return receipt
+            val response = try { reader.get("/api/session", mapOf("session_id" to scope.session)) }
+                catch (e: CancellationException) { throw e } catch (_: Exception) { return null }
+            val rows = (response.optJSONObject("session") ?: response).rows("messages")
+            val row = savedSendRow(rows, send.submissionId, send.admissionId, send.rowId) ?: return null
+            return json("status" to "started", "user_row_id" to row, "admission_id" to send.admissionId)
+        }
+        try {
+            val result = proof() ?: if (current() && awaitChatIdle(owner, scope)) proof() else null
+            return result != null && current() && settleOutboxAnswer(send, raw, result,
+                commitIf = retryCurrent.takeIf { send.deletedRetryChat.isNotBlank() })
+        } finally { reader.closeNative() }
+    }
+
+    private suspend fun settleClosedUnreplayable(owner: Scope, send: PendingSend, raw: String): Boolean {
+        val scope = send.scope
+        if (!send.queued || !awaitChatIdle(owner, scope)) return false
+        val reader = outboxClient(owner)?.detached() ?: return false
+        try {
+            val response = reader.get("/api/session", mapOf("session_id" to scope.session))
+            val rows = (response.optJSONObject("session") ?: response).rows("messages")
+            val row = savedSendRow(rows, send.submissionId.takeIf { send.submissionSaved }.orEmpty(), send.admissionId, send.rowId)
+            if (row != null) return settleOutboxAnswer(send, raw, json("status" to "terminal", "user_row_id" to row))
+            val canonical = reader.nativeSessionAuthority()
+            if (!sendNobodyCanName(send) { canonical }) return false
+            val saved = app.cache.finishQueued(send, raw) { it.keepUnconfirmed(send) } ?: return false
+            publishOutboxRow(scope, send, saved)
+            return true
+        } finally { reader.closeNative() }
+    }
+
+    /** Wait on the conversation's own stream, with bounded reads for missed terminal frames. */
+    private suspend fun awaitChatIdle(owner: Scope, scope: Scope): Boolean = coroutineScope {
+        suspend fun look(): Pair<String, String?>? {
+            val c = outboxClient(owner)?.detached() ?: return null
+            return try { c.recoveredNativeSession(scope.session, LostTurnClose.Never) }
+            catch (e: CancellationException) { throw e } catch (_: Exception) { null }
+            finally { c.closeNative() }
+        }
+        val (runtime, status) = look() ?: return@coroutineScope false
+        if (status == "idle") return@coroutineScope true
+        if (status == "lost" || !outboxOwns(scope)) return@coroutineScope false
+        val heard = Channel<Boolean>(Channel.CONFLATED)
+        outboxWaiters[scope.key] = heard
+        val existing = streams[scope.key]?.takeIf { it.isActive }
+        val existingEnd = existing?.invokeOnCompletion { heard.close() }
+        val watcher = if (existing != null) null else launch {
+            val follower = outboxClient(owner)?.detached()
+            try {
+                follower?.nativeStream("/api/chat/stream", mapOf("session_id" to scope.session, "stream_id" to runtime)) { event ->
+                    noteOutboxFrame(scope, runtime, event)
+                }
+            } catch (e: CancellationException) { throw e } catch (_: Exception) { /* A stream cut leaves the row listed for the connection return. */ }
+            finally { heard.close(); follower?.closeNative() }
+        }
+        try { awaitOutboxStream(heard, { outboxOwns(scope) && outboxClient(owner) != null }) { look()?.second } }
+        finally {
+            outboxWaiters.remove(scope.key, heard)
+            existingEnd?.dispose()
+            watcher?.cancel()
+            heard.cancel()
+        }
     }
     /** D6: Hermes answers again (the network came back, or a reach check got through): a message waiting in the open chat's box goes now. */
     private fun drainOpenQueue() {
         val scope = sourceScope ?: return
         val active = client ?: return
-        if (phoneQueueHead()?.state == "queued") drainQueued(scope, active)
+        drainQueued(scope, active)
     }
     /** D7: why a tap on Send would be refused now, or null when it sends. The button is off while this is not null; send() says the same line. */
-    internal fun sendRefusal(): String? = when {
-        !canonicalConversationReady(client?.scope ?: cachedOwnerScope, sourceScope, _chat.value.sessionId, _ui.value.tab == "Beacon", (client?.scope ?: cachedOwnerScope)?.let(::readBeaconSessionHandle),
-            _ui.value.beaconOpening, _ui.value.beaconError.isNotBlank(), preferences.value.assistantProfile) -> if (_ui.value.tab == "Beacon") "Open ${dev.hermes.android.data.currentAssistantName} first. Your draft is kept." else "Open a chat first."
+    private fun canOpenOnSend() = client != null && canComposeInitialChat() && initialCreateFailed(_ui.value.newChatError)
+    internal fun sendRefusal(): String? = if (canOpenOnSend()) null else conversationRefusal() ?: when {
+        _chat.value.historySettlementFailed -> "Couldn't load this chat · retry"
+        _chat.value.confirmedDeleted && confirmedHistoryCurrent?.invoke() == true -> null
         _chat.value.raw.length() == 0 -> "Wait for this chat to load."
+        // A Try again / Edit holds the chat's send until its words leave the box (they go first).
+        _replacing.value?.takeIf { it.scope == sourceScope && it.standsIn(_chat.value.queued) } != null -> "Wait for the current reply first."
         else -> null
     }
     private suspend fun acceptedWithoutRow(scope: Scope, result: JSONObject, send: PendingSend, request: ScopeSettlement) {
         if (!request.current()) return
-        saveUnlinkedAcceptance(scope, result, send, request)
-        if (!request.current()) return
-        if (send.draft.attachments.isNotEmpty() || result.rows("attachment_receipts").isNotEmpty()) {
-            // A queued acceptance has no row yet; keep the sent files under the runtime and move them to
-            // the persisted user row when its receipt settles (bindPersistedInput), so a reopen keeps them.
-            val attachments = keptAttachmentReceipts(result, send.draft) ?: JSONArray()
-            val payload = attachmentRecord(attachments, send.draft.text, send.submissionId)
-            optionalLocalSave { app.cache.write(scope, pendingAttachmentsKind(send.submissionId), payload) }
-            if (result.string("user_row_id").isNotBlank()) {
-                optionalLocalSave { app.cache.write(scope, "attachments:${result.optLong("user_row_id")}", payload) }
+        if (send.queued) {
+            _chat.update { it.copy(raw = it.raw.copy().put("_display_submission_id", send.submissionId).put("_display_admission_id", result.string("admission_id"))) }
+            if (!settleOutboxAnswer(send, savedPendingRaw(send), result)) return
+        } else {
+            saveUnlinkedAcceptance(scope, result, send, request)
+            if (!request.current()) return
+            if (send.draft.attachments.isNotEmpty() || result.rows("attachment_receipts").isNotEmpty()) {
+                val attachments = keptAttachmentReceipts(result, send) ?: JSONArray()
+                val payload = attachmentRecord(attachments, send.draft.text, send.submissionId)
+                optionalLocalSave { app.cache.write(scope, pendingAttachmentsKind(send.submissionId), payload) }
+                if (result.string("user_row_id").isNotBlank()) {
+                    optionalLocalSave { app.cache.write(scope, "attachments:${result.optLong("user_row_id")}", payload) }
+                }
             }
+            // A terminal cancellation keeps the files with the Not sent copy.
+            if (!(result.string("status") == "terminal" && result.string("outcome") in NOT_SENT_OUTCOMES))
+                releaseKeptFiles(scope, send.draft.attachments)
+            check(deletePending(send)) { "The saved send receipt changed" }
+            pending.remove(scope.key, send); sentComposerEdits.remove(scope.key)
+            if (request.current() && _chat.value.uncertain == send.id) _chat.update { it.copy(uncertain = "", status = "") }
         }
-        // Hermes admitted the message, row known or not, so it holds the sent files (file.attach answered before the submit): the copies kept on this phone go.
-        // An admission Hermes cancelled before it started goes back to the box as "Not sent" and keeps its files for the retry.
-        if (!(result.string("status") == "terminal" && result.string("outcome") in NOT_SENT_OUTCOMES)) releaseKeptFiles(scope, send.draft.attachments)
-        check(deletePending(send)) { "The saved send receipt changed" }
-        pending.remove(scope.key, send); sentComposerRevision.remove(scope.key)
-        if (request.current() && _chat.value.uncertain == send.id) _chat.update { it.copy(uncertain = "", status = "") }
+        if (!request.current()) return
         if (result.string("status") == "queued" && request.current() && foreground && !followsHere(scope)) {
             val follower = client?.detached() ?: return
             try {
@@ -6932,31 +9278,32 @@ class BeaconViewModel(application: Application, private val saved: SavedStateHan
     }
     private suspend fun saveUnlinkedAcceptance(scope: Scope, result: JSONObject, send: PendingSend, request: ScopeSettlement) {
         if (request.current()) _chat.update { it.copy(raw = it.raw.copy().put("_display_submission_id", send.submissionId).put("_display_admission_id", result.string("admission_id"))) }
-        val item = if (send.queued) null else QueuedMessage(send.draft.text, send.draft.attachments, send.model, send.provider,
-            id = send.id, createdAt = send.createdAt, state = "accepted", submissionId = send.submissionId, afterRowId = send.afterRowId)
-        if (item != null) {
-            val saved = draftWriteLock.withLock {
-                if (!request.current()) return@withLock null
-                val current = draft()
-                val canClear = sentComposerRevision[scope.key] == (send.id to composerRevision)
-                // Hermes says whether it started this admission or holds it queued behind another turn; blue ticks need that (QueuedMessage.queuedBehindAnotherTurn).
-                val retained = item.copy(admissionId = result.string("admission_id"), admissionStatus = admissionStatusOf(result.string("status")))
-                val queue = if (current.queued.any { it.id == item.id }) current.queued.map { if (it.id == item.id) retained else it } else current.queued + retained
-                val next = (if (canClear) current.afterAccepted(send.draft) else current).copy(queued = queue)
-                val encoded = next.encode(); app.cache.write(scope, draftKind(scope), encoded, true); drafts[scope.key] = next; savedDraft(scope, encoded)
-                next to canClear
-            } ?: return
-            val (next, canClear) = saved
-            if (request.current()) {
-                if (canClear && sentComposerRevision[scope.key] == (send.id to composerRevision) && _composer.value.text == send.draft.text &&
-                    _attachments.value.map { it.toString() } == send.draft.attachments.map { it.toString() }) {
-                    _composer.value = TextFieldValue(); _attachments.value = emptyList(); composerRevision++
-                }
-                val retained = next.queued.first { it.id == item.id }
-                _chat.update { current -> current.copy(queued = if (current.queued.any { it.id == item.id }) current.queued.map { if (it.id == item.id) retained else it } else current.queued + retained) }
-                checkpointNow()
+        val item = QueuedMessage(send.draft.text, send.draft.attachments, send.model, send.provider,
+            id = send.id, createdAt = send.createdAt, state = "accepted", sentAt = send.sentAt, submissionId = send.submissionId, afterRowId = send.afterRowId)
+        val saved = draftWriteLock.withLock {
+            if (!request.current()) return@withLock null
+            val current = draft()
+            val canClear = sentComposerEdits[scope.key] == (send.id to composerEdits)
+            // Hermes says whether it started this admission or holds it queued behind another turn; blue ticks need that (QueuedMessage.queuedBehindAnotherTurn).
+            val retained = item.copy(admissionId = result.string("admission_id"), admissionStatus = admissionStatusOf(result.string("status")))
+            val next = app.cache.changeBox(scope) { stored ->
+                val rows = stored?.queued.orEmpty()
+                val queue = if (rows.any { it.id == item.id }) rows.map { if (send.matches(it)) retained else it } else rows + retained
+                (if (canClear) current.afterAccepted(send.draft) else current).copy(queued = queue)
+            } ?: return@withLock null
+            drafts[scope.key] = next; savedDraft(scope, next)
+            next to canClear
+        } ?: return
+        val (next, canClear) = saved
+        if (request.current()) {
+            if (canClear && sentComposerEdits[scope.key] == (send.id to composerEdits) && _composer.value.text == send.draft.text &&
+                _attachments.value.map { it.toString() } == send.draft.attachments.map { it.toString() }) {
+                _composer.value = TextFieldValue(); _attachments.value = emptyList(); composerRevision++
             }
-        } else check(updateQueued(scope, send.id) { it.copy(state = "accepted", admissionId = result.string("admission_id"), afterRowId = send.afterRowId, admissionStatus = admissionStatusOf(result.string("status"))) })
+            val retained = next.queued.firstOrNull(send::matches)
+            if (retained != null) _chat.update { current -> current.copy(queued = if (current.queued.any { it.id == item.id }) current.queued.map { if (send.matches(it)) retained else it } else current.queued + retained) }
+            checkpointNow()
+        }
     }
     private suspend fun accepted(scope: Scope, c: BeaconClient, result: JSONObject, send: PendingSend, request: ScopeSettlement) {
         val sent = send.draft
@@ -6966,22 +9313,18 @@ class BeaconViewModel(application: Application, private val saved: SavedStateHan
         require(c.scope == scope.copy(session = "")) { "The receipt belongs to another account" }
         if (request.current()) _chat.update { it.copy(raw = it.raw.copy().put("_display_submission_id", send.submissionId).put("_display_admission_id", result.string("admission_id"))) }
         val identified = send.copy(rowId = result.string("user_row_id"), admissionId = result.string("admission_id"))
+        if (identified.rowId.isNotBlank() && send.sentAt > 0) optionalLocalSave { app.cache.write(scope, "message-time:user:${identified.rowId}", send.sentAt.toString()) }
         if (identified != send) {
             savePending(identified)
             if (!request.current()) return
-            if (pending[scope.key]?.id == send.id) pending[scope.key] = identified
+            if (pending[scope.key]?.let { it.id == send.id && it.submissionId == send.submissionId } == true) pending[scope.key] = identified
         }
-        if (identified.rowId.isBlank()) saveUnlinkedAcceptance(scope, result, send, request)
-        else if (send.queued) {
-            check(updateQueued(scope, send.id) { it.copy(state = if (identified.rowId.isBlank()) "accepted" else "sent", rowId = identified.rowId, admissionId = identified.admissionId) }) {
-                "This queued message changed. Check it before sending."
-            }
-        }
-        if (send.draft.attachments.isNotEmpty() || result.rows("attachment_receipts").isNotEmpty()) {
+        if (!send.queued && identified.rowId.isBlank()) saveUnlinkedAcceptance(scope, result, send, request)
+        if (!send.queued && (send.draft.attachments.isNotEmpty() || result.rows("attachment_receipts").isNotEmpty())) {
             // The sent turn's own attachments are the receipt for this exact user row. Native file uploads
             // return attachment_receipts; an image attached directly to the turn returns the row without
             // them, so the draft's own attachments keep the row's local display identity after a reopen.
-            val attachments = keptAttachmentReceipts(result, send.draft) ?: JSONArray()
+            val attachments = keptAttachmentReceipts(result, send) ?: JSONArray()
             val payload = attachmentRecord(attachments, sent.text, send.submissionId)
             optionalLocalSave { app.cache.write(scope, pendingAttachmentsKind(send.submissionId), payload) }
             // Hermes holds the sent files now (its own copies under attachments/); the copies kept on this phone go.
@@ -6990,7 +9333,7 @@ class BeaconViewModel(application: Application, private val saved: SavedStateHan
                 optionalLocalSave { app.cache.write(scope, "attachments:${result.optLong("user_row_id")}", payload) }
             }
         }
-        if (!request.current() || !promptDelivered(scope, identified, result, accepted = true, request = request)) return
+        if (!request.current() || !promptDelivered(scope, identified, result, accepted = true, request = request, queueReceipt = result)) return
         val frameKey = "${scope.key}:${result.getString("stream_id")}"
         liveFrames.remove(frameKey); persistedTurns.remove(frameKey)
         optionalLocalSave { app.cache.delete(scope, "live:${result.getString("stream_id")}") }
@@ -7000,10 +9343,14 @@ class BeaconViewModel(application: Application, private val saved: SavedStateHan
         if (request.current()) _chat.update { state ->
             val row = result.string("user_row_id")
             val receipt = result.optJSONArray("attachment_receipts") ?: JSONArray()
-            val confirmed = json("row_id" to row, "role" to "user", "content" to sent.text, "attachments" to receipt, "timestamp" to System.currentTimeMillis() / 1000.0)
+            val confirmed = json("row_id" to row, "role" to "user", "content" to sent.text, "attachments" to receipt, "_sent_at" to send.sentAt)
             val append = row.isNotBlank() && state.messages.none { it.id == row }
-            state.copy(messages = if (append) state.messages + Message.from(confirmed, state.messages.size, scope.session) else state.messages,
-                raw = if (append) state.raw.copy().put("messages", JSONArray(state.raw.rows("messages") + confirmed)) else state.raw,
+            val before = state.messages.indexOfFirst { (it.id.toLongOrNull() ?: 0) > (row.toLongOrNull() ?: Long.MAX_VALUE) }.let { if (it < 0) state.messages.size else it }
+            val rawRows = state.raw.rows("messages")
+            val rawBefore = rawRows.indexOfFirst { (it.string("row_id", it.string("_row_id", it.string("id"))).toLongOrNull() ?: 0) > (row.toLongOrNull() ?: Long.MAX_VALUE) }
+            state.copy(messages = if (append) state.messages.toMutableList().apply { add(before, Message.from(confirmed, before, scope.session)) } else state.messages,
+                raw = if (append) state.raw.copy().put("messages", JSONArray(rawRows.toMutableList().apply { add(if (rawBefore < 0) size else rawBefore, confirmed) })) else state.raw,
+                acknowledgedPrompt = row.takeIf(String::isNotBlank)?.let { send.submissionId to it },
                 uncertain = "", streamId = result.getString("stream_id"), status = "Working", liveText = "", liveReasoning = "", liveTools = emptyList(), liveSealed = emptyList(), liveSealedAt = emptyList(), liveBase = 0, liveBasePrompt = "", liveOrdinal = 0)
         }
         attachStream(c, scope, result.getString("stream_id"))
@@ -7012,20 +9359,28 @@ class BeaconViewModel(application: Application, private val saved: SavedStateHan
      * The large files kept on this phone for [items] (ChatAttachmentStore), once nothing here still needs them: Hermes holds them, or the message they belong to
      * is gone. A file the composer, the saved draft or a message waiting in the box still lists stays (it is still to be sent).
      */
-    private suspend fun releaseKeptFiles(scope: Scope, items: List<JSONObject>) {
+    private suspend fun releaseKeptFiles(scope: Scope, items: List<JSONObject>, alsoUsedIn: Scope? = null) {
         val kept = items.filter { it.optBoolean("staged_file") }
         if (kept.isEmpty()) return
         val draft = drafts[scope.key] ?: try { app.cache.read(scope, draftKind(scope))?.let(Draft::decode) } catch (e: Exception) { if (e is CancellationException) throw e; return }
+        val original = alsoUsedIn?.let {
+            try { app.cache.read(it, "draft")?.let(Draft::decodeStored) }
+            catch (e: Exception) { if (e is CancellationException) throw e; return }
+        }
         val inUse = ((if (sourceScope == scope) _attachments.value else emptyList()) + draft?.attachments.orEmpty() +
-            draft?.queued.orEmpty().filter { it.inBox() }.flatMap { it.attachments }).map { it.string("id") }.toSet()
+            draft?.queued.orEmpty().filter { it.inBox() }.flatMap { it.attachments } + original?.attachments.orEmpty() +
+            original?.queued.orEmpty().filter { it.inBox() }.flatMap { it.attachments }).map { it.string("id") }.toSet()
         withContext(Dispatchers.IO) { ChatAttachmentStore.deleteAll(kept.filter { it.string("id") !in inUse }) }
     }
     /** Hermes holds the prompt, whether its start was acknowledged or only found in history: the first-prompt markers, the receipt and the draft are done with. */
-    private suspend fun promptDelivered(scope: Scope, send: PendingSend, response: JSONObject, accepted: Boolean, request: ScopeSettlement): Boolean {
+    private suspend fun promptDelivered(
+        scope: Scope, send: PendingSend, response: JSONObject, accepted: Boolean, request: ScopeSettlement,
+        queueReceipt: JSONObject,
+    ): Boolean {
         if (!request.current()) return false
         val owner = scope.copy(session = "")
         // From here a restart cannot lose the reply: the marker tells the next cold open to ask Hermes (a history-found send may already be over; the ask settles it).
-        optionalLocalSave { app.cache.write(scope, RUN_MARKER, send.submissionId) }
+        if (!send.queued) optionalLocalSave { app.cache.write(scope, RUN_MARKER, send.submissionId) }
         if (!request.current()) return false
         // The creating socket owns only the first accepted prompt; later turns resume by stored identity.
         clientCreatedSessions.remove(scope.key)
@@ -7035,10 +9390,11 @@ class BeaconViewModel(application: Application, private val saved: SavedStateHan
         if (client?.scope == owner) refreshSessions()
         if (initialShells[owner.key] == scope.session) { initialShells.remove(owner.key); optionalLocalSave { app.cache.delete(owner, "new-chat-shell") } }
         if (!request.current()) return false
-        if (!deletePending(send)) return false
+        val retired = if (send.queued) settleOutboxAnswer(send, savedPendingRaw(send), queueReceipt) else deletePending(send)
+        if (!retired) return false
         pending.remove(scope.key, send)
         if (!send.queued) clearSentDraft(scope, send, request)
-        sentComposerRevision.remove(scope.key)
+        sentComposerEdits.remove(scope.key)
         if (readBeaconSessionHandle(owner) == scope.session) viewModelScope.launch {
             delay(3_000)
             client?.takeIf { it.scope == owner }?.let { registerAssistantChat(it.detached(), scope.session) }
@@ -7057,20 +9413,76 @@ class BeaconViewModel(application: Application, private val saved: SavedStateHan
         val runtime = result.string("stream_id")
         return if (runtime.isBlank()) null else result to runtime
     }
-    private suspend fun reconcile(scope: Scope, c: BeaconClient, quiet: Boolean = false) {
+    private val receiptChecks = mutableMapOf<Triple<String, Int, Int>, Job>()
+
+    private fun watchPendingReceipt(scope: Scope, active: BeaconClient, id: String) {
+        val key = Triple(id, originGeneration, sessionGeneration)
+        if (receiptChecks[key]?.isActive == true) return
+        val request = ScopeSettlement(scope, active, originGeneration, sessionGeneration)
+        val job = viewModelScope.launch {
+            var pause = 750L
+            while (request.current() && foreground) {
+                delay(pause)
+                pause = (pause * 2).coerceAtMost(20_000L)
+                if (!request.current() || !foreground) break
+                val send = pending[scope.key]?.takeIf { it.id == id }
+                if (send == null) {
+                    val copy = _chat.value.queued.firstOrNull { it.id == id && it.rowId.isBlank() && it.state == "accepted" }
+                    if (copy != null && copy.admissionId.isNotBlank()) readAdmittedRow(active, scope, copy.admissionId, request, ADMITTED_ROW_READS_MS)
+                    break
+                }
+                val reader = active.detached()
+                try {
+                    val result = reader.get("/api/session", mapOf("session_id" to scope.session))
+                    if (!request.current() || pending[scope.key] !== send) continue
+                    val rows = (result.optJSONObject("session") ?: result).rows("messages")
+                    if (savedSendRow(rows, send.submissionId.takeIf { send.submissionSaved }.orEmpty(), send.admissionId, send.rowId) != null ||
+                        (send.admissionId.isNotBlank() || send.deletedRetryChat.isNotBlank()) && send.submissionId !in sendsOnTheirWay ||
+                        send.submissionId !in sendsOnTheirWay && sendNobodyCanName(send) { runCatching { reader.nativeSessionAuthority() }.getOrDefault(true) } ||
+                        send.state == SEND_PREPARING && send.submissionId !in sendsBeforeWrite) {
+                        reconcile(scope, reader, quiet = true, history = result)
+                    } else if (send.state == "canonical" && send.submissionId !in sendsOnTheirWay && askJobs[id]?.isActive != true) {
+                        askedAgain.remove(id)
+                        askAgainUnconfirmed()
+                    }
+                } catch (e: Exception) { if (e is CancellationException) throw e }
+                finally { reader.closeNative() }
+            }
+        }
+        receiptChecks[key] = job
+        job.invokeOnCompletion { if (receiptChecks[key] === job) receiptChecks.remove(key) }
+    }
+
+    private suspend fun reconcile(scope: Scope, c: BeaconClient, quiet: Boolean = false, history: JSONObject? = null) {
         val active = client ?: return
         val request = ScopeSettlement(scope, active, originGeneration, sessionGeneration)
-        val send = pending[scope.key] ?: return
-        val result = c.get("/api/session", mapOf("session_id" to scope.session))
+        val held = pending[scope.key] ?: return
+        if (held.queued && held.submissionId !in sendsBeforeWrite && held.submissionId !in sendsOnTheirWay) {
+            val saved = app.cache.readMany(scope, listOf(draftKind(scope), "pending"))
+            if (!request.current() || pending[scope.key] !== held) return
+            if (saved["pending"] == null) {
+                pending.remove(scope.key, held)
+                pendingStored[scope.key]?.takeIf { it.first == held }?.let { pendingStored.remove(scope.key, it) }
+                saved[draftKind(scope)]?.let { publishOutboxRow(scope, held, Draft.decodeStored(it)) }
+                if (_chat.value.uncertain == held.id) _chat.update { it.copy(uncertain = "", status = "") }
+                return
+            }
+        }
+        val send = if (held.state == SEND_PREPARING && held.submissionId !in sendsBeforeWrite) settledPreparing(scope, held) ?: return else held
+        watchPendingReceipt(scope, active, send.id)
+        val result = history ?: c.get("/api/session", mapOf("session_id" to scope.session))
         if (!request.current() || client?.scope != c.scope || pending[scope.key] !== send) return
         renderSession(result, scope)
         if (!request.current() || pending[scope.key] !== send) return
-        if (sendArrived(send.rowId, _chat.value.messages)) {
+        val rows = (result.optJSONObject("session") ?: result).rows("messages")
+        val row = savedSendRow(rows, send.submissionId.takeIf { send.submissionSaved }.orEmpty(), send.admissionId, send.rowId)
+        if (row != null && sendArrived(row, _chat.value.messages)) {
             // History holds the message: settle it as an accepted send does instead of asking again.
-            if (send.queued) updateQueued(scope, send.id) { it.copy(state = "sent", rowId = send.rowId, admissionId = send.admissionId) }
-            if (!request.current() || !promptDelivered(scope, send, result, accepted = false, request = request)) return
+            if (!send.queued && send.sentAt > 0) optionalLocalSave { app.cache.write(scope, "message-time:user:$row", send.sentAt.toString()) }
+            val receipt = json("status" to "started", "user_row_id" to row, "admission_id" to send.admissionId)
+            if (!request.current() || !promptDelivered(scope, send, result, accepted = false, request = request, queueReceipt = receipt)) return
             if (sourceScope == scope) _chat.update { it.copy(uncertain = "", status = "") }
-            notice("Your message arrived.")
+            if (foreground && request.current() && !followsHere(scope)) recoverForeground()
             return
         }
         val admission = try { admissionReceipt(c, scope, send.submissionId, send.admissionId) }
@@ -7078,6 +9490,7 @@ class BeaconViewModel(application: Application, private val saved: SavedStateHan
         if (!request.current() || pending[scope.key] !== send) return
         if (admission != null) {
             val receipt = admission.first
+            if (send.state == SEND_ADMITTED && receipt.string("user_row_id").isBlank() && receipt.string("status") in setOf("queued", "started")) return
             when (receipt.string("status")) {
                 "queued" -> { acceptedWithoutRow(scope, receipt, send, request); return }
                 "started" -> {
@@ -7087,67 +9500,91 @@ class BeaconViewModel(application: Application, private val saved: SavedStateHan
                 "terminal" -> {
                     acceptedWithoutRow(scope, receipt, send, request)
                     if (request.current()) {
-                        updateQueued(scope, send.id) { it.copy(state = "settled", outcome = receipt.string("outcome")) }
+                        if (!send.queued) updateQueued(scope, send.id, submissionId = send.submissionId) { it.copy(state = "settled", outcome = receipt.string("outcome")) }
                         client?.let { drainQueued(scope, it) }
                     }
                     return
                 }
             }
         }
-        if (quiet) return
+        // fixrev-send-129 (MUST 1): a send Hermes can never name holds nothing once its turn is over; its copy stays in the chat, never sent again.
+        if (send.submissionId !in sendsOnTheirWay && sendNobodyCanName(send) { runCatching { c.nativeSessionAuthority() }.getOrDefault(true) } &&
+            keepUnconfirmedCopy(scope, send, request)) return
+        // A refused keep may have suspended while another look settled this send: the bubble is only this send's while it is still pending.
+        if (!request.current() || pending[scope.key] !== send) return
         _chat.update { it.copy(uncertain = send.id, status = "") }
-        notice("Tap your message to check it.")
+        if (!quiet) askAgainUnconfirmed()
+    }
+    /**
+     * REREVIEW-FIXES-129 MUST 1: a 'preparing' copy whose sender has ended (a staging that failed after its chat was left, an outbox send) follows its saved
+     * record. Still preparing, it was never written: back to the box. Written since (canonical or legacy): the record is adopted. Gone: the copy goes.
+     * The send to reconcile, or null when nothing is left to reconcile.
+     */
+    private suspend fun settledPreparing(scope: Scope, held: PendingSend): PendingSend? {
+        val raw = try { app.cache.read(scope, "pending") } catch (e: Exception) { if (e is CancellationException) throw e; return held }
+        if (pending[scope.key] !== held) return null
+        val saved = raw?.let { runCatching { PendingSend.decode(scope, it) }.getOrNull() }?.takeIf { it.id == held.id && it.submissionId == held.submissionId }
+        when {
+            saved == null -> {
+                pending.remove(scope.key, held)
+                if (sourceScope == scope && _chat.value.uncertain == held.id) _chat.update { it.copy(uncertain = "", status = "") }
+            }
+            saved.state == SEND_PREPARING -> { pendingStored[scope.key] = saved to raw; returnedBeforeWrite(scope, saved) }
+            else -> { pendingStored[scope.key] = saved to raw; pending[scope.key] = saved; return saved }
+        }
+        return null
+    }
+    /**
+     * fixrev-send-129 (REVIEW-5LANES-129 MUST 1): a send nothing can name (a legacy route's lost answer), once Hermes says the chat is idle, stays in the
+     * chat as a settled copy with one grey tick, never sent again; history then shows it as its row when the words match. What waits behind it can go.
+     */
+    private suspend fun keepUnconfirmedCopy(scope: Scope, send: PendingSend, request: ScopeSettlement): Boolean {
+        val active = client ?: return false
+        val probe = active.detached()
+        val history = try {
+            val idle = probe.recoveredNativeSessionStatus(scope.session, LostTurnClose.Never) == "idle"
+            if (!idle || !request.current() || pending[scope.key] !== send) return false
+            probe.get("/api/session", mapOf("session_id" to scope.session)).takeIf { request.current() && pending[scope.key] === send } ?: return false
+        } catch (e: Throwable) { if (e is CancellationException) throw e; return false }
+        finally { probe.closeNative() }
+        try {
+            if (send.queued) {
+                // The kept copy needs the original boundary to pair with its own saved row.
+                if (!finishClaim(send) {
+                    it.keepUnconfirmed(send)
+                }) return false
+            } else {
+                returnUnsentWords(scope, send, offline = false, unconfirmed = true)
+                if (!deletePending(send)) return false
+            }
+        } catch (e: Throwable) { if (e is CancellationException) throw e; return false }
+        // Settled from here (the copy is saved and its record gone): the history render and the drain are best effort.
+        pending.remove(scope.key, send)
+        sentComposerEdits[scope.key]?.takeIf { it.first == send.id }?.let { sentComposerEdits.remove(scope.key) }
+        if (sourceScope == scope && _chat.value.uncertain == send.id) _chat.update { it.copy(uncertain = "", status = "") }
+        try { renderSession(history, scope) } catch (e: Throwable) { if (e is CancellationException) throw e }
+        if (request.current()) drainQueued(scope, active)
+        return true
     }
     private suspend fun clearSentDraft(scope: Scope, sent: PendingSend, request: ScopeSettlement) {
-        val revision = sentComposerRevision[scope.key]?.takeIf { it.first == sent.id }?.second ?: return
-        if (!request.current() || composerRevision != revision) return
+        val edits = sentComposerEdits[scope.key]?.takeIf { it.first == sent.id }?.second ?: return
+        if (!request.current() || composerEdits != edits) return
         draftWriteLock.withLock {
-            if (!request.current() || composerRevision != revision) return@withLock null
+            if (!request.current() || composerEdits != edits) return@withLock null
             val current = draft(); val next = current.afterAccepted(sent.draft)
             if (next == current) return@withLock null
-            val encoded = next.encode(); app.cache.write(scope, draftKind(scope), encoded, next.queued.isNotEmpty()); drafts[scope.key] = next; savedDraft(scope, encoded)
+            drafts[scope.key] = checkpointDraft(scope, next)
             next
         } ?: return
-        if (request.current() && composerRevision == revision && _composer.value.text == sent.draft.text &&
+        if (request.current() && composerEdits == edits && _composer.value.text == sent.draft.text &&
             _attachments.value.map { it.toString() } == sent.draft.attachments.map { it.toString() }) {
             _composer.value = TextFieldValue(); _attachments.value = emptyList(); composerRevision++
         }
         if (request.current()) checkpointNow()
     }
-    fun reviewPendingSend(resend: Boolean = false) = viewModelScope.launch {
-        val scope = sourceScope ?: return@launch
-        val generation = sessionGeneration; val origin = originGeneration; val active = client
-        val owner = client?.scope ?: cachedOwnerScope
-        val unknown = pending[scope.key] ?: return@launch
-        // Follow-up 5: Hermes is being asked about it under its own identity; its answer settles it first (a resend now could make it twice).
-        if (askJobs[unknown.id]?.isActive == true) return@launch
-        if (scope.copy(session = "") != owner) { notice("Reopen this chat to check the message."); return@launch }
-        if (resend && client == null) { notice("Reconnect before resending. Your draft is kept."); return@launch }
-        try {
-            checkpointJob?.cancelAndJoin()
-            val retained = draftWriteLock.withLock {
-                if (sourceScope != scope || sessionGeneration != generation || originGeneration != origin || client !== active) return@withLock false
-                val current = draft()
-                val item = current.queued.firstOrNull { it.id == unknown.id } ?: QueuedMessage(unknown.draft.text, unknown.draft.attachments,
-                    unknown.model, unknown.provider, id = unknown.id, createdAt = unknown.createdAt, admissionId = unknown.admissionId, submissionId = unknown.submissionId)
-                val retained = item.copy(state = if (resend) "queued" else "unknown", kind = "queue", admissionId = if (resend) "" else item.admissionId, admissionStatus = if (resend) "" else item.admissionStatus,
-                    submissionId = if (resend) java.util.UUID.randomUUID().toString() else item.submissionId)
-                val queue = if (current.queued.any { it.id == item.id }) current.queued.map { if (it.id == item.id) retained else it } else current.queued + retained
-                val next = current.copy(queued = queue)
-                val encoded = next.encode(); app.cache.write(scope, draftKind(scope), encoded, true); drafts[scope.key] = next; savedDraft(scope, encoded)
-                if (sourceScope == scope && sessionGeneration == generation && originGeneration == origin && client === active) _chat.update { state ->
-                    state.copy(queued = if (state.queued.any { it.id == item.id }) state.queued.map { if (it.id == item.id) retained else it } else state.queued + retained)
-                }
-                true
-            }
-            if (!retained) return@launch
-            if (sourceScope != scope || sessionGeneration != generation || originGeneration != origin || client !== active) return@launch
-            if (!deletePending(unknown)) { notice("This message changed. Refresh the chat to check it."); return@launch }
-        } catch (e: Exception) { if (e is CancellationException) throw e; if (sourceScope == scope) fail(e); return@launch }
-        if (!pending.remove(scope.key, unknown) || sourceScope != scope || sessionGeneration != generation || originGeneration != origin || client !== active || (client?.scope ?: cachedOwnerScope) != owner) return@launch
-        _chat.update { it.copy(uncertain = "", status = "Draft kept") }
-        if (resend) client?.let { drainQueued(scope, it) } else notice("Checked. Your draft is kept.")
-    }
+    /** Older UI entry points always reconcile the original identity, including a stale Resend dialog. */
+    @Suppress("UNUSED_PARAMETER")
+    fun reviewPendingSend(resend: Boolean = false) = reconcileSend()
     /**
      * CHATQA-121 follow-up 5: the open chat's send whose answer was lost asks Hermes once more under the same identity, as Hermes' own CLI does
      * (hermes_cli/gateway_queue.py submit_queued). Hermes answers with the admission it holds under that submission id (the first send arrived) or admits
@@ -7157,6 +9594,7 @@ class BeaconViewModel(application: Application, private val saved: SavedStateHan
      * again unchanged (askableAgain). Lost again: "Not confirmed yet" until the next time.
      */
     private fun askAgainUnconfirmed(): Job? {
+        if (!foreground) return null
         val scope = sourceScope ?: return null
         val active = client ?: return null
         val send = pending[scope.key]?.takeIf(::askableAgain) ?: return null
@@ -7167,15 +9605,21 @@ class BeaconViewModel(application: Application, private val saved: SavedStateHan
         val request = ScopeSettlement(scope, active, originGeneration, sessionGeneration)
         return viewModelScope.launch(start = CoroutineStart.LAZY) {
             val c = active.detached()
+            if (!sendsOnTheirWay.add(send.submissionId)) { c.closeNative(); askJobs.remove(send.id); return@launch }
             var handedOver = false
             // Until Hermes answers, the send stays "Not confirmed yet" (today's bubble and choices, also on a Hermes that is not asked again).
             var unconfirmed = true
+            var refused = false
+            val raw = savedPendingRaw(send)
             try {
                 if (!c.nativeSessionAuthority()) return@launch
                 if (!request.current() || pending[scope.key] !== send) { unconfirmed = false; return@launch }
                 // While Hermes is asked, the bubble shows it going, as any send on its way (Remove waits for the answer, fix 4's rule for a send still going out).
                 _chat.update { if (it.uncertain == send.id) it.copy(status = "Sending") else it }
-                val o = c.post("/api/chat/start", askAgainBody(scope, send))
+                val o = c.post("/api/chat/start", askAgainBody(scope, send)) { canonical, _ ->
+                    if (!canonical || app.cache.read(scope, "pending") != raw || !request.current() || !foreground || pending[scope.key] !== send)
+                        throw NativeTurnNotSent("This conversation changed before sending")
+                }
                 if (!request.current() || pending[scope.key] !== send) { unconfirmed = false; return@launch }
                 unconfirmed = o.string("status") == "unknown"
                 when (o.string("status")) {
@@ -7188,13 +9632,15 @@ class BeaconViewModel(application: Application, private val saved: SavedStateHan
                             renderSession(history, scope)
                             // Hermes' own row for this submission shows the message, so the phone's copy goes (never a second bubble); a turn that ended
                             // before it started has no row, and its copy stays settled with Hermes' outcome.
-                            if (submissionRowId((history.optJSONObject("session") ?: history).rows("messages"), send.submissionId) != null) { updateQueued(scope, send.id) { null }; forgetPendingAttachments(scope, send.submissionId) }
-                            else updateQueued(scope, send.id) { it.copy(state = "settled", outcome = o.string("outcome")) }
+                            if (submissionRowId((history.optJSONObject("session") ?: history).rows("messages"), send.submissionId) != null) {
+                                updateQueued(scope, send.id, submissionId = send.submissionId) { null }
+                                forgetPendingAttachments(scope, send.submissionId)
+                            } else updateQueued(scope, send.id, submissionId = send.submissionId) { it.copy(state = "settled", outcome = o.string("outcome")) }
                             client?.let { drainQueued(scope, it) }
                         }
                     }
                     "unknown" -> {
-                        if (send.queued) updateQueued(scope, send.id) { it.copy(state = "unknown", admissionId = o.string("admission_id")) }
+                        if (send.queued) updateQueued(scope, send.id, submissionId = send.submissionId) { it.copy(state = "unknown", admissionId = o.string("admission_id")) }
                         val unknown = send.copy(admissionId = o.string("admission_id"))
                         savePending(unknown); pending[scope.key] = unknown
                     }
@@ -7202,6 +9648,10 @@ class BeaconViewModel(application: Application, private val saved: SavedStateHan
                 }
             } catch (e: Throwable) {
                 if (e is CancellationException) { unconfirmed = false; throw e }
+                if (e is NativePromptRefused) {
+                    refused = finishRefusedPrompt(send, raw)
+                    if (refused) unconfirmed = false
+                }
                 // Hermes holds a send under that id with another payload: its own row is the message, and nothing is sent again.
                 if (admissionConflict(e) && request.current() && pending[scope.key] === send) { unconfirmed = false; forgetAnsweredCopy(scope, send, c, request) }
                 // Otherwise the answer is lost again (or Hermes is out of reach): "Not confirmed yet" until Hermes answers again.
@@ -7209,56 +9659,51 @@ class BeaconViewModel(application: Application, private val saved: SavedStateHan
                 if (unconfirmed && sourceScope == scope && request.current() && pending[scope.key]?.id == send.id) _chat.update { it.copy(uncertain = send.id, status = "") }
                 else if (sourceScope == scope && _chat.value.uncertain == send.id && _chat.value.status == "Sending") _chat.update { it.copy(status = "") }
                 if (!handedOver) c.closeNative()
+                sendsOnTheirWay -= send.submissionId
                 askJobs.remove(send.id)
+                if (refused) continueAfterPromptRefusal(scope)
             }
         }.also { askJobs[send.id] = it; it.start() }
     }
     /** Follow-up 5: Hermes answered admission_conflict: it holds a send under this submission id, so its own row is the message. The phone's copy goes, nothing is sent again, and the chat reads Hermes' history. */
     private suspend fun forgetAnsweredCopy(scope: Scope, send: PendingSend, c: BeaconClient, request: ScopeSettlement) {
-        if (!pending.remove(scope.key, send)) return
-        sentComposerRevision[scope.key]?.takeIf { it.first == send.id }?.let { sentComposerRevision.remove(scope.key) }
-        // Chat join (Root, rules15): the saved record and the box's copy go first, the bubble last, so a kill or a slow device between them never
-        // leaves a record behind that brings the copy back.
-        if (send.queued) updateQueued(scope, send.id) { null }
-        if (!deletePending(send)) app.cache.read(scope, "pending")
-            ?.takeIf { raw -> runCatching { PendingSend.decode(scope, raw).id == send.id }.getOrDefault(false) }
-            ?.let { raw -> app.cache.delete(scope, "pending", raw) }
+        if (pending[scope.key] !== send) return
+        if (!(if (send.queued) finishClaim(send, deletedRetryAccepted = false) { null } else deletePending(send))) return
+        pending.remove(scope.key, send)
+        sentComposerEdits[scope.key]?.takeIf { it.first == send.id }?.let { sentComposerEdits.remove(scope.key) }
         forgetPendingAttachments(scope, send.submissionId)
         if (sourceScope == scope && _chat.value.uncertain == send.id) _chat.update { it.copy(uncertain = "", status = "") }
         if (request.current()) renderSession(c.get("/api/session", mapOf("session_id" to scope.session)), scope)
     }
     /** Follow-up 5: after an answer was lost, one look whether Hermes answers now (a dropped socket, not a lost network): then the send is asked again at once; otherwise the reach check asks when Hermes answers again. */
-    private fun lookForHermesAfterLostAnswer(origin: String) {
-        val active = client ?: return
+    private fun lookForHermesAfterLostAnswer(source: BeaconClient) {
+        val active = client?.takeIf { it.scope.sameAccount(source.scope) } ?: return
+        val permit = source.signInPermit()
+        val stalls = active.stallPermit()
         viewModelScope.launch {
+            if (!permit {}) return@launch
             val c = active.detached()
             val answered = try { c.get("/api/status"); true }
-            catch (e: Throwable) { if (e is CancellationException) throw e; HermesReach.failed(origin, e); false }
+            catch (e: Throwable) { if (e is CancellationException) throw e; c.noteReachFailure(e, stalls); false }
             finally { runCatching { c.closeNative() } }
-            if (answered && client === active) { hermesAnsweredAgain(); drainOfflineOutbox() }
+            if (answered && client === active && permit {}) { hermesAnsweredAgain(); drainOfflineOutbox() }
         }
     }
-    /**
-     * CHATQA-121 follow-up 4: "Remove this copy" on a send whose outcome is not known. The phone's copy goes at once and is never sent again:
-     * the bubble, the copy in the box (and any hold on it), the saved send record and the run marker it wrote, so a restart brings none of them
-     * back. If Hermes did take the message, its own row shows it, as any message of the chat (the phone keeps no copy to show twice).
-     */
     fun removePendingSend() = viewModelScope.launch {
         val scope = sourceScope ?: return@launch
         val unknown = pending[scope.key] ?: return@launch
+        if (savedSendRow(_chat.value.raw.rows("messages"), unknown.submissionId, unknown.admissionId, unknown.rowId) != null) { reconcileSend(); return@launch }
         // Still going out: its outcome is not known yet, so there is no copy to remove.
         if (_chat.value.uncertain == unknown.id && _chat.value.status == "Sending") return@launch
         // From here nothing follows, checks or sends this copy.
         if (!pending.remove(scope.key, unknown)) return@launch
-        sentComposerRevision[scope.key]?.takeIf { it.first == unknown.id }?.let { sentComposerRevision.remove(scope.key) }
+        sentComposerEdits[scope.key]?.takeIf { it.first == unknown.id }?.let { sentComposerEdits.remove(scope.key) }
         // Chat join: no pause map here; the copy's hold (QueuedMessage.held) goes with the copy below.
         // Chat join (Root, rules19): what is saved goes first and the bubble last, so an app that dies between them never wakes up with a removed
         // message still saved, which fix 5's ask-again could send. A local delete takes milliseconds, so the bubble still goes at once.
         try {
-            updateQueued(scope, unknown.id) { null }
-            if (!deletePending(unknown)) app.cache.read(scope, "pending")
-                ?.takeIf { raw -> runCatching { PendingSend.decode(scope, raw).id == unknown.id }.getOrDefault(false) }
-                ?.let { raw -> app.cache.delete(scope, "pending", raw) }
+            val discarded = if (unknown.queued) finishClaim(unknown) { null } else deletePending(unknown)
+            if (!discarded) { pending.putIfAbsent(scope.key, unknown); return@launch }
             optionalLocalSave { app.cache.delete(scope, RUN_MARKER, unknown.submissionId) }
             forgetPendingAttachments(scope, unknown.submissionId)
         } catch (e: Throwable) {
@@ -7273,6 +9718,7 @@ class BeaconViewModel(application: Application, private val saved: SavedStateHan
         if (sourceScope == scope && _chat.value.uncertain == unknown.id) _chat.update { it.copy(uncertain = "", status = "") }
     }
 
+
     /**
      * Delete withdrew [withdrawn] (admission id, words) from Hermes' queue and then could not finish: each goes back to this chat's queue on the
      * phone (its own copy held again, or a new waiting message), so the owner's message is never lost silently. It waits there like any other.
@@ -7281,41 +9727,46 @@ class BeaconViewModel(application: Application, private val saved: SavedStateHan
         if (withdrawn.isEmpty()) return
         if (sourceScope == scope) checkpointJob?.cancelAndJoin()
         draftWriteLock.withLock {
-            val open = sourceScope == scope
-            val current = if (open) draft() else drafts[scope.key] ?: app.cache.read(scope, draftKind(scope))?.let(Draft::decode) ?: Draft()
-            var queued = current.queued
-            val back = mutableListOf<String>()
-            for ((admission, text) in withdrawn) {
-                val copy = queued.firstOrNull { admission.isNotBlank() && it.admissionId == admission }
-                val held = (copy?.heldAgain() ?: QueuedMessage(text).takeIf { text.isNotBlank() } ?: continue)
-                    .copy(held = dev.hermes.android.data.DELETE_KEPT_WAITING_ERROR)
-                queued = if (copy != null) queued.map { if (it === copy) held else it } else queued + held
-                back += held.id
-            }
-            // Held (as a failed turn's follow-up is, TURN-121's saved hold): no drain sends a handed-back message by itself; its row's Send does.
-            val next = current.copy(queued = queued)
-            val encoded = next.encode()
-            app.cache.write(scope, draftKind(scope), encoded, true)
-            drafts[scope.key] = next; savedDraft(scope, encoded)
-            if (open) _chat.update { it.copy(queued = queued) }
+            val generation = sessionGeneration
+            val visible = if (sourceScope == scope) draft() else drafts[scope.key]
+            val next = app.cache.changeBox(scope) { stored ->
+                val current = (stored ?: visible ?: Draft()).copy(queued = stored?.queued.orEmpty())
+                var rows = current.queued
+                for ((admission, text) in withdrawn) {
+                    val copy = rows.firstOrNull { admission.isNotBlank() && it.admissionId == admission }
+                    val held = (copy?.heldAgain() ?: QueuedMessage(text).takeIf { text.isNotBlank() } ?: continue)
+                        .copy(held = dev.hermes.android.data.DELETE_KEPT_WAITING_ERROR)
+                    rows = if (copy != null) rows.map { if (it.sameAttempt(copy.id, copy.submissionId)) held else it } else rows + held
+                }
+                current.copy(queued = rows)
+            } ?: return@withLock
+            drafts[scope.key] = next; savedDraft(scope, next)
+            if (sourceScope == scope && sessionGeneration == generation) _chat.update { it.copy(queued = next.queued) }
         }
     }
-    private suspend fun updateQueued(scope: Scope, id: String, allowed: () -> Boolean = { true }, change: (QueuedMessage) -> QueuedMessage?): Boolean {
+    private suspend fun updateQueued(scope: Scope, id: String, allowed: () -> Boolean = { true }, submissionId: String? = null, change: (QueuedMessage) -> QueuedMessage?): Boolean {
         val generation = sessionGeneration
         val origin = originGeneration
         val active = client
         if (sourceScope == scope) checkpointJob?.cancelAndJoin()
         return draftWriteLock.withLock {
             if (!allowed() || sourceScope == scope && (sessionGeneration != generation || originGeneration != origin || client !== active)) return@withLock false
-            val current = if (sourceScope == scope) draft() else drafts[scope.key] ?: app.cache.read(scope, draftKind(scope))?.let(Draft::decode) ?: return@withLock false
-            if (current.queued.none { it.id == id }) return@withLock false
-            val next = current.copy(queued = current.queued.mapNotNull { if (it.id == id) change(it) else it })
-            val encoded = next.encode()
-            app.cache.write(scope, draftKind(scope), encoded, next.text.isNotBlank() || next.attachments.isNotEmpty() || next.queued.isNotEmpty())
-            drafts[scope.key] = next; savedDraft(scope, encoded)
+            val visible = if (sourceScope == scope) draft() else drafts[scope.key]
+            val attempt = submissionId ?: visible?.queued?.firstOrNull { it.id == id }?.submissionId ?: return@withLock false
+            fun matches(row: QueuedMessage) = row.sameAttempt(id, attempt)
+            val next = app.cache.changeBox(scope) { stored ->
+                withContext(Dispatchers.Main.immediate) {
+                    if (!allowed() || sourceScope == scope && (sessionGeneration != generation || originGeneration != origin || client !== active))
+                        return@withContext null
+                    val current = stored ?: return@withContext null
+                    if (current.queued.none(::matches)) return@withContext null
+                    current.copy(queued = current.queued.mapNotNull { if (matches(it)) change(it) else it })
+                }
+            } ?: return@withLock false
+            drafts[scope.key] = next; savedDraft(scope, next)
             if (sourceScope == scope && sessionGeneration == generation && originGeneration == origin && client === active) {
                 val replacement = next.queued.firstOrNull { it.id == id }
-                _chat.update { state -> state.copy(queued = if (replacement == null) state.queued.filterNot { it.id == id } else state.queued.map { if (it.id == id) replacement else it }) }
+                _chat.update { state -> state.copy(queued = state.queued.mapNotNull { if (matches(it)) replacement else it }) }
             }
             true
         }
@@ -7323,94 +9774,152 @@ class BeaconViewModel(application: Application, private val saved: SavedStateHan
     fun queue(payload: String? = null): Job = submitBusy(payload, steer = false)
     fun steer(): Job = submitBusy(null, steer = true)
     private fun submitBusy(payload: String?, steer: Boolean): Job = viewModelScope.launch {
+        // steer-129 part 3 (review MUST 2): as send() does, the tap takes the composer's revision first; a second tap on the same draft adds no second row.
+        val take = takeComposer() ?: return@launch
+        holdComposerUntilDone(take)
         if (!admitConversation()) return@launch
-        val active = client ?: run { queueOffline(payload); return@launch }
+        val active = client ?: run { queueOffline(take, payload); return@launch }
         // P3-5: as in send(), a tap with no open chat says why.
         val scope = sourceScope ?: run { notice("Open a chat first."); return@launch }
         val state = _chat.value
-        if (_attachmentPreparation.value.isNotEmpty() || state.uncertain.isNotBlank() || state.approval != null || state.clarification != null ||
-            state.raw.optBoolean("read_only") || state.raw.optBoolean("is_read_only") || app.calls.state.value.active) {
+        // steer-129 (Root, 29 Nov): a send still on its way and a card do not refuse; the tap waits in the box (a steer still goes past an approval card).
+        if (_attachmentPreparation.value.isNotEmpty() || state.raw.optBoolean("read_only") || state.raw.optBoolean("is_read_only") || app.calls.state.value.active) {
             notice("Wait for this chat to load, then try again."); return@launch
         }
+        // The words a send is still taking (heldBySend) never go a second time.
+        if (payload == null && heldBySend()) return@launch
         val before = draft()
         val text = payload ?: before.text
         if (text.isBlank() && before.attachments.isEmpty()) return@launch
-        val useSteer = steer && state.streamId.isNotBlank() && before.attachments.isEmpty() && text.isNotBlank()
+        // A question card means the turn waits for its answer, so a steer would sit unseen behind it: that tap waits in the box too.
+        val useSteer = steer && state.streamId.isNotBlank() && before.attachments.isEmpty() && text.isNotBlank() &&
+            state.uncertain.isBlank() && pending[scope.key] == null && state.clarification == null
+        // steer-129 part 4 (delta3 MUST 3): the turn shown at the tap, taken before anything suspends.
+        val intended = if (useSteer) turnStamps[scope.key] else null
         val generation = sessionGeneration
         val origin = originGeneration
-        val revision = composerRevision
         val attachments = before.attachments.map { it.copy() }
         val item = QueuedMessage(text, attachments, state.raw.string("model"), state.raw.string("model_provider"),
-            state = if (useSteer) "sending" else "queued", kind = if (useSteer) "steer" else "queue")
-        _chat.update { it.copy(queued = it.queued + item) }
+            state = if (useSteer) "sending" else "queued", kind = if (useSteer) "steer" else "queue", steeredTurn = intended?.first.orEmpty(),
+            afterRowId = if (useSteer) null else pendingSendBoundary(state.messages))
+        if (!savingQueue.add(scope.key)) return@launch
+        pinQueuedFiles(scope, attachments)
         try {
             checkpointJob?.cancelAndJoin()
             draftWriteLock.withLock {
-                val saved = if (sourceScope == scope && sessionGeneration == generation && originGeneration == origin && client === active) draft()
-                    else drafts[scope.key] ?: app.cache.read(scope, draftKind(scope))?.let(Draft::decode) ?: before
-                val current = if (saved.queued.any { it.id == item.id }) saved else saved.copy(queued = saved.queued + item)
-                val clearText = composerRevision == revision && current.text == before.text
-                val clearFiles = current.attachments.map { it.toString() } == before.attachments.map { it.toString() }
-                val next = current.copy(text = if (clearText) "" else current.text, selectionStart = if (clearText) 0 else current.selectionStart,
-                    selectionEnd = if (clearText) 0 else current.selectionEnd, attachments = if (clearFiles) emptyList() else current.attachments)
-                val encoded = next.encode()
-                app.cache.write(scope, draftKind(scope), encoded, true)
-                drafts[scope.key] = next; savedDraft(scope, encoded)
+                val next = app.cache.changeBox(scope) { stored ->
+                    withContext(Dispatchers.Main.immediate) {
+                        val open = sourceScope == scope && sessionGeneration == generation && originGeneration == origin && client === active
+                        val input = if (open) draft() else drafts[scope.key] ?: stored ?: before
+                        val rows = stored?.queued.orEmpty()
+                        val clearText = input.text == before.text && (!open || composerEdits == take.key.edits)
+                        val clearFiles = input.attachments.map { it.toString() } == before.attachments.map { it.toString() }
+                        input.copy(text = if (clearText) "" else input.text, selectionStart = if (clearText) 0 else input.selectionStart,
+                            selectionEnd = if (clearText) 0 else input.selectionEnd, attachments = if (clearFiles) emptyList() else input.attachments,
+                            queued = rows.filterNot { it.sameAttempt(item.id, item.submissionId) } + item)
+                    }
+                } ?: error("Couldn't save the message")
+                if (sourceScope == scope) {
+                    if (composerEdits == take.key.edits && _composer.value.text == before.text) {
+                        _composer.value = TextFieldValue(); composerRevision++
+                    }
+                    if (_attachments.value.map { it.toString() } == take.key.files) _attachments.value = emptyList()
+                    _chat.update { it.copy(queued = steersPairedOnRender(next.queued, it.raw.rows("messages"))) }
+                    drafts[scope.key] = draft().copy(queued = next.queued)
+                } else drafts[scope.key] = next
+                savedDraft(scope, next)
             }
-        } catch (e: Throwable) {
+        } catch (e: Exception) {
             if (e is CancellationException) throw e
-            if (sourceScope == scope && sessionGeneration == generation) {
-                _chat.update { it.copy(queued = it.queued.filterNot { q -> q.id == item.id }) }
-                notice(if (draftStoreFull(e)) DRAFT_STORE_FULL_ERROR else "Couldn't save the message. Keep the draft open and try again.")
-            }
+            if (e is QueueReceiptTooLarge) notice(QUEUE_RECEIPT_TOO_LARGE_LINE)
+            else notice(if (draftStoreFull(e)) DRAFT_STORE_FULL_ERROR else "Couldn't save the message. Keep the draft open and try again.")
+            return@launch
+        } finally {
+            finishQueueWrite(scope)
+        }
+        if (sourceScope != scope || sessionGeneration != generation || originGeneration != origin || client !== active) {
+            // steer-129 part 4 (delta3 MUST 4): the chat changed while the steer's words were saved, so it never went: its own box holds it again.
+            if (useSteer) optionalLocalSave { updateQueued(scope, item.id, submissionId = item.submissionId) { if (it.kind == "steer" && it.state == "sending") it.copy(state = "queued", kind = "queue") else it } }
+            drainOfflineOutbox(openQueue = false)
             return@launch
         }
-        if (sourceScope != scope || sessionGeneration != generation || originGeneration != origin || client !== active) return@launch
-        if (composerRevision == revision && _composer.value.text == before.text) { _composer.value = TextFieldValue(); composerRevision++ }
-        if (_attachments.value.map { it.toString() } == before.attachments.map { it.toString() }) _attachments.value = emptyList()
+        // steer-129: a steer goes once its words are saved (the locked write above holds them and the cleared composer); the composer's own save follows it.
+        if (useSteer) {
+            sendSteer(scope, active, item, state.streamId, generation, origin, intended)
+            try { checkpointNow() } catch (e: Throwable) { if (e is CancellationException) throw e; notice("Couldn't save the latest edit. Keep this chat open and try again.") }
+            return@launch
+        }
         try { checkpointNow() } catch (e: Throwable) {
             if (e is CancellationException) throw e
-            if (useSteer && sourceScope == scope) _chat.update { state -> state.copy(queued = state.queued.map { if (it.id == item.id) it.copy(state = "queued", kind = "queue") else it }) }
             notice("Couldn't save the latest edit. Keep this chat open and try again."); return@launch
         }
-        if (!useSteer) { if (state.streamId.isBlank()) drainQueued(scope, active, generation, origin); return@launch }
-        sendSteer(scope, active, item, state.streamId, generation, origin)
+        if (_chat.value.streamId.isBlank()) drainQueued(scope, active, generation, origin)
     }
     /** Sends [item] (already held as a steer, state "sending") into the reply running as [streamId]; a steer that did not go out goes back to the queue box. */
-    private suspend fun sendSteer(scope: Scope, active: BeaconClient, item: QueuedMessage, streamId: String, generation: Int, origin: Int) {
+    private suspend fun sendSteer(scope: Scope, active: BeaconClient, item: QueuedMessage, streamId: String, generation: Int, origin: Int, intended: Pair<String, Long>? = null) {
+        fun here() = sourceScope == scope && sessionGeneration == generation && originGeneration == origin && client === active
+        suspend fun returnToQueue() {
+            var returned = false
+            val saved = updateQueued(scope, item.id, submissionId = item.submissionId) {
+                if (it.kind != "steer" || it.state != "sending") it else {
+                    returned = true
+                    it.copy(state = "queued", kind = "queue")
+                }
+            }
+            if (saved && returned) wakeClosedOutbox(scope)
+        }
         val (turnClient, reopened) = steerClient(scope, active, streamId) ?: run {
-            updateQueued(scope, item.id) { it.copy(state = "queued", kind = "queue") }
-            notice("Couldn't send it now. It's in the queue.")
-            if (_chat.value.streamId.isBlank()) drainQueued(scope, active, generation, origin)
+            returnToQueue()
+            if (here()) {
+                notice("Couldn't send it now. It's in the queue.")
+                if (_chat.value.streamId.isBlank()) drainQueued(scope, active, generation, origin)
+            }
             return
         }
         try {
-            val result = turnClient.post("/api/chat/steer", json("session_id" to scope.session, "runtime_session_id" to streamId, "text" to item.text))
-            if (sourceScope != scope || sessionGeneration != generation || originGeneration != origin || client !== active) return
+            val sentAt = System.currentTimeMillis()
+            val result = turnClient.post("/api/chat/steer", json("session_id" to scope.session, "runtime_session_id" to streamId, "text" to item.text).apply {
+                intended?.let { (admission, stamp) -> put("intended_admission_id", admission).put("intended_generation", stamp) }
+            })
             val next = when {
-                result.string("status") == "queued" -> item.copy(state = "accepted")
+                result.string("status") == "queued" -> item.copy(state = "accepted", sentAt = sentAt)
                 result.string("status") == "rejected" && result.optBoolean("safe_to_queue") -> item.copy(state = "queued", kind = "queue")
                 else -> item.copy(state = "unknown")
             }
-            updateQueued(scope, item.id) { next }
-            if (next.state == "queued" && _chat.value.streamId.isBlank()) drainQueued(scope, active, generation, origin)
+            // steer-129 part 4 (delta3 MUST 4): a definite no-write goes back to its own chat's box even after the chat changed; anything else is settled there.
+            if (next.state == "queued") {
+                returnToQueue()
+                if (here() && _chat.value.streamId.isBlank()) drainQueued(scope, active, generation, origin)
+                return
+            }
+            if (!here()) return
+            updateQueued(scope, item.id, submissionId = item.submissionId) { next }
+            // Root, 29 Nov: an unknown steer is settled by the shared delivery check (send-129), which never posts it again.
+            if (next.state == "unknown") checkQueuedReceipt(item.id)
         } catch (e: Throwable) {
             if (e is CancellationException) throw e
-            if (sourceScope != scope || sessionGeneration != generation || originGeneration != origin || client !== active) return
             val notSent = e is NativeTurnNotSent || requestNeverSent(e)
-            try { updateQueued(scope, item.id) { it.copy(state = if (notSent) "queued" else "unknown", kind = if (notSent) "queue" else it.kind) } }
+            // steer-129 part 4 (delta3 MUST 4): nothing was delivered, so the steer goes back to its own chat's box whatever is on screen now; only the
+            // screen's own line and drain wait for that chat to be the one shown.
+            if (!here()) {
+                if (notSent) optionalLocalSave { returnToQueue() }
+                return
+            }
+            try {
+                if (notSent) returnToQueue()
+                else updateQueued(scope, item.id, submissionId = item.submissionId) { it.copy(state = "unknown") }
+            }
             catch (save: Throwable) {
                 if (save is CancellationException) throw save
                 if (sourceScope == scope && sessionGeneration == generation && originGeneration == origin && client === active) {
-                    _chat.update { current -> current.copy(queued = current.queued.map { if (it.id == item.id) it.copy(state = if (notSent) "queued" else "unknown", kind = if (notSent) "queue" else it.kind) else it }) }
                     notice(if (draftStoreFull(save)) DRAFT_STORE_FULL_ERROR else "Couldn't save this change. Keep the chat open and check the message.")
                 }
                 return
             }
-            if (notSent) {
+            if (notSent && here()) {
                 notice("Couldn't send it now. It's in the queue.")
                 if (_chat.value.streamId.isBlank()) drainQueued(scope, active, generation, origin)
-            } else fail(e)
+            } else if (!notSent && here()) { fail(e); checkQueuedReceipt(item.id) }
         } finally { if (reopened) turnClient.closeNative() }
     }
     /**
@@ -7438,9 +9947,11 @@ class BeaconViewModel(application: Application, private val saved: SavedStateHan
         val active = client ?: run { notice("Reconnect before sending. Your draft is kept."); return@launch }
         val scope = sourceScope ?: run { notice("Open a chat first."); return@launch }
         val state = _chat.value
-        if (state.uncertain.isNotBlank() || state.approval != null || state.clarification != null || state.raw.optBoolean("read_only") || state.raw.optBoolean("is_read_only") || app.calls.state.value.active) {
+        if (state.uncertain.isNotBlank() || state.raw.optBoolean("read_only") || state.raw.optBoolean("is_read_only") || app.calls.state.value.active) {
             notice("Wait for this chat to load, then try again."); return@launch
         }
+        // steer-129: past an approval card a steer still goes; behind a question card it would sit unseen, so the row stays queued for after the turn.
+        if (state.clarification != null) return@launch
         val generation = sessionGeneration
         val origin = originGeneration
         val runtime = state.streamId
@@ -7449,26 +9960,108 @@ class BeaconViewModel(application: Application, private val saved: SavedStateHan
         // updateQueued says "the row exists", not "this call moved it": a second tap that waited for the draft lock finds the row already sending.
         // Only the call whose change really moved the row may steer (the same flag send() uses), so one instruction is never posted twice.
         var moved = false
-        try { updateQueued(scope, id) { claimSteer(it, runtime.isNotBlank())?.also { moved = true } ?: it } }
+        // steer-129 part 4 (delta3 MUST 3): the turn shown at the tap.
+        val intended = turnStamps[scope.key]
+        try { updateQueued(scope, id) { claimSteer(it, runtime.isNotBlank())?.copy(steeredTurn = intended?.first.orEmpty())?.also { moved = true } ?: it } }
             catch (e: Throwable) { if (e is CancellationException) throw e; if (sourceScope == scope) fail(e); return@launch }
+        if (moved && (sourceScope != scope || sessionGeneration != generation || originGeneration != origin || client !== active)) {
+            // steer-129 part 4 (delta3 MUST 4): the chat changed during the claim, so the steer never went: its own box holds it again.
+            optionalLocalSave { updateQueued(scope, id) { if (it.kind == "steer" && it.state == "sending") it.copy(state = "queued", kind = "queue") else it } }
+            return@launch
+        }
         val item = _chat.value.queued.firstOrNull { it.id == id }?.takeIf { moved && it.state == "sending" && it.kind == "steer" } ?: return@launch
-        sendSteer(scope, active, item, runtime, generation, origin)
+        sendSteer(scope, active, item, runtime, generation, origin, intended)
     }
     fun removeQueued(id: String) = viewModelScope.launch {
         val scope = sourceScope ?: return@launch
+        // A row the drain already claimed (or one gone) is not in the box: nothing is removed and nothing offered (REVIEW-5LANES-129 MUST 5).
         val item = _chat.value.queued.firstOrNull { it.id == id && it.inBox() } ?: return@launch
         try {
-            if (updateQueued(scope, item.id) { if (it.inBox()) null else it } && sourceScope == scope && _chat.value.queued.none { it.id == id })
-                releaseKeptFiles(scope, item.attachments)  // the message is gone, and so are the files kept for it
-            if (_chat.value.queued.none { it.id == id }) forgetPendingAttachments(scope, item.submissionId)
+            // queue-design-129: offered for Undo at once (queueUndo); the files stay for its window and go with the message after it, unless it came back.
+            val removed = queueUndo.remove(item, scope) { undone ->
+                var left: QueuedMessage? = null
+                // What the write took is decided here, under the draft lock, from the saved row (a claim or a reorder may have changed it).
+                updateQueued(scope, item.id, submissionId = item.submissionId) { if (it.inBox() && !undone()) { left = it; null } else it }
+                left
+            }
+            if (!removed && _chat.value.queued.none { it.id == id }) forgetPendingAttachments(scope, item.submissionId)
             afterBoxShrank(scope)
+            if (sourceScope == scope && _chat.value.confirmedDeleted) {
+                val owner = scope.copy(session = "")
+                if (_chat.value.queued.none(QueuedMessage::inBox) && saved.get<String>("session:${owner.key}") == scope.session)
+                    saved.remove<String>("session:${owner.key}")
+                refreshLocalDeletedHistory()
+            }
         } catch (e: Throwable) { if (e is CancellationException) throw e; if (sourceScope == scope) fail(e) }
+    }
+    /** queue-design-129: the box Remove the composer offers to undo, on the same clock as its file hold ([QueueUndoBook]). */
+    internal val queueUndoOffer: StateFlow<QueueUndoOffer?> get() = queueUndo.offer
+    private val queueUndo = QueueUndoBook(viewModelScope,
+        // UX-REVIEW-FINAL-129 P2-6 (WCAG 2.2.1, as Kanban's Undo): someone who asked Android for more time to act gets it here too.
+        holdMs = { app.getSystemService(android.view.accessibility.AccessibilityManager::class.java)?.getRecommendedTimeoutMillis(QUEUE_UNDO_HOLD_MS.toInt(),
+            android.view.accessibility.AccessibilityManager.FLAG_CONTENT_CONTROLS or android.view.accessibility.AccessibilityManager.FLAG_CONTENT_TEXT)?.toLong() ?: QUEUE_UNDO_HOLD_MS },
+        restore = { item, scope ->
+            val deleted = sourceScope == scope && _chat.value.confirmedDeleted
+            val link = if (deleted) NativePairing.capture(scope.copy(session = "")) else null
+            val proof = link?.let { _chat.value.title to it }
+            val current = if (link == null) null else {
+                { confirmedHistoryCurrent?.invoke() == true && link.isCurrent() && !link.unlinked }
+            }
+            rewriteQueue(scope, commitIf = current, deletedHistory = proof) { restoredQueue(it, item) }.also {
+                if (it && deleted) refreshLocalDeletedHistory()
+            }
+        },
+        release = { item, scope ->
+            val back = try { (drafts[scope.key] ?: app.cache.read(scope, draftKind(scope))?.let(Draft::decode))?.queued.orEmpty().any { it.id == item.id } }
+                catch (e: Exception) { if (e is CancellationException) throw e; true }
+            if (!back) { releaseKeptFiles(scope, item.attachments); forgetPendingAttachments(scope, item.submissionId) }  // the message is gone, and so are the files kept for it
+        })
+    /**
+     * queue-design-129: moves a box message that still waits to [toIndex] among the box's rows ([movedQueue]). Posts nothing; saved with the draft,
+     * so a restart keeps the order, and the drain sends in it. A row that left the box meanwhile is left alone.
+     */
+    fun moveQueued(id: String, toIndex: Int): Job = viewModelScope.launch {
+        val scope = sourceScope ?: return@launch
+        val item = _chat.value.queued.firstOrNull { it.id == id } ?: return@launch
+        try { rewriteQueue(scope) { rows -> if (rows.any { it.sameAttempt(id, item.submissionId) }) movedQueue(rows, id, toIndex) else null } }
+        catch (e: Throwable) { if (e is CancellationException) throw e; if (sourceScope == scope) fail(e) }
+    }
+    /**
+     * queue-design-129: Undo of a box Remove ([QueueUndoBook.undo]): the message goes back exactly as it left the saved queue, files and all
+     * ([restoredQueue]), only into the chat it was removed from and only within its window. It claims the file hold before anything suspends
+     * (the claim runs in the tap's own call: viewModelScope starts on the main thread at once). Posts nothing.
+     */
+    fun restoreQueued(id: String): Job = viewModelScope.launch {
+        val scope = sourceScope ?: return@launch
+        try { queueUndo.undo(id, scope) } catch (e: Throwable) { if (e is CancellationException) throw e; if (sourceScope == scope) fail(e) }
+    }
+    /** The whole queue rewritten as one change ([change] returns null for none), saved with the draft as [updateQueued] saves one message. */
+    private suspend fun rewriteQueue(scope: Scope, commitIf: (() -> Boolean)? = null,
+        deletedHistory: Pair<String, NativePairing.Link>? = null, change: (List<QueuedMessage>) -> List<QueuedMessage>?): Boolean {
+        val generation = sessionGeneration
+        val origin = originGeneration
+        val active = client
+        if (sourceScope == scope) checkpointJob?.cancelAndJoin()
+        return draftWriteLock.withLock {
+            if (sourceScope == scope && (sessionGeneration != generation || originGeneration != origin || client !== active)) return@withLock false
+            val visible = if (sourceScope == scope) draft() else drafts[scope.key]
+            val next = app.cache.changeBox(scope, commitIf = commitIf, deletedHistory = deletedHistory) { stored ->
+                val current = stored ?: (visible ?: Draft()).copy(queued = emptyList())
+                val queued = change(current.queued) ?: return@changeBox null
+                current.copy(queued = queued)
+            } ?: return@withLock false
+            drafts[scope.key] = next; savedDraft(scope, next)
+            if (sourceScope == scope && sessionGeneration == generation && originGeneration == origin && client === active)
+                _chat.update { it.copy(queued = steersPairedOnRender(next.queued, it.raw.rows("messages"))) }
+            true
+        }
     }
     fun removeUnresolvedLocalMessage(id: String) = viewModelScope.launch {
         val scope = sourceScope ?: return@launch
         val item = _chat.value.queued.firstOrNull { it.id == id && it.state in setOf("accepted", "unknown", "settled") && pending[scope.key]?.id != it.id } ?: return@launch
+        if (savedSendRow(_chat.value.raw.rows("messages"), item.submissionId, item.admissionId, item.rowId) != null) { checkQueuedReceipt(id); return@launch }
         var removed = false
-        try { updateQueued(scope, item.id) { if (it.state in setOf("accepted", "unknown", "settled") && pending[scope.key]?.id != it.id) { removed = true; null } else it }
+        try { updateQueued(scope, item.id, submissionId = item.submissionId) { if (it.state in setOf("accepted", "unknown", "settled") && pending[scope.key]?.id != it.id) { removed = true; null } else it }
             // The copy and its files go whatever chat is open now (REVIEW-JOINB-121 P3-1); only the drain belongs to the open chat.
             if (removed) { releaseKeptFiles(scope, item.attachments); forgetPendingAttachments(scope, item.submissionId) }
             if (removed && sourceScope == scope) client?.let { drainQueued(scope, it) }
@@ -7479,10 +10072,11 @@ class BeaconViewModel(application: Application, private val saved: SavedStateHan
         val scope = sourceScope ?: return@launch
         val item = _chat.value.queued.firstOrNull { it.id == id && it.state == "sent" && it.rowId.isNotBlank() } ?: return@launch
         if (_chat.value.messages.none { it.id == item.rowId && it.role == "user" }) return@launch
-        try { updateQueued(scope, id) { if (it.state == "sent" && _chat.value.messages.any { row -> row.id == it.rowId && row.role == "user" }) null else it } }
+        try { updateQueued(scope, id, submissionId = item.submissionId) { if (it.state == "sent" && _chat.value.messages.any { row -> row.id == it.rowId && row.role == "user" }) null else it } }
         catch (e: Throwable) { if (e is CancellationException) throw e; if (sourceScope == scope) fail(e) }
     }
-    private fun phoneQueueHead() = _chat.value.queued.firstOrNull { it.kind == "queue" && it.state !in setOf("sent", "settled") }
+    // Oldest first, as the box shows it ([queueHead]; fixrev-queue moved its body to QueueBox.kt so the JVM tests read the production rule).
+    private fun phoneQueueHead() = queueHead(_chat.value.queued)
     /** A steer bubble whose saved row is now known stops being a second copy: it takes the row's identity and the history row is the one shown. */
     private suspend fun pairSteerCopies(scope: Scope, proofUserRows: List<Long>, rows: List<JSONObject>, current: () -> Boolean) {
         for ((id, row) in steerRowPairs(_chat.value.queued, proofUserRows, rows)) {
@@ -7502,7 +10096,11 @@ class BeaconViewModel(application: Application, private val saved: SavedStateHan
         var notSent = false
         for (copy in _chat.value.queued.filter { it.openSteer() }) {
             if (!current()) return
-            updateQueued(scope, copy.id, current) { q -> if (q.openSteer()) steerAfterTurn(q, receipt, savedSteers).also { if (it.notSent()) notSent = true } else q }
+            updateQueued(scope, copy.id, current) { q ->
+                if (!q.openSteer()) q
+                else steerAfterTurn(q, receipt, savedSteers).let { if (it.outcome == UNCONFIRMED_OUTCOME && it.steeredTurn.isBlank()) it.copy(steeredTurn = identity.admission) else it }
+                    .also { if (it.notSent()) notSent = true }
+            }
         }
         if (notSent && current()) notice("Couldn't change the reply. Your message is kept.")
     }
@@ -7518,7 +10116,9 @@ class BeaconViewModel(application: Application, private val saved: SavedStateHan
             // Hermes' saved row holds the sent files now (its own copies under attachments/): the copies kept on this phone go, as when a send is accepted with its row.
             releaseKeptFiles(scope, item.attachments)
         }
-        for ((id, row) in acceptedRowPairs(_chat.value.queued, rows)) {
+        val phoneTimes = if (_chat.value.queued.none(::keptWithoutPlace)) emptyMap()
+            else app.cache.readMany(scope, rows.filter { it.string("role") == "user" }.map(::rowTimeKey))
+        for ((id, row) in acceptedRowPairs(_chat.value.queued, rows, phoneTimes)) {
             if (!current()) return
             val item = _chat.value.queued.firstOrNull { it.id == id } ?: continue
             // Only the call whose change really paired the copy keeps its pictures: updateQueued also says true for a copy a concurrent pass had already paired.
@@ -7563,7 +10163,10 @@ class BeaconViewModel(application: Application, private val saved: SavedStateHan
     }
     /** The sent photos and files of [item] stay with the saved row [linked]: their small pictures are kept for a reopen and shown in the row at once. */
     private suspend fun keepLinkedAttachments(scope: Scope, item: QueuedMessage, linked: String, current: () -> Boolean) {
-        val display = withContext(Dispatchers.Default) { withKeptThumbnails(JSONArray(item.attachments.map { it.copy() }), item.attachments, ::attachmentThumbnail) }
+        if (item.sentAt > 0 && current()) optionalLocalSave { app.cache.write(scope, "message-time:user:$linked", item.sentAt.toString()) }
+        val display = withContext(Dispatchers.IO) {
+            withKeptThumbnails(JSONArray(item.attachments.map { it.copy() }), item.attachments) { attachmentThumbnail(it, scope) }
+        }
         if (display.length() > 0) {
             // The queued item itself is the exact send for this admission; keep its display attachments
             // under the settled row even when the acceptance receipt did not carry a pending attachment
@@ -7602,6 +10205,8 @@ class BeaconViewModel(application: Application, private val saved: SavedStateHan
             (!automatic || pending[scope.key] == null && (if (item.state == "settled" || byWords) !followsHere(scope) else phoneQueueHead()?.id == item.id)) &&
             _chat.value.queued.any { matches(it) && refreshableCopy(item, it, automatic) }
         val c = active.detached()
+        val checksHead = phoneQueueHead()?.let(::matches) == true
+        if (checksHead) openQueueReceiptReads.merge(scope.key, 1, Int::plus)
         try {
             val (receipt, runtime) = admissionReceipt(c, scope, item.submissionId, item.admissionId, completedProof = true) ?: return
             currentCoroutineContext().ensureActive()
@@ -7650,47 +10255,126 @@ class BeaconViewModel(application: Application, private val saved: SavedStateHan
             ++chatHistoryRevision
             _chat.update { it.copy(streamId = runtime, status = "Working") }
             if (!attachStream(c, scope, runtime) && foreground && request.current()) _chat.update { if (it.streamId == runtime) it.copy(streamId = "") else it }
-        } catch (e: Throwable) { if (e is CancellationException) throw e; if (!automatic && foreground && request.current()) fail(e) }
-        finally { c.closeNative() }
+        } catch (e: Throwable) {
+            if (e is CancellationException) throw e
+            if (e is ApiFailure && e.status == 501 && request.current()) {
+                try {
+                    val history = c.get("/api/session", mapOf("session_id" to scope.session))
+                    if (request.current()) renderSession(history, scope)
+                } catch (read: Exception) { if (read is CancellationException) throw read }
+            } else if (!automatic && foreground && request.current()) fail(e)
+        }
+        finally {
+            if (checksHead) openQueueReceiptReads.computeIfPresent(scope.key) { _, count -> (count - 1).takeIf { it > 0 } }
+            c.closeNative()
+        }
     }
     fun checkQueuedReceipt(id: String) = viewModelScope.launch {
         val scope = sourceScope ?: return@launch
         val active = client ?: return@launch
         val request = ScopeSettlement(scope, active, originGeneration, sessionGeneration)
         val item = _chat.value.queued.firstOrNull { it.id == id && it.state in setOf("accepted", "unknown", "settled") } ?: return@launch
+        // steer-129 part 4 (delta3 MUST 5): a steer that may have arrived is asked about by the receipt of the turn it went into.
+        if (item.unconfirmedSteer()) { recheckUnconfirmedSteers()?.join(); return@launch }
+        if (item.kind == "steer") {
+            val reader = active.detached()
+            try {
+                for (pause in listOf(0L, 600L, 1500L, 3000L)) {
+                    delay(pause)
+                    if (!request.current() || _chat.value.queued.none { it.id == id && it.rowId.isBlank() }) break
+                    val history = reader.get("/api/session", mapOf("session_id" to scope.session))
+                    if (request.current()) renderSession(history, scope)
+                }
+            } catch (e: Exception) { if (e is CancellationException) throw e }
+            finally { reader.closeNative() }
+            return@launch
+        }
         refreshQueuedReceipt(scope, active, item, request, automatic = false)
     }
-    fun resendUnresolved(id: String) = viewModelScope.launch {
-        val scope = sourceScope ?: return@launch
-        val active = client ?: run { notice("Reconnect before sending. Your draft is kept."); return@launch }
-        val item = _chat.value.queued.firstOrNull { it.id == id && it.state in setOf("accepted", "unknown") && pending[scope.key]?.id != id } ?: return@launch
-        var held = false
-        try {
-            updateQueued(scope, item.id) { current ->
-                if (current.state in setOf("accepted", "unknown") && pending[scope.key]?.id != id) { held = true; current.heldAgain() } else current
-            }
-            if (held && sourceScope == scope && client === active) drainQueued(scope, active)
-        } catch (e: Throwable) { if (e is CancellationException) throw e; if (sourceScope == scope) fail(e) }
+    fun resendUnresolved(id: String) = checkQueuedReceipt(id)
+
+    private suspend fun deletedHistoryRetryPermit(active: BeaconClient, send: PendingSend, receiptOnly: Boolean = false): (() -> Boolean)? {
+        if (send.deletedRetryChat.isBlank()) return { true }
+        val admission = active.capturedSignInAdmission()
+        val link = NativePairing.capture(active.scope)
+        fun current() = !link.unlinked && link.isCurrent() && (receiptOnly || admission?.id == send.deletedRetryAdmission) &&
+            app.auth.signInCurrent(send.scope.origin, admission) && active.scope == send.scope.copy(session = "")
+        return if (current() && app.cache.hasDeletedHistoryRetryOrigin(send, link) && current()) ::current else null
     }
+
+    internal var afterDeletedHistoryRetryStageForTest: (suspend (Scope) -> Unit)? = null
+
+    private fun retryDeletedHistory(scope: Scope, item: QueuedMessage, active: BeaconClient): Job = viewModelScope.launch {
+        val sourceCurrent = confirmedHistoryCurrent ?: return@launch
+        val owner = active.scope
+        val admission = active.capturedSignInAdmission() ?: return@launch
+        val link = NativePairing.capture(owner)
+        val origin = originGeneration
+        val permit = chatRecoveryPermit(active, owner, origin, admission, link)
+        fun admitted() = !link.unlinked && client === active && originGeneration == origin &&
+            active.scope == owner && app.auth.signInCurrent(scope.origin, admission) && link.isCurrent()
+        if (!sourceCurrent() || !admitted() || app.calls.state.value.active) return@launch
+        if (!_ui.value.connected || owner.origin in HermesReach.origins.value) {
+            notice("Reconnect before sending. Your draft is kept.")
+            return@launch
+        }
+        try {
+            val visible = if (draftScope() == scope) draft() else null
+            val (stored, prepared) = app.cache.prepareDeletedHistoryRetry(scope, item.id, admission, visible) ?: return@launch
+            if (!sourceCurrent() || !admitted()) return@launch
+            val priorTarget = stored.deletedRetryChat.takeIf(String::isNotBlank)
+            var opened = priorTarget
+            if (priorTarget != null) selectSession(priorTarget, requireAdmission = admission)
+            else {
+                val requestId = "${scope.key}:${stored.id}:${stored.submissionId}".digest()
+                createNewChat(json("request_id" to requestId), initial = false, requireAdmission = admission,
+                    requireCurrent = { permit {} && link.isCurrent() }, onOpened = { opened = it }).join()
+            }
+            awaitSelection()
+            val target = opened?.let(owner::session)?.takeIf { it == sourceScope && it != scope } ?: return@launch
+            val generation = sessionGeneration
+            fun current() = admitted() && sourceScope == target && sessionGeneration == generation && _chat.value.projectionReady
+            if (!current()) return@launch
+            if (priorTarget != null && stored.deletedRetryAdmission == admission.id) return@launch
+            val (attempt, box) = app.cache.stageDeletedHistoryRetry(scope, target, stored, admission, link,
+                prepared = prepared, current = ::current) ?: return@launch
+            afterDeletedHistoryRetryStageForTest?.invoke(target)
+            if (!current()) return@launch
+            val carrier = PendingSend.create(target, Draft(attempt.text, attachments = attempt.attachments), attempt)
+            permit {
+                if (stored.deletedRetryChat.isNotBlank()) _chat.update { state -> state.copy(queued = state.queued.map {
+                    if (it.id == attempt.id && it.submissionId == stored.submissionId) attempt else it
+                }) }
+                publishOutboxRow(target, carrier, box)
+            }
+            if (current()) send(attempt).join()
+        } catch (e: CancellationException) { throw e }
+        catch (e: QueueReceiptTooLarge) { if (admitted()) notice(QUEUE_RECEIPT_TOO_LARGE_LINE) }
+        catch (e: Exception) { if (admitted()) fail(e) }
+    }
+
     /**
      * Send on a box row: a waiting message is sent now (the oldest waiting message goes first); one that was not sent is held again as a new submission,
      * then sent. A tap is never a silent no-op: while something is in the way it says what, and the drain says so too when Hermes is not idle.
+     * Returns the job carrying the tap out (fixrev-queue: the box row shows it going while it runs), or null when it was refused at once with a notice.
      */
-    fun retryQueued(id: String) {
-        val scope = sourceScope ?: return
-        val active = client ?: run { notice("Reconnect before sending. Your draft is kept."); return }
-        val item = _chat.value.queued.firstOrNull { it.id == id } ?: return
-        if (item.state == "queued") {
+    fun retryQueued(id: String): Job? {
+        val scope = sourceScope ?: return null
+        val active = client ?: run { notice("Reconnect before sending. Your draft is kept."); return null }
+        val item = _chat.value.queued.firstOrNull { it.id == id } ?: return null
+        if (_chat.value.historySettlementFailed) { retryHistorySettlement(); return null }
+        if (_chat.value.confirmedDeleted) return if (item.inBox()) retryDeletedHistory(scope, item, active) else null
+        return if (item.state == "queued") {
             val state = _chat.value
             val blocked = queueSendBlockedNotice(app.calls.state.value.active, state.approval != null, state.clarification != null, state.uncertain.isNotBlank(),
                 state.streamId.isNotBlank() || state.liveText.isNotBlank() || state.liveTools.isNotEmpty(), phoneQueueHead()?.state)
-            if (blocked != null) { notice(blocked); return }
+            if (blocked != null) { notice(blocked); return null }
             // One whose file could not get through goes once more on this tap: it is a waiting message again (CHAT-121 follow-up 9).
             if (item.fileNotSent()) viewModelScope.launch {
                 try {
                     linkFailures.remove(item.submissionId)
                     updateQueued(scope, id) { if (it.fileNotSent()) it.copy(outcome = "") else it }
-                    if (sourceScope == scope && client === active) drainQueued(scope, active, explicit = true)
+                    if (sourceScope == scope && client === active) drainQueued(scope, active, explicit = true)?.join()
                 } catch (e: Throwable) { if (e is CancellationException) throw e; if (sourceScope == scope) fail(e) }
             }
             else drainQueued(scope, active, explicit = true)
@@ -7698,19 +10382,31 @@ class BeaconViewModel(application: Application, private val saved: SavedStateHan
         else if (item.notSent()) viewModelScope.launch {
             var held = false
             try {
-                updateQueued(scope, id) { if (it.notSent()) { held = true; it.heldAgain() } else it }
-                if (held && sourceScope == scope && client === active) drainQueued(scope, active, explicit = true)
+                updateQueued(scope, id, submissionId = item.submissionId) { if (it.notSent()) { held = true; it.heldAgain() } else it }
+                if (held && sourceScope == scope && client === active) drainQueued(scope, active, explicit = true)?.join()
             } catch (e: Throwable) { if (e is CancellationException) throw e; if (sourceScope == scope) fail(e) }
         }
+        else null
     }
     /** The words of the message the phone sent and could not confirm (a send with no copy in the queue); the chat shows them as its unconfirmed bubble. */
+    fun pendingSendTime(): Long = sourceScope?.let { pending[it.key] }?.sentAt ?: 0L
+    internal fun pendingTimelineCopy(state: ChatState): QueuedMessage? {
+        val scope = sourceScope?.takeIf { it.session == state.sessionId } ?: return null
+        val send = pending[scope.key] ?: return null
+        if (send.id != state.uncertain || state.queued.any { it.id == send.id }) return null
+        return QueuedMessage(send.draft.text, send.draft.attachments, id = send.id, createdAt = send.createdAt,
+            state = if (state.status == "Sending") "sending" else "unknown", rowId = send.rowId,
+            admissionId = send.admissionId, submissionId = send.submissionId, afterRowId = send.afterRowId, sentAt = send.sentAt)
+    }
     fun pendingSendText(): String = sourceScope?.let { pending[it.key] }?.draft?.text.orEmpty()
     /** D10: the composer still shows the words of the direct send in flight (the moment between the tap and the receipt). The field shows them as empty. */
     internal fun heldBySend(): Boolean {
         val send = sourceScope?.let { pending[it.key] } ?: return false
         val chat = _chat.value
+        // steer-129 part 3 (review MUST 2): the same words typed again after the tap are a new message, not the send's.
+        val edits = sentComposerEdits[sourceScope?.key]?.takeIf { it.first == send.id }?.second
         return !send.queued && chat.uncertain == send.id && chat.status == "Sending" && _composer.value.text == send.draft.text &&
-            _attachments.value.map { it.toString() } == send.draft.attachments.map { it.toString() }
+            _attachments.value.map { it.toString() } == send.draft.attachments.map { it.toString() } && (edits == null || edits == composerEdits)
     }
     /** What a quote, dictation or share adds to: the composer, without the words a send is taking (they must never go a second time). */
     internal fun composerBase(): String = if (heldBySend()) "" else _composer.value.text
@@ -7723,16 +10419,24 @@ class BeaconViewModel(application: Application, private val saved: SavedStateHan
         try {
             checkpointJob?.cancelAndJoin()
             draftWriteLock.withLock {
-                val current = draft()
-                if (sourceScope != scope || sessionGeneration != generation || originGeneration != origin || client !== active || current.text.isNotBlank() || current.attachments.isNotEmpty() || current.queued.none { it.id == item.id && it.inBox() }) return@withLock null
-                val edited = current.copy(text = item.text, selectionStart = item.text.length, selectionEnd = item.text.length,
-                    attachments = item.attachments, queued = current.queued.filterNot { it.id == item.id })
-                val encoded = edited.encode(); app.cache.write(scope, draftKind(scope), encoded, true); drafts[scope.key] = edited; savedDraft(scope, encoded)
+                val edited = app.cache.changeBox(scope) { stored ->
+                    withContext(Dispatchers.Main.immediate) {
+                        if (sourceScope != scope || sessionGeneration != generation || originGeneration != origin ||
+                            client !== active || composerRevision != revision || _composer.value.text.isNotBlank() || _attachments.value.isNotEmpty())
+                            return@withContext null
+                        val current = stored ?: draft().copy(queued = emptyList())
+                        if (current.text.isNotBlank() || current.attachments.isNotEmpty() ||
+                            current.queued.none { it.sameAttempt(id, item.submissionId) && it.inBox() }) return@withContext null
+                        current.copy(text = item.text, selectionStart = item.text.length, selectionEnd = item.text.length,
+                            attachments = item.attachments, queued = current.queued.filterNot { it.sameAttempt(id, item.submissionId) })
+                    }
+                } ?: return@withLock null
+                drafts[scope.key] = edited; savedDraft(scope, edited)
                 edited
             } ?: return@launch
             if (sourceScope == scope && sessionGeneration == generation && originGeneration == origin && client === active && composerRevision == revision && _composer.value.text.isBlank() && _attachments.value.isEmpty()) {
                 _composer.value = TextFieldValue(item.text, TextRange(item.text.length)); _attachments.value = item.attachments
-                _chat.update { it.copy(queued = it.queued.filterNot { q -> q.id == item.id }) }; composerRevision++
+                _chat.update { it.copy(queued = it.queued.filterNot { q -> q.sameAttempt(id, item.submissionId) }) }; composerRevision++
             }
             forgetPendingAttachments(scope, item.submissionId)
             afterBoxShrank(scope)
@@ -7740,24 +10444,37 @@ class BeaconViewModel(application: Application, private val saved: SavedStateHan
         } catch (e: Throwable) { if (e is CancellationException) throw e; if (sourceScope == scope) fail(e) }
     }
     /** [explicit] is a tap on a box button: when the drain then cannot start, it says why instead of giving up silently. */
-    private fun drainQueued(scope: Scope, active: BeaconClient, generation: Int = sessionGeneration, origin: Int = originGeneration, explicit: Boolean = false) {
+    private fun drainQueued(scope: Scope, active: BeaconClient, generation: Int = sessionGeneration, origin: Int = originGeneration, explicit: Boolean = false, ended: Boolean = false): Job? {
+        if (sourceScope == scope && (_chat.value.confirmedDeleted || _chat.value.historySettlementFailed)) return null
         // S1: the owner's tap never waits silently behind a passive drain (its look can hang on a link that is gone): it takes over, and says why if it cannot send.
-        queueDrains[scope.key]?.takeIf { it.isActive }?.let { if (explicit) it.cancel() else return }
+        queueDrains[scope.key]?.takeIf { it.isActive }?.let { if (explicit || ended) it.cancel() else return it }
         fun current() = foreground && sourceScope == scope && client === active && sessionGeneration == generation && originGeneration == origin
         fun ready() = current() && !app.calls.state.value.active && _chat.value.let {
             it.streamId.isBlank() && it.uncertain.isBlank() && it.approval == null && it.clarification == null && it.liveText.isBlank() && it.liveTools.isEmpty()
         }
+        suspend fun savedRows(): List<QueuedMessage> = try {
+            app.cache.read(scope, draftKind(scope))?.let(Draft::decodeStored)?.queued.orEmpty()
+        } catch (e: Exception) {
+            if (e is CancellationException) throw e
+            if (explicit && current()) notice("Couldn't update saved messages. Review them before sending.")
+            emptyList()
+        }
+        var continueAfterRefusal = false
         val job = viewModelScope.launch(start = CoroutineStart.LAZY) {
             if (!ready()) return@launch
-            val item = phoneQueueHead()?.takeIf { it.state == "queued" } ?: return@launch
+            val item = queueHead(savedRows())?.takeIf { ready() && it.state == "queued" } ?: return@launch
+            // steer-129 part 4 (UX review P0-2): this drain decides for the waiting row, so its running line ends with it.
+            coroutineContext.job.invokeOnCompletion { endTurnLook(scope) }
             // TURN's hold waits for an explicit Send; a file that could not get through goes only after its row's Send cleared fileNotSent (CHAT-121 fu9).
             if (passiveDrainSkips(item, explicit) || item.fileNotSent()) return@launch
-            val probe = active.detached()
-            var looked = false
+            // steer-129 ([ended]): the turn this chat's own stream just saw end cleanly, on a Hermes with session authority, needs no second look
+            // (each look was a socket and two session reads, 3-18 s on a busy Hermes): Hermes admits the prompt itself, behind anything still running.
+            val probe = if (ended) null else active.detached()
+            var looked = ended
             var refusal: String? = null
             // A queued message waiting behind a reply Hermes lost in a restart goes only on the owner's Send ([explicit]); otherwise the chat offers it.
             // The owner's tap gets Hermes' answer within EXPLICIT_DRAIN_LOOK_MS, or the line that says it could not reach it.
-            val status = try {
+            val status = if (probe == null) "idle" else try {
                 withTimeoutOrNull(if (explicit) EXPLICIT_DRAIN_LOOK_MS else Long.MAX_VALUE) {
                     probe.recoveredNativeSessionStatus(scope.session, if (explicit) LostTurnClose.Decided else LostTurnClose.Never).also { looked = true }
                 }
@@ -7779,46 +10496,71 @@ class BeaconViewModel(application: Application, private val saved: SavedStateHan
             if (status == "lost" && current()) showLostChoice(scope)
             if (!idle && explicit && current()) notice(refusal ?: if (unreachable) "Reconnect before sending. Your draft is kept." else "Wait for the current reply first.")
             if (!idle || !ready()) return@launch
+            // fixrev-queue (REVIEW-5LANES-129 #7, Root msg_d2bc47d93fdd): a reorder or an Undo during the look changed the head. Hermes is idle, so
+            // the new head goes now if it would go by itself; a row held for its own Send does not ride on a tap that was for another row (its
+            // hold is read here, before this tap releases any).
+            val next = queueHead(savedRows())?.takeIf { it.state == "queued" && (it.id == item.id && it.submissionId == item.submissionId || !passiveDrainSkips(it, false) && !it.fileNotSent()) } ?: return@launch
             // The owner's Send: every hold is released before the head goes (a passive drain never gets here with a held head).
-            if (explicit) for (held in _chat.value.queued.filter { it.held.isNotBlank() }) updateQueued(scope, held.id) { releaseHolds(listOf(it)).single() }
-            val head = phoneQueueHead()?.takeIf { it.id == item.id && it.submissionId == item.submissionId && it.state == "queued" } ?: return@launch
+            if (explicit) for (held in savedRows().filter { it.held.isNotBlank() }) updateQueued(scope, held.id) { releaseHolds(listOf(it)).single() }
+            val head = queueHead(savedRows())?.takeIf { it.id == next.id && it.submissionId == next.submissionId && it.state == "queued" } ?: return@launch
+            if (!ready()) return@launch
             send(head).join()
+            continueAfterRefusal = ready() && savedRows().any { it.sameAttempt(head.id, head.submissionId) && (it.fileNotSent() || it.notSent()) }
         }
         queueDrains[scope.key] = job
-        job.invokeOnCompletion { if (queueDrains[scope.key] === job) queueDrains.remove(scope.key) }
+        job.invokeOnCompletion {
+            if (queueDrains[scope.key] === job) {
+                queueDrains.remove(scope.key)
+                if (continueAfterRefusal && ready()) drainQueued(scope, active, generation, origin)
+            }
+        }
         job.start()
+        return job
     }
     fun cancel() = viewModelScope.launch {
         val c = client ?: return@launch
+        val scope = sourceScope ?: return@launch
         val stream = _chat.value.streamId
+        val hasWaiting = boxHoldsWaiting(_chat.value.queued)
+        val waiting = _chat.value.queued.filter { it.kind == "queue" && it.state == "queued" }.associate { it.id to it.submissionId }
+        fun here() = client === c && sourceScope == scope
         // TURN-121: the interrupt that follows is this phone's Stop (interruptedTurnLine). A Stop that brings no interrupt frame (a lost reply
         // closed, or a cancel that failed) drops its mark, so a later restart on this runtime still reads as one (R6, TF-P3-3).
-        val stopMark = sourceScope?.let { "${it.key}:$stream" }
-        stopMark?.let { stopsSentHere += it }
+        val stopMark = "${scope.key}:$stream"
         notice("Stopping…")
         try {
-            val stopped = c.get("/api/chat/cancel", mapOf("stream_id" to stream) + if (boxHoldsWaiting(_chat.value.queued)) mapOf("waiting" to "1") else emptyMap())
-            if (stopped.string("stopped") in setOf("lost_turn", "lost_waiting")) stopMark?.let { stopsSentHere -= it }
+            if (waiting.isNotEmpty()) holdOutboxRows(scope, TURN_STOPPED, 0, waiting)
+            // Saved before the interrupt goes out: a Stop whose turn is settled by its own frame drops this marker when that frame arrives.
+            val stopMarker = _chat.value.raw.string("_display_admission_id").ifBlank {
+                _chat.value.queued.firstOrNull { it.kind == "queue" && it.state == "accepted" && it.admissionId.isNotBlank() }?.admissionId.orEmpty()
+            }
+            if (stopMarker.isNotBlank()) optionalLocalSave { app.cache.write(scope, STOP_MARKER, stopMarker) }
+            if (client !== c || here() && _chat.value.streamId != stream) return@launch
+            stopsSentHere += stopMark
+            val stopped = c.get("/api/chat/cancel", mapOf("stream_id" to stream, "session_id" to scope.session) + if (hasWaiting) mapOf("waiting" to "1") else emptyMap())
+            if (stopped.string("stopped") in setOf("lost_turn", "lost_waiting")) stopsSentHere -= stopMark
             // Stop on a reply Hermes lost in a restart closed it: show the chat as Hermes now has it (idle, or the next message running).
             if (stopped.string("stopped") == "lost_turn") {
-                notice("")
-                sourceScope?.let { scope -> _chat.update { if (it.streamId == stream) it.copy(streamId = "", status = "") else it }; recoverLostTurn(scope, known = false, fresh = true) }
+                if (here()) {
+                    notice("")
+                    _chat.update { if (it.streamId == stream) it.copy(streamId = "", status = "") else it }
+                    recoverLostTurn(scope, known = false, fresh = true)
+                }
                 return@launch
             }
             // With the owner's messages waiting behind it, Stop starts none of them: the chat offers the choice.
-            if (stopped.string("stopped") == "lost_waiting") { notice(""); sourceScope?.let { showLostChoice(it, stream) }; return@launch }
-            if (stream.isBlank() || _chat.value.streamId != stream) notice("")
+            if (stopped.string("stopped") == "lost_waiting") { if (here()) { notice(""); showLostChoice(scope, stream) }; return@launch }
+            if (here() && (stream.isBlank() || _chat.value.streamId != stream)) notice("")
         } catch (e: Throwable) {
-            stopMark?.let { stopsSentHere -= it }
-            notice("")
+            stopsSentHere -= stopMark
             if (e is CancellationException) throw e
-            fail(e)
+            if (here()) { notice(""); fail(e) }
         }
     }
     /** Hermes' status for this conversation's turn, asked once on a connection of its own; null when it cannot be read. */
-    private suspend fun turnStatus(c: BeaconClient, scope: Scope): String? {
+    private suspend fun turnStatus(c: BeaconClient, scope: Scope, stream: String): String? {
         val probe = c.detached()
-        return try { probe.lookAtTurn(scope, lostCloseFor(scope))?.second }
+        return try { probe.lookAtTurn(scope, lostCloseFor(scope))?.takeIf { it.first == stream }?.second }
         catch (e: Throwable) { if (e is CancellationException) throw e; null }
         finally { probe.closeNative() }
     }
@@ -7838,14 +10580,17 @@ class BeaconViewModel(application: Application, private val saved: SavedStateHan
         if (!foreground || client?.scope != source.scope || scope.copy(session = "") != source.scope) return false
         val request = ScopeSettlement(scope, client ?: return false, originGeneration, sessionGeneration)
         val followedSubmission = _chat.value.takeIf { sourceScope == scope }?.raw?.string("_display_submission_id").orEmpty()
+        val followedExecution = turnExecution(scope, stream)
         // A stream that has already accepted the end of this send's turn settles it itself (it is reading the saved chat now): a second attach would replace it and then wait for an end that was delivered once.
         val ended = frameEndedTurn(liveFrames["${scope.key}:$stream"], followedSubmission)
         if (ended && followsHere(scope)) {
             if (source !== client && streamClients.values.none { it === source }) source.closeNative()
             return true
         }
-        val c = source.detached()
-        if (c.scope != scope.copy(session = "") || client?.scope != c.scope) { c.closeNative(); return false }
+        // steer-129 part 5 (Root msg_a6a1ef3f9c2a): a settle-only attach (the turn already ended) on the chat's own client, quiet and bound to this chat,
+        // reads its proof on that socket: no new socket and no second resume. Busy, or bound elsewhere, it gets a copy of its own as before.
+        val c = if (terminalAlreadyObserved && source === client && source.nativeQuiet() && source.nativeChatBound(scope.session)) source else source.detached()
+        if (c.scope != scope.copy(session = "") || client?.scope != c.scope) { if (c !== source) c.closeNative(); return false }
         streams[scope.key]?.cancel()
         // rules24 (G6b restart 17): the runtime id is the same for every turn, so its boundary and saved-turn proof are this attach's own. They come from the
         // frame it restores below, else start fresh: a cut turn's (left by the look that settled it) made a read with nothing running end the next turn's stream.
@@ -7870,12 +10615,18 @@ class BeaconViewModel(application: Application, private val saved: SavedStateHan
             var droppedOnce = false
             var terminalError = ""
             var terminalObserved = false
+            var bindTerminalObserved = false
             var terminalReplyVisible = false
+            // qafix-a row 3 / REVIEW-DELTA8-129 M4: the revision the end's own render of its read of the saved chat installed (null: contended or failed). The release
+            // may place a kept copy on that read only while it is still the chat's newest render; one landing after it (or instead of it) keeps the copy's own place.
+            var endRender: Long? = null
             var completion: JSONObject? = null
             var listedOnFirstEvent = false
             var heardAt = android.os.SystemClock.elapsedRealtime()
             val quiet = QuietWindow(streamSilenceMs, quietMs)
             var silence: Job? = null
+            // REVIEW-DELTA8-129 S4: the stream is binding its own socket (connect, resume, subscribe), the one phase whose refusal is a head start failing.
+            var binding = false
             // Reads of the saved chat for a turn whose copy has no saved row yet (readAdmittedRow), and when each admission's last one began; they end before the turn's end is settled.
             val rowReads = mutableListOf<Job>()
             val rowReadAt = mutableMapOf<String, Long>()
@@ -7885,7 +10636,7 @@ class BeaconViewModel(application: Application, private val saved: SavedStateHan
                 // The chat keeps the id of its own failed turn and that turn left its frame, so a frame that names the chat's id can still be an earlier turn's: Hermes decides (only idle ends it).
                 // The question is a network round trip, so it is asked inside this try: a cancel while it waits still runs the cleanup below.
                 val frameSaysEnded = !terminalAlreadyObserved && frameEndedTurn(frame, followedSubmission)
-                val savedFrame = if (frameSaysEnded) savedTerminalFrame(turnStatus(c, scope)) else null
+                val savedFrame = if (frameSaysEnded) savedTerminalFrame(turnStatus(c, scope, stream)) else null
                 val alreadyEnded = terminalAlreadyObserved || savedFrame == SavedTerminalFrame.Ended
                 // The turn ended by Hermes' idle answer, not by its own end event: a lone lost reply a look closed settles this way.
                 var endedByLook = alreadyEnded
@@ -7893,6 +10644,7 @@ class BeaconViewModel(application: Application, private val saved: SavedStateHan
                 val live = restoredFrame(frame, savedFrame)
                 terminalError = live?.string("error").orEmpty()
                 terminalObserved = alreadyEnded
+                bindTerminalObserved = alreadyEnded
                 if (live != null) liveBoundaries[frameKey] = LiveAssistantBoundary.from(live)
                 // A checkpoint can be older than the history read since: what that history holds does not come back.
                 if (live != null && sourceScope == scope) _chat.update { chat -> restoredLive(chat, live, stream) }
@@ -7905,7 +10657,7 @@ class BeaconViewModel(application: Application, private val saved: SavedStateHan
                     while (!terminalObserved) {
                         delay(streamWatchMs)
                         if (sourceScope != scope || android.os.SystemClock.elapsedRealtime() - heardAt < quiet.ms) continue
-                        val status = turnStatus(c, scope)
+                        val status = turnStatus(c, scope, stream)
                         when (silentStreamAction(status)) {
                             SilentStream.Settle -> attachStream(c, scope, stream, terminalAlreadyObserved = true)
                             SilentStream.Resubscribe -> { turnLineBack(scope, stream); attachStream(c, scope, stream, quietMs = quiet.stretched()) }
@@ -7931,18 +10683,29 @@ class BeaconViewModel(application: Application, private val saved: SavedStateHan
                         // rules27 (backlog 18): once subscribed, the link works, so a "Reconnecting…" this stream left is cleared. A card it may have missed comes
                         // back through the look that found the turn waiting ([lookAtTurn]), or, after a drop, through this subscription.
                         val opened: suspend () -> Unit = {
+                            binding = false
                             linkLineBack(scope, stream)
                             if (sourceScope == scope && droppedOnce && resumedFrom.isNotBlank() && _chat.value.approval == null && _chat.value.clarification == null) launch { pollPrompts(c, scope) }
                         }
+                        binding = true
                         c.nativeStream("/api/chat/stream", mapOf("stream_id" to stream, "session_id" to scope.session, "replay" to "1"), resumedFrom, opened) { event ->
-                            if (!request.current()) return@nativeStream
+                            if (!request.current()) {
+                                if (cursor.accept(event)) noteOutboxFrame(scope, stream, event)
+                                return@nativeStream
+                            }
                             heardAt = android.os.SystemClock.elapsedRealtime()
                             if (cursor.accept(event)) {
+                                noteOutboxFrame(scope, stream, event)
                                 quiet.heard()
-                                if (event.type in setOf("done", "error")) terminalObserved = true
+                                if (event.type in setOf("done", "error")) {
+                                    terminalObserved = true
+                                    bindTerminalObserved = event.payload().string("stream_id") == stream
+                                }
                                 if (event.type == "done" && event.payload().string("status") == "interrupted") terminalError = interruptedTurnLine(event.payload(), stopsSentHere.remove("${scope.key}:$stream"))
                                 if (event.type in setOf("apperror", "error")) terminalError = turnErrorText(event.payload())
                                 retry = 0
+                                // steer-129 part 4 (delta3 MUST 3): the turn this chat shows, as its frames name it; a steer names it at its tap.
+                                noteTurnStamp(scope, stream, event)
                                 if (event.type == "done") completion = event.payload()
                                 if (_chat.value.queued.any { it.queuedBehindAnotherTurn() }) markOwnTurnStarted(scope, event, request)
                                 ownTurnWithoutRow(scope, event)?.let { admission ->
@@ -7982,6 +10745,7 @@ class BeaconViewModel(application: Application, private val saved: SavedStateHan
                         if (sourceScope == scope) _chat.update { it.copy(status = "Reconnecting…") }
                         droppedOnce = true
                     }
+                    binding = false
                     if (terminalObserved) break
                     var active: String? = null
                     try {
@@ -8001,12 +10765,18 @@ class BeaconViewModel(application: Application, private val saved: SavedStateHan
                     } catch (e: Throwable) {
                         if (e is CancellationException || e is ApiFailure && e.status in setOf(401, 403)) throw e
                     }
-                    val liveStatus = try { c.lookAtTurn(scope, lostCloseFor(scope))?.second }
+                    val observation = try { c.lookAtTurn(scope, lostCloseFor(scope)) }
                     catch (e: Throwable) {
                         if (e is CancellationException || e is ApiFailure && e.status in setOf(401, 403)) throw e
                         null
                     }
-                    if (liveStatus == "idle") { terminalObserved = true; endedByLook = true; break }
+                    val liveStatus = observation?.second
+                    if (liveStatus == "idle") {
+                        terminalObserved = true
+                        bindTerminalObserved = observation.first == stream
+                        endedByLook = true
+                        break
+                    }
                     // The followed reply was lost in a restart and the owner's messages wait behind it: this job has nothing left to follow.
                     if (liveStatus == "lost") { showLostChoice(scope, stream); break }
                     if (sourceScope == scope) _chat.update { it.copy(status = when (liveStatus) {
@@ -8018,18 +10788,29 @@ class BeaconViewModel(application: Application, private val saved: SavedStateHan
                 }
                 // The end of the turn reads the saved chat itself and checks that nothing else rendered meanwhile: a row read still running would make it skip its proof.
                 rowReads.forEach { it.cancelAndJoin() }
+                // steer-129 part 4 (delta3 SHOULD 6): renders kept landing during every read, so the end could not settle the turn: the queue then goes by
+                // the ordinary drain (it looks at the turn first, in front only), never left waiting.
+                var contended = false
                 // Both a terminal event and a validated idle read need the final saved projection.
                 if (terminalObserved && ownsCompletion()) {
-                    val revision = chatHistoryRevision
+                    // Settlement can start a queued turn on this runtime before the old job's finally runs.
+                    if (bindTerminalObserved) forgivenBindRefusals.remove(frameKey, followedExecution)
+                    var revision = chatHistoryRevision
                     // The title Hermes holds in the saved copy, once it has been read; the name step in the finally below needs only this.
                     var savedTitle: String? = null
                     try {
-                        val response = c.get("/api/session", mapOf("session_id" to scope.session))
+                        var response = c.get("/api/session", mapOf("session_id" to scope.session))
+                        // steer-129 part 3: another render can land during this read (send-129's receipt watcher reads the chat every 0.75-20 s while a send
+                        // waits for its row). It shows this saved chat or an older one, so the end reads it again instead of skipping its proof and leaving
+                        // the queue behind the turn (test 9's flake: 2 of 8 runs). Four reads more (delta3 SHOULD 6: three renders across three reads).
+                        repeat(4) {
+                            if (sourceScope == scope && revision != chatHistoryRevision) { revision = chatHistoryRevision; response = c.get("/api/session", mapOf("session_id" to scope.session)) }
+                        }
                         savedTitle = (response.optJSONObject("session") ?: response).string("title")
                         if (sourceScope == scope && client?.scope == c.scope && revision == chatHistoryRevision) {
-                            val (item, identity) = finishedTurnIdentity(_chat.value.queued, completion, _chat.value.raw.string("_display_submission_id"), _chat.value.raw.string("_display_admission_id"))
+                            val (item, identity) = finishedTurnIdentity(_chat.value.queued, completion, _chat.value.raw.string("_display_submission_id"), _chat.value.raw.string("_display_admission_id"), alreadyEnded)
                             val fresh = response.optJSONObject("session") ?: response
-                            val rows = fresh.rows("messages")
+                            var rows = fresh.rows("messages")
                             val lookup: (suspend () -> JSONObject?)? = if (item == null) null else ({ admissionReceipt(c, scope, item.submissionId, item.admissionId, completedProof = true)?.first })
                             // The second ask uses its own connection, so a lease the first one left stuck cannot fail it again.
                             val retry: (suspend () -> JSONObject?)? = if (item == null) null else ({
@@ -8037,11 +10818,25 @@ class BeaconViewModel(application: Application, private val saved: SavedStateHan
                                 try { admissionReceipt(leased, scope, item.submissionId, item.admissionId, completedProof = true)?.first } finally { leased.closeNative() }
                             })
                             val proven = proveFinishedTurn(identity, stream, completion, terminalError.isBlank(), knownTurnRow(item), rows, lookup, retry)
-                            if (!ownsCompletion() || revision != chatHistoryRevision) return@launch
+                            if (!ownsCompletion()) return@launch
+                            // steer-129 part 4 (delta3 SHOULD 6): another render landed during the proof. The proof stands (it is this turn's), so only the saved
+                            // rows are read again; a render still landing after that skips only this end's own render below, never its settling or its drain.
+                            repeat(3) {
+                                if (sourceScope == scope && revision != chatHistoryRevision) {
+                                    revision = chatHistoryRevision
+                                    response = c.get("/api/session", mapOf("session_id" to scope.session))
+                                    rows = (response.optJSONObject("session") ?: response).rows("messages")
+                                }
+                            }
                             val checked = proven.receipt
                             val proof = checked?.optJSONObject("_confirmed_persisted_turn")
-                            if (proof != null) persistedTurns[frameKey] = proof
-                            renderSession(response, scope, revision)
+                            if (proof != null) {
+                                persistedTurns[frameKey] = proof
+                                val finalRow = proof.optLong("final_assistant_row_id")
+                                val at = completion?.optLong("_live_completion_ms") ?: 0L
+                                if (finalRow > 0 && at > 0) optionalLocalSave { app.cache.write(scope, "message-time:assistant:$finalRow", at.toString()) }
+                            }
+                            endRender = renderSession(response, scope, revision)
                             val snapshot = response.optJSONObject("session") ?: response
                             if (item != null && checked != null) {
                                 bindPersistedInput(scope, item, checked, rows) { ownsCompletion() }
@@ -8058,6 +10853,7 @@ class BeaconViewModel(application: Application, private val saved: SavedStateHan
                             // An unproven ending keeps the streamed reply on screen like any other reply; only a real turn error is worded.
                             if (!terminalReplyVisible) _chat.update { it.copy(status = terminalError) }
                         } else if (sourceScope == scope && client?.scope == c.scope) {
+                            contended = revision != chatHistoryRevision
                             _chat.update { it.copy(status = terminalError) }
                         }
                     } catch (e: Throwable) {
@@ -8090,21 +10886,37 @@ class BeaconViewModel(application: Application, private val saved: SavedStateHan
                         }
                     }
                     if (ownsCompletion()) {
-                        _chat.update { releaseTerminalChat(it, stream, terminalReplyVisible, terminalError, followedSubmission) }
+                        _chat.update { releaseTerminalChat(it, stream, terminalReplyVisible, terminalError, followedSubmission, completion?.optLong("_live_completion_ms") ?: 0L, endRender == chatHistoryRevision) }
                         // A turn that ended by its own events uses up a stale mark without a line.
                         if (endedByLook) showQuietLostClose(scope) else quietLostCloses.remove(scope.key)
                         if (_chat.value.raw.has(UNCONFIRMED_REPLIES)) app.cache.writeSession(scope, encodeProjection(_chat.value.raw))
-                        pollPrompts(c, scope); refreshSessions()
-                        if (drainsQueueAfterTerminal(terminalReplyVisible, alreadyEnded, terminalError)) client?.let { drainQueued(scope, it) }
+                        // steer-129: the next queued message goes before the two prompt reads below (each a socket and two session reads: 9-43 s on a busy Hermes).
+                        val cleanEnd = terminalReplyVisible && terminalError.isBlank() && try { c.nativeSessionAuthority() } catch (e: Exception) { if (e is CancellationException) throw e; false }
+                        if (drainsQueueAfterTerminal(terminalReplyVisible, alreadyEnded, terminalError)) client?.let { drainQueued(scope, it, ended = cleanEnd) }
+                        else if (contended && terminalError.isBlank()) client?.let { drainQueued(scope, it) }
                         // A failure trying again cannot fix, a stop or a restart: each waiting message is held, saved with the draft, until the owner's Send.
                         else if (terminalError.isNotBlank()) for (waiting in _chat.value.queued.filter { it.kind == "queue" && it.state == "queued" && it.held.isBlank() })
                             updateQueued(scope, waiting.id, { ownsCompletion() }) { holdFollowUps(listOf(it), terminalError).single() }
+                        // The drained message's own stream replaces this job, so the list refresh is not left behind the prompt reads.
+                        refreshSessions(); pollPrompts(c, scope)
                     }
                 }
-            } catch (e: Throwable) { if (e is CancellationException) throw e; if (sourceScope == scope) fail(e) } finally {
+            } catch (e: Throwable) {
+                if (e is CancellationException) throw e
+                // steer-129 part 6: the kept socket can leave the stream's own bind to be the first resume. A refused one is the head start failing, not
+                // a page error: the turn stays on screen and the next look asks again (qafix-b row 9). Hermes' own plugin refusals still show, and so do
+                // (REVIEW-DELTA8-129 S4) a refusal past the bind (the end's reads) and a second one during this turn.
+                val bindRefused = binding && e is ApiFailure && e.status == 403 && !e.plugin
+                if (bindRefused && (!request.current() || turnExecution(scope, stream) != followedExecution)) return@launch
+                val refusedHeadStart = bindRefused && _chat.value.streamId == stream && forgivesRefusedBind(e, frameKey, followedExecution)
+                if (!refusedHeadStart && sourceScope == scope) fail(e)
+            } finally {
                 silence?.cancel()
                 rowReads.forEach { it.cancel() }
-                if (terminalObserved && ownsCompletion()) _chat.update { releaseTerminalChat(it, stream, terminalReplyVisible, terminalError, followedSubmission) }
+                // REVIEW-DELTA8-129 S4: the turn this stream followed ended, so its refusals are over; the runtime id comes back with the chat's next turn.
+                if (bindTerminalObserved && streams[scope.key] === streamJob) forgivenBindRefusals.remove(frameKey, followedExecution)
+                if (ownsCompletion() && (queueDrains[scope.key]?.isActive != true || phoneQueueHead()?.state != "queued")) endTurnLook(scope)
+                if (terminalObserved && ownsCompletion()) _chat.update { releaseTerminalChat(it, stream, terminalReplyVisible, terminalError, followedSubmission, completion?.optLong("_live_completion_ms") ?: 0L, endRender == chatHistoryRevision) }
                 if (streams[scope.key] == currentCoroutineContext()[Job]) {
                     if (_securePrompt.value?.scope == scope) releaseSecurePrompt(scope)
                     streams.remove(scope.key); streamClients.remove(scope.key); streamStarts.remove(scope.key)
@@ -8186,9 +10998,8 @@ class BeaconViewModel(application: Application, private val saved: SavedStateHan
                 val revision = chatHistoryRevision
                 val response = reader.get("/api/session", mapOf("session_id" to scope.session))
                 if (!waiting() || revision != chatHistoryRevision) continue
-                renderSession(response, scope, revision)
                 // Saved for a cold open, as the reconnect read saves its render, but only when this render ran: a skipped one would save a copy without the chat's kept keys.
-                if (chatHistoryRevision == revision + 1) app.cache.writeSession(scope, encodeProjection(response))
+                if (renderSession(response, scope, revision) != null) app.cache.writeSession(scope, encodeProjection(response))
             } catch (e: Throwable) { if (e is CancellationException) throw e }
             finally { reader.closeNative() }
         }
@@ -8232,6 +11043,13 @@ class BeaconViewModel(application: Application, private val saved: SavedStateHan
         liveBoundaries[boundaryKey] = nextBoundary
         if (event.type in setOf("done", "state_saved") && o.optJSONObject("session")?.has("messages") == true) ++chatHistoryRevision
         if (event.type in setOf("apperror", "error")) _ui.update { it.copy(error = turnErrorHeadline(turnErrorText(o))) }
+        // Hermes' own usage on the stream already open (a frame per model call, message.complete's at the end): the ring shows it while the turn runs.
+        // A2: the reading is also saved as the chat's own (account, profile, chat), so its next open draws it first, and a later read with no reading keeps it.
+        if (event.type == "metering" || event.type == "done") "native-usage:${scope.profile}:${scope.session}".let { key -> dev.hermes.android.ui.usageFromStream(_data.value[key], o)?.let { reading ->
+            storeData(key, reading)
+            screens.set(scope.copy(session = ""), key, JSONObject(reading.toString()).apply { keys().asSequence().filter { it.startsWith("_") }.toList().forEach(::remove) },
+                screenRequest("/api/session/usage", mapOf("session_id" to scope.session)))
+        } }
         // Hermes came back from a restart holding this chat's reply as lost: close it, so the chat and what was queued behind it move on.
         if (event.type == "state_saved" && o.optJSONObject("session")?.let { it.string("active_stream_id").isBlank() && lostTurnHeld(it) } == true) recoverLostTurn(scope, fresh = true)
         _chat.update { s -> liveAfterEvent(s, event.type, o, previousClosed, nextBoundary) ?: when (event.type) {
@@ -8242,10 +11060,10 @@ class BeaconViewModel(application: Application, private val saved: SavedStateHan
             "todo_state" -> s.copy(raw = s.raw.copy().put("todo_state", o))
             "goal" -> s.copy(raw = s.raw.copy().put("goal", o))
             "done", "state_saved" -> { val session = o.optJSONObject("session"); if (session != null) { val merged = s.raw.copy(); session.keys().forEach { merged.put(it, session.opt(it)) }; s.copy(messages = if (session.has("messages")) session.rows("messages").mapIndexed { i, m -> Message.from(m, i, scope.session) } else s.messages, raw = merged, liveText = if (session.has("messages")) "" else s.liveText, liveReasoning = if (session.has("messages")) "" else s.liveReasoning, liveTools = if (session.has("messages")) emptyList() else s.liveTools, status = "Finishing") } else if (event.type == "done") s.copy(status = "Finishing") else s }
-            "metering" -> s.copy(raw = s.raw.copy().put("native_usage", o.optJSONObject("usage") ?: s.raw.optJSONObject("native_usage")).put("native_tps", if (o.optBoolean("tps_available") && !o.optBoolean("estimated") && o.optDouble("tps", 0.0) > 0) o.optDouble("tps") else JSONObject.NULL))
             "compressing" -> s.copy(status = "Summarizing earlier messages…")
             "compressed" -> s.copy(status = "Earlier messages summarized")
-            "warning" -> s.copy(status = o.string("message", o.string("error", "Hermes needs your attention.")))
+            "warning" -> s.learningWarning(o.string("session_id"), scope.session, o.string("message", o.string("error", "Hermes needs your attention.")))
+                ?: s.copy(status = o.string("message", o.string("error", "Hermes needs your attention.")))
             "apperror", "error" -> s.copy(status = turnErrorText(o))
             else -> s
         } }
@@ -8259,16 +11077,18 @@ class BeaconViewModel(application: Application, private val saved: SavedStateHan
     /**
      * Asks Hermes for its pending approval and question and shows its answer. A failed ask is not an answer: what is on screen stays, so a question the agent still waits on is not lost to a bad connection.
      * The ask uses a connection of its own and closes it (REVIEW-JOIN-121 P3-2): the caller's connection, the stream's own when a look asks, stays as it was.
+     * [onSource] (steer-129 part 5): the ask runs on [source]'s socket, already bound to this chat by a look or the open, which stays as it is.
      */
-    private suspend fun pollPrompts(source: BeaconClient, scope: Scope) {
-        val c = source.detached()
+    private suspend fun pollPrompts(source: BeaconClient, scope: Scope, requiredKind: String? = null, onSource: Boolean = false): Boolean {
+        val c = if (onSource) source else source.detached()
         try {
             suspend fun ask(path: String): JSONObject? = runCatching { c.get(path, mapOf("session_id" to scope.session)) }.onFailure { if (it is CancellationException) throw it }.getOrNull()
             val since = clockNow()
             val approval = ask("/api/approval/pending")
             val clarify = ask("/api/clarify/pending")
             if (sourceScope == scope) _chat.update { it.promptsPolled(approval, clarify, clockNow(), since) }
-        } finally { c.closeNative() }
+            return when (requiredKind) { "approval" -> approval != null; "clarify" -> clarify != null; else -> true }
+        } finally { if (!onSource) c.closeNative() }
     }
     private fun watchSession(c: BeaconClient, scope: Scope) {
         val active = client ?: return
@@ -8289,9 +11109,11 @@ class BeaconViewModel(application: Application, private val saved: SavedStateHan
                     loadChatApprovals()
                 }
                 if (followsHere(scope)) continue
+                val lookedAt = _chat.value
+                val unfollowed = lookedAt.streamId.takeIf { sourceScope == scope && lookedAt.sessionId == scope.session && !pending.containsKey(scope.key) }.orEmpty()
+                val execution = turnExecution(scope, unfollowed, lookedAt)
                 try {
                     // History alone cannot end a turn nobody heard (a saved projection names no running stream), so a chat that still shows one without a stream asks Hermes.
-                    val unfollowed = _chat.value.takeIf { sourceScope == scope && it.sessionId == scope.session && !pending.containsKey(scope.key) }?.streamId.orEmpty()
                     if (unfollowed.isNotBlank()) { followRunningTurn(c.detached(), scope, unfollowed, request); continue }
                     // REVIEW-JOIN-121 P2-4: a live copy no stream is bound to is checked again on each tick until it is settled (one check at a time).
                     if (sourceScope == scope && liveCopyUnbound(_chat.value)) reconcileUnboundLive()
@@ -8317,7 +11139,16 @@ class BeaconViewModel(application: Application, private val saved: SavedStateHan
                     if (!foreground || !request.current() || followsHere(scope)) continue
                     if (phoneQueueHead()?.state == "queued") drainQueued(scope, active, request.sessionGeneration, request.originGeneration)
                     val revision = chatHistoryRevision
-                    val metadata = c.nativeRequest("/api/sessions/${scope.session}", params = mapOf("profile" to scope.profile))
+                    val check = if (ordinaryHistoryChat(scope)) readWaitingHistory(active, request) else null
+                    val metadata = if (check == null) c.nativeRequest("/api/sessions/${scope.session}", params = mapOf("profile" to scope.profile)) else {
+                        val result = check.result.await()
+                        if (!check.current()) break
+                        if (result.exceptionOrNull() is HistorySettlementFailure) {
+                            showHistorySettlementFailure(check)
+                            break
+                        }
+                        result.getOrThrow()
+                    }
                     require(metadata.string("id", metadata.string("session_id")) == scope.session && metadata.string("profile", scope.profile) == scope.profile) { "Conversation scope changed" }
                     if (!foreground || !request.current() || revision != chatHistoryRevision) continue
                     val stamp = nativeHistoryStamp(metadata)
@@ -8350,10 +11181,23 @@ class BeaconViewModel(application: Application, private val saved: SavedStateHan
                 } catch (e: Throwable) {
                     if (e is CancellationException) throw e
                     if (e is ApiFailure && e.status == 404 && sessionCanStillBeUnpersisted(clientCreatedSessions.contains(scope.key), _chat.value)) continue
-                    if (e is ApiFailure && e.status in setOf(401, 403) || missingNativeConversation(e)) {
+                    val missing = missingNativeConversation(e)
+                    if (e is ApiFailure && e.status in setOf(401, 403) || missing) {
                         if (foreground && request.current()) {
-                            if (e is ApiFailure && e.status == 401) fail(e)
-                            else _chat.update { it.copy(status = "Chat unavailable · draft kept") }
+                            // REVIEW-DELTA8-129 S4: this is the next look a forgiven head start promised; refused as well, the recovery is over and it is said.
+                            val bindRefused = unfollowed.isNotBlank() && e is ApiFailure && e.status == 403 && !e.plugin
+                            if (bindRefused) {
+                                val stream = _chat.value.streamId
+                                if (turnExecution(scope, unfollowed) != execution || stream.isNotBlank() && stream != unfollowed) continue
+                                if (forgivesRefusedBind(e, "${scope.key}:$unfollowed", execution)) continue
+                            }
+                            val keepsDraft = draft().hasUnsentWords()
+                            when {
+                                e is ApiFailure && e.status == 401 || bindRefused -> fail(e)
+                                missing && _ui.value.tab == "Chat" && !_ui.value.setupWizard && !keepsDraft && pending[scope.key] == null ->
+                                    leaveMissingChat(scope) { foreground && request.current() && _ui.value.tab == "Chat" }
+                                else -> _chat.update { it.copy(status = unavailableChatLine(keepsDraft)) }
+                            }
                         }
                         break
                     }
@@ -8365,7 +11209,8 @@ class BeaconViewModel(application: Application, private val saved: SavedStateHan
         if (client == null) { notice("Reconnect before responding. Your answers are kept."); return false }
         val id = shown.string(idKey, shown.string("id"))
         val current = scope == sourceScope && scope.session == _chat.value.sessionId && scope.copy(session = "") == client?.scope &&
-            id.isNotBlank() && id == pending?.string(idKey, pending.string("id"))
+            id.isNotBlank() && pending != null && sameRequest(shown, pending) &&
+            (!shown.has("execution_generation") || !pending.has("execution_generation") || shown.optLong("execution_generation") == pending.optLong("execution_generation"))
         if (!current) notice("This request changed. Refresh it before responding.")
         return current
     }
@@ -8387,13 +11232,71 @@ class BeaconViewModel(application: Application, private val saved: SavedStateHan
         // Hermes took no answer from this tap: the request had ended, or another phone answered first. Either way the owner is told, so a Deny that met an earlier Allow is never taken for the answer.
         promptAnswerNotice(result.string("status")).takeIf { it.isNotBlank() }?.let { notice(it) }
     }
-    /** The answers on their way, by request: a second tap on a request whose answer has not come back is not a second answer (Allow, then Deny, in one breath). It is open again when the first ends, whether it went or failed. */
-    private val answering = java.util.concurrent.ConcurrentHashMap.newKeySet<String>()
-    private fun answerPrompt(scope: Scope, idKey: String, id: String, path: String, body: JSONObject) {
-        val key = "${scope.key}|$idKey|$id"
-        if (!answering.add(key)) return
+    private val _answering = MutableStateFlow<Map<Triple<Scope, String, String>, String>>(emptyMap())
+    internal val answering = _answering.asStateFlow()
+
+    private fun answerPrompt(scope: Scope, idKey: String, id: String, body: JSONObject, shown: JSONObject) {
+        val owner = client ?: return
+        val kind = if (idKey == "approval_id") "approval" else "clarify"
+        val keys = (promptKeys(shown) + id).distinct().map { Triple(scope, kind, it) }
+        val label = when (kind) {
+            "approval" -> body.string("choice")
+            else -> body.optJSONObject("answers")?.let { answers ->
+                shown.rows("questions").joinToString("\n") { answers.optString(it.string("qid")) }
+            } ?: body.getString("response")
+        }
+        val previous = _answering.getAndUpdate { entries ->
+            if (keys.any { it in entries }) entries else entries + keys.associateWith { label }
+        }
+        if (keys.any { it in previous }) return
         _chat.update { it.answerTapped(clockNow()) }
-        action(path, body, successNotice = "", onSuccess = { _, result -> promptAnswered(scope, idKey, id, result) }).invokeOnCompletion { answering.remove(key) }
+        if (shown.string("prompt_id") == id && shown.has("execution_generation")) {
+            body.put("prompt_id", id).put("execution_generation", shown.opt("execution_generation"))
+            if (kind == "approval") body.put("choices", shown.optJSONArray("choices"))
+        } else if (shown.has("_wire_id")) body.put("_wire_id", shown.get("_wire_id"))
+        val generation = originGeneration
+        val credentials = app.auth.authorityEpoch.readVersion()
+        val selection = sessionGeneration
+        fun currentOwner() = client === owner && originGeneration == generation && owner.scope == scope.copy(session = "") &&
+            credentials == app.auth.authorityEpoch.readVersion()
+        viewModelScope.launch {
+            suspend fun deliver(fresh: Boolean): JSONObject {
+                check(currentOwner()) { lostAnswerNotice(sourceScope == scope) }
+                val live = if (fresh) null else streamClients[scope.key]?.takeIf { it.scope == owner.scope }
+                val c = live ?: owner.detached()
+                try {
+                    return withTimeoutOrNull(12_000) { withContext(Dispatchers.IO) { NativeOperations(c).answerPrompt(kind, body, retry = fresh, onBoundLink = live != null) } }
+                        ?: throw java.io.IOException(lostAnswerNotice(sourceScope == scope))
+                } finally { if (live == null) c.closeNative() }
+            }
+            try {
+                val result = try { deliver(false) } catch (e: java.io.IOException) {
+                    if (e is ApiFailure || e is NativeAuthExpiredException || e is LoopbackSessionRefreshFailed ||
+                        !currentOwner() || sessionGeneration != selection || sourceScope != scope) throw e
+                    if (scope.origin in HermesReach.origins.value) withTimeoutOrNull(6_000) { HermesReach.origins.first { scope.origin !in it } }
+                    if (sessionGeneration != selection || sourceScope != scope) throw e
+                    deliver(true)
+                }
+                check(result.string("status") != "unconfirmed") { "Couldn't confirm it was sent." }
+                if (result.has("ok") && !result.optBoolean("ok")) error(result.string("message", "Hermes didn't accept that."))
+                if (currentOwner() && sourceScope == scope) promptAnswered(scope, idKey, id, result)
+                else if (currentOwner()) promptAnswerNotice(result.string("status")).takeIf(String::isNotBlank)?.let(::notice)
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                if (e is NativeAuthExpiredException && currentOwner()) fail(e)
+                else {
+                    val same = currentOwner() && sourceScope == scope && _chat.value.sessionId == scope.session
+                    if (same) _chat.update { state ->
+                        if (state.sessionId != scope.session || state.promptsOf(kind).any { promptIs(it, id) } || state.endedPrompts.any { it.first == id }) state
+                        else state.promptAsked(kind, shown, clockNow())
+                    }
+                    // The fresh link ANSWERS adds (29 Nov) could not deliver either: the owner sees the connection error, and the card stays.
+                    if (same && (e is java.io.IOException || e is IllegalArgumentException || e is IllegalStateException)) fail(e)
+                    else notice(lostAnswerNotice(same))
+                }
+            } finally { _answering.update { it - keys.toSet() } }
+        }
     }
     fun approval(choice: String, shown: JSONObject, scope: Scope) {
         val pending = _chat.value.approval
@@ -8401,18 +11304,25 @@ class BeaconViewModel(application: Application, private val saved: SavedStateHan
         // A card that has just come up after another one is not answerable yet: the tap that answered the last card, repeated, must not answer this one unseen.
         if (promptGuarded(pending, clockNow())) return
         if (choice !in pending?.optJSONArray("choices")?.strings().orEmpty()) { notice("That choice isn't available."); return }
-        val id = shown.string("approval_id", shown.string("id"))
-        answerPrompt(scope, "approval_id", id, "/api/approval/respond", json("session_id" to scope.session, "scope_key" to scope.key, "choice" to choice, "approval_id" to id))
+        val current = pending ?: return
+        val id = current.string("approval_id", current.string("id"))
+        answerPrompt(scope, "approval_id", id, json("session_id" to scope.session, "scope_key" to scope.key, "choice" to choice, "approval_id" to id), current)
     }
     fun clarify(answer: String, shown: JSONObject, scope: Scope) {
         if (!acceptsPrompt(shown, _chat.value.clarification, scope, "clarify_id") || promptGuarded(_chat.value.clarification, clockNow())) return
-        val id = shown.string("clarify_id", shown.string("id"))
-        answerPrompt(scope, "clarify_id", id, "/api/clarify/respond", json("session_id" to scope.session, "scope_key" to scope.key, "response" to answer, "clarify_id" to id))
+        val current = _chat.value.clarification ?: return
+        val id = current.string("clarify_id", current.string("id"))
+        answerPrompt(scope, "clarify_id", id, json("session_id" to scope.session, "scope_key" to scope.key, "response" to answer, "clarify_id" to id), current)
     }
     fun clarifyBatch(answers: JSONObject, shown: JSONObject, scope: Scope) {
         if (!acceptsPrompt(shown, _chat.value.clarification, scope, "clarify_id") || promptGuarded(_chat.value.clarification, clockNow())) return
-        val id = shown.string("clarify_id", shown.string("id"))
-        answerPrompt(scope, "clarify_id", id, "/api/clarify/respond", json("session_id" to scope.session, "scope_key" to scope.key, "answers" to answers, "clarify_id" to id))
+        val current = _chat.value.clarification ?: return
+        val id = current.string("clarify_id", current.string("id"))
+        if (current.rows("questions").map { it.string("qid") }.toSet() != answers.keys().asSequence().toSet()) {
+            notice("This request changed. Refresh it before responding.")
+            return
+        }
+        answerPrompt(scope, "clarify_id", id, json("session_id" to scope.session, "scope_key" to scope.key, "answers" to answers, "clarify_id" to id), current)
     }
     fun sessionAction(path: String, body: JSONObject = JSONObject(), callback: (suspend (JSONObject) -> Unit)? = null) {
         if (!admitConversation()) return
@@ -8423,6 +11333,98 @@ class BeaconViewModel(application: Application, private val saved: SavedStateHan
         body.put("session_id", target.session)
         notice(conversationPendingLabel(path))
         action(path, body) { _, o -> callback?.invoke(o) }
+    }
+    /** UX-REVIEW-FINAL-129 P1-3: a Try again / Edit on its way. Its chat keeps the prompt, with the words that go, and the Working line where the reply was. */
+    internal data class ReplacingTurn(val scope: Scope, val prompt: Message, val carrierId: String) {
+        /** The prompt stands in until the words leave the box; then the drain's own bubble is theirs. */
+        fun standsIn(queued: List<QueuedMessage>) = queued.none { it.id == carrierId && it.state != "queued" }
+    }
+    private val _replacing = MutableStateFlow<ReplacingTurn?>(null)
+    internal val replacing: StateFlow<ReplacingTurn?> = _replacing.asStateFlow()
+    /** Tests stop a replacement after a step ("prepared": the carrier saved; "rewound": Hermes confirmed; "queued": the words in the box) to cut the process there. */
+    @Volatile internal var replaceStepForTest: (suspend (String) -> Unit)? = null
+    /** [started] runs once the words are saved as this chat's replacement carrier: the sheet closes then, and the chat shows the rest. */
+    internal fun replaceSavedTurn(expectedScope: Scope, targetUserRowId: Long, expectedTailRowId: Long, text: String, editing: Boolean = true, started: () -> Unit = {}) = viewModelScope.async {
+        val active = client
+        val path = "/api/session/undo"
+        val changed = "The chat changed. Try again."
+        if (active == null || sourceScope != expectedScope || !admitConversation() || text.isBlank() || text.length > 50_000) {
+            notice(changed)
+            return@async false
+        }
+        val request = ScopeSettlement(expectedScope, active, originGeneration, sessionGeneration)
+        fun idle(): Boolean {
+            val state = _chat.value
+            return request.current() && state.projectionReady && state.streamId.isBlank() && state.uncertain.isBlank() &&
+                state.approval == null && state.clarification == null && !app.calls.state.value.active &&
+                !state.raw.optBoolean("read_only") && !state.raw.optBoolean("is_read_only") &&
+                state.queued.all { it.state in setOf("sent", "settled") } && _attachmentPreparation.value.isEmpty()
+        }
+        fun activeRows() = _chat.value.raw.rows("messages").filter { it.opt("archived") != true }
+        fun rowId(row: JSONObject?) = row?.string("row_id", row.string("_row_id"))?.toLongOrNull()?.takeIf { it > 0 }
+        val rows = activeRows()
+        val lastUser = rows.indexOfLast { it.string("role") == "user" }
+        if (!idle() || rowId(rows.getOrNull(lastUser)) != targetUserRowId || rowId(rows.lastOrNull()) != expectedTailRowId ||
+            conversationChanges["${expectedScope.key}|$path"]?.isCompleted == false) {
+            notice(changed)
+            return@async false
+        }
+        // The words are saved as this chat's replacement carrier before Hermes archives the old turn (OUTBOX-REPORT): a lost answer, a restart or
+        // another chat opened meanwhile never loses them, nor causes a second rewind or send. The composer is never part of it.
+        val carrier = try {
+            prepareReplacementSend(expectedScope, Draft(text), ReplacementRewind(targetUserRowId, expectedTailRowId, editing))
+        } catch (error: CancellationException) {
+            throw error
+        } catch (error: Exception) {
+            if (request.current()) fail(error)
+            return@async false
+        } ?: run { notice(changed); return@async false }
+        val saved = carrier.encode()
+        _replacing.value = ReplacingTurn(expectedScope, Message.from(rows[lastUser], lastUser, expectedScope.session).copy(text = text), carrier.id)
+        try {
+            started()
+            replaceStepForTest?.invoke("prepared")
+            // Where the chat ends after the rewind is decided by row id: Hermes' snapshot and the page must name the same row before this prompt. A page that starts at
+            // the prompt names none here, so Hermes' own page is read for it; a row without an id sends 0, which never matches.
+            // REVIEW-DELTA4-129 MUST 1: Hermes' confirmation hands the words to the chat's queue at once, before the refresh, so a lost refresh or
+            // another chat opened meanwhile cannot leave the rewind without its send (the queue sends from a closed chat too).
+            var refused = false
+            action(path, json("session_id" to expectedScope.session, "target_message_id" to targetUserRowId,
+                "expected_tail_row_id" to expectedTailRowId).apply { if (lastUser > 0) put("expected_prefix_row_id", rowId(rows[lastUser - 1]) ?: 0L) },
+                successNotice = "", onFailure = { refused = it.message in setOf(REPLACE_DECLINED_ERROR, changed) }, onCommitted = { o ->
+                    replaceStepForTest?.invoke("rewound")
+                    send(carrier.draft, carrier, o.optLong("head_row_id").takeIf { it > 0 }?.toString() ?: carrier.afterRowId).join()
+                    replaceStepForTest?.invoke("queued")
+                }).join()
+            if (app.cache.read(expectedScope, "pending") == saved) {
+                // Words typed meanwhile are saved first, so what follows never puts the words over them.
+                if (sourceScope == expectedScope) try { checkpointNow() } catch (error: CancellationException) { throw error } catch (_: Exception) {}
+                if (refused) {
+                    // Refused before anything changed: Hermes' history decides once, as after a restart. Edit's words go back to the composer (a
+                    // Try again leaves the old reply); words typed meanwhile keep both, the Edit as a Not sent message.
+                    sendsBeforeWrite -= carrier.submissionId
+                    recoverReplacement(carrier, saved)
+                } else {
+                    // No confirmation seen (a lost answer, a time-out on a slow Hermes): the rewind may still land, so the words stay as a Not sent
+                    // message in this chat, never dropped.
+                    app.cache.finishReplacement(carrier, saved, ReplacementDisposition.RETRY)?.let { publishReplacementRow(carrier, it) }
+                }
+            } else if (sourceScope == expectedScope) client?.let { open ->
+                // A lost refresh left the old turn on the page: read the chat again, as the rewind's own refresh would, so it never comes back.
+                if (activeRows().any { rowId(it) == targetUserRowId }) try {
+                    val revision = chatHistoryRevision
+                    val reader = open.detached()
+                    val response = try { reader.get("/api/session", mapOf("session_id" to expectedScope.session)) } finally { reader.closeNative() }
+                    if (sourceScope == expectedScope && revision == chatHistoryRevision)
+                        renderSession(response, expectedScope, revision, allowRemoval = true, removedUserRowId = targetUserRowId.toString())
+                } catch (error: CancellationException) { throw error } catch (_: Exception) {}
+                // Hermes just rewound this chat, so it is idle: the words go now, without the drain's look.
+                drainQueued(expectedScope, open, ended = true)?.join()
+            }
+        } finally {
+            _replacing.update { if (it?.carrierId == carrier.id) null else it }
+        }
+        true
     }
     private suspend fun retainSideQuestion() { val side = _side.value ?: return; app.cache.write(side.scope, "side-question", json("question" to side.question, "session_id" to side.sessionId, "stream_id" to side.streamId, "text" to side.text, "status" to side.status, "cursor" to side.cursor, "error" to side.error).toString(), side.status !in setOf("Complete", "Stopped")) }
     fun resumeSideQuestion(): Job? {
@@ -8488,19 +11490,42 @@ class BeaconViewModel(application: Application, private val saved: SavedStateHan
         }
     }
     /** For a screen that loads outside [load] (Kanban, devices): show its answer at once next time, and keep it on the phone. */
-    fun keepScreen(scope: Scope, key: String, value: JSONObject) {
-        if (client?.scope != scope) return
+    fun keepScreen(scope: Scope, key: String, value: JSONObject, current: () -> Boolean = { true }) {
+        if (client?.scope != scope || !current()) return
         val version = screens.readVersion(scope, "")
         storeData(key, value)
-        viewModelScope.launch(Dispatchers.Default) { screens.put(scope, key, "", System.currentTimeMillis(), value, version) }
+        viewModelScope.launch(Dispatchers.Default) { if (current()) screens.put(scope, key, "", System.currentTimeMillis(), value, version) }
     }
-    /** Device removal, sign-out and account change: the account's screens, chat lists and previews go at once; the
-     *  per-chat transcripts kept for offline reading expire on their own after two days. */
+    /** Device removal and sign-out: the account's screens, chat lists and previews go at once; the per-chat transcripts
+     *  kept for offline reading expire on their own after two days. An account change keeps the chats with their account. */
     private suspend fun deleteForgotten(scope: Scope, kind: String, removal: DeviceRemovalAuthority?) {
         if (removal == null) app.cache.delete(scope, kind) else app.cache.deleteIfCurrent(scope, kind, removal)
     }
-    /** Sign-out, account change and a phone removed on the computer (Root, 18 Nov): the saved chats go with the screens; drafts and in-flight sends stay. */
+    /** Sign-out and a phone removed on the computer: the saved chats go with the screens; drafts and in-flight sends stay. An
+     *  account change ([chats] false) clears the screens and leaves the saved chats scoped to their own account, as sign-out
+     *  and device removal purge them. */
     private suspend fun forgetScreens(scope: Scope, removal: DeviceRemovalAuthority? = null, chats: Boolean = true) {
+        if (removal != null && removal.ifCurrent {
+            val retired = scope.copy(session = "").key
+            val visible = (client?.scope ?: cachedOwnerScope)?.takeIf(scope::sameAccount)?.key
+            _ui.update { state -> state.copy(localDeletedChats = state.localDeletedChats.filterNot { row ->
+                val key = row.string("_scope_key")
+                key == retired || key == visible
+            }) }
+        }) {
+            val visible = (draftScope() ?: sourceScope)?.takeIf(scope::sameAccount)
+            val legacy = buildSet {
+                if (visible != null) addAll(draft().stagedAttachmentIds())
+                pending.values.filter { it.scope.sameAccount(scope) }.forEach { addAll(it.draft.stagedAttachmentIds()) }
+                pendingStored.values.map { it.first }.filter { it.scope.sameAccount(scope) }.forEach { addAll(it.draft.stagedAttachmentIds()) }
+                queuedFileWrites.values.filter { it.scope.sameAccount(scope) }.forEach { addAll(it.ids) }
+            }
+            if (legacy.isNotEmpty()) {
+                try { withContext(Dispatchers.IO) { ChatAttachmentStore.clear(removal, legacy) } }
+                catch (e: CancellationException) { throw e }
+                catch (_: Exception) { /* The account-bound read check still applies. */ }
+            }
+        }
         forgetKeptData()
         if (removal == null) screens.clear(scope)
         else screens.clear(removal) { account -> app.cache.deleteIfCurrent(account, "screens", removal) }
@@ -8521,6 +11546,9 @@ class BeaconViewModel(application: Application, private val saved: SavedStateHan
         dev.hermes.android.data.ReceivedFiles.store(app).forgetAccount(scope)
     }
     fun forgetScreens() { val scope = client?.scope ?: return; viewModelScope.launch { forgetScreens(scope) } }
+    internal fun forgetScreens(removal: DeviceRemovalAuthority) {
+        viewModelScope.launch { forgetScreens(removal.scope, removal) }
+    }
     private val forgetOnDeviceRemoval: (DeviceRemovalAuthority) -> Unit = { removal -> viewModelScope.launch { forgetScreens(removal.scope, removal) } }
     init { NativeDeviceRemoval.onForgetScreens = forgetOnDeviceRemoval; dev.hermes.android.updates.PluginInstallHub.controller = pluginInstall }
     // Threads made where Hermes cannot store the thread source are marked on this phone; the marks survive a restart in the same cache as the conversation index.
@@ -8617,6 +11645,9 @@ class BeaconViewModel(application: Application, private val saved: SavedStateHan
         val key = dev.hermes.android.ui.proactiveSettingsKey((pcScope() ?: active.scope).copy(profile = profile, session = ""))
         keepScreen(active.scope, key, dev.hermes.android.ui.fetchProactiveSettings(active, profile))
     }
+    private val kanbanHandOffs = mutableMapOf<Pair<Scope, String>, KanbanHandOff>()
+    internal fun kanbanHandOff(scope: Scope, board: String) = kanbanHandOffs.getOrPut(scope.copy(profile = "", session = "") to board, ::KanbanHandOff)
+
     private suspend fun prefetchKanban(active: BeaconClient) {
         val c = active.detached()
         try {
@@ -8634,34 +11665,76 @@ class BeaconViewModel(application: Application, private val saved: SavedStateHan
     private suspend fun prefetchAgentPhone(active: BeaconClient) {
         val profile = preferences.value.assistantProfile
         val c = active.detached()
+        val admitted = c.signInPermit()
         val scoped = runCatching { c.forAuthorizedProfile(profile) }.getOrNull()
         try {
             val page = scoped?.let { dev.hermes.android.ui.agentPhonePageRead(dev.hermes.android.data.AgentPhoneApi(dev.hermes.android.data.ClientAgentPhoneEndpoint(it))) }
-            page?.let { keepScreen(c.scope, dev.hermes.android.ui.agentPhoneCacheKey(profile), it) }
+            page?.let { keepScreen(c.scope, dev.hermes.android.ui.agentPhoneCacheKey(profile), it) {
+                client === active && preferences.value.assistantProfile == profile && admitted {}
+            } }
         } finally { scoped?.closeNative(); c.closeNative() }
     }
-    private suspend fun prefetchDevices(active: BeaconClient) {
+    /**
+     * A Devices read's removal proof - the typed `device_removed` refusal, or this phone missing from a successful list -
+     * unlinks through the same issuing-admission and link-fenced removal handler as the Phones list (REVIEW-DELTA14 must 4).
+     * A stale read's proof is never dropped: the fences decide, exactly as for any other removal.
+     */
+    internal suspend fun markRemovedDevice(client: BeaconClient, permit: StallPermit): Boolean {
+        val unlink = permit.link.removalPermit()
+        val removal = DeviceRemovalAuthority(permit.scope) { action ->
+            var applied = false
+            permit.signIn {
+                if (this@BeaconViewModel.client === client && client.stallScopeCurrent(permit)) applied = unlink(action)
+            }
+            applied
+        }
+        val applied = withContext(Dispatchers.IO) { app.push.deviceRemoved(removal) }
+        val forgotten = applied && removal.ifCurrent {}
+        if (forgotten) forgetScreens(removal)
+        return forgotten
+    }
+    internal suspend fun prefetchDevices(active: BeaconClient) {
         val c = active.detached()
-        try { keepScreen(c.scope, PAIRED_DEVICES_KEY, pairedDevicesJson(NativePairing.devices(c))) } finally { c.closeNative() }
+        try {
+            val permit = active.stallPermit()
+            val devices = try { NativePairing.devices(c, permit) } catch (removed: DeviceRemovedFailure) {
+                markRemovedDevice(active, permit); return
+            }
+            if (permit.deviceId != null && devices.none { it.id == permit.deviceId }) {
+                markRemovedDevice(active, permit); return
+            }
+            val answer = pairedDevicesJson(devices)
+            permit.signIn { permit.link.ifCurrent {
+                val scope = permit.scope
+                if (client === active && active.scope == scope) {
+                    storeData(PAIRED_DEVICES_KEY, answer)
+                    screens.put(scope, PAIRED_DEVICES_KEY, "", System.currentTimeMillis(), answer)
+                }
+            } }
+        } finally { c.closeNative() }
     }
     fun ensureLoaded(key: String, path: String, query: Map<String, String> = emptyMap()): Job = load(key, path, query, force = false, quiet = true)
     /** A [quiet] read warms data nobody asked for yet: a failure stays on its key and never raises the app-wide error (an expired sign-in still does). */
     fun load(key: String, path: String, query: Map<String, String> = emptyMap(), force: Boolean = true, quiet: Boolean = false): Job {
-        val active = client ?: return loadWithoutClient(key, path, query, force, quiet)
+        val session = query["session_id"]
+        fun deleted() = session != null && _chat.value.let { it.sessionId == session && it.confirmedDeleted }
+        if (deleted()) return viewModelScope.launch {}
+        // A2: the ring's runtime says where Hermes counts, not what is read: the answer is the chat's own, saved and reused under its plain request.
+        val identity = query - dev.hermes.android.data.USAGE_RUNTIME_KEY
+        val active = client ?: return loadWithoutClient(key, path, identity, force, quiet)
         val scope = active.scope; val generation = originGeneration
         val version = screens.readVersion(scope, path)
-        val session = query["session_id"]
         val selection = sessionGeneration
-        val request = loadRequestId(active, path, query)
+        val request = loadRequestId(active, path, identity)
         if (loadRequests[key] == request) loads[key]?.takeIf { it.isActive }?.let { return it }
         loads[key]?.cancel()
         loadRequests[key] = request
-        val cacheable = screenReadCacheable(path, query, scope.profile)
+        val cacheable = screenReadCacheable(path, identity, scope.profile)
         // Display-only reads are tagged with their request, so a reopened screen can tell an answer for this chat's model from another's.
         val displayOnly = path in setOf("/api/approval/mode", "/api/projects/detail", "/api/reasoning", "/api/mobile/beacon/reasoning")
-        val stored = screenRequest(path, query)
+        val stored = screenRequest(path, identity)
         fun visible() = client === active && generation == originGeneration && _ui.value.authenticated && loadRequests[key] == request &&
-            screens.readCurrent(scope, path, version) && (session == null || sourceScope?.session == session && sessionGeneration == selection)
+            screens.readCurrent(scope, path, version) && !deleted() && (session == null || sourceScope?.session == session && sessionGeneration == selection)
         val job = viewModelScope.launch(start = CoroutineStart.LAZY) {
           try {
             val invalidatedAt = readInvalidations[scope.key] ?: (app.cache.read(scope, "read-invalidated-at")?.toLongOrNull() ?: 0L).also { readInvalidations[scope.key] = it }
@@ -8685,6 +11758,7 @@ class BeaconViewModel(application: Application, private val saved: SavedStateHan
             }
             _refreshing.update { it + key }
             val effortOrder = if (key == "picker:reasoning") ++reasoningReadOrder else 0L
+            if (deleted()) return@launch
             val response = screens.fetch(scope, request) {
                 val c = active.detached()
                 try {
@@ -8693,7 +11767,7 @@ class BeaconViewModel(application: Application, private val saved: SavedStateHan
                     if (path == PROFILE_DEFAULTS_PATH) readDefaultsAgain(read = read) else read()
                 }
                 finally { c.closeNative() }
-            }
+            }.let { fresh -> if (path == "/api/session/usage") dev.hermes.android.ui.usageKeepingReading(screens.exact(scope, key, stored)?.value, fresh, _chat.value.takeIf { it.sessionId == session }?.raw?.string("model").orEmpty()) else fresh }
             if (!visible()) return@launch
             val at = System.currentTimeMillis()
             if (key == "picker:reasoning") {
@@ -8727,7 +11801,10 @@ class BeaconViewModel(application: Application, private val saved: SavedStateHan
                     _data.update { values -> values + (key to profileDefaultsAfterFailure(values[key], scope.key, scope.profile, query["session_id"].orEmpty(), e)) }
                     return@launch
                 }
-                _data.update { values -> values + (key to ((if (cacheable || path == "/api/projects/detail") values[key]?.copy() else null) ?: JSONObject()).put("_error", beaconOwnerSetupMessage(e) ?: appErrorText(failure)).apply { if ((cacheable || displayOnly) && length() > 1) put("_stale", true); if (path == "/api/commands/catalog") { put("available", false); if (!has("commands")) put("commands", JSONArray()) } }) }
+                // A reasoning record is copied only when it answers this same request: another model's levels must not pass as this one's under the stamp below.
+                _data.update { values -> values + (key to ((if (cacheable || path == "/api/projects/detail") values[key]?.takeIf { key != "picker:reasoning" || it.optString("_request_key") == request }?.copy() else null) ?: JSONObject()).put("_error", beaconOwnerSetupMessage(e) ?: (if (session != null && chatFolderMissing(e)) CHAT_FOLDER_MISSING_ERROR else appErrorText(failure))).apply { if ((cacheable || displayOnly) && length() > 1) put("_stale", true); if (path == "/api/commands/catalog") { put("available", false); if (!has("commands")) put("commands", JSONArray()) }
+                    // The sheets accept a reasoning record only for their own request: without this the failure is dropped and they stay on the skeleton.
+                    if (key == "picker:reasoning") put("_request_key", request) }) }
                 if (loadFailureRaisesBanner(path, force, quiet, cacheable) || e is ApiFailure && e.status == 401 || e is NativeAuthExpiredException) fail(failure)
             }
           } finally { if (loads[key] === currentCoroutineContext()[Job]) _refreshing.update { it - key } }
@@ -8758,22 +11835,24 @@ class BeaconViewModel(application: Application, private val saved: SavedStateHan
         askedEarly.clear()
         early.forEach { (key, ask) -> load(key, ask.path, ask.query, force = ask.force, quiet = ask.quiet) }
     }
-    fun action(path: String, body: JSONObject = JSONObject(), method: String = "POST", refresh: Boolean = true, successNotice: String = "Saved", onSuccess: (suspend (BeaconClient, JSONObject) -> Unit)? = null): Job {
-        val tracked = path in setOf("/api/session/update", "/api/session/branch", "/api/session/pin", "/api/session/archive", "/api/session/rename", "/api/session/delete", "/api/session/undo", "/api/session/compress", "/api/reasoning", "/api/approval/mode", "/api/profile/approval-mode", "/api/commands/exec")
+    /** [onCommitted] runs as soon as Hermes confirms, before the refresh or a reselected chat can stop the rest (fixrev-menu part 5, REVIEW-DELTA4-129 MUST 1). */
+    fun action(path: String, body: JSONObject = JSONObject(), method: String = "POST", refresh: Boolean = true, successNotice: String = "Saved", pickerScope: Scope? = null, onFailure: ((Throwable) -> Unit)? = null, onCommitted: (suspend (JSONObject) -> Unit)? = null, onSuccess: (suspend (BeaconClient, JSONObject) -> Unit)? = null): Job {
+        val reasoning = path == "/api/reasoning" || path == "/api/mobile/beacon/reasoning"
+        require(pickerScope == null || reasoning || path == "/api/session/update")
+        val tracked = reasoning || path in setOf("/api/session/update", "/api/session/branch", "/api/session/pin", "/api/session/archive", "/api/session/rename", "/api/session/delete", "/api/session/undo", "/api/session/compress", "/api/approval/mode", "/api/profile/approval-mode", "/api/commands/exec")
         val pendingKey = if (tracked) "${client?.scope?.copy(session = body.string("session_id"))?.key}|$path" else null
         pendingKey?.let { conversationChanges[it]?.takeIf { job -> !job.isCompleted }?.let { job -> return job } }
         val job = viewModelScope.launch(start = CoroutineStart.LAZY) {
         val submission = _form.value?.takeIf { it.path == path && it.id == _submittingForm.value }?.id
         val active = client; val generation = originGeneration; val selection = sessionGeneration
         val credentialVersion = app.auth.authorityEpoch.readVersion()
-        val c = active?.detached() ?: run { notice("Reconnect before saving changes."); return@launch }; val scope = c.scope; val selected = sourceScope
-        fun current() = client === active && originGeneration == generation && (!body.has("session_id") || sourceScope == selected && sessionGeneration == selection)
-        val reasoning = path == "/api/reasoning"
+        val c = active?.detached() ?: run { notice("Reconnect before saving changes."); return@launch }; val scope = c.scope; val selected = pickerScope ?: sourceScope
+        fun current() = client === active && originGeneration == generation && (!body.has("session_id") || sourceScope == selected && (pickerScope != null || sessionGeneration == selection))
         fun signedInAccount() = _ui.value.authenticated && (client?.scope ?: cachedOwnerScope)?.sameAccount(scope) == true
         val removing = path == "/api/session/delete"
         var committed = false
         try {
-            if (path in setOf("/api/session/update", "/api/reasoning", "/api/approval/mode", "/api/commands/exec")) {
+            if (reasoning || path in setOf("/api/session/update", "/api/approval/mode", "/api/commands/exec")) {
                 require(selected != null && selected.copy(session = "") == scope && body.string("session_id") == selected.session && body.string("scope_key", selected.key) == selected.key) { "Reopen this setting in its original chat." }
             }
             if (path in setOf("/api/session/delete", "/api/session/undo", "/api/session/compress")) {
@@ -8788,12 +11867,14 @@ class BeaconViewModel(application: Application, private val saved: SavedStateHan
                 storeData("picker:approvals", fresh)
                 require(sameApprovalForChange(expected, fresh, body.getBoolean("yolo"))) { "Refresh Approvals in this chat before changing it." }
             }
-            val admission = if (reasoning) withContext(Dispatchers.IO) {
+            val admission = if (reasoning || pickerScope != null) withContext(Dispatchers.IO) {
                 app.auth.incidentAdmission(scope).takeIf { credentialVersion != null && app.auth.authorityEpoch.current(credentialVersion) }
             } else null
             val result = c.call(path, method = method, data = body)
+            if (path in PROMPT_ANSWER_PATHS) check(result.string("status") != "unconfirmed") { "Couldn't confirm it was sent." }
             if (result.has("ok") && !result.optBoolean("ok")) error(result.string("message", result.string("status", "Hermes didn't accept that.")))
             committed = true
+            onCommitted?.invoke(result)
             // Hermes has the answer: the card closes even if the chat was reselected meanwhile (the rest below is then skipped), or it would stay up to be answered a second time.
             if (path in PROMPT_ANSWER_PATHS && selected != null) retirePrompt(selected, if (path == "/api/approval/respond") "approval_id" else "clarify_id", body.string(if (path == "/api/approval/respond") "approval_id" else "clarify_id"))
             if (removing && selected != null) {
@@ -8802,13 +11883,14 @@ class BeaconViewModel(application: Application, private val saved: SavedStateHan
                 val keptRows = _chat.value.raw.rows("messages")
                 optionalLocalSave { app.cache.delete(selected, "client-created-shell"); forgetKeptAttachments(selected, keptRows) }
             }
-            if (reasoning) {
+            val retainReceipt = reasoning || pickerScope != null
+            if (retainReceipt) {
                 // Navigation may have moved on. A renewed credential can still belong to the same saved sign-in.
                 val epoch = app.auth.authorityEpoch.readVersion() ?: return@launch
                 if (!signedInAccount()) return@launch
                 val sameClient = client === active && originGeneration == generation && epoch == credentialVersion
                 if (!sameClient && (admission == null || withContext(Dispatchers.IO) { app.auth.incidentAdmission(scope) } != admission)) return@launch
-                screens.open(scope)
+                if (reasoning) screens.open(scope)
                 if (!signedInAccount() || !app.auth.authorityEpoch.current(epoch)) return@launch
                 onSuccess?.invoke(c, result)
             }
@@ -8831,6 +11913,12 @@ class BeaconViewModel(application: Application, private val saved: SavedStateHan
                 val approvalRequest = selected?.takeIf { path == CHAT_APPROVAL_PATH }?.let { screenRequest(path, mapOf("session_id" to it.session)) }
                 if (!reasoning) screens.invalidate(scope, path, approvalRequest)
                 if (path == "/api/profile/approval-mode") screens.invalidate(scope, CHAT_APPROVAL_PATH)
+                // Hermes holds no reading of a chat it just compressed, rewound or moved to another model until its next turn: the old ring is no longer this chat's.
+                // A typed /undo or /compress reaches the same Hermes commands; a typed /model goes through /api/session/update.
+                body.string("session_id").takeIf { it.isNotBlank() && (path == "/api/session/compress" || path == "/api/session/undo" || path == "/api/session/update" && body.has("model") ||
+                    path == "/api/commands/exec" && body.string("name") in setOf("undo", "compress")) }?.let { chat ->
+                    screens.invalidate(scope, "/api/session/usage", screenRequest("/api/session/usage", mapOf("session_id" to chat))); _data.update { it - "native-usage:${scope.profile}:$chat" }
+                }
                 if (approvalRequest != null) {
                     screens.set(scope, "picker:approvals", result, approvalRequest)
                 }
@@ -8861,8 +11949,8 @@ class BeaconViewModel(application: Application, private val saved: SavedStateHan
                     }
                 }
                 if (!current()) return@launch
-                if (!reasoning) onSuccess?.invoke(c, result)
-                if (refresh && !undoReconciled && current() && selected != null) {
+                if (!retainReceipt) onSuccess?.invoke(c, result)
+                if (refresh && !undoReconciled && current() && selected != null && (pickerScope == null || modelSaves[selected]?.taps?.waiting == null)) {
                     val revision = chatHistoryRevision; val response = if (path == "/api/session/update" && result.has("session")) result else c.get("/api/session", mapOf("session_id" to selected.session))
                     if (current() && revision == chatHistoryRevision) { renderSession(response, selected, revision,
                         allowRemoval = path == "/api/session/delete" || path == "/api/session/undo" && removedUser.isNotBlank(), removedUserRowId = removedUser)
@@ -8873,14 +11961,21 @@ class BeaconViewModel(application: Application, private val saved: SavedStateHan
             }
         } catch (e: Throwable) {
             if (e is CancellationException) throw e
+            var reported: Throwable = e
             if (current() && e is NativeModelConfirmation && selected != null) {
-                closeCatalog()
-                openForm(dev.hermes.android.ui.ActionForm("Confirm model change", path, emptyList(), body.copy().put("confirm_expensive_model", true).put("scope_key", selected.key), explanation = "Model: ${body.string("model")}\n\n${e.message.orEmpty()}", actionLabel = "Use model"))
+                android.util.Log.w("Beacon", "Model change requires confirmation (${e.warningLines.joinToString().ifEmpty { "no recognized warning kind" }})")
+                val chain = modelSaves[selected]
+                if (chain == null || pickerScope != null && chain.taps.waiting == null) {
+                    closeCatalog()
+                    openForm(dev.hermes.android.ui.ActionForm("Confirm model change", path, emptyList(), body.copy().put("confirm_expensive_model", true).put("scope_key", selected.key), actionLabel = "Use model", modelWarnings = e.warningLines))
+                }
             } else {
                 if (e is DeleteKeptWaiting && selected != null) restoreWithdrawn(selected, e.withdrawn)
-                if (current()) { val failure = conversationActionFailure(path, e); _form.update { if (submission != null && it?.id == submission) it.copy(error = appErrorText(failure)) else it }; fail(failure) }
+                if (current()) { val failure = conversationActionFailure(path, e); reported = failure; _form.update { if (submission != null && it?.id == submission) it.copy(error = appErrorText(failure)) else it }; fail(failure) }
                 // An answer that did not go is never silent, even when the chat was reselected or the connection replaced while it was in flight (the card is still there to answer again).
                 else if (!committed && path in PROMPT_ANSWER_PATHS && e !is NativeAuthExpiredException && !(e is ApiFailure && e.status == 401)) notice(lostAnswerNotice(sameChat = selected != null && sourceScope == selected))            }
+            // The job completes normally on a refusal (this catch is the end of its block), so a picker that shows the tap at once is told here.
+            onFailure?.invoke(reported)
         } finally {
             c.closeNative()
             if (removing && !committed && current() && selected != null) watchSession(active.detached(), selected)
@@ -8894,43 +11989,92 @@ class BeaconViewModel(application: Application, private val saved: SavedStateHan
         job.start()
         return job
     }
-    fun upload(uri: Uri, workspace: Boolean = false, directory: String = "."): Job {
+    private fun pickerAdmission(): SignInAdmission? {
+        val active = client
+        return if (active != null) active.capturedSignInAdmission() else cachedOwnerAdmission.takeIf { restoredScope() != null }
+    }
+
+    internal fun attachmentPickerRequest(): String? {
+        val scope = authenticatedScope() ?: return null
+        val admission = pickerAdmission() ?: return null
+        return "${admission.id}:${scope.key}".takeIf { app.auth.withCurrentSignIn(scope.origin, admission) {} }
+    }
+
+    internal fun uploadPickedAttachment(uri: Uri, request: String?): Job? {
+        val admission = pickerAdmission()
+        if (admission == null || request == null || request != attachmentPickerRequest()) {
+            notice("The chat changed. Attach it again.")
+            return null
+        }
+        return uploadAttachment(uri, workspace = false, directory = ".", pickerAdmission = admission)
+    }
+
+    fun upload(uri: Uri, workspace: Boolean = false, directory: String = "."): Job =
+        uploadAttachment(uri, workspace, directory, null)
+
+    private fun uploadAttachment(uri: Uri, workspace: Boolean, directory: String, pickerAdmission: SignInAdmission?): Job {
         val id = java.util.UUID.randomUUID().toString()
         val active = client
         val scope = if (workspace) pcScope() else sourceScope
+        // Root msg_fad9d60e6432 (option C): an app opened offline has no client yet; a chat file is kept for its chat's saved owner and goes once Hermes is back.
+        val owner = active?.scope ?: restoredScope().takeUnless { workspace }
+        val admission = pickerAdmission ?: this.pickerAdmission()
+        val link = if (workspace) null else owner?.let(NativePairing::capture)
         val listingRequest = if (workspace) loadRequests["files"] else null
         val listingDirectory = _data.value["files"]?.takeIf { workspace && it.has("_requested_path") }?.string("_requested_path") ?: directory
+        // UX-REVIEW2-129 P0-1: a chat file that ends with neither a chip nor an error row says so, unless the owner removed it or signed out;
+        // signed out, a file kept across a reopen or whose wait ran out still says so (Root msg_75cf557c72ef, msg_2d68488dc12c).
+        var reopenUnsettled = false
+        fun chatChanged() { if (!workspace && !ownerRemovedUploads.remove(id) && signingOut?.isActive != true && (_ui.value.authenticated || reopenUnsettled || id in uploadsAcrossReopen)) notice("The chat changed. Attach it again.") }
         val job = viewModelScope.launch(start = CoroutineStart.LAZY) {
-            if (active == null || scope == null) return@launch
-            val c = active.detached()
-            var name = "Attachment"
+            if (scope == null || owner == null || active == null && scope.copy(session = "") != owner) { chatChanged(); return@launch }
+            val c = active?.detached()
+            val unnamedAttachment by lazy { dev.hermes.android.push.serviceText(app, "Attachment") }
+            var name = ""
             var chatLocked = false
-            fun current() = client === active && (if (workspace) pcScope() else sourceScope) == scope && uploadJobs.containsKey(id)
+            var settled = false
+            fun current() = (client === active || active == null && client?.scope == owner) &&
+                (if (workspace) pcScope() else sourceScope.takeUnless { signingOut?.isActive == true }) == scope && uploadJobs.containsKey(id) &&
+                (workspace || link?.isCurrent() == true && app.auth.signInCurrent(owner.origin, admission))
+            fun publishOnLink(action: () -> Unit): Boolean {
+                var published = false
+                app.auth.withCurrentSignIn(owner.origin, admission) { published = link?.ifCurrent(action) == true }
+                return published
+            }
+            // Root msg_75cf557c72ef: back from the picker, an app opened offline reopens its saved chat, which clears it for a moment; a file read
+            // meanwhile waits for that reopen (until 20 s after it began, far past a slow local restore) before its check, and one that never settles says so.
+            suspend fun stillCurrent(): Boolean {
+                val restored = { ui: AppState -> !ui.restoringSession && ui.authenticated }
+                val reopening = connectJob
+                if (active == null && !workspace && reopening?.isActive == true && !restored(_ui.value)) {
+                    val left = reopenWaitUntil - clockNow()
+                    if (left <= 0 || withTimeoutOrNull(left) {
+                        val ready = async(start = CoroutineStart.UNDISPATCHED) { _ui.first { restored(it) } }
+                        try {
+                            select<Unit> {
+                                reopening.onJoin {}
+                                ready.onAwait {}
+                            }
+                        } finally { ready.cancel() }
+                    } == null) reopenUnsettled = true
+                }
+                // A restore still running at the deadline ends the file even when it has already named this chat (Root msg_733f4026d2c0).
+                return !reopenUnsettled && current()
+            }
             try {
                 if (!workspace) { chatAttachmentLock.lock(); chatLocked = true }
                 val resolver = app.contentResolver
-                val details = withContext(Dispatchers.IO) {
-                    resolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME, OpenableColumns.SIZE), null, null, null)?.use { cursor ->
-                        if (!cursor.moveToFirst()) "" to null else {
-                            val nameColumn = cursor.getColumnIndex(OpenableColumns.DISPLAY_NAME)
-                            val sizeColumn = cursor.getColumnIndex(OpenableColumns.SIZE)
-                            (if (nameColumn >= 0) cursor.getString(nameColumn).orEmpty() else "") to
-                                sizeColumn.takeIf { it >= 0 && !cursor.isNull(it) }?.let(cursor::getLong)?.takeIf { it >= 0 }
-                        }
-                    } ?: ("" to null)
-                }
-                name = attachmentName(uri.toString(), details.first)
-                if (!current()) return@launch
+                val details = withContext(Dispatchers.IO) { pickedDetails { resolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME, OpenableColumns.SIZE), null, null, null) } }
+                name = attachmentName(uri.toString(), details.first.ifBlank { unnamedAttachment })
+                if (!stillCurrent()) return@launch
                 if (!workspace) _attachmentPreparation.update { it + json("id" to id, "name" to name, "status" to "preparing") }
                 uploadSlots.withPermit {
-                    if (!current()) return@withPermit
-                    val mime = resolver.getType(uri) ?: "application/octet-stream"
+                    if (!stillCurrent()) return@withPermit
+                    val mime = phoneRead { resolver.getType(uri) } ?: "application/octet-stream"
                     val sizeHint = details.second
-                    // What this chat's connection sends (CHAT-121 follow-up 4). With session authority, a file up to that connection's limit (Hermes' own
-                    // cap and what one frame carries, in pieces through a plugin that takes them, about 6 MB through one that does not); a file past one
-                    // text frame stays on this phone as a file, not as base64, until it is sent. Without session authority, as before: 11 MB in all.
-                    val (authority, limits) = if (workspace) false to AttachmentLimits()
-                        else try { active.nativeAttachmentLimits() } catch (e: CancellationException) { throw e } catch (_: Exception) { false to AttachmentLimits() }
+                    // Keep the connection's file limit and charge against the local budget that applied when the bytes lived in the box.
+                    val connectionLimits = if (workspace) null else pickedChatAttachmentLimits(active)
+                    val (authority, limits) = connectionLimits ?: (false to AttachmentLimits())
                     val fileCap = attachmentLimitBytes(limits, name, mime)
                     val readCap = if (workspace) 32L * 1024 * 1024 else if (authority) fileCap else MAX_CHAT_ATTACHMENT_BYTES
                     fun tooLarge(): Exception = if (workspace) IllegalArgumentException("This file is too large (32 MB at most).")
@@ -8939,24 +12083,25 @@ class BeaconViewModel(application: Application, private val saved: SavedStateHan
                     val file = File.createTempFile("upload", ".data", app.cacheDir)
                     try {
                         withContext(Dispatchers.IO) {
-                            resolver.openInputStream(uri)?.use { input -> file.outputStream().use { out ->
+                            pickedStream { resolver.openInputStream(uri) }.use { input -> file.outputStream().use { out ->
                                 val bytes = ByteArray(32768); var total = 0L
                                 while (true) {
                                     ensureActive()
-                                    val n = input.read(bytes); if (n < 0) break
+                                    val n = phoneRead { input.read(bytes) }; if (n < 0) break
                                     total += n; if (total > readCap) throw tooLarge()
                                     out.write(bytes, 0, n)
                                 }
-                            } } ?: error("Could not read attachment")
+                            } }
                         }
-                        val kept = !workspace && authority && file.length() > textFrameFileBytes(name, mime)
-                        val items = if (kept) listOf(json("id" to java.util.UUID.randomUUID().toString(), "state" to "ready", "scope_key" to c.scope.session(scope.session).key,
-                            "name" to name, "mime" to mime, "size" to file.length(), "staged_file" to true))
-                        else c.upload(if (workspace) "/api/workspace/upload" else "/api/upload", file, name, mime, scope.session, directory).let { response ->
-                            if (workspace) emptyList() else response.rows("files").ifEmpty { listOf(response.optJSONObject("file") ?: response) }
+                        if (!stillCurrent()) return@withPermit
+                        val items = if (workspace) {
+                            requireNotNull(c).upload("/api/workspace/upload", file, name, mime, scope.session, directory)
+                            emptyList()
+                        } else withContext(Dispatchers.IO) {
+                            listOf(ChatAttachmentStore.picked(file, name, mime, owner.session(scope.session), connectionLimits))
                         }
                         if (!workspace && !withContext(Dispatchers.IO) { attachmentFitsLocalCheckpoint(PendingSend.create(scope, draft().let { it.copy(attachments = it.attachments + items) })) }) error("Attachments are too large (11 MB in total at most).")
-                        if (current()) {
+                        if (stillCurrent()) {
                             if (workspace) {
                             notice("File uploaded")
                             if (loadRequests["files"] == listingRequest) {
@@ -8965,41 +12110,77 @@ class BeaconViewModel(application: Application, private val saved: SavedStateHan
                             }
                         }
                             else {
-                                if (kept) withContext(Dispatchers.IO) { ChatAttachmentStore.adopt(file, items.single().string("id")) }
-                                _attachments.update { it + items }
-                                _attachmentPreparation.update { it.filterNot { row -> row.string("id") == id } }
-                                checkpoint()
+                                try {
+                                    val adopted = withContext(Dispatchers.IO) {
+                                        publishOnLink { ChatAttachmentStore.adopt(file, items.single().string("id"), owner) }
+                                    }
+                                    if (!adopted) return@withPermit
+                                    if (!stillCurrent()) return@withPermit
+                                    val publish = { _attachments.update { it + items }; settled = true }
+                                    if (!publishOnLink(publish)) return@withPermit
+                                    _attachmentPreparation.update { it.filterNot { row -> row.string("id") == id } }
+                                    checkpoint()
+                                } finally {
+                                    if (!settled) withContext(NonCancellable + Dispatchers.IO) { ChatAttachmentStore.delete(items.single()) }
+                                }
                             }
                         }
                     } finally { file.delete() }
                 }
             } catch (e: CancellationException) { throw e }
             catch (e: Exception) {
-                if (current()) {
+                if (stillCurrent()) {
+                    settled = true
                     if (workspace || e is ApiFailure && e.status in setOf(401, 403)) fail(e)
                     // A file over the limit says the limit, in the owner's language (the row's text is shown as it is).
-                    else _attachmentPreparation.update { rows -> rows.filterNot { it.string("id") == id } + json("id" to id, "name" to name, "status" to "error",
+                    else _attachmentPreparation.update { rows -> rows.filterNot { it.string("id") == id } + json("id" to id, "name" to name.ifEmpty { unnamedAttachment }, "status" to "error",
                         "error" to (if (e is AttachmentTooLarge) dev.hermes.android.push.serviceText(app, ATTACHMENT_TOO_LARGE_ROW).replace("{0}", megabytes(e.limitBytes)) else appErrorText(e))) }
                 }
             } finally {
                 if (chatLocked) chatAttachmentLock.unlock()
+                if (!settled) chatChanged() else ownerRemovedUploads.remove(id)
                 uploadJobs.remove(id)
                 _attachmentPreparation.update { rows -> rows.filterNot { it.string("id") == id && it.string("status") != "error" } }
-                c.closeNative()
+                c?.closeNative()
             }
         }
         uploadJobs[id] = job
-        job.invokeOnCompletion { uploadJobs.remove(id) }
+        if (active == null && !workspace) uploadsWithoutClient += id
+        job.invokeOnCompletion { uploadJobs.remove(id); uploadsAcrossReopen.remove(id); uploadsWithoutClient.remove(id); ownerRemovedUploads.remove(id) }
         job.start()
         return job
     }
     fun dismissAttachmentPreparation(id: String) {
-        uploadJobs.remove(id)?.cancel()
+        uploadJobs.remove(id)?.let { ownerRemovedUploads += id; it.cancel() }
         _attachmentPreparation.update { it.filterNot { row -> row.string("id") == id } }
     }
     fun removeAttachment(index: Int) {
-        _attachments.value.getOrNull(index)?.let { item -> viewModelScope.launch(Dispatchers.IO) { ChatAttachmentStore.delete(item) } }
-        _attachments.update { it.filterIndexed { i, _ -> i != index } }; checkpoint()
+        val item = _attachments.value.getOrNull(index) ?: return
+        val scope = draftScope()
+        val id = item.string("id")
+        val queueWrite = scope?.let { queuedFileWrites[it.key] }?.takeIf { id in it.ids }
+        _attachments.update { it.filterIndexed { i, _ -> i != index } }
+        checkpoint()
+        if (scope == null || !item.optBoolean("staged_file")) return
+        val removalCheckpoint = checkpointJob
+        viewModelScope.launch {
+            queueWrite?.done?.await()
+            removalCheckpoint?.join()
+            optionalLocalSave {
+                draftWriteLock.withLock {
+                    val visible = if (draftScope() == scope) _attachments.value else drafts[scope.key]?.attachments.orEmpty()
+                    fun owns(files: List<JSONObject>) = files.any { it.string("id") == id }
+                    if (owns(visible)) return@withLock
+                    // A queue commit can own the bytes even after the chip has gone.
+                    app.cache.edit {
+                        val saved = read(scope, draftKind(scope))?.let(Draft::decodeStored)
+                        val pending = read(scope, "pending")?.let { PendingSend.decode(scope, it) }
+                        if (!owns(saved?.attachments.orEmpty()) && saved?.queued.orEmpty().none { owns(it.attachments) } &&
+                            !owns(pending?.draft?.attachments.orEmpty())) ChatAttachmentStore.delete(item)
+                    }
+                }
+            }
+        }
     }
     fun dictated(text: String, append: Boolean = true) { val next = if (append) (composerBase() + " " + text).trim() else text; composer(TextFieldValue(next, TextRange(next.length))) }
     fun authenticatedScope(): Scope? = sourceScope
@@ -9158,8 +12339,8 @@ class BeaconViewModel(application: Application, private val saved: SavedStateHan
     }
     /** R3-F7: the notification being opened; a reconnect already on its way yields to it ([connect]) and runs after it when the open left the app with no connection. */
     private var pushOpening: Job? = null
-    private var connectAfterPush: String? = null
-    fun handlePush(source: String, event: String, action: String = "") = viewModelScope.launch {
+    private var connectAfterPush: Pair<String, StallPermit?>? = null
+    fun handlePush(source: String, event: String, action: String = "", pinnedRequestId: String? = null) = viewModelScope.launch {
         pushOpening = coroutineContext[Job]
         val startsCall=action in setOf("answer","callback")
         if (startsCall) { if (_incomingBusy.value) return@launch; _incomingBusy.value = true }
@@ -9190,6 +12371,10 @@ class BeaconViewModel(application: Application, private val saved: SavedStateHan
             require(c.scope == notificationScope) { "Notification authorization no longer matches this account" }
             val route = try { c.nativeRequest("/api/plugins/beacon/mobile/notifications/events/$event") }
             catch (pruned: ApiFailure) {
+                if (pinnedRequestId != null && pruned.status == 404) {
+                    if (generation == originGeneration) notice(PROMPT_ENDED_NOTICE)
+                    return@launch
+                }
                 if (!missedCallGone(action, pruned)) throw pruned
                 val missed = requireNotNull(app.push.deadlineInvitation(source, event)) { "This missed call is no longer available" }
                 missedCallRouteFromHistory(c.nativeRequest("/api/plugins/beacon/mobile/calls", params = mapOf("limit" to "50")), missed, c.scope) ?: throw pruned
@@ -9210,11 +12395,21 @@ class BeaconViewModel(application: Application, private val saved: SavedStateHan
             left = true
             clearDetails(); retireSavedDrafts(null); sessionWatch?.cancel(); selectionJob?.cancel(); sourceScope = null; ++sessionGeneration
             if (app.calls.state.value.active && !keepsRestoredCall(app.calls.state.value.conversationScope,c.scope,false)) app.calls.hangup()
-            require(persistAuthIfCurrent(c.auth, credentialVersion, snapshot = true, selectProfileIf = { generation == originGeneration })) { "Sign-in changed while opening this notification" }
+            val retained = retainedAuthForInstall(
+                c.auth, savedReconnect = true, c.capturedSignInAdmission(),
+                persist = { app.auth.persistWithAdmissionIfUnchanged(c.auth, credentialVersion, snapshot = true, selectProfileIf = { generation == originGeneration }) },
+                read = { withContext(Dispatchers.IO) { app.auth.read(origin) } },
+            )
+            val authorized = requireNotNull(retained?.signInAdmission) { "Sign-in changed while opening this notification" }
             if (generation != originGeneration) return@launch
             val refreshedAuth = withContext(Dispatchers.IO) { app.auth.read(origin) }
-            require(refreshedAuth.authorizesPushSource(notificationScope) && refreshedAuth.profile == notificationScope.profile) { "Sign-in changed while opening this notification" }
-            client = profileSwitchClientFactoryForTest?.invoke(refreshedAuth) ?: BeaconClient(refreshedAuth, app.auth, persistContext = false)
+            require(refreshedAuth.authorizesPushSource(notificationScope) && refreshedAuth.profile == notificationScope.profile && refreshedAuth.signInAdmission === authorized) { "Sign-in changed while opening this notification" }
+            val installed = profileSwitchClientFactoryForTest?.invoke(refreshedAuth) ?: BeaconClient(refreshedAuth, app.auth, persistContext = false)
+            beforeClientInstallForTest?.invoke()
+            if (!publishClient(installed, authorized)) {
+                installed.closeNative()
+                throw IllegalStateException("Sign-in changed while opening this notification")
+            }
             cachedOwnerScope = null
             val restoredClient = requireNotNull(client)
             restoreBotMode(restoredClient.scope)
@@ -9259,6 +12454,12 @@ class BeaconViewModel(application: Application, private val saved: SavedStateHan
                     app.calls.start(requireNotNull(client),id)
                     app.push.discardInvitation(source,event)
                 }
+            } else if (route.string("kind") in setOf("approval","clarify") && id.isNotBlank()) {
+                val bound = noticeReviewId(route)
+                if (noticeReviewEnded(route, pinnedRequestId)) {
+                    selectSession(id)
+                    notice(PROMPT_ENDED_NOTICE)
+                } else selectSession(id, focusPromptKind = route.string("kind"), focusPromptId = bound)
             } else if (destination == "Beacon" && id.isNotBlank() && id != beaconChat) openBeacon() else if (id.isNotBlank()) selectSession(id) else {
                 val active = requireNotNull(client)
                 val shell = app.cache.read(active.scope, "new-chat-shell")
@@ -9278,9 +12479,12 @@ class BeaconViewModel(application: Application, private val saved: SavedStateHan
             if (!left && generation != -1) followKeptChat(generation, keptScope)
             if (pushOpening === coroutineContext[Job]) {
                 pushOpening = null
-                connectAfterPush?.let { origin -> connectAfterPush = null; if (!left && client == null) connect(origin) }
+                connectAfterPush?.let { (origin, stalls) ->
+                    connectAfterPush = null
+                    if (!left && client == null) connect(origin, null, retryStalls = stalls)
+                }
             }
         }
     }
-    override fun onCleared() { clearSettingsProfile(forget = false); if (NativeDeviceRemoval.onForgetScreens === forgetOnDeviceRemoval) NativeDeviceRemoval.onForgetScreens = null; if (dev.hermes.android.updates.PluginInstallHub.controller === pluginInstall) dev.hermes.android.updates.PluginInstallHub.controller = null; pluginInstall.reset(); pluginRepair.reset(); networkCallback?.let { runCatching { app.getSystemService(android.net.ConnectivityManager::class.java)?.unregisterNetworkCallback(it) } }; botMode.clear(); sessionWatch?.cancel(); stopReadAloud(); speech?.shutdown(); super.onCleared() }
+    override fun onCleared() { historyPairing.unregisterOnSharedPreferenceChangeListener(historyPairingChanged); if (backgroundKeep != null) endBackgroundKeep(); backgroundKeepJob?.let { dev.hermes.android.push.BackgroundKeepJob.cancel(app, it) }; clearSettingsProfile(forget = false); if (NativeDeviceRemoval.onForgetScreens === forgetOnDeviceRemoval) NativeDeviceRemoval.onForgetScreens = null; if (dev.hermes.android.updates.PluginInstallHub.controller === pluginInstall) dev.hermes.android.updates.PluginInstallHub.controller = null; pluginInstall.reset(); pluginRepair.reset(); listOfNotNull(networkCallback, reachNetworkCallback).forEach { runCatching { app.getSystemService(android.net.ConnectivityManager::class.java)?.unregisterNetworkCallback(it) } }; botMode.clear(); sessionWatch?.cancel(); stopReadAloud(); speech?.shutdown(); super.onCleared() }
 }

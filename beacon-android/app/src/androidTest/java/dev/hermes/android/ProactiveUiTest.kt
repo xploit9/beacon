@@ -174,7 +174,7 @@ class ProactiveUiTest {
         fixture.proactiveSaveStatusCode = 503
 
         compose.onNodeWithTag("choice-option:Delivery:call").performScrollTo().performClick()
-        await { compose.onAllNodesWithText("Settings change refused").fetchSemanticsNodes().isNotEmpty() }
+        await { compose.onAllNodesWithText("Couldn't save. Try again.").fetchSemanticsNodes().isNotEmpty() }
         compose.onNodeWithTag("choice-option:Delivery:notify").assertIsSelected()
         compose.onNodeWithTag("choice-option:Delivery:call").assertIsNotSelected()
         assertEquals("notify", fixture.proactiveDelivery["coder"])
@@ -223,7 +223,7 @@ class ProactiveUiTest {
         compose.onNodeWithTag("proactive-model").performScrollTo().performClick()
         compose.onNodeWithTag("choice-option:Model:fixture\tother-model").performClick()
 
-        await { compose.onAllNodesWithText("Settings change refused").fetchSemanticsNodes().isNotEmpty() }
+        await { compose.onAllNodesWithText("Couldn't save. Try again.").fetchSemanticsNodes().isNotEmpty() }
         compose.onNodeWithTag("proactive-model").assertTextContains("Same as assistant")
         assertNull(fixture.proactiveWatchModel["coder"])
     }
@@ -283,9 +283,14 @@ class ProactiveUiTest {
         compose.onNodeWithTag("proactive-rule-delete-rule-imp").performScrollTo().performClick()
         try {
             fixture.holdNextProactiveRead.set(true)
+            val seen = fixture.requests.size
             compose.onNodeWithTag("proactive-rule-delete-confirm").performClick()
             await { fixture.proactiveRequests["coder"]?.none { it.string("id") == "rule-imp" } == true }
-            assertTrue("The app reads the list again after the delete", fixture.proactiveReadCaptured.await(10, java.util.concurrent.TimeUnit.SECONDS))
+            // The app reads again from a recomposition, and the test clock draws only while the test syncs: a bare latch wait froze it, so a delete
+            // answered just after the line above never got its read (context-129, flaky on base too). Wait through compose instead.
+            val read = runCatching { compose.waitUntil(10_000) { fixture.proactiveReadCaptured.count == 0L } }.isSuccess
+            assertTrue("The app reads the list again after the delete: ${fixture.requests.drop(seen).map { "${it.string("method")} ${it.string("path")}".trim() }} " +
+                "assistant=${vm.preferences.value.assistantProfile} connected=${vm.ui.value.connected}", read)
         } finally { fixture.releaseProactiveRead.countDown() }
         await { compose.onAllNodesWithTag("proactive-rule-rule-imp").fetchSemanticsNodes().isEmpty() }
         compose.onAllNodesWithTag("proactive-rule-rule-imp").assertCountEquals(0)
@@ -384,7 +389,7 @@ class ProactiveUiTest {
         assertTrue(fixture.proactiveRequests["coder"].isNullOrEmpty())
     }
 
-    @Test fun missingPluginShowsUpdateHelpAndOtherFailuresShowDetailAndRetry() = withFixture { vm, fixture ->
+    @Test fun missingPluginShowsUpdateHelpAndOtherFailuresShowFallbackAndRetry() = withFixture { vm, fixture ->
         fixture.proactiveRouteMissing = true
         compose.runOnIdle { vm.more("Assistant") }
         await { vm.data.value[proactiveKey(fixture)]?.optBoolean("_pluginUpdateRequired") == true }
@@ -396,9 +401,9 @@ class ProactiveUiTest {
         compose.runOnIdle { vm.setAssistantProfile("default") }
         await { vm.preferences.value.assistantProfile == "default" }
         compose.runOnIdle { vm.setAssistantProfile("coder") }
-        await { vm.data.value[proactiveKey(fixture)]?.string("_message") == "Email access needs attention" }
+        await { vm.data.value[proactiveKey(fixture)]?.string("_message") == "Couldn't load What needs you. Try again." }
         compose.onNodeWithText("Retry").assertExists()
-        compose.onNodeWithText("Email access needs attention").assertExists()
+        compose.onNodeWithText("Couldn't load What needs you. Try again.").assertExists()
     }
 
     @Test fun chatEmailPromptOpensSettingsWithoutStartingASetupSheet() = withFixture { vm, fixture ->

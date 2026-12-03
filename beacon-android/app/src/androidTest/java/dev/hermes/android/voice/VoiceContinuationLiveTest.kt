@@ -110,7 +110,7 @@ class VoiceContinuationLiveTest {
                 val targets = status.rows("targets").filter { !it.optBoolean("revoked") && it.optLong("expires") > System.currentTimeMillis() / 1000 }
                 val device = NativePairing.deviceId(app, scope)
                 evidence.put("active_fcm_targets", targets.size); save("recipient_device")
-                check(device != null && device == expectedDevice && NativePairing.deviceHeader("/api/plugins/beacon/mobile/calls", scope) == device)
+                check(device != null && device == expectedDevice && NativePairing.deviceHeader("/api/plugins/beacon/mobile/calls", NativePairing.capture(scope)) == device)
                 val source = if (targets.isNotEmpty()) {
                     save("recipient_fcm")
                     check(status.opt("android_configured") == true && targets.size == 1)

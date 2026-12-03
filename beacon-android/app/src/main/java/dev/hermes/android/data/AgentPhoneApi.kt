@@ -60,7 +60,7 @@ internal class ClientAgentPhoneEndpoint(private val client: BeaconClient) : Agen
             if (method == "POST" && route in BODY_LINE_ROUTES || method == "GET" && route == "/terms") {
                 val request = client.request(path, query + ("beacon_profile" to client.auth.profile), method,
                     payload?.toString()?.toRequestBody("application/json; charset=utf-8".toMediaType())).build()
-                client.nativeResponse(request, timeoutMillis) { response ->
+                client.nativeResponse(request, timeoutMillis, deviceRemoval = true) { response ->
                     val raw = response.peekBody(MAX_BODY).string()
                     AgentPhoneAnswer(response.code, runCatching { JSONObject(raw) }.getOrElse { JSONObject() })
                 }
@@ -69,6 +69,9 @@ internal class ClientAgentPhoneEndpoint(private val client: BeaconClient) : Agen
             throw error
         } catch (error: ApiFailure) {
             AgentPhoneAnswer(error.status, json("detail" to error.message))
+        } catch (error: NativeAuthExpiredException) {
+            // Hermes refused the sign-in: not an offline Hermes (the app asks to sign in again from the store's retirement signal).
+            AgentPhoneAnswer(401, json("detail" to error.message))
         } catch (_: IOException) {
             AgentPhoneAnswer(0, JSONObject())
         }

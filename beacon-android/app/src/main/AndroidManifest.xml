@@ -51,6 +51,8 @@
         <package android:name="com.iqoo.secure" />
         <package android:name="com.vivo.permissionmanager" />
         <package android:name="com.samsung.android.lool" />
+        <!-- The Tailscale app, so "Can't reach Hermes. Tailscale may be stuck." can offer to open it (tailnet-129). -->
+        <package android:name="com.tailscale.ipn" />
     </queries>
     <application android:localeConfig="@xml/locales_config" android:name=".BeaconApplication" android:label="Beacon" android:icon="@mipmap/ic_launcher" android:roundIcon="@mipmap/ic_launcher" android:theme="@style/Theme.Beacon" android:allowBackup="false" android:fullBackupContent="@xml/backup_rules" android:dataExtractionRules="@xml/data_extraction_rules" android:usesCleartextTraffic="false" android:supportsRtl="true" android:enableOnBackInvokedCallback="true">
         <activity android:name=".BeaconActivity" android:exported="true" android:launchMode="singleTop" android:resizeableActivity="true" android:windowSoftInputMode="adjustResize">
@@ -147,6 +149,7 @@
         <receiver android:name=".push.NotificationReplyReceiver" android:exported="false" />
         <service android:name=".push.NotificationReplyJob" android:exported="false" android:permission="android.permission.BIND_JOB_SERVICE" />
         <service android:name=".push.PushRegistrationJob" android:exported="false" android:permission="android.permission.BIND_JOB_SERVICE" />
+        <service android:name=".push.BackgroundKeepJob" android:exported="false" android:permission="android.permission.BIND_JOB_SERVICE" />
         <service android:name=".push.BeaconMessagingService" android:exported="false">
             <intent-filter><action android:name="com.google.firebase.MESSAGING_EVENT" /></intent-filter>
         </service>

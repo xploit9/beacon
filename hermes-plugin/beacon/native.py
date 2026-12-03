@@ -10,7 +10,7 @@ import re
 import sys
 import time
 from contextvars import ContextVar
-from contextlib import closing
+from contextlib import closing, contextmanager
 
 call_principal=ContextVar('beacon_verified_tool_principal',default=None)
 
@@ -46,6 +46,39 @@ def _principal(owner,provider,principal):
     if parts is None or parts[0]!=provider or parts[2]!=owner:
         raise LookupError('Native verified principal unavailable')
     return principal
+
+
+async def dashboard_get(request, path, params, *, fallback):
+    """Route a fixed native GET inside the already authorized Beacon request."""
+    import httpx
+    from fastapi import HTTPException
+    from starlette.routing import Match
+
+    target = {**request.scope, 'method': 'GET', 'path': path, 'path_params': {}}
+    router = request.app.router
+    # A plugin host contains the plugin router alone. A matched native route owns its response,
+    # including refusals and file-not-found, so only a missing route takes the fallback.
+    if not any(route.matches(target)[0] is Match.FULL for route in router.routes):
+        return await fallback()
+
+    async def route(scope, receive, send):
+        # Keep the verified principal, profile scope and native route dependencies in the
+        # original request. Replaying auth middleware could redeem a one-use ticket or refresh twice.
+        await router({**target, 'raw_path': scope['raw_path'], 'query_string': scope['query_string']}, receive, send)
+
+    transport = httpx.ASGITransport(app=route)
+    async with httpx.AsyncClient(transport=transport, base_url='http://hermes.invalid', follow_redirects=False) as http:
+        response = await http.get(path, params=params)
+    try:
+        value = response.json()
+    except ValueError:
+        value = None
+    if response.is_error:
+        detail = value.get('detail') if isinstance(value, dict) else None
+        raise HTTPException(response.status_code, detail if isinstance(detail, str) else 'Native dashboard route unavailable')
+    if not response.is_success or not isinstance(value, dict):
+        raise HTTPException(503, 'Native dashboard route unavailable')
+    return value
 
 
 def login_identity(owner,provider,principal=None):
@@ -89,10 +122,6 @@ def prior_call_binding(mobile,owner,provider,profile,stored,principal,db=None):
         from tui_gateway import server
         from hermes_constants import get_process_hermes_home
         from hermes_cli.profiles import profile_matches_home
-        from hermes_state import SessionDB
-        from hermes_state_keys import local_identity
-        from hermes_state_local import local_receipt,local_lineage_owner
-        from hermes_state_local_migration import legacy_lineage_root,LEGACY_LOCAL_SOURCES
         from gateway.config import Platform
         from gateway.session import SessionEntry,SessionSource
         from math import isfinite
@@ -109,39 +138,49 @@ def prior_call_binding(mobile,owner,provider,profile,stored,principal,db=None):
         path=home/'state.db'
         if db is not None and home_fingerprint(db.db_path)!=home_fingerprint(path): return None
         execution=execution_subject(owner,provider,principal)
-        # SessionDB(read_only=True) probes with SELECTs; the web browse opener can repair schema.
-        with closing(SessionDB(path,read_only=True)) as checked:
+        store=session_store()
+        # A read-only view that never repairs schema (the web browse opener can).
+        with store.read_only(path) as checked:
+            legacy=not isinstance(checked,store.StoreSessions)
             original=checked.get_session(stored)
-            if (not original or original.get('user_id')!=execution or original.get('source') not in LEGACY_LOCAL_SOURCES or
+            if (not original or original.get('user_id')!=execution or original.get('source') not in store.LEGACY_LOCAL_SOURCES or
                     type(original.get('started_at')) not in (int,float) or type(call['created']) not in (int,float) or
                     not isfinite(original['started_at']) or not isfinite(call['created']) or
                     not 0<original['started_at']<=call['created']): return None
-            receipt=local_receipt(checked,stored)
+            receipt=store.local_receipt(checked,stored)
             if (receipt['session_id']!=stored or receipt['principal_id']!=execution or
                     home_fingerprint(receipt['profile_id'])!=home_fingerprint(home)): return None
             if 'legacy_session_id' in receipt:
                 if receipt['legacy_session_id']!=stored or receipt['request_id']!='legacy:'+stored: return None
-            elif local_identity(receipt['profile_id'],execution,receipt['request_id'])!=stored: return None
+            elif store.local_identity(receipt['profile_id'],execution,receipt['request_id'])!=stored: return None
             entry=SessionEntry.from_dict(receipt['entry'])
             source=entry.origin
-            expected_profile=checked._own_profile_name() or 'default'
+            expected_profile=(store.store_owner_name(Path(checked.db_path).parent) if legacy else checked.profile_name) or 'default'
             if (entry.platform!=Platform.LOCAL or source.platform!=Platform.LOCAL or source.chat_id!=stored or
                     source.user_id!=execution or source.profile not in (None,'',expected_profile) or
                     entry.session_key!=receipt['route']): return None
             physical=checked.get_session(entry.session_id)
-            if (not physical or physical.get('source') not in LEGACY_LOCAL_SOURCES or
+            if (not physical or physical.get('source') not in store.LEGACY_LOCAL_SOURCES or
                     (physical.get('session_key'),physical.get('chat_id'),physical.get('user_id'))!=(receipt['route'],stored,execution) or
                     physical.get('profile_name') not in (None,'',expected_profile)): return None
             origin=SessionSource.from_dict(json.loads(physical['origin_json']))
             if (origin.platform!=Platform.LOCAL or origin.chat_id!=stored or origin.user_id!=execution or
                     origin.profile not in (None,'',expected_profile)): return None
-            with checked._read_ctx() as conn:
-                if legacy_lineage_root(conn,receipt)!=stored or local_lineage_owner(conn,entry.session_id)!=stored: return None
-                route=conn.execute("SELECT entry_json FROM gateway_routing WHERE scope='' AND session_key=?",(receipt['route'],)).fetchone()
-                if route is None: return None
-                routed=SessionEntry.from_dict(json.loads(route[0]))
-                if (routed.session_key!=entry.session_key or routed.session_id!=entry.session_id or
-                        routed.origin.to_dict()!=source.to_dict()): return None
+            if legacy:
+                try:
+                    from hermes_state_local import local_lineage_owner
+                    from hermes_state_local_migration import legacy_lineage_root
+                except ImportError: return None  # only a Hermes before the storage interface hands out a SessionDB
+                with checked._read_ctx() as conn:
+                    root,segment_owner=legacy_lineage_root(conn,receipt),local_lineage_owner(conn,entry.session_id)
+                    found=conn.execute("SELECT entry_json FROM gateway_routing WHERE scope='' AND session_key=?",(receipt['route'],)).fetchone()
+                route=found[0] if found else None
+            else:
+                root,segment_owner,route=checked.lineage_root(receipt),checked.lineage_owner(entry.session_id),checked.routing_entry(receipt['route'])
+            if root!=stored or segment_owner!=stored or route is None: return None
+            routed=SessionEntry.from_dict(json.loads(route))
+            if (routed.session_key!=entry.session_key or routed.session_id!=entry.session_id or
+                    routed.origin.to_dict()!=source.to_dict()): return None
         if (profile_fingerprint(profile)!=home_fingerprint(home) or home_fingerprint(mobile.home())!=home_fingerprint(container) or
                 home_fingerprint(get_process_hermes_home())!=home_fingerprint(container) or
                 home_fingerprint(getattr(server,'_hermes_home',None) or container)!=home_fingerprint(container)): return None
@@ -163,16 +202,36 @@ def bind_conversation(mobile,owner,provider,profile,stored,principal,execution,k
 
 
 def find_admission(db,owner,provider,stored,principal,request):
-    from hermes_state_runtime import find_session_admission
+    find=session_store().find_admission
     execution=execution_subject(owner,provider,principal)
-    row=find_session_admission(db,principal_id=execution,session_id=stored,request_id=request)
+    row=find(db,execution,stored,request)
     if row is None and execution!=principal:
-        row=find_session_admission(db,principal_id=principal,session_id=stored,request_id=request)
+        row=find(db,principal,stored,request)
     return row
 
 
 def home_fingerprint(home):
     return hashlib.sha256(os.path.normcase(str(Path(home).resolve())).encode('utf-8')).hexdigest()
+
+
+def session_store():
+    """Beacon's reader for Hermes' session store on both store generations (session_store.py), loaded like the plugin loads its siblings."""
+    module=sys.modules.get('beacon_session_store')
+    if module is None:
+        import importlib.util
+        spec=importlib.util.spec_from_file_location('beacon_session_store',Path(__file__).resolve().parent/'session_store.py')
+        module=importlib.util.module_from_spec(spec)
+        sys.modules['beacon_session_store']=module
+        spec.loader.exec_module(module)
+    return module
+
+
+@contextmanager
+def profile_db(params,writer=False):
+    """Hermes' session store for params['profile'] (tui_gateway.server._profile_db), read through session_store on both generations."""
+    from tui_gateway import server
+    with (server._profile_db(params,writer=True) if writer else server._profile_db(params)) as db:  # writer only when asked, as the callers did
+        yield session_store().session_db(db)
 
 
 def profile_fingerprint(profile):
@@ -206,13 +265,13 @@ def prepare_created(mobile,binding,profile,request):
     try:
         from tui_gateway import server
         from hermes_constants import get_process_hermes_home
-        from hermes_state_keys import local_identity
+        local_identity=session_store().local_identity
         owner,provider,principal=(binding[k] for k in ('owner','provider','principal'))
         home=server._profile_home(profile) or getattr(server,'_hermes_home',None) or get_process_hermes_home()
         if home_fingerprint(home)!=binding['home']: return None
         execution=execution_subject(owner,provider,principal)
         stored=local_identity(str(Path(home).resolve()),execution,request)
-        with server._profile_db({'profile':profile}) as db:
+        with profile_db({'profile':profile}) as db:
             if db is None: return None
             row=db.get_session(stored)
         if row is not None:
@@ -236,8 +295,7 @@ def prepare_created(mobile,binding,profile,request):
 def confirm_created(mobile,pending,receipt):
     """Only a matching native creation receipt can link a host-stamped canonical row."""
     try:
-        from tui_gateway import server
-        from hermes_state_local import local_receipt
+        local_receipt=session_store().local_receipt
         owner,provider,profile,principal=(pending[k] for k in ('owner','provider','profile','principal'))
         if pending['home']!=profile_fingerprint(profile): return False
         stored=receipt.get('stored_session_id')
@@ -247,7 +305,7 @@ def confirm_created(mobile,pending,receipt):
         execution=execution_subject(owner,provider,principal)
         claim=mobile.native_conversation(owner,provider,profile,pending['home'],stored,principal,include_pending=True)
         if not claim or claim['kind']=='pending' and claim['request']!=pending['request']: return False
-        with server._profile_db({'profile':profile}) as db:
+        with profile_db({'profile':profile}) as db:
             if db is None: return False
             row=db.get_session(stored)
             saved=local_receipt(db,stored)
@@ -263,7 +321,6 @@ def confirm_remote_receipt(mobile,pending,receipt,media=False):
     """Record current remote authorization only after its matching native response. `media`: the submitter staged an image
     for this turn on its own socket, so the admitted payload also holds Hermes' attachments_v1, which is not compared."""
     try:
-        from tui_gateway import server
         names={'owner','provider','profile','principal','home','session','request','payload_digest','wire_digest'}
         if set(pending)!=names or not isinstance(receipt,dict): return False
         principal=_principal(pending['owner'],pending['provider'],pending['principal'])
@@ -277,7 +334,7 @@ def confirm_remote_receipt(mobile,pending,receipt,media=False):
                 home_fingerprint(ref.get('profile_id'))!=pending['home'] or
                 not isinstance(admission,str) or not re.fullmatch(r'[A-Za-z0-9_-]{1,160}',admission) or
                 type(epoch) is not int or epoch<=0 or receipt.get('status') not in ('queued','started','terminal')): return False
-        with server._profile_db({'profile':pending['profile']}) as db:
+        with profile_db({'profile':pending['profile']}) as db:
             if db is None: return False
             stored=db.get_session(pending['session'])
             execution=execution_subject(pending['owner'],pending['provider'],principal)
@@ -361,8 +418,7 @@ def reconcile_created(mobile,owner,provider,profile,stored,principal):
     try:
         from tui_gateway import server
         from hermes_constants import get_process_hermes_home
-        from hermes_state_keys import local_identity
-        from hermes_state_local import local_receipt
+        local_identity,local_receipt=session_store().local_identity,session_store().local_receipt
         if not principal or not isinstance(stored,str) or not 1<=len(stored)<=256: return False
         home=profile_fingerprint(profile)
         binding=mobile.native_conversation(owner,provider,profile,home,stored,principal,include_pending=True)
@@ -372,7 +428,7 @@ def reconcile_created(mobile,owner,provider,profile,stored,principal):
         profile_home=server._profile_home(profile) or getattr(server,'_hermes_home',None) or get_process_hermes_home()
         if home_fingerprint(profile_home)!=home: return False
         if local_identity(str(Path(profile_home).resolve()),execution,request)!=stored: return False
-        with server._profile_db({'profile':profile}) as db:
+        with profile_db({'profile':profile}) as db:
             if db is None: return False
             row=db.get_session(stored)
             saved=local_receipt(db,stored)
@@ -390,18 +446,16 @@ def reconcile_created(mobile,owner,provider,profile,stored,principal):
 
 def confirm_remote_start(mobile,admission,profile,session,epoch,generation):
     try:
-        from tui_gateway import server
-        from hermes_state_runtime import find_session_admission
         binding=mobile.remote_admission(admission)
         if (not binding or binding['profile']!=profile or binding['session']!=session or
                 binding['home']!=profile_fingerprint(profile) or
                 binding['generation'] and binding['epoch']!=epoch or
                 type(generation) is not int or generation<=0): return False
-        with server._profile_db({'profile':profile}) as db:
+        with profile_db({'profile':profile}) as db:
             if db is None: return False
             stored=db.get_session(session)
             subject=binding.get('execution') or binding['principal']
-            row=find_session_admission(db,principal_id=subject,session_id=session,request_id=binding['request'])
+            row=session_store().find_admission(db,subject,session,binding['request'])
         if (not owns_row(binding['owner'],binding['provider'],profile,session,stored,binding['principal']) or
                 not row or row.get('admission_id')!=admission or
                 row.get('principal_id')!=subject or row.get('target_session_id')!=session or
@@ -446,16 +500,20 @@ def confirmed_admission(mobile,row,owner,provider,profile,stored,binding=None):
 def remote_admission_active(binding):
     """Retain expired metadata only for its exact queued/running native input; no activation."""
     try:
-        from tui_gateway import server
-        from hermes_state_runtime import get_session_admission,_epoch
-        with server._profile_db({'profile':binding['profile']}) as db:
+        store=session_store()
+        with profile_db({'profile':binding['profile']}) as db:
             if db is None: return None
-            row=get_session_admission(db,admission_id=binding['admission_id'])
+            row=store.get_admission(db,binding['admission_id'])
             if row is None or row['status'] not in ('queued','started'): return False
             stored=db.get_session(binding['session'])
             if not owns_row(binding['owner'],binding['provider'],binding['profile'],binding['session'],stored,binding['principal']): return False
             if row['status']=='started':
-                with db._read_ctx() as conn: _epoch(conn,row['owner_epoch'])
+                if isinstance(db,store.StoreSessions):
+                    if db.current_epoch()!=row['owner_epoch']: raise store.refusal('stale_epoch')
+                else:
+                    try: from hermes_state_runtime import _epoch
+                    except ImportError: return None  # only a Hermes before the storage interface hands out a SessionDB
+                    with db._read_ctx() as conn: _epoch(conn,row['owner_epoch'])
         confirmed_admission(sys.modules['beacon_mobile'],row,binding['owner'],binding['provider'],binding['profile'],
                             binding['session'],binding)
         return True
@@ -476,7 +534,7 @@ def current_principal(owner,provider,profile,stored,wait=0.4):
         from gateway.session_authorities import authority_for_home
         from hermes_cli.profiles import profile_matches_home
         from hermes_constants import get_hermes_home
-        from hermes_state_runtime import list_session_admissions
+        list_session_admissions=session_store().list_admissions
         runner=getattr(sys.modules.get('gateway.run_api'),'_ACTIVE_RUNNER',None)
         mobile=sys.modules.get('beacon_mobile')
         home=get_hermes_home()
@@ -492,13 +550,13 @@ def current_principal(owner,provider,profile,stored,wait=0.4):
         if live is None or not executing_admission.get() or viewer_turn.get() is not live: return None
         deadline=time.monotonic()+wait
         while True:
-            for row in list_session_admissions(authority.db,session_id=stored):
+            for row in list_session_admissions(session_store().authority_db(authority),stored):
                 if (row['target_session_id']!=stored or row['status']!='started' or row['owner_epoch']!=authority.epoch or
                         authority.executing.get(stored)!=row.get('generation')): continue
                 try: binding=confirmed_admission(mobile,row,owner,provider,profile,stored)
                 except LookupError: continue
                 principal=binding['principal']
-                saved=authority.db.get_session(stored)
+                saved=session_store().authority_db(authority).get_session(stored)
                 subject=binding.get('execution') or principal
                 if (owns_row(owner,provider,profile,stored,saved,principal) and live.source.user_id in (subject,principal) and
                         authority.sessions.get(stored) is live and viewer_turn.get() is live and
@@ -512,7 +570,7 @@ def current_principal(owner,provider,profile,stored,wait=0.4):
 def verify(owner,provider,profile,stored,runtime=None,history=True,principal=None):
     from tui_gateway import server
     principal=_principal(owner,provider,principal)
-    with server._profile_db({'profile':profile}) as db:
+    with profile_db({'profile':profile}) as db:
         # A store that cannot be opened says nothing about ownership: the caller may try again.
         if db is None: raise RuntimeError('Native conversation store unavailable')
         stored_row=db.get_session(stored)
@@ -580,7 +638,7 @@ def verify_saved(owner,provider,profile,stored):
 def reserve_conversation(owner,provider,profile,stored,principal=None):
     """Persist an already-owned live draft without changing its conversation identity."""
     from tui_gateway import server
-    with server._profile_db({'profile':profile}) as db:
+    with profile_db({'profile':profile}) as db:
         if db is None: raise RuntimeError('Native conversation store unavailable')
         existing=db.get_session(stored)
     if existing is not None:
@@ -604,7 +662,7 @@ def reserve_conversation(owner,provider,profile,stored,principal=None):
     # The create-time title lands with the row, as Hermes' own _seed_row does, so a thread is named before its first message.
     if title:=record.get('pending_title'):
         try:
-            with server._profile_db({'profile':profile},writer=True) as db:
+            with profile_db({'profile':profile},writer=True) as db:
                 if db is not None and db.set_session_title(stored,title): record['pending_title']=None
         except Exception: pass  # a taken title stays queued; the first turn names the thread as before
     return verify(owner,provider,profile,stored,principal=principal)
@@ -619,8 +677,7 @@ def continues_chat(profile, stored, session_id):
     if not isinstance(stored, str) or not stored or not isinstance(session_id, str) or not session_id: return False
     if session_id == stored: return True
     try:
-        from tui_gateway import server
-        with server._profile_db({'profile': profile}) as db:
+        with profile_db({'profile': profile}) as db:
             chain = db.get_compression_chain(stored) if db else None
     except Exception: return False  # unknown is not a claim: the chat keeps its own title
     return isinstance(chain, list) and bool(chain) and chain[0] == stored and session_id in chain
@@ -651,7 +708,7 @@ def conversation_snapshot(owner, provider, profile, stored,principal=None):
         running = bool(active.get('running') or active.get('inflight') or active.get('queued'))
         ephemeral = list(active.get('history') or [])
         info = {key: active[key] for key in ('model', 'provider', 'title', 'cwd', 'reasoning_effort') if key in active}
-    with server._profile_db({'profile': profile}) as db:
+    with profile_db({'profile': profile}) as db:
         # A live chat still answers from its runtime; a saved one needs the store, and an unopenable store is not "not found".
         if db is None and not active: raise RuntimeError('Native conversation store unavailable')
         row = db.get_session(stored) if db else None
@@ -672,7 +729,6 @@ def conversation_snapshot(owner, provider, profile, stored,principal=None):
 
 def conversation_list(owner, provider, profile, archived=False,principal=None):
     """The phone must not offer profile-wide rows that its call/read authority cannot open."""
-    from tui_gateway import server
     args=(principal,) if principal else ()
     result = rpc(owner, provider, 'session.list', {'profile': profile, 'limit': 200, 'include_hidden': archived},*args)
     visible = set()
@@ -681,7 +737,7 @@ def conversation_list(owner, provider, profile, archived=False,principal=None):
         visible = {row.get('id') for row in current.get('sessions', [])}
     selected = []
     seen = set()
-    with server._profile_db({'profile': profile}) as db:
+    with profile_db({'profile': profile}) as db:
         if db is None: raise RuntimeError('Native conversation store unavailable')
         for item in result.get('sessions', []):
             original = item.get('id')
@@ -726,8 +782,7 @@ def marked_threads(owner, profile, listed):
     if not absent: return marked
     gone = set()
     try:
-        from tui_gateway import server
-        with server._profile_db({'profile': profile}) as db:
+        with profile_db({'profile': profile}) as db:
             if db is not None: gone = {sid for sid in absent if not db.get_session(sid)}
     except Exception: return marked  # a store that cannot be read says nothing about the chat; the mark waits
     if gone:
@@ -758,8 +813,7 @@ def post(owner, provider, profile, stored, key, text, name):
     the thread's next turn adopts it (tui_gateway.prompt_turn._adopt_out_of_band_turns) whether the thread is open
     or not. One row per ``key``, on the thread's live continuation; Hermes refuses it while a turn is running and the
     caller retries. The caller has verified that the owner holds ``stored``."""
-    from tui_gateway import server
-    with server._profile_db({'profile': profile}, writer=True) as db:
+    with profile_db({'profile': profile}, writer=True) as db:
         if db is None: raise RuntimeError('Native conversation store unavailable')
         add = getattr(db, 'append_completion_note', None)
         if add is None: raise RuntimeError('Scheduled posts need a newer Hermes')
@@ -771,10 +825,8 @@ def post(owner, provider, profile, stored, key, text, name):
 
 def provision(owner,provider,profile):
     """Save an empty owned chat without a live session: this also runs in Hermes' cron process, where session.create would start an agent."""
-    from hermes_state_ids import new_session_id
-    from tui_gateway import server
-    stored=new_session_id()
-    with server._profile_db({'profile':profile},writer=True) as db:
+    stored=session_store().new_session_id()
+    with profile_db({'profile':profile},writer=True) as db:
         if db is None: raise RuntimeError('Native conversation store unavailable')
         db.create_session(stored,source='android',user_id=provider+':'+owner)
     verify(owner,provider,profile,stored)
@@ -787,14 +839,20 @@ def adopt_unused(owner,provider,profile,stored,principal):
     The host stamps a conversation made through a login with its owner subject, which proves no login. A Bot Chat whose
     first open stopped before Beacon recorded it stays behind like that, empty; only such a row is adopted, never one
     with history and never one stamped for another subject."""
-    from tui_gateway import server
     if not principal: return False
     execution=execution_subject(owner,provider,principal)
-    with server._profile_db({'profile':profile}) as db:
+    with profile_db({'profile':profile}) as db:
         if db is None: raise RuntimeError('Native conversation store unavailable')
         row=db.get_session(stored)
-        count=getattr(db,'message_count',None)
-        if (not row or row.get('user_id')!=execution or row.get('message_count') or not callable(count) or count(stored)): return False
+        if not row or row.get('user_id')!=execution or row.get('message_count'):
+            return False
+        if isinstance(db,session_store().StoreSessions):
+            if db.get_messages(stored,include_inactive=True,limit=1):
+                return False
+        else:
+            count=getattr(db,'message_count',None)
+            if not callable(count) or count(stored):
+                return False
     mobile=sys.modules.get('beacon_mobile')
     return bool(mobile and bind_conversation(mobile,owner,provider,profile,stored,principal,execution,'legacy','adopt:'+stored))
 

@@ -6,13 +6,13 @@ Desktop's Discard). Its passive feeds do not say so: ``session.active_list`` and
 it opens and in its chat, project and bot lists before the person acts, so it asks here. Each lost reply comes with the
 admission id and the generation Hermes stamped on it: what Discard (``prompt.resolve_unknown``) takes.
 
-The read is Hermes' own state API: ``hermes_state_runtime.list_session_admissions`` on a ``SessionDB`` opened read-only (a
-``mode=ro`` connection), and for a bot its Bot Chat by Hermes' own exact-title lookup (``resolve_session_by_title``). Hermes'
+The read is Hermes' own state API, opened read-only (``session_store.read_only``: the storage interface's reader, or a
+``SessionDB`` with a ``mode=ro`` connection before it), its admissions listed by ``session_store.list_admissions``, and for a bot its Bot Chat by Hermes' own exact-title lookup (``resolve_session_by_title``). Hermes'
 browse opener is not used, because it may add missing schema to an unowned store. Nothing is resumed, claimed or written.
 """
 import asyncio
 import re
-from contextlib import closing
+import sys
 from pathlib import Path
 
 from fastapi import APIRouter, HTTPException, Request
@@ -25,10 +25,21 @@ MAX_BOTS = 64
 CHAT_ID = re.compile(r'[A-Za-z0-9][A-Za-z0-9_.:-]{0,255}')
 
 
+def _store():
+    """Beacon's reader for Hermes' session store (session_store.py), loaded by path like native.session_store()."""
+    module = sys.modules.get('beacon_session_store')
+    if module is None:
+        import importlib.util
+        spec = importlib.util.spec_from_file_location('beacon_session_store', Path(__file__).resolve().parent / 'session_store.py')
+        module = importlib.util.module_from_spec(spec)
+        sys.modules['beacon_session_store'] = module
+        spec.loader.exec_module(module)
+    return module
+
+
 def _lost(db, chat):
     """The chat's lost replies and what Hermes holds queued behind them; None when it holds none."""
-    from hermes_state_runtime import list_session_admissions
-    pending = list_session_admissions(db, session_id=chat)
+    pending = _store().list_admissions(db, chat)
     unknown = [{'admission_id': row['admission_id'], 'execution_generation': row['generation']}
                for row in pending if row.get('status') == 'unknown']
     if not unknown:
@@ -38,9 +49,8 @@ def _lost(db, chat):
 
 def lost_chats(state_db, chat_ids):
     """{chat id: {'waiting': n, 'unknown': [{admission_id, execution_generation}]}} for each chat holding a lost reply."""
-    from hermes_state import SessionDB
     found = {}
-    with closing(SessionDB(Path(state_db), read_only=True)) as db:
+    with _store().read_only(Path(state_db)) as db:
         for chat in chat_ids:
             lost = _lost(db, chat)
             if lost is not None:
@@ -50,8 +60,7 @@ def lost_chats(state_db, chat_ids):
 
 def lost_bot_chat(state_db):
     """A bot's Bot Chat (its id, found by Hermes' exact-title lookup) when it holds a lost reply; None otherwise."""
-    from hermes_state import SessionDB
-    with closing(SessionDB(Path(state_db), read_only=True)) as db:
+    with _store().read_only(Path(state_db)) as db:
         chat = db.resolve_session_by_title(db.CANONICAL_BOT_CHAT_TITLE)
         lost = _lost(db, chat) if chat else None
         return {'session_id': chat, **lost} if lost is not None else None

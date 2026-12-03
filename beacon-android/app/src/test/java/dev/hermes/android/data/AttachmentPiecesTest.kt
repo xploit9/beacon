@@ -84,10 +84,18 @@ class AttachmentPiecesTest {
     @Test fun aFileThatChangesWhileItIsSentIsNotSentAsIfWhole() {
         val file = synthetic(500_000)
         val frame = envelope(json("session_id" to "s", "name" to "a.pdf"))
+        val sent = mutableListOf<Byte>()
         val failure = runCatching { runBlocking {
-            streamInlineFrame(frame, InlineFile(file, "data_url", "data:application/pdf;base64,"), send = { file.appendBytes(ByteArray(10)); true }, queued = { 0 }, pause = {}, acked = { Long.MAX_VALUE }, sizer = PieceSizer(100_000))
+            streamInlineFrame(frame, InlineFile(file, "data_url", "data:application/pdf;base64,"), send = {
+                sent += it[0]
+                if (sent.size == 2) file.appendBytes(ByteArray(10))
+                true
+            }, queued = { 0 }, pause = {}, acked = { Long.MAX_VALUE }, sizer = PieceSizer(100_000))
         } }.exceptionOrNull()
-        assertTrue("$failure", failure is IllegalArgumentException)
+        assertTrue("$failure", failure is NativeTurnNotSent)
+        assertEquals(KEPT_ATTACHMENT_MISSING, failure?.message)
+        assertTrue(PIECE_MORE in sent)
+        assertFalse(PIECE_LAST in sent)
     }
 
     @Test fun theLimitsAreWhatTheConnectionAndHermesGive() {

@@ -44,6 +44,8 @@ class CallToolFlowV3Test {
             .put("callback_consent", if (body.optBoolean("callback")) "requested" else "unset") }
         /** Hermes is out of reach: every request loses its connection. */
         @Volatile var down = false
+        /** tailnet-129: Hermes answers nothing at all (a frozen tailnet path): every request waits, as on a link that went silent. */
+        @Volatile var silent = false
         @Volatile var handoverCode = 200
         @Volatile var context: JSONObject? = null
         /** Whether a hand-over request is lost on the way back (its connection drops after the request). */
@@ -61,6 +63,7 @@ class CallToolFlowV3Test {
             val body = if (text.isBlank()) JSONObject() else JSONObject(text)
             requests += request to body
             if (down) return MockResponse().setSocketPolicy(SocketPolicy.DISCONNECT_AFTER_REQUEST)
+            if (silent) return MockResponse().setSocketPolicy(SocketPolicy.NO_RESPONSE)
             return when {
                 path.endsWith("/tools/invoke") -> invoke(body, requests.count { it.first.requestUrl!!.encodedPath.endsWith("/tools/invoke") })
                 path.endsWith("/updates") && updatesLost > 0 -> { updatesLost--;MockResponse().setSocketPolicy(SocketPolicy.DISCONNECT_AFTER_REQUEST) }
@@ -102,6 +105,8 @@ class CallToolFlowV3Test {
         val client: BeaconClient
         val voice: DirectVoice
         init {
+            // tailnet-129: every case shares this origin, and a case that cuts Hermes off (down, silent) can leave it out of reach: each starts clean.
+            dev.hermes.android.data.HermesReach.answered("https://native.example")
             hermes.context = JSONObject(context.toString()).put("profile", "default").put("selected_session_id", "stored")
             server.dispatcher = hermes;server.start()
             client = BeaconClient(AuthContext("https://native.example", emptyList(), "owner", "default", backend = "hermes-dashboard"), null) { builder ->
@@ -168,6 +173,24 @@ class CallToolFlowV3Test {
 
     private fun v3() = fixture("context_v3")
     private fun v2() = VersionSkew120PluginTest.v120Context()
+
+    @Test(timeout = 15000) fun anEarlyEmptyUpdatesReplyCannotSpinAnIdleCall() = runBlocking {
+        val call = Call(v3())
+        try {
+            call.hermes.updatesHold = java.util.concurrent.CountDownLatch(0)
+            call.start()
+            fun polls() = call.hermes.paths().count { it.endsWith("/updates") }
+            call.until { polls() >= 1 }
+            val before = polls()
+            val start = System.nanoTime()
+            delay(3500)
+            val extra = polls() - before
+            val elapsedMs = (System.nanoTime() - start) / 1_000_000
+            println("EARLY_EMPTY requests=$extra elapsed_ms=$elapsedMs")
+            assertTrue("Additional early-empty polls in ${elapsedMs}ms: $extra", extra in 1..2)
+            call.until(3000) { polls() > before + extra }
+        } finally { call.close() }
+    }
 
     @Test(timeout = 15000) fun aDeclaredToolIsOneRequestAndItsResultTheFunctionsOnlyAnswer() = runBlocking {
         val call = Call(v3())
@@ -316,6 +339,129 @@ class CallToolFlowV3Test {
             assertEquals(listOf("needs_approval", "completed"), call.told("f-2").map { it.getString("status") })
             assertEquals("The decision waits on Hermes for the result", 8000, call.hermes.bodies("/decision").single().getInt("wait_ms"))
         } finally { call.close() }
+    }
+
+    /**
+     * tailnet-129 (owner, 1 Dec 2026: "neither the voice agent and me can contact hermes"): Hermes goes silent mid-call, as when the phone's Tailscale
+     * freezes. The hand-over is told hermes_unreachable within seconds (so the model can say so in its own words), not after two full request
+     * timeouts, and once Hermes answers again it goes through once, under its one request id.
+     */
+    @Test(timeout = 60000) fun aHandOverToASilentHermesIsToldUnreachableWithinSecondsAndGoesOnceItIsBack() = runBlocking {
+        val call = Call(v3())
+        try {
+            call.start()
+            call.hermes.silent = true
+            val asked = System.nanoTime()
+            call.model("w-1", "hermes_work", json("text" to "Find three synthetic flights and put them in the chat."))
+            call.until(10000) { call.told("w-1").any { it.optString("status") == "hermes_unreachable" } }
+            println("SILENT_HANDOVER told_unreachable_ms=${(System.nanoTime() - asked) / 1_000_000}")
+            call.hermes.silent = false
+            call.until(25000) { call.told("w-1").any { it.optString("status") == "handed_over" } }
+            delay(500)
+            assertEquals("every try is the same request", setOf(call.requestId("w-1")), call.hermes.bodies("/handover").map { it.getString("request_id") }.toSet())
+            assertEquals(1, call.told("w-1").count { it.optString("status") == "handed_over" })
+        } finally { call.close();dev.hermes.android.data.HermesReach.answered("https://native.example") }
+    }
+
+    /**
+     * tailnet-129: a hand-over asked while the call already knows Hermes can't be reached is told so at once, waits on the phone (nothing goes into the
+     * silence), and goes exactly once when Hermes answers again.
+     */
+    @Test(timeout = 60000) fun aHandOverAskedWhileHermesIsKnownOutOfReachWaitsUnsentAndGoesOnceWhenItIsBack() = runBlocking {
+        val call = Call(v3())
+        try {
+            call.start()
+            call.hermes.silent = true
+            call.model("r-1", "discover_tools", json("query" to "synthetic notes"))
+            call.until(10000) { call.told("r-1").any { it.optString("status") == "hermes_unreachable" } }
+            call.model("w-2", "hermes_work", json("text" to "Book a synthetic table for two."))
+            call.until(3000) { call.told("w-2").any { it.optString("status") == "hermes_unreachable" } }
+            delay(1500)
+            assertEquals("nothing is sent into the silence", 0, call.hermes.bodies("/handover").size)
+            call.hermes.silent = false
+            call.until(20000) { call.told("w-2").any { it.optString("status") == "handed_over" } }
+            delay(500)
+            assertEquals(1, call.hermes.bodies("/handover").size)
+        } finally { call.close();dev.hermes.android.data.HermesReach.answered("https://native.example") }
+    }
+
+    /**
+     * tailnet-129 (Root msg_93c0a9e8404d, C2): an owner who hangs up on a call that cannot reach Hermes keeps the request. A hand-over still waiting
+     * for Hermes when the call ends is handed back for the call's chat (its outbox sends it once Hermes is back), and is not reported as lost.
+     */
+    @Test(timeout = 60000) fun aHandOverStillWaitingForHermesWhenTheCallEndsIsKeptForTheChat() = runBlocking {
+        val call = Call(v3())
+        try {
+            call.start()
+            call.hermes.silent = true
+            call.model("r-1", "discover_tools", json("query" to "synthetic notes"))
+            call.until(10000) { call.told("r-1").any { it.optString("status") == "hermes_unreachable" } }
+            call.model("w-3", "hermes_work", json("text" to "Remind me to call the synthetic florist."))
+            call.until(3000) { call.told("w-3").any { it.optString("status") == "hermes_unreachable" } }
+            // Root msg_2a40bebf7c23 (2): the model is told the request is kept.
+            assertTrue(call.told("w-3").first { it.optString("status") == "hermes_unreachable" }.getBoolean("kept"))
+            val end = call.voice.close()
+            assertEquals(listOf("Remind me to call the synthetic florist."), end.kept)
+            assertEquals("kept for the chat, so not reported as not sent", 0, end.notSent)
+            assertEquals("nothing went into the silence", 0, call.hermes.bodies("/handover").size)
+        } finally { call.close();dev.hermes.android.data.HermesReach.answered("https://native.example") }
+    }
+
+    @Test(timeout = 20000) fun hangupAfterLinkReturnButBeforeTheFirstHandOverAttemptKeepsTheWords() = runBlocking {
+        val call = Call(v3())
+        val returned = CompletableDeferred<Unit>()
+        val proceed = CompletableDeferred<Unit>()
+        val reach = dev.hermes.android.data.HermesReach
+        val words = "Remember the synthetic meeting."
+        try {
+            call.start()
+            call.hermes.silent = true
+            reach.failed(call.client.auth.origin, java.net.ConnectException("Synthetic outage"))
+            call.model("r-before-w", "discover_tools", json("query" to "synthetic notes"))
+            call.until(10000) { call.told("r-before-w").any { it.optString("status") == "hermes_unreachable" } }
+            call.voice.onHeldWorkReturnedForTest = { returned.complete(Unit); proceed.await() }
+            call.model("w-before-first-attempt", "hermes_work", json("text" to words))
+            call.until(3000) { call.told("w-before-first-attempt").any { it.optString("status") == "hermes_unreachable" } }
+            call.hermes.silent = false
+            reach.answered(call.client.auth.origin)
+            withTimeout(7000) { returned.await() }
+            val end = call.voice.close()
+            assertEquals(0, call.hermes.bodies("/handover").size)
+            assertEquals(listOf(words), end.kept)
+            assertEquals(0, end.notSent + end.submissionUnknown)
+        } finally { proceed.complete(Unit); call.close(); reach.answered(call.client.auth.origin) }
+    }
+
+    /**
+     * tailnet-129 (Root msg_2a40bebf7c23, 1b): a hand-over sent into the silence may have reached Hermes, so a hang-up leaves it as "couldn't confirm"
+     * (it may already run); it is never kept for the chat, which could run it twice.
+     */
+    @Test(timeout = 60000) fun aHandOverSentIntoTheSilenceIsNotKeptWhenTheCallEnds() = runBlocking {
+        val call = Call(v3())
+        try {
+            call.start()
+            call.hermes.silent = true
+            call.model("w-4", "hermes_work", json("text" to "Order the synthetic groceries."))
+            call.until(10000) { call.told("w-4").any { it.optString("status") == "hermes_unreachable" } }
+            val end = call.voice.close()
+            assertEquals("it may have reached Hermes", emptyList<String>(), end.kept)
+            assertEquals("the owner is told to check the chat", 1, end.submissionUnknown)
+        } finally { call.close();dev.hermes.android.data.HermesReach.answered("https://native.example") }
+    }
+
+    /** tailnet-129 (Root msg_2a40bebf7c23, 1b): a hand-over whose every try was refused before it left the phone is kept for the chat when the call ends. */
+    @Test(timeout = 60000) fun aHandOverThatNeverLeftThePhoneIsKeptWhenTheCallEnds() = runBlocking {
+        val call = Call(v3())
+        try {
+            call.start()
+            call.server.shutdown() // nothing listens any more: every try is refused before anything is sent
+            call.model("w-5", "hermes_work", json("text" to "Book the synthetic dentist for Monday."))
+            call.until(10000) { call.told("w-5").any { it.optString("status") == "hermes_unreachable" } }
+            delay(1500)
+            val end = call.voice.close()
+            assertEquals(listOf("Book the synthetic dentist for Monday."), end.kept)
+            assertEquals(0, end.notSent); assertEquals(0, end.submissionUnknown)
+        } finally { call.close();dev.hermes.android.data.HermesReach.answered("https://native.example") }
     }
 
     @Test(timeout = 15000) fun aHandOverIsOneRequestAndTheJobsResultIsTheFinalAnswer() = runBlocking {
@@ -1021,22 +1167,33 @@ class CallToolFlowV3Test {
     // 47.6 s. The state reaches the log within 5 s; the card and its chip stay as they are.
     @Test(timeout = 15000) fun aLinkStateDuringAnApprovalReachesTheToolLogWithinFiveSeconds() = runBlocking {
         val call = Call(v3())
+        val approvalWrite = java.util.concurrent.CountDownLatch(1)
         try {
             call.hermes.invoke = { body, _ -> call.hermes.ok(fixture("invoke_needs_approval").put("request_id", body.getString("request_id"))) }
             call.start()
+            call.holdToolResponses = approvalWrite
             call.model("f-2", "t_hermes_notes_create", json("title" to "Synthetic note"))
-            call.until(7000) { call.told("f-2").isNotEmpty() }
+            fun providerStatus() = call.told("f-2").lastOrNull()?.optString("status")
+            call.until(7000) { providerStatus() == "needs_approval" }
             val approval = call.events.first { it.optString("type") == "tool_approval" }
-            val lost = System.currentTimeMillis()
-            call.hermes.down = true
-            call.until(5000) { call.events.any { it.optString("type") == "tool_receipt" && it.optString("status") == "hermes_unreachable" } }
-            assertTrue(System.currentTimeMillis() - lost < 5000)
-            val logged = call.events.last { it.optString("type") == "tool_receipt" && it.optString("status") == "hermes_unreachable" }
+            val requestId = approval.getString("request_id")
+            fun outageReceipt(event: JSONObject) = event.optString("type") == "tool_receipt" &&
+                event.optString("request_id") == requestId && event.optString("status") == "hermes_unreachable"
+            val logged = withTimeout(5000) {
+                call.hermes.down = true
+                call.until(5000) { call.events.any(::outageReceipt) }
+                // The tool log can update while the provider writer is still sending the approval.
+                approvalWrite.countDown()
+                call.until(5000) { providerStatus() == "hermes_unreachable" }
+                call.events.last(::outageReceipt)
+            }
             assertTrue(logged.getBoolean("log_only"))
-            assertEquals("hermes_unreachable", call.told("f-2").last().getString("status"))
             val cards = pendingCallToolApprovals(emptyList(), approval)
             assertEquals("the card stays", cards, pendingCallToolApprovals(cards, logged))
-        } finally { call.close() }
+        } finally {
+            approvalWrite.countDown()
+            call.close()
+        }
     }
 
     // Device round 1, item 7: a function call refused on the phone before it reached Hermes says what was wrong, to the model and in the

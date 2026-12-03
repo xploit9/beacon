@@ -27,6 +27,68 @@ class NativeActivityDeviceTest {
 
     @Test fun ongoingRequestHasPrivateActionsFallbackAndLifecycle() = exercise("approval")
     @Test fun questionOffersChoicesAndFreeTextWithPrivateLifecycle() = exercise("clarify")
+    @Test fun anUnboundQuestionOrApprovalOffersOnlyItsChatIntent() {
+        for (kind in listOf("clarify", "approval")) exercise(kind, unbound = true)
+    }
+    @Test fun refusedShadeAnswerCanBeRetriedAndTheSecondTapCannotSendItAgain() {
+        // Android sheds a package's notification updates above 5 a second; the cases before this one post a burst, so let the rate fall.
+        Thread.sleep(6_000)
+        val app = ApplicationProvider.getApplicationContext<BeaconApplication>()
+        val fixture = NativeExperienceFixture()
+        val scope = fixture.scope
+        val manager = app.getSystemService(NotificationManager::class.java)
+        val source = "synthetic-answer-source"
+        val event = "synthetic-answer-event"
+        val activity = "synthetic-answer-${System.nanoTime()}"
+        val route = json("kind" to "clarify", "state" to "pending", "request_id" to "qa-question", "event_id" to event, "activity_ref" to activity,
+            "source_ref" to source, "owner_id" to scope.owner, "profile" to scope.profile, "expires_at" to System.currentTimeMillis() / 1000 + 120,
+            "preview" to json("complete" to true, "title" to "Question for you", "body" to "Which color?"),
+            "actions" to JSONArray().put(json("label" to "Amber", "value" to "Amber")))
+        val prefs = app.getSharedPreferences("push-binding", android.content.Context.MODE_PRIVATE)
+        val key = "source:${source.digest()}"
+        val old = prefs.getString(key, null)
+        val auth = app.auth.read(scope.origin)
+        val factory = KeepConnectedService.clientFactoryForTest
+        fun posted() = manager.activeNotifications.firstOrNull { it.notification.extras.getString("native_source") == source }?.notification
+        fun posts() = fixture.requests.count { it.string("method") == "POST" && it.string("path").endsWith("/$event/answer") }
+        fun await(what: String, condition: () -> Boolean) {
+            val deadline = android.os.SystemClock.elapsedRealtime() + 15_000
+            while (!condition() && android.os.SystemClock.elapsedRealtime() < deadline) Thread.sleep(25)
+            assertTrue("$what: answerPosts=${posts()} title=${posted()?.extras?.getCharSequence(Notification.EXTRA_TITLE)}", condition())
+        }
+        try {
+            app.auth.write(fixture.client.auth.copy(bearer = NativeBearerRecord("fixture-access", "fixture-refresh", System.currentTimeMillis() + 3_600_000, scope.origin, scope.owner, scope.profile, "fixture")))
+            KeepConnectedService.clientFactoryForTest = { current, store -> fixture.clientFor(current, store) }
+            val binding = json("source" to source, "origin" to scope.origin, "owner" to scope.owner, "profile" to scope.profile, "native_provider" to scope.nativeProvider, "backend" to "hermes-dashboard")
+            assertTrue(prefs.edit().putString(key, android.util.Base64.encodeToString(app.cipher.encrypt(binding.toString().toByteArray(), key), android.util.Base64.NO_WRAP)).commit())
+            fixture.incomingNotification = route
+            fixture.rejectNotificationAnswer = true
+            presentNativeActivity(app, source, event, activity, "clarify", route.getLong("expires_at"), route)
+            await("shade button present") { posted()?.actions?.any { it.title == "Amber" } == true }
+            val stale = posted()!!.actions.single().actionIntent
+            route.put("request_id", "different-question")
+            stale.send()
+            await("a changed prompt opens the chat") { posted()?.let { it.contentIntent != null && it.actions?.singleOrNull()?.actionIntent == it.contentIntent } == true }
+            assertEquals("No answer to the replacement request", 0, posts())
+            route.put("request_id", "qa-question")
+            presentNativeActivity(app, source, event, activity, "clarify", route.getLong("expires_at"), route)
+            await("original request offered again") { posted()?.actions?.any { it.title == "Amber" } == true }
+            posted()!!.actions.single().actionIntent.send()
+            await("Hermes received the first tap") { posts() == 1 }
+            await("Android reported the refusal") { posted()?.extras?.getCharSequence(Notification.EXTRA_TITLE) == "Answer not sent" }
+            fixture.rejectNotificationAnswer = false
+            val retry = posted()!!.actions.single { it.title == "Amber" }.actionIntent
+            retry.send()
+            retry.send()
+            await("retried answer accepted") { posted() == null && route.string("state") == "answered" }
+            assertEquals(2, posts())
+        } finally {
+            cancelNativeActivities(app, source)
+            KeepConnectedService.clientFactoryForTest = factory
+            prefs.edit().apply { if (old == null) remove(key) else putString(key, old) }.commit()
+            app.auth.write(auth)
+        }
+    }
     @Test fun fetchedTestAndFailurePreviewsStayArabicAndChatWordsStayVerbatim() {
         val app = ApplicationProvider.getApplicationContext<BeaconApplication>()
         val manager = app.getSystemService(NotificationManager::class.java)
@@ -110,7 +172,7 @@ class NativeActivityDeviceTest {
             for (tag in replies) manager.notify(tag, 1, Notification.Builder(context, promptNotificationChannel(manager))
                 .setSmallIcon(R.drawable.ic_beacon_notification).setContentTitle("Beacon Â· Reply ready").setContentText("A reply is ready.").build())
             Thread.sleep(300)
-            val route = json("kind" to "clarify", "text_reply" to true, "preview" to json("complete" to true, "title" to "Beacon asks", "body" to "Synthetic busy shade question"),
+            val route = json("kind" to "clarify", "request_id" to "qa-question", "text_reply" to true, "preview" to json("complete" to true, "title" to "Beacon asks", "body" to "Synthetic busy shade question"),
                 "actions" to JSONArray(listOf("red", "blue").map { json("value" to it, "label" to it) }))
             presentNativeActivity(context, source, "synthetic-busy-question", activity, "clarify", System.currentTimeMillis()/1000+120, route)
             val deadline = System.currentTimeMillis() + 3_000
@@ -162,7 +224,7 @@ class NativeActivityDeviceTest {
             // Android 13+ per-app language: the app is shown in Arabic while the phone itself stays English.
             shell("cmd locale set-app-locales $packageName --user current --locales ar")
             Thread.sleep(500)
-            val route = json("kind" to "clarify", "text_reply" to true, "preview" to json("complete" to false, "title" to "Question for you", "body" to "Open Beacon to answer."), "actions" to JSONArray())
+            val route = json("kind" to "clarify", "request_id" to "qa-question", "text_reply" to true, "preview" to json("complete" to false, "title" to "Question for you", "body" to "Open Beacon to answer."), "actions" to JSONArray())
             presentNativeActivity(context, source, "synthetic-locale-question", activity, "clarify", System.currentTimeMillis()/1000+120, route)
             val deadline = System.currentTimeMillis() + 3_000
             while (manager.activeNotifications.none { it.notification.extras.getString("native_source") == source } && System.currentTimeMillis() < deadline) Thread.sleep(20)
@@ -188,7 +250,7 @@ class NativeActivityDeviceTest {
         } finally { setAppLanguage(app, "") }
     }
 
-    private fun exercise(kind:String, translated: Boolean = false) {
+    private fun exercise(kind:String, translated: Boolean = false, unbound: Boolean = false) {
         val context = ApplicationProvider.getApplicationContext<BeaconApplication>()
         val manager = context.getSystemService(NotificationManager::class.java)
         val source = "synthetic-activity-source-$kind"
@@ -199,8 +261,9 @@ class NativeActivityDeviceTest {
         val auth = AuthContext(origin, emptyList(), "synthetic-owner", "default", backend = "hermes-dashboard", nativeProvider = "fixture")
         val prefs = context.getSharedPreferences("push-binding", android.content.Context.MODE_PRIVATE)
         val key = "source:${source.digest()}"
-        val route = json("kind" to kind,"text_reply" to (kind=="clarify"),"preview" to json("complete" to true,"title" to "Beacon needs approval", "body" to "Read the synthetic test folder"),
+        val route = json("kind" to kind,"request_id" to "qa-prompt","text_reply" to (kind=="clarify"),"preview" to json("complete" to true,"title" to "Beacon needs approval", "body" to "Read the synthetic test folder"),
             "actions" to JSONArray(listOf("once", "session", "always", "deny").map { json("value" to it, "label" to it) }))
+        if (unbound) route.remove("request_id")
         try {
             presentNativeActivity(context, source, event, activity, kind, System.currentTimeMillis()/1000+120, route)
             assertTrue("An unregistered source cannot post", manager.activeNotifications.none { it.notification.extras.getString("native_source") == source })
@@ -220,6 +283,18 @@ class NativeActivityDeviceTest {
             while (manager.activeNotifications.none { it.notification.extras.getString("native_source") == source } && System.currentTimeMillis()<deadline) Thread.sleep(20)
             val posted = manager.activeNotifications.single { it.notification.extras.getString("native_source") == source }
             val notification = posted.notification
+            if (unbound) {
+                val only = notification.actions.single()
+                assertEquals(serviceText(context, "Open chat"), only.title.toString())
+                assertTrue(only.remoteInputs.isNullOrEmpty())
+                assertEquals(notification.contentIntent, only.actionIntent)
+                val open = android.content.Intent(context, BeaconActivity::class.java)
+                    .setData(android.net.Uri.parse("hermes://activity/${"$source\u0000$event".digest()}"))
+                assertEquals(android.app.PendingIntent.getActivity(context,0,open,android.app.PendingIntent.FLAG_NO_CREATE or android.app.PendingIntent.FLAG_IMMUTABLE), only.actionIntent)
+                val body = if (kind == "approval") "Open Beacon to review the request." else "Open Beacon to answer."
+                assertEquals(serviceText(context,body),notification.extras.getString(Notification.EXTRA_TEXT))
+                return
+            }
             if (translated) {
                 val expectedTitle = if (arabic) (if (question) "سؤال لك" else "موافقة مطلوبة") else title
                 val expectedBody = if (arabic) (if (question) "افتح Beacon للإجابة." else "افتح Beacon لمراجعة الطلب.") else body

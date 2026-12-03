@@ -322,18 +322,18 @@ def app_thread(poster, monkeypatch, tmp_path):
     """A thread made in the app on a stock Hermes: Hermes stamps its row with the host's owner, and Beacon binds it to the phone's login.
     Real Hermes store, Beacon's real ownership check and real post; only the profile lookup is pinned to this store."""
     from gateway.session_identity import authenticated_subject
-    from hermes_state import SessionDB
+    from store_fixtures import native_handle, open_db
     api = poster.api
     spec = importlib.util.spec_from_file_location('thread_posts_real_native', Path(api.native.__file__))
     real = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(real)
     monkeypatch.setattr(api.native, 'verify', real.verify)
     monkeypatch.setattr(api.native, 'post', lambda *args: poster.posts.append(args) or real.post(*args))
-    db = SessionDB(tmp_path / 'thread-posts-state.db')
+    db = open_db(tmp_path / 'state.db')
 
     @contextmanager
     def profile_db(params, writer=False):
-        yield db
+        yield native_handle(db)
     monkeypatch.setattr(sys.modules['tui_gateway'].server, '_profile_db', profile_db, raising=False)
     principal = authenticated_subject({'provider': 'basic', 'issuer': 'https://issuer.example', 'user_id': 'owner'})
     execution = api.native.execution_subject('owner', 'basic', principal)

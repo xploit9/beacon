@@ -31,7 +31,7 @@ def test_residency_late_native_receipt_keeps_exact_job_and_committed_callback_co
     for _ in range(3):c[0].watch('owner','basic','default')
     assert row(c)['status']==('callback_pending' if consent is True else 'completed')
     assert len(notices(c))==int(consent is True)
-    from hermes_state_runtime import list_session_admissions
+    from store_fixtures import list_session_admissions
     assert len(list_session_admissions(c[3],session_id='native-stored',pending_only=False))==1
 
 

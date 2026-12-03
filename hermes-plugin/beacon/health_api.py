@@ -152,6 +152,7 @@ def _observe(cfg, owner, profile):
         'plugin': {'running': RUNNING_VERSION, 'installed': installed, 'gateway': gateway_version},
         'dashboard': {'current': dashboard_current, 'started_at': _started_at(os.getpid())},
         'gateway': {**gateway, 'current': gateway_current},
+        'compatibility': _sibling('compat').observed_status(),
         'update': {'at': installed_at, 'result': result},
         'push': _push(cfg, owner, profile),
     }

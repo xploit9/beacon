@@ -38,7 +38,10 @@ class NativeOperationsTest {
         var snapshotOverride: JSONObject? = null
         var modelInventoryOverride: JSONObject? = null
         var mutationOverride: JSONObject? = null
+        /** The dashboard's stored rows for stored-a, oldest first, each with its SQLite `id` (empty by default). */
+        var page = JSONArray()
         var disconnectMutation = false
+        var losePromptWithoutDisconnecting = false
         var responseOverride: JSONObject? = null
         var steerResult = json("status" to "queued")
         var steerErrorCode: Int? = null
@@ -46,6 +49,11 @@ class NativeOperationsTest {
         var fileAttachError: Pair<Int, String>? = null
         /** A test's own Hermes for one method: its answer is the result, or `{"error": {...}}` for a refusal; null leaves the method to the fixture. */
         var onRpc: ((String, JSONObject) -> JSONObject?)? = null
+        /** REVIEW-DELTA7-129 MUST 1: how long this Hermes takes to answer a method, from the frame's arrival (a slow probe, then a slow admission). */
+        val answerDelaysMs = mutableMapOf<String, Long>()
+        var losePingWithoutDisconnecting = false
+        var beforeStatusProbeFailure: (() -> Unit)? = null
+        var afterRpcAnswer: ((String) -> Unit)? = null
         /** The Beacon plugin's relay that takes file frames in acknowledged pieces (form 3, CHAT-121 follow-up 8) is in front of Hermes; the bytes it took. */
         var relayPieces = false
         val pieceBytes = java.util.concurrent.atomic.AtomicLong()
@@ -56,6 +64,9 @@ class NativeOperationsTest {
             builder.addInterceptor { chain ->
                 httpRequests += chain.request()
                 val path = chain.request().url.encodedPath
+                if (path == "/api/status") beforeStatusProbeFailure?.let {
+                    it(); throw java.net.SocketTimeoutException("Synthetic status probe timeout")
+                }
                 val found = (path != CANONICAL_TICKET_PATH || relayPieces) && !path.endsWith("/voice-history")
                 // A file's own socket (form 4, follow-up 9) asks its ticket with {"purpose": "file"}, and the plugin's answer says so.
                 val file = path == CANONICAL_TICKET_PATH && chain.request().body?.let { okio.Buffer().also(it::writeTo).readUtf8() }.orEmpty().contains("\"purpose\":\"file\"")
@@ -68,7 +79,13 @@ class NativeOperationsTest {
                     path == "/api/model/options" -> modelInventoryOverride?.copy() ?: json("model" to profileModel, "provider" to "fixture", "providers" to JSONArray())
                     path == "/api/sessions/stored-a" -> json("id" to "stored-a", "profile" to "default", "title" to "Fixture", "message_count" to 0)
                     path == "/api/sessions/branch-a" -> json("id" to "branch-a", "profile" to "default", "title" to "Branch", "message_count" to 0)
-                    path == "/api/sessions/stored-a/messages" -> json("session_id" to "stored-a", "profile" to "default", "messages" to JSONArray(), "pagination" to json("returned" to 0))
+                    // The stock page (hermes_cli/web_routers/sessions.py get_session_messages): order=latest counts limit/offset back from the newest row.
+                    path == "/api/sessions/stored-a/messages" -> page.let { all ->
+                        val url = chain.request().url
+                        val end = (all.length() - (url.queryParameter("offset")?.toIntOrNull() ?: 0)).coerceAtLeast(0)
+                        val window = JSONArray((((end - (url.queryParameter("limit")?.toIntOrNull() ?: 500)).coerceAtLeast(0)) until end).map(all::get))
+                        json("session_id" to "stored-a", "profile" to "default", "messages" to window, "pagination" to json("returned" to window.length()))
+                    }
                     else -> json("detail" to "Not Found")
                 }
                 Response.Builder().request(chain.request()).protocol(Protocol.HTTP_1_1).code(if (found) 200 else 404).message("Fixture")
@@ -105,9 +122,23 @@ class NativeOperationsTest {
                 override fun send(text: String): Boolean {
                     val frame = JSONObject(text)
                     calls += frame.copy()
+                    if (!frame.has("method") && frame.has("result")) {
+                        val index = (0 until openRequests.length()).firstOrNull { openRequests.getJSONObject(it).opt("id") == frame.opt("id") }
+                            ?: return false
+                        openRequests.remove(index)
+                        return true
+                    }
                     val method = frame.getString("method")
                     methods += method
+                    val waitMs = answerDelaysMs[method]
+                    if (waitMs == null) return answer(frame, method)
+                    java.util.concurrent.CompletableFuture.delayedExecutor(waitMs, java.util.concurrent.TimeUnit.MILLISECONDS).execute { answer(frame, method) }
+                    return true
+                }
+                private fun answer(frame: JSONObject, method: String): Boolean {
                     val params = frame.getJSONObject("params")
+                    if (method == "ping" && losePingWithoutDisconnecting) return true
+                    if (method == "prompt.submit" && losePromptWithoutDisconnecting) return true
                     // Closed owner schemas: gateway/session_{mutations,tui_config,busy_controls}.py at bf0203a7.
                     val legacyOnly = method in setOf("session.title", "session.set_hidden", "session.archive", "session.branch", "session.delete", "session.close", "session.compress", "session.undo", "session.usage", "session.cwd.set", "image.attach", "image.detach")
                     val invalidSet = method == "config.set" && (params.string("key") == "model" ||
@@ -157,7 +188,7 @@ class NativeOperationsTest {
                                 if (canonical) put("profile_name", profile).put("profile_id", "synthetic-profile")
                                 if (agentBuilt) put("yolo", yolo)
                             }).apply {
-                                if (canonical) put("revision", revision).put("execution_generation", generation).put("running", running).put("pending", pending).put("prompts", prompts)
+                                if (canonical) put("revision", revision).put("execution_generation", generation).put("running", running).put("pending", pending).put("prompts", prompts).put("open_requests", openRequests)
                                 else if (openRequests.length() > 0) put("open_requests", openRequests)
                             }
                         "approval.pending" -> {
@@ -206,7 +237,7 @@ class NativeOperationsTest {
                             "context_used" to 384_000, "context_max" to 1_000_000, "context_percent" to 38, "context_estimated" to false, "model" to model)
                         "session.interrupt" -> json("ref" to json("session_id" to "stored-a", "profile_id" to "synthetic-profile"), "execution_generation" to 7)
                         "approval.respond", "clarify.respond" -> responseOverride?.copy() ?: json("status" to "resolved", "prompt_id" to params.string("prompt_id"))
-                        "session.events.since" -> json("epoch" to "fixture", "latest_seq" to 0, "events" to JSONArray())
+                        "session.events.since" -> json("epoch" to "fixture", "latest_seq" to 0, "events" to JSONArray(), "open_requests" to openRequests)
                         "session.steer" -> steerResult.copy()
                         "image.attach_bytes" -> json("attached" to true, "path" to "/synthetic/image.png", "mime" to "image/png")
                         "prompt.submit" -> if (canonical) json("status" to "started", "admission_id" to "admission-a", "ref" to json("session_id" to "stored-a"))
@@ -214,6 +245,7 @@ class NativeOperationsTest {
                         else -> JSONObject()
                     }
                     listener.onMessage(this, reply(frame.getString("id"), result))
+                    afterRpcAnswer?.invoke(method)
                     return true
                 }
             }
@@ -230,6 +262,30 @@ class NativeOperationsTest {
 
     private suspend fun pick(fixture: Fixture) =
         fixture.client.post("/api/session/update", json("session_id" to "stored-a", "model" to "picked-model", "model_provider" to "fixture")).getJSONObject("session")
+
+    @Test fun theWorkspacePickerUsesTheSessionsNativeWorkspaceRoute() = runBlocking {
+        val cwd = "C:/synthetic-workspace/project"
+        for (canonical in listOf(false, true)) {
+            val fixture = Fixture(canonical = canonical)
+            fixture.onRpc = { method, params -> if (method == "session.cwd.set") json("cwd" to params.getString("cwd")) else null }
+            try {
+                val result = fixture.client.post("/api/session/update", json("session_id" to "stored-a", "workspace" to cwd))
+                assertEquals(cwd, result.getString("cwd"))
+                val write = fixture.calls.single { it.string("method") in setOf("session.mutate", "session.cwd.set") }
+                val params = write.getJSONObject("params")
+                if (canonical) {
+                    assertEquals("session.mutate", write.getString("method"))
+                    assertEquals("workspace", params.getString("operation"))
+                    assertEquals(cwd, params.getJSONObject("payload").getString("cwd"))
+                    assertEquals("stored-a", params.getString("session_id"))
+                } else {
+                    assertEquals("session.cwd.set", write.getString("method"))
+                    assertEquals(cwd, params.getString("cwd"))
+                    assertEquals("runtime-a", params.getString("session_id"))
+                }
+            } finally { fixture.client.closeNative() }
+        }
+    }
 
     @Test fun gatewayReadinessDoesNotCountAsTurnProgress() = runBlocking {
         val fixture = Fixture()
@@ -334,7 +390,9 @@ class NativeOperationsTest {
         try {
             val binding = fixture.client.nativeSession("stored-a")
             fixture.steerResult = json("status" to "rejected", "execution_generation" to 7, "authority_epoch" to 1)
-            val body = json("session_id" to "stored-a", "runtime_session_id" to binding.runtimeSessionId, "text" to "Correction")
+            // steer-129 part 4 (delta3 MUST 3): the turn shown at the tap.
+            val body = json("session_id" to "stored-a", "runtime_session_id" to binding.runtimeSessionId, "text" to "Correction",
+                "intended_admission_id" to "admission-7", "intended_generation" to 7)
             assertFalse(fixture.client.post("/api/chat/steer", body).optBoolean("safe_to_queue"))
             fixture.steerResult = fixture.steerResult.copy().put("delivered", false)
             assertTrue(fixture.client.post("/api/chat/steer", body).optBoolean("safe_to_queue"))
@@ -379,6 +437,18 @@ class NativeOperationsTest {
             assertEquals("$relay", if (relay) 4 else 0, fixture.fileSockets.get())
         } finally { fixture.client.closeNative() }
         }
+    }
+
+    @Test fun aPromptTooLargeForTheRelayIsRefusedBeforeItsWireWrite() = runBlocking {
+        val fixture = Fixture(canonical = true).apply { relayPieces = true }
+        try {
+            val failure = runCatching {
+                fixture.client.post("/api/chat/start", json("session_id" to "stored-a", "message" to "A".repeat(CANONICAL_RELAY_FRAME_BYTES),
+                    "client_request_id" to "local-large"))
+            }.exceptionOrNull()
+            assertTrue("Expected a refusal before the prompt frame. Received $failure", failure is NativePromptRefused)
+            assertTrue(fixture.calls.none { it.string("method") == "prompt.submit" })
+        } finally { fixture.client.closeNative() }
     }
 
     /** Only a Hermes that really cannot take the file gets the refusal line, and it names the file; nothing is submitted and the draft stays (NativeTurnNotSent). */
@@ -460,6 +530,39 @@ class NativeOperationsTest {
         } finally { fixture.client.closeNative(); ChatAttachmentStore.dir = null; dir.deleteRecursively() }
     }
 
+    @Test fun aKeptDocumentSendsInOneFrameWithoutPieces() = sendKeptDocument(canonical = true)
+
+    @Test fun aKeptDocumentSendsWithoutSessionAuthority() = sendKeptDocument(canonical = false)
+
+    private fun sendKeptDocument(canonical: Boolean) = runBlocking {
+        val fixture = Fixture(canonical = canonical)
+        val priorFolder = ChatAttachmentStore.dir
+        val folder = java.nio.file.Files.createTempDirectory("kept-document").toFile()
+        ChatAttachmentStore.dir = folder
+        val name = "legacy.txt"
+        val scope = fixture.client.scope.session("stored-a")
+        val id = java.util.UUID.randomUUID().toString()
+        val source = java.io.File(folder, "picked").apply { writeText("sample") }
+        val kept = ChatAttachmentStore.adopt(source, id, scope)
+        try {
+            val item = json("id" to id, "name" to name, "mime" to "text/plain", "scope_key" to scope.key,
+                "size" to kept.length(), "staged_file" to true, INLINE_RECEIPT_BYTES to 8)
+            fixture.client.post("/api/chat/start", json("session_id" to scope.session, "message" to "Read this",
+                "client_request_id" to "kept-document-id", "attachments" to JSONArray().put(item)))
+            val file = fixture.calls.single { it.string("method") == "file.attach" }.getJSONObject("params")
+            assertEquals("data:text/plain;base64,c2FtcGxl", file.string("data_url"))
+            assertEquals(name, file.string("name"))
+            val prompt = fixture.calls.single { it.string("method") == "prompt.submit" }.getJSONObject("params")
+            assertEquals("Read this\n@file:attachments/$name", prompt.string("text"))
+            assertEquals(0, fixture.fileSockets.get())
+        } finally {
+            fixture.client.closeNative()
+            ChatAttachmentStore.dir = priorFolder
+            kept.delete()
+            folder.delete()
+        }
+    }
+
     @Test fun legacyModelMismatchAndAFileTheCanonicalHermesCannotTakeAreRefusedBeforePrompt() = runBlocking {
         val legacy = Fixture()
         try {
@@ -478,6 +581,82 @@ class NativeOperationsTest {
             assertTrue(failure is NativeTurnNotSent)
             assertTrue(canonical.calls.none { it.string("method") == "prompt.submit" })
         } finally { canonical.client.closeNative() }
+    }
+
+    @Test fun imageParameterRefusalNamesTheFileButStorageFailureCanRetry() = runBlocking {
+        val fixture = Fixture(canonical = true)
+        val file = json("id" to "photo", "name" to "picked.bin", "mime" to "image/png", "staged_base64" to "iVBORw0KGgo=",
+            "scope_key" to fixture.client.scope.session("stored-a").key)
+        val body = json("session_id" to "stored-a", "message" to "Read this image", "client_request_id" to "saved-image",
+            "attachments" to JSONArray().put(file))
+        fun refuseImage(code: Int, message: String) {
+            fixture.onRpc = { method, _ ->
+                if (method == "image.attach_bytes") json("error" to json("code" to code, "message" to message)) else null
+            }
+        }
+        try {
+            refuseImage(4001, "invalid_params")
+            val rejected = runCatching { fixture.client.post("/api/chat/start", body) }.exceptionOrNull()
+            assertEquals("picked.bin", (rejected as? AttachmentRefused)?.file)
+            refuseImage(503, "storage_unavailable")
+            val retryable = runCatching { fixture.client.post("/api/chat/start", body) }.exceptionOrNull()
+            assertTrue(retryable is NativeTurnNotSent && retryable !is AttachmentRefused)
+            fixture.onRpc = { method, _ ->
+                if (method == "image.attach_bytes") json("attached" to true, "path" to "/synthetic/image.jpg", "mime" to "image/jpeg") else null
+            }
+            val disagreement = runCatching { fixture.client.post("/api/chat/start", body) }.exceptionOrNull()
+            assertEquals("picked.bin", (disagreement as? AttachmentRefused)?.file)
+            assertEquals(ATTACHMENT_REFUSED_LINE, (disagreement as AttachmentRefused).line)
+            assertTrue(fixture.calls.none { it.string("method") == "prompt.submit" })
+            fixture.onRpc = null
+            assertTrue(fixture.client.post("/api/chat/start", body).optBoolean("accepted"))
+            val submit = fixture.calls.single { it.string("method") == "prompt.submit" }
+            assertEquals("saved-image", submit.getJSONObject("params").string("submission_id"))
+            assertEquals("picked.png", fixture.calls.last { it.string("method") == "image.attach_bytes" }.getJSONObject("params").string("filename"))
+        } finally { fixture.client.closeNative() }
+    }
+
+    @Test fun legacyImageExtensionRefusalNamesTheFileButOtherFailuresCanRetry() = runBlocking {
+        val fixture = Fixture().apply {
+            snapshotOverride = json("session_id" to "runtime-a", "session_key" to "stored-a", "stored_session_id" to "stored-a",
+                "message_count" to 0, "messages" to JSONArray(), "info" to json("cwd" to "/synthetic", "model" to model, "provider" to "fixture"))
+        }
+        val file = json("id" to "00000000-0000-0000-0000-000000000001", "name" to "picked.heic", "mime" to "image/heic",
+            "staged_base64" to "aGVpYw==", "scope_key" to fixture.client.scope.session("stored-a").key)
+        val body = json("session_id" to "stored-a", "message" to "Read this image", "client_request_id" to "saved-legacy-image",
+            "attachments" to JSONArray().put(file))
+        suspend fun refusal(code: Int, message: String): Throwable? {
+            fixture.onRpc = { method, _ ->
+                if (method == "image.attach") json("error" to json("code" to code, "message" to message)) else null
+            }
+            return runCatching { fixture.client.post("/api/chat/start", body) }.exceptionOrNull()
+        }
+        try {
+            for (detail in listOf("unsupported image: picked.heic", "unsupported image extension: .heic")) {
+                val rejected = refusal(4016, detail)
+                check(rejected is AttachmentRefused) { "Expected a file refusal, got $rejected: ${rejected?.cause}" }
+                assertEquals("picked.heic", rejected.file)
+                assertEquals(ATTACHMENT_REFUSED_LINE, rejected.line)
+            }
+            val missing = refusal(4016, "image not found: picked.heic")
+            assertTrue(missing is NativeTurnNotSent && missing !is AttachmentRefused)
+            val storage = refusal(5027, "write failed: storage unavailable")
+            assertTrue(storage is NativeTurnNotSent && storage !is AttachmentRefused)
+            assertEquals(4, fixture.calls.count { it.string("method") == "image.attach" })
+            assertTrue(fixture.calls.none { it.string("method") == "prompt.submit" })
+        } finally { fixture.client.closeNative() }
+    }
+
+    /** steer-129 part 5: the app's own socket stays bound across requests; a queued message is checked against the model the chat has now, not the one its bind saw. */
+    @Test fun aLegacyQueuedSendOnTheAppsOwnBoundSocketChecksTheModelTheChatHasNow() = runBlocking {
+        val fixture = Fixture()
+        try {
+            fixture.client.nativeSession("stored-a")
+            fixture.model = "new-model"
+            fixture.client.post("/api/chat/start", json("session_id" to "stored-a", "message" to "Queued after the pick", "client_request_id" to "local-a",
+                "queued_model_snapshot" to true, "model" to "new-model", "model_provider" to "fixture"))
+            assertEquals(1, fixture.calls.count { it.string("method") == "prompt.submit" })
+        } finally { fixture.client.closeNative() }
     }
 
     @Test fun aLegacyPhoneQueueRemainsQueuedIfTheIdleCheckRacesAnotherTurn() = runBlocking {

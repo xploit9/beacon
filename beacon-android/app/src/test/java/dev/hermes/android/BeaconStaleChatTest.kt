@@ -150,7 +150,10 @@ class BeaconStaleChatTest {
         // Nothing is keyed to an account: the kept chat is whichever this phone holds for the signed-in owner.
         assertTrue(vm.contains("val id = preparedBeacon?.takeIf { it.first == c.scope }?.second ?: try { readBeaconSession(c.scope) }"))
         // The Beacon tab's own call button goes the same way.
-        assertTrue(source("ui/ChatScreen.kt").contains("val callThisChat: () -> Unit = { if(ui.tab==\"Beacon\") vm.callBeacon() else vm.client?.let { requestCall(it,chat.sessionId) };Unit }"))
+        val chatUi = source("ui/ChatScreen.kt")
+        assertTrue(chatUi.contains("val callTab = ui.tab") && chatUi.contains("val callSessionId = chat.sessionId"))
+        val press = chatUi.substringAfter("val callThisChat: () -> Unit =").substringBefore("LaunchedEffect(")
+        assertTrue(press.contains("if (callTab == \"Beacon\") vm.callBeacon() else vm.client?.let { requestCall(it, callSessionId) }"))
     }
 
     @Test fun aCallFromARefusedChatGoesToTheAccountsCurrentBeaconChat() {

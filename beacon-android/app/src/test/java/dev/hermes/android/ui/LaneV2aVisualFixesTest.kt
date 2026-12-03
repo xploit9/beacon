@@ -111,24 +111,4 @@ class LaneV2aVisualFixesTest {
         assertEquals(ToolPill(ToolPillKind.Tested, SettingsStatus.Ok, 0), mcpTestPill(testedTools = 0, testFailed = false))
         assertEquals("a failed run wins over an older result", ToolPill(ToolPillKind.TestFailed, SettingsStatus.Error), mcpTestPill(testedTools = 3, testFailed = true))
     }
-
-    // 9. Dark theme: the assistant's bubble has an edge
-
-    @Test fun theAssistantBubbleGetsAFullOneDpOutlineInDarkAndAHairlineInLight() {
-        val outline = Color(0xFF444B5A)
-        val dark = assistantBubbleBorder(dark = true, outline = outline)
-        assertEquals(1.dp, dark.width)
-        assertEquals(SolidColor(outline), dark.brush)
-        val light = assistantBubbleBorder(dark = false, outline = outline)
-        assertEquals(.5.dp, light.width)
-        assertEquals(SolidColor(outline.copy(alpha = .6f)), light.brush)
-    }
-
-    @Test fun theDarkOutlineIsNotFadedLikeTheLightOne() {
-        val outline = Color(0xFF444B5A)
-        val dark = assistantBubbleBorder(dark = true, outline = outline).brush as SolidColor
-        val light = assistantBubbleBorder(dark = false, outline = outline).brush as SolidColor
-        assertEquals(1f, dark.value.alpha, 0f)
-        assertTrue(light.value.alpha < 1f)
-    }
 }

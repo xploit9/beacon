@@ -2,6 +2,7 @@
 import importlib.util
 import ipaddress
 import json
+import os
 from pathlib import Path
 import re
 import shlex
@@ -14,7 +15,7 @@ def _stale(module):
     seen=getattr(module,'_beacon_mtime',None)
     try: return seen is not None and seen!=Path(module.__file__).stat().st_mtime_ns
     except (OSError,TypeError): return True
-_MODULE_NAMES=('mobile','native','observers','proactive','phone_delivery','live_context','phone_tools','email_drafts','voice_context','gateway_tools','voice_continuation')
+_MODULE_NAMES=('session_store','mobile','native','observers','proactive','phone_delivery','live_context','phone_tools','email_drafts','voice_context','gateway_tools','voice_continuation','compat')
 # Only purge the siblings loaded here; dashboard-only modules may still serve live routes.
 if any(_stale(sys.modules.get('beacon_'+name)) for name in _MODULE_NAMES):
     for name in _MODULE_NAMES: sys.modules.pop('beacon_'+name,None)
@@ -30,17 +31,12 @@ live_context=sys.modules['beacon_live_context'];phone_tools=sys.modules['beacon_
 
 def _cron_fallback_allowed(cfg,row):
     if row.get('source')!='cron' or cfg.get('scheduled_callbacks_enabled') is not True: return False
-    try:
-        from hermes_state_keys import CRON_PRINCIPAL_ID
-    except ImportError:
-        CRON_PRINCIPAL_ID='cron-owner'  # Hermes's stable scheduler principal remains known without this helper module.
-    return row.get('user_id') in (None,'',CRON_PRINCIPAL_ID)
+    return row.get('user_id') in (None,'',native.session_store().CRON_PRINCIPAL_ID)
 
 def call_user(args,session_id=None,**kwargs):
     cfg=mobile.settings()
     if cfg.get('callback_tool_enabled') is not True:
         return json.dumps({'error':'Native callback tool disabled'})
-    from tui_gateway import server
     owner=cfg.get('owner_id');provider=cfg.get('owner_provider')
     if not owner or not provider or not session_id:
         return json.dumps({'error':'Bound native owner/session required'})
@@ -50,7 +46,7 @@ def call_user(args,session_id=None,**kwargs):
     cfg=mobile.settings(profile)
     try:
         stored=session_id
-        with server._profile_db({'profile':profile}) as db:
+        with native.profile_db({'profile':profile}) as db:
             row=db.get_session(stored) if db else None
         if not row: raise LookupError('Native session unavailable')
         principal=native.current_principal(owner,provider,profile,stored)
@@ -85,8 +81,7 @@ def current_profile(cfg):
 
 
 def _cron_row(profile,session_id):
-    from tui_gateway import server
-    with server._profile_db({'profile':profile}) as db:
+    with native.profile_db({'profile':profile}) as db:
         root_id=db.get_conversation_root(session_id) if db else None
         row=db.get_session(root_id) if db and root_id else None
         if row and row.get('source')=='cron':
@@ -99,11 +94,7 @@ def _cron_row(profile,session_id):
 def _cron_job_id(row,session_id):
     job_id=row.get('cron_job_id')
     if job_id: return job_id
-    try:
-        from hermes_state_keys import legacy_cron_run_job
-        return legacy_cron_run_job(row.get('id',session_id))
-    except (ImportError,TypeError,ValueError):
-        return None
+    return native.session_store().legacy_cron_run_job(row.get('id',session_id))
 
 
 def _owned_proactive_run(owner,profile,session_id):
@@ -439,8 +430,12 @@ def _plain_mail_read(raw_name):
 def _mcp_server_trust(server_name):
     # Read like the call gateway, from the profile's MCP config (call inside its profile scope); anything unreadable is untrusted.
     try:
-        from tools.mcp_tool_config import _load_mcp_config
-        from tools.mcp_tool_registration import _normalize_server_trust
+        try:
+            from tools.mcp_tool_config import _load_mcp_config
+            from tools.mcp_tool_registration import _normalize_server_trust
+        except ImportError:
+            from tools.mcp.config import _load_mcp_config
+            from tools.mcp.registration import _normalize_server_trust
         config=_load_mcp_config().get(server_name)
         return _normalize_server_trust(config.get('trust')) if isinstance(config,dict) else 'untrusted'
     except Exception:
@@ -449,9 +444,14 @@ def _mcp_server_trust(server_name):
 def _mcp_tool_entry(tool_name,profile):
     try:
         from hermes_cli.web_server_profiles import _profile_scope
-        from tools import mcp_tool
-        from tools.mcp_tool_schema import mcp_prefixed_tool_name
-        from tools.mcp_tool_scope import _resolve_server_key
+        try:
+            from tools import mcp_tool
+            from tools.mcp_tool_schema import mcp_prefixed_tool_name
+            from tools.mcp_tool_scope import _resolve_server_key
+        except ImportError:
+            from tools.mcp import client as mcp_tool
+            from tools.mcp.schema import mcp_prefixed_tool_name
+            from tools.mcp.scope import _resolve_server_key
         server_name=mcp_tool._mcp_tool_server_names.get(tool_name)
         if not isinstance(server_name,str) or not server_name: return None
         with _profile_scope(profile):
@@ -505,8 +505,12 @@ _MCP_UTILITY_READS=('list_resources','read_resource','list_prompts','list_event_
 def _mcp_utility_read(tool_name):
     """The server whose read utility this is, or None."""
     try:
-        from tools import mcp_tool
-        from tools.mcp_tool_schema import mcp_prefixed_tool_name
+        try:
+            from tools import mcp_tool
+            from tools.mcp_tool_schema import mcp_prefixed_tool_name
+        except ImportError:
+            from tools.mcp import client as mcp_tool
+            from tools.mcp.schema import mcp_prefixed_tool_name
         server_name=mcp_tool._mcp_tool_server_names.get(tool_name)
         if isinstance(server_name,str) and server_name and any(mcp_prefixed_tool_name(server_name,name)==tool_name for name in _MCP_UTILITY_READS):
             return server_name
@@ -518,7 +522,14 @@ def _connector_batch(args):
     """A tool_call that Hermes runs as a batch of connector calls only, each of which passes this guard on its own; anything
     Hermes cannot read as one (or an older Hermes without connectors) is not."""
     try:
-        from tools.tool_search import is_connector_name, normalize_tool_call_entries
+        try:
+            from tools.deferral import is_connector_name
+        except ImportError:
+            from tools.tool_search import is_connector_name
+        try:
+            from tools.deferral import normalize_tool_call_entries
+        except ImportError:
+            from tools.tool_search import normalize_tool_call_entries
         entries,error=normalize_tool_call_entries(args)
     except Exception:
         return False
@@ -651,6 +662,16 @@ def _in_cron_run(session_id):
     try: return _ctx.current_cron_execution() is not None
     except Exception: return False
 
+def _watch_fallback_profile():
+    from hermes_constants import get_hermes_home, get_hermes_home_override
+
+    if get_hermes_home_override() is None:
+        for key in ('HERMES_PROFILE_NAME', 'HERMES_PROFILE'):
+            if value := os.environ.get(key, '').strip():
+                return value
+    return getattr(_ctx, 'profile_name', None) or native.session_store().store_owner_name(get_hermes_home()) or 'custom'
+
+
 def native_proactive_read_only_guard(tool_name=None,args=None,session_id=None,**kwargs):
     """Veto write-capable tools only in Beacon's watch cron session, including a run that
     outlives Proactive being turned off or its jobs being rebuilt (Hermes does not stop it)."""
@@ -666,10 +687,8 @@ def native_proactive_read_only_guard(tool_name=None,args=None,session_id=None,**
     if not isinstance(row,dict) or not row.get('source'):
         # Beacon's served profiles and session-row timing must never gate ordinary Hermes tools.
         try:
-            from hermes_cli.profiles import current_profile_name
-            from tui_gateway import server
-            profile=profile or current_profile_name()
-            with server._profile_db({'profile':profile}) as db:
+            profile=profile or _watch_fallback_profile()
+            with native.profile_db({'profile':profile}) as db:
                 if db is None: raise LookupError('Session store unavailable')
                 identity=db.cron_run_identity(session_id)
         except Exception:
@@ -864,7 +883,10 @@ def register(ctx):
     phone_tools.register(ctx)
     _register_agent_phone(ctx)
     email_drafts.register(ctx)
-    _after_load(_record_gateway_plugin_version,_restart_stale_dashboard,_follow_agent_phone_keeper)
+    steps=(_record_gateway_plugin_version,_restart_stale_dashboard,_follow_agent_phone_keeper)
+    if gateway_process:
+        steps+= (sys.modules['beacon_compat'].check_hermes,)
+    _after_load(*steps)
 
 def _register_agent_phone(ctx):
     # The assistant's own phone (agent_phone_tools.py): one tool, no hooks. Loaded here by path, as phone_tools loads the card tool,

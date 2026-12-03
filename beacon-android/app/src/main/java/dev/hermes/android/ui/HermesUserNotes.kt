@@ -40,7 +40,16 @@ internal fun splitAttachedMedia(text: String): UserMessageParts {
     var rest = withoutHermesContextFooter(text)
     if (mentionsHermesNote(rest)) {
         // The notes Hermes writes in front, one after another.
-        while (true) rest = leadingNote(rest, media) ?: break
+        while (true) {
+            val after = leadingNote(rest, media) ?: break
+            // Remove the separator Hermes writes between its note and the caption.
+            rest = when {
+                after.startsWith("\r\n\r\n") -> after.drop(4)
+                after.startsWith("\n\n") -> after.drop(2)
+                after.startsWith(' ') -> after.drop(1)
+                else -> after
+            }
+        }
         // A note cut short at the front is no longer the owner's words either: drop it whole (a complete note of an unknown shape is kept).
         if (unfinishedNote.containsMatchIn(rest) && "\n\n" !in rest) rest = ""
         // The old marker, put after the words (and the placeholder lines Hermes' stored text adds after the markers, only when a marker comes before them).
@@ -55,7 +64,7 @@ internal fun splitAttachedMedia(text: String): UserMessageParts {
         }
         media += later.asReversed()
     }
-    return UserMessageParts(rest.replace(Regex("[ \t]+(?=\n)"), "").replace(Regex("\n{3,}"), "\n\n").trim(), media)
+    return UserMessageParts(rest, media)
 }
 
 /**

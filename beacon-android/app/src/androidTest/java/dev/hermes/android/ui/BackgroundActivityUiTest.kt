@@ -23,6 +23,30 @@ import org.junit.Test
 class BackgroundActivityUiTest {
     @get:Rule val compose = createAndroidComposeRule<ComponentActivity>()
 
+    @Test fun anOpenWithNoKnownRowsShowsLoadingInsteadOfClaimingNothingRuns() {
+        var activity by mutableStateOf<BackgroundActivitySummary?>(null)
+        compose.setContent { MaterialTheme { ChatActivitySheet(activity, onDismiss = {}) } }
+        compose.onNodeWithTag("chat-activity-loading").assertIsDisplayed()
+        compose.onNodeWithText("Nothing running in the background.").assertDoesNotExist()
+        val settled = conversationBackgroundActivity(json("subagents" to JSONArray()),
+            json("processes" to JSONArray().put(json("session_id" to "process-b", "command" to "synthetic build", "status" to "running", "started_epoch" to 100))), 150)
+        compose.runOnIdle { activity = settled }
+        compose.onNodeWithTag("chat-activity-loading").assertDoesNotExist()
+        compose.onNodeWithText("synthetic build").assertExists()
+    }
+
+    @Test fun anOpenWithCachedRowsPaintsThemWhileTheFreshReadIsOnItsWay() {
+        val cached = conversationBackgroundActivity(json("subagents" to JSONArray()),
+            json("processes" to JSONArray().put(json("session_id" to "process-b", "command" to "synthetic build", "status" to "running", "started_epoch" to 100))), 150)
+        var activity by mutableStateOf<BackgroundActivitySummary?>(cached)
+        compose.setContent { MaterialTheme { ChatActivitySheet(activity, onDismiss = {}) } }
+        compose.onNodeWithText("synthetic build").assertExists()
+        compose.onNodeWithText("Running", substring = true).assertExists()
+        compose.onNodeWithTag("chat-activity-loading").assertDoesNotExist()
+        compose.runOnIdle { activity = reconcileBackgroundActivity(cached, conversationBackgroundActivity(json("subagents" to JSONArray()), json("processes" to JSONArray()), 200)) }
+        compose.onAllNodesWithText("No longer listed", substring = true).assertCountEquals(1)
+    }
+
     @Test fun sheetShowsRealRowsAndRemainsReviewableAfterWorkEndsOrDisconnects() {
         var current by mutableStateOf(conversationBackgroundActivity(
             json("subagents" to JSONArray().put(json("subagent_id" to "child-a", "goal" to "Check synthetic notes", "status" to "running", "started_at" to 100))),

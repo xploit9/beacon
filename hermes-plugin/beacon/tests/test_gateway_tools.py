@@ -4,17 +4,38 @@ import json
 import os
 from pathlib import Path
 import sqlite3
+import subprocess
 import sys
 import threading
 import time
 from types import ModuleType, SimpleNamespace
 import pytest
 from fastapi import HTTPException
+from mcp_fixtures import native_mcp
 
 ROOT=Path(__file__).resolve().parents[1]
 spec=importlib.util.spec_from_file_location('beacon_gateway_test',ROOT/'gateway_tools.py')
 g=importlib.util.module_from_spec(spec);spec.loader.exec_module(g)
 SCOPE=('owner','password','profile','call')
+# Starting a fresh interpreter includes native SDK imports on the shared test host.
+PRODUCER_START_SECONDS = 30
+PRODUCER_HOLD_SECONDS = PRODUCER_START_SECONDS + 15
+
+
+def test_gateway_tools_load_without_fastapi_until_the_first_http_error():
+    script = """
+import runpy, sys
+tools = runpy.run_path(sys.argv[1])
+assert 'fastapi' not in sys.modules
+try:
+    tools['validate']({}, None)
+except Exception as error:
+    from fastapi import HTTPException
+    assert type(error) is HTTPException and error.status_code == 400
+else:
+    raise AssertionError('expected HTTP 400')
+"""
+    subprocess.run([sys.executable, '-c', script, str(ROOT / 'gateway_tools.py')], check=True, timeout=30)
 
 
 DEFAULT_HERMES_AGENT_SOURCE=Path(os.environ.get('HERMES_AGENT_SOURCE') or Path.home()/'AppData'/'Local'/'hermes'/'hermes-agent')
@@ -95,6 +116,25 @@ def invoke(gateway,request='r1'):
     return gateway.invoke(SCOPE,{'request_id':request,'tool_id':'a'*64,'arguments':{'query':'weather'}})
 
 
+def test_missing_jsonschema_refuses_voice_tools_before_dispatch(gateway, monkeypatch):
+    api, backend, _ = gateway
+    monkeypatch.setitem(sys.modules, 'jsonschema', None)
+    with pytest.raises(HTTPException) as refused:
+        invoke(api, 'missing-v2')
+    assert refused.value.status_code == 503 and 'jsonschema' in refused.value.detail
+    reply = api.invoke(SCOPE, {'request_id': 'missing-v3', 'tool': 'configured_search',
+                              'arguments': {'query': 'synthetic'}})
+    assert reply['status'] == 'failed' and reply['error_code'] == 'validation_unavailable'
+    assert 'jsonschema' in reply['reason'] and not reply['ran_on_hermes'] and not backend.calls
+
+
+def test_invalid_argument_hint_never_resolves_an_external_schema(monkeypatch):
+    from jsonschema import validators
+    monkeypatch.setattr(validators, 'validator_for',
+                        lambda schema: pytest.fail('External schemas must be refused before validation'))
+    assert g.argument_problem({'$ref': 'https://example.invalid/schema'}, {}) == 'arguments: not accepted for this tool.'
+
+
 def test_an_external_auth_result_reaches_the_call_as_one_honest_line(gateway):
     """Owner 25 Nov: a Google MCP tool answered with a full OAuth URL; a call should hear that the tool needs connecting,
     not read an authorization URL aloud or treat it as a broken tool."""
@@ -133,13 +173,13 @@ def _owner_followup_receipt_producer():
         def execute(self,*args,**kwargs):
             with (root/'executions').open('a',encoding='utf-8') as log:log.write(str(os.getpid())+'\n')
             (root/'started').write_text(str(os.getpid()),encoding='utf-8')
-            deadline=time.monotonic()+20
+            deadline=time.monotonic()+PRODUCER_HOLD_SECONDS
             while not release.exists() and time.monotonic()<deadline:time.sleep(.01)
             return json.dumps({'result':'synthetic producer result'})
     api=g.Gateway(Mobile(root/'producer.sqlite'),lambda profile,fn:fn(root),Producer())
     invoke(api)
     (root/('viewer-'+str(os.getpid()))).write_text('observing',encoding='utf-8')
-    deadline=time.monotonic()+25
+    deadline=time.monotonic()+PRODUCER_HOLD_SECONDS+5
     while api.status(SCOPE,'r1')['status']=='running' and time.monotonic()<deadline:time.sleep(.01)
 
 
@@ -150,7 +190,7 @@ def owner_followup_producer(tmp_path):
     process=subprocess.Popen([sys.executable,'-X','utf8','-c',script,str(Path(__file__).parent),str(tmp_path)],
         stdout=subprocess.PIPE,stderr=subprocess.PIPE,text=True)
     try:
-        deadline=time.monotonic()+30
+        deadline=time.monotonic()+PRODUCER_START_SECONDS
         while not (tmp_path/'started').exists() and process.poll() is None and time.monotonic()<deadline:time.sleep(.01)
         assert (tmp_path/'started').exists(),process.communicate(timeout=10)
         # Windows' venv launcher owns another PID than the interpreter running the operation.
@@ -212,7 +252,7 @@ def test_owner_followup_second_process_observes_same_receipt_without_dispatch(ow
     second=subprocess.Popen([sys.executable,'-X','utf8','-c',script,str(Path(__file__).parent),str(root)],
         stdout=subprocess.PIPE,stderr=subprocess.PIPE,text=True)
     try:
-        deadline=time.monotonic()+6
+        deadline=time.monotonic()+PRODUCER_START_SECONDS
         while len(list(root.glob('viewer-*')))<2 and second.poll() is None and time.monotonic()<deadline:time.sleep(.01)
         assert len(list(root.glob('viewer-*')))==2, (
             'Synthetic second viewer did not become ready',
@@ -340,6 +380,7 @@ def test_a_read_only_tool_naming_a_write_in_its_action_still_needs_approval(gate
 def test_a_servers_read_only_annotation_needs_a_name_that_agrees(gateway,monkeypatch,raw,trust,annotated,expected):
     api,backend,_=gateway
     monkeypatch.setattr(g,'native_catalog',lambda:[])
+    monkeypatch.setattr(g,'hermes_schema_cache',lambda:None)
     def handler(): return raw
     server_name='files';tool_name=raw;tool_timeout=10
     def registered(*args): return handler(),server_name,tool_name,tool_timeout
@@ -440,6 +481,7 @@ def test_scope_isolation_and_argument_negative_controls(gateway):
 def test_method_schema_requiring_post_is_write_capable(gateway,monkeypatch):
     api,backend,_=gateway
     monkeypatch.setattr(g,'native_catalog',lambda:[])
+    monkeypatch.setattr(g,'hermes_schema_cache',lambda:None)
     def entry(name,method):
         def handler(): return name
         # Capture the values NativeMcp reads from the actual registered handler.
@@ -568,11 +610,14 @@ def test_cancel_before_approval_and_after_dispatch_never_replays(gateway):
 def test_native_trust_gate_uses_receipt_once_and_denies_server_elicitation(tmp_path,monkeypatch):
     native=_hermes_agent_source()
     monkeypatch.syspath_prepend(str(native));monkeypatch.setenv('HERMES_HOME',str(tmp_path))
-    from tools.approval_prompt import request_elicitation_consent
-    from tools.mcp_tool_handlers import _trust_gate_check
-    from tools.mcp_tool_scope import _server_key
-    from tools import mcp_tool
-    from tools.mcp_tool_registration import _record_tool_trust_metadata
+    try:
+        from approval.prompt import request_elicitation_consent
+    except ImportError:
+        from tools.approval_prompt import request_elicitation_consent
+    _trust_gate_check = native_mcp('handlers')._trust_gate_check
+    _server_key = native_mcp('scope')._server_key
+    mcp_tool = native_mcp('client')
+    _record_tool_trust_metadata = native_mcp('registration')._record_tool_trust_metadata
     _record_tool_trust_metadata('isolated',{'trust':'untrusted'},[SimpleNamespace(name='write',annotations={'readOnlyHint':False})])
     outcomes=[]
     def handler(arguments,**kwargs):
@@ -594,7 +639,10 @@ def test_native_trust_gate_uses_receipt_once_and_denies_server_elicitation(tmp_p
 def test_changed_native_mcp_consent_stays_denied_and_explains_native_approval(tmp_path,monkeypatch,prompt_kind,approved):
     monkeypatch.syspath_prepend(str(_hermes_agent_source()))
     monkeypatch.setenv('HERMES_HOME',str(tmp_path))
-    from tools import approval
+    try:
+        from approval import gate as approval
+    except ImportError:
+        from tools import approval
     pending={};choices=[];calls=[]
     monkeypatch.setattr(approval,'register_gateway_notify',lambda key,callback:pending.update(callback=callback))
     monkeypatch.setattr(approval,'unregister_gateway_notify',lambda key:pending.clear())
@@ -624,7 +672,7 @@ def test_changed_native_mcp_consent_stays_denied_and_explains_native_approval(tm
 def test_native_error_aliases_nested_content_and_truncation_are_not_completed(gateway,tmp_path,monkeypatch):
     monkeypatch.syspath_prepend(str(_hermes_agent_source()))
     monkeypatch.setenv('HERMES_HOME',str(tmp_path))
-    from tools.mcp_tool_handlers import _render_call_tool_result
+    _render_call_tool_result = native_mcp('handlers')._render_call_tool_result
     api,backend,_=gateway
     for index,field in enumerate(('is_error','isError')):
         native=SimpleNamespace(content=[SimpleNamespace(text='Native RPC rejected')],**{field:True})
@@ -838,7 +886,10 @@ def test_malformed_or_changed_approval_display_is_rejected_before_receipt(gatewa
 def test_native_approval_atomic_once_and_invalid_identity_fail_closed(tmp_path,monkeypatch):
     monkeypatch.syspath_prepend(str(_hermes_agent_source()))
     monkeypatch.setenv('HERMES_HOME',str(tmp_path))
-    from tools import approval
+    try:
+        from approval import gate as approval
+    except ImportError:
+        from tools import approval
     captured={};choices=[]
     monkeypatch.setattr(approval,'register_gateway_notify',lambda key,callback:captured.update(callback=callback))
     monkeypatch.setattr(approval,'unregister_gateway_notify',lambda key:None)
@@ -1375,6 +1426,11 @@ def test_terminal_native_dispatch_resolves_only_its_exact_approved_hermes_guard(
     registry=SimpleNamespace(dispatch=lambda name,args,**kwargs:pending['callback'](
         {'request_id':'a'*32,'pattern_key':'dangerous_path','command':args['command']}) or {'ok':True})
     tools_package.registry=SimpleNamespace(registry=registry)
+    approval_package=ModuleType('approval');approval_package.__path__=[]
+    approval_package.gate=approval;approval_package.context=approval_context
+    monkeypatch.setitem(sys.modules,'approval',approval_package)
+    monkeypatch.setitem(sys.modules,'approval.gate',approval)
+    monkeypatch.setitem(sys.modules,'approval.context',approval_context)
     monkeypatch.setitem(sys.modules,'tools',tools_package)
     monkeypatch.setitem(sys.modules,'tools.approval',approval)
     monkeypatch.setitem(sys.modules,'tools.approval_context',approval_context)
@@ -1836,7 +1892,9 @@ def current_future_native(tmp_path, monkeypatch):
     monkeypatch.syspath_prepend(str(_hermes_agent_source()))
     from hermes_constants import get_hermes_home, set_hermes_home_override, reset_hermes_home_override
     token = set_hermes_home_override(str(tmp_path))
-    from tools import mcp_tool as core, mcp_tool_registration as registration, mcp_tool_discovery as discovery
+    core = native_mcp('client')
+    registration = native_mcp('registration')
+    discovery = native_mcp('discovery')
     from tools.registry import registry
     import model_tools  # public source, warmed before measuring the call catalogue
     assert get_hermes_home() == tmp_path
@@ -1887,7 +1945,7 @@ def current_future_native(tmp_path, monkeypatch):
     server.session = session
     server._ever_connected = True
     server._tools = session.tools
-    from tools.mcp_tool_scope import _server_key
+    _server_key = native_mcp('scope')._server_key
     key = _server_key(server_name)
     monkeypatch.setitem(core._servers, key, server)
     server._registered_tool_names = registration._register_server_tools(server_name, server, cfg)
@@ -2062,8 +2120,11 @@ def test_current_future_catalogues_and_admission_keep_profile_and_owner_authorit
 def test_native_mcp_consent_binds_the_exact_argument_renderer(tmp_path,monkeypatch,prompt_kind):
     monkeypatch.syspath_prepend(str(_hermes_agent_source()))
     monkeypatch.setenv('HERMES_HOME',str(tmp_path))
-    from tools import approval
-    from tools.mcp_tool_handlers import _format_trust_gate_arguments
+    try:
+        from approval import gate as approval
+    except ImportError:
+        from tools import approval
+    _format_trust_gate_arguments = native_mcp('handlers')._format_trust_gate_arguments
     pending={};choices=[]
     monkeypatch.setattr(approval,'register_gateway_notify',lambda key,callback:pending.update(callback=callback))
     monkeypatch.setattr(approval,'unregister_gateway_notify',lambda key:pending.clear())

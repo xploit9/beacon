@@ -5,7 +5,9 @@ import android.app.Activity
 import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
+import android.content.ContextWrapper
 import android.content.Intent
+import android.content.SharedPreferences
 import android.net.Uri
 import androidx.activity.result.ActivityResultRegistry
 import androidx.activity.result.ActivityResultRegistryOwner
@@ -21,14 +23,17 @@ import androidx.compose.runtime.*
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.input.key.Key
 import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.semantics.getOrNull
 import androidx.compose.ui.test.*
+import androidx.compose.ui.graphics.asAndroidBitmap
 import androidx.compose.ui.test.junit4.createAndroidComposeRule
 import androidx.compose.ui.test.junit4.StateRestorationTester
 import androidx.compose.ui.text.input.TextFieldValue
 import androidx.compose.ui.unit.Density
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.height
 import androidx.datastore.preferences.core.edit
 import androidx.datastore.preferences.core.stringPreferencesKey
 import androidx.lifecycle.LifecycleEventObserver
@@ -40,24 +45,51 @@ import androidx.lifecycle.viewmodel.viewModelFactory
 import androidx.test.core.app.ApplicationProvider
 import androidx.test.platform.app.InstrumentationRegistry
 import dev.hermes.android.core.*
+import dev.hermes.android.data.APP_CIPHER_OVERHEAD
+import dev.hermes.android.data.AttachmentLimits
+import dev.hermes.android.data.ChatAttachmentStore
+import dev.hermes.android.data.DeviceRemovalAuthority
+import dev.hermes.android.data.HermesReach
+import dev.hermes.android.data.DELETED_HISTORY_KIND
+import dev.hermes.android.data.INLINE_RECEIPT_BYTES
+import dev.hermes.android.data.MAX_PROJECTION_BYTES
+import dev.hermes.android.data.NativeDeviceRemoval
 import dev.hermes.android.data.NativePairing
+import dev.hermes.android.data.ProjectionDb
 import dev.hermes.android.data.ThreadMarks
+import dev.hermes.android.data.attachmentFitsLocalCheckpoint
+import dev.hermes.android.data.changeBox
+import dev.hermes.android.data.claimQueued
+import dev.hermes.android.data.rememberDeletedHistoryChat
+import dev.hermes.android.data.requireQueueReceiptFits
+import dev.hermes.android.data.stageDeletedHistoryRetry
 import dev.hermes.android.data.VoiceKeyStore
 import dev.hermes.android.ui.*
 import dev.hermes.android.voice.*
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeout
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.async
+import kotlinx.coroutines.cancel
+import androidx.lifecycle.viewModelScope
 import kotlinx.coroutines.launch
 import org.json.JSONObject
 import org.json.JSONArray
 import org.junit.Assert.*
+import okhttp3.ResponseBody.Companion.toResponseBody
 import org.junit.Rule
 import org.junit.Test
 import org.junit.Before
 import java.io.File
+import kotlin.coroutines.Continuation
+import kotlin.coroutines.intrinsics.suspendCoroutineUninterceptedOrReturn
 
 /** Real Compose controls and Android rendering, explicitly synthetic state and native responses. */
 class NativeExperienceUiTest {
@@ -87,6 +119,11 @@ class NativeExperienceUiTest {
         @Suppress("DEPRECATION")
         compose.activity.window.setSoftInputMode(android.view.WindowManager.LayoutParams.SOFT_INPUT_ADJUST_RESIZE)
     }
+    /** A line as this run's language shows it (the run's catalog; English as written). */
+    private fun shown(value: String): String = args.getString("native_ui_language", "en").orEmpty().let { language ->
+        if (language == "en" || language.isBlank()) value else dev.hermes.android.ui.translateUi(app.readTranslations().optJSONObject(language) ?: JSONObject(), value)
+    }
+
     private fun capture(name: String) {
         compose.waitForIdle()
         InstrumentationRegistry.getInstrumentation().uiAutomation.waitForIdle(350, 3000)
@@ -97,7 +134,9 @@ class NativeExperienceUiTest {
         val checks = File(directory, "checks.txt")
         checks.writeText(((if (checks.exists()) checks.readLines() else emptyList()) + receipts).distinct().joinToString("\n"))
     }
-    private fun withFixture(pickerRegistry: ActivityResultRegistry? = null, restoration: StateRestorationTester? = null, block: (BeaconViewModel, NativeExperienceFixture) -> Unit) {
+    private fun withFixture(pickerRegistry: ActivityResultRegistry? = null, restoration: StateRestorationTester? = null,
+        canonical: Boolean = false, testContext: Context? = null,
+        language: String = args.getString("native_ui_language", "en").orEmpty(), block: (BeaconViewModel, NativeExperienceFixture) -> Unit) {
         check(args.getString("native_ui_probe") == "1") { "Explicit synthetic UI probe flag required" }
         check(!app.calls.state.value.active && app.calls.service == null) { "Never replace an active real call" }
         prepareWindow()
@@ -110,7 +149,7 @@ class NativeExperienceUiTest {
         val priorAnimatorScale = shellRun("settings get global animator_duration_scale")
         shellRun("settings put global animator_duration_scale 0")
         val store = ViewModelStore()
-        val fixture = NativeExperienceFixture()
+        val fixture = NativeExperienceFixture().apply { canonicalAuthority = canonical }
         runBlocking { app.auth.persist(fixture.client.auth) }
         runBlocking {
             for (key in listOf("read-invalidated-at", "settings:skills", "settings:memory")) app.cache.delete(fixture.scope, key)
@@ -121,7 +160,7 @@ class NativeExperienceUiTest {
         // Each case starts without another case's initial-chat pointers (a shell id unknown to this fixture would block sends).
         // A profile switch opens a new chat in the other profile too, so the coder profile starts clean as well.
         val profiles = listOf(fixture.scope, fixture.scope.copy(profile = "coder"))
-        runBlocking { profiles.forEach { owner -> listOf("new-chat-shell", "new-chat-attempt", "initial-draft", "selected-session").forEach { app.cache.delete(owner, it) } } }
+        runBlocking { profiles.forEach { owner -> listOf("new-chat-shell", "new-chat-attempt", "initial-draft", "selected-session", DELETED_HISTORY_KIND).forEach { app.cache.delete(owner, it) } } }
         dropReusedChatCaches(profiles, fixture)
         runBlocking { app.cache.delete(fixture.scope, "bot-mode-return"); app.cache.delete(fixture.scope, "beacon-session"); app.cache.delete(fixture.scope, "beacon-opening"); app.cache.delete(fixture.scope, "phone-editors"); app.cache.delete(fixture.scope, "editor:C:/synthetic-workspace/notes.md") }
         lateinit var vm: BeaconViewModel
@@ -151,14 +190,15 @@ class NativeExperienceUiTest {
                     messages = snapshot.rows("messages").mapIndexed { index, row -> Message.from(row, index, "chat-a") })
                 vm.storeData("profile-settings", json("render_user_markdown" to true, "show_thinking" to true, "send_key" to "enter"))
             }
+            if (pickerRegistry != null) saveColdReconnectSignIn(vm)
+            fixture.client.markAuthPersisted(checkNotNull(app.auth.read(fixture.scope.origin).signInAdmission))
             val content: @Composable () -> Unit = {
                 val settings by vm.data.collectAsState()
                 val prefs by vm.preferences.collectAsState()
                 val density = LocalDensity.current
                 val font = args.getString("native_ui_font", "1.0").orEmpty().toFloatOrNull() ?: 1f
-                CompositionLocalProvider(LocalDensity provides Density(density.density, font), LocalBeaconSettings provides (settings["profile-settings"] ?: JSONObject()), LocalAssistantName provides prefs.assistantName, LocalActivityResultRegistryOwner provides (pickerRegistry?.let { registry -> object : ActivityResultRegistryOwner { override val activityResultRegistry = registry } } ?: requireNotNull(LocalActivityResultRegistryOwner.current))) {
+                CompositionLocalProvider(LocalDensity provides Density(density.density, font), LocalContext provides (testContext ?: LocalContext.current), LocalBeaconSettings provides (settings["profile-settings"] ?: JSONObject()), LocalAssistantName provides prefs.assistantName, LocalActivityResultRegistryOwner provides (pickerRegistry?.let { registry -> object : ActivityResultRegistryOwner { override val activityResultRegistry = registry } } ?: requireNotNull(LocalActivityResultRegistryOwner.current))) {
                     // CHATFIX-121 follow-up 1 shots: native_ui_language picks the catalog (Arabic also reads right to left); English otherwise, as before.
-                    val language = args.getString("native_ui_language", "en").orEmpty()
                     CompositionLocalProvider(androidx.compose.ui.platform.LocalLayoutDirection provides if (language == "ar") androidx.compose.ui.unit.LayoutDirection.Rtl else androidx.compose.ui.platform.LocalLayoutDirection.current) {
                     NativeLocalization(language) { BeaconTheme(dark = args.getString("native_ui_theme") != "light") {
                         NativeWindowLayout(compose.activity) { Box(Modifier.fillMaxSize().testTag("experience-viewport")) { BeaconRoot(vm) } }
@@ -178,6 +218,25 @@ class NativeExperienceUiTest {
                 if (priorChatPreferences == null) app.cache.delete(fixture.scope, "chat-preferences") else app.cache.write(fixture.scope, "chat-preferences", priorChatPreferences, true)
             }
             runBlocking { app.cache.delete(fixture.scope, "bot-mode-return"); app.cache.delete(fixture.scope, "beacon-session"); app.cache.delete(fixture.scope, "beacon-opening"); app.cache.delete(fixture.scope, "phone-editors"); app.cache.delete(fixture.scope, "editor:C:/synthetic-workspace/notes.md") }
+        }
+    }
+
+    private inline fun withStallLink(client: dev.hermes.android.data.BeaconClient, block: () -> Unit) {
+        val pairing = app.getSharedPreferences("native-pairing", android.content.Context.MODE_PRIVATE)
+        val deviceKey = NativePairing.accountKey(client.scope)
+        val unlinkedKey = "unlinked:${deviceKey.removePrefix("device:")}"
+        val device = pairing.getString(deviceKey, null)
+        val unlinked = pairing.getBoolean(unlinkedKey, false).takeIf { pairing.contains(unlinkedKey) }
+        try {
+            val linkOnly = client.detachedForLogout()
+            try { runBlocking { NativePairing.link(app, linkOnly) } } finally { linkOnly.closeNative() }
+            block()
+        } finally {
+            pairing.edit().apply {
+                if (device == null) remove(deviceKey) else putString(deviceKey, device)
+                if (unlinked == null) remove(unlinkedKey) else putBoolean(unlinkedKey, unlinked)
+            }.commit()
+            app.stalls.forget(client.scope.origin)
         }
     }
     /**
@@ -444,33 +503,61 @@ class NativeExperienceUiTest {
         }
     }
 
-    @Test fun offlineSendReviewPreservesResendUntilConnectedAndKeepsTheDraft() = withFixture { vm, fixture ->
+    /**
+     * fixrev-send-129 (1.2.9): an unconfirmed send with no client. The chat's check (reviewPendingSend is reconcileSend now) does nothing without a
+     * connection: the send's record, its unconfirmed bubble and the draft stay as they are and nothing is sent. Once connected the same check settles it:
+     * this Hermes never got it, so it is asked once under its own submission id and admitted once, and its record goes.
+     */
+    @Test fun anOfflineUnconfirmedSendKeepsItsRecordAndDraftUntilConnectedThenGoesOnce() = withFixture(canonical = true) { vm, fixture ->
         val scope = fixture.scope.session("chat-a")
+        // Hermes holds no admission for a send it never got: its receipt lookup answers not_found (gateway/session_authority.py:784).
+        fixture.receiptsOnlyForAdmissions = true
+        // Hermes keeps the person's row with its submission stamp; a same-text decoy sits in another chat.
+        fixture.persistCanonicalUserRows = true
+        fixture.sessions.getValue("chat-b").getJSONArray("messages").put(json("role" to "user", "text" to "Keep this message", "row_id" to 970_003, "display_metadata" to json("submission_id" to "decoy-submission")))
         val receipt = PendingSend.create(scope, Draft("Keep this message", 0, 0, emptyList()))
+        fun submits() = fixture.requests.filter { it.string("method") == "prompt.submit" }.map { it.getJSONObject("params") }
         @Suppress("UNCHECKED_CAST")
         val pending = BeaconViewModel::class.java.getDeclaredField("pending").apply { isAccessible = true }.get(vm) as MutableMap<String, PendingSend>
         runBlocking { app.cache.write(scope, "pending", receipt.encode(), protected = true) }
         try {
             compose.runOnIdle {
                 pending[scope.key] = receipt
+                field(vm, "cachedOwnerAdmission", fixture.client.capturedSignInAdmission())
                 field(vm, "client", null); field(vm, "cachedOwnerScope", fixture.scope)
                 flow<AppState>(vm, "_ui").value = vm.ui.value.copy(connected = false)
                 flow<ChatState>(vm, "_chat").value = vm.chat.value.copy(uncertain = receipt.id)
                 vm.composer(TextFieldValue("Keep this message"))
             }
+            // Offline: the check (also the old Resend entry point) changes nothing and sends nothing.
             runBlocking { compose.runOnIdle { vm.reviewPendingSend(resend = true) }.join() }
-            assertTrue(vm.ui.value.notice.contains("Reconnect"))
-            assertEquals(receipt.encode(), runBlocking { app.cache.read(scope, "pending") })
             runBlocking { compose.runOnIdle { vm.reviewPendingSend() }.join() }
-            assertNull(runBlocking { app.cache.read(scope, "pending") })
-            assertTrue(vm.chat.value.uncertain.isBlank())
-            assertEquals("Keep this message", vm.composer.value.text)
-            receipts += "Offline resend keeps its receipt; explicit local review clears only the matching receipt and retains draft text."
+            compose.waitForIdle()
+            assertEquals("the record is kept", receipt.encode(), runBlocking { app.cache.read(scope, "pending") })
+            assertEquals("still unconfirmed", receipt.id, vm.chat.value.uncertain)
+            assertEquals("the draft is kept", "Keep this message", vm.composer.value.text)
+            assertTrue("nothing was sent", submits().isEmpty())
             capture("audit-offline-send-review")
+            // Connected: the same check settles it, once, under its own identity.
+            compose.runOnIdle {
+                field(vm, "client", fixture.client)
+                flow<AppState>(vm, "_ui").value = vm.ui.value.copy(connected = true)
+            }
+            runBlocking { compose.runOnIdle { vm.reviewPendingSend() }.join() }
+            compose.waitUntil(20_000) { vm.chat.value.uncertain.isBlank() && runBlocking { app.cache.read(scope, "pending") } == null }
+            Thread.sleep(2_000); compose.waitForIdle()
+            assertEquals("asked once", 1, submits().size)
+            assertEquals("under its own submission id", receipt.submissionId, submits().single().string("submission_id"))
+            assertEquals("with its words", "Keep this message", submits().single().string("text"))
+            assertEquals("admitted once", 1, fixture.canonicalAdmissionsFor(receipt.submissionId))
+            compose.waitUntil(15_000) { fixture.userRowsIn("chat-a", "Keep this message").isNotEmpty() }
+            assertEquals("its one row in this chat, stamped with its submission", listOf(receipt.submissionId), fixture.userRowsIn("chat-a", "Keep this message").map { it.second })
+            assertNull("its record goes", runBlocking { app.cache.read(scope, "pending") })
+            receipts += "Offline, an unconfirmed send keeps its record and draft and sends nothing; once connected it is asked once under its own id and settles."
         } finally { runBlocking { app.cache.delete(scope, "pending") }; compose.runOnIdle { pending.remove(scope.key) } }
     }
 
-    @Test fun unconfirmedTextSendOffersResendAndDismissOnTheVisibleRow() = withFixture { vm, fixture ->
+    @Test fun unconfirmedTextSendKeepsItsTextAndLetsBeaconCheckDelivery() = withFixture { vm, fixture ->
         val scope = fixture.scope.session("chat-a")
         val receipt = PendingSend.create(scope, Draft("Keep this message", 0, 0, emptyList()))
         @Suppress("UNCHECKED_CAST")
@@ -482,19 +569,25 @@ class NativeExperienceUiTest {
                 flow<ChatState>(vm, "_chat").value = vm.chat.value.copy(uncertain = receipt.id)
                 vm.composer(TextFieldValue("Keep this message"))
             }
-            // A tap on the bubble opens the menu (the composer's Send is off while the outcome is unknown, so the bubble is the way out).
-            compose.onNodeWithTag("unconfirmed-bubble").assertIsDisplayed().performClick()
-            compose.onNodeWithTag("send-check").assertIsDisplayed()
-            compose.onNodeWithTag("send-resend").assertIsDisplayed().performClick()
-            compose.onNodeWithText("Resend?").assertIsDisplayed()
-            compose.runOnIdle { vm.dismissForm() }
-            compose.onNodeWithTag("unconfirmed-bubble").performTouchInput { longClick() }
-            compose.onNodeWithTag("send-dismiss").performClick()
-            await { vm.chat.value.uncertain.isBlank() }
-            assertNull(runBlocking { app.cache.read(scope, "pending") })
+            // eb63be54 (send-129): the unconfirmed send is drawn in its place as the phone's own copy of its pending record (pendingTimelineCopy).
+            compose.onNodeWithTag("queued-bubble:${receipt.id}").assertIsDisplayed().performTouchInput { longClick() }
+            compose.onNodeWithTag("message-copy:${receipt.id}").assertIsDisplayed()
+            compose.onNodeWithTag("message-select:${receipt.id}").assertIsDisplayed()
+            compose.onNodeWithTag("message-retry:${receipt.id}").assertDoesNotExist()
+            compose.onNodeWithTag("message-delete:${receipt.id}").assertDoesNotExist()
+            assertEquals(receipt.id, vm.chat.value.uncertain)
             assertEquals("Keep this message", vm.composer.value.text)
-            receipts += "A text-only unconfirmed send shows Resend and Dismiss on the chat row; Resend asks first, Dismiss clears the receipt and keeps the draft."
+            receipts += "A text-only unconfirmed send can be copied or selected while Beacon checks delivery."
             capture("journey3-unconfirmed-send-row")
+            // C22: Beacon checks delivery itself. Once Hermes' saved row carries this send's submission, the check settles the copy into that row and sends nothing again.
+            androidx.test.espresso.Espresso.pressBack()
+            fixture.sessions.getValue("chat-a").getJSONArray("messages").put(json("role" to "user", "text" to "Keep this message", "row_id" to 12, "display_metadata" to json("submission_id" to receipt.submissionId)))
+            compose.runOnIdle { vm.reviewPendingSend() }
+            await { vm.chat.value.uncertain.isBlank() && runBlocking { app.cache.read(scope, "pending") } == null }
+            compose.onNodeWithTag("queued-message:${receipt.id}").assertDoesNotExist()
+            compose.onNode(hasText("Keep this message") and hasAnyAncestor(hasTestTag("message-row:12")), useUnmergedTree = true).assertExists()
+            assertTrue("Checking delivery never sends it again", fixture.requests.none { it.string("method") == "prompt.submit" })
+            receipts += "Beacon's own delivery check pairs the unconfirmed copy with Hermes' saved row by its submission and sends nothing again."
         } finally { runBlocking { app.cache.delete(scope, "pending") }; compose.runOnIdle { pending.remove(scope.key) } }
     }
 
@@ -563,7 +656,8 @@ class NativeExperienceUiTest {
         compose.runOnIdle { flow<ChatState>(vm, "_chat").value = vm.chat.value.copy(approval = null) }
 
         compose.runOnIdle {
-            fixture.rejectPromptResponse = true
+            // ANSWERS (29 Nov) lets one failed send acquire a fresh authenticated link for the same prompt, so the failure the owner sees is a link that fails too.
+            fixture.failingPromptResponses.set(2)
         }
         fixture.emitNativeServerRequest("approval", "wire-failed-approval", approval("failed-approval"))
         await { vm.chat.value.approval?.string("approval_id") == "queue-failed-approval" }
@@ -571,11 +665,14 @@ class NativeExperienceUiTest {
         await { vm.ui.value.error == dev.hermes.android.data.APP_CONNECTION_ERROR }
         assertEquals(2, fixture.nativeServerResponses.size)
         assertEquals("A failed socket send retains the displayed prompt", "queue-failed-approval", vm.chat.value.approval?.string("approval_id"))
-        fixture.emitNativeEvent("request.cancel", json("id" to "wire-failed-approval", "method" to "approval", "reason" to "test"))
-        await { vm.chat.value.approval == null }
         compose.runOnIdle {
             vm.clearMessage()
         }
+        // The card stayed answerable: the same request answers on the next tap.
+        tapWhenAnswerable("Allow once")
+        await { fixture.nativeServerResponses.size == 3 }
+        assertEquals("wire-failed-approval", fixture.nativeServerResponses.last().getString("id"))
+        await { vm.chat.value.approval == null }
         fixture.emitNativeServerRequest("clarify", "wire-old-question", question("old-question"))
         await { vm.chat.value.clarification?.string("clarify_id") == "wire-old-question" }
         compose.onNodeWithText("Your answer").performScrollTo().performTextInput("Old answer")
@@ -588,13 +685,13 @@ class NativeExperienceUiTest {
         await { vm.chat.value.clarification?.string("clarify_id") == "wire-new-question" }
         compose.runOnIdle { assertTrue(staleAnswer()); assertTrue(vm.ui.value.notice.contains("request changed")) }
         compose.waitForIdle()
-        assertEquals(2, fixture.nativeServerResponses.size)
+        assertEquals(3, fixture.nativeServerResponses.size)
         compose.runOnIdle { vm.clearMessage() }
         await { compose.onAllNodesWithText("This request changed. Refresh it before responding.").fetchSemanticsNodes().isEmpty() }
         await { compose.onAllNodesWithText("Synthetic new-question").fetchSemanticsNodes().isNotEmpty() }
         compose.onNodeWithText("Your answer").performScrollTo().performTextInput("Keep rollback ready")
         tapWhenAnswerable("Continue")
-        await { fixture.nativeServerResponses.size == 3 }
+        await { fixture.nativeServerResponses.size == 4 }
         assertEquals("wire-new-question", fixture.nativeServerResponses.last().getString("id"))
         assertEquals("Keep rollback ready", fixture.nativeServerResponses.last().getJSONObject("result").getJSONObject("answers").getString("qid-new-question"))
         assertEquals("submitted", fixture.nativeServerResponses.last().getJSONObject("result").getString("outcome"))
@@ -838,6 +935,197 @@ class NativeExperienceUiTest {
         await { fixture.nativeServerResponses.size == 1 }
         await { vm.chat.value.approval == null }
         receipts += "An answer Hermes took while the chat was reselected closes the card."
+    }
+
+    @Test fun aNamedNewChatRequestedDuringSetupGetsItsOwnConversationAndSend() = withFixture { vm, fixture ->
+        val title = "Named synthetic conversation"
+        fixture.holdCreateAcknowledgement = true
+        try {
+            compose.runOnIdle {
+                field(vm, "sourceScope", null)
+                flow<ChatState>(vm, "_chat").value = ChatState()
+                flow<AppState>(vm, "_ui").value = vm.ui.value.copy(tab = "Chat", setupWizard = true, initialChatReady = true)
+                vm.finishSetupWizard(keepConnected = false)
+            }
+            await { fixture.requests.any { it.string("method") == "session.create" } }
+            compose.runOnUiThread { vm.newChat(json("title" to title)) }
+            fixture.releaseCreateAcknowledgement()
+            await { vm.chat.value.title == title && vm.chat.value.projectionReady && !vm.ui.value.newChatOpening }
+            val named = vm.chat.value.sessionId
+            assertEquals(1, fixture.requests.count { it.string("method") == "session.create" && it.optJSONObject("params")?.string("title") == title })
+            compose.runOnIdle { vm.composer(TextFieldValue("Only for the named chat")); vm.send() }
+            await { fixture.requests.any { it.string("method") == "prompt.submit" } }
+            val runtime = fixture.requests.single { it.string("method") == "prompt.submit" }.getJSONObject("params").getString("session_id")
+            assertEquals("The send went to the requested chat", fixture.unseenRuntime(named), runtime)
+        } finally { fixture.releaseCreateAcknowledgement() }
+    }
+
+    @Test fun aHeldNewChatSaysToWaitAndADroppedAnswerEndsInTheNewChatError() = withFixture { vm, fixture ->
+        fixture.holdCreateAcknowledgement = true
+        try {
+            compose.runOnIdle {
+                field(vm, "sourceScope", null)
+                flow<ChatState>(vm, "_chat").value = ChatState()
+                flow<AppState>(vm, "_ui").value = vm.ui.value.copy(tab = "Chat", setupWizard = true, initialChatReady = true)
+                vm.finishSetupWizard(keepConnected = false)
+            }
+            await { fixture.requests.any { it.string("method") == "session.create" } && vm.ui.value.newChatOpening }
+            compose.onNodeWithTag("message-input").performClick()
+            val draft = "Keep this synthetic draft\nSecond line\nThird line"
+            compose.runOnIdle { vm.composer(TextFieldValue(draft)) }
+            val waiting = vm.sendRefusal()
+            val heading = SemanticsMatcher.keyIsDefined(androidx.compose.ui.semantics.SemanticsProperties.Heading)
+            val title = compose.onNode(hasText(fixUx3bText("Opening chat…")) and heading)
+            val refusal = compose.onNodeWithTag("composer-send-refusal").assertIsDisplayed()
+            dev.hermes.android.ui.fixUxShot("fixux3b-new-chat-waiting")
+            val titleBottom = title.getUnclippedBoundsInRoot().bottom
+            val clippedBottom = title.getBoundsInRoot().bottom
+            val refusalTop = refusal.getUnclippedBoundsInRoot().top
+            fixture.dropHeldAcknowledgements()
+            await { !vm.ui.value.newChatOpening }
+            dev.hermes.android.ui.fixUxShot("fixux3b-new-chat-error")
+            assertEquals("Didn't lose the draft", draft, vm.composer.value.text)
+            assertEquals("Couldn't open the chat. Your draft is kept.", vm.ui.value.newChatError)
+            assertEquals("Wait for this chat to load.", waiting)
+            assertNull("Send can retry a failed first-chat open with its draft", vm.sendRefusal())
+            // Compose's clipped and unclipped bounds can round fractional coordinates differently.
+            assertTrue("Opening title ends at $titleBottom, visible through $clippedBottom, composer starts at $refusalTop",
+                titleBottom <= clippedBottom + 1.dp && titleBottom <= refusalTop)
+        } finally { fixture.releaseCreateAcknowledgement() }
+    }
+
+    @Test fun anAnswerShowsOnTapAndASecondTapOnTheOriginalButtonCannotSendAgain() = withFixture { vm, fixture ->
+        fixture.canonicalAuthority = true
+        compose.runOnIdle { vm.client?.closeNative() }
+        val id = "synthetic-canonical-question"
+        val prompt = json("prompt_id" to id, "clarify_id" to id, "kind" to "clarify", "execution_generation" to 7,
+            "question" to "Which color?", "choices" to JSONArray().put("Amber").put("Blue"))
+        fixture.canonicalOpenPrompts += prompt
+        fixture.holdAnswerAcknowledgement = true
+        try {
+            compose.runOnIdle { flow<ChatState>(vm, "_chat").value = vm.chat.value.copy(clarification = prompt) }
+            await { compose.onAllNodesWithText("Amber").fetchSemanticsNodes().isNotEmpty() }
+            CardMoveProbe.waitToSettle(compose, "Amber")
+            val tap = requireNotNull(compose.onNodeWithText("Amber").fetchSemanticsNode().config[androidx.compose.ui.semantics.SemanticsActions.OnClick].action)
+            compose.runOnUiThread { tap(); tap() }
+            await { fixture.requests.any { it.string("method") == "clarify.respond" } }
+            compose.onNodeWithTag("prompt-answer").assertTextEquals("Amber")
+            assertEquals(1, fixture.requests.count { it.string("method") == "clarify.respond" })
+            fixture.holdAnswerAcknowledgement = false
+            fixture.releaseCreateAcknowledgement()
+            await { vm.chat.value.clarification == null }
+            assertEquals(listOf(id to "Amber"), fixture.respondedPrompts.toList())
+        } finally {
+            fixture.holdAnswerAcknowledgement = false
+            fixture.releaseCreateAcknowledgement()
+            fixture.canonicalAuthority = false
+        }
+    }
+
+    @Test fun aRefusedQuestionShowsTheErrorAndReopensTheSameAnswer() = withFixture { vm, fixture ->
+        fixture.canonicalAuthority = true
+        compose.runOnIdle { vm.client?.closeNative() }
+        val id = "refused-question"
+        val prompt = json("prompt_id" to id, "clarify_id" to id, "kind" to "clarify", "execution_generation" to 7, "question" to "Which name?")
+        fixture.canonicalOpenPrompts += prompt
+        try {
+            compose.runOnIdle { flow<ChatState>(vm, "_chat").value = vm.chat.value.copy(clarification = prompt) }
+            compose.onNodeWithText("Your answer").performTextInput("Aster")
+            fixture.refuseCanonicalAnswer = true
+            CardMoveProbe.waitToSettle(compose, "Continue")
+            clickText("Continue")
+            await { vm.ui.value.error.isNotBlank() || vm.ui.value.notice.contains("didn't go") }
+            assertEquals(id, vm.chat.value.clarification?.string("clarify_id"))
+            compose.onNodeWithText("Aster").assertExists()
+            compose.onNodeWithText("Continue").assertIsEnabled()
+            assertTrue(fixture.respondedPrompts.isEmpty())
+            fixture.refuseCanonicalAnswer = false
+            compose.runOnIdle { vm.clearMessage() }
+            CardMoveProbe.waitToSettle(compose, "Continue")
+            clickText("Continue")
+            await { fixture.respondedPrompts.singleOrNull() == (id to "Aster") }
+            await { vm.chat.value.clarification == null }
+        } finally { fixture.refuseCanonicalAnswer = false; fixture.canonicalAuthority = false }
+    }
+
+    @Test fun theReplayedBatchIsAnsweredOnAReplacementLinkWhenTheOldStreamDropsAtTheTap() = withFixture { vm, fixture ->
+        fixture.canonicalAuthority = true
+        compose.runOnIdle { vm.client?.closeNative() }
+        try {
+            startPromptRun(vm, fixture, "Ask me a question")
+            val question = json("questions" to JSONArray().put(json("qid" to "color", "question" to "Which color?", "choices" to JSONArray().put("Amber"))))
+            fixture.emitNativeServerRequest("clarify", "wire-reconnect", question)
+            await { vm.chat.value.clarification?.string("clarify_id") == "wire-reconnect" }
+            clickText("Amber")
+            CardMoveProbe.waitToSettle(compose, "Continue")
+            val tap = requireNotNull(compose.onNodeWithText("Continue").fetchSemanticsNode().config[androidx.compose.ui.semantics.SemanticsActions.OnClick].action)
+            val old = fixture.activeRuntimeForTest()
+            compose.runOnUiThread { fixture.dropActiveNativeStream(); check(tap()) }
+            await { fixture.nativeServerResponses.any { it.string("id") == "wire-reconnect" } }
+            val only = fixture.nativeServerResponses.single { it.string("id") == "wire-reconnect" }
+            assertEquals("Amber", only.getJSONObject("result").getJSONObject("answers").getString("color"))
+            assertTrue(fixture.droppedNativeSockets.isNotEmpty())
+            assertEquals("chat-a", old)
+            await { vm.chat.value.clarification == null }
+        } finally { fixture.canonicalAuthority = false }
+    }
+
+    @Test fun aPreviousProfileCannotAnswerTheQuestionInTheNewChat() = withFixture { vm, fixture ->
+        val question = json("questions" to JSONArray().put(json("qid" to "color", "question" to "Which color?", "choices" to JSONArray().put("Amber"))))
+        startPromptRun(vm, fixture, "Ask for a color")
+        fixture.emitNativeServerRequest("clarify", "wire-from-default", question)
+        await { vm.chat.value.clarification?.string("clarify_id") == "wire-from-default" }
+        val oldCard = requireNotNull(vm.chat.value.clarification)
+        val oldScope = requireNotNull(vm.authenticatedScope())
+        compose.runOnIdle { vm.switchProfile("coder") }
+        awaitProfileChat(vm, "coder")
+        startPromptRun(vm, fixture, "Ask for a color here too")
+        fixture.emitNativeServerRequest("clarify", "wire-from-coder", question)
+        await { vm.chat.value.clarification?.string("clarify_id") == "wire-from-coder" }
+        compose.runOnIdle { vm.clarifyBatch(json("color" to "Amber"), oldCard, oldScope) }
+        assertTrue(fixture.nativeServerResponses.isEmpty())
+        assertTrue(vm.ui.value.notice.contains("request changed", ignoreCase = true))
+        clickText("Amber")
+        CardMoveProbe.waitToSettle(compose, "Continue")
+        tapWhenAnswerable("Continue")
+        await { fixture.nativeServerResponses.any { it.string("id") == "wire-from-coder" } }
+        assertEquals(listOf("wire-from-coder"), fixture.nativeServerResponses.map { it.string("id") })
+    }
+
+    @Test fun savingMyMessagePreservesTheSelectedPresentationAndCopiesItsExactSource() = withFixture { vm, _ ->
+        val source = "  **Markers** 🌱  \n\n- first\n- عربي  "
+        val local = QueuedMessage(source, id = "format-check", state = "accepted", afterRowId = "")
+        val saved = Message("9281", "user", source, sessionId = "chat-a", submission = local.submissionId)
+        val base = vm.chat.value.copy(messages = emptyList(), queued = listOf(local))
+        val state = flow<ChatState>(vm, "_chat")
+        val clipboard = app.getSystemService(ClipboardManager::class.java)
+        val oldClip = clipboard.primaryClip
+        fun displayed(tag: String): List<String> {
+            compose.onNodeWithTag(tag, useUnmergedTree = true).performScrollTo()
+            return compose.onAllNodes(hasAnyAncestor(hasTestTag(tag)), useUnmergedTree = true).fetchSemanticsNodes()
+                .flatMap { it.config.getOrNull(androidx.compose.ui.semantics.SemanticsProperties.Text).orEmpty().map { text -> text.text } }
+        }
+        try {
+            for (format in listOf(false, true)) {
+                compose.runOnIdle {
+                    vm.storeData("profile-settings", if (format) json("render_user_markdown" to true) else JSONObject())
+                    state.value = base
+                }
+                val before = displayed("queued-bubble:format-check")
+                compose.runOnIdle { state.value = base.copy(messages = listOf(saved), queued = emptyList()) }
+                val after = displayed("message-bubble:9281")
+                assertEquals("Saving changed my message's presentation", before, after)
+                if (format) {
+                    assertTrue(after.any { it.contains("Markers") })
+                    assertFalse(after.any { it.contains("**Markers**") })
+                } else assertEquals(listOf(source), after)
+                compose.onNodeWithTag("message-bubble:9281").performTouchInput { longClick() }
+                compose.onNodeWithTag("message-copy:9281").performClick()
+                assertEquals(source, clipboard.primaryClip?.getItemAt(0)?.text?.toString())
+            }
+        } finally {
+            if (oldClip != null) clipboard.setPrimaryClip(oldClip) else clipboard.clearPrimaryClip()
+        }
     }
 
     /** Allow, then Deny, in one breath: the second tap is not a second answer to the same request while the first is in flight. */
@@ -1138,10 +1426,12 @@ class NativeExperienceUiTest {
             compose.onNodeWithTag("message-actions:${original.id}").assertExists()
         }
         openMenu()
-        listOf("Copy", "Quote in reply", "Share", "Read aloud", "Copy as plain text", "Branch from here", "Edit and branch").forEach { compose.onNodeWithText(it).assertExists() }
-        compose.onNodeWithText("Copy as plain text").performClick()
+        listOf("Copy", "Select text", "Share", "More").forEach { compose.onNodeWithText(it).assertExists() }
+        compose.onNodeWithText("Edit and branch").assertDoesNotExist()
+        compose.onNodeWithTag("message-copy:${original.id}").performClick()
         val clipboard = app.getSystemService(android.content.ClipboardManager::class.java)
         assertEquals(original.text, clipboard.primaryClip!!.getItemAt(0).text.toString())
+        await { compose.onAllNodesWithTag("message-actions:${original.id}").fetchSemanticsNodes().isEmpty() }
         openMenu()
         compose.onNodeWithText("Share").performClick()
         val automation = InstrumentationRegistry.getInstrumentation().uiAutomation
@@ -1149,6 +1439,7 @@ class NativeExperienceUiTest {
         assertTrue(automation.performGlobalAction(android.accessibilityservice.AccessibilityService.GLOBAL_ACTION_BACK))
         compose.waitForIdle()
         openMenu()
+        compose.onNodeWithTag("message-actions-more:${original.id}").performClick()
         compose.onNodeWithText("Branch from here").performClick()
         await { vm.chat.value.sessionId.startsWith("branch-") }
         await { vm.ui.value.notice == "Branched into a new chat" }
@@ -1160,26 +1451,337 @@ class NativeExperienceUiTest {
         compose.runOnIdle { vm.selectSession("chat-a") }
         await { vm.chat.value.sessionId == "chat-a" && vm.chat.value.messages.isNotEmpty() }
         openMenu()
+        compose.onNodeWithTag("message-actions-more:${original.id}").performClick()
         compose.onNodeWithText("Edit and branch").performClick()
         await { vm.chat.value.sessionId.startsWith("branch-") && vm.composer.value.text == original.text }
         assertEquals(1, fixture.requests.last { it.string("method") == "session.branch" }.getJSONObject("params").getInt("count"))
         assertFalse(fixture.requests.any { it.string("method") == "prompt.submit" })
-        receipts += "Copy as plain text preserves the selected message; system Share opens and cancels without sending; branch and edit/branch use exact native message boundaries."
+        receipts += "Copy preserves the selected words. The Android share sheet opens. Both branch actions use the selected native turn boundary."
         capture("audit-message-actions")
     }
 
     @Test fun editAndBranchOnTheFirstMessageOpensANewChatWithItAsTheDraft() = withFixture { vm, fixture ->
+        compose.runOnIdle { vm.newChat() }
+        await { vm.chat.value.sessionId.startsWith("new-") && vm.chat.value.projectionReady && !vm.ui.value.newChatOpening }
+        val standing = vm.chat.value.sessionId
+        val retained = "A separate draft for the market."
+        compose.runOnIdle { vm.composer(TextFieldValue(retained)) }
         compose.runOnIdle { vm.selectSession("chat-a") }
         await { vm.chat.value.sessionId == "chat-a" && vm.chat.value.projectionReady && vm.chat.value.messages.isNotEmpty() }
         val first = vm.chat.value.messages.first()
         assertEquals("user", first.role)
         compose.onNodeWithTag("message-bubble:${first.id}").performScrollTo().performTouchInput { longClick() }
+        compose.onNodeWithTag("message-actions-more:${first.id}").performClick()
         compose.onNodeWithText("Edit and branch").performClick()
-        await { vm.chat.value.sessionId.startsWith("new-") && vm.composer.value.text == editAndBranchDraft(first.text) }
+        await { vm.chat.value.sessionId.startsWith("new-") && vm.chat.value.sessionId != standing &&
+            vm.chat.value.projectionReady && vm.composer.value.text == editAndBranchDraft(first.text) }
         // Hermes cannot branch an empty chat, so no branch is asked for.
         assertFalse(fixture.requests.any { it.string("method") == "session.branch" })
+        assertFalse(fixture.requests.any { it.string("method") == "prompt.submit" })
+        val creates = fixture.requests.count { it.string("method") == "session.create" }
+        compose.runOnIdle { vm.selectSession("chat-a") }
+        await { vm.chat.value.sessionId == "chat-a" && vm.chat.value.projectionReady }
+        compose.runOnIdle { vm.newChat() }
+        await { vm.chat.value.sessionId == standing && vm.chat.value.projectionReady && vm.composer.value.text == retained }
+        assertEquals(creates, fixture.requests.count { it.string("method") == "session.create" })
         receipts += "Edit and branch on a chat's first message opens a new chat with that text as the draft."
         capture("b2-edit-first-message")
+    }
+
+    @Test fun editingTheLatestTurnRewindsAndResendsInTheSameChat() = replaceMessageThroughMenu(editing = true)
+
+    @Test fun tryingTheLatestReplyAgainReusesItsSavedPromptInTheSameChat() = replaceMessageThroughMenu(editing = false)
+
+    /** REVIEW-5LANES-129 finding 6: the newest page starts at the prompt and the turn before it is only on Hermes; the new reply must still be asked for. */
+    @Test fun editingWhenThePageStartsAtThePromptStillResends() = replaceMessageThroughMenu(editing = true, older = listOf(
+        json("row_id" to 31, "role" to "user", "content" to "Plan a quiet Friday."),
+        json("row_id" to 32, "role" to "assistant", "content" to "Walk by the river."),
+    ))
+
+    @Test fun tryingAgainWhenThePageStartsAtThePromptStillResends() = replaceMessageThroughMenu(editing = false, older = listOf(
+        json("row_id" to 31, "role" to "user", "content" to "Plan a quiet Friday."),
+        json("row_id" to 32, "role" to "assistant", "content" to "Walk by the river."),
+    ))
+
+    /** The page shows the turn before: it and Hermes' snapshot must name the same row, and the earlier turn stays. */
+    @Test fun editingALaterTurnKeepsTheTurnBeforeIt() = replaceMessageThroughMenu(editing = true, older = listOf(
+        json("row_id" to 31, "role" to "user", "content" to "Plan a quiet Friday."),
+        json("row_id" to 32, "role" to "assistant", "content" to "Walk by the river."),
+    ), pageShowsOlder = true)
+
+    /** Archived history before the first live prompt: where Hermes would end the chat is unproved, so nothing is rewound. */
+    @Test fun editingDeclinesBeforeRewindingWhenTheChatsNewEndIsUnproved() = replaceMessageThroughMenu(editing = true, older = listOf(
+        json("row_id" to 31, "role" to "user", "content" to "Plan a quiet Friday.", "archived" to true),
+        json("row_id" to 32, "role" to "assistant", "content" to "Walk by the river.", "archived" to true),
+    ), declined = true)
+
+    /** The turn before ends with Hermes' untyped "[System:" nudge (a stream-timeout note): its snapshot keeps it live, its dashboard page marks it hidden. */
+    private val nudged = listOf(
+        json("row_id" to 31, "role" to "user", "content" to "Plan a quiet Friday."),
+        json("row_id" to 32, "role" to "assistant", "content" to "Walk by the river."),
+        json("row_id" to 33, "role" to "user", "content" to "[System: The tool stream timed out. Continue.]"),
+    )
+
+    // The chat's end is decided by row ids (REVIEW-DELTA2-129, Root): Hermes' page keeps the nudge as a hidden row with its id (Hermes 2bd378ed1b), so both lists
+    // name it and the replacement goes out; a page that leaves it out names another row, so nothing is rewound.
+    @Test fun editingAfterAHiddenSystemNoteWhenThePageStartsAtThePromptStillResends() = replaceMessageThroughMenu(editing = true, older = nudged, scaffold = "hidden")
+
+    @Test fun editingAfterAHiddenSystemNoteShownBeforeThePromptStillResends() = replaceMessageThroughMenu(editing = true, older = nudged, pageShowsOlder = true, scaffold = "hidden")
+
+    @Test fun editingAfterADroppedSystemNoteWhenThePageStartsAtThePromptDeclines() = replaceMessageThroughMenu(editing = true, older = nudged, scaffold = "dropped", declined = true)
+
+    @Test fun editingAfterADroppedSystemNoteShownBeforeThePromptDeclines() = replaceMessageThroughMenu(editing = true, older = nudged, pageShowsOlder = true, scaffold = "dropped", declined = true)
+
+    /** REVIEW-DELTA2-129 finding 8: a text-plus-image row whose text starts "[System: caption]" ends the turn before; Hermes' snapshot keeps the parts as an array. */
+    @Test fun editingAfterACaptionedSystemImageWhenThePageStartsAtThePromptStillResends() = replaceMessageThroughMenu(editing = true, older = listOf(
+        nudged[0], nudged[1],
+        json("row_id" to 33, "role" to "user", "content" to JSONArray().put(json("type" to "text", "text" to "[System: caption] The harbour at dawn."))
+            .put(json("type" to "image_url", "image_url" to json("url" to "data:image/png;base64,iVBORw0KGgo=")))),
+    ), scaffold = "hidden", resumeKeepsContent = true)
+
+    /** REVIEW-DELTA2-129 finding 11: the first prompt follows only hidden scaffolding. */
+    @Test fun editingAFirstPromptAfterOnlyHiddenScaffoldingStillResends() = replaceMessageThroughMenu(editing = true, older = listOf(nudged[2].copy().put("row_id", 30)),
+        pageShowsOlder = true, scaffold = "hidden")
+
+    /** A typed model switch (tui_gateway/server.py:1151, :1184: a user row, display_kind model_switch) stays on both lists. */
+    @Test fun editingAfterAModelSwitchNoteWhenThePageStartsAtThePromptStillResends() = replaceMessageThroughMenu(editing = true, older = listOf(
+        nudged[0], nudged[1],
+        json("row_id" to 33, "role" to "user", "display_kind" to "model_switch", "content" to "[System: The active model for this chat has changed to synthetic-model. " +
+            "From this point forward, use this runtime metadata when answering questions about what model/provider is active.]"),
+    ), scaffold = "hidden")
+
+    /**
+     * fixrev-menu part 5 (UX-REVIEW-FINAL-129 P1-3): Replace closes the sheet at once. While Hermes rewinds, the prompt stays with the words that go,
+     * the old reply is gone and the Working line stands in its place; the composer is never used. The words go once, from the saved carrier.
+     */
+    @Test fun editingRewindsInPlaceWithTheSheetClosed() = replaceMessageThroughMenu(editing = true, holdRewind = true)
+
+    @Test fun tryingAgainRewindsInPlaceWithTheSheetClosed() = replaceMessageThroughMenu(editing = false, holdRewind = true)
+
+    /** REVIEW-DELTA4-129 MUST 1: the chat reloads before Hermes' confirmation reaches it (a lost refresh). The rewind Hermes made still gets its send. */
+    @Test fun editingWhoseAnswerIsLostStillSends() = replaceMessageThroughMenu(editing = true, holdRewind = true, loseAnswer = true)
+
+    /** REVIEW-DELTA4-129 MUST 1: a notification opens chat B with its own draft before Hermes confirms A's rewind. A's words still go, once, to A. */
+    @Test fun aConfirmedEditStillSendsAfterTheOwnerOpensAnotherChat() = replaceMessageThroughMenu(editing = true, holdRewind = true, openOther = true)
+
+    /** REVIEW-DELTA4-129 MUST 1: the app dies after Hermes rewound but before its answer arrived. The words come back in A as a Not sent message. */
+    @Test fun aRestartAfterHermesRewindsKeepsTheEditAsNotSent() = replaceMessageThroughMenu(editing = true, holdRewind = true, restartAt = "answer")
+
+    /** A restart right after the carrier was saved, before the rewind: nothing changed on Hermes, so Edit's words are back in the composer. */
+    @Test fun aRestartBeforeTheRewindGivesTheEditBack() = replaceMessageThroughMenu(editing = true, restartAt = "prepared")
+
+    /** The same for Try again: its reply stays as it was and nothing waits to go. */
+    @Test fun aRestartBeforeTheRewindLeavesTryAgainAsItWas() = replaceMessageThroughMenu(editing = false, restartAt = "prepared")
+
+    /** A restart after the words reached the chat's box, before they went: the reopened chat sends them, once. */
+    @Test fun aRestartAfterTheWordsAreQueuedSendsThemOnce() = replaceMessageThroughMenu(editing = true, restartAt = "queued")
+
+    /** Root, P1-3 (c): a Try again refused before anything changed leaves the composer empty and the old reply in place. */
+    @Test fun tryingAgainDeclinedLeavesTheComposerEmpty() = replaceMessageThroughMenu(editing = false, older = listOf(
+        json("row_id" to 31, "role" to "user", "content" to "Plan a quiet Friday.", "archived" to true),
+        json("row_id" to 32, "role" to "assistant", "content" to "Walk by the river.", "archived" to true),
+    ), declined = true)
+
+    /** fixrev-menu part 5's own seam (none before it): the replacement waits at [step] until the test cuts the process there; [each] sees every step. */
+    private fun stopReplacementAt(vm: BeaconViewModel, step: String, each: (String) -> Unit = {}): kotlinx.coroutines.CompletableDeferred<Unit> {
+        val reached = kotlinx.coroutines.CompletableDeferred<Unit>()
+        val gate: suspend (String) -> Unit = { at -> each(at); if (at == step) { reached.complete(Unit); kotlinx.coroutines.awaitCancellation() } }
+        BeaconViewModel::class.java.getDeclaredField("replaceStepForTest").apply { isAccessible = true }.set(vm, gate)
+        return reached
+    }
+
+    /** A restart: the view model's work stops where it is (an answer it waits for never arrives), and a fresh one opens [chat] from what is saved. */
+    private fun restarted(old: BeaconViewModel, fixture: NativeExperienceFixture, chat: String, block: (BeaconViewModel) -> Unit) {
+        compose.runOnUiThread { old.viewModelScope.cancel() }
+        val store = ViewModelStore()
+        try {
+            lateinit var next: BeaconViewModel
+            compose.runOnUiThread { next = ViewModelProvider(store, viewModelFactory { initializer { BeaconViewModel(app, SavedStateHandle()) } })[BeaconViewModel::class.java] }
+            compose.runOnIdle {
+                field(next, "originGeneration", 100)
+                field(next, "client", fixture.client)
+                flow<AppState>(next, "_ui").value = AppState(origin = fixture.scope.origin, owner = fixture.scope.owner, profile = fixture.scope.profile,
+                    authenticated = true, connected = true, restoringSession = false)
+                next.selectSession(chat)
+            }
+            compose.waitUntil(20_000) { next.chat.value.sessionId == chat && next.chat.value.projectionReady }
+            block(next)
+        } finally { compose.runOnUiThread { store.clear() } }
+    }
+
+    private fun replaceMessageThroughMenu(editing: Boolean, older: List<JSONObject> = emptyList(), declined: Boolean = false, pageShowsOlder: Boolean = false, scaffold: String = "",
+                                          resumeKeepsContent: Boolean = false, holdRewind: Boolean = false, loseAnswer: Boolean = false, openOther: Boolean = false,
+                                          restartAt: String = "") = withFixture(canonical = true) { vm, fixture ->
+        val prompt = "Plan a quiet Saturday."
+        val edited = "Plan a quiet Sunday."
+        val words = if (editing) edited else prompt
+        // The in-place look is checked on its own cases; the REVIEW-DELTA4-129 MUST 1 cases go straight to what they prove.
+        val inPlaceCase = holdRewind && !openOther && !loseAnswer && restartAt.isEmpty()
+        val typed = editing && inPlaceCase
+        val scope = fixture.scope.session("chat-a")
+        val rows = listOf(
+            json("row_id" to 41, "role" to "user", "content" to prompt),
+            json("row_id" to 42, "role" to "assistant", "content" to "Visit the market in the morning."),
+        )
+        // Hermes holds the older rows; the page Beacon shows is the newest window, which here starts at the prompt.
+        fixture.sessions.getValue("chat-a").put("messages", JSONArray(older + rows))
+        fixture.nativeTurnStatus = "idle"
+        fixture.messageMenuRevision = 14
+        fixture.scaffoldPage = scaffold
+        fixture.resumeKeepsContent = resumeKeepsContent
+        fixture.persistCanonicalUserRows = restartAt == "queued"
+        // The page Beacon holds shows the older rows the way the stock page projects them (an untyped "[System:" string row).
+        val shown = older.mapNotNull { row ->
+            if (row.string("display_kind").isNotBlank() || !row.string("content").startsWith("[System:")) row
+            else when (scaffold) { "dropped" -> null; "hidden" -> row.copy().put("display_kind", "hidden"); else -> row }
+        }
+        val page = if (pageShowsOlder) shown + rows else rows
+        compose.runOnIdle {
+            val snapshot = fixture.snapshot("chat-a").apply { remove("runtime_session_id"); put("messages", JSONArray(page)); if (older.isNotEmpty() && !pageShowsOlder) put("history_truncated", true) }
+            flow<ChatState>(vm, "_chat").value = vm.chat.value.copy(raw = snapshot,
+                messages = page.mapIndexed { index, row -> Message.from(row, index, "chat-a") })
+        }
+        fun submits() = fixture.requests.filter { it.string("method") == "prompt.submit" }.map { it.getJSONObject("params") }
+        fun carrier() = runBlocking { app.cache.read(scope, "pending") }?.let { PendingSend.decode(scope, it) }?.takeIf { it.replacement != null }
+        val id = if (editing) "41" else "42"
+        val label = if (editing) "Edit message" else "Try again"
+        compose.onNodeWithTag("message-bubble:$id").performScrollTo().performTouchInput { longClick() }
+        await { compose.onAllNodesWithText(label).fetchSemanticsNodes().isNotEmpty() }
+        compose.onNodeWithText(label).performScrollTo().performClick()
+        compose.onNodeWithText("This will replace the reply.").assertIsDisplayed()
+        if (editing) compose.onNodeWithTag("message-replacement-text").performTextReplacement(edited)
+        assertTrue(fixture.requests.none { it.string("method") in setOf("session.mutate", "prompt.submit") })
+        // Nothing reloaded the page meanwhile: a page that starts at the prompt still does, so its own rows cannot name the turn before.
+        assertEquals(page.first().getLong("row_id"), vm.chat.value.raw.rows("messages").first().getLong("row_id"))
+        fixture.holdMutationAcknowledgement = holdRewind
+        val cut = if (restartAt in setOf("prepared", "queued")) stopReplacementAt(vm, restartAt) { step ->
+            // The chat looks busy once Hermes has rewound, so nothing drains the words before the cut.
+            if (step == "rewound" && restartAt == "queued") fixture.nativeTurnStatus = "running"
+        } else null
+        compose.onNodeWithTag("message-replacement-confirm").performClick()
+        if (cut != null) {
+            runBlocking { kotlinx.coroutines.withTimeout(15_000) { cut.await() } }
+            val queued = if (restartAt == "queued") runBlocking { app.cache.read(scope, "draft") }?.let(Draft::decode)?.queued?.single { it.text == words } else null
+            if (restartAt == "queued") assertNotNull("the words wait in A's box", queued)
+            fixture.nativeTurnStatus = "idle"
+            restarted(vm, fixture, "chat-a") { next ->
+                when {
+                    restartAt == "queued" -> {
+                        // The reopened chat sends the words it holds, once, under their own submission.
+                        compose.waitUntil(30_000) { submits().isNotEmpty() && fixture.userRowsIn("chat-a", words).isNotEmpty() }
+                        Thread.sleep(1_500)
+                        assertEquals(listOf(words), submits().map { it.string("text") })
+                        assertEquals(queued!!.submissionId, submits().single().string("submission_id"))
+                        assertEquals(1, fixture.userRowsIn("chat-a", words).size)
+                    }
+                    else -> {
+                        // Nothing reached Hermes: the carrier goes, Edit's words are back in the composer, a Try again leaves its reply.
+                        compose.waitUntil(20_000) { carrier() == null && (!editing || next.composer.value.text == edited) }
+                        assertTrue(fixture.requests.none { it.string("method") in setOf("session.mutate", "prompt.submit") })
+                        assertEquals(if (editing) edited else "", next.composer.value.text)
+                        assertTrue("nothing waits to go", next.chat.value.queued.none { it.text == words })
+                        assertEquals("Hermes' history is untouched", rows.size, fixture.sessions.getValue("chat-a").rows("messages").count { it.opt("archived") != true })
+                    }
+                }
+            }
+            return@withFixture
+        }
+        if (holdRewind) {
+            await { fixture.requests.any { it.string("method") == "session.mutate" } }
+            if (inPlaceCase) {
+                // Hermes has the rewind and its answer is on its way: the sheet is closed, the prompt stays with the words that go, the old reply is gone
+                // and the Working line stands in its place. The composer is not used.
+                await { compose.onAllNodesWithTag("message-replacement-confirm").fetchSemanticsNodes().isEmpty() }
+                compose.onNodeWithTag("message-bubble:41").assertExists()
+                assertTrue("the prompt shows the words that go", compose.onAllNodesWithText(words, substring = true).fetchSemanticsNodes().isNotEmpty())
+                assertTrue("the old reply is gone", compose.onAllNodesWithTag("message-bubble:42").fetchSemanticsNodes().isEmpty())
+                compose.onNodeWithTag("message-activity-status").assertTextEquals("Working")
+                assertEquals("", vm.composer.value.text)
+                capture("p15-inplace-${if (editing) "edit" else "retry"}")
+                // The words are saved as A's replacement carrier; a scroll and going to the background (both save the draft) leave it as it is.
+                val saved = carrier()
+                assertEquals(words, saved?.draft?.text)
+                compose.runOnIdle { vm.anchor(0, 0, "41") }
+                Thread.sleep(500)
+                runBlocking { vm.checkpointNow() }
+                assertEquals("the carrier stays", saved, carrier())
+                assertEquals("the draft stays the composer's", "", runBlocking { app.cache.read(scope, "draft") }?.let(Draft::decode)?.text.orEmpty())
+                if (typed) {
+                    // Send waits until the words have left the box; what the owner types meanwhile stays theirs.
+                    compose.onNodeWithTag("message-input").performTextInput("A note typed meanwhile")
+                    compose.onNodeWithTag("message-send").assertIsNotEnabled()
+                }
+            }
+            if (restartAt == "answer") {
+                // Hermes rewound; the app dies before its answer arrives. Reopened, A shows the words as a Not sent message, never silence.
+                restarted(vm, fixture, "chat-a") { next ->
+                    fixture.holdMutationAcknowledgement = false
+                    compose.waitUntil(20_000) { next.chat.value.queued.any { it.text == words && it.notSent() } }
+                    assertTrue("no send without the owner's Retry", submits().isEmpty())
+                    assertNull(carrier())
+                    assertEquals("", next.composer.value.text)
+                }
+                return@withFixture
+            }
+            if (openOther) {
+                compose.runOnIdle { vm.selectSession("chat-b") }
+                compose.waitUntil(15_000) { vm.chat.value.sessionId == "chat-b" && vm.chat.value.projectionReady }
+                compose.runOnIdle { vm.composer(TextFieldValue("Chat B keeps its own draft")) }
+            }
+            // The chat reloads before Hermes' answer arrives (what a lost refresh or a reconnect does): the answer no longer counts for the screen.
+            if (loseAnswer) BeaconViewModel::class.java.getDeclaredField("sessionGeneration").apply { isAccessible = true }.let { it.setInt(vm, it.getInt(vm) + 1) }
+            fixture.holdMutationAcknowledgement = false
+            fixture.releaseHeldOnly()
+            if (openOther) {
+                // A's words go to A, once, from the closed chat; B and its draft are untouched.
+                compose.waitUntil(30_000) { submits().isNotEmpty() }
+                Thread.sleep(1_500)
+                assertEquals(listOf("chat-a"), submits().map { it.string("session_id") })
+                assertEquals(listOf(words), submits().map { it.string("text") })
+                assertEquals("chat-b", vm.chat.value.sessionId)
+                assertEquals("Chat B keeps its own draft", vm.composer.value.text)
+                return@withFixture
+            }
+            // Until the words go, the old reply never comes back.
+            val until = System.currentTimeMillis() + 15_000
+            while (inPlaceCase && submits().isEmpty() && System.currentTimeMillis() < until) {
+                assertTrue("the old reply stays gone", compose.onAllNodesWithTag("message-bubble:42").fetchSemanticsNodes().isEmpty())
+                Thread.sleep(50)
+            }
+            if (typed) await { vm.composer.value.text == "A note typed meanwhile" }
+        }
+        if (declined) {
+            val notice = "Can't replace this one. Use Edit and branch."
+            await { vm.ui.value.error == notice }
+            assertTrue(fixture.requests.none { it.string("method") in setOf("session.mutate", "prompt.submit") })
+            assertEquals("Hermes' history is untouched", older.size + rows.size, fixture.sessions.getValue("chat-a").getJSONArray("messages").length())
+            // Root, P1-3 (c): Edit's typed words go back to the composer; Try again leaves it empty and the old reply where it was.
+            // The carrier clears as the words are handed back in the same step: wait for the hand-back, not just the receipt,
+            // or class-order load can read the composer in the gap between them (rootrev-129 flake).
+            await { carrier() == null && vm.composer.value.text == (if (editing) edited else "") }
+            assertEquals("the owner's words", if (editing) edited else "", vm.composer.value.text)
+            if (!editing) compose.onNodeWithTag("message-bubble:42").assertExists()
+            capture("b2-replace-declined")
+            return@withFixture
+        }
+        await { fixture.requests.any { it.string("method") == "prompt.submit" } }
+        val operations = fixture.requests.filter { it.string("method") in setOf("session.mutate", "prompt.submit") }
+        assertEquals(listOf("session.mutate", "prompt.submit"), operations.map { it.string("method") })
+        val rewind = operations.first().getJSONObject("params")
+        assertEquals(14, rewind.getInt("expected_revision"))
+        assertEquals(41, rewind.getJSONObject("payload").getInt("target_message_id"))
+        val submission = operations.last().getJSONObject("params")
+        assertEquals("chat-a", submission.string("session_id"))
+        assertEquals(words, submission.string("text"))
+        assertTrue(submission.string("submission_id").isNotBlank())
+        assertEquals("chat-a", vm.chat.value.sessionId)
+        if (loseAnswer) {
+            // The rewind's own refresh never came: the chat reads Hermes again, so the old turn does not come back above the new prompt.
+            Thread.sleep(1_500)
+            assertTrue("the old prompt stays gone", compose.onAllNodesWithTag("message-bubble:41").fetchSemanticsNodes().isEmpty())
+            assertTrue("the old reply stays gone", compose.onAllNodesWithTag("message-bubble:42").fetchSemanticsNodes().isEmpty())
+        }
+        if (older.isNotEmpty()) assertEquals("the turn before stays", older.first().getLong("row_id"), fixture.sessions.getValue("chat-a").rows("messages").first().getLong("row_id"))
     }
 
     @Test fun systemSteeringNoteStaysInRawHistoryButIsNotRendered() = withFixture { vm, _ ->
@@ -1326,12 +1928,83 @@ class NativeExperienceUiTest {
         capture("audit-search-recovery")
     }
 
+    @Test fun attachOnAnOfflineFirstChatWithNoSavedConversationShowsTheReason() {
+        withFixture { vm, fixture ->
+            saveColdReconnectSignIn(vm)
+            fixture.refuseConnection = true
+            val reopened = compose.runOnIdle {
+                field(vm, "client", null)
+                field(vm, "sourceScope", null)
+                flow<ChatState>(vm, "_chat").value = ChatState()
+                vm.connect(fixture.scope.origin)
+            }
+            runBlocking { kotlinx.coroutines.withTimeout(15_000) { reopened.join() } }
+            assertTrue(vm.canComposeInitialChat())
+            assertNull(vm.client)
+            assertNull(vm.authenticatedScope())
+            compose.onNodeWithTag("composer-attach").assertIsEnabled().performClick()
+            val line = "The chat changed. Attach it again."
+            await {
+                compose.onAllNodes(hasText(shown(line)) and hasAnyAncestor(hasTestTag("native-feedback")),
+                    useUnmergedTree = true).fetchSemanticsNodes().isNotEmpty()
+            }
+            compose.onAllNodesWithTag("attach-menu").assertCountEquals(0)
+        }
+    }
+
+    @Test fun aKeptPickerResultAcceptsRenewalButRejectsAReplacementSignIn() {
+        val picker = PickerRegistry(app)
+        withFixture(picker) { vm, fixture ->
+            saveColdReconnectSignIn(vm)
+            val origin = fixture.scope.origin
+            val saved = BeaconViewModel::class.java.getDeclaredField("saved").apply { isAccessible = true }.get(vm) as SavedStateHandle
+            val reopened = compose.runOnIdle {
+                fixture.refuseConnection = true
+                saved["session:${fixture.scope.key}"] = "chat-a"
+                field(vm, "client", null)
+                vm.connect(origin)
+            }
+            runBlocking { kotlinx.coroutines.withTimeout(15_000) { reopened.join() } }
+            assertEquals(fixture.scope.session("chat-a"), vm.authenticatedScope())
+            assertNull(vm.client)
+            val initial = app.auth.read(origin)
+            val file = File(File(app.cacheDir, "exports").apply { mkdirs() }, "picker-admission.txt").apply { writeText("Synthetic picker admission") }
+            val uri = androidx.core.content.FileProvider.getUriForFile(app, app.packageName + ".files", file)
+            fun openFiles() {
+                compose.onNodeWithTag("composer-attach").performClick()
+                compose.onNodeWithTag("attach-files").performClick()
+                await { compose.onAllNodesWithTag("attach-menu").fetchSemanticsNodes().isEmpty() }
+            }
+            try {
+                openFiles()
+                val epoch = app.auth.authorityEpoch.readVersion()
+                assertTrue(app.auth.replaceCookies(initial, listOf("hermes_session_at=synthetic-renewal; Path=/; Secure"), epoch))
+                assertSame(initial.signInAdmission, app.auth.read(origin).signInAdmission)
+                val reloaded = dev.hermes.android.data.AuthStore(app, app.cipher)
+                assertEquals(initial.signInAdmission?.id, reloaded.read(origin).signInAdmission?.id)
+                compose.runOnIdle { picker.deliver(listOf(uri)) }
+                await { vm.attachments.value.singleOrNull()?.string("name") == file.name }
+                compose.runOnIdle { vm.removeAttachment(0) }
+
+                openFiles()
+                runBlocking { app.auth.persist(app.auth.read(origin)) }
+                assertNotSame(initial.signInAdmission, app.auth.read(origin).signInAdmission)
+                assertNotEquals(initial.signInAdmission?.id, dev.hermes.android.data.AuthStore(app, app.cipher).read(origin).signInAdmission?.id)
+                compose.runOnIdle { picker.deliver(listOf(uri)) }
+                await { vm.attachments.value.isNotEmpty() || noticeLog.any { "The chat changed. Attach it again." in it } }
+                assertTrue("the replacement sign-in must not take the file", vm.attachments.value.isEmpty())
+                assertTrue(noticeLog.any { "The chat changed. Attach it again." in it })
+            } finally { file.delete() }
+        }
+    }
+
     @Test fun multiFilePickerStagesEachFileAndRejectsAChangedConversation() {
         val picker = PickerRegistry(app)
         withFixture(picker) { vm, fixture ->
             val directory = File(app.cacheDir, "exports").apply { mkdirs() }
             val one = File(directory, "picker-first.txt").apply { writeText("First selected file") }
             val two = File(directory, "picker-second.txt").apply { writeText("Second selected file") }
+            val staged = mutableListOf<JSONObject>()
             fun uri(file: File) = androidx.core.content.FileProvider.getUriForFile(app, app.packageName + ".files", file)
             // Attach opens a Photos/Files menu; only the chosen entry launches the system picker.
             fun openPicker(entry: String) {
@@ -1362,10 +2035,13 @@ class NativeExperienceUiTest {
                 compose.runOnUiThread { picker.deliver(listOf(uri(one), uri(two), uri(one))) }
                 await { vm.attachments.value.size == 2 && vm.attachmentPreparation.value.isEmpty() }
                 assertEquals(setOf(one.name, two.name), vm.attachments.value.map { it.string("name") }.toSet())
-                assertEquals(setOf("First selected file", "Second selected file"), vm.attachments.value.map { String(android.util.Base64.decode(it.string("staged_base64"), android.util.Base64.DEFAULT)) }.toSet())
+                staged += vm.attachments.value
+                val chat = fixture.scope.session("chat-a")
+                assertTrue(staged.none { it.has("staged_base64") })
+                assertEquals(setOf("First selected file", "Second selected file"), staged.map { requireNotNull(ChatAttachmentStore.file(it, chat)).readText() }.toSet())
                 compose.onNodeWithTag("composer-attachments").assertIsDisplayed()
                 capture("multiple-attachment-chips")
-                compose.onNodeWithContentDescription("Remove ${one.name}").performScrollTo().performClick()
+                compose.onNodeWithContentDescription(shown("Remove") + " " + one.name).performScrollTo().performClick()
                 await { vm.attachments.value.size == 1 }
                 assertEquals(two.name, vm.attachments.value.single().string("name"))
                 openFiles()
@@ -1374,7 +2050,26 @@ class NativeExperienceUiTest {
                 openFiles()
                 compose.runOnUiThread { picker.deliver(listOf(uri(one), Uri.parse("content://missing-fixture/not-found"))) }
                 await { vm.attachments.value.size == 2 && vm.attachmentPreparation.value.any { it.string("status") == "error" } }
-                assertTrue(vm.attachmentPreparation.value.single().string("error").isNotBlank())
+                staged += vm.attachments.value
+                // UX-REVIEW2-129 P2-6: a file the phone can't open says so, not "Can't reach Hermes" or "Hermes couldn't do that".
+                // The failed file's chip sits after the ready ones in a row that scrolls sideways: bring it into view for the shot.
+                val unreadable = vm.attachmentPreparation.value.single()
+                val readError = "Can't open this file on this phone."
+                compose.onNodeWithText("${unreadable.string("name")} · ${shown(readError)}").performScrollTo().assertIsDisplayed()
+                capture("unreadable-file-row")
+                assertEquals(readError, unreadable.string("error"))
+                assertEquals("An unnamed unreadable file uses the localized fallback", dev.hermes.android.push.serviceText(app, "Attachment"), unreadable.string("name"))
+                compose.runOnIdle { vm.dismissAttachmentPreparation(unreadable.string("id")) }
+                openFiles()
+                val namedUnreadable = File(directory, "missing-${java.util.UUID.randomUUID()}/Attachment")
+                compose.runOnUiThread { picker.deliver(listOf(uri(namedUnreadable))) }
+                await { vm.attachmentPreparation.value.singleOrNull()?.string("status") == "error" }
+                val supplied = vm.attachmentPreparation.value.single()
+                assertEquals("A provider's actual filename is kept", "Attachment", supplied.string("name"))
+                compose.onNodeWithText("Attachment · ${shown(readError)}").performScrollTo().assertIsDisplayed()
+                InstrumentationRegistry.getInstrumentation().sendStatus(2, android.os.Bundle().apply {
+                    putString("picker_unreadable_names", "fallback=${unreadable.string("name")} supplied=${supplied.string("name")}")
+                })
                 compose.runOnIdle { vm.dismissAttachmentPreparation(vm.attachmentPreparation.value.single().string("id")) }
                 openFiles()
                 compose.runOnIdle { vm.selectSession("chat-b") }
@@ -1385,7 +2080,390 @@ class NativeExperienceUiTest {
                 assertTrue(vm.attachmentPreparation.value.isEmpty())
                 assertFalse(fixture.requests.any { it.string("method") == "prompt.submit" })
                 receipts += "Attach opens Photos/Files; Photos requests image/* and Files */*. System multi-document result preserves each file, deduplicates selection, supports removal/cancel/failure and rejects stale conversation results. No prompt sent."
-            } finally { one.delete(); two.delete() }
+            } finally { ChatAttachmentStore.deleteAll(staged); one.delete(); two.delete() }
+        }
+    }
+
+    // UX-REVIEW2-129 P0-1: a picked file still being read when the chat changes says so; it never just vanishes. The read is held in a pipe, not timed.
+    @Test fun aFileStillReadingWhenTheChatChangesSaysSo() {
+        val picker = PickerRegistry(app)
+        withFixture(picker) { vm, _ ->
+            val held = File(File(app.cacheDir, "exports").apply { mkdirs() }, "picker-held.txt").apply { delete() }
+            android.system.Os.mkfifo(held.path, "600".toInt(8))
+            val readerOpen = java.util.concurrent.CountDownLatch(1); val release = java.util.concurrent.CountDownLatch(1)
+            // The pipe opens for writing only once Beacon has opened it for reading, so the latch says the read is under way.
+            val writer = kotlin.concurrent.thread { runCatching { held.outputStream().use { out -> readerOpen.countDown(); release.await(); out.write("late".toByteArray()) } } }
+            try {
+                compose.onNodeWithTag("composer-attach").performClick()
+                compose.onNodeWithTag("attach-files").performClick()
+                await { compose.onAllNodesWithTag("attach-menu").fetchSemanticsNodes().isEmpty() }
+                compose.runOnUiThread { picker.deliver(listOf(androidx.core.content.FileProvider.getUriForFile(app, app.packageName + ".files", held))) }
+                await { readerOpen.count == 0L }
+                compose.runOnIdle { vm.selectSession("chat-b") }
+                await { vm.chat.value.sessionId == "chat-b" }
+                release.countDown()
+                val spoke = runCatching { await { vm.ui.value.notice == "The chat changed. Attach it again." } }.isSuccess
+                capture("chat-changed-while-reading")
+                assertTrue("a file still reading when the chat changed said so", spoke)
+                assertTrue(vm.attachments.value.isEmpty())
+                assertTrue(vm.attachmentPreparation.value.isEmpty())
+            } finally {
+                release.countDown()
+                // A writer still waiting for a reader is let go by a reader that opens without waiting.
+                if (writer.isAlive) runCatching { android.system.Os.close(android.system.Os.open(held.path, android.system.OsConstants.O_RDONLY or android.system.OsConstants.O_NONBLOCK, 0)) }
+                writer.join(10_000); held.delete()
+            }
+        }
+    }
+
+    // A large file read across a same-chat reconnect keeps its chip. If setup is still restoring its first chat, a file remains tied
+    // to the chat that picked it and a restore past the deadline ends the read.
+    @Test fun aLargeFileReadAcrossTheOfflineReopenKeepsItsChipOrSaysTheChatChanged() {
+        val picker = PickerRegistry(app)
+        withFixture(picker) { vm, fixture ->
+            await { vm.ui.value.connected && vm.client != null }
+            saveColdReconnectSignIn(vm)
+            val origin = vm.ui.value.origin
+            val ui = flow<AppState>(vm, "_ui")
+            val chat = requireNotNull(vm.authenticatedScope())
+            val owner = chat.copy(session = "")
+            val saved = BeaconViewModel::class.java.getDeclaredField("saved").apply { isAccessible = true }.get(vm) as androidx.lifecycle.SavedStateHandle
+            val generation = BeaconViewModel::class.java.getDeclaredField("originGeneration").apply { isAccessible = true }
+            val line = "The chat changed. Attach it again."
+            val name = "picker-reopen.txt"
+            val extras = listOf("picker-reopen-2.txt", "picker-reopen-3.txt")
+            val size = (dev.hermes.android.data.textFrameFileBytes(name, "text/plain") + 65_536).toInt()
+            @Suppress("UNCHECKED_CAST") val uploads = BeaconViewModel::class.java.getDeclaredField("uploadJobs").apply { isAccessible = true }.get(vm) as Map<String, *>
+            fun chips() = vm.attachments.value.count { it.string("name") == name || it.string("name") in extras }
+            fun fullRead() = app.cacheDir.listFiles { f -> f.name.startsWith("upload") && f.name.endsWith(".data") }.orEmpty().any { it.length() == size.toLong() }
+            val cacheLock = app.cache.javaClass.getDeclaredField("lock").apply { isAccessible = true }.get(app.cache) as kotlinx.coroutines.sync.Mutex
+            fun uri(file: File) = androidx.core.content.FileProvider.getUriForFile(app, app.packageName + ".files", file)
+            fun pick(files: List<File>) {
+                compose.onNodeWithTag("composer-attach").performClick()
+                compose.onNodeWithTag("attach-files").performClick()
+                await { compose.onAllNodesWithTag("attach-menu").fetchSemanticsNodes().isEmpty() }
+                compose.runOnUiThread { picker.deliver(files.map(::uri)) }
+            }
+            val problems = mutableListOf<String>()
+            // holdRestore: the restore from the phone waits for the cache, taken from the reset that opens the reopen's gap. "read": let go once the whole
+            // file is read (Root msg_75cf557c72ef c); "never": only after the case ends, a reopen that doesn't settle within the bound.
+            // Root msg_22c3d6485bbc: the line on screen in the feedback bar over the restore logo, not only in the model.
+            fun lineOnLogo() = compose.onAllNodesWithTag("session-restore-logo").fetchSemanticsNodes().isNotEmpty() &&
+                compose.onAllNodes(hasText(shown(line)) and hasAnyAncestor(hasTestTag("native-feedback")), useUnmergedTree = true).fetchSemanticsNodes().isNotEmpty()
+            val selection = BeaconViewModel::class.java.getDeclaredField("selectionJob").apply { isAccessible = true }
+            fun selectionJob() = selection.get(vm) as kotlinx.coroutines.Job?
+            // spanReselect: the file is let go only once the bootstrap's reselect of the chat (a new selection job) has finished.
+            fun acrossTheReopen(case: String, reopensIn: String, outcome: () -> Boolean, timeoutMs: Long = 15_000, holdRestore: String = "", withExtras: Boolean = false, maxMs: Long = Long.MAX_VALUE, shot: String = "", spanReselect: Boolean = false, deliberate: Boolean = false, beforeReopen: () -> Unit = {}) {
+                // An app opened offline: Hermes out of reach, no client, the chat's saved owner known.
+                val admission = app.auth.read(origin).signInAdmission
+                compose.runOnIdle {
+                    fixture.refuseConnection = true
+                    field(vm, "cachedOwnerAdmission", admission)
+                    field(vm, "client", null); field(vm, "cachedOwnerScope", owner); ui.value = ui.value.copy(connected = false, notice = "", error = "")
+                }
+                if (holdRestore.isEmpty() && reopensIn == chat.session && !deliberate) seedFailedColdPickerConnect(vm, origin)
+                val dir = File(app.cacheDir, "exports").apply { mkdirs() }
+                val held = File(dir, name).apply { delete() }
+                android.system.Os.mkfifo(held.path, "600".toInt(8))
+                val more = if (withExtras) extras.map { File(dir, it).apply { writeText("Synthetic file picked with the held one") } } else emptyList()
+                val readerOpen = java.util.concurrent.CountDownLatch(1); val release = java.util.concurrent.CountDownLatch(1)
+                val writer = kotlin.concurrent.thread { runCatching { held.outputStream().use { out -> readerOpen.countDown(); release.await(); out.write(ByteArray(size) { 'a'.code.toByte() }) } } }
+                val restoreHeld = kotlinx.coroutines.CompletableDeferred<Unit>(); val releaseRestore = kotlinx.coroutines.CompletableDeferred<Unit>()
+                val busy = if (holdRestore.isEmpty()) null else kotlinx.coroutines.CoroutineScope(kotlinx.coroutines.Dispatchers.Unconfined).launch {
+                    vm.ui.first { it.restoringSession && !it.authenticated }
+                    if (holdRestore == "named") { vm.chat.first { it.sessionId.isEmpty() }; vm.chat.first { it.sessionId == reopensIn } }
+                    cacheLock.lock()
+                    try { restoreHeld.complete(Unit); releaseRestore.await() } finally { cacheLock.unlock() }
+                }
+                try {
+                    pick(listOf(held))
+                    await { readerOpen.count == 0L }
+                    // Files picked one by one while the held one reads wait their turn behind it (one pick's files start one after another).
+                    if (withExtras) { more.forEach { pick(listOf(it)); await { uploads.size == 1 + more.indexOf(it) + 1 } } }
+                    // Back from the picker: the app reopens its saved chat while the file is still being read.
+                    val before = generation.getInt(vm)
+                    val selectedBefore = selectionJob()
+                    compose.runOnIdle {
+                        saved["session:${owner.key}"] = reopensIn
+                        beforeReopen()
+                        if (holdRestore.isNotEmpty() || reopensIn != chat.session) {
+                            // Model a first restore without a settled chat on screen, including the attachment's original scope.
+                            flow<ChatState>(vm, "_chat").value = ChatState()
+                            ui.value = ui.value.copy(restoringSession = true, launchRestore = true)
+                            vm.connect(origin)
+                        } else if (deliberate) vm.connect(origin) else {
+                            vm.foreground(false)
+                            vm.foreground(true)
+                        }
+                    }
+                    val reopened = android.os.SystemClock.elapsedRealtime()
+                    if (holdRestore.isNotEmpty()) {
+                        compose.waitUntil(15_000) { restoreHeld.isCompleted }
+                        release.countDown()
+                        // The whole file is read inside the gap: the upload has either ended or holds the full copy.
+                        compose.waitUntil(15_000) { uploads.isEmpty() || fullRead() }
+                        val gap = if (holdRestore == "named") vm.authenticatedScope() == chat.copy(session = reopensIn) else !vm.ui.value.authenticated
+                        if (!vm.ui.value.restoringSession || !gap) problems += "$case: the restore was not held across the read"
+                        if (holdRestore == "read") releaseRestore.complete(Unit)
+                    }
+                    if (holdRestore != "never" && holdRestore != "named") compose.waitUntil(15_000) { generation.getInt(vm) != before && !vm.ui.value.loading && !vm.ui.value.restoringSession }
+                    if (spanReselect) compose.waitUntil(15_000) { vm.client != null && selectionJob().let { it != null && it !== selectedBefore && it.isCompleted } }
+                    release.countDown()
+                    val met = runCatching { compose.waitUntil(timeoutMs) { outcome() } }.isSuccess
+                    val took = android.os.SystemClock.elapsedRealtime() - reopened
+                    if (shot.isNotEmpty()) capture(shot)
+                    if (!met) problems += "$case: chips=${chips()} notice='${vm.ui.value.notice}' lineOnLogo=${lineOnLogo()} chat=${vm.authenticatedScope()?.session} signedIn=${vm.ui.value.authenticated} client=${vm.client != null} preparing=${vm.attachmentPreparation.value.size} uploads=${uploads.size} took=$took"
+                    else if (took > maxMs) problems += "$case: ended $took ms after the reopen began, past the $maxMs ms allowance"
+                    else if (maxMs != Long.MAX_VALUE) {
+                        val duration = "$case: ended $took ms after the reopen began ($maxMs ms allowance)"
+                        receipts += duration
+                        InstrumentationRegistry.getInstrumentation().sendStatus(2, android.os.Bundle().apply { putString("fix14b_reopen_duration", duration) })
+                    }
+                } finally {
+                    releaseRestore.complete(Unit); busy?.cancel()
+                    runCatching { compose.waitUntil(30_000) { !vm.ui.value.loading && !vm.ui.value.restoringSession } }
+                    release.countDown()
+                    if (writer.isAlive) runCatching { android.system.Os.close(android.system.Os.open(held.path, android.system.OsConstants.O_RDONLY or android.system.OsConstants.O_NONBLOCK, 0)) }
+                    writer.join(10_000); held.delete(); more.forEach { it.delete() }
+                    await { uploads.isEmpty() }
+                    compose.runOnIdle {
+                        while (true) { val i = vm.attachments.value.indexOfFirst { it.string("name") == name || it.string("name") in extras }; if (i < 0) break; vm.removeAttachment(i) }
+                    }
+                }
+            }
+            try {
+                val keptChip = { chips() == 1 && vm.attachments.value.single { it.string("name") == name }.optBoolean("staged_file") && vm.ui.value.notice != line }
+                acrossTheReopen("same-chat", chat.session, keptChip)
+                // REVIEW-DELTA13 item 7: Hermes is back by the reopen; the bootstrap reselects the same chat with its new client, and the file keeps its chip.
+                acrossTheReopen("reconnects", chat.session, { keptChip() && vm.client != null }, spanReselect = true) { fixture.refuseConnection = false }
+                acrossTheReopen("restore-held", chat.session, keptChip, holdRestore = "read")
+                acrossTheReopen("other-chat", "chat-b", { vm.ui.value.notice == line && chips() == 0 })
+                // Root msg_2d68488dc12c: a reopen that doesn't settle; three files picked together all say so by about 20 s after it began (one deadline per reopen).
+                acrossTheReopen("never-settles", chat.session, { uploads.isEmpty() && vm.ui.value.notice == line && chips() == 0 && lineOnLogo() }, timeoutMs = 80_000, holdRestore = "never", withExtras = true, maxMs = 30_000, shot = "attachment-line-over-restore-logo")
+                // Root msg_733f4026d2c0: the restore has named this chat but is still running at the deadline: the file says so, no chip.
+                acrossTheReopen("named-past-deadline", chat.session, { uploads.isEmpty() && vm.ui.value.notice == line && chips() == 0 && lineOnLogo() }, timeoutMs = 40_000, holdRestore = "named")
+                acrossTheReopen("replacement-sign-in", chat.session, { uploads.isEmpty() && vm.ui.value.notice == line && chips() == 0 },
+                    deliberate = true) { runBlocking { app.auth.persist(app.auth.read(origin)) } }
+                // The replacement cleared the old screen. Open the current account before picking again.
+                fixture.refuseConnection = false
+                compose.runOnIdle { vm.connect(origin) }
+                await { vm.ui.value.connected && vm.authenticatedScope() == chat }
+                // The reopen fails: no saved sign-in, so it stays signed out; the file says so.
+                acrossTheReopen("reopen-fails", chat.session, { vm.ui.value.notice == line && chips() == 0 },
+                    timeoutMs = 40_000, deliberate = true) { runBlocking { app.auth.remove(origin) } }
+            } finally {
+                fixture.refuseConnection = false
+            }
+            assertTrue("a large file read across the offline reopen: $problems", problems.isEmpty())
+            receipts += "A large file still reading while an app opened offline really reopens its saved chat keeps its chip when the same chat comes back, also when Hermes is back and the bootstrap reselects it, and with the restore held until the whole file is read; it says the chat changed when another chat comes back, when the reopen fails, and, over the restore logo, for three files by about 20 s when the reopen doesn't settle and when the restore has named the chat but not finished."
+        }
+    }
+
+    @Test fun aFileWaitingForAnEarlySignedOutReopenFinishesPromptly() = aFileWaitsForSignedOutReopen(deliberate = false)
+
+    @Test fun deliberateSignOutWhileAFileWaitsForReopenStaysQuiet() = aFileWaitsForSignedOutReopen(deliberate = true)
+
+    private fun aFileWaitsForSignedOutReopen(deliberate: Boolean) {
+        val picker = PickerRegistry(app)
+        withFixture(picker) { vm, fixture ->
+            saveColdReconnectSignIn(vm)
+            val origin = fixture.scope.origin
+            val admission = app.auth.read(origin).signInAdmission
+            val ui = flow<AppState>(vm, "_ui")
+            val cacheLock = app.cache.javaClass.getDeclaredField("lock").apply { isAccessible = true }.get(app.cache) as kotlinx.coroutines.sync.Mutex
+            val uploadsField = BeaconViewModel::class.java.getDeclaredField("uploadJobs").apply { isAccessible = true }
+            fun upload() = (uploadsField.get(vm) as Map<*, *>).values.single() as kotlinx.coroutines.Job
+            val held = File(File(app.cacheDir, "exports").apply { mkdirs() }, "picker-waits-for-signed-out.txt").apply { delete() }
+            android.system.Os.mkfifo(held.path, "600".toInt(8))
+            val readerOpen = java.util.concurrent.CountDownLatch(1)
+            val release = java.util.concurrent.CountDownLatch(1)
+            val writer = kotlin.concurrent.thread {
+                runCatching { held.outputStream().use { out -> readerOpen.countDown(); release.await(); out.write("Synthetic pending file".toByteArray()) } }
+            }
+            var locked = false
+            try {
+                compose.runOnIdle {
+                    field(vm, "client", null)
+                    field(vm, "cachedOwnerScope", fixture.scope)
+                    field(vm, "cachedOwnerAdmission", admission)
+                    ui.value = ui.value.copy(connected = false)
+                }
+                compose.onNodeWithTag("composer-attach").performClick()
+                compose.onNodeWithTag("attach-files").performClick()
+                compose.runOnUiThread { picker.deliver(listOf(androidx.core.content.FileProvider.getUriForFile(app, app.packageName + ".files", held))) }
+                await { readerOpen.count == 0L }
+                val pending = compose.runOnIdle { upload() }
+                fixture.refuseConnection = true
+                runBlocking { if (!deliberate) app.auth.remove(origin); cacheLock.lock() }
+                locked = true
+                val reopened = compose.runOnIdle { vm.connect(origin) }
+                compose.waitForIdle()
+                assertTrue("the reopen is held in its checkpoint", reopened.isActive && vm.ui.value.restoringSession)
+                val subscribers = ui.subscriptionCount.value
+                release.countDown()
+                compose.waitUntil(10_000) { ui.subscriptionCount.value > subscribers }
+                assertTrue("the attachment is waiting on that reopen", pending.isActive)
+                val logout = if (deliberate) compose.runOnUiThread { vm.logout() } else null
+                cacheLock.unlock()
+                locked = false
+                runBlocking { kotlinx.coroutines.withTimeout(10_000) { reopened.join(); logout?.join() } }
+                assertFalse(vm.ui.value.authenticated)
+                assertTrue("the signed-out reopen finished but the attachment still waits for its deadline",
+                    runBlocking { kotlinx.coroutines.withTimeoutOrNull(4_000) { pending.join(); true } } == true)
+                assertTrue(vm.attachments.value.isEmpty())
+                assertEquals(!deliberate, noticeLog.any { "The chat changed. Attach it again." in it })
+            } finally {
+                fixture.refuseConnection = false
+                if (locked) cacheLock.unlock()
+                release.countDown()
+                if (writer.isAlive) runCatching { android.system.Os.close(android.system.Os.open(held.path, android.system.OsConstants.O_RDONLY or android.system.OsConstants.O_NONBLOCK, 0)) }
+                writer.join(10_000)
+                held.delete()
+            }
+        }
+    }
+
+    @Test fun automaticFirstChatRetryKeepsTheAttachmentNotice() = withFixture { vm, fixture ->
+        val line = "The chat changed. Attach it again."
+        val ui = flow<AppState>(vm, "_ui")
+        val retry = BeaconViewModel::class.java.getDeclaredMethod("recheckInitialChat", Scope::class.java).apply { isAccessible = true }
+        val cleared = kotlinx.coroutines.CompletableDeferred<Boolean>()
+        val watch = compose.runOnIdle {
+            field(vm, "sourceScope", null)
+            flow<ChatState>(vm, "_chat").value = ChatState()
+            field(vm, "initialChatGatewayDown", true)
+            ui.value = ui.value.copy(initialChatReady = true, newChatError = "Couldn't open the chat. Your draft is kept.", notice = line, error = "Synthetic covering error")
+            kotlinx.coroutines.CoroutineScope(kotlinx.coroutines.Dispatchers.Main.immediate).launch {
+                cleared.complete(ui.first { it.newChatError.isEmpty() }.notice != line)
+            }.also { retry.invoke(vm, fixture.scope) }
+        }
+        try {
+            await { fixture.sessions.keys.any { it.startsWith("new-") } }
+            assertFalse("the timer cleared the attachment notice when it cleared its own error",
+                runBlocking { kotlinx.coroutines.withTimeout(5_000) { cleared.await() } })
+        } finally { watch.cancel() }
+    }
+
+    // Root msg_22c3d6485bbc: an error after "The chat changed" shows first, and the line still shows once the error goes; nothing clears both.
+    @Test fun anErrorAfterTheAttachmentLineLeavesTheLineToShow() {
+        withFixture { vm, fixture ->
+            val destination = "C:/synthetic-workspace/research"
+            fixture.projects["p_research"] = json("id" to "p_research", "name" to "Research", "primary_path" to destination,
+                "folders" to org.json.JSONArray().put(json("path" to destination, "is_primary" to true)))
+            fun headerShows(project: String) = compose.onAllNodes(hasTestTag("chat-header-project") and hasText(project, substring = true),
+                useUnmergedTree = true).fetchSemanticsNodes().isNotEmpty()
+            val line = "The chat changed. Attach it again."
+            val error = "Couldn't save. Try again."
+            fun feedback(text: String) = compose.onAllNodes(hasText(shown(text)) and hasAnyAncestor(hasTestTag("native-feedback")), useUnmergedTree = true).fetchSemanticsNodes().isNotEmpty()
+            await { headerShows("Travel") }
+            compose.onNodeWithContentDescription(shown("Chat actions")).performClick()
+            compose.waitUntil(5_000) { compose.onAllNodesWithTag("conversation-project-move").fetchSemanticsNodes().isNotEmpty() }
+            compose.onNodeWithTag("conversation-project-move").performScrollTo().performClick()
+            fixture.refuseNextProjectMove.set(true)
+            try {
+                compose.onNodeWithText("Research").performClick()
+                assertTrue(fixture.projectMoveCaptured.await(5, java.util.concurrent.TimeUnit.SECONDS))
+                // A file's wait runs out while the move is on its way: its line takes the move's place.
+                compose.runOnIdle { vm.notice(line) }
+                compose.waitUntil(15_000) { feedback(line) }
+            } finally { fixture.releaseProjectMove.countDown() }
+            // Hermes refuses the move: the real error path shows its error over the line.
+            compose.waitUntil(15_000) { feedback(error) }
+            // The error goes by itself, as an unattended bar does; the line comes back.
+            val back = runCatching { compose.waitUntil(40_000) { !feedback(error) && feedback(line) } }.isSuccess
+            capture("attachment-line-after-error")
+            assertTrue("the line shows after the error: notice='${vm.ui.value.notice}' error='${vm.ui.value.error}'", back)
+            assertEquals(line, vm.ui.value.notice)
+            receipts += "An error after \"The chat changed. Attach it again.\" shows first; once it goes, the line still shows."
+        }
+    }
+
+    // Root msg_2d68488dc12c and msg_733f4026d2c0: a deliberate sign-out while a file picked offline is still being read, kept across a reopen, ends it
+    // without "The chat changed", as for a file picked online.
+    @Test fun aDeliberateSignOutWithAnOfflineFileBeingPreparedSaysNothing() {
+        val picker = PickerRegistry(app)
+        withFixture(picker) { vm, fixture ->
+            await { vm.ui.value.connected && vm.client != null }
+            saveColdReconnectSignIn(vm)
+            val ui = flow<AppState>(vm, "_ui")
+            val chat = requireNotNull(vm.authenticatedScope())
+            val admission = app.auth.read(chat.origin).signInAdmission
+            val line = "The chat changed. Attach it again."
+            val name = "picker-signout.txt"
+            @Suppress("UNCHECKED_CAST") val uploads = BeaconViewModel::class.java.getDeclaredField("uploadJobs").apply { isAccessible = true }.get(vm) as Map<String, *>
+            compose.runOnIdle {
+                fixture.refuseConnection = true
+                field(vm, "cachedOwnerAdmission", admission)
+                field(vm, "client", null); field(vm, "cachedOwnerScope", chat.copy(session = "")); ui.value = ui.value.copy(connected = false, notice = "", error = "")
+            }
+            seedFailedColdPickerConnect(vm, chat.origin)
+            val held = File(File(app.cacheDir, "exports").apply { mkdirs() }, name).apply { delete() }
+            android.system.Os.mkfifo(held.path, "600".toInt(8))
+            val readerOpen = java.util.concurrent.CountDownLatch(1); val release = java.util.concurrent.CountDownLatch(1)
+            val writer = kotlin.concurrent.thread { runCatching { held.outputStream().use { out -> readerOpen.countDown(); release.await(); out.write("Synthetic file read across a sign-out".toByteArray()) } } }
+            val notices = java.util.Collections.synchronizedList(mutableListOf<String>())
+            val watch = kotlinx.coroutines.CoroutineScope(kotlinx.coroutines.Dispatchers.Unconfined).launch { vm.ui.map { it.notice }.distinctUntilChanged().collect { notices += it } }
+            try {
+                compose.onNodeWithTag("composer-attach").performClick()
+                compose.onNodeWithTag("attach-files").performClick()
+                await { compose.onAllNodesWithTag("attach-menu").fetchSemanticsNodes().isEmpty() }
+                compose.runOnUiThread { picker.deliver(listOf(androidx.core.content.FileProvider.getUriForFile(app, app.packageName + ".files", held))) }
+                await { readerOpen.count == 0L }
+                // Back from the picker: the real reopen keeps the file still being read.
+                val generation = BeaconViewModel::class.java.getDeclaredField("originGeneration").apply { isAccessible = true }
+                val before = generation.getInt(vm)
+                compose.runOnIdle { vm.foreground(false); vm.foreground(true) }
+                compose.waitUntil(15_000) { generation.getInt(vm) != before && !vm.ui.value.loading && !vm.ui.value.restoringSession && vm.ui.value.authenticated }
+                assertEquals("the reopen kept the file", 1, uploads.size)
+                val out = compose.runOnIdle { vm.logout() }
+                runBlocking { kotlinx.coroutines.withTimeout(30_000) { out.join() } }
+                compose.waitUntil(15_000) { !vm.ui.value.authenticated }
+                release.countDown()
+                compose.waitUntil(15_000) { uploads.isEmpty() }
+                compose.waitForIdle()
+                assertFalse("a deliberate sign-out says nothing about the file: $notices", line in notices)
+            } finally {
+                watch.cancel()
+                fixture.refuseConnection = false
+                release.countDown()
+                if (writer.isAlive) runCatching { android.system.Os.close(android.system.Os.open(held.path, android.system.OsConstants.O_RDONLY or android.system.OsConstants.O_NONBLOCK, 0)) }
+                writer.join(10_000); held.delete()
+            }
+            receipts += "A deliberate sign-out while a file picked offline is still being read, kept across a reopen, ends it without saying the chat changed."
+        }
+    }
+
+    private fun seedFailedColdPickerConnect(vm: BeaconViewModel, origin: String) {
+        val cold = compose.runOnIdle { vm.connect(origin) }
+        runBlocking { withTimeout(12_000) { cold.join() } }
+        assertNull(vm.client)
+        assertTrue(vm.ui.value.authenticated)
+        HermesReach.answered(origin)
+    }
+
+    // UX-REVIEW2-129 P1-3 (Root msg_8d085edfe72a): with the offline banner on screen the notice bar doesn't repeat "Can't reach Hermes"; a screen
+    // without the banner (the drawer over a phone's screen) keeps the line.
+    @Test fun theOfflineBannerIsTheOnlyConnectionLineWhereItShows() = withFixture { vm, _ ->
+        val error = dev.hermes.android.data.APP_CONNECTION_ERROR
+        val line = shown(error)
+        compose.runOnIdle { flow<AppState>(vm, "_ui").value = vm.ui.value.copy(connected = false, loading = false) }
+        await { compose.onAllNodesWithTag("beacon-offline-banner").fetchSemanticsNodes().isNotEmpty() }
+        compose.runOnIdle { flow<AppState>(vm, "_ui").value = vm.ui.value.copy(error = error) }
+        compose.waitForIdle()
+        capture("offline-banner-only")
+        // Red only for the line under a banner that is on screen: without the banner the line is the right thing to show.
+        compose.onNodeWithTag("beacon-offline-banner").assertIsDisplayed()
+        compose.onAllNodesWithText(line).assertCountEquals(0)
+        await { vm.ui.value.error.isEmpty() }
+        compose.onNodeWithTag("beacon-offline-banner").assertIsDisplayed()
+        // A phone's drawer covers the banner: there the line still shows. (On a wide screen the drawer sits beside the banner.)
+        if (compose.onAllNodesWithTag("beacon-persistent-navigation").fetchSemanticsNodes().isEmpty()) {
+            compose.runOnIdle { vm.toggleSessions(true) }
+            compose.waitForIdle()
+            compose.runOnIdle { flow<AppState>(vm, "_ui").value = vm.ui.value.copy(error = error) }
+            await { compose.onAllNodesWithText(line).fetchSemanticsNodes().isNotEmpty() }
+            capture("offline-drawer-keeps-line")
+            compose.runOnIdle { vm.toggleSessions(false) }
         }
     }
 
@@ -1413,9 +2491,11 @@ class NativeExperienceUiTest {
             val attachment = vm.attachments.value.single()
             assertEquals("image/png", attachment.string("mime"))
             assertEquals(fixture.scope.session("chat-a").key, attachment.string("scope_key"))
-            assertArrayEquals(image.readBytes(), android.util.Base64.decode(attachment.string("staged_base64"), android.util.Base64.NO_WRAP))
+            assertFalse(attachment.has("staged_base64"))
+            assertArrayEquals(image.readBytes(), requireNotNull(ChatAttachmentStore.file(attachment, fixture.scope.session("chat-a"))).readBytes())
             assertFalse(fixture.requests.any { it.string("path") == "/api/upload" || it.string("method") == "prompt.submit" })
         } finally {
+            ChatAttachmentStore.deleteAll(vm.attachments.value.filter { it.string("name") == image.name })
             compose.runOnUiThread { app.getSystemService(ClipboardManager::class.java).setPrimaryClip(ClipData.newPlainText("", "")) }
             image.delete()
         }
@@ -1433,9 +2513,7 @@ class NativeExperienceUiTest {
         compose.onAllNodesWithText(path, substring = true).assertCountEquals(0)
         // Long press already opens More; tapping its anchor again would dismiss the popup.
         compose.onNodeWithTag("message-bubble:history-image").performTouchInput { longClick() }
-        compose.onNodeWithTag("copy-source-action").performScrollTo()
-        compose.onNodeWithTag("copy-source-icon", useUnmergedTree = true).assertIsDisplayed()
-        compose.onNodeWithTag("copy-source-action").performClick()
+        compose.onNodeWithTag("message-copy:history-image").performClick()
         val copied = requireNotNull(app.getSystemService(ClipboardManager::class.java).primaryClip).getItemAt(0).coerceToText(app).toString()
         assertFalse(copied.contains(path))
     }
@@ -1462,8 +2540,8 @@ class NativeExperienceUiTest {
         val answer = compose.onNodeWithTag("message-bubble:reasoned-answer").performScrollTo().fetchSemanticsNode().boundsInRoot
         assertTrue("Reasoning belongs above its answer", reasoning.top < answer.top)
         compose.onNodeWithTag("message-bubble:reasoned-answer").performScrollTo().performTouchInput { longClick() }
+        compose.onNodeWithTag("message-actions-more:reasoned-answer").performClick()
         compose.onNodeWithTag("copy-source-action").performScrollTo()
-        compose.onNodeWithTag("copy-source-icon", useUnmergedTree = true).assertIsDisplayed()
         compose.onNodeWithTag("copy-source-action").performClick()
         compose.onAllNodesWithTag("chat-sphere-background").assertCountEquals(0)
         compose.runOnIdle { flow<ChatState>(vm, "_chat").value = vm.chat.value.copy(messages = emptyList()) }
@@ -1481,38 +2559,133 @@ class NativeExperienceUiTest {
         compose.onAllNodesWithText("Effort", substring = false).assertCountEquals(0)
     }
 
+    private fun launchCamera(picker: PickerRegistry): File {
+        picker.intent = null
+        compose.onNodeWithTag("composer-attach").performClick()
+        compose.onNodeWithTag("attach-camera").performClick()
+        if (picker.intent?.action.orEmpty().contains("REQUEST_PERMISSIONS")) compose.runOnIdle { picker.deliver(true) }
+        await { picker.intent?.action == android.provider.MediaStore.ACTION_IMAGE_CAPTURE }
+        @Suppress("DEPRECATION")
+        val output = requireNotNull(picker.intent?.getParcelableExtra<Uri>(android.provider.MediaStore.EXTRA_OUTPUT))
+        return File(app.cacheDir, "camera/${requireNotNull(output.lastPathSegment)}").also { assertTrue(it.isFile) }
+    }
+
+    @Test fun cancellingCameraDeletesOnlyItsReservation() {
+        val picker = PickerRegistry(app)
+        withFixture(picker) { vm, _ ->
+            val photo = launchCamera(picker)
+            val other = File.createTempFile("other-shot-", ".jpg", photo.parentFile).apply { writeText("another reservation") }
+            try {
+                compose.runOnIdle { picker.deliver(Activity.RESULT_CANCELED) }
+                assertFalse("Cancel left its reservation", photo.exists())
+                assertEquals("another reservation", other.readText())
+                assertTrue(vm.attachments.value.isEmpty())
+            } finally {
+                photo.delete()
+                other.delete()
+            }
+        }
+    }
+
+    @Test fun aCameraPhotoFromAnotherChatIsRefusedAndDeletesItsReservation() {
+        val picker = PickerRegistry(app)
+        withFixture(picker) { vm, fixture ->
+            val photo = launchCamera(picker)
+            try {
+                photo.writeBytes(byteArrayOf(-1, -40, -1, -39))
+                compose.runOnIdle {
+                    field(vm, "sourceScope", fixture.scope.session("chat-b"))
+                    flow<ChatState>(vm, "_chat").value = ChatState(sessionId = "chat-b")
+                    picker.deliver(Activity.RESULT_OK)
+                }
+                assertEquals("The chat changed. Attach it again.", vm.ui.value.notice)
+                assertTrue(vm.attachments.value.isEmpty())
+                assertFalse("A stale camera result left its reservation", photo.exists())
+            } finally { photo.delete() }
+        }
+    }
+
     @Test fun cameraResultRestoresItsConversationScopeAfterSavedStateRecreation() {
         val picker = PickerRegistry(app)
         val restoration = StateRestorationTester(compose)
         withFixture(picker, restoration) { vm, fixture ->
-            fun photos() = vm.attachments.value.count { it.string("name").startsWith("photo-") }
-            fun takePhotoThenRestore() {
-                picker.intent = null
-                compose.onNodeWithTag("composer-attach").performClick()
-                compose.onNodeWithTag("attach-camera").performClick()
-                if (picker.intent?.action.orEmpty().contains("REQUEST_PERMISSIONS")) picker.deliver(true)
-                await { picker.intent?.action == android.provider.MediaStore.ACTION_IMAGE_CAPTURE }
-                restoration.emulateSavedInstanceStateRestore()
-                // Like the camera app: write the photo to the FileProvider URI before returning RESULT_OK.
-                @Suppress("DEPRECATION") val output = requireNotNull(picker.intent?.getParcelableExtra<Uri>(android.provider.MediaStore.EXTRA_OUTPUT))
-                app.contentResolver.openOutputStream(output)!!.use { it.write(byteArrayOf(0xFF.toByte(), 0xD8.toByte(), 0xFF.toByte(), 0xD9.toByte())) }
+            val bytes = byteArrayOf(-1, -40, -1, -39)
+            for (deferred in listOf(false, true)) {
+                val prior = vm.attachments.value.size
+                val photo = launchCamera(picker)
+                try {
+                    photo.writeBytes(bytes)
+                    restoration.emulateSavedInstanceStateRestore()
+                    compose.runOnIdle {
+                        if (deferred) {
+                            field(vm, "client", null)
+                            field(vm, "cachedOwnerScope", null)
+                            flow<AppState>(vm, "_ui").value = vm.ui.value.copy(connected = false)
+                        }
+                        picker.deliver(Activity.RESULT_OK)
+                    }
+                    if (deferred) {
+                        // The deferred result keeps its file while the restored chat is still connecting.
+                        compose.waitForIdle()
+                        assertEquals(prior, vm.attachments.value.size)
+                        assertArrayEquals(bytes, photo.readBytes())
+                        compose.runOnIdle {
+                            field(vm, "client", fixture.client)
+                            flow<AppState>(vm, "_ui").value = vm.ui.value.copy(connected = true)
+                        }
+                    }
+                    await { vm.attachments.value.size == prior + 1 && vm.attachmentPreparation.value.isEmpty() }
+                    val attachment = vm.attachments.value.last()
+                    assertEquals(photo.name, attachment.string("name"))
+                    val kept = requireNotNull(dev.hermes.android.data.ChatAttachmentStore.file(attachment, fixture.scope.session("chat-a")))
+                    assertArrayEquals(bytes, kept.readBytes())
+                    compose.waitUntil("the shot loses its reservation after adoption", 10_000) { !photo.exists() }
+                } finally { photo.delete() }
             }
-            takePhotoThenRestore()
-            picker.deliver(Activity.RESULT_OK)
-            await { photos() == 1 }
-            // The photo lands a moment before its preparing marker clears.
-            await { vm.attachmentPreparation.value.isEmpty() }
+        }
+    }
 
-            // After process death the result arrives while the restored client is still connecting.
-            takePhotoThenRestore()
-            compose.runOnIdle { field(vm, "client", null); flow<AppState>(vm, "_ui").let { it.value = it.value.copy(connected = false) } }
-            picker.deliver(Activity.RESULT_OK)
-            compose.waitForIdle()
-            assertEquals(1, photos())
-            compose.runOnIdle { field(vm, "client", fixture.client); flow<AppState>(vm, "_ui").let { it.value = it.value.copy(connected = true) } }
-            await { photos() == 2 }
-            await { vm.attachmentPreparation.value.isEmpty() }
-            receipts += "The camera URI and original conversation key survive saved-state recreation; the result uploads when the restored account and conversation still match, also once a client that was still connecting connects."
+    @Test fun keptPhotoPreviewsApplyTheInlineByteCeilingsBeforeOpeningTheFile() {
+        val scope = Scope("https://ui-fixture.invalid", "synthetic-owner", "default", "preview-limit")
+        val store = dev.hermes.android.data.ChatAttachmentStore
+        for ((maxChars, maxBytes) in listOf(16 * 1024 * 1024 to 12L * 1024 * 1024, 24 * 1024 * 1024 to 18L * 1024 * 1024)) {
+            fun keep(size: Long): Pair<JSONObject, File> {
+                val png = File.createTempFile("photo-preview-", ".png", app.cacheDir)
+                try {
+                    val bitmap = Bitmap.createBitmap(8, 8, Bitmap.Config.ARGB_8888)
+                    try { png.outputStream().use { assertTrue(bitmap.compress(Bitmap.CompressFormat.PNG, 100, it)) } }
+                    finally { bitmap.recycle() }
+                    java.io.RandomAccessFile(png, "rw").use { it.setLength(size) }
+                    val id = java.util.UUID.randomUUID().toString()
+                    val item = json("id" to id, "staged_file" to true, "scope_key" to scope.key, "mime" to "image/png")
+                    return item to store.adopt(png, id, scope)
+                } finally { png.delete() }
+            }
+            val (within, allowedFile) = keep(maxBytes)
+            val (over, oversizedFile) = keep(maxBytes + 1)
+            val openedSmall = java.util.concurrent.CountDownLatch(1)
+            val openedOversized = java.util.concurrent.atomic.AtomicBoolean()
+            val observer = object : android.os.FileObserver(requireNotNull(allowedFile.parentFile), android.os.FileObserver.OPEN) {
+                override fun onEvent(event: Int, path: String?) {
+                    if (path == oversizedFile.name) openedOversized.set(true)
+                    if (path == allowedFile.name) openedSmall.countDown()
+                }
+            }
+            observer.startWatching()
+            try {
+                val overPreview = dev.hermes.android.ui.decodeChatAttachmentBitmap(over, scope, 96, maxChars)
+                val withinPreview = dev.hermes.android.ui.decodeChatAttachmentBitmap(within, scope, 96, maxChars)
+                overPreview?.recycle()
+                withinPreview?.recycle()
+                assertNotNull("A kept PNG at the ceiling shows a thumbnail", withinPreview)
+                assertTrue("The watcher sees the permitted preview open the PNG", openedSmall.await(5, java.util.concurrent.TimeUnit.SECONDS))
+                assertNull("A kept PNG above the ceiling uses its filename", overPreview)
+                assertFalse("The oversized PNG was opened for preview", openedOversized.get())
+            } finally {
+                observer.stopWatching()
+                allowedFile.delete()
+                oversizedFile.delete()
+            }
         }
     }
 
@@ -1533,6 +2706,141 @@ class NativeExperienceUiTest {
             receipts += "The attachment limit measures the real encoded send receipt: what it admits can be saved, what it refuses cannot."
         } finally { runBlocking { app.cache.delete(scope, "pending") } }
     }
+
+    @Test fun aKeptPickChargesAndroidsEscapedInlineReceiptBytes() {
+        val scope = Scope("https://ui-fixture.invalid", "synthetic-owner", "default", "attachment-budget")
+        val bytes = ByteArray(32_770) { if (it % 3 == 0) 0xff.toByte() else it.toByte() }
+        val file = File.createTempFile("picked-budget-", ".bin", app.cacheDir)
+        try {
+            file.writeBytes(bytes)
+            val kept = ChatAttachmentStore.picked(file, "picked.bin", "application/octet-stream", scope, null)
+            val inline = kept.copy().apply {
+                remove(dev.hermes.android.data.INLINE_RECEIPT_BYTES); remove("staged_file"); remove("size")
+                put("staged_base64", android.util.Base64.encodeToString(bytes, android.util.Base64.NO_WRAP))
+            }
+            fun receipt(attachment: JSONObject) = PendingSend("same-send", scope, Draft(attachments = listOf(attachment)), createdAt = 1).encode().toByteArray().size
+            val actual = receipt(inline) - receipt(inline.copy().put("staged_base64", ""))
+            assertTrue(actual > inline.string("staged_base64").length)
+            assertEquals(actual.toLong(), kept.getLong(dev.hermes.android.data.INLINE_RECEIPT_BYTES))
+        } finally { file.delete() }
+    }
+
+    @Test fun idleSendTooLargeKeepsItsWordsAndPickUntilTheyFit() = withIdleBudgetPick { vm, fixture, file, headroom ->
+        val scope = fixture.scope.session("chat-a")
+        val projection = app.cache.javaClass.getDeclaredField("db").apply { isAccessible = true }.get(app.cache) as ProjectionDb
+        val sql = projection.openHelper.writableDatabase
+        val audit = "fix18a_pending_" + java.util.UUID.randomUUID().toString().replace("-", "")
+        val key = "${scope.key}:${"pending".digest()}"
+        try {
+            sql.execSQL("CREATE TABLE $audit (written INTEGER NOT NULL)")
+            sql.execSQL("CREATE TRIGGER ${audit}_observe AFTER INSERT ON projections WHEN new.`key` = '$key' " +
+                "BEGIN INSERT INTO $audit VALUES (1); END")
+            fun pendingWrites() = sql.query("SELECT COUNT(*) FROM $audit").use { check(it.moveToFirst()); it.getInt(0) }
+            val oversized = "x".repeat(headroom + 768)
+            submitIdleBudgetPick(vm, oversized)
+            InstrumentationRegistry.getInstrumentation().sendStatus(2, android.os.Bundle().apply {
+                putString("idle_receipt_writes", pendingWrites().toString())
+                putString("idle_receipt_submits", fixture.requests.count { it.string("method") == "prompt.submit" }.toString())
+            })
+            assertEquals("Idle Send accepted the over-budget kept receipt", "Too large to send.", vm.ui.value.notice)
+            assertEquals(oversized, vm.composer.value.text)
+            assertEquals(file.string("id"), vm.attachments.value.single().string("id"))
+            assertEquals(0, pendingWrites())
+            assertNull(runBlocking { app.cache.read(scope, "pending") })
+            assertTrue(fixture.requests.none { it.string("method") in setOf("image.attach_bytes", "prompt.submit") })
+
+            val fits = "x".repeat(headroom - 768)
+            submitIdleBudgetPick(vm, fits)
+            val prompt = fixture.requests.single { it.string("method") == "prompt.submit" }
+            assertEquals(fits, prompt.getJSONObject("params").string("text"))
+            assertTrue(pendingWrites() > 0)
+        } finally {
+            sql.execSQL("DROP TRIGGER IF EXISTS ${audit}_observe")
+            sql.execSQL("DROP TABLE IF EXISTS $audit")
+        }
+    }
+
+    @Test fun idleSendThatCrossesTheBudgetOnlyAfterStagingKeepsItsRow() = withIdleBudgetPick { vm, fixture, file, headroom ->
+        val scope = fixture.scope.session("chat-a")
+        // The preparing receipt fits by 32 bytes. The fixture's staged image reference adds more than that.
+        val words = "x".repeat(headroom - 32)
+        submitIdleBudgetPick(vm, words)
+        assertEquals(1, fixture.requests.count { it.string("method") == "image.attach_bytes" })
+        InstrumentationRegistry.getInstrumentation().sendStatus(2, android.os.Bundle().apply {
+            putString("staged_receipt_submits", fixture.requests.count { it.string("method") == "prompt.submit" }.toString())
+        })
+        assertEquals("Idle Send accepted the oversized staged receipt", "Too large to send.", vm.ui.value.notice)
+        assertTrue(fixture.requests.none { it.string("method") == "prompt.submit" })
+        assertNull(runBlocking { app.cache.read(scope, "pending") })
+        val saved = runBlocking { app.cache.read(scope, "draft") }?.let(Draft::decodeStored)
+        val refused = checkNotNull(saved).queued.single()
+        assertTrue(refused.notSent())
+        assertEquals(words, refused.text)
+        assertEquals(file.string("id"), refused.attachments.single().string("id"))
+        assertNotNull(ChatAttachmentStore.file(refused.attachments.single(), scope))
+        compose.onNodeWithTag("queue-retry:${refused.id}").assertIsDisplayed()
+        compose.onNodeWithTag("queue-remove:${refused.id}").assertIsDisplayed()
+
+        val next = QueuedMessage("Send the row after the staged refusal")
+        runBlocking { app.cache.changeBox(scope) { it?.copy(queued = it.queued + next) } }
+        val send = compose.runOnIdle {
+            flow<ChatState>(vm, "_chat").let { it.value = it.value.copy(queued = it.value.queued + next) }
+            vm.send(next)
+        }
+        runBlocking { withTimeout(30_000) { send.join() } }
+        val prompt = fixture.requests.single { it.string("method") == "prompt.submit" }
+        assertEquals(next.text, prompt.getJSONObject("params").string("text"))
+    }
+
+    private fun submitIdleBudgetPick(vm: BeaconViewModel, words: String) {
+        val send = compose.runOnIdle { vm.composer(TextFieldValue(words)); vm.send() }
+        runBlocking { withTimeout(45_000) { send.join() } }
+    }
+
+    private fun withIdleBudgetPick(block: (BeaconViewModel, NativeExperienceFixture, JSONObject, Int) -> Unit) =
+        withFixture(canonical = true) { vm, fixture ->
+            val scope = fixture.scope.session("chat-a")
+            val source = File.createTempFile("idle-budget-", ".png", File(app.cacheDir, "exports").apply { mkdirs() })
+            var kept: File? = null
+            try {
+                runBlocking {
+                    app.cache.delete(scope, "draft")
+                    app.cache.delete(scope, "pending")
+                }
+                val bitmap = Bitmap.createBitmap(2, 2, Bitmap.Config.ARGB_8888)
+                try { source.outputStream().use { assertTrue(bitmap.compress(Bitmap.CompressFormat.PNG, 100, it)) } }
+                finally { bitmap.recycle() }
+                // Android's escaped base64 of the trailing bytes takes nearly the whole receipt budget.
+                source.appendBytes(ByteArray(3 * 1024 * 1024 - 2048 - source.length().toInt()) { 0xff.toByte() })
+                val uri = androidx.core.content.FileProvider.getUriForFile(app, "${app.packageName}.files", source)
+                val pick = compose.runOnIdle { vm.upload(uri) }
+                runBlocking { withTimeout(30_000) { pick.join() } }
+                val file = vm.attachments.value.single()
+                kept = checkNotNull(ChatAttachmentStore.file(file, scope))
+                val chargeKey = dev.hermes.android.data.INLINE_RECEIPT_BYTES
+                val inline = file.copy().apply {
+                    remove(chargeKey)
+                    remove("staged_file")
+                    remove("size")
+                    put("staged_base64", "")
+                }
+                val state = vm.chat.value
+                val draft = Draft(attachments = listOf(inline), anchor = state.anchor, anchorOffset = state.anchorOffset, anchorId = state.anchorId)
+                val preparing = PendingSend.create(scope, draft).copy(state = SEND_PREPARING,
+                    afterRowId = pendingSendBoundary(state.messages), model = state.raw.string("model"), provider = state.raw.string("model_provider"))
+                val headroom = dev.hermes.android.data.MAX_PROJECTION_BYTES - dev.hermes.android.data.APP_CIPHER_OVERHEAD -
+                    preparing.encode().toByteArray().size - file.getInt(chargeKey)
+                assertTrue(headroom in 769..49_232)
+                block(vm, fixture, file, headroom)
+            } finally {
+                kept?.delete()
+                source.delete()
+                runBlocking {
+                    app.cache.delete(scope, "draft")
+                    app.cache.delete(scope, "pending")
+                }
+            }
+        }
 
     @Test fun aReopenedFilesPageShowsTheSavedListingAtOnceThenTheFreshOne() {
         val restoration = StateRestorationTester(compose)
@@ -1787,6 +3095,31 @@ class NativeExperienceUiTest {
         receipts += "A held background room refresh preserves roster coordinates; polling pauses with Activity stop and resumes on return."
     }
 
+    @Test fun arabicBotChatConflictUsesCatalogCopy() = assertArabicBotChatFailure(
+        409 to json("detail" to "Synthetic Bot Chat conflict"),
+        "This Bot Chat can't be opened right now.",
+        "يتعذّر فتح محادثة الروبوت هذه الآن.",
+    )
+
+    @Test fun arabicMalformedBotChatReplyUsesCatalogCopy() = assertArabicBotChatFailure(
+        200 to json("profile" to "coder", "title" to "Bot Chat"),
+        "Couldn't open this Bot Chat.",
+        "تعذّر فتح محادثة الروبوت هذه.",
+    )
+
+    private fun assertArabicBotChatFailure(response: Pair<Int, JSONObject>, english: String, arabic: String) {
+        app.readTranslations()
+        withFixture(language = "ar") { vm, fixture ->
+            fixture.botChatResponse = response
+            compose.runOnIdle { vm.toggleBotMode() }
+            await { vm.ui.value.botModeEnabled && !vm.ui.value.botModeSwitching && vm.botMode.state.value.loaded && !vm.botMode.state.value.loading }
+            compose.runOnIdle { vm.openBot(vm.botMode.state.value.bots.first { it.profile == "coder" }) }
+            await { vm.botMode.state.value.error == english && !vm.botMode.state.value.loading }
+            compose.onNodeWithTag("bot-chat-retry").assertIsDisplayed()
+            compose.onNode(hasText(english) or hasText(arabic)).assertTextEquals(arabic)
+        }
+    }
+
     @Test fun botModeDrawerLeadsWithNewBotAndNewSpaceStartsFromASuggestedRoleAndLeavesByTheSwitch() = withFixture { vm, _ ->
         compose.runOnIdle { vm.toggleSessions(true) }
         val newChat = compose.onNodeWithTag("navigation-new-chat").getUnclippedBoundsInRoot()
@@ -1830,6 +3163,8 @@ class NativeExperienceUiTest {
     }
 
     @Test fun botModeToggleRestoresProfileChatDraftAndHistory() = withFixture { vm, fixture ->
+        saveColdReconnectSignIn(vm)
+        fixture.client.markAuthPersisted(app.auth.read(fixture.scope.origin).signInAdmission)
         showProfileDisplayNames(vm, fixture)
         fun toggle() {
             compose.onNodeWithTag(if (vm.ui.value.botModeEnabled) "bot-mode-sidebar" else "navigation-menu").performScrollToNode(hasTestTag("navigation-bots"))
@@ -1905,6 +3240,93 @@ class NativeExperienceUiTest {
         receipts += "Bot Mode visibly toggles, opens a different profile's permanent chat, preserves both unsent drafts, restores normal profile and chat, and never auto-sends or creates a normal session."
     }
 
+    private fun retiredBotExit(switchProfile: Boolean, holdDelete: Boolean) = withFixture { vm, fixture ->
+        val owner = fixture.scope
+        val original = owner.session("chat-a")
+        val cacheOnlyText = "Saved transcript for the held exit"
+        val oldAdmission = app.auth.read(owner.origin).signInAdmission
+        val open = compose.runOnIdle { vm.toggleBotMode() }
+        runBlocking { withTimeout(15_000) { open.join() } }
+        if (switchProfile) {
+            await { vm.botMode.state.value.bots.any { it.profile == "coder" } }
+            compose.runOnIdle { vm.openBot(vm.botMode.state.value.bots.single { it.profile == "coder" }) }
+            await { vm.ui.value.profile == "coder" && vm.botMode.state.value.activeBot?.profile == "coder" }
+        } else compose.runOnIdle {
+            field(vm, "sourceScope", owner.session("chat-b"))
+            flow<ChatState>(vm, "_chat").value = ChatState(sessionId = "chat-b")
+        }
+        val marker = requireNotNull(runBlocking { app.cache.read(owner, "bot-mode-return") })
+        runBlocking {
+            val cached = fixture.snapshot(original.session).put("messages", JSONArray().put(json("role" to "user", "text" to cacheOnlyText, "row_id" to 81)))
+            app.cache.write(original, "session", cached.toString())
+        }
+        val replacement = JSONObject(marker).put("query", "Replacement search").toString()
+        val entered = CompletableDeferred<Unit>()
+        val release = CompletableDeferred<Unit>()
+        try {
+            if (holdDelete) app.cache.beforeDeleteForTest = { scope, kind ->
+                if (scope == owner && kind == "bot-mode-return" && entered.complete(Unit)) release.await()
+            }
+            else vm.restoreReadGateForTest = { scope -> if (scope == original && entered.complete(Unit)) release.await() }
+            val exit = compose.runOnIdle { vm.toggleBotMode() }
+            runBlocking {
+                withTimeout(15_000) { entered.await() }
+                assertEquals("A legitimate profile switch already finished", owner.profile, app.auth.read(owner.origin).profile)
+                assertSame(oldAdmission, app.auth.read(owner.origin).signInAdmission)
+                app.auth.persist(app.auth.read(owner.origin))
+                app.cache.write(owner, "bot-mode-return", replacement, protected = true)
+                release.complete(Unit)
+                withTimeout(10_000) { exit.join() }
+                assertEquals("The replacement marker survives", replacement, app.cache.read(owner, "bot-mode-return"))
+            }
+            assertTrue("The retired exit does not publish normal mode", vm.ui.value.botModeEnabled)
+            assertEquals("More", vm.ui.value.tab)
+            if (!holdDelete) assertTrue("The retired read does not paint the old transcript", vm.chat.value.messages.none { it.text == cacheOnlyText })
+        } finally {
+            release.complete(Unit)
+            vm.restoreReadGateForTest = null
+            app.cache.beforeDeleteForTest = null
+            runBlocking { app.cache.delete(owner, "bot-mode-return") }
+        }
+    }
+
+    @Test fun botModeSameProfileSelectionCannotPublishAfterReplacement() = retiredBotExit(false, false)
+    @Test fun botModeSameProfileDeleteCannotRemoveAReplacementMarker() = retiredBotExit(false, true)
+    @Test fun botModeSwitchedProfileSelectionCannotPublishAfterReplacement() = retiredBotExit(true, false)
+    @Test fun botModeSwitchedProfileDeleteCannotRemoveAReplacementMarker() = retiredBotExit(true, true)
+
+    @Test fun botModeLeavesWhenHermesDeletedTheOriginalChat() = withFixture { vm, fixture ->
+        val original = vm.chat.value.sessionId
+        val scope = fixture.scope.session(original)
+        runBlocking { listOf("session", "draft", "pending").forEach { app.cache.delete(scope, it) } }
+        // Start from the selected chat's loading state with no saved projection.
+        compose.runOnIdle {
+            flow<ChatState>(vm, "_chat").value = ChatState(sessionId = original, title = vm.chat.value.title, projectionReady = false)
+            vm.toggleBotMode()
+        }
+        await { vm.ui.value.botModeEnabled && !vm.ui.value.botModeSwitching }
+        assertEquals("The original chat was still loading when Bot Mode opened", 0, vm.chat.value.raw.length())
+        fixture.deleteOnHermes(original)
+        compose.runOnIdle { vm.toggleBotMode() }
+        await { !vm.ui.value.botModeSwitching }
+        assertFalse("Bot Mode stayed on after Hermes deleted the original chat", vm.ui.value.botModeEnabled)
+        await { vm.ui.value.showSessions && !vm.ui.value.newChatOpening }
+        assertEquals("Chat", vm.ui.value.tab)
+        compose.onNodeWithTag("navigation-menu").performScrollToNode(hasTestTag("navigation-new-chat"))
+        val newChat = compose.onNodeWithTag("navigation-new-chat").assertIsDisplayed().assertIsEnabled()
+        capture("bot-mode-original-chat-gone")
+        newChat.performClick()
+        await { !vm.ui.value.showSessions && !vm.ui.value.newChatOpening && vm.chat.value.projectionReady && vm.chat.value.sessionId.startsWith("new-") }
+        val newChatId = vm.chat.value.sessionId
+        val text = "Send after the original chat was deleted"
+        compose.onNodeWithTag("message-input").assertIsDisplayed().assertIsEnabled().performTextInput(text)
+        compose.onNodeWithTag("message-send").assertIsEnabled().performClick()
+        await { fixture.requests.any { it.string("method") == "prompt.submit" } }
+        val submit = fixture.requests.single { it.string("method") == "prompt.submit" }.getJSONObject("params")
+        assertEquals(text, submit.string("text"))
+        assertEquals("runtime-$newChatId", submit.string("session_id"))
+    }
+
     @Test fun historyShowsLoadingInsteadOfEmptyWhileTheListIsFetched() = withFixture { vm, fixture ->
         // Live 2026-10-19: over a slow link the drawer said "No conversations here" for seconds before the list arrived.
         compose.runOnIdle { flow<AppState>(vm, "_ui").value = vm.ui.value.copy(sessions = emptyList()) }
@@ -1972,6 +3394,133 @@ class NativeExperienceUiTest {
         await { vm.ui.value.profile == "coder" && vm.chat.value.sessionId == "coder-chat" && vm.chat.value.projectionReady }
         assertTrue(fixture.requests.any { it.string("path") == "/api/sessions" && it.string("profile") == "coder" })
         receipts += "All Profiles labels history rows with Hermes display names and opens a selected row after switching to its authorized profile."
+    }
+
+    @Test fun signOutPurgesOnlyItsAccountsKeptAndLegacyFiles() {
+        val picker = PickerRegistry(app)
+        withFixture(picker, canonical = true) { vm, first ->
+            val second = NativeExperienceFixture("sign-out-${java.util.UUID.randomUUID()}")
+            val firstChat = first.scope.session("chat-a")
+            val secondChat = second.scope.session("chat-a")
+            val firstAuth = app.auth.read(first.scope.origin)
+            val previousFolder = ChatAttachmentStore.dir
+            val folder = File(app.cacheDir, "sign-out-files-${java.util.UUID.randomUUID()}")
+            val source = File.createTempFile("sign-out-pick-", ".png", File(app.cacheDir, "exports").apply { mkdirs() })
+
+            fun switchTo(fixture: NativeExperienceFixture, auth: dev.hermes.android.data.AuthContext) {
+                runBlocking {
+                    app.auth.persist(auth)
+                    app.cache.write(fixture.scope, "selected-session", "chat-a", true)
+                }
+                val connect = compose.runOnIdle {
+                    vm.profileSwitchClientFactoryForTest = { fixture.freshClientFor(it, app.auth) }
+                    flow<AppState>(vm, "_ui").let { it.value = it.value.copy(setupWizard = false, setupComplete = true) }
+                    vm.connect(fixture.scope.origin)
+                }
+                runBlocking { withTimeout(20_000) { connect.join(); vm.awaitSelection() } }
+                assertEquals(fixture.scope.session("chat-a"), vm.authenticatedScope())
+                assertTrue(vm.ui.value.connected)
+            }
+
+            ChatAttachmentStore.dir = folder
+            try {
+                runBlocking {
+                    app.cache.delete(firstChat, "draft")
+                    app.cache.delete(firstChat, "pending")
+                }
+                val bitmap = Bitmap.createBitmap(2, 2, Bitmap.Config.ARGB_8888)
+                try { source.outputStream().use { assertTrue(bitmap.compress(Bitmap.CompressFormat.PNG, 100, it)) } }
+                finally { bitmap.recycle() }
+                val bytes = source.readBytes()
+                val uri = androidx.core.content.FileProvider.getUriForFile(app, "${app.packageName}.files", source)
+                compose.onNodeWithTag("composer-attach").performClick()
+                compose.onNodeWithTag("attach-files").performClick()
+                compose.runOnIdle { picker.deliver(listOf(uri)) }
+                await { vm.attachments.value.singleOrNull()?.string("name") == source.name && vm.attachmentPreparation.value.isEmpty() }
+                val item = vm.attachments.value.single()
+                assertTrue(item.optBoolean("staged_file"))
+                val kept = checkNotNull(ChatAttachmentStore.file(item, firstChat))
+                assertArrayEquals(bytes, kept.readBytes())
+
+                val legacyId = java.util.UUID.randomUUID().toString()
+                val legacy = ChatAttachmentStore.adopt(File.createTempFile("sign-out-legacy", ".data", app.cacheDir).apply { writeText("Legacy pick from B") }, legacyId)
+                val scoped = ChatAttachmentStore.adopt(File.createTempFile("sign-out-owned", ".data", app.cacheDir).apply { writeText("Scoped pick from B") },
+                    java.util.UUID.randomUUID().toString(), secondChat)
+                val legacyChip = json("id" to legacyId, "name" to "legacy.txt", "mime" to "text/plain", "staged_file" to true, "scope_key" to secondChat.key)
+                runBlocking { app.cache.write(secondChat, "draft", Draft(attachments = listOf(legacyChip)).encode(), true) }
+                switchTo(second, firstAuth.copy(owner = second.scope.owner))
+                assertTrue("Switching accounts kept the first pick", kept.isFile)
+                assertTrue(legacy.isFile && scoped.isFile)
+
+                val signOut = compose.runOnIdle { vm.logout() }
+                runBlocking { withTimeout(20_000) { signOut.join() } }
+                assertFalse(vm.ui.value.authenticated)
+                assertFalse("The retiring account's legacy pick was purged", legacy.exists())
+                assertFalse("The retiring account's scoped pick was purged", scoped.exists())
+
+                switchTo(first, firstAuth)
+                assertEquals(item.string("id"), vm.attachments.value.single().string("id"))
+                assertTrue("Signing out B deleted A's kept pick", kept.isFile)
+                val words = "Send the pick that stayed with A"
+                val send = compose.runOnIdle { vm.composer(TextFieldValue(words)); vm.send() }
+                runBlocking { withTimeout(20_000) { send.join() } }
+                val stage = first.requests.single { it.string("method") == "image.attach_bytes" }.getJSONObject("params")
+                assertArrayEquals(bytes, android.util.Base64.decode(stage.string("content_base64"), android.util.Base64.DEFAULT))
+                val prompt = first.requests.single { it.string("method") == "prompt.submit" }.getJSONObject("params")
+                assertEquals(words, prompt.string("text"))
+            } finally {
+                ChatAttachmentStore.dir = previousFolder
+                source.delete()
+                folder.listFiles()?.forEach { it.delete() }
+                folder.delete()
+                runBlocking {
+                    for (chat in listOf(firstChat, secondChat)) {
+                        app.cache.delete(chat, "draft")
+                        app.cache.delete(chat, "pending")
+                    }
+                    app.cache.delete(second.scope, "selected-session")
+                }
+                second.client.closeNative()
+            }
+        }
+    }
+
+    @Test fun aReplacementSignInKeepsTheFileItAdoptsWhileSignOutIsHeld() = withFixture { vm, fixture ->
+        val previousFolder = ChatAttachmentStore.dir
+        val folder = File(app.cacheDir, "sign-out-replacement-${java.util.UUID.randomUUID()}")
+        val original = app.auth.read(fixture.scope.origin)
+        val main = android.os.Looper.getMainLooper()
+        val signOut = CompletableDeferred<Job>()
+        val words = "Synthetic file adopted after sign-in replacement"
+        ChatAttachmentStore.dir = folder
+        try {
+            // The media clear is after the final retirement check and before the sign-out can dispatch its file cleanup.
+            val kept = synchronized(MediaCache.payloads) {
+                check(android.os.Handler(main).post { signOut.complete(vm.logout()) })
+                runBlocking {
+                    withTimeout(20_000) {
+                        val job = signOut.await()
+                        while (main.thread.state != Thread.State.BLOCKED ||
+                            main.thread.stackTrace.none { it.className == MediaCache::class.java.name && it.methodName == "clear" }) {
+                            check(job.isActive) { "Sign-out did not reach the held media clear" }
+                            kotlinx.coroutines.yield()
+                        }
+                        assertTrue(app.auth.read(fixture.scope.origin).owner.isBlank())
+                        app.auth.persist(original)
+                        assertNotSame(original.signInAdmission, app.auth.read(fixture.scope.origin).signInAdmission)
+                        val source = File.createTempFile("sign-out-new", ".data", app.cacheDir).apply { writeText(words) }
+                        ChatAttachmentStore.adopt(source, java.util.UUID.randomUUID().toString(), fixture.scope)
+                    }
+                }
+            }
+            runBlocking { withTimeout(20_000) { signOut.await().join() } }
+            assertTrue("Sign-out deleted the replacement's newly adopted file", kept.isFile)
+            assertEquals(words, kept.readText())
+        } finally {
+            ChatAttachmentStore.dir = previousFolder
+            folder.listFiles()?.forEach { it.delete() }
+            folder.delete()
+        }
     }
 
     @Test fun signOutForgetsChatPreviewsForEveryKnownProfile() = withFixture { vm, fixture ->
@@ -2516,9 +4065,12 @@ class NativeExperienceUiTest {
         val bearer = dev.hermes.android.data.NativeBearerRecord("lane-r1-access", refreshToken, now + 3600, fixture.scope.origin, fixture.scope.owner, "default", "fixture", now - 60)
         val auth = dev.hermes.android.data.AuthContext(fixture.scope.origin, emptyList(), fixture.scope.owner, "default", backend = "hermes-dashboard", bearer = bearer)
         fixture.currentRefreshToken = refreshToken
-        runBlocking { app.auth.persist(auth) }
+        val savedAuth = runBlocking {
+            app.auth.persist(auth)
+            app.auth.read(auth.origin)
+        }
         compose.runOnUiThread {
-            field(vm, "client", fixture.clientFor(auth, app.auth))
+            field(vm, "client", fixture.clientFor(savedAuth, app.auth))
         }
         try {
             runBlocking { vm.switchProfile("coder").join() }
@@ -2538,6 +4090,42 @@ class NativeExperienceUiTest {
             } finally { stale.closeNative() }
             receipts += "After a profile switch an expired access token refreshes through the active profile client; the store keeps the rotated token, and replaying its predecessor is rejected."
         } finally { app.calls.update { CallState() } }
+    }
+
+    @Test fun openingAnUnboundQuestionNoticeSelectsItsChatAndDisplaysTheCurrentPrompt() = withFixture { vm, fixture ->
+        val source = "qa-prompt-notice-source"
+        val event = "qa-prompt-notice"
+        val scope = fixture.scope
+        val prefs = app.getSharedPreferences("push-binding", android.content.Context.MODE_PRIVATE)
+        val key = "source:${source.digest()}"
+        val oldBinding = prefs.getString(key, null)
+        val original = dev.hermes.android.push.KeepConnectedService.clientFactoryForTest
+        try {
+            fixture.canonicalAuthority = true
+            dev.hermes.android.push.KeepConnectedService.clientFactoryForTest = { auth, store -> fixture.freshClientFor(auth, store) }
+            assertTrue(app.push.bindKeepConnectedSource(scope, source))
+            fixture.incomingNotification = json("kind" to "clarify", "event_id" to event, "source_ref" to source, "owner_id" to scope.owner,
+                "profile" to scope.profile, "session_id" to "chat-b", "state" to "pending")
+            fixture.canonicalOpenPrompts += json("kind" to "clarify", "prompt_id" to "qa-open-question", "execution_generation" to 7,
+                "question" to "Which synthetic option?", "choices" to JSONArray().put("Amber"))
+            val history = fixture.sessions.getValue("chat-b").getJSONArray("messages")
+            repeat(24) { history.put(json("row_id" to (21 + it), "role" to "assistant", "content" to "Earlier synthetic row $it")) }
+            runBlocking { app.cache.write(scope.session("chat-b"), "draft", Draft("", anchor = 1, anchorId = "21").encode(), true) }
+            compose.runOnIdle { vm.handlePush(source, event) }
+            await { vm.authenticatedScope() == scope.session("chat-b") && vm.chat.value.clarification?.string("clarify_id") == "qa-open-question" }
+            try {
+                compose.waitUntil(15_000) { runCatching { compose.onNodeWithText("Which synthetic option?").assertIsDisplayed() }.isSuccess }
+            } catch (error: androidx.compose.ui.test.ComposeTimeoutException) {
+                val list = dev.hermes.android.ui.TranscriptScrollProbe.state
+                throw AssertionError("Prompt viewport: tab=${vm.ui.value.tab}, focus=${vm.promptFocus.value?.third}, anchor=${vm.chat.value.anchorId}, " +
+                    "first=${list?.firstVisibleItemIndex}, count=${list?.layoutInfo?.totalItemsCount}, cardVisible=${list?.layoutInfo?.visibleItemsInfo?.any { it.key == "clarify:qa-open-question" }}", error)
+            }
+            assertTrue("Opening the chat never answers on the user's behalf", fixture.respondedPrompts.isEmpty())
+        } finally {
+            fixture.canonicalAuthority = false
+            dev.hermes.android.push.KeepConnectedService.clientFactoryForTest = original
+            prefs.edit().apply { if (oldBinding == null) remove(key) else putString(key, oldBinding) }.commit()
+        }
     }
 
     @Test fun pushForAnotherProfilePersistsSubsequentBearerRefreshes() = withFixture { vm, fixture ->
@@ -2917,9 +4505,18 @@ class NativeExperienceUiTest {
             await { vm.ui.value.tab == "Beacon" && vm.chat.value.sessionId == "chat-b" && vm.chat.value.projectionReady && vm.chat.value.messages.isNotEmpty() && !vm.ui.value.beaconOpening }
             val box = QueuedMessage("Box words", state = "settled", outcome = "cancelled", id = "box-1", createdAt = 1)
             val waiting = QueuedMessage("Waiting words", state = "queued", id = "wait-1", createdAt = 2)
-            compose.runOnIdle { vm.composer(TextFieldValue("Unsent words")); flow<ChatState>(vm, "_chat").value = vm.chat.value.copy(queued = listOf(box, waiting)) }
-            compose.runOnIdle { vm.tab("Chat") }
-            await { vm.ui.value.tab == "Chat" && runBlocking { app.cache.read(fixture.scope.session("chat-b"), "draft") }.orEmpty().contains("Box words") }
+            val oldBox = fixture.scope.session("chat-b")
+            compose.runOnIdle {
+                vm.composer(TextFieldValue("Unsent words"))
+                showSavedQueue(vm, oldBox, listOf(box, waiting))
+                vm.tab("Chat")
+            }
+            await {
+                vm.ui.value.tab == "Chat" && vm.chat.value.sessionId != oldBox.session &&
+                    runBlocking { app.cache.read(oldBox, "draft") }?.let(Draft::decode)?.let { saved ->
+                        saved.text == "Unsent words" && saved.queued.any { it.id == box.id && it.text == box.text }
+                    } == true
+            }
             // Deleted on Hermes (History, the dashboard).
             fixture.deleteOnHermes("chat-b")
             compose.runOnIdle { vm.clearMessage(); vm.tab("Beacon") }
@@ -2934,7 +4531,8 @@ class NativeExperienceUiTest {
             await { vm.composer.value.text == "Unsent words" && vm.chat.value.queued.map { it.id }.containsAll(listOf("box-1", "wait-1")) }
             // Root msg_f2774c2f5936: both wait as Not sent because their chat was deleted, and nothing goes into the new chat without the owner's Retry.
             assertTrue(vm.chat.value.queued.toString(), vm.chat.value.queued.filter { it.id in setOf("box-1", "wait-1") }.all { it.notSent() && it.outcome == CHAT_GONE_OUTCOME })
-            android.os.SystemClock.sleep(2_000); compose.waitForIdle()
+            runBlocking { kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.Main) { vm.awaitSelection() } }
+            compose.waitForIdle()
             assertTrue("Nothing was sent by itself", fixture.requests.none { it.string("method") == "prompt.submit" })
             receipts += "A Beacon chat deleted on Hermes is forgotten quietly and Beacon opens a fresh chat with the unsent words and box message; the Chat tab never reopens Beacon's chat."
         } finally {
@@ -2945,6 +4543,11 @@ class NativeExperienceUiTest {
                 listOf("beacon-session", "beacon-opening", "selected-session", "initial-draft").forEach { app.cache.delete(fixture.scope, it) }
             }
         }
+    }
+
+    private fun showSavedQueue(vm: BeaconViewModel, scope: Scope, rows: List<QueuedMessage>) {
+        runBlocking { app.cache.changeBox(scope) { saved -> (saved ?: Draft()).copy(queued = rows) } }
+        flow<ChatState>(vm, "_chat").value = vm.chat.value.copy(queued = rows)
     }
 
     @Test fun transientResumeKeepsTheLiveUnpersistedBeaconChat() = withFixture { vm, fixture ->
@@ -2992,7 +4595,7 @@ class NativeExperienceUiTest {
         compose.runOnIdle {
             vm.composer(TextFieldValue(text, selection))
             flow<List<JSONObject>>(vm, "_attachments").value = listOf(file)
-            flow<ChatState>(vm, "_chat").value = vm.chat.value.copy(queued = listOf(row))
+            showSavedQueue(vm, fixture.scope.session(old), listOf(row))
         }
         fixture.markUnpromptedShell(old)
         fixture.forgetUnpromptedShell(old)
@@ -3113,7 +4716,7 @@ class NativeExperienceUiTest {
         await { vm.ui.value.tab == "Beacon" && !vm.ui.value.beaconOpening && vm.chat.value.sessionId.startsWith("new-") && vm.chat.value.projectionReady }
         val old = vm.chat.value.sessionId
         val item = QueuedMessage("Keep my reply", state = "settled", outcome = "cancelled", id = "prior-reply", createdAt = 1)
-        compose.runOnIdle { flow<ChatState>(vm, "_chat").value = vm.chat.value.copy(queued = listOf(item)) }
+        compose.runOnIdle { showSavedQueue(vm, fixture.scope.session(old), listOf(item)) }
         fixture.markUnpromptedShell(old)
         fixture.storageUnavailableOnResume = old
         fixture.forgetUnpromptedShell(old)
@@ -3194,7 +4797,7 @@ class NativeExperienceUiTest {
         compose.onNodeWithTag("navigation-kanban").performScrollTo().performClick()
         await { compose.onAllNodesWithText("Review travel options").fetchSemanticsNodes().isNotEmpty() }
         capture("reference-kanban")
-        compose.onNodeWithContentDescription("New task").performClick()
+        compose.onNodeWithTag("kanban-new-task").performClick()
         compose.onNodeWithTag("kanban-title").performTextInput("Prepare the itinerary")
         compose.onNodeWithText("Bot profile: Unassigned").performScrollTo().performClick()
         compose.onNode(hasText("Code profile") and hasAnyAncestor(isPopup())).performClick()
@@ -3342,6 +4945,36 @@ class NativeExperienceUiTest {
         compose.runOnUiThread { assertNotNull(web(false)) }
         assertTrue(fixture.requests.none { it.string("path").contains("mermaid") || it.string("path").contains("tracker") })
         receipts += "Android WebView renders local Mermaid SVG and fullscreen; HTML has JavaScript/file/content/network disabled; checklist toggles natively."
+    }
+
+    @Test fun deliveredFileReceiptsReplaceTheirHistoryChips() = withFixture { vm, _ ->
+        val first = "00000000-0000-0000-0000-000000000001"
+        val second = "00000000-0000-0000-0000-000000000002"
+        val notes = "attachments/$first-notes.txt"
+        val plan = "/synthetic/workspace/attachments/$second-plan.pdf"
+        fun file(id: String, name: String, path: String) = json(
+            "id" to id, "name" to name, "path" to "/synthetic/workspace/$path",
+            "ref_path" to path, "ref_text" to "${'@'}file:$path",
+        )
+        fun show(text: String, vararg attachments: JSONObject) {
+            val row = json("row_id" to 10, "role" to "user", "content" to text, "attachments" to JSONArray(attachments.toList()))
+            compose.runOnIdle {
+                val chat = flow<ChatState>(vm, "_chat")
+                chat.value = chat.value.copy(messages = listOf(Message.from(row, 0, "chat-a")))
+            }
+        }
+        val typedNotes = file(first, "notes.txt", notes)
+        val olderPlan = json("id" to second, "name" to "plan.pdf", "path" to plan)
+        show("Here are the files.\n${'@'}file:$notes\n${'@'}file:$plan\n${'@'}file:unpaired.txt", typedNotes, olderPlan)
+        compose.onNodeWithText("Here are the files.").assertIsDisplayed()
+        for (name in listOf("notes.txt", "plan.pdf", "unpaired.txt")) {
+            compose.onAllNodesWithText(name, useUnmergedTree = true).assertCountEquals(1)
+        }
+        show("These files have separate identities.\n${'@'}file:elsewhere/notes.txt\n${'@'}file:pathless.txt",
+            typedNotes, json("name" to "pathless.txt"))
+        for (name in listOf("notes.txt", "pathless.txt")) {
+            compose.onAllNodesWithText(name, useUnmergedTree = true).assertCountEquals(2)
+        }
     }
 
     @Test fun historyComposerAndNavigationKeepTheirMeaning() = withFixture { vm, fixture ->
@@ -3734,6 +5367,1206 @@ class NativeExperienceUiTest {
         }
     }
 
+    @Test fun retryFromTheDeadFirstChatOpensAnotherChat() = deletedFirstChatAction("Retry")
+
+    @Test fun drawerNewFromTheDeadFirstChatOpensAnotherChat() = deletedFirstChatAction("New chat")
+
+    @Test fun sendFromTheDeadFirstChatOpensAndSendsOnce() = deletedFirstChatAction("Send")
+
+    @Test fun aDeletedFirstChatRestampsThePickedFileOnRetry() = deletedFirstChatAction("Retry", pickFile = true)
+
+    @Test fun aDeletedFirstChatRestampsThePickedFileOnSend() = deletedFirstChatAction("Send", pickFile = true)
+
+    @Test fun aDeletedFirstChatRestampsThePickedFileOnWarmReconnect() = deletedFirstChatAction("Reconnect", pickFile = true)
+
+    @Test fun firstChatCleanupFailureWithNoDraftOffersRefresh() = deletedFirstChatAction("Retry", cleanupFailure = true)
+
+    @Test fun firstChatCleanupFailureWithAFileKeepsTheDraftNotice() =
+        deletedFirstChatAction("Retry", pickFile = true, cleanupFailure = true)
+
+    @Test fun aHeldFirstChatDraftCommitCannotOverwriteAReplacementSignIn() = heldFirstChatRecovery(holdDraft = true)
+
+    @Test fun aHeldFirstChatSelectionDeleteCannotRemoveAReplacementPointer() = heldFirstChatRecovery(holdDraft = false)
+
+    private fun heldFirstChatRecovery(holdDraft: Boolean) = withFixture(canonical = true) { vm, fixture ->
+        val owner = fixture.scope
+        val old = openFixtureFirstChat(vm)
+        compose.runOnIdle {
+            fixture.historyRefusalCode = 503
+            field(vm, "sourceScope", null)
+            flow<ChatState>(vm, "_chat").value = ChatState(projectionReady = false)
+            vm.retryInitialChat()
+        }
+        await { vm.ui.value.newChatError.isNotBlank() && !vm.ui.value.newChatOpening }
+        val oldAdmission = app.auth.read(owner.origin).signInAdmission
+        assertNotNull(runBlocking { app.cache.read(owner, "new-chat-attempt") })
+        val draftLock = BeaconViewModel::class.java.getDeclaredField("draftWriteLock").apply { isAccessible = true }
+            .get(vm) as kotlinx.coroutines.sync.Mutex
+        val enteredDelete = CompletableDeferred<Unit>()
+        val resumeDelete = CompletableDeferred<Unit>()
+        var draftLocked = holdDraft
+        if (holdDraft) runBlocking { withTimeout(5_000) { draftLock.lock() } }
+        else app.cache.beforeDeleteForTest = { scope, kind ->
+            if (scope == owner && kind == "selected-session" && enteredDelete.complete(Unit)) resumeDelete.await()
+        }
+        val creates = fixture.requests.count { it.string("method") == "session.create" }
+        val replacementDraft = Draft("The replacement owner's draft").encode()
+        val replacementSelection = "chat-b"
+        val replacementShell = if (holdDraft) old else "new-shell-for-replacement"
+        val replacementAttempt = "replacement-attempt"
+        try {
+            val recovery = compose.runOnIdle {
+                fixture.historyRefusalCode = null
+                fixture.deleteOnHermes(old)
+                fixture.storageUnavailableOnResume = old
+                vm.client?.closeNative()
+                flow<ChatState>(vm, "_chat").value = ChatState(projectionReady = false)
+                flow<TextFieldValue>(vm, "_composer").value = TextFieldValue("Old sign-in words")
+                vm.retryInitialChat()
+            }
+            if (holdDraft) await { vm.chat.value.projectionReady && vm.ui.value.newChatOpening }
+            else runBlocking { withTimeout(10_000) { enteredDelete.await() } }
+            runBlocking {
+                if (holdDraft) app.auth.persist(app.auth.read(owner.origin))
+                app.cache.write(owner, "initial-draft", replacementDraft, protected = true)
+                app.cache.write(owner, "selected-session", replacementSelection, protected = true)
+                app.cache.write(owner, "new-chat-shell", replacementShell, protected = true)
+                app.cache.write(owner, "new-chat-attempt", replacementAttempt, protected = true)
+            }
+            if (holdDraft) {
+                assertNotSame(oldAdmission, app.auth.read(owner.origin).signInAdmission)
+                draftLock.unlock()
+                draftLocked = false
+            } else resumeDelete.complete(Unit)
+            runBlocking { withTimeout(15_000) { recovery.join(); vm.awaitSelection() } }
+            assertEquals("Recovery cleared a newer selection", replacementSelection, runBlocking { app.cache.read(owner, "selected-session") })
+            if (holdDraft) {
+                assertEquals("Recovery overwrote the replacement draft", replacementDraft, runBlocking { app.cache.read(owner, "initial-draft") })
+                assertEquals(replacementShell, runBlocking { app.cache.read(owner, "new-chat-shell") })
+                assertEquals(replacementAttempt, runBlocking { app.cache.read(owner, "new-chat-attempt") })
+                assertEquals("The retired recovery must not open a replacement chat", creates, fixture.requests.count { it.string("method") == "session.create" })
+            }
+        } finally {
+            if (draftLocked) draftLock.unlock()
+            resumeDelete.complete(Unit)
+            app.cache.beforeDeleteForTest = null
+        }
+    }
+
+    @Test fun aHeldFirstChatTransferCannotGiveTheChipToAReplacementSignIn() =
+        deletedFirstChatAction("Retry", pickFile = true, replaceAdmission = true)
+
+    @Test fun aHeldFirstChatTransferCannotGiveTheChipToAReplacementLink() =
+        deletedFirstChatAction("Retry", pickFile = true, replaceLink = true)
+
+    @Test fun aPersistedFirstChatChipSurvivesAnInterruptedSelection() = withFixture(canonical = true) { vm, fixture ->
+        val chat = openFixtureFirstChat(vm)
+        val scope = fixture.scope.session(chat)
+        val chip = pickFirstChatImage(vm)
+        runBlocking { kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.Main) { vm.checkpointNow() } }
+        assertEquals(chip.string("id"), Draft.decodeStored(checkNotNull(runBlocking { app.cache.read(scope, "draft") })).attachments.single().string("id"))
+        runBlocking { app.cache.write(fixture.scope, "initial-draft", Draft("An interrupted transfer").encode(), protected = true) }
+        val retry = compose.runOnIdle {
+            field(vm, "sourceScope", null)
+            flow<ChatState>(vm, "_chat").value = ChatState()
+            flow<List<JSONObject>>(vm, "_attachments").value = emptyList()
+            flow<TextFieldValue>(vm, "_composer").value = TextFieldValue("An interrupted transfer")
+            flow<AppState>(vm, "_ui").value = vm.ui.value.copy(initialChatReady = true)
+            vm.retryInitialChat()
+        }
+        runBlocking { kotlinx.coroutines.withTimeout(15_000) { retry.join(); kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.Main) { vm.awaitSelection() } } }
+        assertEquals(chat, vm.chat.value.sessionId)
+        assertEquals("the scoped file survives the leftover owner draft", chip.string("id"), vm.attachments.value.singleOrNull()?.string("id"))
+    }
+
+    @Test fun removalPurgesTheLiveLegacyChipEvenBeforeItsCheckpoint() = withFixture(canonical = true) { vm, fixture ->
+        val owner = fixture.scope
+        val scope = owner.session("chat-a")
+        val id = java.util.UUID.randomUUID().toString()
+        val source = File(app.cacheDir, "picked-$id").apply { writeBytes(ByteArray(1024) { 7 }) }
+        val file = ChatAttachmentStore.adopt(source, id)
+        val item = json("id" to id, "name" to "legacy.png", "mime" to "image/png", "size" to file.length(),
+            "staged_file" to true, "scope_key" to scope.key)
+        withStallLink(fixture.client) {
+            try {
+                runBlocking { app.cache.write(owner, "chat-glances", json("rows" to JSONObject()).toString(), protected = true) }
+                compose.runOnIdle { flow<List<JSONObject>>(vm, "_attachments").value = listOf(item) }
+                assertNull(runBlocking { app.cache.read(scope, "draft") })
+                val removal = DeviceRemovalAuthority(owner, NativePairing.capture(owner).removalPermit())
+                assertTrue(removal.ifCurrent { NativePairing.clearDeviceId(app, owner) })
+                compose.runOnIdle { vm.forgetScreens(removal) }
+                await { runBlocking { app.cache.read(owner, "chat-glances") } == null }
+                assertFalse("live legacy chip's local bytes are purged without a saved reference", file.exists())
+                val send = compose.runOnIdle { vm.send() }
+                runBlocking { kotlinx.coroutines.withTimeout(12_000) { send.join() } }
+                assertTrue("the removed legacy chip did not stage or submit", fixture.requests.none {
+                    it.string("method") in setOf("image.attach_bytes", "prompt.submit")
+                })
+                assertTrue("the missing file stays on a Not sent row", vm.chat.value.queued.any { row ->
+                    row.notSent() && row.attachments.any { it.string("id") == id }
+                })
+                assertTrue(noticeLog.any { "Review it and try again." in it })
+            } finally { file.delete() }
+        }
+    }
+
+    private fun openFixtureFirstChat(vm: BeaconViewModel): String {
+        val owner = checkNotNull(vm.client).scope
+        saveColdReconnectSignIn(vm)
+        compose.runOnIdle {
+            field(vm, "sourceScope", null)
+            flow<ChatState>(vm, "_chat").value = ChatState()
+            flow<AppState>(vm, "_ui").value = vm.ui.value.copy(tab = "Chat", initialChatReady = false, setupComplete = true)
+            vm.connect(owner.origin)
+        }
+        await { vm.chat.value.sessionId.startsWith("new-") && vm.chat.value.projectionReady && !vm.ui.value.newChatOpening }
+        runBlocking { kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.Main) { vm.awaitSelection() } }
+        return vm.chat.value.sessionId.also { assertEquals(it, runBlocking { app.cache.read(owner, "new-chat-shell") }) }
+    }
+
+    private fun pickFirstChatImage(vm: BeaconViewModel): JSONObject {
+        val image = File.createTempFile("first-chat-", ".png", File(app.cacheDir, "exports").apply { mkdirs() })
+        try {
+            Bitmap.createBitmap(4, 4, Bitmap.Config.ARGB_8888).apply {
+                image.outputStream().use { assertTrue(compress(Bitmap.CompressFormat.PNG, 100, it)) }
+                recycle()
+            }
+            val uri = androidx.core.content.FileProvider.getUriForFile(app, app.packageName + ".files", image)
+            val upload = compose.runOnIdle { vm.upload(uri) }
+            runBlocking { kotlinx.coroutines.withTimeout(10_000) { upload.join() } }
+            return vm.attachments.value.single().also {
+                assertEquals("image/png", it.string("mime"))
+                assertFalse(it.has("staged_base64"))
+                assertArrayEquals(image.readBytes(), requireNotNull(ChatAttachmentStore.file(it, vm.authenticatedScope())).readBytes())
+            }
+        } finally { image.delete() }
+    }
+
+    private fun deletedFirstChatAction(action: String, pickFile: Boolean = false, cleanupFailure: Boolean = false,
+        replaceAdmission: Boolean = false, replaceLink: Boolean = false) = withFixture(canonical = true) { vm, fixture ->
+        val owner = fixture.scope
+        val old = openFixtureFirstChat(vm)
+        val oldScope = owner.session(old)
+        val chip = if (pickFile) pickFirstChatImage(vm) else null
+        val pickedBytes = chip?.let { requireNotNull(ChatAttachmentStore.file(it, oldScope)).readBytes() }
+        val oldRow = chip?.let { item ->
+            assertEquals(oldScope.key, item.string("scope_key"))
+            QueuedMessage("Unsent from the old chat", state = "settled", outcome = CHAT_GONE_OUTCOME,
+                attachments = listOf(item.copy().put("id", java.util.UUID.randomUUID().toString())))
+        }
+        if (oldRow != null) runBlocking { app.cache.changeBox(oldScope) { (it ?: Draft()).copy(queued = listOf(oldRow)) } }
+        // Reopen the persistent first-chat pointer on an empty landing. The first read fails while
+        // the row still exists, so the recovery actions start from the visible Retry card.
+        if (action != "Reconnect") {
+            compose.runOnIdle {
+                fixture.historyRefusalCode = 503
+                field(vm, "sourceScope", null)
+                flow<ChatState>(vm, "_chat").value = ChatState()
+                vm.retryInitialChat()
+            }
+            await { vm.ui.value.newChatError.isNotBlank() && !vm.ui.value.newChatOpening }
+            assertNotNull(runBlocking { app.cache.read(owner, "new-chat-attempt") })
+        }
+        if (cleanupFailure) runBlocking { app.cache.write(owner, "new-chat-shell", "changed-marker", protected = true) }
+        compose.runOnIdle {
+            vm.client?.closeNative()
+            fixture.historyRefusalCode = null
+            fixture.deleteOnHermes(old)
+            fixture.storageUnavailableOnResume = old
+            fixture.holdCreateAcknowledgement = replaceAdmission || replaceLink
+        }
+        if (replaceAdmission || replaceLink) {
+            val pairing = app.getSharedPreferences("native-pairing", Context.MODE_PRIVATE)
+            val deviceKey = NativePairing.accountKey(owner)
+            val originalDeviceId = pairing.getString(deviceKey, null)
+            try {
+                val retry = compose.runOnIdle { vm.retryInitialChat() }
+                await { fixture.hasHeldAcknowledgement() }
+                if (replaceAdmission) {
+                    val replacement = app.auth.read(owner.origin)
+                    runBlocking { app.auth.persist(replacement) }
+                    assertNotEquals(replacement.signInAdmission, app.auth.read(owner.origin).signInAdmission)
+                } else {
+                    val oldLink = NativePairing.capture(owner)
+                    val active = checkNotNull(vm.client).detachedForLogout()
+                    try {
+                        NativePairing.clearDeviceId(app, owner)
+                        runBlocking { NativePairing.link(app, active) }
+                        assertFalse("the link that confirmed the deletion is retired", oldLink.isCurrent())
+                    } finally { active.closeNative() }
+                }
+                fixture.releaseCreateAcknowledgement()
+                runBlocking { kotlinx.coroutines.withTimeout(10_000) { retry.join() } }
+                val waiting = runBlocking { app.cache.read(owner, "initial-draft") }?.let(Draft::decodeStored)
+                assertFalse("retired recovery cannot leave its chip in the next sign-in's initial draft",
+                    waiting?.attachments?.any { it.string("id") == chip!!.string("id") } == true)
+                val retiredRetry = compose.runOnIdle { vm.retryInitialChat() }
+                runBlocking { kotlinx.coroutines.withTimeout(10_000) { retiredRetry.join(); kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.Main) { vm.awaitSelection() } } }
+                assertFalse("retired recovery cannot paint its chip on a replacement chat",
+                    vm.chat.value.sessionId.isNotBlank() && vm.chat.value.sessionId != old && vm.attachments.value.any { it.string("id") == chip!!.string("id") })
+                val send = compose.runOnIdle { vm.send() }
+                runBlocking { kotlinx.coroutines.withTimeout(10_000) { send.join() } }
+                assertTrue(fixture.requests.none { it.string("method") in setOf("prompt.submit", "image.attach_bytes") })
+                return@withFixture
+            } finally {
+                fixture.releaseCreateAcknowledgement()
+                if (replaceLink) pairing.edit().putString(deviceKey, originalDeviceId)
+                    .remove("unlinked:${deviceKey.removePrefix("device:")}").commit()
+            }
+        }
+
+        when (action) {
+            "Reconnect" -> {
+                val reconnect = compose.runOnIdle {
+                    flow<AppState>(vm, "_ui").value = vm.ui.value.copy(connected = false)
+                    vm.connect(owner.origin)
+                }
+                runBlocking { kotlinx.coroutines.withTimeout(25_000) { reconnect.join() } }
+            }
+            "Retry" -> compose.onNodeWithText(shown("Retry")).performClick()
+            "New chat" -> {
+                compose.onNodeWithTag("navigation-toggle").performClick()
+                compose.onNodeWithTag("navigation-new-chat").performClick()
+            }
+            "Send" -> {
+                compose.onNodeWithTag("message-input").performTextReplacement("Send from the first chat")
+                compose.onNodeWithTag("message-send").assertIsEnabled().performClick()
+            }
+        }
+        await { vm.chat.value.sessionId.startsWith("new-") && vm.chat.value.sessionId != old && vm.chat.value.projectionReady }
+        runBlocking { kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.Main) { vm.awaitSelection() } }
+        if (cleanupFailure) {
+            val notice = if (chip == null) "Refresh to finish." else "Your draft is safe. Refresh to finish."
+            assertTrue("cleanup shows '$notice', notices=$noticeLog", noticeLog.any { it.endsWith("'$notice'") })
+            if (chip == null) assertTrue(noticeLog.none { "Your draft is safe" in it })
+            return@withFixture
+        }
+        assertNull(runBlocking { app.cache.read(owner, "new-chat-attempt") })
+        assertEquals("", vm.ui.value.newChatError)
+        assertFalse(vm.ui.value.showSessions)
+        if (action != "Send") {
+            if (chip != null) {
+                val transferred = vm.attachments.value.single()
+                assertEquals("only the replacement chat can stage the transferred chip", owner.session(vm.chat.value.sessionId).key, transferred.string("scope_key"))
+                assertEquals(chip.string("id"), transferred.string("id"))
+            }
+            compose.onNodeWithTag("message-input").performTextReplacement("Send from the first chat")
+            compose.onNodeWithTag("message-send").assertIsEnabled().performClick()
+        }
+        await { fixture.requests.any { it.string("method") == "prompt.submit" } }
+        assertEquals(listOf("Send from the first chat"), fixture.requests.filter { it.string("method") == "prompt.submit" }
+            .map { it.getJSONObject("params").string("text") })
+        if (chip != null) {
+            val fileFrame = fixture.requests.single { it.string("method") == "image.attach_bytes" }.getJSONObject("params")
+            assertEquals(vm.chat.value.sessionId, fileFrame.string("session_id"))
+            assertArrayEquals(pickedBytes, android.util.Base64.decode(fileFrame.string("content_base64"), android.util.Base64.NO_WRAP))
+            val oldSaved = runBlocking { Draft.decodeStored(checkNotNull(app.cache.read(oldScope, "draft"))) }.queued.single()
+            assertEquals(oldRow?.id, oldSaved.id)
+            assertEquals(oldScope.key, oldSaved.attachments.single().string("scope_key"))
+        }
+    }
+
+    @Test fun aDashboardStyleDeletionStillOpensANewChatOnColdConnect() = withFixture(canonical = true) { vm, fixture ->
+        val old = openFixtureFirstChat(vm)
+        val owner = fixture.scope
+        runBlocking { app.cache.delete(owner, "selected-session") }
+        compose.runOnIdle {
+            vm.client?.closeNative()
+            fixture.deleteOnHermes(old)
+            val saved = BeaconViewModel::class.java.getDeclaredField("saved").apply { isAccessible = true }.get(vm) as SavedStateHandle
+            saved.remove<String>("session:${owner.key}")
+            field(vm, "sourceScope", null)
+            flow<ChatState>(vm, "_chat").value = ChatState()
+            vm.connect(owner.origin)
+        }
+        await { vm.chat.value.sessionId.startsWith("new-") && vm.chat.value.sessionId != old &&
+            vm.chat.value.projectionReady && !vm.ui.value.loading && !vm.ui.value.restoringSession && !vm.ui.value.newChatOpening }
+        runBlocking { kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.Main) { vm.awaitSelection() } }
+        assertEquals("", vm.ui.value.newChatError)
+        compose.onNodeWithTag("message-input").performClick().performTextInput("Send after dashboard deletion")
+        await { vm.composer.value.text == "Send after dashboard deletion" && vm.sendRefusal() == null }
+        compose.onNodeWithTag("message-send").assertIsEnabled().performClick()
+        await { fixture.requests.count { it.string("method") == "prompt.submit" } == 1 }
+        assertEquals("Send after dashboard deletion", fixture.requests.single { it.string("method") == "prompt.submit" }.getJSONObject("params").string("text"))
+    }
+
+    @Test fun aDeletedHistoryChatRefusesTheSendAndOffersAUsableNewChat() = historyChatStorageRefused(deleted = true)
+
+    @Test fun aStorageRefusalForAChatStillInHistoryKeepsTheChatAndTheWords() = historyChatStorageRefused(deleted = false)
+
+    @Test fun aDeletedHistoryChatSettlesItsWaitingRowsBeforeSendRecovers() = waitingHistoryRows(sendBeforeProof = false)
+    @Test fun sendJoinsTheHeldHistoryLookupBeforeRecoveringADeletedChat() = waitingHistoryRows(sendBeforeProof = true)
+    @Test fun aReplacementAdmissionRejectsTheHeldHistoryLookupAndSend() = waitingHistoryRows(sendBeforeProof = true, replaceAdmission = true)
+    @Test fun waitingHistoryRowsStayQueuedWhenTheirChatIsPresent() = waitingHistoryRows(sendBeforeProof = true, deleted = false)
+    @Test fun waitingHistoryRowsStayQueuedWhenHistoryReadFails() = waitingHistoryRows(sendBeforeProof = true, deleted = false, readFailure = 503)
+
+    @Test fun sendOnAReselectedDeletedChatKeepsItsOwnNotSentRows() = withFixture(canonical = true) { vm, fixture ->
+        val scope = fixture.scope.session("chat-b")
+        val waiting = QueuedMessage("Waiting in the reselected chat")
+        val freshWords = "The new words on reselection"
+        compose.runOnIdle { vm.selectSession(scope.session) }
+        runBlocking { withTimeout(10_000) { vm.awaitSelection() } }
+        compose.runOnIdle { vm.selectSession("chat-a") }
+        runBlocking { withTimeout(10_000) { vm.awaitSelection() } }
+        runBlocking { app.cache.write(scope, "draft", Draft(queued = listOf(waiting)).encode(), protected = true) }
+        compose.runOnIdle {
+            fixture.deleteOnHermes(scope.session)
+            vm.selectSession(scope.session)
+        }
+        runBlocking { withTimeout(10_000) { vm.awaitSelection() } }
+        assertEquals("Chat unavailable · draft kept", vm.chat.value.status)
+        assertTrue(vm.chat.value.raw.length() == 0)
+        assertTrue("The original waiting row settled in place: ${vm.chat.value.queued.single().encode()}", vm.chat.value.queued.single().notSent())
+        compose.onNodeWithTag("message-input").performTextReplacement(freshWords)
+        compose.onNodeWithTag("message-send").assertIsEnabled().performClick()
+        await { vm.ui.value.showSessions && vm.chat.value.queued.size == 2 }
+        val rows = runBlocking { Draft.decodeStored(checkNotNull(app.cache.read(scope, "draft"))).queued }
+        assertEquals(waiting.id, rows.first().id)
+        assertEquals(listOf(waiting.text, freshWords), rows.map { it.text })
+        assertTrue(rows.all { it.notSent() && it.outcome == CHAT_GONE_OUTCOME })
+        assertTrue(fixture.requests.none { it.string("method") == "prompt.submit" })
+    }
+
+    @Test fun aFailedDeletedHistorySettlementKeepsTheBoxAndOffersRetry() = withFixture(canonical = true) { vm, fixture ->
+        val scope = fixture.scope.session("chat-b")
+        val waiting = QueuedMessage("Waiting when the checkpoint write fails")
+        val original = Draft(queued = listOf(waiting)).encode()
+        runBlocking { app.cache.write(scope, "draft", original, protected = true) }
+        val projection = app.cache.javaClass.getDeclaredField("db").apply { isAccessible = true }.get(app.cache) as ProjectionDb
+        val key = "${scope.key}:${"draft".digest()}"
+        val trigger = "fail_fix17i_box_write"
+        fixture.holdHistoryFor = scope.session
+        fixture.deleteOnHermes(scope.session)
+        compose.runOnIdle { vm.selectSession(scope.session) }
+        try {
+            await { fixture.historyReadHeld.count == 0L }
+            projection.openHelper.writableDatabase.execSQL(
+                "CREATE TRIGGER $trigger BEFORE INSERT ON projections WHEN new.`key` = '$key' " +
+                    "BEGIN SELECT RAISE(ABORT, 'synthetic box write failed'); END"
+            )
+            fixture.releaseHeldHistory.countDown()
+            runBlocking { withTimeout(10_000) { vm.awaitSelection() } }
+            assertEquals(original, runBlocking { app.cache.read(scope, "draft") })
+            assertEquals(listOf(waiting), vm.chat.value.queued)
+            assertEquals("Couldn't load this chat · retry", vm.chat.value.status)
+        } finally {
+            fixture.releaseHeldHistory.countDown()
+            projection.openHelper.writableDatabase.execSQL("DROP TRIGGER IF EXISTS $trigger")
+        }
+        compose.onNodeWithTag("retry-history-settlement").assertIsDisplayed().performClick()
+        runBlocking { withTimeout(10_000) { vm.awaitSelection() } }
+        assertTrue(vm.chat.value.queued.single().notSent())
+        assertEquals(waiting.id, vm.chat.value.queued.single().id)
+    }
+
+    @Test fun retrySendsOnlyTheChosenDeletedHistoryRowWithItsFile() = deletedHistoryRetry(refused = false, offline = false)
+
+    @Test fun retryOfTheLastDeletedHistoryRowRemovesItsEntry() = deletedHistoryRetry(refused = false, offline = false, last = true)
+
+    @Test fun aRefusedDeletedHistoryRetryKeepsTheOriginalFileAndWords() = deletedHistoryRetry(refused = true, offline = false)
+
+    @Test fun anOfflineDeletedHistoryRetryKeepsTheOriginalFileAndWords() = deletedHistoryRetry(refused = false, offline = true)
+
+    @Test fun oneDeletedHistoryRetrySendsAfterSameAccountSignInReplacement() =
+        retryAfterDeletedHistoryStage()
+
+    @Test fun anotherAccountCannotSendAStagedDeletedHistoryRetry() =
+        retryAfterDeletedHistoryStage(replaceAccount = true)
+
+    @Test fun aRetiredLinkCannotSendAStagedDeletedHistoryRetry() =
+        retryAfterDeletedHistoryStage(retireLink = true)
+
+    @Test fun aPendingDeletedHistoryRetryChecksAndSettlesWithoutSubmittingAgain() =
+        retryAfterDeletedHistoryStage(pendingReceipt = true)
+
+    @Test fun aKeptDeletedHistoryRetrySendsWhenOnlyItsRetryFieldsExceedTheOldBudget() =
+        deletedHistoryRetryAtTheLimit(kept = true)
+
+    @Test fun anOversizedInlineDeletedHistoryRetryRefusesBeforeCreatingAChat() =
+        deletedHistoryRetryAtTheLimit(kept = false, refuse = true)
+
+    @Test fun anInlineDeletedHistoryRetryBelowTheRealCapSendsOnce() =
+        deletedHistoryRetryAtTheLimit(kept = false)
+
+    @Test fun aDeletedHistoryRetryThatWouldOverflowTheSourceBoxCreatesNoChat() = withFixture(canonical = true) { vm, fixture ->
+        val owner = fixture.scope
+        val scope = owner.session("chat-b")
+        val row = QueuedMessage("Retry this small row")
+        openDeletedRetrySource(vm, fixture, scope, row)
+        val retained = runBlocking { Draft.decodeStored(checkNotNull(app.cache.read(scope, "draft"))) }
+        val file = json("name" to "another-inline.txt", "scope_key" to scope.key, "staged_base64" to "")
+        val other = QueuedMessage("Keep this other row", attachments = listOf(file), state = "settled", outcome = CHAT_GONE_OUTCOME)
+        val draft = retained.copy(queued = retained.queued + other)
+        val room = MAX_PROJECTION_BYTES - APP_CIPHER_OVERHEAD - draft.encode().toByteArray().size - 1
+        file.put("staged_base64", "A".repeat(room / 4 * 4))
+        val full = draft.encode()
+        assertTrue(MAX_PROJECTION_BYTES - APP_CIPHER_OVERHEAD - full.toByteArray().size in 1..4)
+        try {
+            runBlocking { app.cache.write(scope, "draft", full, protected = true) }
+            val history = runBlocking { app.cache.read(owner, DELETED_HISTORY_KIND) }
+            val start = fixture.requests.size
+            val retry = checkNotNull(compose.runOnIdle { vm.retryQueued(row.id) })
+            runBlocking { withTimeout(90_000) { retry.join() } }
+            val methods = fixture.requests.drop(start).map { it.string("method") }
+            InstrumentationRegistry.getInstrumentation().sendStatus(2, android.os.Bundle().apply {
+                putString("retry_source_limit", "creates=${methods.count { it == "session.create" }} " +
+                    "submits=${methods.count { it == "prompt.submit" }} chat=${vm.chat.value.sessionId} notice=${vm.ui.value.notice}")
+            })
+            assertEquals("The source box needs room for its Retry target marker", "Too large to send.", vm.ui.value.notice)
+            assertEquals(scope.session, vm.chat.value.sessionId)
+            assertFalse("No target was created", "session.create" in methods)
+            assertFalse("Nothing was submitted", "prompt.submit" in methods)
+            assertEquals(full, runBlocking { app.cache.read(scope, "draft") })
+            assertEquals(history, runBlocking { app.cache.read(owner, DELETED_HISTORY_KIND) })
+            compose.onNodeWithTag("queue-retry:${row.id}").assertExists()
+        } finally {
+            runBlocking { app.cache.delete(scope, "draft") }
+        }
+    }
+
+    private fun deletedHistoryRetryAtTheLimit(kept: Boolean, refuse: Boolean = false) =
+        withFixture(canonical = !kept) { vm, fixture ->
+            val scope = fixture.scope.session("chat-b")
+            val pick = File.createTempFile("retry-at-limit-", ".png", app.cacheDir)
+            var adopted: File? = null
+            try {
+                val bitmap = Bitmap.createBitmap(2, 2, Bitmap.Config.ARGB_8888)
+                try { pick.outputStream().use { assertTrue(bitmap.compress(Bitmap.CompressFormat.PNG, 100, it)) } }
+                finally { bitmap.recycle() }
+                // Slash-heavy base64 nears the local receipt cap while the original upload fits the wire limit.
+                pick.appendBytes(ByteArray(3 * 1024 * 1024 - 2048) { 0xff.toByte() })
+                val bytes = pick.readBytes()
+                val base64 = android.util.Base64.encodeToString(bytes, android.util.Base64.NO_WRAP)
+                val currentFile = ChatAttachmentStore.picked(pick, "retry.png", "image/png", scope, false to AttachmentLimits())
+                assertTrue(currentFile.getLong(INLINE_RECEIPT_BYTES) > 0)
+                val inline = currentFile.copy().apply {
+                    remove(INLINE_RECEIPT_BYTES)
+                    remove("staged_file")
+                    remove("size")
+                    put("staged_base64", base64)
+                }
+                // Legacy wire staging saves no extra attachment references in the receipt for the kept case.
+                fixture.answerLegacyImageAttach = kept
+                fixture.stagedFileRelay = !kept
+                fixture.client.closeNative()
+                if (kept) adopted = ChatAttachmentStore.adopt(pick, currentFile.getString("id"), scope)
+                val file = if (kept) currentFile else inline
+                val row = QueuedMessage("Retry at the local size limit", attachments = listOf(file))
+                val admission = checkNotNull(app.auth.read(scope.origin).signInAdmission)
+                fun receipt(text: String, attachment: JSONObject, retry: Boolean) =
+                    PendingSend.create(scope, Draft(text, attachments = listOf(attachment)), row).copy(
+                        state = SEND_PREPARING, deletedRetryChat = scope.session.takeIf { retry }.orEmpty(),
+                        deletedRetryAdmission = admission.id.takeIf { retry }.orEmpty(),
+                    )
+                fun size(send: PendingSend) = send.encode().toByteArray().size + APP_CIPHER_OVERHEAD
+                val measured = size(receipt(row.text, inline, retry = !kept))
+                val headroom = if (refuse) -1 else if (kept) 1 else 384
+                val padded = row.copy(text = row.text + "x".repeat(MAX_PROJECTION_BYTES - measured - headroom))
+                receipt(padded.text, file, retry = false).requireQueueReceiptFits()
+                assertEquals(MAX_PROJECTION_BYTES - headroom, size(receipt(padded.text, inline, retry = !kept)))
+                if (kept) assertTrue(size(receipt(padded.text, inline, retry = true)) > MAX_PROJECTION_BYTES)
+                openDeletedRetrySource(vm, fixture, scope, padded)
+                val retryTag = "queue-retry:${row.id}"
+                compose.onNodeWithTag(retryTag).assertExists()
+                val sourceBefore = runBlocking { app.cache.read(scope, "draft") }
+                val historyBefore = runBlocking { app.cache.read(fixture.scope, DELETED_HISTORY_KIND) }
+                val target = fixture.scope.session("new-2")
+                val targetBefore = runBlocking { app.cache.readMany(target, listOf("draft", "pending")) }
+                val probeField = BeaconViewModel::class.java.getDeclaredField("connectionProbe").apply { isAccessible = true }
+                val probeBefore = compose.runOnIdle { probeField.get(vm) }
+                val firstRequest = fixture.requests.size
+                val submissions = { fixture.requests.filter { it.string("method") == "prompt.submit" } }
+                fun retry() {
+                    val action = checkNotNull(compose.runOnIdle { vm.retryQueued(row.id) })
+                    runBlocking { withTimeout(90_000) { action.join() } }
+                }
+                retry()
+                val creates = fixture.requests.drop(firstRequest).count { it.string("method") == "session.create" }
+                InstrumentationRegistry.getInstrumentation().sendStatus(2, android.os.Bundle().apply {
+                    putString("retry_limit", "kept=$kept headroom=$headroom creates=$creates submits=${submissions().size} " +
+                        "probe=${compose.runOnIdle { probeField.get(vm) !== probeBefore }} chat=${vm.chat.value.sessionId} " +
+                        "notice=${vm.ui.value.notice} error=${vm.ui.value.error}")
+                })
+                if (refuse) {
+                    repeat(2) { tap ->
+                        if (tap > 0) retry()
+                        assertEquals("The real size refusal uses the existing notice", "Too large to send.", vm.ui.value.notice)
+                        assertEquals(scope.session, vm.chat.value.sessionId)
+                        assertTrue(vm.chat.value.confirmedDeleted)
+                        assertTrue(vm.ui.value.connected)
+                        assertSame(probeBefore, compose.runOnIdle { probeField.get(vm) })
+                        assertTrue(fixture.requests.drop(firstRequest).none {
+                            it.string("method") == "session.create" || it.string("path") == "/api/auth/me"
+                        })
+                        assertTrue(submissions().isEmpty())
+                        assertEquals(sourceBefore, runBlocking { app.cache.read(scope, "draft") })
+                        assertEquals(targetBefore, runBlocking { app.cache.readMany(target, listOf("draft", "pending")) })
+                        assertEquals(historyBefore, runBlocking { app.cache.read(fixture.scope, DELETED_HISTORY_KIND) })
+                        compose.onNodeWithTag(retryTag).assertExists()
+                    }
+                } else {
+                    assertEquals("Retry submits the original message once", 1, submissions().size)
+                    assertEquals(padded.text, submissions().single().getJSONObject("params").string("text"))
+                    val attachment = if (kept) fixture.requests.single { it.string("path") == "/api/files/upload" }
+                        .getJSONObject("body").string("data_url").substringAfter(',')
+                    else fixture.requests.single { it.string("method") == "image.attach_bytes" }
+                        .getJSONObject("params").string("content_base64")
+                    assertArrayEquals(bytes, android.util.Base64.decode(attachment, android.util.Base64.DEFAULT))
+                    assertNull(runBlocking { app.cache.read(fixture.scope, DELETED_HISTORY_KIND) })
+                }
+            } finally {
+                adopted?.delete()
+                pick.delete()
+                runBlocking { app.cache.delete(scope, "draft") }
+            }
+        }
+
+    @Test fun aClosedDeletedHistoryRetryChecksItsLostReceiptAfterSameAccountReplacement() =
+        closedDeletedHistoryRetryReceipt()
+
+    @Test fun aClosedDeletedHistoryRetryDoesNotCheckItsReceiptForAnotherAccount() =
+        closedDeletedHistoryRetryReceipt(replaceAccount = true)
+
+    @Test fun aClosedDeletedHistoryRetryDoesNotCheckItsReceiptAfterLinkRetirement() =
+        closedDeletedHistoryRetryReceipt(retireLink = true)
+
+    private fun closedDeletedHistoryRetryReceipt(replaceAccount: Boolean = false, retireLink: Boolean = false) =
+        withFixture(canonical = true) { vm, fixture -> withStallLink(fixture.client) {
+            val owner = fixture.scope
+            val scope = owner.session("chat-b")
+            val row = QueuedMessage("First Retry answer is lost")
+            val next = QueuedMessage("Next row in the closed target")
+            fun submits() = fixture.requests.filter { it.string("method") == "prompt.submit" }.map { it.getJSONObject("params") }
+            openDeletedRetrySource(vm, fixture, scope, row)
+            fixture.holdPromptAcknowledgement = true
+            try {
+                val retry = checkNotNull(compose.runOnIdle { vm.retryQueued(row.id) })
+                compose.waitUntil(20_000) { fixture.hasHeldAcknowledgement() }
+                val first = submits().single()
+                val target = owner.session(first.getString("session_id"))
+                val submission = first.getString("submission_id")
+                val admissionId = fixture.canonicalAdmissions.keys.single()
+                assertEquals(1, fixture.canonicalAdmissionsFor(submission))
+                val receipt = checkNotNull(runBlocking { app.cache.read(target, "pending") })
+                assertEquals("canonical", PendingSend.decode(target, receipt).state)
+                // A resume can recover the input-to-admission identity from Hermes' retained events.
+                val beforeTerminal = fixture.canonicalAdmissions.getValue(admissionId).copy().put("input_id", submission)
+                fixture.retainNativeEvent(target.session, "session.info", json("pending" to JSONArray().put(beforeTerminal)))
+                fixture.persistCanonicalUserRow(admissionId)
+                fixture.setCanonicalAdmission(admissionId, "terminal", "completed")
+                compose.runOnIdle { vm.selectSession("chat-a") }
+                runBlocking { withTimeout(20_000) { vm.awaitSelection() } }
+                compose.runOnIdle { field(vm, "client", null) }
+                assertEquals("chat-a", vm.chat.value.sessionId)
+                fixture.dropHeldAcknowledgements()
+                runBlocking { withTimeout(20_000) { retry.join() } }
+                HermesReach.answered(owner.origin)
+                assertEquals(receipt, runBlocking { app.cache.read(target, "pending") })
+                val oldAdmission = checkNotNull(fixture.client.capturedSignInAdmission())
+                val auth = app.auth.read(owner.origin)
+                runBlocking {
+                    app.cache.changeBox(target) { checkNotNull(it).copy(queued = it.queued + next) }
+                    app.auth.persist(if (replaceAccount) auth.copy(owner = "different-ui-fixture-owner") else auth)
+                }
+                val saved = app.auth.read(owner.origin)
+                val currentAdmission = checkNotNull(saved.signInAdmission)
+                assertNotSame(oldAdmission, currentAdmission)
+                val replacement = fixture.freshClientFor(saved).also { it.markAuthPersisted(currentAdmission) }
+                try {
+                    if (retireLink) NativePairing.clearDeviceId(app, owner)
+                    val maySettle = !replaceAccount && !retireLink
+                    fixture.holdPromptAcknowledgement = maySettle
+                    val from = fixture.requests.size
+                    compose.runOnIdle { field(vm, "client", replacement) }
+                    val drain = closedDeletedRetryDrain(vm, target)
+                    if (maySettle) {
+                        compose.waitUntil(20_000) { fixture.hasHeldAcknowledgement() || drain?.isActive != true }
+                        if (fixture.hasHeldAcknowledgement()) {
+                            val nextAdmission = fixture.canonicalAdmissions.keys.single { it != admissionId }
+                            fixture.setCanonicalAdmission(nextAdmission, "terminal", "completed")
+                            fixture.releasePromptAcknowledgement()
+                        }
+                    }
+                    runBlocking { withTimeout(20_000) { drain?.join() } }
+                    val checks = fixture.requests.drop(from).count {
+                        it.string("method") == "prompt.receipt" && it.optJSONObject("params")?.string("admission_id") == admissionId
+                    }
+                    InstrumentationRegistry.getInstrumentation().sendStatus(2, android.os.Bundle().apply {
+                        putString("closed_retry", "maySettle=$maySettle receipts=$checks submits=${submits().size} chat=${vm.chat.value.sessionId}")
+                    })
+                    assertEquals("Only the current same-account and link may reconcile the closed receipt", if (maySettle) 1 else 0, checks)
+                    assertEquals(if (maySettle) listOf(row.text, next.text) else listOf(row.text), submits().map { it.string("text") })
+                    assertEquals("chat-a", vm.chat.value.sessionId)
+                    if (maySettle) {
+                        assertNull(runBlocking { app.cache.read(target, "pending") })
+                        assertNull(runBlocking { app.cache.read(owner, DELETED_HISTORY_KIND) })
+                        assertEquals(1, fixture.userRowsIn(target.session, row.text).size)
+                    } else {
+                        assertEquals(receipt, runBlocking { app.cache.read(target, "pending") })
+                        assertNotNull(runBlocking { app.cache.read(owner, DELETED_HISTORY_KIND) })
+                    }
+                } finally { replacement.closeNative() }
+            } finally { fixture.releasePromptAcknowledgement() }
+        } }
+
+    @Test fun aClosedUnsentDeletedHistoryRetryWaitsForTheOwnersTapAfterReplacement() =
+        withFixture(canonical = true) { vm, fixture -> withStallLink(fixture.client) {
+            val owner = fixture.scope
+            val scope = owner.session("chat-b")
+            val row = QueuedMessage("The closed staged row waits for Retry")
+            val staged = CompletableDeferred<Scope>()
+            val release = CompletableDeferred<Unit>()
+            fun submits() = fixture.requests.filter { it.string("method") == "prompt.submit" }
+            openDeletedRetrySource(vm, fixture, scope, row)
+            compose.runOnIdle { vm.afterDeletedHistoryRetryStageForTest = { scope -> staged.complete(scope); release.await() } }
+            try {
+                val retry = checkNotNull(compose.runOnIdle { vm.retryQueued(row.id) })
+                val target = runBlocking { withTimeout(20_000) { staged.await() } }
+                val before = checkNotNull(runBlocking { app.cache.read(target, "draft") })
+                assertNull(runBlocking { app.cache.read(target, "pending") })
+                val auth = app.auth.read(owner.origin)
+                runBlocking { app.auth.persist(auth) }
+                val saved = app.auth.read(owner.origin)
+                val admission = checkNotNull(saved.signInAdmission)
+                assertNotSame(auth.signInAdmission, admission)
+                val replacement = fixture.freshClientFor(saved).also { it.markAuthPersisted(admission) }
+                try {
+                    compose.runOnIdle {
+                        field(vm, "client", replacement)
+                        vm.selectSession("chat-a")
+                        vm.afterDeletedHistoryRetryStageForTest = null
+                    }
+                    release.complete(Unit)
+                    runBlocking { withTimeout(20_000) { retry.join(); vm.awaitSelection() } }
+                    val drain = closedDeletedRetryDrain(vm, target)
+                    runBlocking { withTimeout(20_000) { drain?.join() } }
+                    assertTrue(submits().isEmpty())
+                    assertNull(runBlocking { app.cache.read(target, "pending") })
+                    assertEquals(before, runBlocking { app.cache.read(target, "draft") })
+                    compose.runOnIdle { vm.selectSession(scope.session, reopen = true, localOnly = true) }
+                    runBlocking { withTimeout(20_000) { vm.awaitSelection() } }
+                    compose.onNodeWithTag("queue-retry:${row.id}").assertExists()
+                    val tapped = checkNotNull(compose.runOnIdle { vm.retryQueued(row.id) })
+                    runBlocking { withTimeout(20_000) { tapped.join() } }
+                    assertEquals(row.text, submits().single().getJSONObject("params").string("text"))
+                    assertNull(runBlocking { app.cache.read(owner, DELETED_HISTORY_KIND) })
+                } finally { replacement.closeNative() }
+            } finally {
+                release.complete(Unit)
+                compose.runOnIdle { vm.afterDeletedHistoryRetryStageForTest = null }
+            }
+        } }
+
+    private fun closedDeletedRetryDrain(vm: BeaconViewModel, target: Scope): Job? {
+        val listing = checkNotNull(compose.runOnIdle { vm.drainOfflineOutbox(openQueue = false) })
+        runBlocking { withTimeout(20_000) { listing.join() } }
+        return compose.runOnIdle {
+            val jobs = BeaconViewModel::class.java.getDeclaredField("outboxSends").apply { isAccessible = true }.get(vm) as Map<*, *>
+            jobs[target.key] as? Job
+        }
+    }
+
+    private fun retryAfterDeletedHistoryStage(replaceAccount: Boolean = false, retireLink: Boolean = false,
+        pendingReceipt: Boolean = false) =
+        withFixture(canonical = true) { vm, fixture -> withStallLink(fixture.client) {
+            val owner = fixture.scope
+            val scope = owner.session("chat-b")
+            var replacement: dev.hermes.android.data.BeaconClient? = null
+            val source = File.createTempFile("held-deleted-retry-", ".png", app.cacheDir)
+            val bitmap = Bitmap.createBitmap(4, 4, Bitmap.Config.ARGB_8888)
+            try { source.outputStream().use { assertTrue(bitmap.compress(Bitmap.CompressFormat.PNG, 100, it)) } }
+            finally { bitmap.recycle() }
+            val bytes = source.readBytes()
+            val id = java.util.UUID.randomUUID().toString()
+            val kept = ChatAttachmentStore.adopt(source, id, owner = scope)
+            val file = json("id" to id, "scope_key" to scope.key, "name" to "retry.png", "mime" to "image/png",
+                "size" to bytes.size, "staged_file" to true)
+            val row = QueuedMessage("Send this row after sign-in", attachments = listOf(file))
+            val staged = CompletableDeferred<Scope>()
+            val release = CompletableDeferred<Unit>()
+            fun prompts() = fixture.requests.filter { it.string("method") == "prompt.submit" }
+            try {
+                fixture.stagedFileRelay = true
+                fixture.client.closeNative()
+                val oldLink = checkNotNull(NativePairing.capture(owner).deviceId)
+                openDeletedRetrySource(vm, fixture, scope, row)
+                val oldAdmission = checkNotNull(app.auth.read(owner.origin).signInAdmission)
+                compose.runOnIdle {
+                    vm.afterDeletedHistoryRetryStageForTest = { target -> staged.complete(target); release.await() }
+                }
+                val original = checkNotNull(compose.runOnIdle { vm.retryQueued(row.id) })
+                val target = runBlocking { withTimeout(15_000) { staged.await() } }
+                val originalSource = checkNotNull(runBlocking { app.cache.read(scope, "draft") })
+                val originalTarget = checkNotNull(runBlocking { app.cache.read(target, "draft") })
+                val originalAttempt = Draft.decodeStored(originalTarget).queued.single()
+                assertEquals(oldAdmission.id, originalAttempt.deletedRetryAdmission)
+                assertNull(runBlocking { app.cache.read(target, "pending") })
+                assertTrue(prompts().isEmpty())
+                val pending = if (pendingReceipt) {
+                    fixture.receiptsOnlyForAdmissions = true
+                    PendingSend.create(target, Draft(originalAttempt.text, attachments = originalAttempt.attachments), originalAttempt)
+                        .copy(state = "canonical", admissionId = "retained-retry-admission", staged = "[]").also { send ->
+                            assertTrue(runBlocking { app.cache.claimQueued(send)?.ready == true })
+                        }
+                } else null
+
+                val auth = app.auth.read(owner.origin)
+                runBlocking { app.auth.persist(if (replaceAccount) auth.copy(owner = "different-ui-fixture-owner") else auth) }
+                val saved = app.auth.read(owner.origin)
+                val admission = checkNotNull(saved.signInAdmission)
+                assertNotSame(oldAdmission, admission)
+                val active = fixture.freshClientFor(saved).also { it.markAuthPersisted(admission) }
+                replacement = active
+                if (retireLink) {
+                    NativePairing.clearDeviceId(app, owner)
+                    assertTrue(NativePairing.capture(owner).unlinked)
+                } else assertEquals(oldLink, NativePairing.capture(owner).deviceId)
+                release.complete(Unit)
+                runBlocking { withTimeout(15_000) { original.join() } }
+                assertTrue(prompts().isEmpty())
+
+                compose.runOnIdle {
+                    vm.afterDeletedHistoryRetryStageForTest = null
+                    field(vm, "client", active)
+                    vm.selectSession(scope.session, reopen = true, localOnly = true)
+                }
+                runBlocking { withTimeout(15_000) { vm.awaitSelection() } }
+                if (replaceAccount || retireLink) {
+                    assertFalse(vm.chat.value.confirmedDeleted)
+                    compose.onNodeWithTag("queue-retry:${row.id}").assertDoesNotExist()
+                    assertTrue(prompts().isEmpty())
+                    assertEquals(originalSource, runBlocking { app.cache.read(scope, "draft") })
+                    assertEquals(originalTarget, runBlocking { app.cache.read(target, "draft") })
+                } else if (pending != null) {
+                    assertTrue(vm.chat.value.confirmedDeleted)
+                    val retry = checkNotNull(compose.runOnIdle { vm.retryQueued(row.id) })
+                    runBlocking { withTimeout(20_000) { retry.join(); vm.awaitSelection() } }
+                    assertTrue("The pending submission is checked by its receipt", fixture.requests.any {
+                        it.string("method") == "prompt.receipt" && it.optJSONObject("params")?.string("admission_id") == pending.admissionId
+                    })
+                    assertEquals(pending.encode(), runBlocking { app.cache.read(target, "pending") })
+                    assertEquals(originalSource, runBlocking { app.cache.read(scope, "draft") })
+                    assertTrue(prompts().isEmpty())
+                    fixture.localAdmissionReceipts[pending.admissionId] =
+                        fixture.settledAdmissionReceipt(pending.admissionId, target.session, "completed").put("user_row_id", "9001").apply {
+                            getJSONObject("ref").put("profile_id", "synthetic-authority-alpha")
+                        }
+                    runBlocking { withTimeout(20_000) { compose.runOnIdle { vm.reconcileSend() }.join() } }
+                    assertNull(runBlocking { app.cache.read(target, "pending") })
+                    assertNull(runBlocking { app.cache.read(owner, DELETED_HISTORY_KIND) })
+                    assertTrue(prompts().isEmpty())
+                } else {
+                    assertTrue(vm.chat.value.confirmedDeleted)
+                    compose.onNodeWithTag("queue-retry:${row.id}").assertExists()
+                    fixture.holdPromptAcknowledgement = true
+                    val retry = checkNotNull(compose.runOnIdle { vm.retryQueued(row.id) })
+                    try {
+                        compose.waitUntil(20_000) { fixture.hasHeldAcknowledgement() || retry.isCompleted }
+                        assertEquals("One Retry after replacement must submit the staged row", listOf(row.text),
+                            prompts().map { it.getJSONObject("params").string("text") })
+                        val won = PendingSend.decode(target, checkNotNull(runBlocking { app.cache.read(target, "pending") }))
+                        assertEquals(admission.id, won.deletedRetryAdmission)
+                        assertNotEquals(originalAttempt.submissionId, won.submissionId)
+                    } finally { fixture.releasePromptAcknowledgement() }
+                    runBlocking { withTimeout(20_000) { retry.join(); vm.awaitSelection() } }
+                    assertEquals(1, prompts().size)
+                    val attachment = fixture.requests.single { it.string("method") == "image.attach_bytes" }.getJSONObject("params")
+                    assertArrayEquals(bytes, android.util.Base64.decode(attachment.string("content_base64"), android.util.Base64.DEFAULT))
+                    assertNull(runBlocking { app.cache.read(target, "pending") })
+                    assertTrue(Draft.decodeStored(checkNotNull(runBlocking { app.cache.read(scope, "draft") })).queued.isEmpty())
+                    assertNull(runBlocking { app.cache.read(owner, DELETED_HISTORY_KIND) })
+                }
+            } finally {
+                release.complete(Unit)
+                compose.runOnIdle { vm.afterDeletedHistoryRetryStageForTest = null }
+                replacement?.closeNative()
+                kept.delete()
+                source.delete()
+            }
+        } }
+
+    @Test fun aLegacyInlineAttachmentRetriesOnceFromDeletedHistory() = withFixture(canonical = true) { vm, fixture ->
+        val scope = fixture.scope.session("chat-b")
+        val bytes = ByteArray(5 * 1024 * 1024) { (it % 127).toByte() }
+        val inline = json("id" to java.util.UUID.randomUUID().toString(), "state" to "ready", "scope_key" to scope.key,
+            "name" to "legacy-inline.png", "mime" to "image/png", "staged_base64" to android.util.Base64.encodeToString(bytes, android.util.Base64.NO_WRAP))
+        val row = QueuedMessage("Retry the 1.2.8 inline attachment", attachments = listOf(inline))
+        fixture.stagedFileRelay = true
+        fixture.client.closeNative()
+        openDeletedRetrySource(vm, fixture, scope, row)
+        val retry = checkNotNull(compose.runOnIdle { vm.retryQueued(row.id) })
+        runBlocking { withTimeout(90_000) { retry.join() } }
+        val prompt = fixture.requests.single { it.string("method") == "prompt.submit" }.getJSONObject("params")
+        assertEquals(row.text, prompt.string("text"))
+        val attachment = fixture.requests.single { it.string("method") == "image.attach_bytes" }.getJSONObject("params")
+        assertArrayEquals(bytes, android.util.Base64.decode(attachment.string("content_base64"), android.util.Base64.DEFAULT))
+        assertNull(runBlocking { app.cache.read(fixture.scope, DELETED_HISTORY_KIND) })
+    }
+
+    @Test fun removedPhoneDropsItsDeletedRowFromTheOpenHistory() = withFixture(canonical = true) { vm, fixture ->
+        val owner = fixture.scope
+        val scope = owner.session("chat-b")
+        val row = QueuedMessage("Keep until this phone is removed")
+        withStallLink(fixture.client) {
+            openDeletedRetrySource(vm, fixture, scope, row)
+            compose.onNodeWithTag("navigation-toggle").performClick()
+            runBlocking { withTimeout(15_000) { compose.runOnIdle { vm.refreshSessions(joinActive = true) }.join() } }
+            compose.onNodeWithTag("history-row:${scope.session}").assertIsDisplayed()
+            val otherProfile = json("session_id" to "other-profile", "_local_deleted" to true,
+                "_scope_key" to owner.copy(profile = "coder").key)
+            val otherAccount = json("session_id" to "other-account", "_local_deleted" to true,
+                "_scope_key" to owner.copy(owner = "different-ui-fixture-owner").key)
+            val signIn = checkNotNull(app.auth.read(owner.origin).signInAdmission)
+            val removed = compose.runOnIdle {
+                flow<AppState>(vm, "_ui").value = vm.ui.value.copy(localDeletedChats = vm.ui.value.localDeletedChats + listOf(otherProfile, otherAccount))
+                vm.viewModelScope.async { vm.markRemovedDevice(fixture.client, fixture.client.stallPermit()) }
+            }
+            assertTrue(runBlocking { withTimeout(15_000) { removed.await() } })
+            assertTrue(vm.ui.value.showSessions)
+            assertTrue(vm.ui.value.authenticated)
+            assertSame(signIn, app.auth.read(owner.origin).signInAdmission)
+            assertEquals("Removal must immediately drop just the matching projected History row", listOf(otherProfile, otherAccount),
+                vm.ui.value.localDeletedChats)
+            compose.onNodeWithTag("history-row:${scope.session}").assertDoesNotExist()
+        }
+    }
+
+    @Test fun removedPhoneDropsItsDeletedRowFromBothOpenHistories() = withFixture(canonical = true) { first, fixture ->
+        val owner = fixture.scope
+        val scope = owner.session("chat-b")
+        val controls = listOf(
+            json("session_id" to "other-profile", "_local_deleted" to true, "_scope_key" to owner.copy(profile = "coder").key),
+            json("session_id" to "other-account", "_local_deleted" to true, "_scope_key" to owner.copy(owner = "different-ui-fixture-owner").key)
+        )
+        withStallLink(fixture.client) {
+            openDeletedRetrySource(first, fixture, scope, QueuedMessage("Keep while both windows are open"))
+            compose.onNodeWithTag("navigation-toggle").performClick()
+            runBlocking { withTimeout(15_000) { compose.runOnIdle { first.refreshSessions(joinActive = true) }.join() } }
+            compose.onNodeWithTag("history-row:${scope.session}").assertIsDisplayed()
+
+            val auth = app.auth.read(owner.origin)
+            val signIn = checkNotNull(auth.signInAdmission)
+            val secondClient = fixture.freshClientFor(auth, app.auth)
+            val secondStore = ViewModelStore()
+            try {
+                val second = compose.runOnIdle {
+                    ViewModelProvider(secondStore, viewModelFactory { initializer { BeaconViewModel(app, SavedStateHandle()) } })[BeaconViewModel::class.java].also {
+                        field(it, "originGeneration", 100)
+                        field(it, "client", secondClient)
+                        flow<AppState>(it, "_ui").value = first.ui.value.copy(localDeletedChats = emptyList())
+                        it.toggleSessions(show = true)
+                    }
+                }
+                runBlocking { withTimeout(15_000) { compose.runOnIdle { second.refreshSessions(joinActive = true) }.join() } }
+                val removed = compose.runOnIdle {
+                    listOf(first, second).forEach { model ->
+                        val state = model.ui.value
+                        assertTrue(state.showSessions)
+                        assertEquals(scope.session, state.localDeletedChats.single().string("session_id"))
+                        flow<AppState>(model, "_ui").value = state.copy(localDeletedChats = state.localDeletedChats + controls)
+                    }
+                    second.viewModelScope.async { second.markRemovedDevice(secondClient, secondClient.stallPermit()) }
+                }
+                assertTrue(runBlocking { withTimeout(15_000) { removed.await() } })
+                assertTrue(NativePairing.capture(owner).unlinked)
+                assertSame(signIn, app.auth.read(owner.origin).signInAdmission)
+                compose.runOnIdle {
+                    assertTrue(second.ui.value.showSessions && second.ui.value.authenticated)
+                    assertTrue(first.ui.value.showSessions && first.ui.value.authenticated)
+                    assertEquals("The removing window must keep only the unrelated projected rows", controls, second.ui.value.localDeletedChats)
+                    assertEquals("The first live History must drop only the retired row", controls, first.ui.value.localDeletedChats)
+                }
+                compose.onNodeWithTag("history-row:${scope.session}").assertDoesNotExist()
+            } finally {
+                compose.runOnIdle { secondStore.clear(); secondClient.closeNative() }
+            }
+        }
+    }
+
+    @Test fun relinkingBeforeRemovalNotificationKeepsTheNewHistoryRow() = withFixture(canonical = true) { vm, fixture ->
+        val owner = fixture.scope
+        val scope = owner.session("chat-b")
+        val pairing = app.getSharedPreferences("native-pairing", Context.MODE_PRIVATE)
+        val removalKey = NativePairing.unlinkedKey(owner)
+        val delivered = CompletableDeferred<Unit>()
+        val listener = SharedPreferences.OnSharedPreferenceChangeListener { _, key -> if (key == removalKey) delivered.complete(Unit) }
+        val refresh = BeaconViewModel::class.java.getDeclaredMethod("refreshLocalDeletedHistory", Continuation::class.java)
+            .apply { isAccessible = true }
+        val title = "Saved after linking again"
+        withStallLink(fixture.client) {
+            openDeletedRetrySource(vm, fixture, scope, QueuedMessage("Keep a local History row"))
+            compose.onNodeWithTag("navigation-toggle").performClick()
+            runBlocking { withTimeout(15_000) { compose.runOnIdle { vm.refreshSessions(joinActive = true) }.join() } }
+            compose.onNodeWithTag("history-row:${scope.session}").assertIsDisplayed()
+            val original = NativePairing.capture(owner)
+            pairing.registerOnSharedPreferenceChangeListener(listener)
+            try {
+                compose.runOnIdle {
+                    // The IO retirement posts to the main looper. Publish the relinked row before returning to it.
+                    runBlocking {
+                        withTimeout(15_000) {
+                            withContext(Dispatchers.IO) { NativePairing.clearDeviceId(app, owner) }
+                            assertTrue(NativePairing.capture(owner).unlinked)
+                            val linkOnly = fixture.client.detachedForLogout()
+                            try { assertNotNull(NativePairing.link(app, linkOnly)) } finally { linkOnly.closeNative() }
+                            val relinked = NativePairing.capture(owner)
+                            assertFalse(original.isCurrent())
+                            assertEquals(original.deviceId, relinked.deviceId)
+                            app.cache.edit { rememberDeletedHistoryChat(scope, title, relinked) }
+                            suspendCoroutineUninterceptedOrReturn<Unit> { refresh.invoke(vm, it) }
+                        }
+                    }
+                    assertFalse("The retirement notification is still queued", delivered.isCompleted)
+                    assertEquals(listOf(title), vm.ui.value.localDeletedChats.map { it.string("title") })
+                }
+                runBlocking { withTimeout(15_000) { delivered.await() } }
+                compose.runOnIdle {
+                    assertEquals("The late notification must keep the relinked projection", listOf(title),
+                        vm.ui.value.localDeletedChats.map { it.string("title") })
+                }
+                compose.onNodeWithTag("history-row:${scope.session}").assertIsDisplayed()
+            } finally {
+                pairing.unregisterOnSharedPreferenceChangeListener(listener)
+            }
+        }
+    }
+
+    @Test fun changingTheSourceAfterRetryPreparationLeavesBothBoxesAlone() = withFixture(canonical = true) { vm, fixture ->
+        val owner = fixture.scope
+        val source = owner.session("chat-b")
+        val target = owner.session("chat-a")
+        val row = QueuedMessage("Preserve the updated box")
+        openDeletedRetrySource(vm, fixture, source, row)
+        val admission = checkNotNull(app.auth.read(owner.origin).signInAdmission)
+        val link = NativePairing.capture(owner)
+        runBlocking {
+            val original = Draft.decodeStored(checkNotNull(app.cache.read(source, "draft")))
+            val newer = original.copy(text = "Draft changed during preparation").encode()
+            val targetBox = Draft("The target's draft").encode()
+            app.cache.write(target, "draft", targetBox, protected = true)
+            assertNull(app.cache.stageDeletedHistoryRetry(source, target, original.queued.single(), admission, link,
+                beforeCommitForTest = { app.cache.write(source, "draft", newer, protected = true) }) {
+                app.auth.signInCurrent(owner.origin, admission) && link.isCurrent()
+            })
+            assertEquals(newer, app.cache.read(source, "draft"))
+            assertEquals(targetBox, app.cache.read(target, "draft"))
+            assertNull(app.cache.read(target, "pending"))
+        }
+    }
+
+    private fun openDeletedRetrySource(vm: BeaconViewModel, fixture: NativeExperienceFixture, scope: Scope, row: QueuedMessage) {
+        runBlocking { app.cache.write(scope, "draft", Draft(queued = listOf(row)).encode(), protected = true) }
+        compose.runOnIdle {
+            fixture.deleteOnHermes(scope.session)
+            vm.selectSession(scope.session, reopen = true)
+        }
+        runBlocking { withTimeout(45_000) { vm.awaitSelection() } }
+        assertTrue(vm.chat.value.confirmedDeleted)
+        assertEquals(row.id, vm.chat.value.queued.single().id)
+    }
+
+    private fun deletedHistoryRetry(refused: Boolean, offline: Boolean, last: Boolean = false) = withFixture(canonical = true) { vm, fixture ->
+        val scope = fixture.scope.session("chat-b")
+        compose.runOnIdle {
+            fixture.stagedFileRelay = true
+            fixture.client.closeNative()
+            vm.selectSession(scope.session)
+        }
+        runBlocking { withTimeout(10_000) { vm.awaitSelection() } }
+        val png = File.createTempFile("retry-file-", ".png", app.cacheDir)
+        val bitmap = Bitmap.createBitmap(4, 4, Bitmap.Config.ARGB_8888)
+        try { png.outputStream().use { assertTrue(bitmap.compress(Bitmap.CompressFormat.PNG, 100, it)) } }
+        finally { bitmap.recycle() }
+        val bytes = png.readBytes()
+        val attachmentId = java.util.UUID.randomUUID().toString()
+        val file = json("id" to attachmentId, "scope_key" to scope.key, "name" to "kept-retry.png",
+            "mime" to "image/png", "size" to bytes.size, "staged_file" to true)
+        val kept = ChatAttachmentStore.adopt(png, attachmentId, owner = scope)
+        try { checkDeletedHistoryRetry(vm, fixture, scope, file, bytes, refused, offline, last) }
+        finally { kept.delete(); png.delete() }
+    }
+
+    private fun checkDeletedHistoryRetry(vm: BeaconViewModel, fixture: NativeExperienceFixture, scope: Scope,
+        file: JSONObject, bytes: ByteArray, refused: Boolean, offline: Boolean, last: Boolean) {
+        val chosen = QueuedMessage("Retry just these words", attachments = listOf(file))
+        val other = QueuedMessage("Leave these other words behind")
+        compose.runOnIdle {
+            showSavedQueue(vm, scope, if (last) listOf(chosen) else listOf(chosen, other))
+            flow<List<JSONObject>>(vm, "_attachments").value = emptyList()
+            fixture.deleteOnHermes(scope.session)
+            vm.selectSession(scope.session, reopen = true)
+        }
+        runBlocking { withTimeout(10_000) { vm.awaitSelection() } }
+        assertEquals("Chat unavailable · draft kept", vm.chat.value.status)
+        fun sourceRows() = runBlocking { Draft.decodeStored(checkNotNull(app.cache.read(scope, "draft"))).queued }
+        fun prompts() = fixture.requests.filter { it.string("method") == "prompt.submit" }
+        val afterProof = fixture.requests.size
+        if (refused) fixture.refusePromptText = chosen.text
+        else if (!offline) fixture.holdPromptAcknowledgement = true
+        val retry = checkNotNull(compose.runOnIdle {
+            if (offline) {
+                fixture.silentHermes = true
+                HermesReach.failed(scope.origin, java.net.ConnectException("Synthetic outage"))
+                flow<AppState>(vm, "_ui").value = vm.ui.value.copy(connected = false)
+            }
+            vm.retryQueued(chosen.id)
+        })
+        try {
+            if (!refused && !offline) {
+                await { fixture.hasHeldAcknowledgement() }
+                assertEquals(if (last) listOf(chosen.id) else listOf(chosen.id, other.id), sourceRows().map { it.id })
+            }
+        } finally { fixture.releaseCreateAcknowledgement() }
+        try { runBlocking { withTimeout(15_000) { retry.join() } } }
+        finally {
+            if (offline) {
+                fixture.silentHermes = false
+                HermesReach.answered(scope.origin)
+            }
+        }
+        if (refused || offline) {
+            val retained = sourceRows().first()
+            assertEquals(chosen.id, retained.id)
+            assertEquals(chosen.text, retained.text)
+            assertEquals(file.toString(), retained.attachments.single().toString())
+            assertArrayEquals(bytes, checkNotNull(ChatAttachmentStore.file(retained.attachments.single(), scope)).readBytes())
+            assertTrue(retained.notSent())
+            assertEquals("", retained.deletedRetryChat)
+            if (offline) assertEquals(0, prompts().size)
+            else assertEquals(listOf(chosen.text), prompts().map { it.getJSONObject("params").string("text") })
+            assertTrue(vm.ui.value.localDeletedChats.any { sessionRowId(it) == scope.session })
+        } else {
+            await { sourceRows().map { it.id } == if (last) emptyList() else listOf(other.id) }
+            val fresh = vm.chat.value.sessionId
+            assertNotEquals(scope.session, fresh)
+            assertEquals(chosen.text, prompts().single().getJSONObject("params").string("text"))
+            assertEquals(fresh, prompts().single().getJSONObject("params").string("session_id"))
+            val image = fixture.requests.single { it.string("method") == "image.attach_bytes" }.getJSONObject("params")
+            assertEquals(fresh, image.string("session_id"))
+            assertArrayEquals(bytes, android.util.Base64.decode(image.string("content_base64"), android.util.Base64.DEFAULT))
+            if (last) {
+                runBlocking { withTimeout(10_000) { compose.runOnIdle { vm.refreshSessions() }.join() } }
+                assertTrue(vm.ui.value.localDeletedChats.none { sessionRowId(it) == scope.session })
+                assertNull(runBlocking { app.cache.read(fixture.scope, DELETED_HISTORY_KIND) })
+            } else {
+                compose.onNodeWithTag("navigation-toggle").performClick()
+                compose.onNodeWithTag("history-row:${scope.session}").performClick()
+                runBlocking { withTimeout(10_000) { vm.awaitSelection() } }
+                assertTrue(vm.chat.value.messages.isEmpty())
+                compose.onNodeWithTag("queue-retry:${other.id}").assertIsDisplayed()
+            }
+        }
+        val oldReads = fixture.requests.drop(afterProof).filter {
+            it.string("path") == "/api/sessions/${scope.session}" ||
+                it.optJSONObject("params")?.string("session_id") == scope.session
+        }.map { "${it.string("method")} ${it.string("path")}" }
+        assertEquals("Retry and reconnect leave the deleted runtime alone", emptyList<String>(), oldReads)
+    }
+
+    private fun waitingHistoryRows(sendBeforeProof: Boolean, deleted: Boolean = true,
+        replaceAdmission: Boolean = false, readFailure: Int? = null) = withFixture(canonical = true) { vm, fixture ->
+        compose.runOnIdle { field(vm, "streamWatchMs", 150L) }
+        compose.onNodeWithTag("navigation-toggle").performClick()
+        compose.onNodeWithTag("history-row:chat-b").performClick()
+        await { vm.chat.value.sessionId == "chat-b" && vm.chat.value.projectionReady }
+        runBlocking { kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.Main) { vm.awaitSelection() } }
+        val scope = fixture.scope.session("chat-b")
+        val first = QueuedMessage("First waiting History words", createdAt = 1)
+        val second = QueuedMessage("Second waiting History words", createdAt = 2, outcome = OFFLINE_OUTCOME)
+        val words = "Keep this new History message too"
+        val initial = listOf(first, second)
+        val path = "/api/sessions/${scope.session}"
+        fun historyReads() = fixture.requests.count { it.string("path") == path && it.string("method") == "GET" }
+        compose.runOnIdle {
+            fixture.holdHistoryFor = scope.session
+            fixture.storageUnavailableOnResume = scope.session
+            fixture.client.closeNative()
+            showSavedQueue(vm, scope, initial)
+        }
+        var send: Job? = null
+        val heldReads: Int
+        try {
+            await { fixture.historyReadHeld.count == 0L }
+            heldReads = historyReads()
+            if (deleted) fixture.deleteOnHermes(scope.session)
+            fixture.historyRefusalCode = readFailure
+            if (sendBeforeProof) {
+                compose.onNodeWithTag("message-input").performTextReplacement(words)
+                send = compose.runOnIdle { vm.send() }
+            }
+            if (replaceAdmission) {
+                val admission = app.auth.read(scope.origin).signInAdmission
+                runBlocking { app.auth.persist(app.auth.read(scope.origin)) }
+                assertNotSame(admission, app.auth.read(scope.origin).signInAdmission)
+            }
+        } finally { fixture.releaseHeldHistory.countDown() }
+        send?.let { runBlocking { kotlinx.coroutines.withTimeout(20_000) { it.join() } } }
+        fun savedRows() = runBlocking { Draft.decodeStored(checkNotNull(app.cache.read(scope, "draft"))).queued }
+        if (replaceAdmission || !deleted) {
+            if (!replaceAdmission) await { vm.chat.value.queued.any { it.text == words } }
+            val saved = savedRows()
+            assertEquals(initial, saved.take(2))
+            assertEquals(if (replaceAdmission) emptyList() else listOf(words), saved.drop(2).map { it.text })
+            assertTrue(fixture.requests.none { it.string("method") == "prompt.submit" })
+            return@withFixture
+        }
+        if (!sendBeforeProof) {
+            await { vm.chat.value.status == "Chat unavailable · draft kept" }
+            assertTrue("A confirmed History deletion clears the visible transcript", vm.chat.value.messages.isEmpty())
+            assertNull("The deleted transcript cannot be restored from disk", runBlocking { app.cache.read(scope, "session") })
+            assertEquals(listOf(first.id, second.id), savedRows().map { it.id })
+            assertTrue(savedRows().all { it.notSent() && it.outcome == CHAT_GONE_OUTCOME })
+            assertFalse(vm.ui.value.showSessions)
+            compose.onNodeWithTag("message-input").performTextReplacement(words)
+            compose.onNodeWithTag("message-send").assertIsEnabled().performClick()
+        }
+        await { vm.ui.value.showSessions && vm.chat.value.queued.size == 3 }
+        val saved = savedRows()
+        assertEquals(initial.map { it.id }, saved.take(2).map { it.id })
+        assertEquals(initial.map { it.text } + words, saved.map { it.text })
+        assertTrue(saved.all { it.notSent() && it.outcome == CHAT_GONE_OUTCOME })
+        assertTrue(vm.chat.value.queued.all { it.notSent() })
+        assertEquals("Watcher and Send share one History lookup", heldReads, historyReads())
+        assertTrue(fixture.requests.none { it.string("method") == "prompt.submit" })
+        assertNull(runBlocking { app.cache.read(scope, "pending") })
+    }
+
+    private fun historyChatStorageRefused(deleted: Boolean) = withFixture(canonical = true) { vm, fixture ->
+        compose.onNodeWithTag("navigation-toggle").performClick()
+        compose.onNodeWithTag("history-row:chat-b").performClick()
+        await { vm.chat.value.sessionId == "chat-b" && vm.chat.value.projectionReady }
+        runBlocking { kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.Main) { vm.awaitSelection() } }
+        compose.runOnIdle {
+            val watch = BeaconViewModel::class.java.getDeclaredField("sessionWatch").apply { isAccessible = true }
+            (watch.get(vm) as? Job)?.cancel()
+            fixture.client.closeNative()
+            if (deleted) fixture.deleteOnHermes("chat-b")
+            fixture.storageUnavailableOnResume = "chat-b"
+        }
+        compose.onNodeWithTag("message-input").performTextReplacement("Keep the History draft")
+        compose.onNodeWithTag("message-send").assertIsEnabled().performClick()
+        if (!deleted) {
+            await { vm.chat.value.queued.any { it.notSent() && it.text == "Keep the History draft" } }
+            assertEquals("chat-b", vm.chat.value.sessionId)
+            await { noticeLog.any { it.contains("Couldn't send the message.") } }
+            assertTrue(fixture.requests.none { it.string("method") in setOf("session.create", "prompt.submit") })
+            return@withFixture
+        }
+        await { vm.ui.value.showSessions && vm.chat.value.status == "Chat unavailable · draft kept" }
+        assertTrue(fixture.requests.any { it.string("method") == "session.resume" && it.getJSONObject("params").string("session_id") == "chat-b" })
+        assertTrue(fixture.requests.none { it.string("method") == "prompt.submit" })
+        val refused = vm.chat.value.queued.single { it.text == "Keep the History draft" }
+        assertTrue(refused.notSent())
+        assertEquals(CHAT_GONE_OUTCOME, refused.outcome)
+        assertTrue(runBlocking { app.cache.read(fixture.scope.session("chat-b"), "draft") }.orEmpty().contains(refused.id))
+        compose.onNodeWithTag("navigation-new-chat").performClick()
+        await { vm.chat.value.sessionId.startsWith("new-") && vm.chat.value.projectionReady }
+        compose.onNodeWithTag("message-input").performTextReplacement("Send in the new History chat")
+        compose.onNodeWithTag("message-send").assertIsEnabled().performClick()
+        await { fixture.requests.count { it.string("method") == "prompt.submit" } == 1 }
+        assertEquals("Send in the new History chat", fixture.requests.single { it.string("method") == "prompt.submit" }.getJSONObject("params").string("text"))
+    }
+
     @Test fun scheduleEditUsesOnlyEditableFieldsAndPreservesFailedDraft() = withFixture { vm, fixture ->
         compose.runOnIdle { vm.tab("Tasks") }
         await { vm.data.value["crons"] != null }
@@ -3916,6 +6749,152 @@ class NativeExperienceUiTest {
         assertEquals(1, fixture.fileWrites)
         receipts += "Clean files refresh; dirty drafts retain their base; explicit review precedes save; discard cancels old checkpoints."
         capture("file-draft-reviewed")
+    }
+
+    @Test fun heldSettingsDraftCannotPaintAfterReplacementSignIn() = withFixture { vm, fixture ->
+        val owner = fixture.scope
+        val active = checkNotNull(vm.client)
+        val draft = json("version" to 1, "scope" to owner.key, "memory" to json(
+            "target" to "memory", "draft" to "Synthetic held settings note", "base" to "Previous note",
+            "revision" to "a".repeat(64), "enabled" to true, "limit" to 1000, "provider" to "native", "providerReady" to true))
+        val lock = app.cache.javaClass.getDeclaredField("lock").apply { isAccessible = true }.get(app.cache) as kotlinx.coroutines.sync.Mutex
+        val lockOwner = Any()
+        runBlocking {
+            app.cache.write(owner, "phone-editors", draft.toString(), protected = true)
+            lock.lock(lockOwner)
+        }
+        try {
+            val restoring = compose.runOnIdle {
+                vm.viewModelScope.launch(start = kotlinx.coroutines.CoroutineStart.UNDISPATCHED) { vm.restorePhoneSettings(active) }
+            }
+            runBlocking { app.auth.persist(app.auth.read(owner.origin)) }
+            lock.unlock(lockOwner)
+            runBlocking { withTimeout(10_000) { restoring.join() } }
+            assertTrue("The retired client does not publish a settings draft", vm.phoneSettings.memory.value.draft.isBlank())
+        } finally {
+            if (lock.holdsLock(lockOwner)) lock.unlock(lockOwner)
+        }
+    }
+
+    @Test fun heldAgentPhoneStatusCannotReplaceTheSavedCardAfterSignInChanges() = heldAgentPhoneStatusAcrossReplacement(bearerSignIn = false)
+    @Test fun heldAgentPhoneBearerStatusCannotReplaceTheSavedCardAfterSignInChanges() = heldAgentPhoneStatusAcrossReplacement(bearerSignIn = true)
+
+    private fun heldAgentPhoneStatusAcrossReplacement(bearerSignIn: Boolean) = withFixture { vm, fixture ->
+        val owner = fixture.scope
+        if (bearerSignIn) {
+            val bearer = dev.hermes.android.data.NativeBearerRecord("fixture-status-access", "fixture-status-refresh", 4_000_000_000L,
+                owner.origin, owner.owner, owner.profile, owner.nativeProvider)
+            runBlocking { app.auth.persist(app.auth.read(owner.origin).copy(bearer = bearer)) }
+        }
+        val auth = app.auth.read(owner.origin)
+        val entered = java.util.concurrent.CountDownLatch(1)
+        val release = java.util.concurrent.CountDownLatch(1)
+        val profile = vm.preferences.value.assistantProfile
+        val key = agentPhoneCacheKey(profile)
+        val cached = json("phone" to "off", "installed" to false)
+        val source = dev.hermes.android.data.BeaconClient(auth, app.auth, fixture, persistContext = false) { builder ->
+            builder.addInterceptor { chain ->
+                val request = chain.request()
+                if (request.url.encodedPath != dev.hermes.android.data.AGENT_PHONE_PATH) return@addInterceptor chain.proceed(request)
+                entered.countDown()
+                check(release.await(8, java.util.concurrent.TimeUnit.SECONDS))
+                okhttp3.Response.Builder().request(request).protocol(okhttp3.Protocol.HTTP_1_1).code(200).message("Fixture")
+                    .body("""{"phone":"on","installed":false}""".toResponseBody()).build()
+            }
+            fixture.configureHttp(builder)
+        }
+        val scoped = source.forAuthorizedProfile(profile)
+        try {
+            compose.runOnIdle {
+                field(vm, "client", source)
+                vm.storeData(key, cached)
+            }
+            val permit = scoped.signInPermit()
+            val current: () -> Boolean = { vm.client === source && permit {} }
+            val keep = BeaconViewModel::class.java.declaredMethods.single { it.name == "keepScreen" }
+            val onStatus: (JSONObject) -> Unit = { body ->
+                val args = mutableListOf<Any>(owner, key, body)
+                if (keep.parameterCount == 4) args.add(current)
+                keep.invoke(vm, *args.toTypedArray())
+            }
+            val constructor = dev.hermes.android.ui.AgentPhoneController::class.java.declaredConstructors.single { !it.isSynthetic }
+            val args = mutableListOf<Any?>(dev.hermes.android.data.AgentPhoneApi(dev.hermes.android.data.ClientAgentPhoneEndpoint(scoped)),
+                vm.viewModelScope, null, cached, onStatus, System::currentTimeMillis)
+            if (constructor.parameterCount >= 7) args.add(current)
+            if (constructor.parameterCount >= 8) args.add({ NativePairing.capture(scoped.scope) })
+            val controller = constructor.newInstance(*args.toTypedArray()) as dev.hermes.android.ui.AgentPhoneController
+            runBlocking {
+                withTimeout(12_000) {
+                    val read = async(kotlinx.coroutines.Dispatchers.Main) { runCatching { controller.refresh() } }
+                    assertTrue(kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
+                        entered.await(8, java.util.concurrent.TimeUnit.SECONDS)
+                    })
+                    app.auth.persist(auth)
+                    release.countDown()
+                    read.await().getOrThrow()
+                }
+            }
+            assertEquals("The saved phone card belongs to the replacement's current screen", "off", vm.data.value[key]?.string("phone"))
+        } finally {
+            release.countDown()
+            scoped.closeNative()
+            source.closeNative()
+        }
+    }
+
+    @Test fun viewerCallPreparesAgainRatherThanUsingARetiredConversation() = withFixture(canonical = true) { _, fixture ->
+        val owner = fixture.scope
+        val callsBefore = app.calls.state.value
+        fun viewerClient() = dev.hermes.android.data.BeaconClient(app.auth.read(owner.origin), app.auth, fixture, persistContext = false) { builder ->
+            builder.addInterceptor { chain ->
+                val request = chain.request()
+                val id = request.url.encodedPath.removePrefix("/api/sessions/")
+                // The viewer's only creates in this fixture are hidden. Expose that flag in their stock History reads.
+                if (request.method == "GET" && request.url.encodedPath == "/api/sessions/$id" && id.startsWith("new-"))
+                    fixture.sessions[id]?.getJSONObject("info")?.put("hidden", true)
+                chain.proceed(request)
+            }
+            fixture.configureHttp(builder)
+        }
+        val first = viewerClient()
+        val old = runBlocking { withTimeout(12_000) { app.calls.prepareFreshConversation(first) } }
+        val second = runBlocking {
+            app.auth.persist(first.auth)
+            app.preferences.edit { it[stringPreferencesKey("origin")] = owner.origin }
+            viewerClient()
+        }
+        assertNotSame(first.capturedSignInAdmission(), second.capturedSignInAdmission())
+        val store = ViewModelStore()
+        try {
+            // Exercise preparation and the tap, and refuse the call before any media or grant.
+            app.calls.update { it.copy(audioStopPending = true) }
+            val viewer = compose.runOnIdle {
+                val view = ViewModelProvider(store, viewModelFactory { initializer {
+                    dev.hermes.android.agentphone.AgentPhoneViewModel(app, SavedStateHandle(mapOf(
+                        dev.hermes.android.agentphone.AgentPhoneActivity.EXTRA_CONTROL to true)))
+                } })[dev.hermes.android.agentphone.AgentPhoneViewModel::class.java]
+                view.session.dispose()
+                val model = view.javaClass
+                model.getDeclaredField("signedIn").apply { isAccessible = true }.set(view, second)
+                model.getDeclaredField("freshConversation").apply { isAccessible = true }.set(view, old)
+                // Base builds hold the same prepared binding with no issuing-admission field.
+                model.declaredFields.find { it.name == "freshConversationAdmission" }?.apply { isAccessible = true }
+                    ?.set(view, first.capturedSignInAdmission())
+                view.call()
+                view
+            }
+            await { !viewer.callStarting }
+            val used = viewer.javaClass.getDeclaredField("usedConversation").apply { isAccessible = true }.get(viewer)
+                as? dev.hermes.android.data.NativeSessionBinding
+            assertTrue("The next tap must prepare a different chat under the current sign-in", used != null && used.storedSessionId != old.storedSessionId)
+            assertEquals(2, fixture.requests.count { it.string("method") == "session.create" })
+            assertFalse(app.calls.state.value.active)
+        } finally {
+            compose.runOnIdle { store.clear() }
+            app.calls.update { callsBefore }
+            first.closeNative()
+            second.closeNative()
+        }
     }
 
     @Test fun settingsSearchUsesVisibleNamesAndDirtyNotesRecoverFromEncryptedCache() = withFixture { vm, fixture ->
@@ -4218,7 +7197,9 @@ class NativeExperienceUiTest {
     @Test fun relayChatExtrasQuoteCommandsAndConversationId() = withFixture { vm, fixture ->
         val message = vm.chat.value.messages.last { it.role == "assistant" && it.text.isNotBlank() }
         compose.onNodeWithTag("message-bubble:${message.id}").performScrollTo().performTouchInput { longClick() }
-        compose.onNodeWithTag("message-quote:${message.id}", useUnmergedTree = true).performClick()
+        // 969b84c5: Quote sits under the menu's More (MessageMenuUiTest.copyQuoteAndSelectActOnThePressedMessage).
+        compose.onNodeWithTag("message-actions-more:${message.id}").performScrollTo().performClick()
+        compose.onNodeWithTag("message-quote:${message.id}", useUnmergedTree = true).performScrollTo().performClick()
         await { vm.composer.value.text.startsWith("> " + dev.hermes.android.ui.quoteExcerpt(message.text).take(12)) && vm.composer.value.text.endsWith("\n\n") }
 
         compose.runOnIdle { vm.composer(TextFieldValue("")) }
@@ -4495,6 +7476,44 @@ class NativeExperienceUiTest {
         menuShows("conversation-project-remove")
         compose.onNodeWithTag("conversation-project-remove").assertTextContains("Remove from Research")
         receipts += "The chat menu removes a chat from its project and adds it to another, from Hermes's own filing, and the chat header follows each change."
+    }
+
+    @Test fun aRefusedProjectMoveRestoresThePreviousProjectAndShowsAShortError() = withFixture { vm, fixture ->
+        val destination = "C:/synthetic-workspace/research"
+        fixture.projects["p_research"] = json("id" to "p_research", "name" to "Research", "primary_path" to destination,
+            "folders" to org.json.JSONArray().put(json("path" to destination, "is_primary" to true)))
+        fun headerShows(project: String) = compose.onAllNodes(hasTestTag("chat-header-project") and hasText(project, substring = true),
+            useUnmergedTree = true).fetchSemanticsNodes().isNotEmpty()
+        await { headerShows("Travel") }
+        compose.onNodeWithContentDescription("Chat actions").performClick()
+        compose.waitUntil(5_000) { compose.onAllNodesWithTag("conversation-project-move").fetchSemanticsNodes().isNotEmpty() }
+        compose.onNodeWithTag("conversation-project-move").performScrollTo().performClick()
+        fixture.refuseNextProjectMove.set(true)
+        try {
+            compose.onNodeWithText("Research").performClick()
+            assertTrue(fixture.projectMoveCaptured.await(5, java.util.concurrent.TimeUnit.SECONDS))
+            await { headerShows("Research") }
+            assertEquals("C:/synthetic-workspace", fixture.sessions.getValue("chat-a").getJSONObject("info").string("cwd"))
+            capture("project-move-pending")
+        } finally { fixture.releaseProjectMove.countDown() }
+        await { headerShows("Travel") && vm.ui.value.error.isNotBlank() }
+        assertEquals("Couldn't save. Try again.", vm.ui.value.error)
+        capture("project-move-refused")
+    }
+
+    @Test fun theProjectPickerOffersNewAndNamesTheCurrentProject() = withFixture { vm, _ ->
+        val arabic = args.getString("native_ui_language") == "ar"
+        val newProject = if (arabic) "مشروع جديد" else "New project"
+        val currentProject = if (arabic) "المشروع الحالي" else "Current project"
+        val chatActions = if (arabic) "إجراءات المحادثة" else "Chat actions"
+        compose.onNodeWithContentDescription(chatActions).performClick()
+        compose.waitUntil(5_000) { compose.onAllNodesWithTag("conversation-project-move").fetchSemanticsNodes().isNotEmpty() }
+        compose.onNodeWithTag("conversation-project-move").performScrollTo().performClick()
+        await { compose.onAllNodesWithText(currentProject).fetchSemanticsNodes().isNotEmpty() }
+        compose.onNode(hasText(newProject) and hasAnyAncestor(isDialog())).assertHasClickAction().assertIsDisplayed()
+        compose.onNode(hasText(currentProject) and hasAnyAncestor(isDialog())).assertHasClickAction()
+        assertEquals("p_project_a", vm.data.value["project-of:chat-a"]?.optJSONObject("project")?.string("id"))
+        capture("project-picker-available")
     }
 
     @Test fun aChatReadsItsProjectAgainAfterItsFirstSendButNotOnEveryOpen() = withFixture { vm, fixture ->
@@ -4776,6 +7795,101 @@ class NativeExperienceUiTest {
         } finally { runBlocking { app.cache.delete(scope, "reading-checklist:$id") } }
     }
 
+    private val rawTextProbe = "java.lang.IllegalStateException: boom"
+    private val rawTextBefore get() = args.getString("rawtext_before") == "1"
+    private fun rawTextLabel(key: String) =
+        translateUi(app.readTranslations().optJSONObject(args.getString("native_ui_language", "en")) ?: EmptyUiStrings, key)
+
+    private fun checkRawTextProbe(name: String, expected: String) {
+        val shown = if (rawTextBefore) rawTextProbe else expected
+        await { compose.onAllNodesWithText(shown, substring = true).fetchSemanticsNodes().isNotEmpty() }
+        compose.onAllNodesWithText(shown, substring = true).onFirst().assertIsDisplayed()
+        if (!rawTextBefore) compose.onNodeWithText(rawTextProbe, substring = true).assertDoesNotExist()
+        capture("rawtext-$name")
+    }
+
+    @Test fun rawTextProactiveLoadFailure() = withFixture { vm, fixture ->
+        fixture.proactiveFailureDetail = rawTextProbe
+        fixture.proactiveStatusCode = 503
+        compose.runOnIdle { vm.more("Assistant") }
+        val expected = if (rawTextBefore) rawTextProbe else rawTextLabel("Couldn't load What needs you. Try again.")
+        compose.onNodeWithTag("assistant-settings").performScrollToNode(hasText(expected))
+        checkRawTextProbe("proactive", expected)
+    }
+
+    @Test fun rawTextCanonicalModelConfirmation() = withFixture(canonical = true) { vm, fixture ->
+        fixture.messageMenuRevision = 14
+        fixture.modelConfirmationDetail = rawTextProbe
+        fixture.modelConfirmationWarnings = JSONArray(listOf("cost", "data_policy", "context_cache", "future").map {
+            json("kind" to it, "title" to rawTextProbe, "message" to rawTextProbe)
+        })
+        requestRawTextModel(vm, fixture)
+        checkRawTextProbe("model", rawTextLabel("This model may cost more."))
+        if (!rawTextBefore) {
+            compose.onNodeWithText(rawTextLabel("This model's provider has its own data rules."), substring = true).assertExists()
+            compose.onNodeWithText(rawTextLabel("This model uses a large context."), substring = true).assertExists()
+        }
+    }
+
+    @Test fun rawTextLegacyModelConfirmation() = withFixture { vm, fixture ->
+        fixture.modelConfirmationDetail = rawTextProbe
+        requestRawTextModel(vm, fixture)
+        checkRawTextProbe("model-legacy", rawTextLabel("Model: {0}").replace("{0}", "confirm-model"))
+    }
+
+    private fun requestRawTextModel(vm: BeaconViewModel, fixture: NativeExperienceFixture) {
+        val session = fixture.scope.session("chat-a")
+        compose.runOnIdle {
+            vm.action("/api/session/update", json("session_id" to session.session, "scope_key" to session.key,
+                "model" to "confirm-model", "model_provider" to "fixture"))
+        }
+    }
+
+    @Test fun rawTextShareFailures() {
+        val brokenShare = object : ContextWrapper(compose.activity) {
+            override fun startActivity(intent: Intent) {
+                if (intent.action == Intent.ACTION_CHOOSER) throw IllegalArgumentException(rawTextProbe)
+                super.startActivity(intent)
+            }
+        }
+        withFixture(testContext = brokenShare) { vm, _ ->
+            compose.onNodeWithContentDescription(rawTextLabel("Chat actions")).performClick()
+            compose.onNodeWithText(rawTextLabel("Share chat")).performClick()
+            checkRawTextProbe("share-chat", rawTextLabel("No app can share this chat"))
+            compose.runOnIdle { vm.notice("") }
+            val id = vm.chat.value.messages.first().id
+            compose.onNodeWithText("Compare the two plans.").performTouchInput { longClick() }
+            compose.onNodeWithTag("message-share:$id").performClick()
+            checkRawTextProbe("share-message", rawTextLabel("No app is available to share this message"))
+        }
+    }
+
+    @Test fun rawTextRichContentCopyFailures() {
+        val look = fixUx3bLook()
+        val brokenClipboard = object : ContextWrapper(compose.activity) {
+            override fun getSystemService(name: String): Any? {
+                if (name == Context.CLIPBOARD_SERVICE) throw IllegalStateException(rawTextProbe)
+                return super.getSystemService(name)
+            }
+        }
+        compose.setContent {
+            FixUx3bTheme(look) {
+                CompositionLocalProvider(LocalContext provides brokenClipboard) {
+                    Column {
+                        CodeBlock("kotlin", "val ready = true")
+                        NativeTable(listOf(listOf("Plan", "Status"), listOf("City", "Ready")))
+                    }
+                }
+            }
+        }
+        val expected = if (rawTextBefore) rawTextProbe else rawTextLabel("Couldn't copy all of it. Select part of the text and copy that.")
+        compose.onNodeWithContentDescription(rawTextLabel("Copy code")).performClick()
+        checkRawTextProbe("copy-code", expected)
+        compose.onNodeWithContentDescription(rawTextLabel("Copy table")).performClick()
+        compose.onAllNodesWithText(expected).assertCountEquals(2)
+        capture("rawtext-copy-table")
+    }
+
     @Test fun modelAndEffortPickersConfirmNativeResultsWithoutDroppingMessages() = withFixture { vm, fixture ->
         fun models() {
             compose.onNodeWithTag("composer-model-effort").performClick()
@@ -4807,6 +7921,7 @@ class NativeExperienceUiTest {
         await { vm.data.value["picker:reasoning"]?.optJSONArray("options")?.strings()?.contains("high") == true }
         compose.onNodeWithTag("reasoning-level:low").performScrollTo().performClick()
         await { vm.catalog.value.isBlank() && vm.chat.value.raw.string("reasoning_effort") == "low" && vm.chat.value.sessionReasoningEffort == "low" }
+        await { !vm.reasoningSaving.value }
         assertEquals("medium", fixture.reasoningEffort)
         assertEquals("low", fixture.sessionReasoning["chat-a"])
         compose.onNodeWithTag("message-input").performClick().performTextInput("Keep low reasoning for this conversation")
@@ -5175,7 +8290,8 @@ class NativeExperienceUiTest {
         await { compose.onAllNodesWithText("Turning on Beacon…").fetchSemanticsNodes().isNotEmpty() }
         compose.onAllNodes(isDialog()).assertCountEquals(0)
         compose.onNodeWithText("Turn on").assertDoesNotExist()
-        await { enableCalls().size == callsBeforeTap + 1 }
+        // At least the tap's own ask: a late auto ask may land beside it (FINAL-121 row 3), so the exact count is not the wait's business.
+        await { enableCalls().size >= callsBeforeTap + 1 }
         // What a busy run did once (FINAL-121 row 3): one of the phone's own asks lands after the owner's tap, while that tap's answer is still on its way.
         val lateAuto = if (!lateAutoTurnOn) null else kotlin.concurrent.thread {
             runBlocking { runCatching { requireNotNull(vm.client).detached().turnOnBeaconForProfile(auto = true) } }
@@ -5565,6 +8681,82 @@ class NativeExperienceUiTest {
         }
     }
 
+    @Test fun aHeldDevicesListCannotRemoveTheReplacementPhone() = checkHeldDevicesList(relinkBeforeReply = true)
+
+    @Test fun aHeldDevicesRefusalIsIgnoredBetweenLinks() = checkHeldDevicesList(relinkBeforeReply = false)
+
+    @Test fun startupDevicesPrefetchCannotPublishAResultFromBeforeRepairing() = withFixture { vm, fixture -> withStallLink(fixture.client) {
+        val client = fixture.client
+        val entered = java.util.concurrent.CountDownLatch(1)
+        val release = java.util.concurrent.CountDownLatch(1)
+        // Re-pair to the same fixture device ID. Only the issuing generation distinguishes the lists.
+        fixture.deviceListReply = {
+            entered.countDown()
+            check(release.await(8, java.util.concurrent.TimeUnit.SECONDS))
+            200 to json("devices" to JSONArray().put(json("device_id" to "retired-result", "name" to "Retired device")))
+        }
+        try {
+            runBlocking {
+                vm.screens.open(fixture.scope)
+                val read = kotlinx.coroutines.CoroutineScope(kotlinx.coroutines.Dispatchers.Main).async { vm.prefetchDevices(client) }
+                try {
+                    assertTrue(entered.await(5, java.util.concurrent.TimeUnit.SECONDS))
+                    NativePairing.clearDeviceId(app, fixture.scope)
+                    val linkOnly = client.detachedForLogout()
+                    try { assertEquals("device-123", NativePairing.link(app, linkOnly)) } finally { linkOnly.closeNative() }
+                    fixture.deviceListReply = null
+                    kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.Main) { vm.prefetchDevices(client) }
+                    val current = requireNotNull(vm.data.value[dev.hermes.android.data.PAIRED_DEVICES_KEY]).toString()
+                    assertTrue("current-link prefetch published its own list", "retired-result" !in current)
+                    release.countDown()
+                    kotlinx.coroutines.withTimeout(5_000) { read.await() }
+                    assertEquals("a retired link's result must not replace the Devices snapshot", current, vm.data.value[dev.hermes.android.data.PAIRED_DEVICES_KEY]?.toString())
+                    assertEquals("a retired link's result must not replace the cached Devices list", current,
+                        vm.screens.get(fixture.scope, dev.hermes.android.data.PAIRED_DEVICES_KEY)?.toString())
+                } finally { release.countDown(); read.cancel() }
+            }
+        } finally { fixture.deviceListReply = null }
+    } }
+
+    private fun checkHeldDevicesList(relinkBeforeReply: Boolean) = withFixture { vm, fixture -> withStallLink(fixture.client) {
+        val scope = fixture.scope
+        val previousId = "retired-devices-fixture"
+        val prefs = app.getSharedPreferences("native-pairing", android.content.Context.MODE_PRIVATE)
+        check(prefs.edit().putString(NativePairing.accountKey(scope), previousId).commit())
+        val entered = java.util.concurrent.CountDownLatch(1)
+        val release = java.util.concurrent.CountDownLatch(1)
+        fixture.deviceListReply = { device ->
+            if (device != previousId) null else {
+                entered.countDown()
+                check(release.await(10, java.util.concurrent.TimeUnit.SECONDS))
+                if (relinkBeforeReply) 200 to json("devices" to JSONArray()) else 403 to json("code" to "device_removed")
+            }
+        }
+        fun pairReplacement() {
+            val linkOnly = fixture.client.detachedForLogout()
+            try { assertEquals("device-123", runBlocking { NativePairing.link(app, linkOnly) }) }
+            finally { linkOnly.closeNative() }
+        }
+        try {
+            compose.runOnIdle { vm.more("Connection") }
+            compose.onNodeWithTag("settings-connection-page").performScrollToNode(hasTestTag("settings-section:Devices"))
+            compose.waitUntil(5_000) { entered.count == 0L }
+            NativePairing.clearDeviceId(app, scope)
+            if (relinkBeforeReply) pairReplacement()
+            release.countDown()
+            compose.waitUntil(10_000) {
+                compose.onAllNodesWithTag("devices-removed").fetchSemanticsNodes().isNotEmpty() ||
+                    runCatching { compose.onNodeWithTag("settings-devices-refresh").assertIsEnabled() }.isSuccess
+            }
+            compose.onAllNodesWithTag("devices-removed").assertCountEquals(0)
+            if (!relinkBeforeReply) pairReplacement()
+            assertEquals("device-123", NativePairing.deviceId(app, scope))
+        } finally {
+            release.countDown()
+            fixture.deviceListReply = null
+        }
+    } }
+
     @Test fun appearanceChatAndLicenseControlsHaveWorkingChoicesAndRetainStoredPreferences() = withFixture { vm, _ ->
         compose.runOnIdle { vm.more("Appearance") }
         fun choice(label: String, value: String) {
@@ -5944,6 +9136,59 @@ class NativeExperienceUiTest {
         assertEquals(1, fixture.roomActions.size)
     }
 
+    @Test fun freshRowsFollowTheTailAndPreserveAnOlderReadingPosition() = withFixture { vm, fixture ->
+        val rows = JSONArray((1..42).map { json("row_id" to it, "role" to "assistant", "content" to "Synthetic transcript line $it") })
+        fixture.sessions.getValue("chat-b").put("messages", rows)
+        compose.runOnIdle { vm.selectSession("chat-b") }
+        await { vm.chat.value.sessionId == "chat-b" && vm.chat.value.projectionReady && vm.chat.value.messages.lastOrNull()?.id == "42" }
+        fun list() = requireNotNull(dev.hermes.android.ui.TranscriptScrollProbe.state)
+        fun waitForViewport(label: String, condition: () -> Boolean) {
+            try {
+                compose.waitUntil(15_000) { condition() }
+            } catch (error: androidx.compose.ui.test.ComposeTimeoutException) {
+                val current = list()
+                throw AssertionError("$label: last=${vm.chat.value.messages.lastOrNull()?.id}, anchor=${vm.chat.value.anchorId}, " +
+                    "count=${current.layoutInfo.totalItemsCount}, visible=${current.layoutInfo.visibleItemsInfo.map { it.key }}", error)
+            }
+        }
+        fun expectTail(id: Int) {
+            waitForViewport("Follow row $id") {
+                dev.hermes.android.ui.TranscriptScrollProbe.state?.let { current ->
+                    !current.canScrollForward && current.layoutInfo.visibleItemsInfo.any { it.key == id.toString() }
+                } == true
+            }
+            compose.onNodeWithTag("message-row:$id").assertIsDisplayed()
+        }
+        fun append(id: Int) {
+            val oldCount = list().layoutInfo.totalItemsCount
+            val row = json("row_id" to id, "role" to "assistant", "content" to "Synthetic transcript line $id")
+            compose.runOnIdle {
+                rows.put(row)
+                val current = vm.chat.value
+                flow<ChatState>(vm, "_chat").value = current.copy(
+                    raw = current.raw.copy().put("messages", rows),
+                    messages = current.messages + Message.from(row, rows.length() - 1, "chat-b"),
+                )
+            }
+            waitForViewport("Append row $id") { list().layoutInfo.totalItemsCount > oldCount }
+        }
+        expectTail(42)
+        append(43)
+        expectTail(43)
+        repeat(2) { compose.onNodeWithTag("conversation-transcript").performTouchInput { swipeDown() } }
+        await { list().canScrollForward && !list().isScrollInProgress && vm.chat.value.anchorId.isNotBlank() }
+        val anchor = vm.chat.value.anchorId
+        val top = list().firstVisibleItemIndex
+        append(44)
+        compose.waitForIdle()
+        assertEquals(anchor, vm.chat.value.anchorId)
+        assertEquals(top, list().firstVisibleItemIndex)
+        compose.onNodeWithTag("scroll-to-latest").performClick()
+        expectTail(44)
+        append(45)
+        expectTail(45)
+    }
+
     @Test fun reopeningSavedChatDoesNotResumeAnAgentAndShowsTailImmediately() = withFixture { vm, fixture ->
         val rows = JSONArray((1..45).map { json("role" to "user", "text" to "Saved message $it", "row_id" to it) })
         fixture.sessions.getValue("chat-b").put("messages", rows)
@@ -6016,7 +9261,8 @@ class NativeExperienceUiTest {
         try {
             compose.runOnIdle { vm.composer(TextFieldValue("In flight message")); vm.send() }
             await { fixture.requests.any { it.string("method") == "prompt.submit" } }
-            compose.waitUntil(5_000) { compose.onAllNodesWithTag("sending-message").fetchSemanticsNodes().isNotEmpty() }
+            // eb63be54 (send-129): the send in flight is drawn in its place as the phone's own copy of its pending record (pendingTimelineCopy).
+            compose.waitUntil(5_000) { compose.onAllNodesWithTag("queued-message:${vm.chat.value.uncertain}").fetchSemanticsNodes().isNotEmpty() }
             assertEquals("The message shows once: in the transcript, not again in the composer", 1, compose.onAllNodesWithText("In flight message").fetchSemanticsNodes().size)
             assertEquals("A send still in flight is not an unknown outcome", 0, compose.onAllNodesWithText("Checking whether your last message arrived. Your draft is saved.").fetchSemanticsNodes().size)
             // CHATQA-121 D10: the composer lets go of the sent words at tap time; the send keeps them.
@@ -6088,9 +9334,23 @@ class NativeExperienceUiTest {
         await { vm.chat.value.sessionId == "chat-a" && vm.chat.value.projectionReady && vm.chat.value.streamId.isBlank() }
         compose.waitForIdle()
         fun asks() = fixture.requests.count { it.string("method") in setOf("session.resume", "session.active_list") }
+        // The open's own reads belong to the open, not to a tick: without authority its effort read looks at Hermes' inventory, once, and again when the
+        // chat's row fills in its provider. selectSession on the chat already shown reopens it after the await above, so those looks could land in the window
+        // (context-129, on base too; a P4PROBE build showed both). Count from when the row has its provider and the looks have stopped for 2 s; a tick every
+        // 300 ms that looked would never let them stop, and the window below still catches it.
+        var last = -1; var since = 0L
+        runCatching { compose.waitUntil(20_000) {
+            asks().let { now -> if (now != last) { last = now; since = android.os.SystemClock.uptimeMillis() } }
+            vm.chat.value.raw.string("model_provider").isNotBlank() && android.os.SystemClock.uptimeMillis() - since >= 2_000
+        } }
         val before = asks()
+        val seen = fixture.requests.size
+        // What the chat's effort read is keyed on (ChatScreen re-reads it when these change), at both ends of the window.
+        fun keys() = vm.chat.value.let { "${it.projectionReady}/${it.raw.string("model")}/${it.raw.string("model_provider")}/${it.sessionReasoningEffort}/${vm.reasoningSelection}" }
+        val keysBefore = keys()
         Thread.sleep(1_500); compose.waitForIdle()
-        assertEquals("An idle chat is not resumed or probed on watcher ticks", before, asks())
+        assertEquals("An idle chat is not resumed or probed on watcher ticks: ${fixture.requests.drop(seen).map { "${it.string("method")} ${it.string("path")}".trim() }} " +
+            "all=${fixture.requests.filter { it.string("method") in setOf("session.resume", "session.active_list") }.map { it.string("method") }} keys $keysBefore -> ${keys()}", before, asks())
     }
 
     @Test fun aRunningTurnInAChatThatWasDeletedElsewhereSaysSoInsteadOfReconnecting() = withFixture { vm, fixture ->
@@ -6102,15 +9362,30 @@ class NativeExperienceUiTest {
         await { fixture.requests.any { it.string("method") == "prompt.submit" } && vm.chat.value.streamId.isNotBlank() && sendAccepted(vm, fixture, stored) }
         @Suppress("UNCHECKED_CAST")
         val streams = BeaconViewModel::class.java.getDeclaredField("streams").apply { isAccessible = true }.get(vm) as MutableMap<String, kotlinx.coroutines.Job>
-        compose.runOnIdle { streams.values.toList().forEach { it.cancel() }; streams.clear() }
-        // Deleted on another device: its runtime and its saved row are gone.
-        fixture.reapRuntime(stored)
-        fixture.sessions.remove(stored)
-        await { vm.chat.value.status.contains("unavailable", ignoreCase = true) }
-        val requests = fixture.requests.size
-        Thread.sleep(1_500)
-        assertTrue("No reconnect loop for a chat that is gone: ${fixture.requests.drop(requests).map { it.string("method") + " " + it.string("path") }}", fixture.requests.size - requests <= 2)
-        receipts += "A running turn in a chat deleted elsewhere ends with Conversation unavailable instead of a reconnect loop."
+        val watch = BeaconViewModel::class.java.getDeclaredField("sessionWatch").apply { isAccessible = true }
+        fun recoveryReads() = fixture.requests.count { request ->
+            request.string("path") == "/api/sessions/$stored" || request.optJSONObject("params")?.string("session_id") == stored
+        }
+        val (oldWatch, readsBeforeDelete) = compose.runOnIdle {
+            val job = checkNotNull(watch.get(vm) as? Job)
+            assertTrue(job.isActive)
+            streams.values.toList().forEach { it.cancel() }
+            streams.clear()
+            val before = recoveryReads()
+            // Deleted on another device: its runtime and its saved row are gone.
+            fixture.reapRuntime(stored)
+            fixture.sessions.remove(stored)
+            job to before
+        }
+        await { vm.ui.value.showSessions }
+        val readsAtExit = recoveryReads()
+        assertNotEquals(stored, vm.chat.value.sessionId)
+        assertNotEquals(stored, runBlocking { app.cache.read(fixture.scope, "selected-session") })
+        assertTrue("Recovery checked the deleted chat before leaving it", readsAtExit > readsBeforeDelete)
+        await { oldWatch.isCompleted }
+        compose.waitForIdle()
+        assertEquals("Recovery stopped asking for the deleted chat", readsAtExit, recoveryReads())
+        receipts += "A running turn in a chat deleted elsewhere opens the chat list, clears the deleted selection, and stops asking for it."
     }
 
     // Live 2026-10-27: a new chat's first message finished in Hermes in 4.3 s, but the chat stayed "Working" with Stop for minutes, until the app was backgrounded.
@@ -6150,6 +9425,41 @@ class NativeExperienceUiTest {
         assertEquals("Settling reads history; it never sends the prompt again", 1, fixture.requests.count { it.string("method") == "prompt.submit" })
         assertTrue("The stored conversation was resumed, not the dropped runtime", storedResumes() > resumesBefore)
         receipts += "A new chat whose first reply nothing followed asks Hermes after a quiet spell, finds the runtime gone, and settles the finished turn from history without leaving the app."
+    }
+
+    @Test fun aLiveSuccessorOnTheReplacementRuntimeKeepsItsStreamAndAnswer() = withFixture { vm, fixture ->
+        field(vm, "streamWatchMs", 300L)
+        compose.runOnIdle { vm.newChat() }
+        await { vm.chat.value.sessionId.startsWith("new-") && vm.chat.value.projectionReady && !vm.ui.value.newChatOpening }
+        val stored = vm.chat.value.sessionId
+        val original = "runtime-$stored"
+        val firstReply = "First answer saved on Hermes."
+        val nextReply = "Answer from the replacement runtime."
+        // The fixture reuses runtime IDs, so a prior test's cursor could already cover the successor's frames.
+        runBlocking { app.cache.delete(fixture.scope.session(stored), "live:$original-resumed") }
+        fixture.persistTerminalMessages = true
+        compose.runOnIdle { vm.composer(TextFieldValue("First question on this phone.")); vm.send() }
+        await { vm.chat.value.streamId == original && sendAccepted(vm, fixture, stored) }
+        @Suppress("UNCHECKED_CAST")
+        val streams = BeaconViewModel::class.java.getDeclaredField("streams").apply { isAccessible = true }.get(vm) as MutableMap<String, kotlinx.coroutines.Job>
+        lateinit var replacement: String
+        compose.runOnIdle {
+            streams.values.toList().forEach { it.cancel() }; streams.clear()
+            fixture.retainNativeEvent(original, "message.complete", json("text" to firstReply))
+            fixture.reapRuntime(stored)
+            replacement = fixture.startReplacementTurn(stored, "Next question from another client.")
+            fixture.retainNativeEvent(replacement, "message.delta", json("text" to nextReply))
+        }
+        await { fixture.activeRuntimeForTest() == replacement && fixture.liveRoutedToCollector() }
+        assertEquals("The live successor owns the displayed stream", replacement, vm.chat.value.streamId)
+        await { vm.chat.value.liveText == nextReply }
+        assertEquals("The live successor has not settled", replacement, vm.chat.value.streamId)
+        fixture.nativeTurnStatus = "idle"
+        fixture.emitNativeEvent("message.complete", json("text" to nextReply))
+        await { vm.chat.value.streamId.isBlank() && vm.chat.value.messages.any { it.text == nextReply } }
+        compose.onAllNodes(inConversation(hasText(firstReply))).assertCountEquals(1)
+        compose.onAllNodes(inConversation(hasText(nextReply))).assertCountEquals(1)
+        assertEquals("The phone only sent its own first prompt", 1, fixture.requests.count { it.string("method") == "prompt.submit" })
     }
 
     /**
@@ -6399,23 +9709,27 @@ class NativeExperienceUiTest {
                 vm.newChat()
             }
             await { !vm.ui.value.newChatOpening && vm.ui.value.error.isNotBlank() }
-            assertEquals("No Retry state waits for a create that never left the phone", "", vm.ui.value.newChatError)
+            assertEquals("A definite no-write failure still says why the chat did not open",
+                "Couldn't open the chat.", vm.ui.value.newChatError)
             assertTrue(attempts.isEmpty())
             assertNull("...and no unconfirmed-attempt marker is kept", runBlocking { app.cache.read(owner, "new-chat-attempt") })
             assertEquals(0, fixture.requests.count { it.string("method") == "session.create" })
             // Typing while Hermes is unreachable does not retry the create on every key.
             val refused = fixture.refusedConnections.get()
             compose.runOnIdle { listOf("h", "he", "hey").forEach { vm.composer(androidx.compose.ui.text.input.TextFieldValue(it)) } }
-            Thread.sleep(1000); compose.waitForIdle()
+            compose.waitForIdle()
             assertEquals(refused, fixture.refusedConnections.get())
             compose.runOnIdle { vm.composer(androidx.compose.ui.text.input.TextFieldValue()) }
-            // Back online, the next try opens a chat.
-            fixture.refuseConnection = false
-            compose.runOnIdle { vm.newChat() }
+            // A verified reconnect can open the chat without reusing an unconfirmed attempt.
+            compose.runOnIdle {
+                fixture.refuseConnection = false
+                flow<AppState>(vm, "_ui").value = vm.ui.value.copy(connected = true)
+                vm.openInitialChat()
+            }
             await { vm.chat.value.sessionId.startsWith("new-") && vm.chat.value.projectionReady && !vm.ui.value.newChatOpening }
             created += vm.chat.value.sessionId
             assertEquals(1, fixture.requests.count { it.string("method") == "session.create" })
-            receipts += "A new chat that failed before anything was sent leaves no unconfirmed attempt: no Retry state, no marker, and the next try opens a chat."
+            receipts += "A new chat that failed before anything was sent shows the new-chat error, keeps no unconfirmed marker, and opens after reconnecting."
         } finally {
             fixture.refuseConnection = false
             runBlocking {
@@ -6564,6 +9878,894 @@ class NativeExperienceUiTest {
         compose.waitUntil(15_000) { compose.onAllNodesWithTag("beacon-offline-banner").fetchSemanticsNodes().isEmpty() }
     }
 
+    /**
+     * tailnet-129 (owner, 1 Dec 2026: "when on phone tailscale connection freezes ... everything gets stalled"): Hermes answers nothing at all while the
+     * phone's own internet works. The next use says so within about 5 s; once Hermes answers again the line goes by itself and the waiting message goes once.
+     */
+    @Test fun aSilentHermesIsSaidWithinAboutFiveSecondsAndEverythingResumesByItself() = withFixture(canonical = true) { vm, fixture -> withStallLink(fixture.client) {
+        await { vm.ui.value.connected && vm.client != null && vm.preferences.value.busySendLoaded }
+        compose.onAllNodesWithTag("beacon-offline-banner").assertCountEquals(0)
+        // A frozen tailnet path: requests and open sockets hear nothing, and a socket opened meanwhile never becomes ready.
+        fixture.silentHermes = true; fixture.holdReady.set(Int.MAX_VALUE)
+        Thread.sleep(6_000) // the chat's socket last heard Hermes longer ago than its check before a turn (steer-129 part 7), as after a quiet while
+        val words = "Synthetic words while Hermes is silent"
+        val asked = android.os.SystemClock.elapsedRealtime()
+        compose.runOnIdle { vm.composer(TextFieldValue(words)); vm.send() }
+        compose.waitUntil(10_000) { compose.onAllNodesWithText("Can't reach Hermes · check your connection").fetchSemanticsNodes().isNotEmpty() }
+        val tookMs = android.os.SystemClock.elapsedRealtime() - asked
+        androidx.test.platform.app.InstrumentationRegistry.getInstrumentation().sendStatus(2, android.os.Bundle().apply { putString("tailnet_line_ms", "$tookMs") })
+        assertTrue("said within about 5 s of the send (took $tookMs ms)", tookMs <= 7_000)
+        fun sent() = fixture.requests.count { it.string("method") == "prompt.submit" && it.optJSONObject("params")?.string("text") == words }
+        assertEquals("nothing went into the silence", 0, sent())
+        // Hermes answers again (sockets can be ready before requests are answered), with nothing to tap.
+        fixture.holdReady.set(0); fixture.silentHermes = false
+        compose.waitUntil(30_000) { compose.onAllNodesWithTag("beacon-offline-banner").fetchSemanticsNodes().isEmpty() }
+        compose.waitUntil(60_000) { sent() >= 1 }
+        Thread.sleep(6_000)
+        assertEquals("Hermes got the message once", 1, sent())
+        assertTrue("nothing of it still waits", vm.chat.value.queued.none { it.text == words && it.state == "queued" })
+        // The stall is on record on the phone: its times, the network kind and three booleans, nothing else.
+        val stall = app.stalls.completedRows(vm.ui.value.origin).last()
+        assertEquals(setOf("started_at", "ended_at", "network", "vpn", "tailnet_host", "internet_validated"), stall.keys().asSequence().toSet())
+        assertTrue(stall.getLong("ended_at") >= stall.getLong("started_at")); assertFalse("the fixture's host is no tailnet name", stall.getBoolean("tailnet_host"))
+        assertFalse("no address in the row", stall.toString().contains("ui-fixture"))
+        app.stalls.forget(vm.ui.value.origin)
+        receipts += "A silent Hermes is said within $tookMs ms of a send; when it answers again the line clears and the waiting message goes once."
+    } }
+
+    /**
+     * tailnet-129 (Root msg_93c0a9e8404d, A1): for a tailnet Hermes with a VPN up and the phone's own internet working, the line names Tailscale; Open Tailscale
+     * takes Retry's place when the app is there, and Retry stays when it is not. The emulator has neither a VPN nor Tailscale, so the hint is stood in for.
+     */
+    @Test fun aTailnetHermesOutOfReachNamesTailscaleAndOffersItsApp() = withFixture { vm, fixture ->
+        await { vm.ui.value.connected && vm.client != null }
+        val hint = dev.hermes.android.data.TailscaleHint
+        val (stuck, launch) = hint.stuck to hint.launch
+        assertNull("Tailscale is not installed on the test phone", launch(app))
+        val tailscaleLine = "Can't reach Hermes. Tailscale may be stuck."
+        fun outOfReach() { fixture.silentHermes = true; dev.hermes.android.data.HermesReach.failed(vm.ui.value.origin, java.net.ConnectException("Synthetic tailnet freeze")) }
+        fun backAgain() { fixture.silentHermes = false; compose.waitUntil(20_000) { compose.onAllNodesWithTag("beacon-offline-banner").fetchSemanticsNodes().isEmpty() } }
+        try {
+            // Not a tailnet Hermes (or no VPN): the line stays generic, with Retry.
+            outOfReach()
+            compose.waitUntil(10_000) { compose.onAllNodesWithText("Can't reach Hermes · check your connection").fetchSemanticsNodes().isNotEmpty() }
+            compose.onAllNodesWithText(tailscaleLine).assertCountEquals(0)
+            backAgain()
+            // Tailscale is the likely cause, but its app is not installed: the line says so, and Retry keeps its place.
+            hint.stuck = { _, _ -> true }
+            outOfReach()
+            compose.waitUntil(10_000) { compose.onAllNodesWithText(tailscaleLine).fetchSemanticsNodes().isNotEmpty() }
+            compose.onNodeWithTag("beacon-offline-retry").assertTextContains("Retry")
+            compose.onAllNodesWithTag("beacon-open-tailscale").assertCountEquals(0)
+            backAgain()
+            // With the app there, Open Tailscale replaces Retry.
+            hint.launch = { Intent(Intent.ACTION_MAIN).setPackage(dev.hermes.android.data.TAILSCALE_PACKAGE) }
+            outOfReach()
+            compose.waitUntil(10_000) { compose.onAllNodesWithText(tailscaleLine).fetchSemanticsNodes().isNotEmpty() }
+            compose.onNodeWithTag("beacon-open-tailscale").assertTextContains("Open Tailscale").assertHasClickAction()
+            compose.onAllNodesWithTag("beacon-offline-retry").assertCountEquals(0)
+            val reach = dev.hermes.android.data.ReachNetwork("wifi", true, true)
+            hint.stuck = { _, capabilities -> capabilities.vpn && capabilities.internetValidated }
+            fun changeReach(network: dev.hermes.android.data.ReachNetwork) {
+                compose.runOnIdle { flow<dev.hermes.android.data.ReachNetwork>(vm, "_reachNetwork").value = network }
+            }
+            changeReach(reach)
+            for (lost in listOf(reach.copy(vpn = false), reach.copy(internetValidated = false))) {
+                changeReach(lost)
+                compose.waitUntil(5_000) { compose.onAllNodesWithText(tailscaleLine).fetchSemanticsNodes().isEmpty() }
+                compose.onNodeWithTag("beacon-offline-retry").assertExists()
+                changeReach(reach)
+                compose.waitUntil(5_000) { compose.onAllNodesWithTag("beacon-open-tailscale").fetchSemanticsNodes().isNotEmpty() }
+            }
+            backAgain()
+            // Root msg_2a40bebf7c23 (3): opening the app into a freeze, the cold connect that got no answer says the same, in place of the offline line.
+            flow<AppState>(vm, "_ui").value = vm.ui.value.copy(connected = false, loading = false)
+            outOfReach()
+            compose.waitUntil(10_000) { compose.onAllNodesWithText(tailscaleLine).fetchSemanticsNodes().isNotEmpty() }
+            compose.onAllNodesWithText("Offline · showing saved chats").assertCountEquals(0)
+            compose.onNodeWithTag("beacon-open-tailscale").assertTextContains("Open Tailscale")
+            receipts += "The Tailscale line shows only when the hint says so, connected or on a cold connect; Open Tailscale replaces Retry only when the app resolves."
+        } finally { hint.stuck = stuck; hint.launch = launch; fixture.silentHermes = false }
+    }
+
+    @Test fun replacementSignInClearsTheOldScreenBeforeVerification() = withFixture { vm, fixture ->
+        saveColdReconnectSignIn(vm)
+        val owner = fixture.scope
+        val scope = owner.session("chat-a")
+        val durable = Draft("Already saved under this account").encode()
+        runBlocking {
+            app.cache.write(scope, "draft", durable, protected = true)
+            app.cache.write(owner, "selected-session", scope.session, protected = true)
+        }
+        compose.runOnIdle {
+            flow<TextFieldValue>(vm, "_composer").value = TextFieldValue("Old unsaved words")
+            flow<List<JSONObject>>(vm, "_attachments").value = listOf(json("name" to "old-unsaved.txt"))
+        }
+        val previous = app.auth.read(owner.origin)
+        val otherStore = ViewModelStore()
+        try {
+            val other = compose.runOnIdle {
+                ViewModelProvider(otherStore, viewModelFactory { initializer { BeaconViewModel(app, SavedStateHandle()) } })[BeaconViewModel::class.java].also {
+                    field(it, "originGeneration", 100)
+                    it.profileSwitchClientFactoryForTest = { auth -> fixture.freshClientFor(auth, app.auth) }
+                }
+            }
+            val fresh = BeaconViewModel::class.java.getDeclaredMethod("connect", String::class.java,
+                dev.hermes.android.data.AuthContext::class.java, Boolean::class.javaPrimitiveType, dev.hermes.android.data.StallPermit::class.java).apply { isAccessible = true }
+            val signIn = compose.runOnIdle { fresh.invoke(other, owner.origin, previous.copy(), false, null) as Job }
+            runBlocking { withTimeout(15_000) { signIn.join() } }
+            assertTrue("The second model established a new sign-in", other.ui.value.connected)
+            assertNotSame(previous.signInAdmission, app.auth.read(owner.origin).signInAdmission)
+            compose.runOnIdle { otherStore.clear() }
+
+            fixture.holdNextAuthResponse.set(true)
+            val connect = compose.runOnIdle { vm.connect(owner.origin) }
+            await { fixture.heldAuthRequest.get() != null }
+            val erased = vm.chat.value.messages.isEmpty() && vm.composer.value.text.isEmpty() && vm.attachments.value.isEmpty() && !vm.ui.value.authenticated
+            val send = compose.runOnIdle { vm.send() }
+            runBlocking {
+                withTimeout(10_000) { send.join() }
+                assertEquals("A stale screen cannot change the saved draft or box", durable, app.cache.read(scope, "draft"))
+            }
+            assertTrue("The old transcript, draft and chip are off screen during verification", erased)
+            fixture.releaseHeldAuthResponse.set(true)
+            runBlocking { withTimeout(15_000) { connect.join(); vm.awaitSelection() } }
+            assertTrue(vm.ui.value.connected)
+            assertEquals("Already saved under this account", vm.composer.value.text)
+            assertTrue(fixture.requests.none { it.string("method") == "prompt.submit" })
+        } finally {
+            fixture.releaseHeldAuthResponse.set(true)
+            compose.runOnIdle { otherStore.clear() }
+        }
+    }
+
+    @Test fun coldRestoreCannotPublishAnAdmissionRetiredDuringItsRead() = withFixture { vm, fixture ->
+        saveColdReconnectSignIn(vm)
+        val owner = fixture.scope
+        val lock = app.cache.javaClass.getDeclaredField("lock").apply { isAccessible = true }.get(app.cache) as kotlinx.coroutines.sync.Mutex
+        val lockOwner = Any()
+        val captured = CompletableDeferred<Unit>()
+        val factory = requireNotNull(vm.profileSwitchClientFactoryForTest)
+        runBlocking {
+            app.cache.write(owner, "selected-session", "chat-a", protected = true)
+            lock.lock(lockOwner)
+        }
+        try {
+            fixture.holdNextAuthResponse.set(true)
+            val connect = compose.runOnIdle {
+                field(vm, "client", null)
+                field(vm, "sourceScope", null)
+                flow<ChatState>(vm, "_chat").value = ChatState()
+                flow<AppState>(vm, "_ui").value = AppState(origin = owner.origin, authenticated = false, connected = false)
+                vm.profileSwitchClientFactoryForTest = { auth -> factory(auth).also { captured.complete(Unit) } }
+                vm.connect(owner.origin)
+            }
+            runBlocking {
+                withTimeout(10_000) { captured.await() }
+                assertTrue(app.auth.retireIfUnchanged(owner, app.auth.authorityEpoch.readVersion()).removed)
+            }
+            lock.unlock(lockOwner)
+            await { connect.isCompleted || fixture.heldAuthRequest.get() != null }
+            assertFalse("A retired saved sign-in never paints the cached owner", vm.ui.value.authenticated)
+            assertTrue(vm.chat.value.sessionId.isBlank())
+        } finally {
+            if (lock.holdsLock(lockOwner)) lock.unlock(lockOwner)
+            fixture.releaseHeldAuthResponse.set(true)
+            vm.profileSwitchClientFactoryForTest = factory
+        }
+    }
+
+    @Test fun heldOfflineSendCannotCommitUnderAReplacementAdmission() = withFixture { vm, fixture ->
+        val owner = fixture.scope
+        val scope = owner.session("chat-a")
+        val admitted = app.auth.read(owner.origin)
+        val entered = CompletableDeferred<Unit>()
+        val release = CompletableDeferred<Unit>()
+        val before = Draft("Durable draft").encode()
+        val outboxBefore = runBlocking { app.cache.read(owner, OFFLINE_OUTBOX_KIND) }
+        runBlocking { app.cache.write(scope, "draft", before, protected = true) }
+        vm.beforeUnsentBoxCommitForTest = { entered.complete(Unit); release.await() }
+        try {
+            val send = compose.runOnIdle {
+                field(vm, "cachedOwnerScope", owner)
+                field(vm, "cachedOwnerAdmission", admitted.signInAdmission)
+                field(vm, "client", null)
+                flow<AppState>(vm, "_ui").value = vm.ui.value.copy(connected = false)
+                flow<TextFieldValue>(vm, "_composer").value = TextFieldValue("Queued by the retiring sign-in")
+                vm.send()
+            }
+            runBlocking {
+                withTimeout(8_000) { entered.await() }
+                val held = CompletableDeferred<Unit>()
+                val unlock = java.util.concurrent.CountDownLatch(1)
+                val replace = async(kotlinx.coroutines.Dispatchers.IO) {
+                    synchronized(app.auth) {
+                        app.auth.write(admitted)
+                        held.complete(Unit)
+                        check(unlock.await(10, java.util.concurrent.TimeUnit.SECONDS))
+                    }
+                }
+                try {
+                    withTimeout(8_000) { held.await() }
+                    release.complete(Unit)
+                    withTimeout(8_000) { send.join() }
+                } finally {
+                    unlock.countDown()
+                    replace.await()
+                }
+                assertEquals(before, app.cache.read(scope, "draft"))
+                assertEquals(outboxBefore, app.cache.read(owner, OFFLINE_OUTBOX_KIND))
+            }
+            assertTrue(vm.chat.value.queued.isEmpty())
+            assertTrue(fixture.requests.none { it.string("method") == "prompt.submit" })
+        } finally {
+            release.complete(Unit)
+            vm.beforeUnsentBoxCommitForTest = null
+        }
+    }
+
+    @Test fun reconnectKeepsTheOpenChatDraftAndAttachmentVisible() = withFixture(canonical = true) { vm, fixture ->
+        val origin = fixture.scope.origin
+        saveColdReconnectSignIn(vm)
+        runBlocking { app.cache.write(fixture.scope, "selected-session", "chat-a", protected = true) }
+        val reachedCache = kotlinx.coroutines.CompletableDeferred<Unit>()
+        val releaseCache = kotlinx.coroutines.CompletableDeferred<Unit>()
+        val releaseProbe = kotlinx.coroutines.CompletableDeferred<Unit>()
+        val draft = TextFieldValue("Keep this draft", androidx.compose.ui.text.TextRange(4))
+        val source = File.createTempFile("reconnect-image-", ".png", app.cacheDir)
+        Bitmap.createBitmap(4, 4, Bitmap.Config.ARGB_8888).apply {
+            source.outputStream().use { assertTrue(compress(Bitmap.CompressFormat.PNG, 100, it)) }
+            recycle()
+        }
+        val scope = fixture.scope.session("chat-a")
+        val chip = dev.hermes.android.data.stagedChatFile(source, "notes.png", "image/png", scope.key).getJSONObject("file")
+        runBlocking { app.cache.write(scope, "draft", Draft(draft.text, 4, 4, listOf(chip)).encode(), protected = true) }
+        val transcript = "Compare the two plans."
+        try {
+            compose.runOnIdle {
+                fixture.refuseConnection = true
+                vm.reachRetryDelayForTest = { releaseProbe.await() }
+                vm.restoreReadGateForTest = { reachedCache.complete(Unit); releaseCache.await() }
+                vm.composer(draft)
+                flow<List<JSONObject>>(vm, "_attachments").value = listOf(chip)
+                flow<AppState>(vm, "_ui").value = vm.ui.value.copy(connected = false)
+                dev.hermes.android.data.HermesReach.failed(origin, java.net.ConnectException("Synthetic outage"))
+            }
+            await { compose.onAllNodesWithText("Can't reach Hermes · check your connection").fetchSemanticsNodes().isNotEmpty() }
+            compose.onNodeWithText("Can't reach Hermes · check your connection").assertIsDisplayed()
+            compose.onNodeWithText(transcript).assertIsDisplayed()
+            fixture.holdNextAuthResponse.set(true)
+            fixture.refuseConnection = false
+            compose.onNodeWithTag("beacon-offline-retry").performClick()
+            await { fixture.heldAuthRequest.get() != null }
+            compose.onNodeWithTag("session-restore-logo").assertDoesNotExist()
+            compose.onNodeWithText(transcript).assertIsDisplayed()
+            compose.onNodeWithTag("message-input").assertIsDisplayed()
+            compose.onNodeWithTag("pending-attachment-chip").assertTextContains("notes.png")
+            compose.onNodeWithTag("beacon-offline-text").assertTextEquals("Reconnecting…")
+            assertEquals(draft, vm.composer.value)
+            assertEquals(listOf(chip), vm.attachments.value)
+            fixture.releaseHeldAuthResponse.set(true)
+            await { reachedCache.isCompleted }
+            assertEquals(draft, vm.composer.value)
+            val persisted = runBlocking { Draft.decode(requireNotNull(app.cache.read(scope, "draft"))) }
+            assertEquals(chip.string("staged_base64"), persisted.attachments.single().string("staged_base64"))
+            releaseCache.complete(Unit)
+            runBlocking { withTimeout(15_000) { vm.awaitSelection() } }
+            assertTrue(vm.ui.value.connected)
+            assertEquals("chat-a", vm.chat.value.sessionId)
+            compose.onNodeWithTag("beacon-offline-banner").assertDoesNotExist()
+            compose.onNodeWithText(transcript).assertIsDisplayed()
+            compose.onNodeWithTag("pending-attachment-chip").assertTextContains("notes.png")
+            assertEquals(draft, vm.composer.value)
+            compose.onNodeWithTag("message-send").assertIsEnabled().performClick()
+            await { fixture.requests.any { it.string("method") == "prompt.submit" } }
+            assertEquals(1, fixture.requests.count { it.string("method") == "image.attach_bytes" })
+            val prompt = fixture.requests.single { it.string("method") == "prompt.submit" }.getJSONObject("params")
+            assertEquals(draft.text, prompt.string("text"))
+            assertEquals(fixture.unseenRuntime("chat-a"), prompt.string("session_id"))
+        } finally {
+            fixture.refuseConnection = false
+            releaseProbe.complete(Unit)
+            releaseCache.complete(Unit)
+            fixture.releaseHeldAuthResponse.set(true)
+            dev.hermes.android.data.HermesReach.answered(origin)
+            source.delete()
+        }
+    }
+
+    @Test fun pickerReadBegunBeforeRemovalCannotRestageBytes() = withFixture { vm, fixture -> withStallLink(fixture.client) {
+        saveColdReconnectSignIn(vm)
+        val owner = fixture.scope
+        val name = "held-before-unlink.txt"
+        val export = File(File(app.cacheDir, "exports").apply { mkdirs() }, name)
+        export.delete()
+        android.system.Os.mkfifo(export.path, "600".toInt(8))
+        val readerOpen = java.util.concurrent.CountDownLatch(1)
+        val release = java.util.concurrent.CountDownLatch(1)
+        val size = (dev.hermes.android.data.textFrameFileBytes(name, "text/plain") + 65_536).toInt()
+        val picked = File.createTempFile("removed-pick-", ".txt", export.parentFile).apply { writeText("Picked before removal") }
+        val oldFile = ChatAttachmentStore.adopt(File.createTempFile("removed-staged-", ".txt", app.cacheDir).apply { writeText("Old staged bytes") },
+            java.util.UUID.randomUUID().toString(), owner)
+        val writer = kotlin.concurrent.thread(isDaemon = true) {
+            runCatching { export.outputStream().use { out ->
+                readerOpen.countDown()
+                check(release.await(12, java.util.concurrent.TimeUnit.SECONDS))
+                out.write(ByteArray(size) { 'a'.code.toByte() })
+            } }
+        }
+        val suffix = "." + owner.copy(profile = "", session = "").key
+        val uri = androidx.core.content.FileProvider.getUriForFile(app, app.packageName + ".files", export)
+        try {
+            val pickedUri = androidx.core.content.FileProvider.getUriForFile(app, app.packageName + ".files", picked)
+            val pickedUpload = compose.runOnIdle { requireNotNull(vm.uploadPickedAttachment(pickedUri, vm.attachmentPickerRequest())) }
+            runBlocking { withTimeout(15_000) { pickedUpload.join() } }
+            val ready = vm.attachments.value.single { it.string("name") == picked.name }
+            val kept = requireNotNull(ChatAttachmentStore.file(ready, owner.session(vm.chat.value.sessionId)))
+            assertEquals("Picked before removal", kept.readText())
+            assertTrue(kept.name.endsWith(suffix))
+
+            val upload = compose.runOnIdle { requireNotNull(vm.uploadPickedAttachment(uri, vm.attachmentPickerRequest())) }
+            assertTrue("The provider read is held", readerOpen.await(8, java.util.concurrent.TimeUnit.SECONDS))
+            app.push
+            NativeDeviceRemoval.removed(requireNotNull(app.auth.deviceRemovalAuthority(owner)))
+            await { NativePairing.deviceId(app, owner) == null && !oldFile.exists() && !kept.exists() }
+            release.countDown()
+            runBlocking { withTimeout(15_000) { upload.join() } }
+            assertTrue("No chip from the retired link", vm.attachments.value.none { it.string("name") == name })
+            assertTrue("No bytes restaged after the purge", ChatAttachmentStore.dir?.listFiles().orEmpty().none { it.name.endsWith(suffix) })
+            assertTrue(fixture.requests.none { it.string("method") == "prompt.submit" || it.string("path") == "/api/upload" })
+        } finally {
+            release.countDown()
+            writer.join(2_000)
+            export.delete()
+            picked.delete()
+            oldFile.delete()
+            ChatAttachmentStore.dir?.listFiles()?.filter { it.name.endsWith(suffix) }?.forEach { it.delete() }
+            app.getSharedPreferences("push-binding", Context.MODE_PRIVATE).edit()
+                .remove("removed:" + NativePairing.accountKey(owner).removePrefix("device:")).commit()
+        }
+    } }
+
+    private fun heldColdRetry(remove: Boolean) = withFixture { vm, fixture -> withStallLink(fixture.client) {
+        saveColdReconnectSignIn(vm)
+        val owner = fixture.scope
+        val received = java.util.concurrent.CountDownLatch(1)
+        val release = java.util.concurrent.CountDownLatch(1)
+        val retryTick = CompletableDeferred<Unit>()
+        val attempts = java.util.concurrent.atomic.AtomicInteger()
+        val reachProbe = BeaconViewModel::class.java.getDeclaredField("reachProbe").apply { isAccessible = true }
+        try {
+            val connect = compose.runOnIdle {
+                vm.reachRetryDelayForTest = { retryTick.await() }
+                vm.profileSwitchClientFactoryForTest = { auth ->
+                    dev.hermes.android.data.BeaconClient(auth, app.auth, fixture, persistContext = false) { builder ->
+                        builder.addInterceptor { chain ->
+                            if (chain.request().url.encodedPath == "/api/auth/me" && attempts.incrementAndGet() == 1) {
+                                received.countDown()
+                                check(release.await(10, java.util.concurrent.TimeUnit.SECONDS))
+                                throw java.net.SocketTimeoutException("Synthetic connect timeout")
+                            }
+                            chain.proceed(chain.request())
+                        }
+                        fixture.configureHttp(builder)
+                    }
+                }
+                vm.connect(owner.origin)
+            }
+            assertTrue(received.await(6, java.util.concurrent.TimeUnit.SECONDS))
+            if (remove) {
+                app.push
+                NativeDeviceRemoval.removed(requireNotNull(app.auth.deviceRemovalAuthority(owner)))
+                assertNull(NativePairing.deviceId(app, owner))
+            }
+            release.countDown()
+            runBlocking { withTimeout(12_000) { connect.join() } }
+            assertTrue(owner.origin in HermesReach.origins.value)
+            val retry = compose.runOnIdle {
+                vm.foreground(false)
+                vm.foreground(true)
+                reachProbe.get(vm) as Job?
+            }
+            retryTick.complete(Unit)
+            runBlocking { withTimeout(12_000) { retry?.join() } }
+            assertEquals("Only a current link can start the automatic cold retry", if (remove) 1 else 2, attempts.get())
+            if (remove) {
+                val manual = compose.runOnIdle { vm.connect(owner.origin) }
+                runBlocking { withTimeout(12_000) { manual.join() } }
+                assertEquals(2, attempts.get())
+            }
+            await { vm.ui.value.connected }
+        } finally {
+            release.countDown()
+            retryTick.complete(Unit)
+            vm.reachRetryDelayForTest = null
+            HermesReach.answered(owner.origin)
+            app.getSharedPreferences("push-binding", Context.MODE_PRIVATE).edit()
+                .remove("removed:" + NativePairing.accountKey(owner).removePrefix("device:")).commit()
+        }
+    } }
+
+    @Test fun heldColdRequestCannotRestartAutomaticRetryAfterRemoval() = heldColdRetry(true)
+    @Test fun heldColdRequestCanRestartAutomaticRetryOnTheSameLink() = heldColdRetry(false)
+
+    private fun heldColdContinuationAfterRemoval(afterPush: Boolean) = withFixture { vm, fixture -> withStallLink(fixture.client) {
+        saveColdReconnectSignIn(vm)
+        val owner = fixture.scope
+        val startedLink = NativePairing.capture(owner)
+        val admitted = app.auth.read(owner.origin).signInAdmission
+        val attempts = java.util.concurrent.atomic.AtomicInteger()
+        val release = CompletableDeferred<Unit>()
+        val held = CompletableDeferred<Unit>()
+        val source = "fixture-held-reconnect"
+        val previousPushFactory = dev.hermes.android.push.KeepConnectedService.clientFactoryForTest
+        val deferred = BeaconViewModel::class.java.getDeclaredField("connectAfterPush").apply { isAccessible = true }
+        val connectJob = BeaconViewModel::class.java.getDeclaredField("connectJob").apply { isAccessible = true }
+        fun unlink() {
+            NativeDeviceRemoval.removed(requireNotNull(app.auth.deviceRemovalAuthority(owner)))
+            assertNull(NativePairing.deviceId(app, owner))
+            assertFalse(startedLink.isCurrent())
+            assertSame(admitted, app.auth.read(owner.origin).signInAdmission)
+        }
+        try {
+            val first = compose.runOnIdle {
+                vm.profileSwitchClientFactoryForTest = { auth ->
+                    dev.hermes.android.data.BeaconClient(auth, app.auth, fixture, persistContext = false) { builder ->
+                        builder.addInterceptor { chain ->
+                            if (chain.request().url.encodedPath == "/api/auth/me" && attempts.incrementAndGet() == 1)
+                                throw java.net.SocketTimeoutException("Synthetic cold connect timeout")
+                            chain.proceed(chain.request())
+                        }
+                        fixture.configureHttp(builder)
+                    }
+                }
+                vm.connect(owner.origin)
+            }
+            runBlocking { withTimeout(12_000) { first.join() } }
+            assertNull(vm.client)
+            assertTrue(vm.ui.value.authenticated)
+            assertEquals(1, attempts.get())
+            compose.runOnIdle { vm.foreground(false) }
+            HermesReach.answered(owner.origin)
+            if (afterPush) {
+                dev.hermes.android.push.KeepConnectedService.clientFactoryForTest = fixture::freshClientFor
+                assertTrue(app.push.bindKeepConnectedSource(owner, source))
+                val push = compose.runOnIdle {
+                    val transition = vm.viewModelScope.launch(start = kotlinx.coroutines.CoroutineStart.UNDISPATCHED) {
+                        try { kotlinx.coroutines.awaitCancellation() }
+                        finally { kotlinx.coroutines.withContext(kotlinx.coroutines.NonCancellable) { held.complete(Unit); release.await() } }
+                    }
+                    field(vm, "modeTransition", transition)
+                    vm.handlePush(source, "fixture-event")
+                }
+                runBlocking { withTimeout(8_000) { held.await() } }
+                compose.runOnIdle { vm.foreground(true) }
+                await { deferred.get(vm) != null }
+                unlink()
+                release.complete(Unit)
+                runBlocking { withTimeout(12_000) { push.join() } }
+            } else runBlocking {
+                withTimeout(12_000) {
+                    val writer = launch { app.cache.edit { held.complete(Unit); release.await() } }
+                    try {
+                        held.await()
+                        val foregroundWork = compose.runOnIdle {
+                            val scope = checkNotNull(vm.viewModelScope.coroutineContext[Job])
+                            val earlier = scope.children.toSet()
+                            vm.foreground(true)
+                            scope.children.filterNot { it in earlier }.toList()
+                        }
+                        assertTrue("Foreground waits for the saved chat while the Room writer is held", foregroundWork.any { it.isActive })
+                        unlink()
+                        release.complete(Unit)
+                        writer.join()
+                        foregroundWork.forEach { it.join() }
+                    } finally { release.complete(Unit) }
+                }
+            }
+            val resumed = compose.runOnIdle { connectJob.get(vm) as Job? }
+            runBlocking { withTimeout(12_000) { resumed?.join() } }
+            assertEquals("A retired link must not start a deferred connect", 1, attempts.get())
+            val deliberate = compose.runOnIdle {
+                vm.checkHermesReach(now = true)
+                requireNotNull(connectJob.get(vm) as Job?)
+            }
+            runBlocking { withTimeout(12_000) { deliberate.join() } }
+            assertEquals(2, attempts.get())
+            assertTrue(vm.ui.value.connected)
+        } finally {
+            release.complete(Unit)
+            HermesReach.answered(owner.origin)
+            if (afterPush) dev.hermes.android.push.KeepConnectedService.clientFactoryForTest = previousPushFactory
+            app.getSharedPreferences("push-binding", Context.MODE_PRIVATE).edit()
+                .remove("source:" + source.digest())
+                .remove("removed:" + NativePairing.accountKey(owner).removePrefix("device:")).commit()
+        }
+    } }
+
+    @Test fun foregroundCachePaintCannotRestartAColdConnectAfterRemoval() = heldColdContinuationAfterRemoval(false)
+    @Test fun failedPushCannotResumeAColdConnectAfterRemoval() = heldColdContinuationAfterRemoval(true)
+
+    @Test fun aTailscaleSelfReconnectKeepsItsButtonAndNeverShowsTheLogo() = withFixture { vm, fixture ->
+        val hint = dev.hermes.android.data.TailscaleHint
+        val (stuck, launch) = hint.stuck to hint.launch
+        val origin = fixture.scope.origin
+        saveColdReconnectSignIn(vm)
+        runBlocking { app.cache.write(fixture.scope, "selected-session", "chat-a", protected = true) }
+        val reachedCache = kotlinx.coroutines.CompletableDeferred<Unit>()
+        val releaseCache = kotlinx.coroutines.CompletableDeferred<Unit>()
+        try {
+            hint.stuck = { _, _ -> true }
+            hint.launch = { Intent(Intent.ACTION_MAIN).setPackage(dev.hermes.android.data.TAILSCALE_PACKAGE) }
+            fixture.refuseConnection = true
+            val cold = compose.runOnIdle { vm.connect(origin) }
+            runBlocking { withTimeout(12_000) { cold.join() } }
+            fixture.holdNextAuthResponse.set(true)
+            compose.runOnIdle {
+                vm.restoreReadGateForTest = { reachedCache.complete(Unit); releaseCache.await() }
+                fixture.refuseConnection = false
+            }
+            compose.onNodeWithTag("beacon-open-tailscale").assertHasClickAction()
+            await { reachedCache.isCompleted || fixture.heldAuthRequest.get() != null }
+            compose.onNodeWithTag("session-restore-logo").assertDoesNotExist()
+            compose.onNodeWithTag("beacon-open-tailscale").assertIsDisplayed().assertHasClickAction()
+            compose.onNodeWithTag("beacon-offline-text").assertTextEquals("Reconnecting…")
+            releaseCache.complete(Unit)
+            fixture.releaseHeldAuthResponse.set(true)
+            await { vm.ui.value.connected && origin !in dev.hermes.android.data.HermesReach.origins.value }
+            compose.onNodeWithTag("beacon-offline-banner").assertDoesNotExist()
+        } finally {
+            releaseCache.complete(Unit)
+            fixture.releaseHeldAuthResponse.set(true)
+            dev.hermes.android.data.HermesReach.answered(origin)
+            hint.stuck = stuck
+            hint.launch = launch
+        }
+    }
+
+    @Test fun aGenericColdStallRetriesInTheForegroundAndPicksUpTheLink() = withFixture { vm, fixture ->
+        val hint = dev.hermes.android.data.TailscaleHint
+        val stuck = hint.stuck
+        val origin = fixture.scope.origin
+        saveColdReconnectSignIn(vm)
+        try {
+            hint.stuck = { _, _ -> false }
+            fixture.refuseConnection = true
+            compose.runOnIdle { vm.connect(origin) }
+            await { !vm.ui.value.loading && !vm.ui.value.connected && origin in dev.hermes.android.data.HermesReach.origins.value }
+            compose.onNodeWithText("Can't reach Hermes · check your connection").assertIsDisplayed()
+            fixture.holdNextAuthResponse.set(true)
+            fixture.refuseConnection = false
+            compose.waitUntil(12_000) { fixture.heldAuthRequest.get() != null }
+            fixture.releaseHeldAuthResponse.set(true)
+            await { vm.ui.value.connected && origin !in dev.hermes.android.data.HermesReach.origins.value }
+            compose.onNodeWithTag("beacon-offline-banner").assertDoesNotExist()
+        } finally {
+            fixture.refuseConnection = false
+            fixture.releaseHeldAuthResponse.set(true)
+            dev.hermes.android.data.HermesReach.answered(origin)
+            hint.stuck = stuck
+        }
+    }
+
+    @Test fun aColdUnreachableHermesWithoutAVpnSaysSoAndKeepsReconnect() = withFixture { vm, fixture ->
+        await { vm.ui.value.connected && vm.client != null }
+        try {
+            compose.runOnIdle {
+                fixture.silentHermes = true
+                flow<dev.hermes.android.data.ReachNetwork>(vm, "_reachNetwork").value =
+                    dev.hermes.android.data.ReachNetwork("wifi", false, true)
+                flow<AppState>(vm, "_ui").value = vm.ui.value.copy(connected = false, loading = false)
+                dev.hermes.android.data.HermesReach.failed(vm.ui.value.origin, java.net.ConnectException("Synthetic cold freeze"))
+            }
+            compose.onNodeWithTag("beacon-offline-banner").assertIsDisplayed()
+            dev.hermes.android.ui.fixUxShot("fixux3b-cold-banner")
+            compose.onNodeWithText(fixUx3bText("Can't reach Hermes · check your connection")).assertIsDisplayed()
+            compose.onNodeWithTag("beacon-offline-retry").assertTextContains(fixUx3bText("Reconnect"))
+            compose.onAllNodesWithTag("beacon-open-tailscale").assertCountEquals(0)
+        } finally {
+            fixture.silentHermes = false
+            dev.hermes.android.data.HermesReach.answered(fixture.scope.origin)
+        }
+    }
+
+    private fun fixUx3bText(text: String): String {
+        val language = args.getString("native_ui_language", "en")
+        if (language == "en") return text
+        return translateUi(app.readTranslations().optJSONObject(language) ?: EmptyUiStrings, text)
+    }
+
+    @Test fun aDeletedSelectedChatWithoutADraftReturnsToTheChatList() = withFixture { vm, fixture ->
+        compose.runOnIdle {
+            field(vm, "streamWatchMs", 150L)
+            vm.selectSession("chat-a")
+        }
+        val selection = BeaconViewModel::class.java.getDeclaredField("selectionJob").apply { isAccessible = true }
+        val watch = BeaconViewModel::class.java.getDeclaredField("sessionWatch").apply { isAccessible = true }
+        await { vm.chat.value.sessionId == "chat-a" && vm.chat.value.projectionReady &&
+            (selection.get(vm) as? Job)?.isCompleted == true && (watch.get(vm) as? Job)?.isActive == true }
+        val before = fixture.rejectedRequests.size
+        fixture.sessions.remove("chat-a")
+        await { fixture.rejectedRequests.drop(before).any { it.string("path") == "/api/sessions/chat-a" && it.optInt("status") == 404 } }
+        await { vm.ui.value.showSessions || vm.chat.value.status.startsWith("Chat unavailable") }
+        dev.hermes.android.ui.fixUxShot("fixux3b-deleted-selected-chat")
+        assertTrue("Hermes confirmed the chat was gone, so the list is open", vm.ui.value.showSessions)
+        assertNotEquals("chat-a", vm.chat.value.sessionId)
+    }
+
+    /**
+     * UX-REVIEW2 P2-4: each banner state keeps 6 dp between its words and the banner's top and bottom at this run's text scale, including
+     * the two-line Tailscale line at 1.3. The run's font comes from its arguments, so the class runs once at 1.0 and once at 1.3.
+     */
+    @Test fun everyOfflineBannerStateKeepsItsWordsOffTheBannerEdges() = withFixture { vm, fixture ->
+        await { vm.ui.value.connected && vm.client != null }
+        val hint = dev.hermes.android.data.TailscaleHint
+        val (stuck, launch) = hint.stuck to hint.launch
+        val origin = vm.ui.value.origin
+        fun wordsClearTheEdges(label: String) {
+            compose.waitForIdle()
+            val banner = compose.onNodeWithTag("beacon-offline-banner").getUnclippedBoundsInRoot()
+            val words = compose.onNodeWithTag("beacon-offline-text", useUnmergedTree = true).getUnclippedBoundsInRoot()
+            assertTrue("$label: words start below the top edge (gap ${words.top - banner.top})", words.top - banner.top >= 6.dp - 1.dp)
+            assertTrue("$label: words end above the bottom edge (gap ${banner.bottom - words.bottom})", banner.bottom - words.bottom >= 6.dp - 1.dp)
+            assertTrue("$label: the banner keeps its 48 dp target (${banner.height})", banner.height >= 48.dp)
+        }
+        try {
+            // No client: a stopped connection cannot publish its own state over the banner's while the test reads it.
+            compose.runOnIdle { field(vm, "client", null); flow<AppState>(vm, "_ui").value = vm.ui.value.copy(connected = false, loading = false) }
+            compose.waitUntil(5_000) { compose.onAllNodesWithText("Offline · showing saved chats").fetchSemanticsNodes().isNotEmpty() }
+            wordsClearTheEdges("offline")
+            capture("fixux3c-banner-${args.getString("native_ui_font")}-offline")
+            compose.runOnIdle { flow<AppState>(vm, "_ui").value = vm.ui.value.copy(connected = false, loading = true) }
+            compose.waitUntil(5_000) { compose.onAllNodesWithText("Reconnecting…").fetchSemanticsNodes().isNotEmpty() }
+            wordsClearTheEdges("reconnecting")
+            capture("fixux3c-banner-${args.getString("native_ui_font")}-reconnecting")
+            compose.runOnIdle { field(vm, "client", fixture.client); flow<AppState>(vm, "_ui").value = vm.ui.value.copy(connected = true, loading = false) }
+            fixture.silentHermes = true
+            dev.hermes.android.data.HermesReach.failed(origin, java.net.ConnectException("Synthetic banner check"))
+            compose.waitUntil(10_000) { compose.onAllNodesWithText("Can't reach Hermes · check your connection").fetchSemanticsNodes().isNotEmpty() }
+            wordsClearTheEdges("can't reach")
+            capture("fixux3c-banner-${args.getString("native_ui_font")}-cant-reach")
+            hint.stuck = { _, _ -> true }
+            hint.launch = { Intent(Intent.ACTION_MAIN).setPackage(dev.hermes.android.data.TAILSCALE_PACKAGE) }
+            // The hint is not state the screen observes: a fresh reach answer recomposes the banner with it.
+            dev.hermes.android.data.HermesReach.answered(origin)
+            dev.hermes.android.data.HermesReach.failed(origin, java.net.ConnectException("Synthetic banner check"))
+            compose.waitUntil(10_000) { compose.onAllNodesWithText("Can't reach Hermes. Tailscale may be stuck.").fetchSemanticsNodes().isNotEmpty() }
+            wordsClearTheEdges("tailscale")
+            capture("fixux3c-banner-${args.getString("native_ui_font")}-tailscale")
+        } finally {
+            hint.stuck = stuck; hint.launch = launch
+            fixture.silentHermes = false
+            dev.hermes.android.data.HermesReach.answered(origin)
+        }
+    }
+
+    /**
+     * tailnet-129 report shots: the Tailscale line with Open Tailscale as the owner sees it. The run's theme, language and font come from its arguments, so
+     * this waits on tags only; each shot goes out in the run's log as base64 (no device file to pull).
+     */
+    @Test fun theTailscaleLineShot() = withFixture { vm, fixture ->
+        await { vm.ui.value.connected && vm.client != null }
+        val hint = dev.hermes.android.data.TailscaleHint
+        val (stuck, launch) = hint.stuck to hint.launch
+        try {
+            hint.stuck = { _, _ -> true }
+            hint.launch = { Intent(Intent.ACTION_MAIN).setPackage(dev.hermes.android.data.TAILSCALE_PACKAGE) }
+            fixture.silentHermes = true
+            dev.hermes.android.data.HermesReach.failed(vm.ui.value.origin, java.net.ConnectException("Synthetic tailnet freeze"))
+            compose.waitUntil(10_000) { compose.onAllNodesWithTag("beacon-open-tailscale").fetchSemanticsNodes().isNotEmpty() }
+            compose.waitForIdle(); Thread.sleep(500)
+            val shot = compose.onNodeWithTag("beacon-offline-banner").captureToImage().asAndroidBitmap()
+            val png = java.io.ByteArrayOutputStream().also { shot.compress(android.graphics.Bitmap.CompressFormat.PNG, 100, it) }.toByteArray()
+            val name = listOf(args.getString("native_ui_theme", "dark"), args.getString("native_ui_language", "en"), args.getString("native_ui_font", "1.0")).joinToString("-")
+            androidx.test.platform.app.InstrumentationRegistry.getInstrumentation().sendStatus(2, android.os.Bundle().apply { putString("tailnet_shot_$name", android.util.Base64.encodeToString(png, android.util.Base64.NO_WRAP)) })
+        } finally { hint.stuck = stuck; hint.launch = launch; fixture.silentHermes = false }
+    }
+
+    /**
+     * tailnet-129 (Root msg_2a40bebf7c23 (3), msg_0a8f7d72aac5): opening the app into a frozen tailnet. The cold connect gets no answer, the line names
+     * Tailscale with Open Tailscale, and once Hermes answers again the app connects by itself within about 5 s, with nothing to tap.
+     */
+    @Test fun aColdOpenIntoASilentHermesSaysTailscaleAndConnectsByItselfOnceHermesAnswers() = withFixture { vm, fixture ->
+        await { vm.ui.value.connected && vm.client != null }
+        // The hint stands in for a tailnet Hermes, a VPN and the phone's own internet (the emulator has none). By name, so the base build runs this too.
+        val hint = runCatching { Class.forName("dev.hermes.android.data.TailscaleHint") }.getOrNull()
+        val instance = hint?.getField("INSTANCE")?.get(null)
+        fun set(name: String, value: Any?) { hint?.methods?.first { it.name == "set$name" }?.invoke(instance, value) }
+        val prior = hint?.let { it.getMethod("getStuck").invoke(instance) to it.getMethod("getLaunch").invoke(instance) }
+        val origin = vm.ui.value.origin
+        try {
+            set("Stuck", { _: String, _: dev.hermes.android.data.ReachNetwork -> true })
+            set("Launch", { _: android.content.Context -> Intent(Intent.ACTION_MAIN).setPackage("com.tailscale.ipn") })
+            // A cold open: no connection yet, and Hermes answers nothing.
+            saveColdReconnectSignIn(vm)
+            fixture.refuseConnection = true
+            val opening = compose.runOnIdle {
+                field(vm, "client", null)
+                flow<AppState>(vm, "_ui").value = vm.ui.value.copy(connected = false, loading = false)
+                vm.connect(origin)
+            }
+            runBlocking { withTimeout(10_000) { opening.join() } }
+            fixture.silentHermes = true
+            fixture.holdNextAuthResponse.set(true)
+            fixture.refuseConnection = false
+            compose.waitUntil(10_000) { compose.onAllNodesWithText("Can't reach Hermes. Tailscale may be stuck.").fetchSemanticsNodes().isNotEmpty() }
+            compose.onNodeWithTag("beacon-open-tailscale").assertExists()
+            await { fixture.heldAuthRequest.get() != null }
+            compose.onNodeWithTag("beacon-offline-text").assertTextEquals("Reconnecting…")
+            compose.onNodeWithTag("beacon-open-tailscale").assertIsDisplayed()
+            // Hermes answers again: the app connects by itself.
+            val back = android.os.SystemClock.elapsedRealtime()
+            fixture.silentHermes = false
+            await { vm.ui.value.connected && vm.client != null && origin !in dev.hermes.android.data.HermesReach.origins.value }
+            assertTrue("the stalled call needed to be cancelled", fixture.heldAuthRequest.get().isCanceled())
+            val tookMs = android.os.SystemClock.elapsedRealtime() - back
+            androidx.test.platform.app.InstrumentationRegistry.getInstrumentation().sendStatus(2, android.os.Bundle().apply { putString("tailnet_cold_reconnect_ms", "$tookMs") })
+            assertTrue("connected by itself within about 5 s of Hermes answering (took $tookMs ms)", tookMs <= 8_000)
+            compose.waitUntil(10_000) { compose.onAllNodesWithTag("beacon-offline-banner").fetchSemanticsNodes().isEmpty() }
+            receipts += "A cold open into a silent Hermes says Tailscale and connects by itself $tookMs ms after Hermes answers."
+        } finally {
+            prior?.let { (stuck, launch) -> set("Stuck", stuck); set("Launch", launch) }
+            fixture.silentHermes = false
+            fixture.refuseConnection = false
+            HermesReach.answered(origin)
+        }
+    }
+
+    @Test fun leavingCancelsAHeldColdAuthResponse() = cancelsHeldColdAuth { it.foreground(false) }
+
+    @Test fun signingOutCancelsAHeldColdAuthResponse() = cancelsHeldColdAuth(signOut = true) { it.logout() }
+
+    private fun saveColdReconnectSignIn(vm: BeaconViewModel) = runBlocking {
+        val active = checkNotNull(vm.client)
+        app.auth.persist(active.auth.copy(cookies = listOf("hermes_session_at=fixture-only; Max-Age=3600; Path=/; Secure; HttpOnly")))
+        active.markAuthPersisted(checkNotNull(app.auth.read(active.scope.origin).signInAdmission))
+    }
+
+    private fun cancelsHeldColdAuth(signOut: Boolean = false, cancel: (BeaconViewModel) -> Unit) = withFixture { vm, fixture ->
+        await { vm.ui.value.connected && vm.client != null }
+        saveColdReconnectSignIn(vm)
+        val origin = vm.ui.value.origin
+        fixture.holdNextAuthResponse.set(true)
+        compose.runOnIdle {
+            field(vm, "client", null)
+            flow<AppState>(vm, "_ui").value = vm.ui.value.copy(connected = false, loading = false)
+            val first = vm.connect(origin)
+            assertTrue("loading is visible before the reconnect suspends", vm.ui.value.loading)
+            assertSame("another entry reuses the in-flight request", first, vm.connect(origin))
+        }
+        await { fixture.heldAuthRequest.get() != null }
+        compose.runOnIdle { cancel(vm) }
+        compose.waitUntil(3_000) { fixture.heldAuthRequest.get().isCanceled() && !vm.ui.value.loading }
+        assertFalse(vm.ui.value.connected)
+        if (signOut) await { !vm.ui.value.authenticated && app.auth.read(origin).owner.isBlank() }
+    }
+
+    @Test fun retiredCallCannotRecreateItsPurgedHeldWords() = withFixture(canonical = true) { vm, fixture ->
+        await { vm.ui.value.connected && vm.client != null }
+        val origin = vm.ui.value.origin
+        val client = fixture.freshClientFor(app.auth.read(origin), app.auth)
+        val chat = fixture.scope.session("chat-a")
+        val version = checkNotNull(app.auth.authorityEpoch.readVersion())
+        val permit = client.signInPermit()
+        val current = { permit {} }
+        val words = "Synthetic held call words across retirement"
+        runBlocking {
+            assertTrue(dev.hermes.android.voice.keepUnsentWork(app.cache, chat, listOf(words), current))
+            val cacheHeld = kotlinx.coroutines.CompletableDeferred<Unit>()
+            val releaseCache = kotlinx.coroutines.CompletableDeferred<Unit>()
+            val admitted = kotlinx.coroutines.CompletableDeferred<Unit>()
+            try {
+                kotlinx.coroutines.withTimeout(6_000) {
+                    val purge = launch {
+                        app.cache.changeBox(chat) { saved ->
+                            cacheHeld.complete(Unit)
+                            releaseCache.await()
+                            saved?.copy(queued = saved.queued.filterNot { it.text == words })
+                        }
+                    }
+                    cacheHeld.await()
+                    val delayed = async {
+                        dev.hermes.android.voice.keepUnsentWork(app.cache, chat, listOf(words)) { current().also { admitted.complete(Unit) } }
+                    }
+                    admitted.await()
+                    assertTrue(app.auth.retireIfUnchanged(client.scope, version).removed)
+                    releaseCache.complete(Unit)
+                    purge.join()
+                    assertFalse(delayed.await())
+                    app.cache.changeBox(chat) { saved ->
+                        assertTrue(saved?.queued.orEmpty().none { it.text == words })
+                        null
+                    }
+                }
+            } finally { releaseCache.complete(Unit); client.closeNative() }
+        }
+    }
+
+    @Test fun aLateStatusFailureCannotRecreateTheStallAfterRetirement() = withFixture { vm, fixture -> withStallLink(fixture.client) {
+        await { vm.ui.value.connected && vm.client != null }
+        val origin = vm.ui.value.origin
+        val reach = dev.hermes.android.data.HermesReach
+        val client = fixture.freshClientFor(app.auth.read(origin), app.auth)
+        val version = checkNotNull(app.auth.authorityEpoch.readVersion())
+        val received = java.util.concurrent.CountDownLatch(1)
+        val release = java.util.concurrent.CountDownLatch(1)
+        try {
+            runBlocking {
+                fixture.failStatusWhenReleased = {}
+                runCatching { client.get("/api/status") }
+                assertTrue("failure while signed in marks the outage", origin in reach.origins.value)
+                fixture.failStatusWhenReleased = null
+                client.get("/api/status")
+                assertTrue("the first ordering wrote a stall", app.stalls.completedRows(origin).isNotEmpty())
+                fixture.failStatusWhenReleased = { received.countDown(); check(release.await(8, java.util.concurrent.TimeUnit.SECONDS)) }
+                val late = checkNotNull(client.suspectReach(client.stallPermit()))
+                assertTrue(received.await(5, java.util.concurrent.TimeUnit.SECONDS))
+                assertTrue(app.auth.retireIfUnchanged(client.scope, version).removed)
+                app.stalls.forget(origin)
+                release.countDown(); late.join()
+                val detached = client.detachedForLogout()
+                try {
+                    assertNull("detached logout starts no process-scope probe", detached.suspectReach(detached.stallPermit()))
+                } finally { detached.closeNative() }
+                assertFalse("the retired request cannot re-open reach", origin in reach.origins.value)
+                reach.answered(origin)
+                assertTrue("the retired request left no local row", app.stalls.completedRows(origin).isEmpty())
+            }
+        } finally { release.countDown(); fixture.failStatusWhenReleased = null; client.closeNative(); reach.answered(origin) }
+    } }
+
+    /** tailnet-129 (brief: "open chats refresh"): when Hermes answers again, the open chat shows what Hermes wrote in it meanwhile, with nothing to tap. */
+    @Test fun theOpenChatIsReadAgainWhenHermesAnswersAgain() = withFixture { vm, fixture ->
+        await { vm.ui.value.connected && vm.client != null && vm.chat.value.projectionReady }
+        fixture.silentHermes = true
+        dev.hermes.android.data.HermesReach.failed(vm.ui.value.origin, java.net.ConnectException("Synthetic tailnet freeze"))
+        compose.waitUntil(10_000) { compose.onAllNodesWithTag("beacon-offline-banner").fetchSemanticsNodes().isNotEmpty() }
+        val meanwhile = "Synthetic reply written while the phone could not reach Hermes"
+        fixture.sessions.getValue("chat-a").getJSONArray("messages").put(json("role" to "assistant", "text" to meanwhile, "row_id" to 970_101))
+        fixture.silentHermes = false
+        compose.waitUntil(20_000) { compose.onAllNodesWithTag("beacon-offline-banner").fetchSemanticsNodes().isEmpty() }
+        await { vm.chat.value.messages.any { it.text == meanwhile } }
+        receipts += "When Hermes answers again, the open chat shows what came meanwhile."
+    }
+
+    /**
+     * tailnet-129 (Root msg_93c0a9e8404d, C2): the owner hung up on a call that could not reach Hermes. The hand-over the call kept for its chat waits in the
+     * open chat's box and goes once, by itself, when Hermes answers again.
+     */
+    @Test fun aHandOverKeptWhenTheCallEndedWaitsInTheChatAndGoesOnceHermesAnswers() = withFixture(canonical = true) { vm, fixture ->
+        await { vm.ui.value.connected && vm.client != null && vm.preferences.value.busySendLoaded }
+        val words = "Synthetic request kept from a call"
+        val chat = fixture.scope.session("chat-a")
+        try {
+            fixture.silentHermes = true; fixture.holdReady.set(Int.MAX_VALUE)
+            dev.hermes.android.data.HermesReach.failed(chat.origin, java.net.ConnectException("Synthetic tailnet freeze"))
+            // What the call service does as the call ends, then what the app does when it hears the call ended.
+            val signIn = checkNotNull(vm.client).signInPermit()
+            runBlocking { dev.hermes.android.voice.keepUnsentWork(app.cache, chat, listOf(words)) { signIn {} } }
+            compose.runOnIdle {
+                BeaconViewModel::class.java.getDeclaredMethod("showKeptCallWork", dev.hermes.android.voice.CallState::class.java).apply { isAccessible = true }
+                    .invoke(vm, dev.hermes.android.voice.CallState(conversationScope = chat))
+            }
+            await { vm.chat.value.queued.singleOrNull { it.text == words }?.waitingForConnection() == true }
+            fun sent() = fixture.requests.count { it.string("method") == "prompt.submit" && it.optJSONObject("params")?.string("text") == words }
+            Thread.sleep(2_000)
+            assertEquals("nothing went while Hermes was out of reach", 0, sent())
+            fixture.holdReady.set(0); fixture.silentHermes = false
+            // A timed-out wait reports the chat's state; the reach state and the rows are named with it.
+            // Taken by Hermes: no longer waiting (this fixture keeps no user rows, so an accepted row stays on screen as accepted).
+            try { await { vm.chat.value.queued.none { it.text == words && it.state == "queued" } && sent() >= 1 } }
+            catch (e: Throwable) { throw AssertionError("reach=${dev.hermes.android.data.HermesReach.origins.value} sent=${sent()} rows=${vm.chat.value.queued.map { r -> "${r.state}/${r.outcome}/${r.kind}/${r.held}" }}", e) }
+            Thread.sleep(6_000)
+            assertEquals("Hermes got it once", 1, sent())
+            receipts += "A hand-over kept from a call waits in its chat and goes once when Hermes answers."
+        } finally {
+            fixture.silentHermes = false
+            runBlocking { app.cache.changeBox(chat) { saved -> saved?.copy(queued = saved.queued.filterNot { it.text == words }) } }
+        }
+    }
+
     @Test fun interruptedTurnKeepsLiveProgressAndQueuedDraftUntilTerminalReplay() = withFixture { vm, fixture ->
         kotlinx.coroutines.runBlocking { app.cache.delete(fixture.scope.session("chat-a"), "live:runtime-chat-a") }
         val subscriptionsBeforeSend = fixture.streamSubscriptions.get()
@@ -6576,9 +10778,15 @@ class NativeExperienceUiTest {
         compose.runOnIdle { vm.composer(TextFieldValue("Queued follow-up")); vm.queue() }
         await { vm.chat.value.queued.singleOrNull()?.text == "Queued follow-up" }
         val subscriptionsBeforeReconnect = fixture.streamSubscriptions.get()
+        val requestsBeforeReconnect = fixture.requests.size
+        // An inventory read can land while recovery is checking this runtime.
+        fun scopedStatus() = fixture.requests.asSequence().drop(requestsBeforeReconnect)
+            .filter { it.string("method") == "session.active_list" }
+            .mapNotNull { it.optJSONObject("params") }
+            .firstOrNull { it.string("current_session_id") == "runtime-chat-a" && it.string("profile") == fixture.scope.profile }
         fixture.nativeStatusFailure = true
         fixture.interruptActiveNativeStream()
-        await { fixture.requests.any { it.string("method") == "session.active_list" } }
+        await { scopedStatus() != null }
         await { fixture.streamSubscriptions.get() > subscriptionsBeforeReconnect }
 
         assertEquals("The interrupted runtime remains selected", "runtime-chat-a", vm.chat.value.streamId)
@@ -6593,9 +10801,7 @@ class NativeExperienceUiTest {
         assertTrue("The UI keeps explicit recovery uncertainty: ${vm.chat.value.status}", vm.chat.value.status.let { it.contains("unknown", ignoreCase = true) || it.startsWith("Couldn't check the reply") })
         assertFalse("An unproven outcome is not shown as complete", vm.chat.value.status.contains("complete", ignoreCase = true))
         assertEquals("No queued prompt is submitted on an unproven outcome", 1, fixture.requests.count { it.string("method") == "prompt.submit" })
-        // The recovery reads the active list on its own schedule; the emulator can be a beat behind (4 Nov 2026 run).
-        await { fixture.requests.any { it.string("method") == "session.active_list" } }
-        val activeList = fixture.requests.last { it.string("method") == "session.active_list" }.getJSONObject("params")
+        val activeList = checkNotNull(scopedStatus())
         assertEquals("runtime-chat-a", activeList.getString("current_session_id"))
         assertEquals(fixture.scope.profile, activeList.getString("profile"))
 
@@ -6674,14 +10880,20 @@ class NativeExperienceUiTest {
         try {
             compose.activityRule.scenario.moveToState(androidx.lifecycle.Lifecycle.State.CREATED)
             fixture.nativeTurnStatus = "idle"
-            fixture.resumeRuntimeSessionIds[vm.chat.value.sessionId] = "$firstRuntime-resumed"
+            // Hermes moved the chat while the app was away: its old runtime is gone and refused (4001); a resume mints the next one. While a runtime is
+            // live, a resume reuses it (tui_gateway/methods_session.py, the live fast path), so only remapping the resume left two live runtimes.
+            fixture.reapRuntime(vm.chat.value.sessionId)
             fixture.retainNativeEvent(firstRuntime, "message.complete", json("text" to "Completed while backgrounded"))
             val beforeResume = fixture.requests.size
+            // A send naming the moved chat's old runtime is refused (4001) and never reaches a turn: the accepted attempts are the sends.
+            fun submits() = fixture.requests.withIndex().filter { it.value.string("method") == "prompt.submit" }
+            fun refused() = submits().filter { (i, r) -> i >= beforeResume && r.getJSONObject("params").string("session_id") in fixture.reapedRuntimes }
+            fun accepted() = submits().size - refused().size
             compose.activityRule.scenario.moveToState(androidx.lifecycle.Lifecycle.State.RESUMED)
 
             try { await { vm.chat.value.messages.any { it.text == "Completed while backgrounded" } } }
             catch (error: Throwable) { throw AssertionError("Background reply missing: status=${vm.chat.value.status} requests=${recentCalls(fixture)}", error) }
-            try { await { fixture.requests.count { it.string("method") == "prompt.submit" } == 2 } }
+            try { await { accepted() == 2 } }
             catch (error: Throwable) { throw AssertionError("Queued follow-up not submitted: status=${vm.chat.value.status} queued=${vm.chat.value.queued.map { it.state }} probes=${fixture.nativeStatusProbes} requests=${recentCalls(fixture)}", error) }
             val queuedSubmitIndex = fixture.requests.indexOfLast { it.string("method") == "prompt.submit" }
             assertTrue("Resume asks about the scoped runtime before the FIFO send", fixture.requests.toList().subList(beforeResume, queuedSubmitIndex).any {
@@ -6693,7 +10905,9 @@ class NativeExperienceUiTest {
             assertTrue("The retained follow-up has an exact row receipt", retained.rowId.isNotBlank())
             await { vm.chat.value.messages.any { it.role == "user" && it.id == retained.rowId } }
             assertEquals(retained.rowId, vm.chat.value.messages.single { it.role == "user" && it.text == "Queued follow-up" }.id)
-            assertEquals("The queued follow-up is sent once", 2, fixture.requests.count { it.string("method") == "prompt.submit" })
+            assertEquals("The queued follow-up is sent once", 2, accepted())
+            assertEquals("It reached the chat's live runtime once", 1, submits().count { (_, r) -> r.getJSONObject("params").let { it.string("session_id") == "$firstRuntime-resumed" && it.string("text").contains("Queued follow-up") } })
+            assertEquals("Only one attempt named the old runtime, and it was refused", 1, refused().size)
             // Once in the conversation; the closed drawer's history row may preview the same line, so look in the transcript.
             assertEquals(1, vm.chat.value.messages.count { it.text == "Completed while backgrounded" })
             compose.onNode(hasText("Completed while backgrounded") and hasAnyAncestor(hasTestTag("conversation-transcript")), useUnmergedTree = true).assertIsDisplayed()
@@ -6715,11 +10929,68 @@ class NativeExperienceUiTest {
             compose.onNode(inConversation(hasText("Queued follow-up completed")), useUnmergedTree = true).assertIsDisplayed()
             compose.onNodeWithTag("message-input").performClick().performTextInput("Send after recovery")
             compose.onNodeWithTag("message-send").assertIsEnabled().performClick()
-            await { fixture.requests.count { it.string("method") == "prompt.submit" } == 3 }
+            await { accepted() == 3 }
             assertEquals("The first accepted prompt releases the creating-client marker for later sends", "$firstRuntime-resumed",
                 fixture.requests.last { it.string("method") == "prompt.submit" }.getJSONObject("params").string("session_id"))
+            assertEquals("No later send named the old runtime", 1, refused().size)
         } finally { compose.runOnUiThread { compose.activity.lifecycle.removeObserver(observer) } }
         receipts += "A first prompt remains owner-bound to its creating runtime; terminal idle from a resumed runtime after Activity stop restores history, advances the queued prompt, and returns Send after completion."
+    }
+
+    /**
+     * REVIEW-DELTA8-129 M4: only the end's own render of its read of the saved chat lets a kept copy take the saved final answer's place. Here the end's render
+     * is held while it reads its receipts, and another render of the same chat lands meanwhile with an older copy of the turn: its first segment's row does
+     * not name its call yet, so it looks final. The end's own render never installs, so the final words keep their own place and stay drawn on every frame.
+     */
+    @Test fun aRenderThatLandsDuringTheEndsReadNeverRetiresTheFinalWords() = withFixture { vm, fixture ->
+        compose.runOnIdle { vm.newChat() }
+        await { vm.chat.value.sessionId.startsWith("new-") && vm.chat.value.projectionReady && !vm.ui.value.newChatOpening }
+        val chat = vm.chat.value.sessionId
+        val scope = fixture.scope.session(chat)
+        fixture.persistTerminalMessages = true
+        compose.runOnIdle { vm.composer(TextFieldValue("First prompt")); vm.send() }
+        await { fixture.requests.any { it.string("method") == "prompt.submit" } && vm.chat.value.streamId.isNotBlank() }
+        await { sendAccepted(vm, fixture, chat) }
+        compose.runOnIdle { vm.composer(TextFieldValue("Queued follow-up")); vm.queue() }
+        await { vm.chat.value.queued.singleOrNull()?.text == "Queued follow-up" }
+        val subscriptions = fixture.streamSubscriptions.get()
+        fixture.nativeTurnStatus = "idle"
+        fixture.emitNativeEvent("message.complete", json("text" to "First answer"))
+        try { await { vm.chat.value.queued.singleOrNull()?.let { it.state == "sent" && it.rowId.isNotBlank() } == true && fixture.streamSubscriptions.get() > subscriptions } }
+        catch (error: Throwable) { throw AssertionError("Follow-up not followed: queued=${vm.chat.value.queued.map { "${it.state}/${it.rowId}" }} stream=${vm.chat.value.streamId} requests=${recentCalls(fixture)}", error) }
+        // The follow-up's turn: words, a tool step, then its final words (the turn's second segment).
+        fixture.emitNativeEvent("message.delta", json("text" to "Let me look"))
+        fixture.emitNativeEvent("tool.start", json("tool_call_id" to "m4-step", "name" to "terminal", "context" to ""))
+        fixture.emitNativeEvent("tool.complete", json("tool_call_id" to "m4-step", "name" to "terminal", "result" to "synthetic result"))
+        fixture.emitNativeEvent("message.delta", json("text" to "Final words"))
+        await { vm.chat.value.liveText.contains("Final words") }
+        // Hermes saved the turn before its end; the older copy holds only the first segment's row, without its call.
+        fixture.persistTerminalMessages = false
+        val saved = fixture.sessions.getValue(chat).getJSONArray("messages")
+        val older = fixture.snapshot(chat).apply {
+            remove("runtime_session_id")
+            put("messages", JSONArray(saved.toString()).put(json("role" to "assistant", "text" to "Let me look", "row_id" to 9401)))
+        }
+        saved.put(json("role" to "assistant", "text" to "Let me look", "row_id" to 9401,
+                "tool_calls" to JSONArray().put(json("id" to "m4-step", "type" to "function", "function" to json("name" to "terminal", "arguments" to "{}")))))
+            .put(json("role" to "tool", "text" to "synthetic result", "tool_call_id" to "m4-step", "row_id" to 9402))
+            .put(json("role" to "assistant", "text" to "Final words", "row_id" to 9403))
+        fun shown(state: ChatState) = state.liveText.contains("Final words") || state.messages.any { it.text == "Final words" } ||
+            state.raw.rows(UNCONFIRMED_REPLIES).any { it.string("text") == "Final words" }
+        val hidden = java.util.concurrent.CopyOnWriteArrayList<String>()
+        val watch = kotlinx.coroutines.CoroutineScope(kotlinx.coroutines.Dispatchers.Main.immediate).launch {
+            vm.chat.collect { if (it.sessionId == chat && !shown(it)) hidden += "stream=${it.streamId} rows=${it.messages.map { m -> m.text.take(16) }} kept=${it.raw.rows(UNCONFIRMED_REPLIES).map { r -> r.string("text") }}" }
+        }
+        val landed = java.util.concurrent.atomic.AtomicBoolean()
+        vm.renderReceiptsReadForTest = { at, expected -> if (at == scope && expected != null && landed.compareAndSet(false, true)) vm.renderSessionForTest(older, at) }
+        try {
+            fixture.emitNativeEvent("message.complete", json("text" to "Final words"))
+            try { await { landed.get() && vm.chat.value.streamId.isBlank() } }
+            catch (error: Throwable) { throw AssertionError("End not reached: landed=${landed.get()} stream=${vm.chat.value.streamId} requests=${recentCalls(fixture)}", error) }
+            compose.waitForIdle()
+            assertEquals("The final words were drawn on every frame after the end (a copy may show twice, never none)", emptyList<String>(), hidden.toList())
+            assertTrue("They are on screen now", shown(vm.chat.value))
+        } finally { vm.renderReceiptsReadForTest = null; watch.cancel() }
     }
 
 }

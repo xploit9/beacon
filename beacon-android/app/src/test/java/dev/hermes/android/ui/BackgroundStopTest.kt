@@ -2,6 +2,10 @@ package dev.hermes.android.ui
 
 import dev.hermes.android.BackgroundActivityFixture
 import dev.hermes.android.core.json
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.awaitCancellation
+import kotlinx.coroutines.cancelAndJoin
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
 import org.json.JSONArray
 import org.json.JSONObject
@@ -106,6 +110,38 @@ class BackgroundStopTest {
         }
     }
 
+    @Test(timeout = 30_000) fun aListSampledBeforeStopCannotReviveTheStoppedRow() = runBlocking {
+        BackgroundActivityFixture().use { fixture ->
+            val client = fixture.client
+            val session = "stored-b"
+            var shown = fetchBackgroundActivity(client, "default", session)
+            val running = shown.items.single()
+            assertTrue(running.running)
+            val finishedRead = CompletableDeferred<Unit>()
+            fixture.holdMethod = "process.list"
+            val poll = launch {
+                pollBackgroundActivity("default", session, client = { client }, isCurrent = { true },
+                    update = { shown = reconcileBackgroundActivity(shown, it) },
+                    pause = {
+                        finishedRead.complete(Unit)
+                        awaitCancellation()
+                    })
+            }
+            try {
+                fixture.held.await()
+                val stopped = stopBackgroundActivity(client, "default", session, running, shown)
+                assertEquals("", stopped.failure)
+                shown = requireNotNull(stopped.activity)
+                assertEquals("Stopped", shown.items.single().status)
+                fixture.releaseHeldReply()
+                finishedRead.await()
+                assertEquals("Stopped", shown.items.single().status)
+                assertEquals("Stopped", cachedBackgroundActivity(client, "default", session)?.items?.single()?.status)
+                assertFalse(shown.working)
+            } finally { poll.cancelAndJoin() }
+        }
+    }
+
     @Test(timeout = 30_000) fun aProcessHermesNoLongerOwnsIsTreatedAsGone() = runBlocking {
         BackgroundActivityFixture().use { fixture ->
             fixture.processes["runtime-b"] = json("processes" to JSONArray())
@@ -127,6 +163,16 @@ class BackgroundStopTest {
             assertEquals("Hermes said the process is no longer live, not a refusal", "", outcome.failure)
             assertNotNull(outcome.activity)
             assertTrue(outcome.activity?.items.orEmpty().isEmpty())
+        }
+    }
+
+    @Test(timeout = 30_000) fun aStaleRuntimeIsNotClaimedAsAFinishedProcess() = runBlocking {
+        BackgroundActivityFixture().use { fixture ->
+            fixture.stopError = json("code" to 4001, "message" to "session not found")
+            val row = BackgroundActivityItem("process:process-b", "Background process", "synthetic build", "Running")
+            val outcome = stopBackgroundActivity(fixture.client, "default", "stored-b", row)
+            assertEquals("Only Hermes' process_not_found is a completed process", backgroundStopFailureMessage(row), outcome.failure)
+            assertNull("A stale runtime never claims the row stopped", outcome.activity)
         }
     }
 

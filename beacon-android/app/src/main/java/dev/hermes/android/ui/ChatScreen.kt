@@ -5,6 +5,7 @@ import dev.hermes.android.voice.failedCallConversation
 import dev.hermes.android.data.nativeSessionFlag
 import dev.hermes.android.data.nativeSessionFlagOrNull
 import dev.hermes.android.data.ApiFailure
+import dev.hermes.android.data.appErrorText
 
 
 import android.Manifest
@@ -56,6 +57,7 @@ import androidx.compose.ui.input.nestedscroll.nestedScroll
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.layout.onGloballyPositioned
+import androidx.compose.ui.layout.boundsInRoot
 import androidx.compose.ui.layout.positionInWindow
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.StrokeCap
@@ -67,9 +69,7 @@ import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalFocusManager
-import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.platform.LocalView
-import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.draw.alpha
@@ -94,6 +94,7 @@ import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.SemanticsProperties
 import androidx.compose.ui.text.input.TextFieldValue
 import androidx.compose.ui.unit.Dp
+import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.compose.LocalLifecycleOwner
@@ -105,6 +106,7 @@ import androidx.datastore.preferences.core.stringPreferencesKey
 import dev.hermes.android.*
 import dev.hermes.android.core.*
 import dev.hermes.android.data.BeaconClient
+import dev.hermes.android.data.ChatAttachmentStore
 import dev.hermes.android.data.MissingVoiceKeyException
 import dev.hermes.android.data.NativeMediaBytes
 import dev.hermes.android.data.BeaconOffLines
@@ -122,12 +124,16 @@ import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.coroutines.channels.BufferOverflow
+import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.withContext
 import org.json.JSONObject
+import java.io.File
+import java.time.LocalDateTime
+import java.time.format.DateTimeFormatter
 import java.util.Locale
 
 internal suspend fun voiceKeyConfiguredOnIo(store: () -> VoiceKeyStore): Boolean = withContext(Dispatchers.IO) {
@@ -142,26 +148,130 @@ private suspend fun optionalBackgroundRead(read: suspend () -> JSONObject): JSON
     null
 }
 
+/** One scoped read's answer: its rows, or Hermes refusing this runtime (4001) rather than failing to answer. */
+private class BackgroundActivityAnswer(val rows: JSONObject? = null, val refused: Boolean = false)
+
+private suspend fun readBackgroundActivityAnswer(read: suspend () -> JSONObject): BackgroundActivityAnswer = try {
+    BackgroundActivityAnswer(rows = withTimeoutOrNull(8_000L) { read() })
+} catch (error: Exception) {
+    if (error is CancellationException) throw error
+    // 4001 says this transport no longer holds the runtime (Hermes reaped or evicted it): the stored chat needs resolving again.
+    BackgroundActivityAnswer(refused = error is ApiFailure && error.status == 4001)
+}
+
+/** The two reads a chat's sheet needs, both under the one runtime that owns it; null means Hermes refused that runtime. */
+private suspend fun readChatBackgroundActivity(source: BeaconClient, profile: String, runtime: String): BackgroundActivitySummary? = coroutineScope {
+    val session = json("session_id" to runtime, "profile" to profile)
+    val roster = async { readBackgroundActivityAnswer { source.nativeRpc("subagent.list", session.copy()) } }
+    val processes = async { readBackgroundActivityAnswer { source.nativeRpc("process.list", session.copy()) } }
+    val agents = roster.await()
+    val jobs = processes.await()
+    if (agents.refused || jobs.refused) null else conversationBackgroundActivity(agents.rows, jobs.rows)
+}
+
+/**
+ * The last rows and runtime for this client's conversations. Opening a chat paints them at once and a poll goes
+ * straight to its two scoped reads; Hermes' inventory is read again only for a client with no memory (a new
+ * connection) or when Hermes refuses the remembered runtime.
+ */
+internal class BackgroundActivityMemory(private val limit: Int = 24) {
+    private var stopRevision = 0L
+    private val summaries = object : LinkedHashMap<String, BackgroundActivitySummary>(8, .75f, true) {
+        override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, BackgroundActivitySummary>) = size > limit
+    }
+    private fun key(profile: String, storedSessionId: String) = "$profile\u0000$storedSessionId"
+    @Synchronized fun summary(profile: String, storedSessionId: String): BackgroundActivitySummary? =
+        if (storedSessionId.isBlank()) null else summaries[key(profile, storedSessionId)]
+    @Synchronized fun runtime(profile: String, storedSessionId: String): String? =
+        if (storedSessionId.isBlank()) null else summaries[key(profile, storedSessionId)]?.runtimeSessionId?.takeIf(String::isNotBlank)
+    @Synchronized fun remember(profile: String, storedSessionId: String, summary: BackgroundActivitySummary) {
+        if (storedSessionId.isNotBlank()) summaries[key(profile, storedSessionId)] = summary
+    }
+    @Synchronized fun forget(profile: String, storedSessionId: String) {
+        if (storedSessionId.isNotBlank()) summaries.remove(key(profile, storedSessionId))
+    }
+    @Synchronized fun readRevision() = stopRevision
+    @Synchronized fun applyRead(revision: Long, update: () -> Unit) {
+        if (revision == stopRevision) update()
+    }
+    @Synchronized fun recordStop(
+        profile: String, storedSessionId: String, activity: BackgroundActivitySummary,
+        item: BackgroundActivityItem, method: String, receipt: JSONObject,
+    ): BackgroundActivitySummary {
+        val latest = summary(profile, storedSessionId)?.let { reconcileBackgroundActivity(activity, it) } ?: activity
+        val settled = backgroundActivityAfterStop(latest, item, method, receipt)
+        stopRevision++
+        remember(profile, storedSessionId, settled)
+        return settled
+    }
+}
+
+// One memory per account/profile client; a reconnect is a new client and earns one inventory read.
+private val backgroundActivityMemories = java.util.WeakHashMap<BeaconClient, BackgroundActivityMemory>()
+
+private fun backgroundActivityMemory(source: BeaconClient): BackgroundActivityMemory =
+    synchronized(backgroundActivityMemories) { backgroundActivityMemories.getOrPut(source) { BackgroundActivityMemory() } }
+
+internal fun cachedBackgroundActivity(source: BeaconClient?, profile: String, storedSessionId: String): BackgroundActivitySummary? =
+    source?.let { backgroundActivityMemory(it).summary(profile, storedSessionId) }
+
+internal fun rememberBackgroundActivity(source: BeaconClient, profile: String, storedSessionId: String, summary: BackgroundActivitySummary) {
+    backgroundActivityMemory(source).remember(profile, storedSessionId, summary)
+}
+
 internal suspend fun fetchBackgroundActivity(source: BeaconClient, profile: String, storedSessionId: String): BackgroundActivitySummary = try {
-    withTimeoutOrNull(15_000L) {
+    // Two scoped reads normally; the refused-runtime fallback adds one inventory read and its retry inside this budget.
+    withTimeoutOrNull(26_000L) {
         if (source.scope.profile != profile || storedSessionId.isBlank()) return@withTimeoutOrNull BackgroundActivitySummary(available = false)
         val scope = source.scope
+        val memory = backgroundActivityMemory(source)
+        val revision = memory.readRevision()
+        val remembered = memory.runtime(profile, storedSessionId)
         // Inventory resolves the viewed chat without resuming a turn or moving the shared client's binding.
-        val inventory = optionalBackgroundRead { source.nativeRpc("session.active_list", JSONObject()) }
-        val runtimeSessionId = backgroundActivityRuntime(inventory, storedSessionId)
-        if (runtimeSessionId == null || source.scope != scope)
-            return@withTimeoutOrNull BackgroundActivitySummary(available = false)
-        coroutineScope {
-            val session = json("session_id" to runtimeSessionId, "profile" to profile)
-            val roster = async { optionalBackgroundRead { source.nativeRpc("subagent.list", session.copy()) } }
-            val processes = async { optionalBackgroundRead { source.nativeRpc("process.list", session.copy()) } }
-            val current = conversationBackgroundActivity(roster.await(), processes.await()).copy(runtimeSessionId = runtimeSessionId)
-            if (source.scope == scope) current else BackgroundActivitySummary(available = false)
+        val runtimeSessionId = remembered ?: backgroundActivityRuntime(
+            optionalBackgroundRead { source.nativeRpc("session.active_list", JSONObject()) }, storedSessionId,
+        ) ?: return@withTimeoutOrNull BackgroundActivitySummary(available = false)
+        if (source.scope != scope) return@withTimeoutOrNull BackgroundActivitySummary(available = false)
+        val first = readChatBackgroundActivity(source, profile, runtimeSessionId)
+        if (first != null) {
+            val current = first.copy(runtimeSessionId = runtimeSessionId)
+            if (source.scope == scope) memory.applyRead(revision) { memory.remember(profile, storedSessionId, current) }
+            return@withTimeoutOrNull current.takeIf { source.scope == scope } ?: BackgroundActivitySummary(available = false)
         }
+        // Only a remembered runtime can be stale: one just resolved from Hermes' own inventory is the current one.
+        if (remembered == null) return@withTimeoutOrNull BackgroundActivitySummary(available = false)
+        // The remembered runtime was refused. One inventory read says whether it moved; the same id means this transport still cannot answer.
+        val resolved = backgroundActivityRuntime(
+            optionalBackgroundRead { source.nativeRpc("session.active_list", JSONObject()) }, storedSessionId,
+        )
+        if (resolved == null) {
+            memory.applyRead(revision) { memory.forget(profile, storedSessionId) }
+            return@withTimeoutOrNull BackgroundActivitySummary(available = false)
+        }
+        if (resolved == remembered || source.scope != scope) return@withTimeoutOrNull BackgroundActivitySummary(available = false)
+        val retry = readChatBackgroundActivity(source, profile, resolved)
+        val current = retry?.copy(runtimeSessionId = resolved)?.takeIf { source.scope == scope }
+            ?: return@withTimeoutOrNull BackgroundActivitySummary(available = false)
+        memory.applyRead(revision) { memory.remember(profile, storedSessionId, current) }
+        current
     } ?: BackgroundActivitySummary(available = false)
 } catch (error: Exception) {
     if (error is CancellationException) throw error
     BackgroundActivitySummary(available = false)
+}
+
+/**
+ * The one place a chat asks for background reads. A request made while a read runs is answered by that read (and
+ * coalesced), so opening the sheet never stacks a second read under a slow one; a request while idle wakes the poll.
+ */
+internal class BackgroundActivityRefresher {
+    private val requests = Channel<Unit>(Channel.CONFLATED)
+    private var reading = false
+    @Synchronized fun beginRead() { reading = true; requests.tryReceive() }
+    @Synchronized fun endRead() { reading = false }
+    @Synchronized fun request() { if (!reading) requests.trySend(Unit) }
+    fun drain() { requests.tryReceive() }
+    suspend fun await(cadenceMs: Long): Boolean = withTimeoutOrNull(cadenceMs) { requests.receive(); true } ?: false
 }
 
 /** What one Stop produced: the refreshed sheet when Hermes accepted it, or the words to show when it did not. */
@@ -179,8 +289,9 @@ internal suspend fun stopBackgroundActivity(
     val scope = source.scope
     return try {
         withTimeoutOrNull(30_000L) {
-            // The sheet was listed under one runtime; a fresh listing supplies it, so Stop sends its request at once.
+            // The sheet's runtime is the one it was listed under; the memory covers a caller that lost the sheet, never a fresh listing.
             val runtime = activity.runtimeSessionId.takeIf(String::isNotBlank)
+                ?: cachedBackgroundActivity(source, profile, storedSessionId)?.runtimeSessionId?.takeIf(String::isNotBlank)
                 ?: backgroundActivityRuntime(optionalBackgroundRead { source.nativeRpc("session.active_list", JSONObject()) }, storedSessionId)
                 ?: return@withTimeoutOrNull BackgroundStopOutcome(backgroundStopFailureMessage(item))
             val request = backgroundStopRequest(item, runtime, profile)
@@ -189,13 +300,16 @@ internal suspend fun stopBackgroundActivity(
                 source.nativeRpc(request.method, request.params)
             } catch (error: ApiFailure) {
                 // 4044 (legacy) or 4001/process_not_found (canonical) is Hermes saying this id is no longer one of the chat's live
-                // processes: it finished between polls.
-                if (error.status == 4044 || error.status == 4001 && request.method == PROCESS_KILL_METHOD) null else throw error
+                // processes: it finished between polls. A plain 4001 is a stale runtime, not a completed stop.
+                if (error.status == 4044 || error.status == 4001 && request.method == PROCESS_KILL_METHOD && error.message.contains("process_not_found")) null else throw error
             }
             if (result != null && !backgroundStopAccepted(request.method, result) && !backgroundStopAlreadyGone(request.method, result))
                 return@withTimeoutOrNull BackgroundStopOutcome(backgroundStopFailureMessage(item))
             // Hermes' receipt is the row's answer. The next background poll settles any final words; it is not on this path.
-            BackgroundStopOutcome(activity = backgroundActivityAfterStop(activity, item, request.method, result ?: JSONObject()).takeIf { source.scope == scope })
+            val after = if (source.scope == scope) backgroundActivityMemory(source).recordStop(
+                profile, storedSessionId, activity, item, request.method, result ?: JSONObject(),
+            ) else null
+            BackgroundStopOutcome(activity = after)
         } ?: BackgroundStopOutcome(backgroundStopFailureMessage(item))
     } catch (error: Exception) {
         if (error is CancellationException) throw error
@@ -210,12 +324,21 @@ internal suspend fun pollBackgroundActivity(
     isCurrent: () -> Boolean,
     update: (BackgroundActivitySummary) -> Unit,
     pause: suspend () -> Unit,
+    refresher: BackgroundActivityRefresher? = null,
 ) {
     while (true) {
         val source = client()
-        val current = source?.let { fetchBackgroundActivity(it, profile, storedSessionId) } ?: BackgroundActivitySummary(available = false)
+        val memory = source?.let(::backgroundActivityMemory)
+        val revision = memory?.readRevision() ?: 0L
+        refresher?.beginRead()
+        val current = try {
+            source?.let { fetchBackgroundActivity(it, profile, storedSessionId) } ?: BackgroundActivitySummary(available = false)
+        } finally {
+            refresher?.endRead()
+        }
         // A replaced or temporarily missing client leaves earlier work unconfirmed.
-        update(if (source != null && client() === source && isCurrent()) current else BackgroundActivitySummary(available = false))
+        val visible = if (source != null && client() === source && isCurrent()) current else BackgroundActivitySummary(available = false)
+        if (memory == null) update(visible) else memory.applyRead(revision) { update(visible) }
         pause()
     }
 }
@@ -402,6 +525,9 @@ internal fun historySourceFilterShown(sources: List<String>, hidden: Set<String>
 internal fun failureShownUnder(newest: dev.hermes.android.Message?, status: String): Boolean = newest != null &&
     dev.hermes.android.data.turnErrorHeadline(status).let { headline -> headline.isNotBlank() && headline == dev.hermes.android.data.turnErrorHeadline(dev.hermes.android.failedTurnReason(newest)) }
 
+private val DrawerItemFade = tween<Float>(150, easing = FastOutSlowInEasing)
+private val DrawerItemMove = tween<IntOffset>(180, easing = FastOutSlowInEasing)
+
 @Composable fun SessionList(vm: BeaconViewModel, modifier: Modifier = Modifier, beforeHistory: @Composable () -> Unit = {}) {
     val ui by vm.ui.collectAsStateWithLifecycle()
     // Only the open chat's id matters to the list: a streamed token must not recompose every row.
@@ -444,14 +570,17 @@ internal fun failureShownUnder(newest: dev.hermes.android.Message?, status: Stri
     LaunchedEffect(search, archived, view, hidden, order, allProfiles) { kotlinx.coroutines.delay(250); vm.refreshSessions(search, archived, force = false, threads = view == HistoryView.Threads, allProfiles = allProfiles) }
     LaunchedEffect(ui.showSessions) { if (ui.showSessions) vm.refreshSessions(search, archived, force = true, threads = view == HistoryView.Threads, allProfiles = allProfiles, joinActive = true) }
     // The rows are worked out once per input, not on every recomposition of the list.
-    val loaded = remember(ui.sessions, archived, allProfiles, ui.profile, view, hidden) {
-        ui.sessions.filter {
+    val owner = vm.client?.scope ?: vm.restoredScope()
+    val scopeKey = owner?.key
+    val localDeleted = remember(ui.localDeletedChats, scopeKey, ui.authenticated) {
+        ui.localDeletedChats.filter { ui.authenticated && it.string("_scope_key") == scopeKey }
+    }
+    val loaded = remember(ui.sessions, localDeleted, archived, allProfiles, ui.profile, view, hidden) {
+        (localDeleted + ui.sessions).distinctBy { historyRowKey(it, ui.profile) }.filter {
             it.optBoolean("archived") == archived && (allProfiles || it.string("profile", ui.profile) == ui.profile) &&
                 (view == HistoryView.Threads || it.string("source") !in hidden)
         }
     }
-    val owner = vm.client?.scope ?: vm.restoredScope()
-    val scopeKey = owner?.key
     val searchData = data["history:search"]
     val matches = remember(searchData, search, scopeKey, archived, view, allProfiles, hidden, order) {
         searchData?.takeIf {
@@ -605,7 +734,8 @@ internal fun failureShownUnder(newest: dev.hermes.android.Message?, status: Stri
             val source = row.string("source")
             val thread = isThreadSource(source)
             val external = showsSourceCaption(source, thread)
-            val glance = glances.rows[rowKey]
+            val local = row.optBoolean("_local_deleted")
+            val glance = if (local) null else glances.rows[rowKey]
             val activity = rowActivityMillis(row)
             val openHere = rowProfile == ui.profile && id == openSessionId
             val caption = listOfNotNull(
@@ -613,17 +743,24 @@ internal fun failureShownUnder(newest: dev.hermes.android.Message?, status: Stri
                 uiText(historySourceLabel(source)).takeIf { external },
             ).joinToString(" · ")
             val line = remember(row, glance, youLabel, manyMessages) { chatPreviewLine(row, glance, youLabel, oneMessage, manyMessages) }
-            val time = remember(activity, is24Hour) { chatListTime(activity, is24Hour = is24Hour) }
-            Box {
+            val messageAt = glance?.at ?: 0L
+            val time = remember(messageAt, is24Hour) { chatListTime(messageAt, is24Hour = is24Hour) }
+            val itemMotion = if (motionEnabled) Modifier.animateItem(
+                fadeInSpec = DrawerItemFade, placementSpec = DrawerItemMove, fadeOutSpec = DrawerItemFade,
+            ) else Modifier
+            val open = { vm.tab("Chat"); vm.openConversation(row) }
+            val rowAction = if (local) Modifier.clickable(onClick = open)
+                else Modifier.combinedClickable(onLongClickLabel = uiText("Chat actions"), onLongClick = { menuFor = rowKey }, onClick = open)
+            Box(itemMotion) {
                 ChatListRow(
                     id = id, title = row.string("title").ifBlank { uiText("Untitled chat") },
                     preview = if (caption.isBlank()) line else if (line.isBlank()) caption else "$caption · $line",
                     time = time, pinned = nativeSessionFlag(row, "pinned"), thread = thread,
                     unread = chatUnread(activity, glance, glances.base[rowProfile] ?: Long.MAX_VALUE, open = openHere && ui.tab in setOf("Chat", "Beacon")),
                     streaming = row.string("active_stream_id").isNotBlank(), selected = openHere, cutOff = "$rowProfile:$id" in ui.lostChats,
-                    modifier = Modifier.semantics { selected = openHere }.combinedClickable(onLongClickLabel = uiText("Chat actions"), onLongClick = { menuFor = rowKey }) { vm.tab("Chat"); vm.openConversation(row) }.testTag("history-row:$rowTag"),
+                    modifier = Modifier.semantics { selected = openHere }.then(rowAction).testTag("history-row:$rowTag"),
                 )
-                DropdownMenu(menuFor == rowKey, { menuFor = null }, modifier = Modifier.testTag("history-row-menu")) {
+                if (!local) DropdownMenu(menuFor == rowKey, { menuFor = null }, modifier = Modifier.testTag("history-row-menu")) {
                     ConversationMenuItems(vm, row, onDone = { menuFor = null }, onRename = { renaming = row }, onProject = { projectFor = id },
                         onDelete = { if (openHere) { vm.toggleSessions(false); chatAction(vm, "Delete conversation") } else deleting = row })
                 }
@@ -680,8 +817,9 @@ internal fun botChatName(activeBotProfile: String?, botSessionId: String, chatSe
     activeBotProfile?.takeIf { botSessionId.isNotBlank() && botSessionId == chatSessionId }?.let { profileDisplayName(it, profiles) }
 
 /** The line under a chat's title: what Hermes is doing while a turn streams, a call in progress, else the model. */
-internal fun chatHeaderSubtitle(streaming: Boolean, hasReplyText: Boolean, inCall: Boolean, model: String, assistantChat: Boolean): String = when {
-    streaming -> if (hasReplyText) "typing…" else "thinking…"
+/** [liveLine]: the line under the running turn ([liveStatusLine]). The header says it too when it names something (a tool, a wait); the plain working lines keep Telegram's words. */
+internal fun chatHeaderSubtitle(streaming: Boolean, hasReplyText: Boolean, inCall: Boolean, model: String, assistantChat: Boolean, liveLine: String = ""): String = when {
+    streaming -> liveLine.takeUnless { it.isBlank() || it in WORKING_LINES } ?: if (hasReplyText) "typing…" else "thinking…"
     inCall -> "On a call"
     model.isNotBlank() -> model
     assistantChat -> "Chat and calls"
@@ -699,9 +837,9 @@ internal fun transcriptStatusShown(status: String, streaming: Boolean, connected
 internal val ChatStrings get() = ToolOutcome.entries.map(::toolOutcomeLabel) + friendlyToolNames.values + listOf("typing…", "thinking…", "On a call",
     // The live status row and the line a turn ends on (TURN-121).
     "Thinking", "Responding", "Finishing", "Working", dev.hermes.android.TURN_STOPPED, dev.hermes.android.TURN_RESTARTED,
-    "Steer", "Queue", "Run command", "Not sent", "Not confirmed yet", "Delivered", "Answered", "Change the reply…", "Queue a message…",
+    "Steer", "Queue", "Run command", "Using {0}", "Not sent", "Not confirmed yet", "Delivered", "Answered", "Steer the reply…", "Queue a message…",
     // What Send in the queue box says when it cannot start (they reach the snackbar through a variable).
-    "Tap your message to check it.", "Wait for the current reply first.", "Finish the call or answer the request first.", "Turn on", "Retry",
+    "Wait for your last message first.", "Wait for the current reply first.", "Finish the call or answer the request first.", "Turn on", "Retry",
     // Why a box row was not sent (P2-14) and the live row while Hermes waits for the owner (P2-9).
     "Offline", "Upload failed", "Didn’t arrive", "Its chat was deleted", "Waiting for your answer")
 
@@ -709,6 +847,16 @@ internal val ChatStrings get() = ToolOutcome.entries.map(::toolOutcomeLabel) + f
 private sealed interface TranscriptFollow {
     data class ToItem(val index: Int) : TranscriptFollow
     data class By(val px: Float) : TranscriptFollow
+}
+
+/**
+ * fixrev-menu part 5 (UX-REVIEW-FINAL-129 P1-3): while a Try again / Edit is on its way the old turn is gone, and its prompt stands last, with the words
+ * that go, until they leave the box ([standIn]); then the drain's own bubble is theirs.
+ */
+internal fun replacingTranscript(messages: List<Message>, replacing: dev.hermes.android.BeaconViewModel.ReplacingTurn?, standIn: Boolean): List<Message> {
+    replacing ?: return messages
+    val at = messages.indexOfFirst { it.id == replacing.prompt.id }
+    return (if (at >= 0) messages.take(at) else messages) + listOfNotNull(replacing.prompt.takeIf { standIn })
 }
 
 private val WORKING_LINES = setOf("Working", "Thinking", "Responding", "Finishing")
@@ -726,21 +874,6 @@ internal fun liveStatusLine(chat: dev.hermes.android.ChatState): String {
         else -> chat.status.ifBlank { "Working" }
     }
 }
-
-/**
- * What the menu of a bubble the phone still tracks offers. Hermes already holds a message it accepted, so only a message of unknown outcome
- * can be sent again. A message waiting to be sent or not sent is in the queue box above the composer, with its own buttons.
- */
-internal enum class LocalAction { Check, Resend, RemoveCopy }
-internal fun localMessageActions(message: QueuedMessage, canDismiss: Boolean): List<LocalAction> = when {
-    canDismiss && message.state in setOf("accepted", "unknown", "settled") ->
-        listOfNotNull(LocalAction.Check.takeIf { message.admissionId.isNotBlank() }, LocalAction.Resend.takeIf { message.state == "unknown" }, LocalAction.RemoveCopy)
-    else -> emptyList()
-}
-/** The three items of a send whose outcome is not known; it is the pending send's own menu, whatever the held copy's state. */
-internal val UNCONFIRMED_SEND_ACTIONS = listOf(LocalAction.Check, LocalAction.Resend, LocalAction.RemoveCopy)
-internal fun localBubbleActions(message: QueuedMessage, canDismiss: Boolean, unconfirmed: Boolean): List<LocalAction> =
-    if (unconfirmed) UNCONFIRMED_SEND_ACTIONS else localMessageActions(message, canDismiss)
 
 /**
  * A chat's source is named in its list line only when it is somewhere else (Telegram, the terminal, ...); chats made from this phone say nothing.
@@ -790,8 +923,7 @@ internal fun placeKeptReplies(shown: List<Message>, kept: List<Pair<Message, Str
         val words = sameWords(reply.text)
         // A copy kept by its place in the turn is judged by Hermes' ids and order when history arrives (keptRowsNotSaved), never by its words.
         val answered = !reply.id.startsWith(dev.hermes.android.KEPT_IN_TURN) && reply.text.isNotBlank() && (at + 1 until end).any { shown[it].role == "assistant" && shown[it].displayKind != "unconfirmed_reply" && sameWords(shown[it].text) == words }
-        // The time of the turn it ends, for a copy an older build kept with none: its bubble says when it was said instead of showing no time at all.
-        if (!answered) before.getOrPut(end) { mutableListOf() } += (if (reply.recordedAt > 0) reply else reply.copy(recordedAt = keptReplyTime(shown, end)))
+        if (!answered) before.getOrPut(end) { mutableListOf() } += reply
     }
     val out = ArrayList<Message>(shown.size + kept.size)
     shown.forEachIndexed { index, message -> before[index]?.let { out += it }; out += message }
@@ -813,7 +945,7 @@ private fun withUntimedKept(shown: List<Message>, untimed: List<Message>): List<
     val slots = Array(shown.size + 1) { mutableListOf<Message>() }
     for (reply in untimed) {
         val at = untimedKeptPlace(shown, reply)
-        slots[at] += reply.copy(recordedAt = keptReplyTime(shown, at))
+        slots[at] += reply
     }
     val out = ArrayList<Message>(shown.size + untimed.size)
     shown.forEachIndexed { index, message -> out += slots[index]; out += message }
@@ -833,12 +965,6 @@ private fun untimedKeptPlace(shown: List<Message>, reply: Message): Int {
     shown.indexOfFirst { it.id == row }.takeIf { it >= 0 }?.let { return it }
     if (id != null) shown.indexOfFirst { (it.id.toLongOrNull() ?: 0L) > id }.takeIf { it >= 0 }?.let { return it }
     return shown.size
-}
-
-/** The time at [at] among [shown]: the nearest message before it that recorded one, else the nearest after it, else none. */
-private fun keptReplyTime(shown: List<Message>, at: Int): Long {
-    shown.subList(0, at.coerceAtMost(shown.size)).lastOrNull { it.recordedAt > 0 }?.let { return it.recordedAt }
-    return shown.drop(at.coerceAtLeast(0)).firstOrNull { it.recordedAt > 0 }?.recordedAt ?: 0L
 }
 
 /** Every stop copy Hermes writes as an interrupted turn's text starts so (agent/turn_recovery.py, turn_api_error.py, turn_empty_response.py, turn_recovery_autorecover.py). */
@@ -878,11 +1004,11 @@ internal fun pairMediaWithAttachments(attachments: List<JSONObject>, media: List
 /** The header's second line: the chat's project, then what [chatHeaderSubtitle] says. Hermes status (thinking, typing, a call) takes the line over from the project. */
 internal data class ChatHeaderLine(val project: String, val text: String)
 
-internal fun chatHeaderLine(streaming: Boolean, hasReplyText: Boolean, inCall: Boolean, model: String, assistantChat: Boolean, project: String): ChatHeaderLine {
+internal fun chatHeaderLine(streaming: Boolean, hasReplyText: Boolean, inCall: Boolean, model: String, assistantChat: Boolean, project: String, liveLine: String = ""): ChatHeaderLine {
     val status = streaming || inCall
     val shown = if (status) "" else project.trim()
     // The project already names the chat's place, so the assistant tagline would only crowd it.
-    return ChatHeaderLine(shown, if (shown.isNotBlank() && model.isBlank()) "" else chatHeaderSubtitle(streaming, hasReplyText, inCall, model, assistantChat))
+    return ChatHeaderLine(shown, if (shown.isNotBlank() && model.isBlank()) "" else chatHeaderSubtitle(streaming, hasReplyText, inCall, model, assistantChat, liveLine))
 }
 
 /** A small folder and the project's name, then the model: "[folder] Research · gpt-6-luna", one line that ellipsizes as a whole. */
@@ -891,18 +1017,23 @@ internal fun chatHeaderLine(streaming: Boolean, hasReplyText: Boolean, inCall: B
     Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
         if (line.project.isNotBlank()) Row(verticalAlignment = Alignment.CenterVertically) {
             Icon(Icons.Rounded.FolderOpen, uiText("Project"), Modifier.size(12.dp), tint = muted)
-            Text(line.project + if (line.text.isNotBlank()) "  ·  " + uiText(line.text) else "", Modifier.padding(start = 4.dp).testTag("chat-header-project"), style = MaterialTheme.typography.labelSmall, color = muted, maxLines = 1, overflow = androidx.compose.ui.text.style.TextOverflow.Ellipsis)
+            Text(line.project + if (line.text.isNotBlank()) "  ·  " + turnLineText(line.text) else "", Modifier.padding(start = 4.dp).testTag("chat-header-project"), style = MaterialTheme.typography.labelSmall, color = muted, maxLines = 1, overflow = androidx.compose.ui.text.style.TextOverflow.Ellipsis)
         }
-        else if (line.text.isNotBlank()) Text(uiText(line.text), Modifier.testTag("chat-header-subtitle"), style = MaterialTheme.typography.labelSmall, color = muted, maxLines = 1, overflow = androidx.compose.ui.text.style.TextOverflow.Ellipsis)
+        else if (line.text.isNotBlank()) Text(turnLineText(line.text), Modifier.testTag("chat-header-subtitle"), style = MaterialTheme.typography.labelSmall, color = muted, maxLines = 1, overflow = androidx.compose.ui.text.style.TextOverflow.Ellipsis)
     }
 }
 
 /** [feedbackInsetPx] is the height of the notice the shell draws just above the composer (0 when none shows); the transcript makes room for it so it never covers the last row's buttons. */
 @Composable fun ChatScreen(vm: BeaconViewModel, beacon: Boolean = false, onComposerHeight: (Int) -> Unit = {}, navigationBack: (() -> Unit)? = null, titleOverride: String? = null, feedbackInsetPx: Int = 0) {
+    MessageMenuBackdrop { ChatScreenContent(vm, beacon, onComposerHeight, navigationBack, titleOverride, feedbackInsetPx) }
+}
+
+@Composable private fun ChatScreenContent(vm: BeaconViewModel, beacon: Boolean, onComposerHeight: (Int) -> Unit, navigationBack: (() -> Unit)?, titleOverride: String?, feedbackInsetPx: Int) {
     val bot by vm.botMode.state.collectAsStateWithLifecycle()
-    val openChat by vm.chat.collectAsStateWithLifecycle()
+    val observed = vm.chat.collectAsStateWithLifecycle()
+    val sessionId by remember(observed) { derivedStateOf { observed.value.sessionId } }
     val profiles = vm.data.collectAsStateWithLifecycle().value["navigation-profiles"]?.rows("profiles").orEmpty()
-    val assistantName = botChatName(bot.activeBot?.profile, bot.sessionId, openChat.sessionId, profiles) ?: LocalAssistantName.current
+    val assistantName = botChatName(bot.activeBot?.profile, bot.sessionId, sessionId, profiles) ?: LocalAssistantName.current
     CompositionLocalProvider(LocalAssistantName provides assistantName) { ChatScreenBody(vm, beacon, onComposerHeight, navigationBack, titleOverride, feedbackInsetPx) }
 }
 
@@ -913,16 +1044,25 @@ private enum class ChatStage { Conversation, Call, CallFailure }
     val ui by vm.ui.collectAsStateWithLifecycle()
     val profileDefaults by vm.data.collectAsStateWithLifecycle()
     val preferences by vm.preferences.collectAsStateWithLifecycle()
-    val chatState by vm.chat.collectAsStateWithLifecycle()
+    val observed = vm.chat.collectAsStateWithLifecycle()
+    val chatState by remember(observed) { derivedStateOf(structuralEqualityPolicy()) {
+        val state = observed.value
+        val pending = vm.pendingTimelineCopy(state)
+        state.copy(liveText = "", liveReasoning = "", queued = if (pending == null) state.queued else state.queued + pending)
+    } }
+    val hasLiveText by remember(observed) { derivedStateOf { observed.value.liveText.isNotBlank() } }
+    val hasLiveReasoning by remember(observed) { derivedStateOf { observed.value.liveReasoning.isNotBlank() } }
     val securePrompt by vm.securePrompt.collectAsStateWithLifecycle()
     // Not tied to `ui.connected`: a moment without Hermes must not take the sheet (and what was typed in it) away; a Continue then says it could not be sent.
     securePrompt?.takeIf { it.scope.session == chatState.sessionId && it.scope.copy(session = "") == vm.client?.scope }
         ?.let { NativeServerSecurePrompt(vm, it) }
     val composerDraft by vm.composer.collectAsStateWithLifecycle()
+    // fixrev-menu part 5 (UX-REVIEW-FINAL-129 P1-3): a Try again / Edit on its way in this chat.
+    val replacingTurn by vm.replacing.collectAsStateWithLifecycle()
+    val inPlace = replacingTurn?.takeIf { it.scope.session == chatState.sessionId }
     // Saved call turns and alerts sit among the messages by the time they happened.
-    val messages = remember(chatState.messages, chatState.callMessages, chatState.alerts, chatState.sessionId, chatState.queued, chatState.raw) {
-        val localTimes = chatState.queued.filter { it.rowId.isNotBlank() }.associate { it.rowId to it.createdAt }
-        val native = dev.hermes.android.foldRepeatedFinal(visibleTranscriptMessages(chatState.messages)).map { row -> localTimes[row.id]?.let { row.copy(recordedAt = it) } ?: row }
+    val messages = remember(chatState.messages, chatState.callMessages, chatState.alerts, chatState.sessionId, chatState.queued, chatState.raw, inPlace) {
+        val native = replacingTranscript(dev.hermes.android.foldRepeatedFinal(visibleTranscriptMessages(chatState.messages)), inPlace, inPlace?.standsIn(chatState.queued) == true)
         val inputs = dev.hermes.android.chatTimelineMessages(native, chatState.queued)
         val withKept = placeKeptReplies(inputs, chatState.raw.rows("_unconfirmed_replies").mapIndexed { index, row -> Message.from(row, index, chatState.sessionId) to dev.hermes.android.keptTurnPrompt(row, chatState.raw.rows("messages")).takeIf { row.string("_history_row_id").isBlank() }.orEmpty() })
         dev.hermes.android.voice.interleaveCallMessages(
@@ -1066,7 +1206,7 @@ private enum class ChatStage { Conversation, Call, CallFailure }
                 if (vm.client === source && vm.client?.scope?.origin == ui.origin && vm.client?.scope?.owner == ui.owner && vm.preferences.value.assistantProfile == profile)
                     vm.storeData(proactiveKey, JSONObject().put("_error", true)
                         .put("_pluginUpdateRequired", isMissingBeaconPluginRoute(error))
-                        .put("_message", proactiveErrorMessage(error, "Couldn't load email settings. Try again.")))
+                        .put("_message", proactiveErrorMessage(error, "Hermes couldn't load this. Try again.")))
             }
         }
     }
@@ -1074,10 +1214,14 @@ private enum class ChatStage { Conversation, Call, CallFailure }
     var moreMenu by remember { mutableStateOf(false) }
     var threadPosts by remember(chat.sessionId) { mutableStateOf(false) }
     var activitySheet by rememberSaveable(ui.origin, ui.owner, ui.profile, chat.sessionId) { mutableStateOf(false) }
-    var backgroundActivity by remember(ui.origin, ui.owner, ui.profile, chat.sessionId) { mutableStateOf(BackgroundActivitySummary()) }
+    var backgroundActivity by remember(ui.origin, ui.owner, ui.profile, chat.sessionId) {
+        mutableStateOf(cachedBackgroundActivity(vm.client, ui.profile, chat.sessionId))
+    }
+    val activityRefresh = remember(ui.origin, ui.owner, ui.profile, chat.sessionId) { BackgroundActivityRefresher() }
+    LaunchedEffect(activitySheet) { if (activitySheet) activityRefresh.request() }
     val lifecycle = LocalLifecycleOwner.current.lifecycle
-    LaunchedEffect(ui.origin, ui.owner, ui.profile, ui.connected, chat.sessionId, lifecycle) {
-        if (ui.connected && chat.sessionId.isNotBlank()) lifecycle.repeatOnLifecycle(Lifecycle.State.RESUMED) {
+    LaunchedEffect(ui.origin, ui.owner, ui.profile, ui.connected, chat.sessionId, chat.confirmedDeleted, lifecycle) {
+        if (ui.connected && chat.sessionId.isNotBlank() && !chat.confirmedDeleted) lifecycle.repeatOnLifecycle(Lifecycle.State.RESUMED) {
             // The read decrypts the saved device identity, so it runs off the main thread.
             while (true) { withContext(Dispatchers.Default) { vm.refreshSecurePrompt() }; delay(1000) }
         }
@@ -1085,43 +1229,57 @@ private enum class ChatStage { Conversation, Call, CallFailure }
     LaunchedEffect(chat.streamId, ui.notice) {
         if (chat.streamId.isBlank() && ui.notice == "Stopping…") vm.notice("")
     }
-    LaunchedEffect(ui.origin, ui.owner, ui.profile, ui.connected, chat.sessionId, chat.streamId, call.active, activitySheet, lifecycle) {
+    LaunchedEffect(ui.origin, ui.owner, ui.profile, ui.connected, chat.sessionId, chat.streamId, chat.confirmedDeleted, call.active, lifecycle) {
+        if (chat.confirmedDeleted) {
+            backgroundActivity = null
+            return@LaunchedEffect
+        }
         if (!ui.connected) {
-            backgroundActivity = reconcileBackgroundActivity(backgroundActivity, BackgroundActivitySummary(available = false))
+            val offline = reconcileBackgroundActivity(backgroundActivity ?: BackgroundActivitySummary(), BackgroundActivitySummary(available = false))
+            backgroundActivity = offline
+            vm.client?.let { rememberBackgroundActivity(it, ui.profile, chat.sessionId, offline) }
             return@LaunchedEffect
         }
         val profile = ui.profile
         val sessionId = chat.sessionId.takeIf(String::isNotBlank) ?: return@LaunchedEffect
         lifecycle.repeatOnLifecycle(Lifecycle.State.RESUMED) {
-            try {
-                pollBackgroundActivity(
-                    profile, sessionId,
-                    client = { vm.client?.takeIf { it.scope.origin == ui.origin && it.scope.owner == ui.owner && it.scope.profile == profile } },
-                    isCurrent = { vm.chat.value.sessionId == sessionId },
-                    update = { current -> backgroundActivity = reconcileBackgroundActivity(backgroundActivity, current) },
-                    pause = { delay(if (backgroundActivity.active || activitySheet) 3_000L else 10_000L) },
-                )
-            } finally {
-                backgroundActivity = reconcileBackgroundActivity(backgroundActivity, BackgroundActivitySummary(available = false))
-            }
+            // The read below is the fresh one this screen (or a restored open sheet) needs; an earlier request is redundant.
+            activityRefresh.drain()
+            pollBackgroundActivity(
+                profile, sessionId,
+                client = { vm.client?.takeIf { it.scope.origin == ui.origin && it.scope.owner == ui.owner && it.scope.profile == profile } },
+                isCurrent = { vm.chat.value.sessionId == sessionId },
+                update = { current ->
+                    val settled = reconcileBackgroundActivity(backgroundActivity ?: BackgroundActivitySummary(), current)
+                    backgroundActivity = settled
+                    vm.client?.let { rememberBackgroundActivity(it, profile, sessionId, settled) }
+                },
+                pause = { activityRefresh.await(if (activitySheet) 3_000L else 10_000L) },
+                refresher = activityRefresh,
+            )
         }
     }
     var composerDetails by rememberSaveable(ui.origin, ui.owner, ui.profile, chat.sessionId) { mutableStateOf(false) }
     var projects by rememberSaveable(ui.origin, ui.owner, ui.profile, chat.sessionId) { mutableStateOf(false) }
-    if (projects) ChatProjectPicker(vm, chat.sessionId, onDismiss = { projects = false })
+    if (projects && !chat.confirmedDeleted) ChatProjectPicker(vm, chat.sessionId, onDismiss = { projects = false })
     // The chat menu offers Add to or Remove from its project at once, without a loading step.
     // Read again once a send from here has landed: before its first message Hermes has no row for a new chat, so the answer was
     // "no project". An accepted send sets a stream; one whose outcome was unknown is settled from history, so both count.
     var sentHere by remember(chat.sessionId) { mutableStateOf(false) }
     LaunchedEffect(chat.streamId, chat.uncertain) { if (chat.streamId.isNotBlank() || chat.uncertain.isNotBlank()) sentHere = true }
     val chatSaved = sentHere && messages.isNotEmpty()
-    LaunchedEffect(chat.sessionId, ui.connected, chatSaved) { if (chat.sessionId.isNotBlank() && ui.connected) vm.loadConversationProject(chat.sessionId, force = chatSaved, quiet = true) }
+    LaunchedEffect(chat.sessionId, ui.connected, chatSaved, chat.confirmedDeleted) {
+        if (chat.sessionId.isNotBlank() && ui.connected && !chat.confirmedDeleted) vm.loadConversationProject(chat.sessionId, force = chatSaved, quiet = true)
+    }
     var search by rememberSaveable(ui.origin, ui.owner, ui.profile, chat.sessionId) { mutableStateOf("") }
     var showSearch by rememberSaveable(ui.origin, ui.owner, ui.profile, chat.sessionId) { mutableStateOf(false) }
     val searchFocusRequester = remember { FocusRequester() }
     val promptScope = vm.authenticatedScope()?.takeIf { it.copy(session = "") == vm.client?.scope }
     val questionId = chat.clarification?.let { it.string("clarify_id", it.string("id")) }.orEmpty()
-    var questionAnswers by rememberSaveable(ui.origin, ui.owner, ui.profile, chat.sessionId, questionId,
+    var lastQuestion by rememberSaveable(ui.origin, ui.owner, ui.profile, chat.sessionId) { mutableStateOf("") }
+    val draftQuestion = questionId.ifBlank { lastQuestion.takeUnless { id -> chat.endedPrompts.any { it.first == id } }.orEmpty() }
+    SideEffect { lastQuestion = draftQuestion }
+    var questionAnswers by rememberSaveable(ui.origin, ui.owner, ui.profile, chat.sessionId, draftQuestion,
         stateSaver = androidx.compose.runtime.saveable.mapSaver<Map<String, String>>(save = { it }, restore = { saved -> saved.mapValues { it.value as String } })) { mutableStateOf(emptyMap<String, String>()) }
     // Matches are worked out once typing pauses (a long transcript is scanned per keystroke otherwise); emptying the box clears them at once.
     val findQuery = search.trim()
@@ -1147,31 +1305,36 @@ private enum class ChatStage { Conversation, Call, CallFailure }
     var findPosition by rememberSaveable(ui.origin, ui.owner, ui.profile, chat.sessionId, search) { mutableIntStateOf(0) }
     val currentMatchId = findMatches.getOrNull(findMatches.size - 1 - findPosition.coerceIn(0, (findMatches.size - 1).coerceAtLeast(0)))
     val dayStarts = remember(visibleMessages) { messageDayStarts(visibleMessages.map { it.value.id to it.value.recordedAt }) }
-    val liveShown = chat.streamId.isNotBlank() || chat.liveText.isNotBlank() || chat.liveReasoning.isNotBlank()
-    val liveBubble = chat.liveText.isNotBlank() || chat.liveSealed.isNotEmpty()
+    val liveShown = chat.streamId.isNotBlank() || hasLiveText || hasLiveReasoning
+    val liveBubble = hasLiveText || chat.liveSealed.isNotEmpty()
     val sendingShown = chatSendInFlight(chat)
     // Blue ticks: Beacon's reply follows the message in this chat, or its first answer words are on screen now. Read from the rows shown.
-    val replyAnswering = replyWordsShown(chat)
+    val replyAnswering = liveBubble
     // Why the box holds its messages, also after a cold start (the status line lives only in memory): the line the turn before them ended on.
-    val transcriptLine = chat.status.ifBlank { queuedHoldLine(chat.queued) }
+    // UX-REVIEW-FINAL-129 P2-9: a held message says why on its own row in the tray, so the transcript does not say it again.
+    val transcriptLine = chat.status.takeUnless { it.isNotBlank() && it == queuedHoldLine(chat.queued) && !heldForYou(it) }.orEmpty()
     val answeredIds = remember(messages, replyAnswering) { answeredOwnMessageIds(messages, replyAnswering) }
     // A send whose outcome is unknown and that has no copy among the messages the phone holds is shown by this bubble.
     val unconfirmedSend = ready && chat.uncertain.isNotBlank() && chat.status != "Sending" && chat.queued.none { it.id == chat.uncertain }
     // A screen reader hears the reply once, when it is complete.
     val view = LocalView.current
-    var streamedReply by remember(chat.sessionId) { mutableStateOf("") }
-    LaunchedEffect(chat.liveText) { if (chat.liveText.isNotBlank()) streamedReply = chat.liveText }
-    LaunchedEffect(chat.streamId) {
-        if (chat.streamId.isBlank() && streamedReply.isNotBlank()) {
-            @Suppress("DEPRECATION") view.announceForAccessibility(chatPreviewText(streamedReply))
-            streamedReply = ""
+    LaunchedEffect(observed, chat.sessionId, view) {
+        var streamedReply = ""
+        snapshotFlow { observed.value }.collect { state ->
+            if (state.sessionId == chat.sessionId) {
+                if (state.liveText.isNotBlank()) streamedReply = state.liveText
+                if (state.streamId.isBlank() && streamedReply.isNotBlank()) {
+                    @Suppress("DEPRECATION") view.announceForAccessibility(chatPreviewText(streamedReply))
+                    streamedReply = ""
+                }
+            }
         }
     }
     // The reply being written and the message being sent join the run before them, as their stored forms will.
-    val groups = remember(visibleMessages, dayStarts, callGroupByFirstMessageId, alertsByMessageId, liveShown, liveBubble, sendingShown) {
+    val groups = remember(visibleMessages, dayStarts, callGroupByFirstMessageId, alertsByMessageId, liveShown, liveBubble, sendingShown, inPlace != null) {
         bubbleGroups(
             visibleMessages.map { it.value } + listOfNotNull(
-                Message(LIVE_REPLY_ID, "assistant", if (liveBubble) "live" else "").takeIf { liveShown },
+                Message(LIVE_REPLY_ID, "assistant", if (liveBubble) "live" else "").takeIf { liveShown || inPlace != null },
                 Message(SENDING_MESSAGE_ID, "user", "sending").takeIf { sendingShown },
             ),
             dayStarts.keys, callGroupByFirstMessageId.keys + alertsByMessageId.keys,
@@ -1181,13 +1344,25 @@ private enum class ChatStage { Conversation, Call, CallFailure }
     val openRow = remember(ui.sessions, chat.sessionId, ui.profile) { ui.sessions.firstOrNull { sessionRowId(it) == chat.sessionId && it.string("profile", ui.profile) == ui.profile } }
     val openRowActivity = openRow?.let(::rowActivityMillis) ?: 0L
     val openRowMessageCount = openRow?.optInt("message_count") ?: 0
+    val replacement = remember(chat.raw, chat.sessionId, chat.projectionReady, chat.streamId, chat.uncertain, chat.queued,
+        chat.approval, chat.clarification, call.active, ui.connected, inPlace) {
+        if (ui.connected && !call.active && inPlace == null) savedTurnForMessageMenu(chat) else null
+    }
+    val menuClient = vm.client
+    val canReplace by produceState(false, menuClient, replacement != null) {
+        value = false
+        if (replacement != null && menuClient != null) {
+            value = try { menuClient.nativeSessionAuthority() } catch (error: kotlinx.coroutines.CancellationException) { throw error }
+            catch (_: Exception) { false }
+        }
+    }
     val newestMessage = remember(chatState.messages) { visibleTranscriptMessages(chatState.messages).lastOrNull { it.role == "user" || it.role == "assistant" && it.text.isNotBlank() } }
     LaunchedEffect(chat.sessionId, chat.projectionReady, newestMessage?.id, newestMessage?.recordedAt, openRowActivity) {
         if (chat.projectionReady && chat.sessionId.isNotBlank()) vm.noteChatViewed(chat.sessionId, newestMessage)
     }
     val messageIds = remember(visibleMessages) { visibleMessages.map { it.value.id } }
     val ids by rememberUpdatedState(messageIds)
-    val list = key(ui.origin, ui.owner, ui.profile, chat.sessionId, chat.projectionReady) {
+    val list = key(ui.origin, ui.owner, ui.profile, chat.sessionId, chatTranscriptShown(chat)) {
         val start = initialConversationPosition(messageIds, chat.anchorId, chat.anchor, chat.anchorOffset)
         rememberLazyListState(initialFirstVisibleItemIndex = start.first, initialFirstVisibleItemScrollOffset = start.second)
     }
@@ -1198,7 +1373,7 @@ private enum class ChatStage { Conversation, Call, CallFailure }
     val motionEnabled = rememberNativeMotionEnabled()
     val sphereMotionEnabled = motionEnabled && settings.optBoolean("animate_background", true)
     val sphereStreaming = chat.streamId.isNotBlank()
-    val sphereWaitingForFirstToken = sphereStreaming && chat.liveText.isBlank()
+    val sphereWaitingForFirstToken = sphereStreaming && !hasLiveText
     val sphereHasError = chat.status.contains("error", ignoreCase = true) || chat.status.contains("failed", ignoreCase = true)
     val rawSphereState = resolveSphereState(sphereHasError, sphereStreaming, sphereWaitingForFirstToken)
     var sphereState by remember(ui.origin, ui.owner, ui.profile, chat.sessionId) { mutableStateOf(rawSphereState) }
@@ -1218,8 +1393,8 @@ private enum class ChatStage { Conversation, Call, CallFailure }
     BackHandler(activeHere && showCallHistory) { showCallHistory = false }
     LaunchedEffect(call.active) { if (!call.active) showCallHistory = false }
     LaunchedEffect(ready) { if (!ready) { menu = false; moreMenu = false; showSearch = false; search = "" } }
-    var follow by rememberSaveable(ui.origin, ui.owner, ui.profile, chat.sessionId, chat.projectionReady) { mutableStateOf(followsTail(true, settings.optBoolean("auto_scroll_follow", true), chat.anchorId.isNotBlank() || chat.anchor != 0 || chat.anchorOffset != 0)) }
-    var anchorRestored by rememberSaveable(ui.origin, ui.owner, ui.profile, chat.sessionId, chat.projectionReady) { mutableStateOf(chat.projectionReady) }
+    var follow by rememberSaveable(ui.origin, ui.owner, ui.profile, chat.sessionId, chatTranscriptShown(chat)) { mutableStateOf(followsTail(true, settings.optBoolean("auto_scroll_follow", true), chat.anchorId.isNotBlank() || chat.anchor != 0 || chat.anchorOffset != 0)) }
+    var anchorRestored by rememberSaveable(ui.origin, ui.owner, ui.profile, chat.sessionId, chatTranscriptShown(chat)) { mutableStateOf(chatTranscriptShown(chat)) }
     var ownerScrolling by remember(list) { mutableStateOf(false) }
     val ownerScroll = remember(list) { object : NestedScrollConnection {
         override fun onPostScroll(consumed: Offset, available: Offset, source: NestedScrollSource): Offset {
@@ -1234,7 +1409,7 @@ private enum class ChatStage { Conversation, Call, CallFailure }
         val requested=permissionClient;val conversation=permissionConversation;permissionClient=null;permissionConversation=null
         if(allowed&&requested!=null&&conversation!=null&&conversation==vm.authenticatedScope()?.session&&vm.client?.scope==requested.scope) scope.launch {
             runCatching { vm.stopReadAloud();vm.app.calls.start(requested,conversation) }.onFailure { error ->
-                if(error is MissingVoiceKeyException) vm.openVoiceKeySettingsForCall(requested,conversation) else vm.notice(error.message.orEmpty())
+                if(error is MissingVoiceKeyException) vm.openVoiceKeySettingsForCall(requested,conversation) else vm.notice(appErrorText(error))
             }
         } else if (!allowed) microphoneOff = true
         else vm.notice("Open the chat again to call.")
@@ -1248,6 +1423,7 @@ private enum class ChatStage { Conversation, Call, CallFailure }
             dismissButton = { TextButton({ microphoneOff = false }) { Text(uiText("Not now")) } })
     }
     fun requestCall(active:BeaconClient,conversation:String) {
+        if (vm.chat.value.confirmedDeleted) return
         scope.launch {
             if(!voiceKeyConfiguredOnIo { VoiceKeyStore(vm.app) }) {
                 vm.openVoiceKeySettingsForCall(active,conversation)
@@ -1255,13 +1431,20 @@ private enum class ChatStage { Conversation, Call, CallFailure }
             }
             if(androidx.core.content.ContextCompat.checkSelfPermission(vm.app,Manifest.permission.RECORD_AUDIO)==android.content.pm.PackageManager.PERMISSION_GRANTED) {
                 runCatching { vm.stopReadAloud();vm.app.calls.start(active.detached(),conversation) }.onFailure { error ->
-                if(error is MissingVoiceKeyException) vm.openVoiceKeySettingsForCall(active,conversation) else vm.notice(error.message.orEmpty())
+                if(error is MissingVoiceKeyException) vm.openVoiceKeySettingsForCall(active,conversation) else vm.notice(appErrorText(error))
                 }
             } else { permissionClient=active.detached();permissionConversation=conversation;microphone.launch(Manifest.permission.RECORD_AUDIO) }
         }
     }
     // The Beacon tab's call goes the side button's way (callBeacon): a Beacon chat Hermes' plugin no longer holds gives way to the current one (backlog 57).
-    val callThisChat: () -> Unit = { if(ui.tab=="Beacon") vm.callBeacon() else vm.client?.let { requestCall(it,chat.sessionId) };Unit }
+    val callTab = ui.tab
+    val callSessionId = chat.sessionId
+    val callThisChat: () -> Unit = remember(vm, callTab, callSessionId, microphone, scope) {
+        {
+            if (callTab == "Beacon") vm.callBeacon() else vm.client?.let { requestCall(it, callSessionId) }
+            Unit
+        }
+    }
     LaunchedEffect(pendingVoiceCall,ui.tab,ui.morePage,permanentBotChat,chat.sessionId) {
         val pending=pendingVoiceCall?:return@LaunchedEffect
         if(ui.tab !in setOf("Chat","Beacon") && !permanentBotChat) return@LaunchedEffect
@@ -1311,6 +1494,34 @@ private enum class ChatStage { Conversation, Call, CallFailure }
         }
     }
     val alertFocus by vm.alertFocus.collectAsStateWithLifecycle()
+    val promptFocus by vm.promptFocus.collectAsStateWithLifecycle()
+    val statusAfterPrompts = transcriptStatusShown(transcriptLine, chat.streamId.isNotBlank(), ui.connected) &&
+        !failureShownUnder(visibleMessages.lastOrNull()?.value, transcriptLine) &&
+        !(dev.hermes.android.lostChoiceShown(chat) && dev.hermes.android.isRestartLine(transcriptLine))
+    LaunchedEffect(list, promptFocus, promptScope, chat.projectionReady, chat.approval, chat.clarification) {
+        val target = promptFocus ?: return@LaunchedEffect
+        if (target.first != promptScope || !chat.projectionReady) return@LaunchedEffect
+        val prompt = if (target.second == "approval") chat.approval else chat.clarification
+        if (prompt?.string("${target.second}_id", prompt.string("id")) == target.third && !ownerScrolling) {
+            showSearch = false
+            search = ""
+            follow = false
+            withFrameNanos { }
+            val trailing = (if (sendingShown || unconfirmedSend || statusAfterPrompts) 1 else 0) +
+                (if (target.second == "approval" && chat.clarification != null) 1 else 0)
+            val key = "${target.second}:${target.third}"
+            snapshotFlow {
+                val layout = list.layoutInfo
+                layout.totalItemsCount to layout.visibleItemsInfo.firstOrNull { it.key == key }?.index
+            }.collect { (count, exact) ->
+                if (exact != null) {
+                    list.scrollToItem(exact)
+                    vm.consumePromptFocus(target)
+                } else if (count > trailing) list.scrollToItem(count - trailing - 1)
+            }
+        }
+        vm.consumePromptFocus(target)
+    }
     LaunchedEffect(list, alertFocus, chat.sessionId, chat.projectionReady, visibleMessages) {
         val target = alertFocus ?: return@LaunchedEffect
         if (target.first.session != chat.sessionId || !chat.projectionReady) return@LaunchedEffect
@@ -1325,13 +1536,10 @@ private enum class ChatStage { Conversation, Call, CallFailure }
         list.animateScrollToItem(index)
         vm.consumeAlertFocus(target)
     }
-    val conversationEntry = remember { Animatable(1f) }
-    LaunchedEffect(chat.sessionId, beacon, motionEnabled) {
-        if (motionEnabled) { conversationEntry.snapTo(.35f); conversationEntry.animateTo(1f, tween(180, easing = FastOutSlowInEasing)) }
-        else conversationEntry.snapTo(1f)
-    }
+    val contentKey = remember(chat.sessionId, beacon, chatTranscriptShown(chat)) { Triple(chat.sessionId, beacon, chatTranscriptShown(chat)) }
+    val conversationEntry = Modifier.contentEntry(contentKey, motionEnabled)
     val conversationContent: @Composable (Modifier) -> Unit = { modifier ->
-        Column(modifier.clipToBounds().chatBeaconBackground().graphicsLayer { alpha = conversationEntry.value }) {
+        Column(modifier.clipToBounds().chatBeaconBackground().then(conversationEntry)) {
             LaunchedEffect(ui.origin, ui.owner, ui.profile, chat.sessionId, chat.messages.isNotEmpty(), search, ready) {
                 if (!ready) return@LaunchedEffect
                 // While finding, the current match decides the position (below); closing find returns to the saved place.
@@ -1351,7 +1559,7 @@ private enum class ChatStage { Conversation, Call, CallFailure }
             }
             // Re-arm on the empty-to-content transition only: a chat that composes empty has no collector until its first
             // row or word arrives, while keying on the text or counts restarted the follow animation on every token.
-            val transcriptHasContent = chat.messages.isNotEmpty() || chat.liveText.isNotBlank() || chat.queued.isNotEmpty()
+            val transcriptHasContent = chat.messages.isNotEmpty() || hasLiveText || chat.queued.isNotEmpty()
             LaunchedEffect(anchorRestored, follow, search, transcriptHasContent) {
                 if (anchorRestored && follow && search.isBlank() && transcriptHasContent) {
                     if (chat.anchor > 0 || chat.anchorOffset > 0 || chat.anchorId.isNotBlank()) vm.anchor(0, 0, "")
@@ -1416,12 +1624,17 @@ private enum class ChatStage { Conversation, Call, CallFailure }
             else if (beacon && !ready && !keptWhileOpening) Box(Modifier.weight(1f).fillMaxWidth().verticalScroll(rememberScrollState())) {
                 // Not opening, so it is either unavailable (with its error) or waiting for a retry.
                 EmptyState(assistantText(if (ui.beaconError.isBlank()) "Opening Beacon…" else "Can't open Beacon"), uiText(ui.beaconError), action = if (ui.beaconOpening) "" else uiText("Retry"), onAction = { vm.openBeacon() })
-            } else if (chat.sessionId.isBlank() || chat.status in BeaconOffLines) Column(Modifier.weight(1f).fillMaxWidth().verticalScroll(rememberScrollState()), horizontalAlignment = Alignment.CenterHorizontally) {
-                Box(Modifier.widthIn(max = 280.dp).fillMaxWidth(.9f).aspectRatio(1f).clipToBounds().testTag("chat-sphere-empty")) { ChatSphere(Modifier.fillMaxSize(), sphereState, sphereIntensity, sphereToolCallBurst, !sphereMotionEnabled) }
-                // A chat the owner opened where Hermes refused Beacon (and the phone could not turn it on) stays that chat: the same card, its button opening it again.
-                FirstChatCard(vm, ui, existingChatLine = if (chat.sessionId.isNotBlank()) chat.status else "")
+            } else if (chat.sessionId.isBlank() || chat.status in BeaconOffLines) BoxWithConstraints(Modifier.weight(1f).fillMaxWidth()) {
+                // Leave room for the new-chat heading when the keyboard shrinks the conversation.
+                val sphereRoom = if (chat.sessionId.isBlank()) maxHeight * .6f else maxHeight
+                val sphereSize = minOf(280.dp, maxWidth * .9f, sphereRoom)
+                Column(Modifier.fillMaxWidth().verticalScroll(rememberScrollState()), horizontalAlignment = Alignment.CenterHorizontally) {
+                    Box(Modifier.size(sphereSize).clipToBounds().testTag("chat-sphere-empty")) { ChatSphere(Modifier.fillMaxSize(), sphereState, sphereIntensity, sphereToolCallBurst, !sphereMotionEnabled) }
+                    // A chat the owner opened where Hermes refused Beacon (and the phone could not turn it on) stays that chat: the same card, its button opening it again.
+                    FirstChatCard(vm, ui, existingChatLine = if (chat.sessionId.isNotBlank()) chat.status else "")
+                }
             }
-            else if (!chat.projectionReady) ChatSkeleton(Modifier.weight(1f).fillMaxWidth())
+            else if (!chatTranscriptShown(chat)) ChatSkeleton(Modifier.weight(1f).fillMaxWidth())
             else Column(Modifier.weight(1f).fillMaxWidth()) {
                 if (taskResult.isNotBlank()) Card(
                     Modifier.fillMaxWidth().padding(horizontal = 20.dp, vertical = 6.dp).testTag("task-result-card"),
@@ -1490,7 +1703,7 @@ private enum class ChatStage { Conversation, Call, CallFailure }
                         val findHit = when { search.isBlank() || message.id !in findMatchSet -> FindHit.None; message.id == currentMatchId -> FindHit.Current; else -> FindHit.Match }
                         val local = chat.queued.firstOrNull { "queued:${it.id}" == message.id }
                         if (local != null && message.displayKind in setOf("local_input", "local_input_unresolved")) {
-                            QueuedMessageRow(vm, local, bubbleMax, canDismiss = chat.uncertain != local.id, unconfirmed = chat.uncertain == local.id && chat.status != "Sending", answered = message.id in answeredIds)
+                            QueuedMessageRow(vm, local, bubbleMax, answered = message.id in answeredIds)
                         } else if (message.displayKind == "unconfirmed_reply") {
                             // The tool steps said around these words stay with them, in the order said, as finished steps.
                             val keptRow = keptRows[message.id]
@@ -1512,29 +1725,34 @@ private enum class ChatStage { Conversation, Call, CallFailure }
                                 canChoose = pluginStatus == "available" && ui.connected && vm.client != null && alert.expiresAt > System.currentTimeMillis() / 1000,
                                 onChoose = { emailRule = EmailRuleRequest(alert.noticeId, it) })
                         } else if (message.displayKind == "failed_turn" && dev.hermes.android.failedTurnReason(message).isNotBlank()) Column(Modifier.fillMaxWidth()) {
-                            MessageRow(vm, message, transcriptIndex[message.id] ?: index, groups[message.id] ?: BubbleGroup(startsRun = true, joinedTop = false, tail = true), bubbleMax, tableMax = transcriptMax, toolResultsByCallId = foldedToolResults.byCallId, toolsRunning = message.id in runningTurnIds, resultTitle = toolResultTitles[message.id].orEmpty(), confirmedLocalId = chat.queued.firstOrNull { it.state == "sent" && it.rowId == message.id }?.id, answered = message.id in answeredIds, onToolExpanded = { expanded -> follow = followAfterToolToggle(follow, expanded) }, find = if (findHit == FindHit.None) "" else search, findHit = findHit)
+                            MessageRow(vm, message, transcriptIndex[message.id] ?: index, groups[message.id] ?: BubbleGroup(startsRun = true, joinedTop = false, tail = true), bubbleMax, tableMax = transcriptMax, toolResultsByCallId = foldedToolResults.byCallId, toolsRunning = message.id in runningTurnIds, resultTitle = toolResultTitles[message.id].orEmpty(), replacement = replacement?.takeIf { canReplace && (it.userMessageId == message.id || it.replyMessageId == message.id) }, answered = message.id in answeredIds, onToolExpanded = { expanded -> follow = followAfterToolToggle(follow, expanded) }, find = if (findHit == FindHit.None) "" else search, findHit = findHit)
                             Text(turnLineText(dev.hermes.android.failedTurnReason(message)), Modifier.padding(start = 16.dp, top = 4.dp).testTag("failure-reason:${message.id}"), style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
-                        } else MessageRow(vm, message, transcriptIndex[message.id] ?: index, groups[message.id] ?: BubbleGroup(startsRun = true, joinedTop = false, tail = true), bubbleMax, tableMax = transcriptMax, toolResultsByCallId = foldedToolResults.byCallId, toolsRunning = message.id in runningTurnIds, resultTitle = toolResultTitles[message.id].orEmpty(), confirmedLocalId = chat.queued.firstOrNull { it.state == "sent" && it.rowId == message.id }?.id, answered = message.id in answeredIds, onToolExpanded = { expanded -> follow = followAfterToolToggle(follow, expanded) }, find = if (findHit == FindHit.None) "" else search, findHit = findHit)
+                        } else MessageRow(vm, message, transcriptIndex[message.id] ?: index, groups[message.id] ?: BubbleGroup(startsRun = true, joinedTop = false, tail = true), bubbleMax, tableMax = transcriptMax, toolResultsByCallId = foldedToolResults.byCallId, toolsRunning = message.id in runningTurnIds, resultTitle = toolResultTitles[message.id].orEmpty(), replacement = replacement?.takeIf { canReplace && (it.userMessageId == message.id || it.replyMessageId == message.id) }, answered = message.id in answeredIds, onToolExpanded = { expanded -> follow = followAfterToolToggle(follow, expanded) }, find = if (findHit == FindHit.None) "" else search, findHit = findHit)
                     }
-                    if (liveShown) item("live", contentType = "live") {
+                    // fixrev-menu part 5: while a Try again / Edit is on its way the Working line stands where the reply was.
+                    if (liveShown || inPlace != null) item("live", contentType = "live") {
+                        val live = observed.value
                         // Same bubble and spacing as the stored reply, so replacing this row does not move the text.
                         val liveGroup = groups[LIVE_REPLY_ID] ?: BubbleGroup(startsRun = true, joinedTop = false, tail = true)
                         Column(Modifier.fillMaxWidth().padding(top = if (liveGroup.startsRun) 10.dp else 3.dp).testTag("live-reply"), verticalArrangement = Arrangement.spacedBy(3.dp)) {
                             // Words the model said before a tool step stay here, as ordinary bubbles in the order said, until the saved rows hold them.
-                            val liveWords = chat.liveSealed + listOfNotNull(chat.liveText.takeIf { it.isNotBlank() })
+                            val liveWords = chat.liveSealed + listOfNotNull(live.liveText.takeIf { it.isNotBlank() })
                             chat.liveSealed.forEachIndexed { index, words ->
                                 ChatBubble(own = false, BubbleGroup(startsRun = liveGroup.startsRun && index == 0, joinedTop = index > 0 || liveGroup.joinedTop, tail = index == liveWords.lastIndex), if (holdsMarkdownTable(words)) transcriptMax else bubbleMax, Modifier.testTag("live-sealed:$index")) {
                                     // A reply still arriving shows file names only; its cards come once it is stored (its last tag may be half a path).
                                     CompositionLocalProvider(LocalFileTags provides FileTags.Names) { BubbleText(words, vm, vm.authenticatedScope(), interactive = false) }; BubbleMeta(0L, LIVE_REPLY_ID, null, reserve = true) }
                             }
+                            // queue-design: the steer this reply took is quoted at its top, and the reply glows once as it joins.
+                            val steerTaken = if (liveShown) joinedSteer(chat.queued, chat.messages, replying = true) else null
+                            if (steerTaken != null && live.liveText.isBlank()) SteerQuote(steerTaken)
                             // A blank meta line holds the place of the stored reply time.
-                            if (chat.liveText.isNotBlank()) ChatBubble(own = false, if (chat.liveSealed.isEmpty()) liveGroup else BubbleGroup(startsRun = false, joinedTop = true, tail = true), if (holdsMarkdownTable(chat.liveText)) transcriptMax else bubbleMax) { CompositionLocalProvider(LocalFileTags provides FileTags.Names) { BubbleText(chat.liveText, vm, vm.authenticatedScope(), interactive = false) }; BubbleMeta(0L, LIVE_REPLY_ID, null, reserve = true) }
+                            if (live.liveText.isNotBlank()) ChatBubble(own = false, if (chat.liveSealed.isEmpty()) liveGroup else BubbleGroup(startsRun = false, joinedTop = true, tail = true), if (holdsMarkdownTable(live.liveText)) transcriptMax else bubbleMax, Modifier.steerJoinGlow(steerTaken?.id)) { steerTaken?.let { SteerQuote(it) }; CompositionLocalProvider(LocalFileTags provides FileTags.Names) { BubbleText(live.liveText, vm, vm.authenticatedScope(), interactive = false) }; BubbleMeta(0L, LIVE_REPLY_ID, null, reserve = true) }
                             Row(Modifier.heightIn(min = 32.dp).testTag("live-status"), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                                 BeaconSignal(BeaconMotionMode.Pulse, size = 18.dp)
                                 // Hermes' own wait line shows as Hermes wrote it; the app's own lines are translated.
-                                Text(turnLineText(liveStatusLine(chat)), Modifier.testTag("message-activity-status").semantics { liveRegion = LiveRegionMode.Polite }, style = if (lostReplyLine(chat.status)) MaterialTheme.typography.bodyMedium else MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                                Text(turnLineText(if (liveShown) liveStatusLine(live) else "Working"), Modifier.testTag("message-activity-status").semantics { liveRegion = LiveRegionMode.Polite }, style = if (lostReplyLine(chat.status)) MaterialTheme.typography.bodyMedium else MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
                             }
-                            Box(Modifier.widthIn(max = bubbleMax)) { MessageActivity(chat.liveReasoning.takeIf { settings.optBoolean("show_thinking", true) }.orEmpty(), chat.liveTools, "", streaming = true, onToolExpanded = { expanded -> follow = followAfterToolToggle(follow, expanded) }, vm = vm, scope = vm.authenticatedScope()?.session(chat.sessionId)) }
+                            Box(Modifier.widthIn(max = bubbleMax)) { MessageActivity(live.liveReasoning.takeIf { settings.optBoolean("show_thinking", true) }.orEmpty(), chat.liveTools, "", streaming = true, onToolExpanded = { expanded -> follow = followAfterToolToggle(follow, expanded) }, vm = vm, scope = vm.authenticatedScope()?.session(chat.sessionId)) }
                         }
                     }
                     chat.approval?.let { p -> item("approval:${p.string("approval_id", p.string("id"))}", contentType = "approval") {
@@ -1553,7 +1771,14 @@ private enum class ChatStage { Conversation, Call, CallFailure }
                             if (face.detail.isNotBlank()) Text(face.detail, style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant, modifier = Modifier.testTag("approval-detail"))
                             if (face.amount.isNotBlank()) Text(uiText("Amount") + ": " + face.amount, modifier = Modifier.testTag("approval-amount"))
                             if (face.code) CodeBlock(if (exactBeaconAction) "json" else "shell", p.string("command"), vm)
-                            FlowRow(Modifier.promptSettle(settle), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            val answer = promptAnswerInFlight(vm, promptScope, "approval", p)
+                            if (answer != null) Text(uiText(when (answer) {
+                                "once" -> "Allow once"
+                                "session" -> "Allow for this chat"
+                                "always" -> "Always allow"
+                                else -> "Deny"
+                            }), Modifier.testTag("prompt-answer"))
+                            else FlowRow(Modifier.promptSettle(settle), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                                 // UX-121 P3-13: one pair for every Hermes request card (filled yes, outlined Deny); the other choices are text buttons.
                                 Button(onClick = settled { promptScope?.let { vm.approval("once", p, it) } }, enabled = !guarded && promptScope != null && "once" in p.optJSONArray("choices")?.strings().orEmpty()) { Text(uiText("Allow once")) }
                                 OutlinedButton(onClick = settled { promptScope?.let { vm.approval("deny", p, it) } }, enabled = !guarded && promptScope != null && "deny" in p.optJSONArray("choices")?.strings().orEmpty()) { Text(uiText("Deny")) }
@@ -1563,11 +1788,16 @@ private enum class ChatStage { Conversation, Call, CallFailure }
                         } } }
                     } }
                     chat.clarification?.let { p -> item("clarify:$questionId", contentType = "clarify") { Box(Modifier.padding(top = 10.dp)) { Clarification(vm, p, promptScope, questionAnswers) { id, value -> questionAnswers = questionAnswers + (id to value) } } } }
-                    if (chatSendInFlight(chat)) item("sending", contentType = "sending") { SendingMessage(vm.pendingSendText(), groups[SENDING_MESSAGE_ID] ?: BubbleGroup(startsRun = true, joinedTop = false, tail = true), bubbleMax) }
+                    if (chatSendInFlight(chat)) item("sending", contentType = "sending") { SendingMessage(vm, vm.pendingSendText(), vm.pendingSendTime(), groups[SENDING_MESSAGE_ID] ?: BubbleGroup(startsRun = true, joinedTop = false, tail = true), bubbleMax) }
                     else if (unconfirmedSend) item("unconfirmed-send", contentType = "unconfirmed") { UnconfirmedSendRow(vm, vm.pendingSendText(), groups[SENDING_MESSAGE_ID] ?: BubbleGroup(startsRun = true, joinedTop = false, tail = true), bubbleMax) }
                     // Offline, the top banner already says the chat is saved; the transcript does not repeat it.
-                    else if (transcriptStatusShown(transcriptLine, chat.streamId.isNotBlank(), ui.connected) && !failureShownUnder(visibleMessages.lastOrNull()?.value, transcriptLine) &&
-                        !(dev.hermes.android.lostChoiceShown(chat) && dev.hermes.android.isRestartLine(transcriptLine))) item { Text(turnLineText(transcriptLine), Modifier.padding(top = 10.dp).testTag("transcript-status"), style = if (lostReplyLine(transcriptLine)) MaterialTheme.typography.bodyMedium else MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant) }
+                    else if (chat.historySettlementFailed) item {
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            Text(turnLineText(transcriptLine), Modifier.weight(1f).testTag("transcript-status"))
+                            TextButton(onClick = vm::retryHistorySettlement, modifier = Modifier.testTag("retry-history-settlement")) { Text(uiText("Retry")) }
+                        }
+                    }
+                    else if (statusAfterPrompts) item { Text(turnLineText(transcriptLine), Modifier.padding(top = 10.dp).testTag("transcript-status"), style = if (lostReplyLine(transcriptLine)) MaterialTheme.typography.bodyMedium else MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant) }
                     }
                     if (latestShown) SmallFloatingActionButton(
                         onClick = { follow = true; scope.launch { val last = (list.layoutInfo.totalItemsCount - 1).coerceAtLeast(0); if (motionEnabled) list.animateScrollToItem(last) else list.scrollToItem(last) } },
@@ -1580,6 +1810,8 @@ private enum class ChatStage { Conversation, Call, CallFailure }
             }
         }
     }
+    val handOff = remember { HandOffState() }
+    CompositionLocalProvider(LocalHandOff provides handOff) {
     BoxWithConstraints(Modifier.fillMaxSize()) {
     // The chat menu may use the screen's height, so every action shows on a phone; a short window still scrolls.
     val chatWidth = maxWidth
@@ -1600,7 +1832,7 @@ private enum class ChatStage { Conversation, Call, CallFailure }
                 Row(Modifier.padding(horizontal = 8.dp), verticalAlignment = Alignment.CenterVertically) {
                     if (navigationBack != null) IconButton(onClick = navigationBack, modifier = Modifier.testTag("bot-chat-back")) { Icon(Icons.AutoMirrored.Rounded.ArrowBack, uiText("Back to bots")) }
                     else IconButton(onClick = LocalOpenNavigationMenu.current ?: { vm.toggleSessions(!ui.showSessions) }, modifier = Modifier.testTag("navigation-toggle")) { Icon(Icons.Rounded.Menu, uiText(if (LocalPersistentNavigation.current) "Hide navigation" else "Show navigation")) }
-                    val headerTitle = titleOverride ?: if (beacon || activeHere) LocalAssistantName.current else if (chat.title == "New conversation") uiText("New chat") else chat.title
+                    val headerTitle = titleOverride ?: if (beacon || activeHere) LocalAssistantName.current else chatTitleText(chat.title)
                     // The Beacon chat has its own header: the assistant's living mark and the card's status line. Other chats keep the generic one.
                     val presence = if (beacon) beaconPresence(call.active, ready && chat.streamId.isNotBlank()) else BeaconPresence.Idle
                     if (beacon) BeaconPresenceMark(headerTitle, presence, size = 48.dp, description = assistantText("Beacon"))
@@ -1609,10 +1841,11 @@ private enum class ChatStage { Conversation, Call, CallFailure }
                     Column(Modifier.weight(1f).padding(start = 10.dp).heightIn(min = 48.dp).clickable(enabled = ready, onClickLabel = uiText("Chat actions")) { menu = true }.padding(vertical = 4.dp).testTag("chat-header-title"), verticalArrangement = Arrangement.Center) {
                         Text(plainTitle(headerTitle), Modifier.semantics { heading() }, style = MaterialTheme.typography.titleMedium.contentDirection(), maxLines = 1, overflow = androidx.compose.ui.text.style.TextOverflow.Ellipsis)
                         // Read from the cached project answer, so the project shows with the chat; nothing shows for a chat in no project.
-                        val headerProject = chatProjectOf(profileDefaults["project-of:${chat.sessionId}"], chat.sessionId)
+                        val headerProject = if (chat.confirmedDeleted) null else chatProjectOf(profileDefaults["project-of:${chat.sessionId}"], chat.sessionId)
                         // In the Beacon chat a running turn or a call is the status line; otherwise the project or tagline.
                         // The model is not named here: the composer's model chip already shows it.
-                        val headerLine = chatHeaderLine(chat.streamId.isNotBlank() && !beacon, chat.liveText.isNotBlank(), activeHere && !beacon, "", beacon || activeHere, headerProject?.string("name").orEmpty())
+                        val headerLine = chatHeaderLine(chat.streamId.isNotBlank() && !beacon, hasLiveText, activeHere && !beacon, "", beacon || activeHere, headerProject?.string("name").orEmpty(),
+                            liveLine = liveStatusLine(chat))
                         if (presence != BeaconPresence.Idle) BeaconStatusText(beaconStatus(presence, ""), presence, MaterialTheme.typography.labelSmall, Modifier.testTag("beacon-header-status"))
                         else if (headerLine.project.isNotBlank() || headerLine.text.isNotBlank()) ChatHeaderSubtitle(headerLine)
                     }
@@ -1631,7 +1864,7 @@ private enum class ChatStage { Conversation, Call, CallFailure }
                             val label = conversationActionLabel(title, openChatPinned(ui.sessions, chat, ui.profile), chat.raw.optBoolean("archived")).replaceFirstChar { it.uppercase() }
                             val blocked = activeHere && title in setOf("Delete conversation", "Undo last turn", "Compress context", "Shorten history")
                             val ink = if (title in destructiveConversationActions) MaterialTheme.colorScheme.error else Color.Unspecified
-                            DropdownMenuItem({ Column { Text(conversationMenuTitle(uiText(label))); if (blocked) Text(endCall, style = MaterialTheme.typography.labelSmall) } }, onClick = { menu = false; moreMenu = false; chatAction(vm, title) }, enabled = nativeConversationAction(title) && (canonical || title == "New conversation") && !blocked, leadingIcon = { Icon(chatActionIcon(label), null) },
+                            DropdownMenuItem({ Column { Text(conversationMenuTitle(uiText(label))); if (blocked) Text(endCall, style = MaterialTheme.typography.labelSmall) } }, onClick = { menu = false; moreMenu = false; chatAction(vm, title) }, enabled = nativeConversationAction(title) && (canonical && !chat.confirmedDeleted || title == "New conversation") && !blocked, leadingIcon = { Icon(chatActionIcon(label), null) },
                                 colors = MenuDefaults.itemColors(textColor = ink, leadingIconColor = ink), modifier = Modifier.testTag("conversation-action:$title"))
                         }
                         DropdownMenu(menu && ready, { menu = false }, modifier = Modifier.heightIn(max = actionMenuHeight).testTag("conversation-actions-menu")) {
@@ -1648,10 +1881,10 @@ private enum class ChatStage { Conversation, Call, CallFailure }
                                 scope.launch { list.scrollToItem((list.layoutInfo.totalItemsCount - 1).coerceAtLeast(0)) }
                             }, enabled = !activeHere)
                             if (composerDraft.text.startsWith("/")) DropdownMenuItem({ Text(uiText(if (chat.streamId.isNotBlank()) "Queue as text" else "Send as text")) }, { menu = false; if (chat.streamId.isNotBlank()) vm.queue() else vm.send() }, enabled = sendAsTextEnabled(canonical, activeHere, chat.uncertain.isNotBlank(), vm.onRetainedPage()))
-                            if (canonical && !activeHere && chat.streamId.isBlank()) ConversationProjectItem(vm, chat.sessionId, onAdd = { projects = true }, onDone = { menu = false }, onOpen = { openProjectFromChat(vm, it) })
+                            if (canonical && !activeHere && chat.streamId.isBlank() && !chat.confirmedDeleted) ConversationProjectItem(vm, chat.sessionId, onAdd = { projects = true }, onDone = { menu = false }, onOpen = { openProjectFromChat(vm, it) })
                             if (canonical && chat.messages.isNotEmpty()) DropdownMenuItem({ Text(uiText("Share chat")) }, { menu = false
                                 runCatching { context.startActivity(Intent.createChooser(formattedShareIntent(conversationShareText(chat.messages.map { it.role to safeHistoryMessageText(it.role, it.text) }, assistantName)), shareTitle)) }
-                                    .onFailure { vm.notice(if (it is IllegalArgumentException) it.message.orEmpty() else noShareApp) } }, leadingIcon = { Icon(Icons.Rounded.Share, null) })
+                                    .onFailure { vm.notice(shareFailureText(it, noShareApp)) } }, leadingIcon = { Icon(Icons.Rounded.Share, null) })
                             if (canonical && isThreadSource(chat.raw.string("source"))) DropdownMenuItem({ Text(uiText("Scheduled posts")) }, { menu = false; threadPosts = true }, leadingIcon = { Icon(Icons.Rounded.Schedule, null) })
                             // The developer-facing actions live one step away from the daily ones.
                             if (canonical) DropdownMenuItem({ Text(uiText("More")) }, { menu = false; moreMenu = true }, leadingIcon = { Icon(Icons.Rounded.MoreHoriz, null) }, trailingIcon = { Icon(Icons.AutoMirrored.Rounded.KeyboardArrowRight, null) }, modifier = Modifier.testTag("conversation-more"))
@@ -1747,21 +1980,23 @@ private enum class ChatStage { Conversation, Call, CallFailure }
         if ((ready || beaconOpeningShown || keptWhileOpening) && !finding) {
             val composer: @Composable () -> Unit = {
                 Column(Modifier.fillMaxWidth().onSizeChanged { onComposerHeight(it.height) }) {
-                    if (!shortWindow && ready) Box(Modifier.fillMaxWidth().widthIn(max = 840.dp).align(Alignment.CenterHorizontally)) { ChatActivityStrip(backgroundActivity) { activitySheet = true } }
+                    if (!shortWindow && ready) Box(Modifier.fillMaxWidth().widthIn(max = 840.dp).align(Alignment.CenterHorizontally)) { ChatActivityStrip(backgroundActivity ?: BackgroundActivitySummary()) { activitySheet = true } }
                     // Leaving for a call, it keeps the look it had a moment before: the call state is read again only after it is gone.
                     Box(Modifier.fillMaxWidth(), contentAlignment = Alignment.Center) { Composer(vm, false, !call.active || activeHere, callThisChat, composerDetails, { composerDetails = it }, opening = !ready) }
                 }
             }
-            when {
-                !motionEnabled -> if (!activeHere) composer()
-                else -> AnimatedVisibility(
-                    visible = !activeHere,
-                    enter = fadeIn(tween(180, easing = FastOutSlowInEasing)) + expandVertically(tween(180, easing = FastOutSlowInEasing), expandFrom = Alignment.Top),
-                    exit = fadeOut(tween(180, easing = FastOutSlowInEasing)) + shrinkVertically(tween(180, easing = FastOutSlowInEasing), shrinkTowards = Alignment.Top),
-                    label = "composer",
-                ) { composer() }
-            }
+            // One shape with motion on or off (UX-REVIEW2-129 P0-1): motion turns off while the picker covers Beacon, and a second shape
+            // here disposed the composer and its picker result launchers with it. With motion off it shows and hides at once.
+            AnimatedVisibility(
+                visible = !activeHere,
+                enter = if (motionEnabled) fadeIn(tween(180, easing = FastOutSlowInEasing)) + expandVertically(tween(180, easing = FastOutSlowInEasing), expandFrom = Alignment.Top) else EnterTransition.None,
+                exit = if (motionEnabled) fadeOut(tween(180, easing = FastOutSlowInEasing)) + shrinkVertically(tween(180, easing = FastOutSlowInEasing), shrinkTowards = Alignment.Top) else ExitTransition.None,
+                label = "composer",
+            ) { composer() }
         }
+    }
+    // queue-design: messages leaving the box (or a steer typed in) fly over everything to their place in the chat.
+    HandOffOverlay(handOff, Modifier.matchParentSize(), drawn = remember(messages) { messages.mapNotNullTo(HashSet()) { m -> m.id.removePrefix("queued:").takeIf { m.id.startsWith("queued:") } } })
     }
     }
     side?.takeIf { ready }?.let { question -> AlertDialog(onDismissRequest = vm::closeSideQuestion, title = { Text(uiText("Side question")) }, text = { Column(Modifier.heightIn(max = 520.dp).verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(12.dp)) { Text(question.question, style = MaterialTheme.typography.titleMedium); Text(question.status, color = MaterialTheme.colorScheme.onSurfaceVariant); Markdown(question.text, vm, question.scope.session(question.sessionId), interactive = false) } }, confirmButton = { TextButton(onClick = vm::closeSideQuestion) { Text(uiText("Close")) } }, dismissButton = { TextButton(onClick = vm::resumeSideQuestion) { Text(uiText("Reconnect")) } }) }
@@ -1771,8 +2006,12 @@ private enum class ChatStage { Conversation, Call, CallFailure }
     if (activitySheet && ready) ChatActivitySheet(backgroundActivity, stopBackground = { item ->
         val source = vm.client
         if (source == null) backgroundStopFailureMessage(item) else {
-            val outcome = stopBackgroundActivity(source, ui.profile, chat.sessionId, item, backgroundActivity)
-            outcome.activity?.let { current -> backgroundActivity = reconcileBackgroundActivity(backgroundActivity, current) }
+            val outcome = stopBackgroundActivity(source, ui.profile, chat.sessionId, item, backgroundActivity ?: BackgroundActivitySummary())
+            outcome.activity?.let { current ->
+                val settled = reconcileBackgroundActivity(backgroundActivity ?: BackgroundActivitySummary(), current)
+                backgroundActivity = settled
+                rememberBackgroundActivity(source, ui.profile, chat.sessionId, settled)
+            }
             outcome.failure.ifBlank { null }
         }
     }, onDismiss = { activitySheet = false })
@@ -1804,9 +2043,14 @@ internal data class ComposerChat(
     val sessionId: String = "", val raw: JSONObject = JSONObject(), val queued: List<QueuedMessage> = emptyList(),
     val status: String = "", val streamId: String = "", val uncertain: String = "", val projectionReady: Boolean = true,
     val sessionReasoningEffort: String = "", val lostChoice: Boolean = false, val sendInFlight: Boolean = false, val hasReplies: Boolean = false,
+    /** queue-design: Hermes is asking a question (its card is up), so a message typed now waits in the queue. */
+    val question: Boolean = false,
+    /** fixrev-queue2: the messages the chat draws as the phone's own copy ([localCopies]); only these take a flight from the tray. */
+    val ownCopies: Set<String> = emptySet(),
 )
 internal fun composerChat(state: ChatState) = ComposerChat(state.sessionId, state.raw, state.queued, state.status, state.streamId, state.uncertain,
-    state.projectionReady, state.sessionReasoningEffort, lostChoiceShown(state), chatSendInFlight(state), state.messages.any { it.role == "assistant" })
+    state.projectionReady, state.sessionReasoningEffort, lostChoiceShown(state), chatSendInFlight(state), state.messages.any { it.role == "assistant" }, state.clarification != null,
+    localCopies(state.messages, state.queued).mapTo(HashSet()) { it.id })
 
 /** The composer's context share: Hermes' own used and window figures, never a sum of the token totals. */
 internal data class ComposerContextUsage(val percent: Int, val used: Long, val window: Long)
@@ -1817,6 +2061,18 @@ internal fun composerContextUsage(figures: SessionUsageFigures, hasReplies: Bool
     val used = figures.used ?: return null
     val window = figures.window?.takeIf { it > 0 } ?: return null
     return ComposerContextUsage(figures.percent ?: return null, used, window)
+}
+
+internal fun reserveCameraPhoto(directory: File, now: LocalDateTime = LocalDateTime.now()): File {
+    directory.mkdirs()
+    val stem = now.format(DateTimeFormatter.ofPattern("'IMG_'yyyyMMdd_HHmmss", Locale.ROOT))
+    var file = File(directory, "$stem.jpg")
+    var next = 2
+    while (!file.createNewFile()) {
+        file = File(directory, "${stem}_$next.jpg")
+        next++
+    }
+    return file
 }
 
 /** [opening]: Beacon's conversation is still opening, so the composer holds its place but is idle and shows nothing of the chat that was open before. */
@@ -1869,14 +2125,17 @@ internal fun composerContextUsage(figures: SessionUsageFigures, hasReplies: Bool
         val initialCreation = acceptsInitialConversationEdit(inputScope, currentScope, inputClient?.scope, ui.newChatOpening, inputClient === vm.client, callActive)
         if (acceptsComposerEdit(inputClient, vm.client, inputScope, currentScope, callActive) || initialCreation) vm.composer(value, fromEditor = true)
     }
-    var attachmentRequest by remember { mutableStateOf<Pair<BeaconClient, Scope?>?>(null) }
-    fun composerAttachmentRequest(): Pair<BeaconClient, Scope?>? =
-        if (editable && !readOnly && !callActive) vm.client?.let { client ->
-            vm.authenticatedScope()?.takeIf { it.copy(session = "") == client.scope }?.let { client to it }
+    // Keep the picker launch's chat and sign-in across activity recreation.
+    var attachmentRequest by rememberSaveable { mutableStateOf<String?>(null) }
+    // Root msg_fad9d60e6432 (option C): an app opened offline has no client yet; its saved chat still takes files, which go once Hermes is back.
+    fun composerAttachmentRequest(): Pair<BeaconClient?, Scope?>? =
+        if (editable && !readOnly && !callActive) vm.client.let { client ->
+            (client?.scope ?: vm.restoredScope())?.let { owner -> vm.authenticatedScope()?.takeIf { it.copy(session = "") == owner }?.let { client to it } }
         } else null
-    suspend fun uploadUris(uris: List<Uri>, request: Pair<BeaconClient, Scope?>) {
+    suspend fun uploadUris(uris: List<Uri>, request: Pair<BeaconClient?, Scope?>) {
         for (uri in uris.distinct()) {
-            if (request.second == null || vm.client !== request.first || vm.authenticatedScope() != request.second) {
+            // A pick made with no client goes on when Hermes comes back mid-pick: its chat's scope, owner included, decides.
+            if (request.second == null || request.first != null && vm.client !== request.first || vm.authenticatedScope() != request.second) {
                 vm.notice("The chat changed. Attach it again.")
                 return
             }
@@ -1887,8 +2146,12 @@ internal fun composerContextUsage(figures: SessionUsageFigures, hasReplies: Bool
         val request = attachmentRequest
         attachmentRequest = null
         if (uris.isNotEmpty()) {
-            if (request != null) vm.viewModelScope.launch { uploadUris(uris, request) }
-            else vm.notice("The chat changed. Attach it again.")
+            vm.viewModelScope.launch {
+                for (uri in uris.distinct()) {
+                    val upload = vm.uploadPickedAttachment(uri, request) ?: break
+                    upload.join()
+                }
+            }
         }
     }
     val filePicker = rememberLauncherForActivityResult(ActivityResultContracts.OpenMultipleDocuments()) { uris -> finishAttachmentSelection(uris) }
@@ -1920,36 +2183,51 @@ internal fun composerContextUsage(figures: SessionUsageFigures, hasReplies: Bool
             true
         }
     }
-    // Camera photos go to a private cache folder the FileProvider shares with the camera app; stale ones are cleared at start.
+    // Keep the reservation until a result cancels it or the picker job stops using it.
     var photo by rememberSaveable { mutableStateOf<String?>(null) }
-    var photoScopeKey by rememberSaveable { mutableStateOf<String?>(null) }
+    var photoRequest by rememberSaveable { mutableStateOf<String?>(null) }
     var photoTaken by rememberSaveable { mutableStateOf(false) }
+    fun photoCanAttach() = vm.authenticatedScope() != null && (vm.client != null || vm.restoredScope() != null)
+    fun finishPhoto(taken: Boolean) {
+        val uri = photo?.let(Uri::parse)
+        val request = photoRequest
+        photo = null
+        photoRequest = null
+        photoTaken = false
+        if (uri == null) return
+
+        val resolver = vm.app.contentResolver
+        fun deleteReservation() { runCatching { resolver.delete(uri, null, null) } }
+        val adoption = if (taken) vm.uploadPickedAttachment(uri, request) else null
+        if (adoption == null) deleteReservation() else adoption.invokeOnCompletion { deleteReservation() }
+    }
     val camera = rememberLauncherForActivityResult(ActivityResultContracts.TakePicture()) { taken ->
-        val request = attachmentRequest; attachmentRequest = null
-        // After process death the result can arrive before the restored client connects; it uploads once connected.
-        if (taken && photo != null && vm.client == null) { photoTaken = true; return@rememberLauncherForActivityResult }
-        val uri = photo?.let(android.net.Uri::parse); photo = null
-        val scopeKey = photoScopeKey; photoScopeKey = null
-        val currentScope = vm.authenticatedScope()
-        if (taken && uri != null) {
-            val scopeMatches = scopeKey != null && currentScope?.key == scopeKey
-            val clientMatches = request == null || vm.client === request.first && currentScope == request.second
-            if (scopeMatches && clientMatches) vm.upload(uri) else vm.notice("The chat changed. Attach it again.")
+        // After process death the result can arrive before the saved chat is back; it uploads once the chat has a client or its saved owner (Root msg_fad9d60e6432).
+        if (taken && photo != null && !photoCanAttach()) { photoTaken = true; return@rememberLauncherForActivityResult }
+        finishPhoto(taken)
+    }
+    LaunchedEffect(ui.connected, photoTaken, chat.sessionId, ui.restoringSession, ui.authenticated) {
+        // Root msg_75cf557c72ef: a reopen that ends with no chat can't take the photo, and says so at once.
+        if (!photoTaken || !photoCanAttach() && (ui.restoringSession || !ui.authenticated || vm.authenticatedScope() != null)) return@LaunchedEffect
+        if (photo == null) vm.notice("The chat changed. Attach it again.")
+        finishPhoto(taken = true)
+    }
+    val takePhoto: () -> Unit = {
+        var reservation: File? = null
+        runCatching {
+            val file = reserveCameraPhoto(File(context.cacheDir, "camera"))
+            reservation = file
+            val uri = androidx.core.content.FileProvider.getUriForFile(context, context.packageName + ".files", file)
+            photo = uri.toString()
+            camera.launch(uri)
+        }.onFailure {
+            reservation?.delete()
+            photo = null
+            photoRequest = null
+            vm.notice("No camera app is available")
         }
     }
-    LaunchedEffect(ui.connected, photoTaken) {
-        if (!photoTaken || !ui.connected || vm.client == null) return@LaunchedEffect
-        val uri = photo?.let(android.net.Uri::parse); val scopeKey = photoScopeKey
-        photo = null; photoScopeKey = null; photoTaken = false
-        if (uri != null && scopeKey != null && vm.authenticatedScope()?.key == scopeKey) vm.upload(uri) else vm.notice("The chat changed. Attach it again.")
-    }
-    val takePhoto = {
-        val file = java.io.File(context.cacheDir, "camera").apply { mkdirs() }.let { java.io.File(it, "photo-${System.currentTimeMillis()}.jpg") }
-        val uri = androidx.core.content.FileProvider.getUriForFile(context, context.packageName + ".files", file)
-        photo = uri.toString(); photoScopeKey = attachmentRequest?.second?.key
-        runCatching { camera.launch(uri) }.onFailure { attachmentRequest = null; photo = null; photoScopeKey = null; vm.notice("No camera app is available") }
-    }
-    val cameraPermission = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { granted -> if (granted) takePhoto() else { attachmentRequest = null; photoScopeKey = null; vm.notice("Allow camera access to take a photo.") } }
+    val cameraPermission = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { granted -> if (granted) takePhoto() else { photoRequest = null; vm.notice("Allow camera access to take a photo.") } }
     var dictationRequest by remember { mutableStateOf<Pair<BeaconClient, Scope?>?>(null) }
     val dictation = rememberLauncherForActivityResult(ActivityResultContracts.StartActivityForResult()) { r -> val request = dictationRequest; dictationRequest = null; val text = r.data?.getStringArrayListExtra(RecognizerIntent.EXTRA_RESULTS)?.firstOrNull(); if (r.resultCode == android.app.Activity.RESULT_OK && text != null) { if (request != null && vm.client === request.first && vm.authenticatedScope() == request.second) vm.dictated(text) else vm.notice("The chat changed. Dictate again.") } }
     var attachMenu by remember { mutableStateOf(false) }
@@ -1968,102 +2246,169 @@ internal fun composerContextUsage(figures: SessionUsageFigures, hasReplies: Bool
     val defaultScope = vm.client?.scope ?: vm.restoredScope()
     val defaults = data["profile-defaults"]?.takeIf { followsProfile && it.string("profile") == ui.profile && it.string("scope_key") == defaultScope?.key && recordError(it).isBlank() }
     LaunchedEffect(ui.origin, ui.owner, ui.profile, chat.sessionId, chat.projectionReady, ui.connected, followsProfile) {
-        if (followsProfile && ui.connected && (chat.sessionId.isBlank() || chat.projectionReady)) vm.load("profile-defaults", "/api/profile/defaults", if (chat.sessionId.isBlank()) emptyMap() else mapOf("session_id" to chat.sessionId))
+        if (followsProfile && ui.connected && !vm.chat.value.confirmedDeleted && (chat.sessionId.isBlank() || chat.projectionReady)) vm.load("profile-defaults", "/api/profile/defaults", if (chat.sessionId.isBlank()) emptyMap() else mapOf("session_id" to chat.sessionId))
     }
     BoxWithConstraints(Modifier.widthIn(max = 840.dp).fillMaxWidth().padding(horizontal = 12.dp, vertical = 8.dp)) {
-        // Reserve the action row before the editor grows. The editor scrolls its own long draft.
         val compactModel = maxWidth < 360.dp
-        val commandHeight = if (draft.text.startsWith("/")) (maxHeight - 160.dp).coerceIn(48.dp, 224.dp) else 0.dp
-        val editorHeight = (maxHeight - 112.dp - commandHeight - (if (commandHeight > 0.dp) 8.dp else 0.dp) - if(chat.streamId.isNotBlank()) 48.dp else 0.dp).coerceAtMost(160.dp).coerceAtLeast(48.dp)
+        // P2-3: on a composer 600 dp or wider the tray keeps each row's pill and × next to its message.
+        val wideTray = maxWidth >= 600.dp
+        val availableHeight = maxHeight
+        val showCommands = draft.text.startsWith("/")
+        // The Remove the view model offers to undo (one clock with its file hold, REVIEW-5LANES-129 MUST 5), for this chat only; a row whose
+        // Remove is still being saved is already out of the box.
+        val undo by vm.queueUndoOffer.collectAsStateWithLifecycle()
+        val turnLook by vm.turnLook.collectAsStateWithLifecycle()
+        val offered = undo?.takeIf { it.scope.session == chat.sessionId }
+        val removing = offered?.takeUnless { it.removed }?.item?.id
+        // fixrev-menu part 5: a Try again / Edit's words stand in the transcript until they go, never in the box.
+        val replacing by vm.replacing.collectAsStateWithLifecycle()
+        val standIn = replacing?.takeIf { it.scope.session == chat.sessionId }?.carrierId
+        val queueBox = queueBoxItems(chat.queued).filterNot { it.id == removing || it.id == standIn }
+        val streaming = chat.streamId.isNotBlank()
+        val sending = chat.sendInFlight
+        val heldBySend = sending && !opening && vm.heldBySend()
+        // steer-129 part 4 (UX review P1-2): while a send holds its words the field shows none, so the composer looks as an empty one does (voice button,
+        // no Queue chip, its usual placeholder) instead of cycling through Queue and back after every Send.
+        val voiceAction = composerUsesVoice(if (heldBySend) "" else draft.text, files.size, preparing.size)
+        // An offline message can still be sent to the outbox. Show a reason only when Send would be refused.
+        val sendRefusal = if (opening) null else vm.sendRefusal()
+        val sendReady = !opening && sendRefusal == null
+        val visibleRefusal = sendRefusal?.takeIf { it != ui.newChatError && (draft.text.isNotBlank() || files.isNotEmpty()) }
+        val pillPadding = 3.dp
+        val actionMinHeight = 48.dp
+        // A send still on its way (or in doubt) holds the turn: a tap now waits in the box behind it (steer-129), so it reads Queue (Root msg_a9622bf3c1e8).
+        val inFlight = chat.sendInFlight || chat.uncertain.isNotBlank()
+        val intent = busyIntent(slash = showCommands, hasFiles = files.isNotEmpty(), busyAction = busyAction, explicitQueue = explicitQueue != null, question = chat.question || inFlight)
+        // queue-design: the box grows from the composer's edge and folds back into it; its last rows stay drawn while it folds.
+        val motion = rememberNativeMotionEnabled()
+        // A row that leaves the box for the chat stays in the tray, sending, with its running line (a still line with motion off), until its flight starts (HandOffGhost).
+        val handOff = LocalHandOff.current
+        val boxIds = queueBox.mapTo(HashSet()) { it.id }
+        val shownBefore = remember { ArrayList<String>() }
+        val leaving = if (handOff != null) departingRows(shownBefore, boxIds, chat.ownCopies) else emptyList()
+        // A held copy waits for its ghost only while the chat draws the phone's own copy: once Hermes' saved row takes its place, that row is the message.
+        val departing = if (handOff == null) emptyList() else chat.queued.filter { it.id !in boxIds && (it.id in leaving || it.id in handOff.holding && it.id in chat.ownCopies) }
+        val trayRows = (queueBox + departing).sortedBy { it.createdAt }
+        SideEffect {
+            leaving.forEach { handOff?.hold(it) }
+            handOff?.holding?.keys?.filter { id -> id in boxIds || id !in chat.ownCopies }?.forEach { handOff.release(it) }
+            shownBefore.clear(); queueBox.mapTo(shownBefore) { it.id }  // P0-1: a row departs once, then is held only through handOff.holding
+        }
+        // Nothing flies for a row whose bubble never shows (scrolled away): its hold ends by itself.
+        val departingIds = departing.mapTo(HashSet()) { it.id }
+        LaunchedEffect(departingIds) { if (departingIds.isNotEmpty()) { kotlinx.coroutines.delay(HOLD_MAX_MS + 800); departingIds.forEach { handOff?.release(it) } } }
+        // A removed message can come back for a few seconds (Undo), where the tray was.
+        val removeQueued: (QueuedMessage) -> Unit = { item -> vm.removeQueued(item.id) }
+        val boxShown = remember { MutableTransitionState(trayRows.isNotEmpty()) }.apply { targetState = trayRows.isNotEmpty() }
+        // The folding tray draws its last rows as they were, a leaving one still leaving (never again as waiting, with its ×).
+        val boxRows = remember { arrayOf<Pair<List<QueuedMessage>, Set<String>>>(trayRows to departingIds) }.also { kept ->
+            if (trayRows.isNotEmpty()) kept[0] = trayRows to departingIds
+            // One that has since left for the chat folds as leaving, so QueueStack draws it only while it waits for its flight.
+            else kept[0].first.filter { row -> row.id !in kept[0].second && chat.queued.any { it.id == row.id && !it.inBox() } }.takeIf { it.isNotEmpty() }
+                ?.let { gone -> kept[0] = kept[0].first to (kept[0].second + gone.map { it.id }) }
+        }
         Column(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-            if (draft.text.startsWith("/")) {
-                val catalog = data["slash:catalog"]
-                val commands = mobileSlashCommands(catalog?.rows("commands").orEmpty()).filter { slashMatches(it.string("name"), it.string("description"), draft.text) }.sortedBy { if (it.string("name").removePrefix("/").startsWith(draft.text.removePrefix("/"), true)) 0 else 1 }.take(20)
-                LazyColumn(Modifier.fillMaxWidth().heightIn(max = commandHeight).clip(RoundedCornerShape(14.dp)).background(MaterialTheme.colorScheme.surfaceContainerHigh).border(1.dp, MaterialTheme.colorScheme.outlineVariant, RoundedCornerShape(14.dp)).testTag("slash-suggestions")) {
-                    // Compact: the bold command and its description on one line.
-                    items(commands) { command ->
-                        val name = "/${command.string("name").removePrefix("/")}"
-                        Row(Modifier.fillMaxWidth().heightIn(min = 48.dp).clickable(enabled = editable && !readOnly) { val text = "$name "; changeDraft(TextFieldValue(text, androidx.compose.ui.text.TextRange(text.length))) }.padding(horizontal = 14.dp), verticalAlignment = Alignment.CenterVertically) {
-                            Text(name, style = MaterialTheme.typography.bodyMedium.copy(fontWeight = FontWeight.Bold).contentDirection(), maxLines = 1)
-                            Text(command.string("description").let { if (isBuiltInCommand(command.string("name"))) uiText(it) else it }, Modifier.weight(1f).padding(start = 10.dp), style = MaterialTheme.typography.bodySmall.contentDirection(), color = MaterialTheme.colorScheme.onSurfaceVariant, maxLines = 1, overflow = androidx.compose.ui.text.style.TextOverflow.Ellipsis)
-                        }
-                    }
-                    if (commands.isEmpty()) item { Text(uiText(if (catalog == null) "Loading commands…" else if (draft.text.contains(' ')) "Check the command, then run it" else "No matching commands"), Modifier.padding(14.dp), style = MaterialTheme.typography.bodySmall) }
-                    if (recordError(catalog).isNotBlank()) item { TextButton(onClick = { vm.loadSlashCatalog(force = true) }) { Text(uiText("Retry commands")) } }
+            if (showCommands || chat.lostChoice || trayRows.isNotEmpty() || boxShown.currentState || !boxShown.isIdle || offered != null) {
+                val typography = MaterialTheme.typography
+                val fieldPadding = OutlinedTextFieldDefaults.contentPadding()
+                val draftRoom = with(LocalDensity.current) {
+                    val actionLabels = typography.labelMedium.lineHeight.toDp() * 2 + typography.labelSmall.lineHeight.toDp()
+                    typography.bodyLarge.lineHeight.toDp() * 3 + fieldPadding.calculateTopPadding() +
+                        fieldPadding.calculateBottomPadding() + pillPadding * 2 + maxOf(actionMinHeight, actionLabels)
                 }
-            }
-            // Hermes restarted during the last reply and the owner's messages wait behind it: they go only on this Send (Hermes' own Discard).
-            // UX-121 P3-17 (Root): why, then what to do, at body size; the transcript's own restart line stays hidden meanwhile, so it is never said twice.
-            if (chat.lostChoice) Column(Modifier.fillMaxWidth().padding(start = 14.dp).testTag("lost-reply-choice")) {
-                Text(uiText(LOST_REPLY_STATUS), Modifier.padding(top = 6.dp), style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
-                Row(verticalAlignment = Alignment.CenterVertically) {
-                    Text(uiText("Your waiting message hasn't been sent."), Modifier.weight(1f), style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
-                    TextButton(onClick = { vm.sendAfterLostReply() }, modifier = Modifier.heightIn(min = 48.dp).testTag("lost-reply-send")) { Text(uiText("Send it")) }
-                }
-            }
-            val queueBox = queueBoxItems(chat.queued)
-            if (queueBox.isNotEmpty()) QueueBox(vm, queueBox, replying = chat.streamId.isNotBlank())
-            val voiceAction = composerUsesVoice(draft.text, files.size, preparing.size)
-            val streaming = chat.streamId.isNotBlank()
-            val sending = chat.sendInFlight
-            val heldBySend = sending && !opening && vm.heldBySend()
-            // D7: Send is off while a tap would be refused (no conversation yet, the chat still loading), and the line says why; with no
-            // connection Send still works and the message waits as "Not sent" (P2-2).
-            val sendRefusal = if (opening) null else vm.sendRefusal()
-            val sendReady = !opening && sendRefusal == null
-            if (sendRefusal != null && (draft.text.isNotBlank() || files.isNotEmpty())) Text(uiText(sendRefusal), Modifier.fillMaxWidth().padding(horizontal = 12.dp).testTag("composer-send-refusal"),
-                style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
-            // Relay-style composer surface: one pill with a hairline border.
-            Surface(Modifier.fillMaxWidth(), shape = RoundedCornerShape(24.dp), color = MaterialTheme.colorScheme.surfaceContainerHigh, border = BorderStroke(if (inputFocused) 2.dp else 1.dp, if (inputFocused) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.outlineVariant)) {
-                Column(Modifier.padding(horizontal = 6.dp, vertical = 3.dp)) {
-                    if (files.isNotEmpty() || preparing.isNotEmpty()) Row(Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()).testTag("composer-attachments"), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                        files.forEachIndexed { index, file -> PendingAttachmentChip(file, onClick = { onDetails(true) }, onRemove = { vm.removeAttachment(index) }) }
-                        preparing.forEach { file -> InputChip(selected = false, onClick = { onDetails(true) }, label = { Text(attachmentPreparationLabel(file.string("name"), file.string("status"), uiText(file.string("error")), uiText("Upload failed. Remove and attach again."), uiText("Preparing…")), maxLines = 2) }, leadingIcon = { if (file.string("status") != "error") CircularProgressIndicator(Modifier.size(18.dp), strokeWidth = 2.dp) else Icon(Icons.Rounded.ErrorOutline, uiText("Upload failed")) }, trailingIcon = { IconButton(onClick = { vm.dismissAttachmentPreparation(file.string("id")) }, Modifier.size(48.dp)) { Icon(Icons.Rounded.Close, uiText("Remove") + " " + file.string("name")) } }, modifier = Modifier.heightIn(min = 48.dp).widthIn(max = 280.dp)) }
-                    }
-                    // A visible state pill, so Queue vs. Guide does not depend on the trailing icon alone.
-                    if (streaming && !voiceAction) Text(uiText(busyComposerCaption(slash = draft.text.startsWith("/"), hasFiles = files.isNotEmpty(), busyAction = busyAction, explicitQueue = explicitQueue != null)), Modifier.padding(horizontal = 8.dp, vertical = 2.dp).clip(RoundedCornerShape(999.dp)).background(MaterialTheme.colorScheme.secondaryContainer).padding(horizontal = 8.dp, vertical = 3.dp).testTag("composer-queue-caption"), style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSecondaryContainer)
-                    // In flight the transcript shows the message; the draft stays held (not shown twice) until Hermes accepts it.
-                    // Edits are ignored rather than the field made read-only: read-only ends the input session and drops the keyboard.
-                    val imagePasteReceiver = ReceiveContentListener { content ->
-                        val request = composerAttachmentRequest()
-                        if (request == null || !content.hasMediaType(MediaType.Image)) content else {
-                            val images = mutableListOf<Uri>()
-                            val remaining = content.consume { item ->
-                                val uri = item.uri
-                                val mime = uri?.let { runCatching { context.contentResolver.getType(it).orEmpty() }.getOrDefault("") }.orEmpty()
-                                if (uri != null && imageMimeType(mime)) { images += uri; true } else false
-                            }
-                            if (images.isEmpty()) remaining ?: content else {
-                                clipboardLease = content
-                                vm.viewModelScope.launch {
-                                    try { uploadUris(images, request) }
-                                    finally { if (clipboardLease === content) clipboardLease = null }
+                // The panels use their measured height and scroll if they would crowd out the draft.
+                val panelsRoom = (availableHeight - minOf(draftRoom, availableHeight * .75f) - 8.dp).coerceAtLeast(0.dp)
+                Column(Modifier.fillMaxWidth().heightIn(max = panelsRoom).verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    if (showCommands) {
+                        val commandHeight = (availableHeight - 160.dp).coerceIn(48.dp, 224.dp)
+                        val catalog = data["slash:catalog"]
+                        val commands = mobileSlashCommands(catalog?.rows("commands").orEmpty()).filter { slashMatches(it.string("name"), it.string("description"), draft.text) }.sortedBy { if (it.string("name").removePrefix("/").startsWith(draft.text.removePrefix("/"), true)) 0 else 1 }.take(20)
+                        LazyColumn(Modifier.fillMaxWidth().heightIn(max = commandHeight).clip(RoundedCornerShape(14.dp)).background(MaterialTheme.colorScheme.surfaceContainerHigh).border(1.dp, MaterialTheme.colorScheme.outlineVariant, RoundedCornerShape(14.dp)).testTag("slash-suggestions")) {
+                            // Compact: the bold command and its description on one line.
+                            items(commands) { command ->
+                                val name = "/${command.string("name").removePrefix("/")}"
+                                Row(Modifier.fillMaxWidth().heightIn(min = 48.dp).clickable(enabled = editable && !readOnly) { val text = "$name "; changeDraft(TextFieldValue(text, androidx.compose.ui.text.TextRange(text.length))) }.padding(horizontal = 14.dp), verticalAlignment = Alignment.CenterVertically) {
+                                    Text(name, style = MaterialTheme.typography.bodyMedium.copy(fontWeight = FontWeight.Bold).contentDirection(), maxLines = 1)
+                                    Text(command.string("description").let { if (isBuiltInCommand(command.string("name"))) uiText(it) else it }, Modifier.weight(1f).padding(start = 10.dp), style = MaterialTheme.typography.bodySmall.contentDirection(), color = MaterialTheme.colorScheme.onSurfaceVariant, maxLines = 1, overflow = androidx.compose.ui.text.style.TextOverflow.Ellipsis)
                                 }
-                                remaining
+                            }
+                            if (commands.isEmpty()) item { Text(uiText(if (catalog == null) "Loading commands…" else if (draft.text.contains(' ')) "Check the command, then run it" else "No matching commands"), Modifier.padding(14.dp), style = MaterialTheme.typography.bodySmall) }
+                            if (recordError(catalog).isNotBlank()) item { TextButton(onClick = { vm.loadSlashCatalog(force = true) }) { Text(uiText("Retry commands")) } }
+                        }
+                    }
+                    // Hermes waits for the owner's Send after it restarts during a reply.
+                    if (chat.lostChoice) Column(Modifier.fillMaxWidth().padding(start = 14.dp).testTag("lost-reply-choice")) {
+                        Text(uiText(LOST_REPLY_STATUS), Modifier.padding(top = 6.dp), style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            Text(uiText("Your waiting message hasn't been sent."), Modifier.weight(1f), style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                            TextButton(onClick = { vm.sendAfterLostReply() }, modifier = Modifier.heightIn(min = 48.dp).testTag("lost-reply-send")) { Text(uiText("Send it")) }
+                        }
+                    }
+                    AnimatedVisibility(boxShown,
+                        enter = if (motion) expandVertically(tween(260, easing = FastOutSlowInEasing), expandFrom = Alignment.Bottom) + fadeIn(tween(200)) else EnterTransition.None,
+                        exit = if (motion) shrinkVertically(tween(220, easing = FastOutSlowInEasing), shrinkTowards = Alignment.Bottom) + fadeOut(tween(160)) else ExitTransition.None,
+                        label = "queue-box") { QueueStack(vm, boxRows[0].first, replying = streaming, question = chat.question, departing = boxRows[0].second, head = queueHead(chat.queued)?.id, looking = turnLook?.second, onRemove = removeQueued, holdShownAbove = chat.lostChoice, justLeft = leaving.toSet(), wide = wideTray) }
+                    offered?.let { removal -> QueueUndo(onUndo = { vm.restoreQueued(removal.item.id) }) }
+                }
+            }
+            // Relay-style composer surface: one pill with a hairline border.
+            Surface(Modifier.fillMaxWidth(), shape = RoundedCornerShape(24.dp), color = MaterialTheme.colorScheme.surfaceContainerHigh, border = BorderStroke(if (inputFocused) 2.dp else 1.dp, if (inputFocused) (if (streaming && !voiceAction && intent == BusyIntent.Queue) LanternTones[1] else MaterialTheme.colorScheme.primary) else MaterialTheme.colorScheme.outlineVariant)) {
+                Column(Modifier.padding(horizontal = 6.dp, vertical = pillPadding)) {
+                    if (visibleRefusal != null) Text(uiText(visibleRefusal), Modifier.fillMaxWidth().padding(horizontal = 12.dp).testTag("composer-send-refusal"),
+                        style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                    // Column measures the action row before the attachments, caption and editor.
+                    Column(Modifier.weight(1f, fill = false)) {
+                        if (files.isNotEmpty() || preparing.isNotEmpty()) Row(Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()).testTag("composer-attachments"), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            files.forEachIndexed { index, file -> PendingAttachmentChip(file, vm.authenticatedScope(), onClick = { onDetails(true) }, onRemove = { vm.removeAttachment(index) }) }
+                            preparing.forEach { file -> InputChip(selected = false, onClick = { onDetails(true) }, label = { Text(attachmentPreparationLabel(file.string("name"), file.string("status"), uiText(file.string("error")), uiText("Upload failed. Remove and attach again."), uiText("Preparing…")), maxLines = 2) }, leadingIcon = { if (file.string("status") != "error") CircularProgressIndicator(Modifier.size(18.dp), strokeWidth = 2.dp) else Icon(Icons.Rounded.ErrorOutline, uiText("Upload failed")) }, trailingIcon = { IconButton(onClick = { vm.dismissAttachmentPreparation(file.string("id")) }, Modifier.size(48.dp)) { Icon(Icons.Rounded.Close, uiText("Remove") + " " + file.string("name")) } }, modifier = Modifier.heightIn(min = 48.dp).widthIn(max = 280.dp)) }
+                        }
+                        // queue-design: what Send will do, and one tap flips Steer and Queue (the Settings choice).
+                        AnimatedVisibility((streaming || inFlight) && !voiceAction && !heldBySend, enter = if (motion) expandVertically(tween(220, easing = FastOutSlowInEasing), expandFrom = Alignment.Bottom) + expandHorizontally(tween(220, easing = FastOutSlowInEasing), expandFrom = Alignment.Start) else EnterTransition.None,
+                            exit = if (motion) shrinkVertically(tween(160), shrinkTowards = Alignment.Bottom) + shrinkHorizontally(tween(160), shrinkTowards = Alignment.Start) else ExitTransition.None, label = "intent-chip") { BusyIntentChip(intent, busyIntentFlips(showCommands, files.isNotEmpty(), explicitQueue != null, chat.question || inFlight), { vm.setBusySendAction(it) }, Modifier.padding(horizontal = 8.dp, vertical = 2.dp)) }
+                        // In flight the transcript shows the message; the draft stays held (not shown twice) until Hermes accepts it.
+                        // Edits are ignored rather than the field made read-only: read-only ends the input session and drops the keyboard.
+                        val imagePasteReceiver = ReceiveContentListener { content ->
+                            val request = composerAttachmentRequest()
+                            if (request == null || !content.hasMediaType(MediaType.Image)) content else {
+                                val images = mutableListOf<Uri>()
+                                val remaining = content.consume { item ->
+                                    val uri = item.uri
+                                    val mime = uri?.let { runCatching { context.contentResolver.getType(it).orEmpty() }.getOrDefault("") }.orEmpty()
+                                    if (uri != null && imageMimeType(mime)) { images += uri; true } else false
+                                }
+                                if (images.isEmpty()) remaining ?: content else {
+                                    clipboardLease = content
+                                    vm.viewModelScope.launch {
+                                        try { uploadUris(images, request) }
+                                        finally { if (clipboardLease === content) clipboardLease = null }
+                                    }
+                                    remaining
+                                }
+                            }
+                        }
+                        Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                            // Telegram's bot-menu button: while the composer is empty it starts the command list.
+                            if (draft.text.isEmpty() && !sending && files.isEmpty() && preparing.isEmpty()) {
+                                val commandsLabel = uiText("Commands")
+                                IconButton(onClick = { changeDraft(TextFieldValue("/", TextRange(1))); runCatching { inputFocus.requestFocus() } }, enabled = editable && !callActive && !readOnly, modifier = Modifier.size(48.dp).testTag("composer-commands").semantics { contentDescription = commandsLabel }) {
+                                    Text("/", Modifier.clearAndSetSemantics {}, style = MaterialTheme.typography.titleLarge.copy(fontWeight = FontWeight.Bold), color = MaterialTheme.colorScheme.primary)
+                                }
+                            }
+                            val handOff = LocalHandOff.current
+                            Box(Modifier.weight(1f).contentReceiver(imagePasteReceiver).onGloballyPositioned { handOff?.field = it.boundsInRoot() }) {
+                                OutlinedTextField(if (heldBySend) TextFieldValue("") else draft, changeDraft, placeholder = { Text(if (callActive) uiText("Finish your call to continue typing") else if (readOnly) uiText("Branch this chat to reply") else if (streaming) uiText(busyComposerPlaceholder(files.isNotEmpty(), if (chat.question) "queue" else busyAction)) else assistantText("Message Beacon")) }, modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp, max = 160.dp).testTag("message-input").focusRequester(inputFocus).onFocusChanged { inputFocused = it.isFocused }.onPreviewKeyEvent { event ->
+                                    val key = event.nativeKeyEvent
+                                    val pastedImage = key.action == android.view.KeyEvent.ACTION_DOWN && key.repeatCount == 0 && key.keyCode == android.view.KeyEvent.KEYCODE_V && key.isCtrlPressed && pasteClipboardImage()
+                                    if (pastedImage) true else {
+                                        val sendKey = settings.string("send_key", "enter")
+                                        val matched = when (sendKey) { "ctrl_enter", "ctrl+enter" -> key.isCtrlPressed && !key.isShiftPressed; "shift+enter" -> key.isShiftPressed && !key.isCtrlPressed; else -> !key.isShiftPressed && !key.isCtrlPressed && !key.isAltPressed }
+                                        if (key.action == android.view.KeyEvent.ACTION_DOWN && key.keyCode == android.view.KeyEvent.KEYCODE_ENTER && matched && !callActive && !readOnly && !retainedPage) { if (editable) submit(); true } else false
+                                    }
+                                }, minLines = 1, maxLines = 6, enabled = editable && !callActive && !readOnly, shape = RoundedCornerShape(18.dp), colors = OutlinedTextFieldDefaults.colors(unfocusedBorderColor = Color.Transparent, focusedBorderColor = Color.Transparent))
                             }
                         }
                     }
-                    Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
-                    // Telegram's bot-menu button: while the composer is empty it starts the command list.
-                    if (draft.text.isEmpty() && !sending && files.isEmpty() && preparing.isEmpty()) {
-                        val commandsLabel = uiText("Commands")
-                        IconButton(onClick = { changeDraft(TextFieldValue("/", TextRange(1))); runCatching { inputFocus.requestFocus() } }, enabled = editable && !callActive && !readOnly, modifier = Modifier.size(48.dp).testTag("composer-commands").semantics { contentDescription = commandsLabel }) {
-                            Text("/", Modifier.clearAndSetSemantics {}, style = MaterialTheme.typography.titleLarge.copy(fontWeight = FontWeight.Bold), color = MaterialTheme.colorScheme.primary)
-                        }
-                    }
-                    Box(Modifier.weight(1f).contentReceiver(imagePasteReceiver)) {
-                        OutlinedTextField(if (heldBySend) TextFieldValue("") else draft, changeDraft, placeholder = { Text(if (heldBySend) uiText("Sending…") else if (callActive) uiText("Finish your call to continue typing") else if (readOnly) uiText("Branch this chat to reply") else if (streaming) uiText(busyComposerPlaceholder(files.isNotEmpty(), busyAction)) else assistantText("Message Beacon")) }, modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp, max = editorHeight).testTag("message-input").focusRequester(inputFocus).onFocusChanged { inputFocused = it.isFocused }.onPreviewKeyEvent { event ->
-                            val key = event.nativeKeyEvent
-                            val pastedImage = key.action == android.view.KeyEvent.ACTION_DOWN && key.repeatCount == 0 && key.keyCode == android.view.KeyEvent.KEYCODE_V && key.isCtrlPressed && pasteClipboardImage()
-                            if (pastedImage) true else {
-                                val sendKey = settings.string("send_key", "enter")
-                                val matched = when (sendKey) { "ctrl_enter", "ctrl+enter" -> key.isCtrlPressed && !key.isShiftPressed; "shift+enter" -> key.isShiftPressed && !key.isCtrlPressed; else -> !key.isShiftPressed && !key.isCtrlPressed && !key.isAltPressed }
-                                if (key.action == android.view.KeyEvent.ACTION_DOWN && key.keyCode == android.view.KeyEvent.KEYCODE_ENTER && matched && !callActive && !readOnly && !retainedPage) { if (editable && chat.uncertain.isBlank()) submit(); true } else false
-                            }
-                        }, minLines = 1, maxLines = 6, enabled = editable && !callActive && !readOnly, shape = RoundedCornerShape(18.dp), colors = OutlinedTextFieldDefaults.colors(unfocusedBorderColor = Color.Transparent, focusedBorderColor = Color.Transparent))
-                    }
-                    }
-                    Row(Modifier.fillMaxWidth().heightIn(min = 48.dp), verticalAlignment = Alignment.CenterVertically) {
+                    Row(Modifier.fillMaxWidth().heightIn(min = actionMinHeight), verticalAlignment = Alignment.CenterVertically) {
                         Box {
                             IconButton(onClick = {
                                 if (canonical) attachMenu = true
@@ -2071,10 +2416,11 @@ internal fun composerContextUsage(figures: SessionUsageFigures, hasReplies: Bool
                                 else composerScope.launch { vm.initialChatOpening()?.join(); if (vm.authenticatedScope() != null) attachMenu = true }
                             }, enabled = composerAttachEnabled(canonical, editable, callActive, readOnly, retainedPage), modifier = Modifier.testTag("composer-attach")) { Icon(Icons.Rounded.Add, uiText("Attach a file")) }
                             DropdownMenu(attachMenu, { attachMenu = false }, modifier = Modifier.testTag("attach-menu")) {
-                                DropdownMenuItem({ Text(uiText("Photos")) }, { attachMenu = false; vm.client?.let { attachmentRequest = it to vm.authenticatedScope(); photoPicker.launch(PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly)) } }, leadingIcon = { Icon(Icons.Rounded.PhotoLibrary, null) }, modifier = Modifier.testTag("attach-photos"))
-                                DropdownMenuItem({ Text(uiText("Files")) }, { attachMenu = false; vm.client?.let { attachmentRequest = it to vm.authenticatedScope(); filePicker.launch(arrayOf("*/*")) } }, leadingIcon = { Icon(Icons.Rounded.AttachFile, null) }, modifier = Modifier.testTag("attach-files"))
-                                DropdownMenuItem({ Text(uiText("Camera")) }, { attachMenu = false; vm.client?.let { attachmentRequest = it to vm.authenticatedScope()
-                                    if (androidx.core.content.ContextCompat.checkSelfPermission(context, android.Manifest.permission.CAMERA) == android.content.pm.PackageManager.PERMISSION_GRANTED) takePhoto() else cameraPermission.launch(android.Manifest.permission.CAMERA) } },
+                                DropdownMenuItem({ Text(uiText("Photos")) }, { attachMenu = false; attachmentRequest = vm.attachmentPickerRequest(); photoPicker.launch(PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly)) }, leadingIcon = { Icon(Icons.Rounded.PhotoLibrary, null) }, modifier = Modifier.testTag("attach-photos"))
+                                DropdownMenuItem({ Text(uiText("Files")) }, { attachMenu = false; attachmentRequest = vm.attachmentPickerRequest(); filePicker.launch(arrayOf("*/*")) }, leadingIcon = { Icon(Icons.Rounded.AttachFile, null) }, modifier = Modifier.testTag("attach-files"))
+                                DropdownMenuItem({ Text(uiText("Camera")) }, { attachMenu = false; photoRequest = vm.attachmentPickerRequest()
+                                    if (androidx.core.content.ContextCompat.checkSelfPermission(context, android.Manifest.permission.CAMERA) == android.content.pm.PackageManager.PERMISSION_GRANTED) takePhoto() else cameraPermission.launch(android.Manifest.permission.CAMERA) },
+                                    enabled = photo == null,
                                     leadingIcon = { Icon(Icons.Rounded.PhotoCamera, null) }, modifier = Modifier.testTag("attach-camera"))
                             }
                         }
@@ -2088,6 +2434,8 @@ internal fun composerContextUsage(figures: SessionUsageFigures, hasReplies: Bool
                             val effortLabel = chatReasoningLabel(sessionEffort, effort, profileEffort)
                             val modelOptionsDescription = uiText("Choose model and reasoning options")
                             val reasoningLabel = uiText("Reasoning effort")
+                            // Owner, 30 Nov: the model's name is one line, without its route or note; the chip's spoken label keeps the whole name.
+                            val effortText = if (effortLabel.isBlank()) "" else uiText(reasoningLevelLabel(effortLabel))
                             val chipEnabled = canonical && !callActive && !readOnly
                             // When Hermes cannot give this chat's defaults and none were kept, the picker says so itself; no banner interrupts the chat or a call.
                             val pickerNote = if (defaults == null && followsProfile && !opening && modelLabel.isBlank() && effortLabel.isBlank()) data["profile-defaults"]?.takeIf { it.string("profile") == ui.profile && it.string("scope_key") == vm.client?.scope?.key && it.string("session_id") == chat.sessionId }.let { recordError(it) } else ""
@@ -2095,18 +2443,20 @@ internal fun composerContextUsage(figures: SessionUsageFigures, hasReplies: Bool
                             Row(Modifier.heightIn(min = 48.dp).clip(RoundedCornerShape(16.dp))
                                 .combinedClickable(enabled = chipEnabled, role = androidx.compose.ui.semantics.Role.Button, onLongClickLabel = reasoningLabel, onLongClick = { vm.openCatalog("Reasoning") }) { vm.openCatalog("Model & provider") }
                                 .semantics(mergeDescendants = true) {
-                                    if (modelLabel.isBlank() && effortLabel.isBlank()) contentDescription = modelOptionsDescription
+                                    contentDescription = if (modelLabel.isBlank() && effortLabel.isBlank()) modelOptionsDescription else listOf(modelLabel, effortText).filter(String::isNotBlank).joinToString(", ")
                                     customActions = listOf(CustomAccessibilityAction(reasoningLabel) { if (chipEnabled) vm.openCatalog("Reasoning"); chipEnabled })
                                 }
                                 .alpha(if (chipEnabled || modelLabel.isNotBlank() || effortLabel.isNotBlank()) 1f else .38f)
                                 .padding(horizontal = if (compactModel) 2.dp else 8.dp).testTag("composer-model-effort"), verticalAlignment = Alignment.CenterVertically) {
+                                // The name never wraps, so the chip is at most the name's line and the effort's, inside the row's own 48 dp: the composer never grows.
+                                // (Beside the name, the effort would leave a phone's chip about 25 dp for the name.)
                                 Column(Modifier.weight(1f, fill = false), horizontalAlignment = Alignment.Start) {
-                                    if (modelLabel.isNotBlank()) Text(modelLabel, maxLines = 1, overflow = androidx.compose.ui.text.style.TextOverflow.Ellipsis, style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.primary)
+                                    if (modelLabel.isNotBlank()) Text(chipModelName(modelLabel), maxLines = 1, overflow = androidx.compose.ui.text.style.TextOverflow.Ellipsis, style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.primary)
                                     if (pickerNote.isNotBlank()) Text(uiText(pickerNote), Modifier.testTag("composer-model-note"), maxLines = 2, overflow = androidx.compose.ui.text.style.TextOverflow.Ellipsis, style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
                                     // The effort as a small gauge and its level, so "low" reads as reasoning, not as a bare word.
                                     if (effortLabel.isNotBlank()) Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(3.dp)) {
                                         Icon(Icons.Rounded.Speed, null, Modifier.size(12.dp), tint = MaterialTheme.colorScheme.onSurfaceVariant)
-                                        Text(uiText(reasoningLevelLabel(effortLabel)), maxLines = 1, overflow = androidx.compose.ui.text.style.TextOverflow.Ellipsis, style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                                        Text(effortText, maxLines = 1, overflow = androidx.compose.ui.text.style.TextOverflow.Ellipsis, style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
                                     }
                                 }
                                 if (!compactModel) Icon(Icons.Rounded.ExpandMore, null, Modifier.size(16.dp), tint = MaterialTheme.colorScheme.primary)
@@ -2118,17 +2468,34 @@ internal fun composerContextUsage(figures: SessionUsageFigures, hasReplies: Bool
                             if (intent.resolveActivity(context.packageManager) != null) vm.client?.let { dictationRequest = it to vm.authenticatedScope(); dictation.launch(intent) }
                             else vm.notice("Turn on voice typing in Android to dictate.")
                         }, enabled = !opening && !callActive && !readOnly, modifier = Modifier.testTag("composer-dictate")) { Icon(Icons.Rounded.Mic, uiText("Dictate message")) }
-                        if (voiceAction && streaming) {
+                        // queue-design: Stop, Call and Send share the slot; changing between them crossfades (scale + blur), never a hard swap.
+                        val trailing = if (voiceAction && streaming) 0 else if (voiceAction) 1 else 2
+                        AnimatedContent(trailing, transitionSpec = { glyphSwap(motion) }, contentAlignment = Alignment.Center, label = "composer-trailing") { slotShown -> Box(Modifier.glyphBlur(this, motion), contentAlignment = Alignment.Center) { when (slotShown) {
+                        0 -> {
                             // The trailing slot morphs to Stop, so the bar never widens during a turn.
                             OutlinedIconButton(onClick = { vm.cancel() }, shape = CircleShape, border = BorderStroke(1.dp, MaterialTheme.colorScheme.error), modifier = Modifier.minimumInteractiveComponentSize().size(composerActionSize).testTag("message-stop")) { Icon(Icons.Rounded.Stop, uiText("Stop"), Modifier.size(composerActionIconSize), tint = MaterialTheme.colorScheme.error) }
-                        } else if (voiceAction) {
-                            val callEnabled = callAvailable && canonical && !callActive && !readOnly && chat.streamId.isBlank() && voiceCallsOffered(ui.bootstrap)
+                        }
+                        1 -> {
+                            // steer-129 part 4 (UX review P1-2): the held send's composer shows this button, but a call never starts while that send is on its way.
+                            val callEnabled = callAvailable && canonical && !callActive && !readOnly && chat.streamId.isBlank() && !heldBySend && voiceCallsOffered(ui.bootstrap)
                             // While the Call button shows, this conversation's call is kept ready: a tap connects at once.
                             val callPress = dev.hermes.android.voice.rememberCallEntryPrewarm(vm.client, chat.sessionId, callEnabled)
                             FilledIconButton(onClick = onCall, shape = CircleShape, modifier = Modifier.minimumInteractiveComponentSize().size(composerActionSize).testTag("chat-call-beacon"), enabled = callEnabled, interactionSource = callPress) { Icon(Icons.Rounded.GraphicEq, assistantText("Call Beacon in this chat"), Modifier.size(composerActionIconSize)) }
-                        } else {
-                            FilledIconButton(onClick = submit, shape = CircleShape, modifier = Modifier.minimumInteractiveComponentSize().size(composerActionSize).testTag("message-send"), enabled = composerSendEnabled(editable, preparing.isNotEmpty(), chat.uncertain.isNotBlank(), callActive, readOnly, retainedPage) && sendReady) { Icon(Icons.Rounded.ArrowUpward, uiText(if (explicitQueue != null) "Queue" else if (commandName != null) "Run command" else if (chat.streamId.isNotBlank() && (busyAction == "queue" || files.isNotEmpty()) || chat.streamId.isBlank() && chat.queued.any { it.kind == "queue" && it.state !in setOf("sent", "settled") }) "Queue" else if (chat.streamId.isNotBlank()) "Steer" else "Send"), Modifier.size(composerActionIconSize)) }
                         }
+                        else -> {
+                            val sendLabel = if (explicitQueue != null) "Queue" else if (commandName != null) "Run command" else if (inFlight || chat.streamId.isNotBlank() && (busyAction == "queue" || files.isNotEmpty() || chat.question) || chat.streamId.isBlank() && chat.queued.any { it.kind == "queue" && it.state !in setOf("sent", "settled") }) "Queue" else if (chat.streamId.isNotBlank()) "Steer" else "Send"
+                            // queue-design: the glyph and tone say what the tap does (Steer gold, Queue slate blue), and morph when that changes.
+                            val sendIntent = when (sendLabel) { "Steer" -> BusyIntent.Steer; "Queue" -> BusyIntent.Queue; else -> null }
+                            val sendTone by animateColorAsState(if (sendIntent == BusyIntent.Queue) LanternTones[1] else MaterialTheme.colorScheme.primary, if (motion) tween(220) else snap(), label = "send-tone")
+                            FilledIconButton(onClick = submit, shape = CircleShape, modifier = Modifier.minimumInteractiveComponentSize().size(composerActionSize).testTag("message-send"), enabled = composerSendEnabled(editable, preparing.isNotEmpty(), chat.uncertain.isNotBlank(), callActive, readOnly, retainedPage) && sendReady,
+                                colors = IconButtonDefaults.filledIconButtonColors(containerColor = sendTone, contentColor = if (sendIntent == BusyIntent.Queue) Color.White else MaterialTheme.colorScheme.onPrimary)) {
+                                val label = uiText(sendLabel)
+                                AnimatedContent(sendIntent, transitionSpec = { glyphSwap(motion) }, label = "send-glyph") { shown ->
+                                    Icon(busyIntentIcon(shown), label, Modifier.size(composerActionIconSize).glyphBlur(this, motion))
+                                }
+                            }
+                        }
+                        } } }
                     }
                 }
             }
@@ -2139,12 +2506,6 @@ internal fun composerContextUsage(figures: SessionUsageFigures, hasReplies: Bool
             Text(uiText("Message details"), style = MaterialTheme.typography.titleLarge)
             if (readOnly) Text(uiText("This chat is read-only. Branch it to continue."))
             if (chat.status.isNotBlank()) Text(turnLineText(chat.status), color = MaterialTheme.colorScheme.onSurfaceVariant)
-            if (chat.uncertain.isNotBlank()) {
-                Text(uiText("Not sure this message arrived. Check the chat, then resend or dismiss."))
-                TextButton(onClick = { vm.reconcileSend() }) { Text(uiText("Check if it arrived")) }
-                TextButton(onClick = { vm.openForm(ActionForm("Dismiss this warning", "", emptyList(), actionLabel = "Dismiss", onResult = { vm.reviewPendingSend() })); onDetails(false) }) { Text(uiText("Dismiss")) }
-                TextButton(onClick = { vm.openForm(resendForm(vm)); onDetails(false) }) { Text(uiText("Resend")) }
-            }
 
             preparing.forEach { file -> Text(attachmentPreparationLabel(file.string("name"), file.string("status"), uiText(file.string("error")), uiText("Upload failed. Remove and attach again."), uiText("Preparing…"))) }
             if (files.isEmpty() && preparing.isEmpty()) Text(uiText("No attachments"), color = MaterialTheme.colorScheme.onSurfaceVariant)
@@ -2153,6 +2514,12 @@ internal fun composerContextUsage(figures: SessionUsageFigures, hasReplies: Bool
     }
 }
 
+/**
+ * qafix-a row 5 (Root, 1 Dec): a chat this phone created that has had no turn holds zero stored totals, so opening it reads none (one read when a new chat opens).
+ * Any other chat, or this one once it has a turn, reads its stored totals as before (ff1d3ed3).
+ */
+internal fun contextRingReadsStoredTotals(createdHere: Boolean, messages: List<Message>): Boolean = !createdHere || messages.isNotEmpty()
+
 /** The chat's context window as a tiny ring and its share, immediately leading the approval shield; the whole 48 dp target opens the Usage page. */
 @Composable private fun ComposerContextIndicator(vm: BeaconViewModel, chat: ComposerChat, profile: String, connected: Boolean) {
     val data by vm.data.collectAsStateWithLifecycle()
@@ -2160,14 +2527,16 @@ internal fun composerContextUsage(figures: SessionUsageFigures, hasReplies: Bool
     val key = "native-usage:$profile:$session"
     // Hermes' own cached record: read once the chat is on screen and again when its reply settles, never per frame or per token.
     LaunchedEffect(key, connected) {
-        if (session.isNotBlank() && connected) vm.load(key, "/api/session/usage", mapOf("session_id" to session), quiet = true)
+        if (session.isNotBlank() && connected && vm.ringReadsStoredTotals(session)) vm.load(key, "/api/session/usage", mapOf("session_id" to session), quiet = true)
     }
-    var streaming by remember(key) { mutableStateOf(false) }
+    var streaming by remember(key) { mutableStateOf("") }
     LaunchedEffect(key, chat.streamId, connected) {
-        if (chat.streamId.isNotBlank()) streaming = true
-        else if (streaming) {
-            streaming = false
-            if (session.isNotBlank() && connected) vm.load(key, "/api/session/usage", mapOf("session_id" to session), quiet = true)
+        if (chat.streamId.isNotBlank()) streaming = chat.streamId
+        else if (streaming.isNotBlank()) {
+            // A Hermes without session authority counts only the runtime that ran the turn: the read names it, so it never resumes the chat (A2).
+            val runtime = streaming
+            streaming = ""
+            if (session.isNotBlank() && connected) vm.load(key, "/api/session/usage", mapOf("session_id" to session, dev.hermes.android.data.USAGE_RUNTIME_KEY to runtime), quiet = true)
         }
     }
     if (session.isBlank()) return
@@ -2177,8 +2546,13 @@ internal fun composerContextUsage(figures: SessionUsageFigures, hasReplies: Bool
     val percent = formatContextPercent(share.percent, locale)
     val description = uiText("Context {0} used, {1} of {2} tokens")
         .replace("{0}", percent).replace("{1}", formatTokenCount(share.used, locale)).replace("{2}", formatTokenCount(share.window, locale))
-    // At the largest text sizes the numeral would crowd the shield: the ring stays, and TalkBack still says the figures.
-    val showPercent = LocalDensity.current.fontScale <= 1.2f
+    // At any text size the share shows beside the ring when its line is whole; a composer too narrow for it keeps the ring alone (its label still says the share).
+    var fits by remember(percent, LocalDensity.current.fontScale) { mutableStateOf(true) }
+    val showPercent = share.percent >= 10 && fits
+    // Each chat's ring opens at its own figure; a new figure in the same chat moves the arc in place (at once with motion off).
+    val sweep = remember(session) { Animatable(share.percent / 100f) }
+    val motion = rememberNativeMotionEnabled()
+    LaunchedEffect(sweep, share.percent, motion) { if (motion) sweep.animateTo(share.percent / 100f, tween(300)) else sweep.snapTo(share.percent / 100f) }
     Row(Modifier.heightIn(min = 48.dp).widthIn(min = 48.dp).clip(RoundedCornerShape(12.dp))
         .clickable(role = Role.Button) { vm.more("Session usage") }
         .semantics(mergeDescendants = true) { contentDescription = description }
@@ -2191,10 +2565,11 @@ internal fun composerContextUsage(figures: SessionUsageFigures, hasReplies: Bool
             val inset = stroke / 2
             val side = size.minDimension - stroke
             drawArc(trackColor, -90f, 360f, false, topLeft = Offset(inset, inset), size = Size(side, side), style = Stroke(stroke))
-            if (share.percent > 0) drawArc(usedColor, -90f, 360f * share.percent / 100f, false, topLeft = Offset(inset, inset), size = Size(side, side),
+            if (sweep.value > 0f) drawArc(usedColor, -90f, 360f * sweep.value, false, topLeft = Offset(inset, inset), size = Size(side, side),
                 style = Stroke(stroke, cap = StrokeCap.Round))
         }
-        if (showPercent) Text(percent, Modifier.clearAndSetSemantics { this[SemanticsProperties.TestTag] = "composer-context-percent" }, style = nativeMetadataStyle(), color = MaterialTheme.colorScheme.onSurfaceVariant, maxLines = 1)
+        if (showPercent) Text(percent, Modifier.clearAndSetSemantics { this[SemanticsProperties.TestTag] = "composer-context-percent" }, style = nativeMetadataStyle(), color = MaterialTheme.colorScheme.onSurfaceVariant, maxLines = 1,
+            onTextLayout = { fits = it.getLineEnd(0, visibleEnd = true) == percent.length })
     }
 }
 
@@ -2203,30 +2578,18 @@ internal fun composerContextUsage(figures: SessionUsageFigures, hasReplies: Bool
 private const val LIVE_REPLY_ID = "live-reply"
 private const val SENDING_MESSAGE_ID = "sending-message"
 
-/**
- * Long-press opens the message's menu (Relay MessageBubble); TalkBack gets each action by name. Unlike clickable, this does not
- * merge the message's semantics, so checklists, links and code controls inside it stay separately reachable and tappable.
- */
-@Composable private fun Modifier.messageGestures(onLongPress: () -> Unit, actions: List<CustomAccessibilityAction>, onTap: (() -> Unit)? = null): Modifier {
-    val press by rememberUpdatedState(onLongPress)
-    val tap by rememberUpdatedState(onTap)
-    val menu = uiText("Message actions")
-    return pointerInput(Unit) { detectTapGestures(onLongPress = { press() }, onTap = if (onTap == null) null else ({ tap?.invoke() })) }
-        .semantics { onLongClick(menu) { press(); true }; if (onTap != null) onClick(menu) { tap?.invoke(); true }; customActions = actions }
-}
-
-/** A bubble: the owner's on the right in the accent tint, the assistant's on the left on a surface. */
+/** A bubble: the owner's on the right in the accent itself (gold), the assistant's on the left on the ladder's card step; no outlines. */
 @Composable private fun ChatBubble(own: Boolean, group: BubbleGroup, bubbleMax: Dp, modifier: Modifier = Modifier, findHit: FindHit = FindHit.None, content: @Composable ColumnScope.() -> Unit) {
-    Surface(
+    val scheme = MaterialTheme.colorScheme
+    @Composable fun bubble(fill: Color, ink: Color) = Surface(
         modifier.widthIn(max = bubbleMax),
         shape = bubbleShape(own, group.joinedTop, group.tail),
-        color = if (own) MaterialTheme.colorScheme.primaryContainer else MaterialTheme.colorScheme.surfaceContainerLow,
-        border = findBorder(findHit) ?: if (own) null else assistantBubbleBorder(MaterialTheme.colorScheme.background.luminance() < .5f, MaterialTheme.colorScheme.outlineVariant),
+        color = fill, contentColor = ink,
+        border = findBorder(findHit),
     ) { Column(Modifier.padding(start = 12.dp, end = 12.dp, top = 7.dp, bottom = 5.dp), content = content) }
+    if (own) MaterialTheme(colorScheme = remember(scheme) { ownBubbleScheme(scheme) }) { bubble(scheme.primary, scheme.onPrimary) }
+    else bubble(scheme.surfaceContainer, scheme.onSurface)
 }
-
-/** The assistant bubble's edge: a full 1 dp outline in a dark theme, where its surface is almost the background; a hairline in a light one. */
-internal fun assistantBubbleBorder(dark: Boolean, outline: Color): BorderStroke = if (dark) BorderStroke(1.dp, outline) else BorderStroke(.5.dp, outline.copy(alpha = .6f))
 
 /** Where a row stands in an open find: not a match, a match, or the match the find bar is on. */
 internal enum class FindHit { None, Match, Current }
@@ -2273,6 +2636,15 @@ internal fun findRanges(text: String, query: String): List<IntRange> {
     else CompositionLocalProvider(androidx.compose.ui.platform.LocalTextToolbar provides OneMenuToolbar) { Markdown(text, vm, origin, snapshots, documentKey, interactive) }
 }
 
+@Composable private fun OwnMessageText(text: String, vm: BeaconViewModel, origin: Scope?, key: String, snapshots: Map<String, String> = emptyMap(), find: String = "", selectable: Boolean = false) {
+    if (LocalBeaconSettings.current.optBoolean("render_user_markdown", false)) {
+        CompositionLocalProvider(LocalFileTags provides FileTags.Typed, LocalMessageKey provides key) {
+            BubbleText(text, vm, origin, snapshots, key, find = find, selectable = selectable)
+        }
+    } else if (selectable) SelectableText(findHighlighted(text, find))
+    else Text(findHighlighted(text, find), style = MaterialTheme.typography.bodyLarge.contentDirection())
+}
+
 @Composable private fun SelectableText(text: androidx.compose.ui.text.AnnotatedString) {
     SelectionContainer { Text(text, style = MaterialTheme.typography.bodyLarge.contentDirection()) }
 }
@@ -2313,13 +2685,10 @@ internal fun findRanges(text: String, query: String): List<IntRange> {
     val time = messageTimeLabel(recordedAt, is24Hour = phoneIs24Hour())
     if (time == null && tick == null && !reserve && !steer) return
     Row(Modifier.align(Alignment.End).padding(top = 2.dp), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(3.dp)) {
-        if (steer) Row(Modifier.testTag("steer-marker:$messageId"), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(2.dp)) {
-            Icon(Icons.AutoMirrored.Rounded.CallSplit, null, Modifier.size(12.dp), tint = LocalContentColor.current.copy(alpha = .7f))
-            Text(uiText("Steer"), style = nativeMetadataStyle(), color = LocalContentColor.current.copy(alpha = .7f))
-        }
+        if (steer) SteerMark(messageId)
         if (time != null) Text(time, Modifier.testTag("message-time:$messageId"), style = nativeMetadataStyle(), color = LocalContentColor.current.copy(alpha = .7f))
         else if (reserve) Text(" ", style = nativeMetadataStyle())
-        if (tick != null) SendTickIcon(tick)
+        if (tick != null) SendTickIcon(tick, Modifier.tickPulse(tick))
     }
 }
 
@@ -2345,112 +2714,75 @@ internal fun findRanges(text: String, query: String): List<IntRange> {
     }
 }
 
-@Composable private fun localActionLabel(action: LocalAction): String = when (action) {
-    LocalAction.Check -> uiText("Check if it arrived")
-    LocalAction.Resend -> uiText("Resend")
-    LocalAction.RemoveCopy -> uiText("Remove this copy")
+/** Failed rows use this same menu wherever the queue lays them out. */
+@Composable
+internal fun FailedMessageActions(vm: BeaconViewModel, item: QueuedMessage, content: @Composable (Modifier) -> Unit) {
+    PhoneMessageActions(vm, item.id, item.text, item, content)
 }
 
-/** What a menu item of a held bubble does. A send with no copy among the held messages (and the pending send's own menu) acts on the pending send; a held copy acts on itself. */
-private fun performLocalAction(vm: BeaconViewModel, action: LocalAction, copyId: String, unconfirmed: Boolean) {
-    when (action) {
-        LocalAction.Check -> if (unconfirmed) vm.reconcileSend() else vm.checkQueuedReceipt(copyId)
-        LocalAction.Resend -> vm.openForm(if (unconfirmed) resendForm(vm) else resendLocalForm(vm, copyId))
-        LocalAction.RemoveCopy -> if (unconfirmed) vm.removePendingSend() else vm.removeUnresolvedLocalMessage(copyId)
+@Composable
+private fun PhoneMessageActions(
+    vm: BeaconViewModel,
+    id: String,
+    text: String,
+    item: QueuedMessage? = null,
+    content: @Composable (Modifier) -> Unit,
+) {
+    val context = LocalContext.current
+    val label = assistantText("Beacon message")
+    val words = text.ifBlank { item?.attachments.orEmpty().mapNotNull { it.string("name").takeIf(String::isNotBlank) }.joinToString("\n") }
+    val attachment = uiText("Attachment")
+    var selecting by remember(id) { mutableStateOf(false) }
+    val scope = vm.authenticatedScope()
+    fun stillFailed(): Boolean = scope != null && vm.authenticatedScope() == scope &&
+        vm.chat.value.queued.any { it.id == id && (it.notSent() || it.fileNotSent()) }
+
+    val copy = uiText("Copy")
+    val select = uiText("Select text")
+    val retry = uiText("Retry")
+    val delete = uiText("Delete")
+    val actions = buildList {
+        if (words.isNotBlank()) {
+            add(MessageAction(copy, Icons.Rounded.ContentCopy, "message-copy:$id", confirmCopy = { copyMessage(context, vm, label, words) }))
+            add(MessageAction(select, Icons.Rounded.SelectAll, "message-select:$id") { selecting = true })
+        }
+        if (item != null && (item.notSent() || item.fileNotSent())) {
+            add(MessageAction(retry, Icons.Rounded.Refresh, "message-retry:$id") { if (stillFailed()) vm.retryQueued(id) })
+            add(MessageAction(delete, Icons.Rounded.DeleteOutline, "message-delete:$id") { if (stillFailed()) vm.removeQueued(id) })
+        }
     }
+    MessageActionAnchor(id, own = true, actions, preview = { modifier ->
+        ChatBubble(true, BubbleGroup(startsRun = true, joinedTop = false, tail = true), 420.dp, modifier) {
+            MessagePreviewText(words.ifBlank { attachment })
+        }
+    }, scope = scope, content = content)
+    if (selecting) MessageTextSelection(id, words) { selecting = false }
 }
 
-/** The menu items keep the tags the chat has always had. */
-private fun localActionTag(action: LocalAction): String = when (action) {
-    LocalAction.Check -> "send-check"
-    LocalAction.Resend -> "send-resend"
-    LocalAction.RemoveCopy -> "send-dismiss"
-}
-
-/**
- * An own bubble the phone still tracks. It opens its menu by a tap or a long-press (the long-press with the same haptic as every other message): while the
- * outcome of a send is unknown the composer's Send is off, so the bubble itself is the way out, and a tap finds it without knowing about a long-press.
- * TalkBack gets a long-click label ("Message actions"), a click that opens the menu, and one custom action per item; there is no separate dots button.
- * A bubble with no actions has no gesture.
- */
-@Composable private fun HeldBubble(actions: List<LocalAction>, group: BubbleGroup, bubbleMax: Dp, tag: String, perform: (LocalAction) -> Unit, content: @Composable ColumnScope.() -> Unit) {
-    var menu by remember { mutableStateOf(false) }
-    val haptic = LocalHapticFeedback.current
-    val open = { haptic.performHapticFeedback(HapticFeedbackType.LongPress); menu = true }
-    val labels = actions.map { localActionLabel(it) }
-    val accessibilityActions = actions.mapIndexed { index, action -> CustomAccessibilityAction(labels[index]) { perform(action); true } }
-    Box((if (actions.isEmpty()) Modifier else Modifier.messageGestures(open, accessibilityActions, onTap = { menu = true })).testTag(tag)) {
-        ChatBubble(own = true, group, bubbleMax, content = content)
-        if (actions.isNotEmpty()) DropdownMenu(expanded = menu, onDismissRequest = { menu = false }) {
-            actions.forEachIndexed { index, action ->
-                DropdownMenuItem(text = { Text(labels[index]) }, onClick = { menu = false; perform(action) }, modifier = Modifier.testTag(localActionTag(action)))
+/** An outgoing bubble that stays visible while the phone matches it to Hermes' saved row. */
+@Composable private fun QueuedMessageRow(vm: BeaconViewModel, message: QueuedMessage, bubbleMax: Dp, answered: Boolean = false) {
+    Row(Modifier.fillMaxWidth().padding(top = 10.dp).testTag("queued-message:${message.id}"), horizontalArrangement = Arrangement.End) {
+        // queue-design: a message that just left the box (or a steer typed straight in) arrives by its ghost's flight.
+        Box(Modifier.handOffTarget(message)) {
+            PhoneMessageActions(vm, message.id, message.text, message) { modifier ->
+                ChatBubble(true, BubbleGroup(startsRun = true, joinedTop = false, tail = true), bubbleMax, modifier.testTag("queued-bubble:${message.id}")) {
+                    if (message.text.isNotBlank()) OwnMessageText(message.text, vm, vm.authenticatedScope(), message.id)
+                    message.attachments.forEach { attachment -> LocalAttachment(attachment, vm.authenticatedScope()) }
+                    BubbleMeta(message.sentAt, message.id, localSendTick(message, answered), steer = isSteerMessage(message))
+                }
             }
         }
     }
 }
 
-/**
- * A message the phone sent to the agent and still tracks, as an own bubble with its tick (and a Steer marker for a steer). A message still
- * waiting to be sent is never a bubble: it is in the queue box. [unconfirmed] is a send whose outcome is not known; its menu is the pending send's.
- */
-@Composable private fun QueuedMessageRow(vm: BeaconViewModel, message: QueuedMessage, bubbleMax: Dp, canDismiss: Boolean, unconfirmed: Boolean = false, answered: Boolean = false) {
-    val actions = localBubbleActions(message, canDismiss, unconfirmed)
-    val perform: (LocalAction) -> Unit = { action -> performLocalAction(vm, action, message.id, unconfirmed) }
-    Row(Modifier.fillMaxWidth().padding(top = 10.dp).testTag("queued-message:${message.id}"), horizontalArrangement = Arrangement.End) {
-        HeldBubble(actions, BubbleGroup(startsRun = true, joinedTop = false, tail = true), bubbleMax, "queued-bubble:${message.id}", perform) {
-            if (message.text.isNotBlank()) Text(message.text, style = MaterialTheme.typography.bodyLarge.contentDirection())
-            message.attachments.forEach { attachment -> LocalAttachment(attachment) }
-            BubbleMeta(message.createdAt, message.id, localSendTick(message, answered), steer = isSteerMessage(message))
-        }
-    }
-}
-
-/** A send that went out with no copy among the held messages and whose outcome is not known: its words, one grey tick, and the same long-press menu. */
 @Composable private fun UnconfirmedSendRow(vm: BeaconViewModel, text: String, group: BubbleGroup, bubbleMax: Dp) {
-    val perform: (LocalAction) -> Unit = { action -> performLocalAction(vm, action, "", unconfirmed = true) }
     Row(Modifier.fillMaxWidth().padding(top = if (group.startsRun) 10.dp else 3.dp).testTag("unconfirmed-send"), horizontalArrangement = Arrangement.End) {
-        HeldBubble(UNCONFIRMED_SEND_ACTIONS, group, bubbleMax, "unconfirmed-bubble", perform) {
-            Text(text.ifBlank { uiText("Attachment") }, style = MaterialTheme.typography.bodyLarge.contentDirection())
-            BubbleMeta(System.currentTimeMillis(), SENDING_MESSAGE_ID, SendTick.Pending)
+        PhoneMessageActions(vm, SENDING_MESSAGE_ID, text) { modifier ->
+            ChatBubble(true, group, bubbleMax, modifier.testTag("unconfirmed-bubble")) {
+                OwnMessageText(text.ifBlank { uiText("Attachment") }, vm, vm.authenticatedScope(), SENDING_MESSAGE_ID)
+                BubbleMeta(vm.pendingSendTime(), SENDING_MESSAGE_ID, SendTick.Pending)
+            }
         }
-    }
-}
-
-/**
- * The messages the phone is holding, in a box of their own directly above the composer, oldest first: a queued message (Steer while a reply
- * runs, otherwise Send; Edit; Remove) and one that was not sent ("Not sent"; Retry, Edit, Remove). Nothing here has reached the agent.
- */
-@Composable private fun QueueBox(vm: BeaconViewModel, items: List<QueuedMessage>, replying: Boolean) {
-    Surface(Modifier.fillMaxWidth().testTag("queue-box"), shape = RoundedCornerShape(20.dp), color = MaterialTheme.colorScheme.surfaceContainerHigh, border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant)) {
-        Column(Modifier.heightIn(max = 208.dp).verticalScroll(rememberScrollState()).padding(vertical = 2.dp)) {
-            items.forEach { item -> key(item.id) { QueueBoxRow(vm, item, replying) } }
-        }
-    }
-}
-
-@Composable private fun QueueBoxRow(vm: BeaconViewModel, item: QueuedMessage, replying: Boolean) {
-    // One the offline outbox holds, or whose file could not get through, says so too, with its button (CHATQA D6, CHAT-121 follow-up 9).
-    val failed = queueBoxSaysNotSent(item)
-    val words = item.text.ifBlank { uiText("Attachment") }
-    Row(Modifier.fillMaxWidth().heightIn(min = 48.dp).padding(start = 14.dp).testTag("queue-row:${item.id}"), verticalAlignment = Alignment.CenterVertically) {
-        if (item.attachments.isNotEmpty()) Row(Modifier.padding(end = 6.dp), verticalAlignment = Alignment.CenterVertically) {
-            Icon(Icons.Rounded.AttachFile, null, Modifier.size(16.dp), tint = MaterialTheme.colorScheme.onSurfaceVariant)
-            if (item.attachments.size > 1) Text("${item.attachments.size}", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
-        }
-        Column(Modifier.weight(1f).padding(vertical = 6.dp)) {
-            if (failed) Text(uiText("Not sent") + dev.hermes.android.notSentReason(item).takeIf { it.isNotBlank() }?.let { " · " + uiText(it) }.orEmpty(),
-                Modifier.testTag("queue-not-sent:${item.id}"), style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.error)
-            Text(words, Modifier.testTag("queue-text:${item.id}"), style = MaterialTheme.typography.bodyMedium.contentDirection(), maxLines = 2, overflow = androidx.compose.ui.text.style.TextOverflow.Ellipsis)
-        }
-        when (queueBoxAction(item, replying)) {
-            QueueBoxAction.Steer -> TextButton(onClick = { vm.steerQueued(item.id) }, modifier = Modifier.testTag("queue-steer:${item.id}")) { Text(uiText("Steer")) }
-            QueueBoxAction.Send -> TextButton(onClick = { vm.retryQueued(item.id) }, modifier = Modifier.testTag("queue-send:${item.id}")) { Text(uiText("Send")) }
-            QueueBoxAction.Retry -> TextButton(onClick = { vm.retryQueued(item.id) }, modifier = Modifier.testTag("queue-retry:${item.id}")) { Text(uiText("Retry")) }
-            QueueBoxAction.None -> Unit
-        }
-        // TalkBack lists these buttons one after another: each names its message, as the attachment's remove button does.
-        IconButton(onClick = { vm.editQueued(item.id) }, modifier = Modifier.testTag("queue-edit:${item.id}")) { Icon(Icons.Rounded.Edit, queueButtonLabel(uiText("Edit"), words)) }
-        IconButton(onClick = { vm.removeQueued(item.id) }, modifier = Modifier.testTag("queue-remove:${item.id}")) { Icon(Icons.Rounded.Close, queueButtonLabel(uiText("Remove"), words)) }
     }
 }
 
@@ -2470,62 +2802,138 @@ internal fun branchMessageRequest(message: Message, index: Int, rows: List<JSONO
     return result
 }
 
-@Composable private fun MessageRow(vm: BeaconViewModel, message: Message, index: Int, group: BubbleGroup, bubbleMax: Dp, tableMax: Dp = bubbleMax, toolResultsByCallId: Map<String, FoldedToolResult> = emptyMap(), toolsRunning: Boolean = false, resultTitle: String = "", confirmedLocalId: String? = null, answered: Boolean = false, onToolExpanded: (Boolean) -> Unit = {}, find: String = "", findHit: FindHit = FindHit.None) {
+private data class SavedTurnForMenu(val userRowId: Long, val tailRowId: Long, val userMessageId: String, val replyMessageId: String, val text: String)
+
+private fun savedTurnForMessageMenu(chat: ChatState): SavedTurnForMenu? {
+    if (!chat.projectionReady || chat.streamId.isNotBlank() || chat.uncertain.isNotBlank() ||
+        chat.approval != null || chat.clarification != null || chat.raw.optBoolean("read_only") ||
+        chat.raw.optBoolean("is_read_only") || chat.queued.any { it.state !in setOf("sent", "settled") }) return null
+    val rows = chat.raw.rows("messages").filter { it.opt("archived") != true }
+    val userIndex = rows.indexOfLast { it.string("role") == "user" }
+    val user = rows.getOrNull(userIndex) ?: return null
+    val rowId = user.string("row_id", user.string("_row_id")).toLongOrNull()?.takeIf { it > 0 } ?: return null
+    val tailId = rows.last().let { it.string("row_id", it.string("_row_id")).toLongOrNull() }?.takeIf { it > 0 } ?: return null
+    if (user.string("display_kind").isNotBlank() || historyRowContent(user) !is String || user.rows("attachments").isNotEmpty()) return null
+    val prompt = Message.from(user, userIndex, chat.sessionId)
+    val text = editAndBranchDraft(prompt.text)
+    if (text.isBlank() || splitAttachedMedia(prompt.text).media.isNotEmpty() || prompt.media.isNotEmpty() || prompt.voice) return null
+    val reply = rows.withIndex().lastOrNull { (index, row) ->
+        index > userIndex && row.string("role") == "assistant" && row.string("display_kind") in setOf("", "failed_turn") &&
+            Message.from(row, index, chat.sessionId).text.isNotBlank()
+    }?.let { Message.from(it.value, it.index, chat.sessionId).id } ?: return null
+    return SavedTurnForMenu(rowId, tailId, prompt.id, reply, text)
+}
+
+@Composable private fun MessageRow(vm: BeaconViewModel, message: Message, index: Int, group: BubbleGroup, bubbleMax: Dp, tableMax: Dp = bubbleMax, toolResultsByCallId: Map<String, FoldedToolResult> = emptyMap(), toolsRunning: Boolean = false, resultTitle: String = "", replacement: SavedTurnForMenu? = null, answered: Boolean = false, onToolExpanded: (Boolean) -> Unit = {}, find: String = "", findHit: FindHit = FindHit.None) {
     val context = LocalContext.current
     val origin = vm.authenticatedScope()?.session(message.sessionId.ifBlank { vm.chat.value.sessionId })
     val settings = LocalBeaconSettings.current
     val assistantMessageLabel = assistantText("Beacon message")
-    val parts = remember(message.role, message.text, message.media) {
-        if (message.role == "user") splitAttachedMedia(message.text).let { split -> UserMessageParts(split.text, (message.media + split.media).distinctBy { it.path }) }
-        else UserMessageParts(message.text, emptyList())
+    // Translate Hermes' full notice so the warning about actions that may have run stays visible.
+    val bodyText = if (message.displayKind == "failed_turn") uiText(message.text) else message.text
+    val parts = remember(message.role, bodyText, message.media) {
+        if (message.role == "user") splitAttachedMedia(bodyText).let { split -> UserMessageParts(split.text, (message.media + split.media).distinctBy { it.path }) }
+        else UserMessageParts(bodyText, emptyList())
     }
     val pairedMedia = remember(message.attachments, parts.media) { pairMediaWithAttachments(message.attachments, parts.media) }
     val history = remember(message.role, parts.text) { safeHistoryMessagePresentation(message.role, parts.text) }
+    val referenceChips = remember(history.attachments, message.attachments) {
+        history.attachments.filterNot { reference ->
+            reference.path.isNotBlank() && message.attachments.any { attachment ->
+                reference.path == attachment.string("ref_path").ifBlank { attachment.string("path") }
+            }
+        }
+    }
     val stopped = stoppedMessageMarker(message.role, message.text, message.interrupted)
     val post = channelPost(message.displayKind, message.role, history.text)
     val displayText = post?.body ?: history.text
     val presentation = remember(message.role, displayText, resultTitle, message.tools) { chatPresentation(message.role, displayText, JSONObject().put("name", resultTitle), tools = message.tools) }
     val reading by vm.readingAloud.collectAsStateWithLifecycle()
-    val haptic = LocalHapticFeedback.current
-    var actions by remember(message.id) { mutableStateOf(false) }
-    // While this bubble's text is being selected, Android's own toolbar copies the part; Beacon's menu waits so only one menu is ever open.
-    var selecting by remember(message.id) { mutableStateOf(false) }
+    var selecting by remember(origin, message.id) { mutableStateOf(false) }
+    var replacing by remember(origin, message.id) { mutableStateOf<SavedTurnForMenu?>(null) }
     val own = isOwnMessage(message)
     val hasContent = displayText.isNotBlank() || history.attachments.isNotEmpty() || parts.media.isNotEmpty()
-    val editScope = rememberCoroutineScope()
-    val openMessageActions = { haptic.performHapticFeedback(HapticFeedbackType.LongPress); actions = true }
-    val copySource: (String) -> Unit = { text -> runCatching { ensureClipboardFits(text); (context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager).setPrimaryClip(ClipData.newPlainText(assistantMessageLabel, text)) }.onSuccess { vm.notice("Message copied") }.onFailure { vm.notice("Couldn't copy all of it. Select part of the text and copy that.") }; Unit }
-    // Outside the bubble a reply names its files, never a MEDIA: tag or a path on the computer; the owner's own words stay as typed.
-    val outsideText = remember(displayText, own) { if (own) displayText else dev.hermes.android.core.withFileNames(displayText, keepCode = true) }
-    val copyFormatted = { runCatching { val (text, html) = formattedClipboard(outsideText); (context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager).setPrimaryClip(ClipData.newHtmlText(assistantMessageLabel, text, html)) }.onSuccess { vm.notice("Formatted message copied") }.onFailure { vm.notice("Couldn't copy all of it. Select part of the text and copy that.") }; Unit }
-    val share = { runCatching { context.startActivity(Intent.createChooser(formattedShareIntent(outsideText), "Share message")) }.onFailure { vm.notice(if (it is IllegalArgumentException) it.message.orEmpty() else "No app is available to share this message") }; Unit }
-    val quote = { vm.quoteInReply(if (own) presentation.text else dev.hermes.android.core.withFileNames(presentation.text, keepCode = true)) }
-    // A reply reads its files by name, never a path on the computer.
-    val readAloud = { if (reading) vm.stopReadAloud() else vm.readAloud(if (own) presentation.text else dev.hermes.android.core.withFileNames(presentation.text)); Unit }
-    val a11yActions = if (!hasContent) emptyList() else listOf(
-        CustomAccessibilityAction(uiText("Copy")) { copyFormatted(); true },
-        CustomAccessibilityAction(uiText("Quote in reply")) { quote(); true },
-        CustomAccessibilityAction(uiText("Share")) { share(); true },
-        CustomAccessibilityAction(uiText(if (reading) "Stop read aloud" else "Read aloud")) { readAloud(); true },
-        CustomAccessibilityAction(uiText("More message actions")) { openMessageActions(); true },
-    )
-    // Long-press menu, in place of an always-visible row: Copy, Quote, Share, Read aloud, then the rest.
-    val actionsMenu: @Composable () -> Unit = {
-        DropdownMenu(actions, { actions = false }, modifier = Modifier.testTag("message-actions:${message.id}")) {
-            DropdownMenuItem({ Text(uiText("Copy")) }, { actions = false; copyFormatted() }, leadingIcon = { Icon(Icons.Rounded.ContentCopy, null) }, enabled = displayText.isNotBlank(), modifier = Modifier.testTag("message-copy:${message.id}"))
-            DropdownMenuItem({ Text(uiText("Quote in reply")) }, { actions = false; quote() }, leadingIcon = { Icon(Icons.Rounded.FormatQuote, null) }, enabled = displayText.isNotBlank(), modifier = Modifier.testTag("message-quote:${message.id}"))
-            DropdownMenuItem({ Text(uiText("Share")) }, { actions = false; share() }, leadingIcon = { Icon(Icons.Rounded.Share, null) }, modifier = Modifier.testTag("message-share:${message.id}"))
-            DropdownMenuItem({ Text(uiText(if (reading) "Stop read aloud" else "Read aloud")) }, { actions = false; readAloud() }, leadingIcon = { Icon(if (reading) Icons.Rounded.Stop else Icons.AutoMirrored.Rounded.VolumeUp, null) }, enabled = reading || displayText.isNotBlank(), modifier = Modifier.testTag("message-read-aloud:${message.id}"))
-            DropdownMenuItem({ Text(uiText("Select text")) }, { actions = false; selecting = true }, leadingIcon = { Icon(Icons.Rounded.SelectAll, null) }, enabled = displayText.isNotBlank(), modifier = Modifier.testTag("message-select:${message.id}"))
-            HorizontalDivider()
-            DropdownMenuItem({ Text(uiText("Copy as plain text")) }, { actions = false; copySource(outsideText) }, leadingIcon = { Icon(Icons.Rounded.Code, null, Modifier.testTag("copy-source-icon")) }, modifier = Modifier.testTag("copy-source-action"))
-            DropdownMenuItem({ Text(uiText("Branch from here")) }, { actions = false; val state = vm.chat.value; vm.sessionAction("/api/session/branch", branchMessageRequest(message, index, if (state.sessionId == message.sessionId) state.raw.rows("messages") else emptyList(), before = false)) { o -> branchSessionId(o).takeIf(String::isNotBlank)?.let { id -> vm.selectSession(id, titleHint = branchTitle(o)); vm.refreshSessions(); vm.notice("Branched into a new chat") } } }, leadingIcon = { Icon(Icons.AutoMirrored.Rounded.CallSplit, null) })
-            if (own) DropdownMenuItem({ Text(uiText("Edit and branch")) }, { actions = false; val state = vm.chat.value; val rows = if (state.sessionId == message.sessionId) state.raw.rows("messages") else emptyList()
-                // Hermes cannot branch an empty chat: editing the first message starts a new chat with it as the draft.
-                if (editStartsNewChat(index, rows)) { val draft = editAndBranchDraft(message.text); val from = state.sessionId; editScope.launch { vm.newChat().join(); vm.chat.first { it.projectionReady && it.sessionId.isNotBlank() && it.sessionId != from }; vm.composer(TextFieldValue(draft, TextRange(draft.length))) } }
-                else vm.sessionAction("/api/session/branch", branchMessageRequest(message, index, rows, before = true)) { o -> (o.optJSONObject("session") ?: o).string("session_id").takeIf(String::isNotBlank)?.let { vm.selectSession(it, editAndBranchDraft(message.text), titleHint = branchTitle(o)); vm.refreshSessions() } } }, leadingIcon = { Icon(Icons.Rounded.Edit, null) })
-            if (confirmedLocalId != null) DropdownMenuItem({ Text(uiText("Remove this copy")) }, { actions = false; vm.removeConfirmedLocalCopy(confirmedLocalId) })
+    val outsideText = remember(displayText, own) { if (own) displayText else withFileNames(displayText, keepCode = true) }
+    val copySource: (String) -> Unit = { copyMessage(context, vm, assistantMessageLabel, it) }
+    val copy = uiText("Copy")
+    val select = uiText("Select text")
+    val edit = uiText("Edit message")
+    val editAndBranch = uiText("Edit and branch")
+    val share = uiText("Share")
+    val read = uiText(if (reading) "Stop read aloud" else "Read aloud")
+    val retry = uiText("Try again")
+    val quote = uiText("Quote in reply")
+    val branch = uiText("Branch from here")
+    val plain = uiText("Copy as plain text")
+    val attachment = uiText("Attachment")
+
+    fun branchFromMessage(editing: Boolean) {
+        val state = vm.chat.value
+        if (origin == null || vm.authenticatedScope() != origin || state.sessionId != message.sessionId) {
+            vm.notice("The chat changed. Try again.")
+            return
         }
+        val rows = state.raw.rows("messages")
+        val row = rows.getOrNull(index)
+        if (row == null || row.opt("archived") == true || Message.from(row, index, message.sessionId).let { it.id != message.id || it.role != message.role }) {
+            vm.notice("The chat changed. Try again.")
+            return
+        }
+        val draft = if (editing) editAndBranchDraft(message.text) else null
+        if (editing && editStartsNewChat(index, rows)) {
+            vm.editFirstMessageInNewChat(origin, draft.orEmpty())
+        } else {
+            vm.sessionAction("/api/session/branch", branchMessageRequest(message, index, rows, before = editing)) { result ->
+                branchSessionId(result).takeIf(String::isNotBlank)?.let { id ->
+                    vm.selectSession(id, draft, titleHint = branchTitle(result))
+                    vm.refreshSessions()
+                    if (!editing) vm.notice("Branched into a new chat")
+                }
+            }
+        }
+    }
+
+    val actions = buildList {
+        if (outsideText.isNotBlank()) add(MessageAction(copy, Icons.Rounded.ContentCopy, "message-copy:${message.id}",
+            confirmCopy = { copyMessage(context, vm, assistantMessageLabel, outsideText, formatted = !own) }))
+        if (replacement != null && origin != null) {
+            add(MessageAction(if (own) edit else retry, if (own) Icons.Rounded.Edit else Icons.Rounded.Refresh,
+                if (own) "message-edit:${message.id}" else "message-try-again:${message.id}") { replacing = replacement })
+        }
+        if (outsideText.isNotBlank()) {
+            add(MessageAction(select, Icons.Rounded.SelectAll, "message-select:${message.id}") { selecting = true })
+            add(MessageAction(share, Icons.Rounded.Share, "message-share:${message.id}") {
+                runCatching { context.startActivity(Intent.createChooser(formattedShareIntent(outsideText), share)) }
+                    .onFailure { vm.notice(shareFailureText(it, "No app is available to share this message")) }
+            })
+            if (!own) add(MessageAction(read, if (reading) Icons.Rounded.Stop else Icons.AutoMirrored.Rounded.VolumeUp,
+                "message-read-aloud:${message.id}", keepOpen = true) {
+                    if (reading) vm.stopReadAloud() else vm.readAloud(withFileNames(presentation.text))
+                })
+        }
+    }
+    val moreActions = buildList {
+        if (outsideText.isNotBlank()) add(MessageAction(quote, Icons.Rounded.FormatQuote, "message-quote:${message.id}") {
+            vm.quoteInReply(if (own) presentation.text else withFileNames(presentation.text, keepCode = true))
+        })
+        if (origin != null) {
+            add(MessageAction(branch, Icons.AutoMirrored.Rounded.CallSplit, "message-branch:${message.id}") { branchFromMessage(editing = false) })
+            if (own && replacement == null && outsideText.isNotBlank()) {
+                add(MessageAction(editAndBranch, Icons.Rounded.Edit, "message-edit:${message.id}") { branchFromMessage(editing = true) })
+            }
+        }
+        if (!own && outsideText.isNotBlank()) add(MessageAction(plain, Icons.Rounded.Code, "copy-source-action",
+            confirmCopy = { copyMessage(context, vm, assistantMessageLabel, outsideText) }))
+    }
+    // UX-REVIEW-FINAL-129 P1-1: the lifted copy is the bubble itself, its width, words and time/tick row (keyed apart so its tags never repeat the bubble's).
+    val preview: @Composable (Modifier) -> Unit = { modifier ->
+        ChatBubble(own, group, if (!own && holdsMarkdownTable(displayText)) tableMax else bubbleMax, modifier) {
+            MessagePreviewText(outsideText.ifBlank { attachment })
+            BubbleMeta(message.recordedAt, "preview:${message.id}", if (own) historySendTick(answered) else null, steer = own && isSteerMessage(message))
+        }
+    }
+    if (origin != null) replacing?.let { target ->
+        ReplaceSavedTurnDialog(vm, origin, target, own) { replacing = null }
     }
     Column(
         Modifier.fillMaxWidth().padding(top = if (group.startsRun) 10.dp else 3.dp).testTag("message-row:${message.id}"),
@@ -2536,24 +2944,28 @@ internal fun branchMessageRequest(message: Message, index: Int, rows: List<JSONO
         val reasoning = message.reasoning.takeIf { settings.optBoolean("show_thinking", true) }.orEmpty()
         if (reasoning.isNotBlank()) Box(Modifier.widthIn(max = bubbleMax)) { MessageReasoningDisclosure(reasoning, message.id, vm, origin) }
         if (presentation.activity) {
-            Box(Modifier.widthIn(max = bubbleMax).findOutline(findHit, RoundedCornerShape(20.dp)).messageGestures(openMessageActions, a11yActions).testTag("message-bubble:${message.id}")) {
-                Disclosure(presentation.summary, displayText)
-                actionsMenu()
+            MessageActionAnchor(message.id, own, if (selecting) emptyList() else actions, preview, scope = origin,
+                moreActions = if (selecting) emptyList() else moreActions) { modifier ->
+                Box(modifier.widthIn(max = bubbleMax).findOutline(findHit, RoundedCornerShape(20.dp)).testTag("message-bubble:${message.id}")) {
+                    Disclosure(presentation.summary, displayText)
+                }
             }
+            if (selecting) MessageTextSelection(message.id, outsideText) { selecting = false }
         } else if (hasContent) {
-            Box((if (selecting) Modifier else Modifier.messageGestures(openMessageActions, a11yActions)).testTag("message-bubble:${message.id}")) {
-                ChatBubble(own, group, if (!own && holdsMarkdownTable(displayText)) tableMax else bubbleMax, findHit = findHit) {
+            MessageActionAnchor(message.id, own, if (selecting) emptyList() else actions, preview, scope = origin,
+                moreActions = if (selecting) emptyList() else moreActions) { modifier ->
+                ChatBubble(own, group, if (!own && holdsMarkdownTable(displayText)) tableMax else bubbleMax, modifier = modifier.testTag("message-bubble:${message.id}"), findHit = findHit) {
                     // A scheduled result filed in this thread reads as a post, headed by the job that made it.
                     if (post != null) Row(Modifier.padding(bottom = 2.dp).testTag("channel-post:${message.id}"), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(4.dp)) {
                         Icon(Icons.Rounded.Schedule, null, Modifier.size(14.dp), tint = MaterialTheme.colorScheme.primary)
                         Text(post.job.ifBlank { uiText("Scheduled post") }, style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.primary, maxLines = 1, overflow = androidx.compose.ui.text.style.TextOverflow.Ellipsis)
                     }
                     if (displayText.isNotBlank()) {
-                        if (own && !settings.optBoolean("render_user_markdown", true)) { if (selecting) SelectableText(findHighlighted(displayText, find)) else Text(findHighlighted(displayText, find), style = MaterialTheme.typography.bodyLarge.contentDirection()) }
+                        if (own) OwnMessageText(displayText, vm, origin, message.id, message.mediaSnapshots, find, selecting)
                         // Files come from replies; a MEDIA: tag the owner typed stays text.
-                        else CompositionLocalProvider(LocalFileTags provides if (own) FileTags.Typed else FileTags.Cards, LocalMessageKey provides message.id) { BubbleText(displayText, vm, origin, message.mediaSnapshots, message.id, find = find, selectable = selecting) }
+                        else CompositionLocalProvider(LocalFileTags provides FileTags.Cards, LocalMessageKey provides message.id) { BubbleText(displayText, vm, origin, message.mediaSnapshots, message.id, find = find, selectable = selecting) }
                     }
-                    HistoryAttachmentChips(history.attachments)
+                    HistoryAttachmentChips(referenceChips)
                     pairedMedia.forEach { (media, at) ->
                         AttachedMediaView(vm, origin, media, at?.let { message.attachments[it].string("name") }.orEmpty().ifBlank { media.name }.ifBlank { media.path.substringAfterLast('/').substringAfterLast('\\') },
                             thumb = at?.let { message.attachments[it].string("thumb_base64") }.orEmpty())
@@ -2561,12 +2973,56 @@ internal fun branchMessageRequest(message: Message, index: Int, rows: List<JSONO
                     if (selecting) TextButton(onClick = { selecting = false }, modifier = Modifier.testTag("select-text-done:${message.id}")) { Text(uiText("Done")) }
                     BubbleMeta(message.recordedAt, message.id, if (own) historySendTick(answered) else null, steer = own && isSteerMessage(message))
                 }
-                actionsMenu()
             }
         }
         if (message.tools.isNotEmpty()) Box(Modifier.widthIn(max = bubbleMax).then(if (hasContent) Modifier else Modifier.findOutline(findHit, RoundedCornerShape(20.dp)))) { MessageActivity("", message.tools, messageTime = message.recordedAt, running = toolsRunning, toolResultsByCallId = toolResultsByCallId, onToolExpanded = onToolExpanded, onCopyResult = copySource, vm = vm, scope = origin) }
         message.attachments.filterIndexed { at, _ -> pairedMedia.none { it.second == at } }.forEach { attachment -> Box(Modifier.widthIn(max = bubbleMax)) { SecureAttachment(vm, attachment, origin, message.mediaSnapshots) } }
     }
+}
+
+@Composable
+private fun ReplaceSavedTurnDialog(vm: BeaconViewModel, scope: Scope, target: SavedTurnForMenu, editing: Boolean, onDismiss: () -> Unit) {
+    var words by remember(target) { mutableStateOf(TextFieldValue(target.text, TextRange(target.text.length))) }
+    var working by remember(target) { mutableStateOf(false) }
+    var failure by remember(target) { mutableStateOf("") }
+    val operation = rememberCoroutineScope()
+    AlertDialog(
+        onDismissRequest = { if (!working) onDismiss() },
+        title = if (editing) ({ Text(uiText("Edit message")) }) else null,
+        text = {
+            Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                if (editing) OutlinedTextField(
+                    value = words,
+                    onValueChange = { words = it },
+                    enabled = !working,
+                    maxLines = 6,
+                    modifier = Modifier.fillMaxWidth().testTag("message-replacement-text"),
+                    textStyle = MaterialTheme.typography.bodyLarge.contentDirection(),
+                )
+                Text(uiText("This will replace the reply."))
+                if (working) LinearProgressIndicator(Modifier.fillMaxWidth())
+                if (failure.isNotBlank()) Text(uiText(failure), color = MaterialTheme.colorScheme.error)
+            }
+        },
+        // UX-REVIEW-FINAL-129 P1-3: Replace is the filled, primary choice; Cancel stays plain.
+        confirmButton = {
+            Button(
+                onClick = {
+                    working = true
+                    failure = ""
+                    // fixrev-menu part 5: the sheet closes once the words are saved; the chat shows the rest in place. A refusal before that stays here.
+                    val job = vm.replaceSavedTurn(scope, target.userRowId, target.tailRowId, words.text, editing, started = onDismiss)
+                    operation.launch {
+                        if (!job.await()) failure = vm.ui.value.notice.ifBlank { vm.ui.value.error }
+                        working = false
+                    }
+                },
+                enabled = !working && words.text.isNotBlank() && words.text.length <= 50_000,
+                modifier = Modifier.testTag("message-replacement-confirm"),
+            ) { Text(uiText("Replace")) }
+        },
+        dismissButton = { TextButton(onClick = onDismiss, enabled = !working) { Text(uiText("Cancel")) } },
+    )
 }
 
 @Composable private fun MessageReasoningDisclosure(reasoning: String, messageId: String, vm: BeaconViewModel, scope: Scope?) {
@@ -2613,16 +3069,32 @@ internal fun <T : Any> attachedPreview(loaded: PreparedContent<out T?>?, ownerKe
 }
 
 /** A photo of the message still waiting on this phone: the picked image the composer showed, in the bubble; a file, or a photo with no preview, as its name. */
-@Composable private fun LocalAttachment(attachment: JSONObject) {
-    val encoded = attachment.string("staged_base64").ifBlank { attachment.string("thumb_base64") }
-    val image = imageMimeType(attachment.string("mime"))
-    val loaded by produceState<PreparedContent<Bitmap?>?>(null, encoded, image) { value = null; value = PreparedContent("", listOf<Any?>(encoded, image), if (image && encoded.isNotBlank()) withContext(Dispatchers.Default) { decodeBase64Bitmap(encoded, 720) } else null) }
-    val shown = attachedPreview(loaded, "", encoded, image)
+@Composable private fun LocalAttachment(attachment: JSONObject, chat: Scope?) {
+    val shown = localAttachmentPreview(attachment, chat, 720)
     if (shown != null) Image(shown.asImageBitmap(), attachment.string("name"), Modifier.fillMaxWidth().heightIn(max = 260.dp).padding(vertical = 2.dp).clip(RoundedCornerShape(12.dp)).testTag("local-attachment-image"), contentScale = ContentScale.Fit)
     else Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
         Icon(Icons.Rounded.AttachFile, null, Modifier.size(16.dp))
         Text(attachment.string("name", uiText("Attachment")), style = MaterialTheme.typography.bodySmall)
     }
+}
+
+@Composable private fun localAttachmentPreview(file: JSONObject, chat: Scope?, edge: Int, maxChars: Int = 24 * 1024 * 1024): Bitmap? {
+    if (!imageMimeType(file.string("mime"))) return null
+    val owner = chat?.key.orEmpty()
+    val identity = listOf(file.string("id"), file.string("scope_key"), file.string("mime"), file.string("staged_base64"), file.string("thumb_base64"))
+    val loaded by produceState<PreparedContent<Bitmap?>?>(null, owner, identity) {
+        value = PreparedContent(owner, identity, withContext(Dispatchers.IO) { decodeChatAttachmentBitmap(file, chat, edge, maxChars) })
+    }
+    return loaded?.forContext(owner, identity)
+}
+
+internal fun decodeChatAttachmentBitmap(file: JSONObject, chat: Scope?, edge: Int, maxChars: Int = 24 * 1024 * 1024): Bitmap? {
+    if (!imageMimeType(file.string("mime"))) return null
+    val encoded = file.string("staged_base64").ifBlank { file.string("thumb_base64") }
+    if (encoded.isNotBlank()) return decodeBase64Bitmap(encoded, edge, maxChars)
+    val kept = chat?.let { ChatAttachmentStore.file(file, it) } ?: return null
+    if (kept.length() > maxChars / 4 * 3L) return null
+    return decodeBoundedBitmap(edge) { BitmapFactory.decodeFile(kept.path, it) }
 }
 
 private fun decodeBase64Bitmap(encoded: String, maxEdge: Int, maxChars: Int = 24 * 1024 * 1024): Bitmap? {
@@ -2631,13 +3103,16 @@ private fun decodeBase64Bitmap(encoded: String, maxEdge: Int, maxChars: Int = 24
     return decodeBoundedBitmap(bytes, maxEdge)
 }
 
-private fun decodeBoundedBitmap(bytes: ByteArray, maxEdge: Int): Bitmap? {
+private fun decodeBoundedBitmap(bytes: ByteArray, maxEdge: Int): Bitmap? =
+    decodeBoundedBitmap(maxEdge) { BitmapFactory.decodeByteArray(bytes, 0, bytes.size, it) }
+
+private inline fun decodeBoundedBitmap(maxEdge: Int, decode: (BitmapFactory.Options) -> Bitmap?): Bitmap? {
     val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
-    BitmapFactory.decodeByteArray(bytes, 0, bytes.size, bounds)
+    decode(bounds)
     if (bounds.outWidth <= 0 || bounds.outHeight <= 0) return null
     var sample = 1
     while (bounds.outWidth / sample > maxEdge || bounds.outHeight / sample > maxEdge) sample *= 2
-    return BitmapFactory.decodeByteArray(bytes, 0, bytes.size, BitmapFactory.Options().apply { inSampleSize = sample })
+    return decode(BitmapFactory.Options().apply { inSampleSize = sample })
 }
 
 @Composable private fun HistoryAttachmentChips(attachments: List<HistoryAttachmentReference>) {
@@ -2654,13 +3129,10 @@ private fun decodeBoundedBitmap(bytes: ByteArray, maxEdge: Int): Bitmap? {
     }
 }
 
-@Composable private fun PendingAttachmentChip(file: JSONObject, onClick: () -> Unit, onRemove: () -> Unit) {
+@Composable private fun PendingAttachmentChip(file: JSONObject, chat: Scope?, onClick: () -> Unit, onRemove: () -> Unit) {
     val name = file.string("name", file.string("filename", uiText("Attachment")))
     val image = imageMimeType(file.string("mime"))
-    val encoded = file.string("staged_base64")
-    val thumbnail by produceState<Bitmap?>(null, file.string("id"), encoded, image) {
-        value = if (image) withContext(Dispatchers.Default) { decodeBase64Bitmap(encoded, 96, maxChars = 16 * 1024 * 1024) } else null
-    }
+    val thumbnail = localAttachmentPreview(file, chat, 96, maxChars = 16 * 1024 * 1024)
     Surface(
         Modifier.widthIn(max = 240.dp).heightIn(min = 48.dp).clickable(onClick = onClick).testTag("pending-attachment-chip"),
         shape = RoundedCornerShape(999.dp),
@@ -2668,7 +3140,7 @@ private fun decodeBoundedBitmap(bytes: ByteArray, maxEdge: Int): Bitmap? {
     ) {
         Row(Modifier.padding(start = 5.dp), verticalAlignment = Alignment.CenterVertically) {
             Box(Modifier.size(28.dp).clip(CircleShape).background(MaterialTheme.colorScheme.surface), contentAlignment = Alignment.Center) {
-                if (thumbnail != null) Image(thumbnail!!.asImageBitmap(), null, Modifier.fillMaxSize().testTag("pending-attachment-thumbnail"), contentScale = ContentScale.Crop)
+                if (thumbnail != null) Image(thumbnail.asImageBitmap(), null, Modifier.fillMaxSize().testTag("pending-attachment-thumbnail"), contentScale = ContentScale.Crop)
                 else Icon(if (image) Icons.Rounded.Image else Icons.Rounded.AttachFile, null, Modifier.size(16.dp), tint = MaterialTheme.colorScheme.onSurfaceVariant)
             }
             Text(name, Modifier.weight(1f, fill = false).padding(horizontal = 7.dp), style = MaterialTheme.typography.labelSmall.contentDirection(), maxLines = 1, overflow = androidx.compose.ui.text.style.TextOverflow.Ellipsis)
@@ -2716,11 +3188,7 @@ private fun decodeBoundedBitmap(bytes: ByteArray, maxEdge: Int): Bitmap? {
                 showSteps = !showSteps
                 onToolExpanded(showSteps)
             }
-            AnimatedVisibility(
-                visible = showSteps,
-                enter = if (motionEnabled) expandVertically() + fadeIn(tween(180)) else EnterTransition.None,
-                exit = if (motionEnabled) shrinkVertically() + fadeOut(tween(120)) else ExitTransition.None,
-            ) {
+            ToolDetailVisibility(showSteps, motionEnabled) {
                 Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
                     steps.forEachIndexed { index, tool ->
                         key(tool.toolKey(index)) { ToolCard(tool, streaming || running, messageTime, onToolExpanded, toolResultsByCallId[toolCallResultId(tool)], onCopyResult) }
@@ -2732,6 +3200,24 @@ private fun decodeBoundedBitmap(bytes: ByteArray, maxEdge: Int): Bitmap? {
         }
         drafts.forEach { (_, draft) -> key(draft.id) { EmailDraftInChat(draft, vm!!, scope!!, onCopyResult) } }
     }
+}
+
+@Composable private fun ToolDetailVisibility(
+    expanded: Boolean,
+    motionEnabled: Boolean = rememberNativeMotionEnabled(),
+    content: @Composable () -> Unit,
+) {
+    if (!motionEnabled) {
+        if (expanded) content()
+        return
+    }
+    AnimatedVisibility(
+        visible = expanded,
+        enter = expandVertically(tween(180, easing = FastOutSlowInEasing), expandFrom = Alignment.Top) +
+            fadeIn(tween(150, easing = FastOutSlowInEasing)),
+        exit = shrinkVertically(tween(180, easing = FastOutSlowInEasing), shrinkTowards = Alignment.Top) +
+            fadeOut(tween(150, easing = FastOutSlowInEasing)),
+    ) { content() }
 }
 
 @Composable private fun ToolStepsHeader(tools: List<JSONObject>, live: Boolean, expanded: Boolean, motionEnabled: Boolean, onClick: () -> Unit) {
@@ -2943,8 +3429,35 @@ internal fun toolDetails(rawName: String, arguments: Any?, result: String?): Too
             return ToolDetails(query = query, resultCount = list?.length(), hits = hits.take(5))
         }
     }
+    if (name == "clarify") clarifyDetails(args, parsed)?.let { return it }
     return ToolDetails(arguments = args?.let(::toolFields), result = parsed?.let(::toolFields))
 }
+
+/**
+ * Hermes' clarify (tools/clarify_tool.py) as words: its questions (`questions[]`, or an older call's single `question`) and the owner's
+ * answers (`responses[]`: `user_response` is text, a list for multi-select, or null unless answered). Null for any other shape.
+ */
+private fun clarifyDetails(args: JSONObject?, result: JSONObject?): ToolDetails? {
+    val responses = result?.optJSONArray("responses")?.let { list -> (0 until list.length()).mapNotNull { list.optJSONObject(it) } }.orEmpty()
+    // `outcome` says how the wait ended: anything but "submitted" (timed_out, cancelled, undelivered) was not answered, and Hermes' own `notice` says why.
+    val ended = result?.string("outcome").orEmpty().let { it.isNotBlank() && it != "submitted" }
+    if (responses.isNotEmpty()) return ToolDetails(arguments = emptyList(), result = responses.flatMap { response ->
+        val value = response.opt("user_response")
+        val answer = if (value is org.json.JSONArray) (0 until value.length()).map { value.opt(it).toString() }.filter(String::isNotBlank).joinToString(", ")
+            else if (value == null || value == JSONObject.NULL) "" else value.toString()
+        listOfNotNull("Question" to response.string("question"), answer.takeIf { it.isNotBlank() && response.string("status") == "answered" }?.let { "Your answer" to it })
+    } + listOfNotNull(("Not answered" to result?.string("notice").orEmpty()).takeIf { ended }))
+    val asked = args?.optJSONArray("questions")?.let { list -> (0 until list.length()).mapNotNull { list.optJSONObject(it)?.string("question")?.takeIf(String::isNotBlank) } }
+        ?: listOfNotNull(args?.string("question")?.takeIf(String::isNotBlank))
+    return if (asked.isEmpty()) null else ToolDetails(arguments = asked.map { "Question" to it })
+}
+
+/** What the owner answered, for the folded clarify card's line; null when nothing was answered. */
+internal fun clarifyAnswerSummary(rows: List<Pair<String, String>>?): String? =
+    rows?.filter { it.first == "Your answer" }?.joinToString(" · ") { it.second }?.takeIf(String::isNotBlank)
+
+/** Hermes' notice ("" when it gave none) for a clarify wait that ended without a submit; null when the rows carry no such wait. */
+internal fun clarifyUnanswered(rows: List<Pair<String, String>>?): String? = rows?.firstOrNull { it.first == "Not answered" }?.second
 
 private fun toolIcon(name: String): androidx.compose.ui.graphics.vector.ImageVector = when {
     listOf("bash", "terminal", "execute", "shell", "code").any { it in name } -> Icons.Rounded.Code
@@ -2971,6 +3484,13 @@ private fun toolIcon(name: String): androidx.compose.ui.graphics.vector.ImageVec
     val resultText = foldedResult?.content ?: embeddedResult.orEmpty()
     val previewText = tool.recordedValue("preview")?.detailText().orEmpty().takeIf { resultText.isBlank() && it.isNotBlank() }
     val details = remember(rawName, argumentsText, resultText) { toolDetails(rawName, tool.argumentsValue(), resultText.takeIf(String::isNotBlank)) }
+    // A question Hermes asked: its rows are the app's own labels (Question, Your answer), and the folded card says what was answered.
+    val clarify = rawName == "clarify"
+    val argumentRows = if (clarify) details.arguments?.map { (label, value) -> uiText(label) to value } else details.arguments
+    val resultRows = if (clarify) details.result?.map { (label, value) -> uiText(label) to value } else details.result
+    val answered = if (clarify) clarifyAnswerSummary(details.result) else null
+    // A wait that ended without a submit is no success: it reads "Not answered", with Hermes' own notice when it gave one.
+    val unanswered = if (clarify && outcome == ToolOutcome.Completed) clarifyUnanswered(details.result) else null
     val name = toolCardName(tool, uiText("and {0} more"), rememberToolNameTranslation())
     val meta = when (outcome) {
         ToolOutcome.Dispatched -> uiText(toolOutcomeLabel(outcome))
@@ -2978,7 +3498,7 @@ private fun toolIcon(name: String): androidx.compose.ui.graphics.vector.ImageVec
         else -> listOfNotNull(duration, time).joinToString(" · ")
     }
     val (statusIcon, statusColor) = when (outcome) {
-        ToolOutcome.Completed -> Icons.Rounded.Check to MaterialTheme.colorScheme.primary
+        ToolOutcome.Completed -> if (unanswered != null) Icons.AutoMirrored.Rounded.HelpOutline to MaterialTheme.colorScheme.onSurfaceVariant else Icons.Rounded.Check to MaterialTheme.colorScheme.primary
         ToolOutcome.Failed -> Icons.Rounded.Close to MaterialTheme.colorScheme.error
         ToolOutcome.Preparing -> Icons.Rounded.MoreHoriz to MaterialTheme.colorScheme.onSurfaceVariant
         ToolOutcome.Running -> Icons.Rounded.HourglassTop to MaterialTheme.colorScheme.primary
@@ -2986,7 +3506,7 @@ private fun toolIcon(name: String): androidx.compose.ui.graphics.vector.ImageVec
         ToolOutcome.NoResult -> Icons.AutoMirrored.Rounded.HelpOutline to MaterialTheme.colorScheme.onSurfaceVariant
         ToolOutcome.Stopped -> Icons.Rounded.Stop to MaterialTheme.colorScheme.onSurfaceVariant
     }
-    val label = uiText(toolOutcomeLabel(outcome))
+    val label = uiText(if (unanswered != null) "Not answered" else toolOutcomeLabel(outcome))
     Surface(Modifier.fillMaxWidth().testTag("tool-card").semantics { contentDescription = "$name, $label" + (if (meta.isNotBlank() && outcome != ToolOutcome.Dispatched && outcome != ToolOutcome.NoResult) ", $meta" else "") }, shape = RoundedCornerShape(20.dp), color = MaterialTheme.colorScheme.surfaceContainerHigh) {
         Column(Modifier.padding(horizontal = 12.dp)) {
             Row(Modifier.fillMaxWidth().heightIn(min = 48.dp).clickable(onClickLabel = uiText(if (expanded) "Hide details" else "Details")) { expanded = !expanded; onExpandedChange(expanded) }.testTag("tool-card-toggle"), verticalAlignment = Alignment.CenterVertically) {
@@ -2999,8 +3519,11 @@ private fun toolIcon(name: String): androidx.compose.ui.graphics.vector.ImageVec
                 Spacer(Modifier.width(4.dp))
                 Icon(if (expanded) Icons.Rounded.ExpandLess else Icons.Rounded.ExpandMore, null, Modifier.size(16.dp), tint = MaterialTheme.colorScheme.onSurfaceVariant)
             }
+            val foldedLine = listOfNotNull(answered?.let { uiText("You answered: {0}").replace("{0}", it) }, unanswered?.let { uiText("Not answered") + it.takeIf(String::isNotBlank)?.let { notice -> " · $notice" }.orEmpty() }).joinToString("\n")
+            if (foldedLine.isNotBlank() && !expanded) Text(foldedLine, Modifier.fillMaxWidth().padding(start = 22.dp, bottom = 10.dp).testTag("tool-card-answer"),
+                style = MaterialTheme.typography.bodySmall.contentDirection(), color = MaterialTheme.colorScheme.onSurfaceVariant, maxLines = 2, overflow = androidx.compose.ui.text.style.TextOverflow.Ellipsis)
             if (running) LinearProgressIndicator(Modifier.fillMaxWidth().padding(bottom = 6.dp).height(2.dp), color = MaterialTheme.colorScheme.primary)
-            if (expanded) SelectionContainer { Column(Modifier.padding(bottom = 12.dp).testTag("tool-card-details"), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+            ToolDetailVisibility(expanded) { SelectionContainer { Column(Modifier.padding(bottom = 12.dp).testTag("tool-card-details"), verticalArrangement = Arrangement.spacedBy(6.dp)) {
                 if (outcome == ToolOutcome.Dispatched) Text(uiText("Handed off. See Tasks for the result."), style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
                 tool.string("description").takeIf(String::isNotBlank)?.let { Text(it, style = MaterialTheme.typography.bodySmall.contentDirection(), color = MaterialTheme.colorScheme.onSurfaceVariant, maxLines = 3, overflow = androidx.compose.ui.text.style.TextOverflow.Ellipsis) }
                 val errorInk = MaterialTheme.colorScheme.error
@@ -3023,10 +3546,10 @@ private fun toolIcon(name: String): androidx.compose.ui.graphics.vector.ImageVec
                     }
                     else -> {
                         // JSON reads as labelled rows; plain recorded text keeps its own lines in a bounded scroll area.
-                        val fields = details.arguments
+                        val fields = argumentRows
                         if (fields != null) ToolFieldRows(uiText("Arguments"), fields, "tool-card-arguments")
                         else argumentsText?.let { ToolDetailBlock(uiText("Arguments"), it, "tool-card-arguments", MaterialTheme.colorScheme.onSurface, toolKey) }
-                        val rows = details.result
+                        val rows = resultRows
                         if (resultText.isNotBlank() && !rows.isNullOrEmpty()) ToolFieldRows(resultTitle, rows, "tool-card-result", if (outcome == ToolOutcome.Failed) errorInk else Color.Unspecified, onCopy = copyResult)
                         else if (resultText.isNotBlank()) ToolDetailBlock(resultTitle, resultText, "tool-card-result", if (outcome == ToolOutcome.Failed) errorInk else MaterialTheme.colorScheme.onSurface, toolKey, onCopy = copyResult)
                         else if (outcome == ToolOutcome.Completed || outcome == ToolOutcome.Failed) Text(uiText("Finished with no output."), Modifier.testTag("tool-card-empty-result"), style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
@@ -3035,7 +3558,7 @@ private fun toolIcon(name: String): androidx.compose.ui.graphics.vector.ImageVec
                 // Partial output is shown as such; it never marks the call finished.
                 previewText?.let { ToolDetailBlock(uiText("Preview (partial)"), it, "tool-card-preview", MaterialTheme.colorScheme.onSurface, toolKey) }
                 if (outcome == ToolOutcome.NoResult) Text(uiText("No result saved."), style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
-            } }
+            } } }
         }
     }
 }
@@ -3079,8 +3602,9 @@ private fun toolIcon(name: String): androidx.compose.ui.graphics.vector.ImageVec
             var open by remember(label, value) { mutableStateOf(false) }
             if (index > 0) HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = .45f))
             Column(Modifier.fillMaxWidth().clickable(onClickLabel = uiText(if (open) "Show less" else "Show more")) { open = !open }.padding(vertical = 6.dp).semantics(mergeDescendants = true) {}) {
-                Text(label, style = nativeMetadataStyle(), color = MaterialTheme.colorScheme.onSurfaceVariant, maxLines = 1, overflow = androidx.compose.ui.text.style.TextOverflow.Ellipsis)
-                Text(boundedDetail(value), style = MaterialTheme.typography.bodySmall.contentDirection(), color = color, maxLines = if (open) Int.MAX_VALUE else 3, overflow = androidx.compose.ui.text.style.TextOverflow.Ellipsis)
+                // A row with no value ("Not answered" with no notice) is the statement itself, so it reads as body text.
+                Text(label, style = if (value.isBlank()) MaterialTheme.typography.bodySmall else nativeMetadataStyle(), color = MaterialTheme.colorScheme.onSurfaceVariant, maxLines = 1, overflow = androidx.compose.ui.text.style.TextOverflow.Ellipsis)
+                if (value.isNotBlank()) Text(boundedDetail(value), style = MaterialTheme.typography.bodySmall.contentDirection(), color = color, maxLines = if (open) Int.MAX_VALUE else 3, overflow = androidx.compose.ui.text.style.TextOverflow.Ellipsis)
             }
         }
     }
@@ -3118,23 +3642,25 @@ internal fun composerAttachEnabled(canonical: Boolean, editable: Boolean, callAc
 /** The menu row that sends (or queues) a draft starting with "/" as plain text: like Send, never on a retained page. */
 internal fun sendAsTextEnabled(canonical: Boolean, activeHere: Boolean, unconfirmedSend: Boolean, retainedPage: Boolean): Boolean = canonical && !activeHere && !unconfirmedSend && !retainedPage
 internal fun chatSendInFlight(chat: ChatState): Boolean = chat.uncertain.isNotBlank() && chat.status == "Sending" && chat.queued.none { it.id == chat.uncertain }
+/** P2-11: the transcript is drawn (no skeleton): once the chat is ready, or at once for a chat shown before in this run, whose kept rows draw while its
+ *  saved draft is still being read. The list, its place and its entry are keyed on this, so the chat becoming ready moves nothing. */
+internal fun chatTranscriptShown(chat: ChatState): Boolean = chat.projectionReady || chat.messages.isNotEmpty()
 /**
  * Whether the composer's send action may act. Never on a retained page (the chat stays that chat because Hermes does not serve Beacon for the profile, or because opening it was
  * refused): the page's own line says why, and a tap that did nothing would look like a lost message. Typing there stays allowed and is saved with the chat; only Send follows this rule.
  */
 internal fun composerSendEnabled(editable: Boolean, preparing: Boolean, unconfirmedSend: Boolean, callActive: Boolean, readOnly: Boolean, retainedPage: Boolean): Boolean =
-    editable && !preparing && !unconfirmedSend && !callActive && !readOnly && !retainedPage
-
-/** The confirmation before a resend of a message whose delivery is unconfirmed; one place for the row and the details sheet. */
-private fun resendForm(vm: BeaconViewModel) = ActionForm("Resend?", "", emptyList(), explanation = "It may have arrived already. Resending could post it twice.", actionLabel = "Resend", onResult = { vm.reviewPendingSend(resend = true) })
-private fun resendLocalForm(vm: BeaconViewModel, id: String) = ActionForm("Resend?", "", emptyList(), explanation = "It may have arrived already. Resending could post it twice.", actionLabel = "Resend", onResult = { vm.resendUnresolved(id) })
+    // queue-design-129 (Root msg_a9622bf3c1e8, steer-129): a send on its way or in doubt no longer turns Send off; the tap queues behind it.
+    editable && !preparing && !callActive && !readOnly && !retainedPage
 
 /** The message being sent, as its stored bubble will look (with a clock tick), so its arrival does not shift the list. */
-@Composable private fun SendingMessage(text: String, group: BubbleGroup, bubbleMax: Dp) {
+@Composable private fun SendingMessage(vm: BeaconViewModel, text: String, sentAt: Long, group: BubbleGroup, bubbleMax: Dp) {
     Column(Modifier.fillMaxWidth().padding(top = if (group.startsRun) 10.dp else 3.dp).testTag("sending-message"), horizontalAlignment = Alignment.End) {
-        ChatBubble(own = true, group, bubbleMax, Modifier.alpha(.7f)) {
-            Text(text.ifBlank { uiText("Attachment") }, style = MaterialTheme.typography.bodyLarge)
-            BubbleMeta(System.currentTimeMillis(), SENDING_MESSAGE_ID, SendTick.Pending)
+        PhoneMessageActions(vm, SENDING_MESSAGE_ID, text) { modifier ->
+            ChatBubble(own = true, group, bubbleMax, modifier.alpha(.7f)) {
+                OwnMessageText(text.ifBlank { uiText("Attachment") }, vm, vm.authenticatedScope(), SENDING_MESSAGE_ID)
+                BubbleMeta(sentAt, SENDING_MESSAGE_ID, SendTick.Pending)
+            }
         }
     }
 }
@@ -3167,7 +3693,7 @@ private fun resendLocalForm(vm: BeaconViewModel, id: String) = ActionForm("Resen
 }
 
 @Composable internal fun ChatActivitySheet(
-    activity: BackgroundActivitySummary,
+    activity: BackgroundActivitySummary?,
     stopBackground: (suspend (BackgroundActivityItem) -> String?)? = null,
     onDismiss: () -> Unit,
 ) {
@@ -3188,13 +3714,18 @@ private fun resendLocalForm(vm: BeaconViewModel, id: String) = ActionForm("Resen
                 Modifier.fillMaxWidth().padding(horizontal = 20.dp, vertical = 4.dp).testTag("chat-activity-stop-error").semantics { liveRegion = LiveRegionMode.Polite },
                 style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.error,
             )
-            if (activity.items.isNotEmpty()) {
+            if (activity == null) {
+                // Nothing has settled for this chat yet: the skeleton keeps "nothing running" for a real empty answer.
+                Box(Modifier.fillMaxWidth().padding(horizontal = 20.dp, vertical = 8.dp).testTag("chat-activity-loading")) { SettingsSkeletonRows(3) }
+            } else if (activity.items.isNotEmpty()) {
+                // The count is the work that runs or may still run (status unknown after a failed read); a stopped row stays listed below it.
                 ActivitySection(uiText("Background"), activity.items.size)
                 activity.items.forEach { item ->
                     val stoppingNow = item.id in stopping
-                    val detail = if (stoppingNow) uiText("Stopping…") else listOfNotNull(uiText(item.status), item.elapsedSeconds?.let { uiText("{0}s elapsed").replace("{0}", "$it") }).joinToString(" · ")
+                    // Elapsed time counts only while it runs; a stopped item says Stopped, not a frozen count.
+                    val detail = if (stoppingNow) uiText("Stopping…") else listOfNotNull(uiText(item.status), item.elapsedSeconds?.takeIf { item.running }?.let { uiText("{0}s elapsed").replace("{0}", "$it") }).joinToString(" · ")
                     ActivityRow(
-                        item.title.ifBlank { uiText(item.kind) }, detail, item.running && !stoppingNow,
+                        item.title.ifBlank { uiText(item.kind) }, detail, item.running && !stoppingNow, icon = backgroundItemIcon(item),
                         onStop = stopBackground?.takeIf { item.status == "Running" }?.let { { confirming = item } },
                         stopTag = "chat-activity-stop-${item.id}",
                         stopLabel = uiText("Stop {0}").replace("{0}", item.title.ifBlank { uiText(item.kind) }),
@@ -3237,6 +3768,10 @@ private fun resendLocalForm(vm: BeaconViewModel, id: String) = ActionForm("Resen
     }
 }
 
+/** A background process keeps the terminal glyph a tool card gives it after it stops; every other row keeps the wrench. */
+internal fun backgroundItemIcon(item: BackgroundActivityItem): androidx.compose.ui.graphics.vector.ImageVector =
+    if (item.id.startsWith("process:")) Icons.Rounded.Code else Icons.Rounded.Build
+
 @Composable private fun ActivitySection(label: String, count: Int) {
     Text("$label · $count", Modifier.padding(horizontal = 20.dp, vertical = 8.dp), style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
 }
@@ -3274,7 +3809,9 @@ private fun resendLocalForm(vm: BeaconViewModel, id: String) = ActionForm("Resen
     PromptEntrance(promoted, rememberNativeMotionEnabled()) { Glass { Column(Modifier.promptSettle(settle).padding(16.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
         if (promoted) Text(uiText("Next request"), Modifier.testTag("next-request"), style = MaterialTheme.typography.labelLarge, color = MaterialTheme.colorScheme.primary)
         Text(prompt.string("question", uiText("Question for you")), style = MaterialTheme.typography.titleMedium)
-        if (questions.any { it.string("qid").isBlank() || it.string("question").isBlank() }) {
+        val sent = promptAnswerInFlight(vm, promptScope, "clarify", prompt)
+        if (sent != null) Text(sent, Modifier.testTag("prompt-answer"), style = MaterialTheme.typography.bodyLarge.contentDirection())
+        else if (questions.any { it.string("qid").isBlank() || it.string("question").isBlank() }) {
             Text(uiText("Couldn't read the question. Refresh it."), color = MaterialTheme.colorScheme.error)
             // Re-selecting the open chat keeps what it shows until the new snapshot replaces it; the question that could not be read is asked for again, not kept.
             TextButton(onClick = { vm.selectSession(vm.chat.value.sessionId, dropQuestion = true) }) { Text(uiText("Refresh question")) }
@@ -3307,6 +3844,13 @@ private fun resendLocalForm(vm: BeaconViewModel, id: String) = ActionForm("Resen
  * The card's own guard against moving under a finger ([PromptSettle]): its buttons' place is watched, and a tap is taken only once they have stood still and the finger went down after.
  * One per request, so a card that has only just come up is where it is, not a card that moved.
  */
+@Composable private fun promptAnswerInFlight(vm: BeaconViewModel, scope: Scope?, kind: String, prompt: JSONObject): String? {
+    val answers by vm.answering.collectAsStateWithLifecycle()
+    return scope?.let { owner -> listOf("${kind}_id", "prompt_id", "request_id", "id").firstNotNullOfOrNull {
+        answers[Triple(owner, kind, prompt.string(it))]
+    } }
+}
+
 @Composable private fun rememberPromptSettle(prompt: JSONObject): PromptSettle = remember(prompt.string("approval_id", prompt.string("clarify_id", prompt.string("id")))) { PromptSettle() }
 
 /** Wraps a card button's click: it runs only when the card is still ([PromptSettle.admits]); the check is made when the click arrives, so a move in the last frame is counted. */
@@ -3458,19 +4002,20 @@ private fun chatAction(vm: BeaconViewModel, title: String) {
     }
 }
 
-private fun chatActionIcon(title: String): androidx.compose.ui.graphics.vector.ImageVector = when (title) {
-    "New conversation" -> Icons.Rounded.Add
+/** Keyed by the label the menu row shows ([conversationActionLabel]); the action ids stay as aliases. */
+internal fun chatActionIcon(title: String): androidx.compose.ui.graphics.vector.ImageVector = when (title) {
+    "New conversation", "New chat" -> Icons.Rounded.Add
     "Rename" -> Icons.Rounded.Edit
     "Pin", "Unpin" -> Icons.Rounded.PushPin
     "Archive" -> Icons.Rounded.Archive
     "Unarchive" -> Icons.Rounded.Unarchive
     "Branch" -> Icons.AutoMirrored.Rounded.CallSplit
     "Model & provider", "Reasoning" -> Icons.Rounded.Tune
-    "Toolsets" -> Icons.Rounded.Build
+    "Toolsets", "Tools" -> Icons.Rounded.Build
     "Compress context", "Shorten history" -> Icons.Rounded.UnfoldLess
-    "Undo last turn" -> Icons.AutoMirrored.Rounded.Undo
+    "Undo last turn", "Undo last message" -> Icons.AutoMirrored.Rounded.Undo
     "Usage" -> Icons.Rounded.DataUsage
-    "Delete conversation" -> Icons.Rounded.DeleteOutline
+    "Delete conversation", "Delete chat" -> Icons.Rounded.DeleteOutline
     else -> Icons.Rounded.MoreHoriz
 }
 

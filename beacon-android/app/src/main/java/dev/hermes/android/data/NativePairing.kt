@@ -2,9 +2,11 @@ package dev.hermes.android.data
 
 import android.content.Context
 import android.os.Build
+import dev.hermes.android.BeaconApplication
 import dev.hermes.android.core.Scope
 import dev.hermes.android.core.digest
 import dev.hermes.android.core.json
+import dev.hermes.android.core.recordedMessageTime
 import dev.hermes.android.core.rows
 import dev.hermes.android.core.string
 import kotlinx.coroutines.Dispatchers
@@ -15,14 +17,14 @@ import okhttp3.Response
 import org.json.JSONObject
 import java.io.IOException
 
-internal data class PairedDevice(val id: String, val name: String, val lastSeen: String)
+internal data class PairedDevice(val id: String, val name: String, val lastSeen: String, val createdAt: Long = 0L)
 
-/** Device ids and names only; credentials never reach this snapshot. */
+/** Device display details. Credentials never reach this snapshot. */
 internal const val PAIRED_DEVICES_KEY = "paired-devices"
 internal fun pairedDevicesJson(devices: List<PairedDevice>): org.json.JSONObject =
-    json("devices" to org.json.JSONArray(devices.map { json("id" to it.id, "name" to it.name, "last_seen" to it.lastSeen) }))
+    json("devices" to org.json.JSONArray(devices.map { json("id" to it.id, "name" to it.name, "last_seen" to it.lastSeen, "created_at" to it.createdAt) }))
 internal fun pairedDevicesOf(snapshot: org.json.JSONObject?): List<PairedDevice>? =
-    snapshot?.takeIf { it.has("devices") }?.rows("devices")?.map { PairedDevice(it.string("id"), it.string("name"), it.string("last_seen")) }
+    snapshot?.takeIf { it.has("devices") }?.rows("devices")?.map { PairedDevice(it.string("id"), it.string("name"), it.string("last_seen"), recordedMessageTime(it.opt("created_at"))) }
 
 internal class PairingFailure(message: String, cause: Throwable? = null) : IOException(message, cause)
 internal class DeviceRemovedFailure : IOException("This phone was removed from Beacon on your PC.")
@@ -31,19 +33,60 @@ internal class DeviceRemovedFailure : IOException("This phone was removed from B
 internal fun deviceLinkBody(name: String, deviceId: String?): JSONObject =
     json("device_name" to name).also { body -> deviceId?.let { body.put("device_id", it) } }
 
+internal const val REMOVED_STALL_PURGE_PREFIX = "stall-purge:"
+
 internal object NativePairing {
     private const val PLUGIN_PREFIX = "/api/plugins/beacon/"
     private const val LINK_PATH = "/api/plugins/beacon/devices/link"
     @Volatile private var store: android.content.SharedPreferences? = null
     private val linkLock = Mutex()
+    private val pairingState = Any()
+    private val linkGenerations = mutableMapOf<String, Any>()
+    private var retryStallPurges: () -> Unit = {}
 
     /** Lets every plugin request name this phone, so Hermes updates "last seen" and can refuse a removed phone. */
-    fun attach(context: Context) { store = context.applicationContext.getSharedPreferences("native-pairing", Context.MODE_PRIVATE) }
+    fun attach(context: Context, onRemovalPurges: () -> Unit) = synchronized(pairingState) {
+        retryStallPurges = onRemovalPurges
+        store = context.applicationContext.getSharedPreferences("native-pairing", Context.MODE_PRIVATE)
+    }
+
+    /** Identity captured before a request starts. Completion checks only its generation. */
+    internal class Link(val scope: Scope, val deviceId: String?, val unlinked: Boolean, private val generation: Any?) {
+        private val key = unlinkedKey(scope)
+
+        fun isCurrent(): Boolean = synchronized(pairingState) { linkGenerations[key] === generation }
+
+        fun ifCurrent(action: () -> Unit): Boolean = synchronized(pairingState) {
+            if (!isCurrent()) false else { action(); true }
+        }
+
+        fun withLinked(action: () -> Unit): Boolean = deviceId != null && ifCurrent(action)
+
+        /** A removal can finish its cleanup after its own unlink, up to the next link change. */
+        fun removalPermit(): SignInPermit {
+            var current = generation
+            return { action ->
+                synchronized(pairingState) {
+                    if (unlinked || linkGenerations[key] !== current) false
+                    else {
+                        action()
+                        current = linkGenerations[key]
+                        true
+                    }
+                }
+            }
+        }
+    }
+
+    internal fun capture(scope: Scope): Link = synchronized(pairingState) {
+        val key = unlinkedKey(scope)
+        val unlinked = store?.getBoolean(key, false) == true
+        Link(scope, if (unlinked) null else store?.let { linkedDeviceId(it, scope) }, unlinked, linkGenerations[key])
+    }
 
     /** The linked device ID to send with [path], or null: the link itself never carries one as a header. */
-    internal fun deviceHeader(path: String, scope: Scope): String? =
-        if (scope.nativeProvider.isBlank() || !path.startsWith(PLUGIN_PREFIX) || path == LINK_PATH) null
-        else store?.let { linkedDeviceId(it, scope) }
+    internal fun deviceHeader(path: String, link: Link): String? =
+        link.deviceId?.takeIf { path.startsWith(PLUGIN_PREFIX) && path != LINK_PATH }
     private const val DEVICES_PATH = "/api/plugins/beacon/devices"
     private const val MAX_DEVICE_RESPONSE = 1024 * 1024L
     private val deviceIdPattern = Regex("[A-Za-z0-9_-]{1,128}")
@@ -53,27 +96,55 @@ internal object NativePairing {
      * An [explicit] link (a sign-in, or "Add this phone") also re-adds a phone that was removed on the PC; an automatic one
      * leaves a removed phone alone and returns null.
      */
-    suspend fun link(context: Context, client: BeaconClient, explicit: Boolean = true): String? = linkLock.withLock {
+    suspend fun link(context: Context, client: BeaconClient, explicit: Boolean = true): String? =
+        linkWithAuthority(context, client, explicit)?.deviceId
+
+    /** Keep the sign-in that initiated the request and the generation of any link it replaced itself. */
+    internal suspend fun linkWithAuthority(context: Context, client: BeaconClient, explicit: Boolean, expected: Link? = null,
+        admission: SignInAdmission? = client.capturedSignInAdmission()): Link? = linkLock.withLock {
         require(client.auth.backend == "hermes-dashboard" && client.auth.owner.isNotBlank() && client.scope.nativeProvider.isNotBlank()) {
             "Sign in with Hermes before linking this phone."
         }
         val prefs = context.applicationContext.getSharedPreferences("native-pairing", Context.MODE_PRIVATE)
-        val unlinkedKey = unlinkedKey(client.scope)
-        val unlinked = prefs.getBoolean(unlinkedKey, false)
+        val scope = client.scope
+        val unlinkedKey = unlinkedKey(scope)
+        val unlinked: Boolean
+        val generation: Any?
+        val known: String?
+        synchronized(pairingState) {
+            if (expected != null && (expected.scope != scope || !expected.isCurrent())) throw DeviceRemovedFailure()
+            unlinked = prefs.getBoolean(unlinkedKey, false)
+            generation = linkGenerations[unlinkedKey]
+            known = if (unlinked) null else linkedDeviceId(prefs, scope)
+        }
         if (unlinked && !explicit) return@withLock null
-        val known = deviceId(context, client.scope)
         val result = client.nativeRequest(LINK_PATH, "POST", deviceLinkBody(deviceName(), known))
         val id = result.string("device_id").takeIf(deviceIdPattern::matches)
             ?: throw PairingFailure("Hermes didn't return a valid device for this phone.")
-        if (id != known || unlinked) withContext(Dispatchers.IO) {
-            val saved = prefs.edit().putString(accountKey(client.scope), id).remove(unlinkedKey).commit()
-            if (!saved) throw PairingFailure("This phone linked, but Beacon couldn't save its device ID.")
+        withContext(Dispatchers.IO) {
+            var linked: Link? = null
+            fun commit() {
+                synchronized(pairingState) {
+                    if (linkGenerations[unlinkedKey] !== generation) throw DeviceRemovedFailure()
+                    if (id != known || unlinked) {
+                        val saved = prefs.edit().putString(accountKey(scope), id).remove(unlinkedKey).commit()
+                        linkGenerations[unlinkedKey] = Any()
+                        if (!saved) throw PairingFailure("This phone linked, but Beacon couldn't save its device ID.")
+                    }
+                    linked = Link(scope, id, false, linkGenerations[unlinkedKey])
+                }
+            }
+            // The app publishes a saved admission before linking. Storeless clients serve isolated fixtures.
+            if (admission == null && client.holdsSignInAdmission() && client.capturedSignInAdmission() == null) commit()
+            else if (!(context.applicationContext as BeaconApplication).auth.withCurrentSignIn(scope.origin, admission, ::commit)) {
+                throw PairingFailure("Sign in with Hermes before linking this phone.")
+            }
+            linked
         }
-        id
     }
 
-    suspend fun devices(client: BeaconClient): List<PairedDevice> {
-        val request = client.request(DEVICES_PATH, mapOf("beacon_profile" to client.auth.profile)).build()
+    suspend fun devices(client: BeaconClient, permit: StallPermit = client.stallPermit()): List<PairedDevice> {
+        val request = client.request(DEVICES_PATH, mapOf("beacon_profile" to permit.scope.profile), stalls = permit).build()
         return client.nativeResponse(request, 20_000) { readDevices(it) }
     }
 
@@ -99,11 +170,22 @@ internal object NativePairing {
     /** This phone was removed on the PC. Dropping the 1.1.1 key too keeps it from being linked again by the copy above, and the mark stops an automatic link. */
     fun clearDeviceId(context: Context, scope: Scope) {
         if (scope.nativeProvider.isBlank()) return
-        context.applicationContext.getSharedPreferences("native-pairing", Context.MODE_PRIVATE)
-            .edit().remove(accountKey(scope)).remove(legacyAccountKey(scope)).putBoolean(unlinkedKey(scope), true).apply()
+        synchronized(pairingState) {
+            val key = unlinkedKey(scope)
+            val saved = context.applicationContext.getSharedPreferences("native-pairing", Context.MODE_PRIVATE)
+                .edit().remove(accountKey(scope)).remove(legacyAccountKey(scope)).putBoolean(key, true)
+                .putBoolean("$REMOVED_STALL_PURGE_PREFIX${scope.origin.digest()}", true).commit()
+            linkGenerations[key] = Any()
+            if (!saved) android.util.Log.w("BeaconPairing", "Could not retain device removal")
+            retryStallPurges()
+        }
     }
 
-    private fun unlinkedKey(scope: Scope) = "unlinked:${accountKey(scope).removePrefix("device:")}"
+    internal fun unlinkedKey(scope: Scope) = "unlinked:${accountKey(scope).removePrefix("device:")}"
+
+    internal fun mayReadLegacyAttachment(scope: Scope): Boolean = synchronized(pairingState) {
+        store?.getBoolean(unlinkedKey(scope), false) != true
+    }
 
     internal fun accountKey(scope: Scope) ="device:${if (scope.nativeProvider.isEmpty()) "${scope.origin}\u0000${scope.owner}".digest() else scope.copy(profile = "", session = "").key}"
     private fun legacyAccountKey(scope: Scope) = accountKey(scope.copy(nativeProvider = ""))
@@ -125,6 +207,7 @@ internal object NativePairing {
                 id,
                 row.string("name").filterNot(Char::isISOControl).take(128).ifBlank { "Android device" },
                 row.string("last_seen").filterNot(Char::isISOControl).take(128),
+                recordedMessageTime(row.opt("created_at")),
             )
         }
     }

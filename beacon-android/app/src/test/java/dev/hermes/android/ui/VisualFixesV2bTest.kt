@@ -19,19 +19,22 @@ class VisualFixesV2bTest {
 
     // Item 3: a Failed chip shows a short reason.
 
-    @Test fun aFailedScheduleShowsTheFirstLineOfItsError() {
-        assertEquals("Gateway timed out", scheduleFailureReason(failed("Gateway timed out")))
-        assertEquals("Gateway timed out", scheduleFailureReason(failed("\n  Gateway timed out  \nTraceback (most recent call last):\n  File x")))
+    @Test fun runErrorsFromAnAdapterUseTheDeliveryLine() {
+        assertEquals(dev.hermes.android.tasks.DELIVERY_FAILED_LINE, scheduleFailureReason(failed("live adapter send failed: That thread is no longer available")))
+        assertEquals(dev.hermes.android.tasks.DELIVERY_FAILED_LINE, scheduleFailureReason(failed("live adapter delivery to phone failed: That thread is no longer available")))
     }
 
-    @Test fun aLongReasonIsCutShort() {
-        val reason = scheduleFailureReason(failed("x".repeat(200)))
-        assertEquals(FAILURE_REASON_MAX, reason.length)
-        assertTrue(reason.endsWith("…"))
-        assertEquals("short", scheduleFailureReason(failed("short")))
-        assertEquals("", scheduleFailureReason(failed("[blocked_config] delivery platform 'phone' is not a known channel")))
-        assertEquals("", scheduleFailureReason(failed("delivery_platform_unknown")))
-        assertEquals("Couldn't reach the server, it's down", scheduleFailureReason(failed("Couldn't reach the server, it's down")))
+    @Test fun unrecognizedReasonsLeaveOnlyTheFailedChip() {
+        for (reason in listOf(
+            "Couldn't reach the server, it's down",
+            "RuntimeError: The model stopped responding",
+            "Script exited with code 1\nNo report today",
+            "delivery_platform_unknown",
+            "agent's untagged error",
+            "x".repeat(200),
+        )) {
+            assertEquals(reason, "", scheduleFailureReason(failed(reason)))
+        }
     }
 
     @Test fun noReasonIsShownWhenThereIsNoneOrTheJobDidNotFail() {
@@ -47,6 +50,57 @@ class VisualFixesV2bTest {
     @Test fun aDeliveryFailureIsShownOnceBelowTheScheduleNotAgainOnTheChip() {
         val delivery = failed("That thread is no longer available", status = "delivery_failed").put("last_delivery_error", "That thread is no longer available")
         assertEquals("", scheduleFailureReason(delivery))
+    }
+
+    @Test fun failuresBeforeStartSayTheScheduleDidNotRun() {
+        for (reason in listOf(
+            "Dispatch claim rejected; execution was not started.",
+            "Executor dispatch failed: worker pool exhausted",
+            "Dispatch preparation failed: ValueError: Synthetic preparation error",
+            "[blocked_config] delivery platform 'phone' is not a known channel",
+            "[blocked_config:silent] delivery platform 'phone' is not a known channel",
+            "Failed to compute next run for recurring schedule (is the 'croniter' package installed in the gateway's Python env?)",
+        )) {
+            assertEquals(reason, "Didn't run.", scheduleFailureReason(failed(reason)))
+        }
+        assertEquals("Didn't run.", scheduleFailureReason(failed("", status = "blocked_config").put("state", "error")))
+    }
+
+    @Test fun aShutdownOrStaleClaimSaysTheRunWasInterrupted() {
+        for (reason in listOf(
+            "Interrupted by shutdown before terminal completion.",
+            "Interrupted by gateway shutdown before the run finished (tool subprocess was killed mid-flight).",
+            "Gateway shutdown (restart) killed the job's tool subprocess before the run finished.",
+            "Stale in-flight claim force-released after 21.0m (allowance 20.0m); previous run never released the scheduler in-flight guard",
+        )) {
+            assertEquals(reason, "The run was interrupted.", scheduleFailureReason(failed(reason)))
+        }
+    }
+
+    @Test fun aScriptTimeoutHasItsOwnLine() {
+        assertEquals("The script timed out.", scheduleFailureReason(failed("Script timed out after 120s: /synthetic/scripts/report.py")))
+    }
+
+    @Test fun aMissingScriptOrInterpreterPointsToTheSettings() {
+        assertEquals("Check the script settings.", scheduleFailureReason(failed("Script not found: /synthetic/scripts/report.py. Cron scripts are looked up only in this profile's folder")))
+        assertEquals("Check the script settings.", scheduleFailureReason(failed("Interpreter not found: /synthetic/bin/python")))
+        assertEquals("Check the script settings.", scheduleFailureReason(failed("Cannot run .sh/.bash script 'report.sh': bash not found on PATH. Install bash or use a different interpreter.")))
+    }
+
+    @Test fun anEmptyReplyHasItsOwnLine() {
+        assertEquals("No reply came back.", scheduleFailureReason(failed("Agent completed but produced empty response (model error, timeout, or misconfiguration)")))
+    }
+
+    @Test fun refusingEveryToolHasItsOwnLine() {
+        assertEquals("Its tools were blocked.", scheduleFailureReason(failed(
+            "RuntimeError: Every tool call in this run was refused before it ran (by a plugin, guardrail, scope, terminal guard or approval policy); no work was done."
+        )))
+    }
+
+    @Test fun theSchedulesFixedLineHasArabic() {
+        val catalog = JSONObject(File(app, "src/main/assets/native-locales.json").readText(Charsets.UTF_8).removePrefix("\uFEFF"))
+        assertTrue(catalog.getJSONObject("ar").optString("didn't run.").isNotBlank())
+        assertTrue(catalog.getJSONObject("ar").optString("added {0}").isNotBlank())
     }
 
     // Item 4: one relative-time format.

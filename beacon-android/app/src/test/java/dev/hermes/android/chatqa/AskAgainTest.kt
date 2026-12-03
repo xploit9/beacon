@@ -53,11 +53,11 @@ class AskAgainTest {
     @Test fun theRouteResendsTheSavedAttachmentsAndKeepsThemWhenTheAnswerIsLost() {
         val route = body(source("data/NativeOperations.kt"), "\"/api/chat/start\", \"/api/chat/steer\" -> {", "\"/api/chat/cancel\" -> {")
         // Chat join: the files are read once, for CHAT-121's checks and for staging; a resubmit has none.
-        assertTrue("no new staging when asked again", route.contains("val files = if (resubmit) emptyList() else d.rows(\"attachments\")") &&
-            route.contains("for (attachment in files) {"))
-        assertTrue("the saved staged attachments go", route.contains("canonicalAttachments.put(staged.getJSONObject(index))"))
+        assertTrue("no new staging when asked again", route.contains("val files = if (resubmit) emptyList() else withContext(Dispatchers.IO)") &&
+            route.contains("for ((attachment, kept, data) in files) {"))
+        assertTrue("the saved staged attachments go", route.contains("canonicalAttachments.put(part)") && route.contains("refs.add(part.getString(\"ref_text\"))"))
         assertTrue("only a Hermes with session authority is asked again", route.contains("if (!lease.authority) throw NativeTurnNotSent(\"This Hermes is not asked again.\")"))
-        assertTrue("a lost answer carries its staged attachments", route.contains("throw NativeSubmitUnknown(canonicalAttachments, error)"))
+        assertTrue("a lost answer carries its staged attachments", route.contains("throw NativeSubmitUnknown(stagedPayload, error)"))
         val lost = Class.forName("dev.hermes.android.data.NativeSubmitUnknown").declaredConstructors.single().apply { isAccessible = true }
             .newInstance(JSONArray(), IOException("socket")) as Throwable
         assertTrue("a lost answer is still an unknown outcome", call("answerLost", lost) as Boolean)
@@ -69,14 +69,16 @@ class AskAgainTest {
         assertTrue(askable(record("id" to "s", "draft" to Draft("Text only").encode(), "submission_id" to "submission-2")))
         assertFalse("a record saved without a submission id", askable(record("id" to "legacy-send", "draft" to Draft("Old words").encode())))
         assertFalse("attachments whose staged copies were not saved", askable(record("id" to "s", "draft" to Draft("With file", attachments = listOf(JSONObject().put("name", "a.png"))).encode(), "submission_id" to "submission-3")))
+        assertFalse("a deleted-chat Retry checks the receipt", askable(record("id" to "s", "draft" to Draft("Retained words").encode(),
+            "submission_id" to "submission-4", "deleted_retry_chat" to "deleted-chat", "deleted_retry_admission" to "previous-sign-in")))
         val vm = source("BeaconViewModel.kt")
         val ask = body(vm, "    private fun askAgainUnconfirmed(): Job? {", "\n    }\n")
         // A removed send has no record and no pending entry left (fix 4), and these are all the ask reads.
         assertTrue(ask.contains("val send = pending[scope.key]?.takeIf(::askableAgain) ?: return null"))
         assertTrue("a Hermes without session authority keeps today's bubble", ask.contains("if (!c.nativeSessionAuthority()) return@launch"))
         assertTrue(ask.indexOf("nativeSessionAuthority()") < ask.indexOf("c.post(\"/api/chat/start\", askAgainBody(scope, send))"))
-        val saved = body(vm, "    private suspend fun askAgainSaved(owner: Scope, scope: Scope): Boolean {", "\n    }\n")
-        assertTrue(saved.contains("val raw = app.cache.read(scope, \"pending\") ?: return true"))
+        val saved = body(vm, "    private suspend fun askAgainSaved(owner: Scope, scope: Scope, raw: String): Boolean {", "\n    }\n")
+        assertTrue(saved.contains("app.cache.read(scope, \"pending\") != raw"))
         assertTrue(saved.contains("if (!c.nativeSessionAuthority()) return false"))
         assertTrue(saved.indexOf("nativeSessionAuthority()") < saved.indexOf("c.post(\"/api/chat/start\", askAgainBody(scope, send))"))
         val remove = body(vm, "    fun removePendingSend() = viewModelScope.launch {", "\n    }\n")
@@ -85,9 +87,13 @@ class AskAgainTest {
 
     @Test fun onceEachTimeHermesAnswersAgainAndWhenTheChatOpens() {
         val vm = source("BeaconViewModel.kt")
-        assertTrue("network back", vm.contains("connect(_ui.value.origin) else { hermesAnsweredAgain(); followMutedReply(); drainOpenQueue(); drainOfflineOutbox() }"))
+        val network = body(vm, "    private fun reconnectWhenNetworkReturns()", "\n    }\n")
+        assertTrue("network back reconnects with its proof or drains the existing connection",
+            network.contains("connect(_ui.value.origin, null, retryStalls = stalls)") &&
+                network.contains("else { hermesAnsweredAgain(); followMutedReply(); drainOpenQueue(); drainOfflineOutbox() }"))
         assertTrue("Hermes' reach check through", vm.contains("if (hermesWasUnreachable) { hermesWasUnreachable = false; hermesAnsweredAgain() }"))
-        assertTrue("connected again", vm.contains("client = next; cachedOwnerScope = null; retireSavedDrafts(null)\n            // Follow-up 5: connected again; a lost answer is asked once more (by the chat's selection, or below).\n            bumpReachEpoch()"))
+        val connect = body(vm, "    private suspend fun connectOnScreen(", "\n    }\n")
+        assertTrue("installation precedes the new reach epoch", connect.indexOf("publishClient(next, next.capturedSignInAdmission())") in 0 until connect.indexOf("bumpReachEpoch()"))
         assertTrue(vm.contains("            askAgainUnconfirmed()\n            drainOfflineOutbox()\n        } catch (e: Throwable) {"))
         val open = body(vm, "                if (pending.containsKey(scope.key)) {", "\n                }\n")
         assertTrue("the opened chat asks", open.contains("askAgainUnconfirmed()"))
@@ -100,7 +106,8 @@ class AskAgainTest {
         val finished = ask.substringAfter("\"terminal\" -> {", "").substringBefore("\"unknown\" -> {")
         assertTrue(finished.contains("renderSession(history, scope)"))
         // Hermes' own row for the submission shows the message, so the phone's copy goes; without that row the copy stays settled.
-        assertTrue(finished.contains("send.submissionId) != null) { updateQueued(scope, send.id) { null }; forgetPendingAttachments(scope, send.submissionId) }"))
+        assertTrue(finished.contains("updateQueued(scope, send.id, submissionId = send.submissionId) { null }") &&
+            finished.contains("forgetPendingAttachments(scope, send.submissionId)"))
         val row = { id: Any, meta: Any? -> JSONObject().put("role", "user").put("row_id", id).put("display_metadata", meta ?: JSONObject.NULL) }
         val rows = listOf(row(11, JSONObject().put("submission_id", "other")), row(12, JSONObject().put("submission_id", "submission-9")),
             row(13, "{\"submission_id\": \"submission-10\"}"), JSONObject().put("role", "assistant").put("row_id", 14).put("display_metadata", JSONObject().put("submission_id", "submission-11")))
@@ -112,9 +119,14 @@ class AskAgainTest {
         assertTrue(ask.contains("if (unconfirmed && sourceScope == scope && request.current() && pending[scope.key]?.id == send.id) _chat.update { it.copy(uncertain = send.id, status = \"\") }"))
         // The lost answer of a send is asked the next time Hermes answers, not in the same one.
         val send = body(vm, "            val lostAnswer = attempted && answerLost(e)", "            val notSent = e is NativeTurnNotSent || requestNeverSent(e)")
-        assertTrue(send.contains("askedAgain[send.id] = reachEpoch") && send.contains("rememberOutbox(scope)"))
-        val look = body(vm, "    private fun lookForHermesAfterLostAnswer(origin: String) {", "\n    }\n")
-        assertTrue(look.contains("if (answered && client === active) { hermesAnsweredAgain(); drainOfflineOutbox() }") && !look.contains("while ("))
+        assertTrue(send.contains("askAgainUnconfirmed() != null") && send.contains("rememberOutbox(scope)"))
+        val look = body(vm, "    private fun lookForHermesAfterLostAnswer(source: BeaconClient) {", "\n    }\n")
+        val statusRead = "c.get(\"/api/status\")"
+        assertEquals("only one status read", 1, Regex(Regex.escape(statusRead)).findAll(look).count())
+        assertTrue("probe starts only under the sign-in that lost the answer",
+            look.contains("it.scope.sameAccount(source.scope)") && look.indexOf("if (!permit {}) return@launch") in 0 until look.indexOf(statusRead))
+        assertTrue(look.contains("if (answered && client === active && permit {}) { hermesAnsweredAgain(); drainOfflineOutbox() }") &&
+            !look.contains("while (") && !look.contains("delay("))
     }
 
     @Test fun hermesHoldingAnotherPayloadShowsItsRowAndSendsNothing() {
@@ -132,19 +144,21 @@ class AskAgainTest {
         assertTrue(ask.contains("if (admissionConflict(e) && request.current() && pending[scope.key] === send) { unconfirmed = false; forgetAnsweredCopy(scope, send, c, request) }"))
         val forget = body(vm, "    private suspend fun forgetAnsweredCopy(", "\n    }\n")
         assertTrue("Hermes' history is shown", forget.contains("renderSession(c.get(\"/api/session\", mapOf(\"session_id\" to scope.session)), scope)"))
-        assertTrue(forget.contains("deletePending(send)") && forget.contains("updateQueued(scope, send.id) { null }"))
+        assertTrue(forget.contains("finishClaim(send, deletedRetryAccepted = false) { null } else deletePending(send)"))
         for (step in listOf("/api/chat/start", "drainQueued", "reviewPendingSend", "rememberOutbox")) assertFalse("never $step", forget.contains(step))
-        val saved = body(vm, "    private suspend fun askAgainSaved(owner: Scope, scope: Scope): Boolean {", "\n    }\n")
+        val saved = body(vm, "    private suspend fun askAgainSaved(owner: Scope, scope: Scope, raw: String): Boolean {", "\n    }\n")
         assertTrue(saved.contains("admissionConflict(e)"))
     }
 
     @Test fun theOutboxSavesEachSendAndSettlesALostOneBeforeAnythingBehindIt() {
         val vm = source("BeaconViewModel.kt")
-        val waiting = body(vm, "    private suspend fun sendWaiting(owner: Scope, scope: Scope): Boolean {", "\n    }\n")
-        assertTrue("settled first", waiting.indexOf("if (!askAgainSaved(owner, scope)) return true") in 0 until waiting.indexOf("nextOfflineToSend(draft)"))
-        val save = waiting.indexOf("optionalLocalSave { app.cache.write(scope, \"pending\", record.encode(), true) }")
-        assertTrue("saved before it goes", save in 0 until waiting.indexOf("val o = c.post(\"/api/chat/start\""))
-        assertTrue("a lost answer is kept to be asked", waiting.contains("if (lostAnswer) { askedAgain[record.id] = reachEpoch; optionalLocalSave { app.cache.write(scope, \"pending\", record.copy(staged = lostStaged).encode(), true) } }"))
-        assertTrue("and holds the box", waiting.contains("if (lostAnswer) return true"))
+        val waiting = body(vm, "    private suspend fun sendWaiting(owner: Scope, scope: Scope) {", "\n    }\n")
+        val settling = waiting.indexOf("if (!askAgainSaved(owner, scope, raw)) return")
+        val nextRow = waiting.indexOf("nextOutboxToSend(draft)")
+        assertTrue("settled first", settling in 0 until nextRow)
+        assertTrue("the next pass re-reads the receipt before selecting another row", waiting.substring(settling, nextRow).contains("continue"))
+        val save = waiting.indexOf("app.cache.claimQueued(record, closed = true)")
+        assertTrue("claimed before it goes", save in 0 until waiting.indexOf("c.post(\"/api/chat/start\""))
+        assertTrue("a lost answer keeps the staged request", waiting.contains("app.cache.replacePending(scope, record.encode(), prepared)"))
     }
 }

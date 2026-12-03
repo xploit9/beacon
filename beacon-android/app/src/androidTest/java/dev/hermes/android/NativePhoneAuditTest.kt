@@ -7,7 +7,7 @@ import androidx.lifecycle.ViewModelProvider
 import androidx.test.platform.app.InstrumentationRegistry
 import dev.hermes.android.core.*
 import dev.hermes.android.ui.recordError
-import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.*
 import org.json.JSONObject
 import org.junit.Assert.*
 import org.junit.Assume.assumeTrue
@@ -17,7 +17,9 @@ import java.io.File
 
 /** Opt-in real Activity + native backend reads. No personal notes, skills or server updates are saved. */
 class NativePhoneAuditTest {
-    @get:Rule val compose = createAndroidComposeRule<BeaconActivity>()
+    /** The staged demo sign-in, before the activity: it signs in and marks the phone set up, as every other live class does. */
+    @get:Rule(order = 0) val signIn = dev.hermes.android.voice.DemoCallSignIn("beaconLiveUi")
+    @get:Rule(order = 1) val compose = createAndroidComposeRule<BeaconActivity>()
     private val args get() = InstrumentationRegistry.getArguments()
     private lateinit var vm: BeaconViewModel
     private val steps = mutableListOf<String>()
@@ -40,25 +42,70 @@ class NativePhoneAuditTest {
         File(dir, "steps.json").writeText(org.json.JSONArray(steps).toString(), Charsets.UTF_8)
     }
     private fun navigate(name: String) {
-        if (!vm.ui.value.showSessions) {
-            waitFor { compose.onAllNodesWithTag("navigation-toggle").fetchSemanticsNodes().isNotEmpty() || compose.onAllNodesWithContentDescription("Back").fetchSemanticsNodes().isNotEmpty() }
-            repeat(8) {
-                if (compose.onAllNodesWithTag("navigation-toggle").fetchSemanticsNodes().isEmpty()) compose.onNodeWithContentDescription("Back").performClick()
-            }
-            compose.onNodeWithTag("navigation-toggle").performClick()
+        // Memory is the profile's own page, not one of the drawer's eight tiles in normal chats (Bot Mode puts it in the Projects
+        // slot): it is opened through the Settings rows and the profile's own Memory row, the controls a phone shows.
+        if (name == "Memory") {
+            navigate("Settings")
+            click("Profiles & model"); click("Profiles")
+            waitFor { vm.phoneSettings.bots.value.profiles.isNotEmpty() && !vm.phoneSettings.bots.value.loading }
+            visible(hasTestTag("profile-open:default")).performClick()
+            waitFor { vm.phoneSettings.bots.value.selected != null && !vm.phoneSettings.bots.value.loading }
+            visible(hasTestTag("profile-memory")).performClick()
+            waitFor { vm.ui.value.morePage == "Memory" }
+            steps.add("Navigation: $name")
+            return
         }
-        compose.onNodeWithTag("navigation-${name.lowercase()}").performScrollTo().performClick()
+        val tag = "navigation-${name.lowercase()}"
+        fun present(t: String) = compose.onAllNodesWithTag(t).fetchSemanticsNodes().isNotEmpty()
+        // A closed drawer keeps its content composed; on screen means its sheet is laid out inside the window, not off its left edge.
+        fun onScreen(t: String) = compose.onAllNodesWithTag(t).fetchSemanticsNodes().any { node ->
+            node.boundsInRoot.width > 0 && node.boundsInRoot.left >= 0
+        }
+        fun drawerShown() = onScreen("navigation-menu")
+        fun drawerReady() = onScreen(tag) || onScreen("navigation-more")
+        // The header's own toggle is the entry control: it must exist, be enabled, carry its click action and open the drawer. A tap
+        // right after sign-in can race the first drawer settle, so a phone user's tap is repeated before the audit fails.
+        if (!drawerShown()) {
+            if (vm.ui.value.tab != "Chat") compose.runOnIdle { vm.tab("Chat") }
+            compose.waitForIdle()
+            val toggle = compose.onNodeWithTag("navigation-toggle", useUnmergedTree = true)
+            toggle.assertExists().assertIsEnabled().assertHasClickAction()
+            var opened = false
+            repeat(3) {
+                if (opened) return@repeat
+                toggle.performClick()
+                compose.waitForIdle()
+                opened = runCatching { compose.waitUntil(3_000) { drawerShown() } }.isSuccess
+            }
+            try {
+                compose.waitUntil(10_000) { opened || drawerShown() }
+            } catch (timeout: Throwable) {
+                val navigationTags = compose.onAllNodes(hasTestTag("navigation-menu") or hasTestTag("navigation-toggle")).fetchSemanticsNodes().size
+                throw AssertionError("drawer for '$name': tab=${vm.ui.value.tab} showSessions=${vm.ui.value.showSessions} " +
+                    "morePage='${vm.ui.value.morePage}' toggle=${present("navigation-toggle")} menu=${present("navigation-menu")} shown=${drawerShown()} " +
+                    "settings=${present("navigation-settings")} skills=${present("navigation-skills")} more=${present("navigation-more")} " +
+                    "navigationNodes=$navigationTags", timeout)
+            }
+        }
+        if (!onScreen(tag)) {
+            compose.onNodeWithTag("navigation-more").performClick()
+            compose.waitForIdle()
+            compose.waitUntil(10_000) { onScreen(tag) }
+        }
+        compose.onNodeWithTag(tag).performScrollTo().performClick()
         compose.waitForIdle()
         steps.add("Navigation: $name")
     }
     @Test(timeout = 600_000) fun nativeSettingsAndConversationJourneys() {
         assumeTrue(args.getString("beaconLiveUi") == "1")
+        assumeTrue("Opt-in: device-test.py --isolated with a staged demo sign-in", signIn.staged)
         require(compose.activity.packageName.endsWith(".debug"))
-        val credentials = JSONObject(File(compose.activity.filesDir, "live-auth.json").readText(Charsets.UTF_8).removePrefix("\uFEFF"))
+        // The staged demo sign-in names the Hermes it belongs to (demo-fixture.py writes it); a build with native.origin set keeps that value.
+        val origin = signIn.origin
+        require(origin.startsWith("https://")) { "The audit needs the staged demo sign-in (device-test.py --isolated)" }
         val app = compose.activity.application as BeaconApplication
         compose.runOnIdle { vm = ViewModelProvider(compose.activity)[BeaconViewModel::class.java] }
-        runBlocking { loginLiveTest(app, BuildConfig.DEFAULT_ORIGIN, credentials) }
-        compose.runOnIdle { vm.connect(BuildConfig.DEFAULT_ORIGIN) }
+        compose.runOnIdle { vm.connect(origin) }
         waitFor { vm.ui.value.authenticated && vm.client != null && !vm.ui.value.loading }
         assertEquals("default", vm.ui.value.profile)
         args.getString("auditTheme")?.let { theme ->
@@ -100,9 +147,15 @@ class NativePhoneAuditTest {
             click("Cancel edit"); compose.onNodeWithText("Discard changes").performClick()
             steps.add("Memory reads both documents; cancel protects unsaved edits")
 
-            navigate("Settings"); click("Profiles")
+            // The hub groups the old top-level rows: Profiles lives under Profiles & model, Tools under Tools & MCP, and so on.
+            navigate("Settings"); click("Profiles & model"); click("Profiles")
             waitFor { vm.phoneSettings.bots.value.profiles.isNotEmpty() && !vm.phoneSettings.bots.value.loading }
             capture("profiles")
+            // The Memory page above was opened through this profile, so Profiles can return on its detail; its own Back shows the list.
+            if (compose.onAllNodesWithTag("profile-open:default").fetchSemanticsNodes().isEmpty()) {
+                compose.onNodeWithContentDescription("Back").performClick()
+                compose.waitForIdle()
+            }
             compose.onNodeWithTag("profile-open:default").performScrollTo().performClick()
             waitFor { vm.phoneSettings.bots.value.selected != null && !vm.phoneSettings.bots.value.loading }
             click("Model")
@@ -114,6 +167,7 @@ class NativePhoneAuditTest {
             steps.add("Profile purpose/model reader, configured search and cancel")
 
             navigate("Settings")
+            // The category rows carry their own labels: Tools (route Tools & commands) and File backups (Session checkpoints).
             click("Tools & MCP"); click("Tools")
             waitFor { vm.data.value["native-tools"] != null }
             assertEquals("", recordError(vm.data.value["native-tools"]))
@@ -122,23 +176,28 @@ class NativePhoneAuditTest {
             click("MCP servers")
             waitFor { vm.data.value["native-mcp"] != null }
             assertEquals("", recordError(vm.data.value["native-mcp"]))
-            field("Search MCP servers").performTextReplacement("tool_gateway_research")
+            // The owner's Hermes has tool_gateway_research; the demo serves its own server. Test whichever this Hermes lists.
+            val mcpNames = vm.data.value["native-mcp"]?.rows("servers")?.map { it.string("name") }.orEmpty()
+            val mcpTarget = "tool_gateway_research".takeIf { it in mcpNames } ?: mcpNames.firstOrNull().orEmpty()
+            require(mcpTarget.isNotBlank()) { "This Hermes lists no MCP server to test" }
+            field("Search MCP servers").performTextReplacement(mcpTarget)
             androidx.test.espresso.Espresso.closeSoftKeyboard()
             click("Test")
-            waitFor { vm.data.value["mcp-test:tool_gateway_research"] != null }
-            assertTrue(vm.data.value.getValue("mcp-test:tool_gateway_research").optBoolean("ok"))
+            waitFor { vm.data.value["mcp-test:" + mcpTarget] != null }
+            assertTrue(vm.data.value.getValue("mcp-test:" + mcpTarget).optBoolean("ok"))
             capture("connections")
             steps.add("Profile-scoped tool groups and MCP connection controls")
 
             navigate("Settings")
-            click("Server & support"); click("Health")
+            click("Server"); click("Health")
             waitFor { vm.phoneSettings.server.value.version.isNotBlank() && !vm.phoneSettings.server.value.loading }
             assertEquals("", vm.phoneSettings.server.value.error)
             capture("health")
             compose.onNodeWithContentDescription("Back").performClick(); click("Logs")
             waitFor { !vm.phoneSettings.server.value.loading }
             compose.onNodeWithText("Search log entries").performScrollTo().performTextReplacement("beacon-audit-no-such-entry")
-            click("Refresh"); waitFor { !vm.phoneSettings.server.value.loading }
+            // The redesign reloads the log after the search pause; the old Refresh button is gone.
+            waitFor { !vm.phoneSettings.server.value.loading && vm.phoneSettings.server.value.logSearch == "beacon-audit-no-such-entry" && vm.phoneSettings.server.value.logs.isEmpty() }
             assertTrue(vm.phoneSettings.server.value.logs.isEmpty())
             compose.onNodeWithContentDescription("Back").performClick(); click("Server updates")
             waitFor { vm.phoneSettings.server.value.update != null && !vm.phoneSettings.server.value.loading }
@@ -150,9 +209,12 @@ class NativePhoneAuditTest {
             steps.add("Health, log search, update check/status, checkpoint reads")
 
             navigate("Settings"); click("Notifications")
-            waitFor { vm.data.value["push-status"] != null }
-            assertEquals("", recordError(vm.data.value["push-status"]))
-            waitFor { compose.onAllNodes(hasText("Checking notification status", substring = true)).fetchSemanticsNodes().isEmpty() }
+            // Without a Firebase config (a worktree build) the page never asks for the push record; the screen is still read.
+            if (vm.app.firebaseConfigured) {
+                waitFor { vm.data.value["push-status"] != null }
+                assertEquals("", recordError(vm.data.value["push-status"]))
+                waitFor { compose.onAllNodes(hasText("Checking notification status", substring = true)).fetchSemanticsNodes().isEmpty() }
+            }
             capture("notifications")
             navigate("Cron"); waitFor { vm.data.value["crons"] != null }
             compose.onNodeWithContentDescription("Refresh schedules").performClick()
@@ -165,12 +227,14 @@ class NativePhoneAuditTest {
             steps.add("Notifications, schedules refresh, Kanban and Projects routes")
 
             if (args.getString("auditCase", "compact") == "compact") {
-                if (!vm.ui.value.showSessions) compose.onNodeWithTag("navigation-toggle").performClick()
+                if (!vm.ui.value.showSessions) compose.onNodeWithTag("navigation-toggle", useUnmergedTree = true).performClick()
                 val previousSession = vm.chat.value.sessionId
                 compose.onNodeWithTag("navigation-new-chat").performScrollTo().performClick()
                 waitFor { vm.chat.value.sessionId.isNotBlank() && vm.chat.value.sessionId != previousSession && !vm.ui.value.newChatOpening }
                 val stored = vm.chat.value.sessionId
                 File(compose.activity.filesDir, "phone-audit-owned.json").writeText(JSONObject().put("session_id", stored).put("prompt", "Reply with the word verified.").toString())
+                var hideAttempted = false
+                var removed = false
                 try {
                     compose.onNodeWithText("Message ${dev.hermes.android.data.currentAssistantName}").performTextInput("Reply with the word verified.")
                     compose.onNodeWithTag("message-send").performClick()
@@ -181,8 +245,44 @@ class NativePhoneAuditTest {
                     capture("chat-completed")
                     steps.add("Native text response completes and clears working state")
                 } finally {
-                    runBlocking { vm.client?.detached()?.let { c -> try { c.nativeSession(stored).let { binding -> c.nativeRpc("session.interrupt", json("session_id" to binding.runtimeSessionId)); c.nativeRpc("session.set_hidden", json("session_id" to stored, "hidden" to true)); c.nativeRpc("session.close", json("session_id" to binding.runtimeSessionId)) } } finally { c.closeNative() } } }
+                    // Cleanup only: a generation the gateway has already moved past must not fail the audit's own readings. Each
+                    // step is attempted on its own, so a refused interrupt cannot skip hiding the session; the failures are recorded.
+                    val failures = linkedMapOf<String, String>()
+                    runBlocking {
+                        val c = vm.client?.detached()
+                        if (c == null) {
+                            failures["client"] = "no signed-in client to clean up with"
+                            return@runBlocking
+                        }
+                        try {
+                            val binding = runCatching { c.nativeSession(stored) }.getOrElse { error ->
+                                failures["session"] = "${error.javaClass.simpleName}: ${error.message?.take(160)}"
+                                null
+                            }
+                            if (binding != null) {
+                                runCatching { c.nativeRpc("session.interrupt", json("session_id" to binding.runtimeSessionId)) }
+                                    .onFailure { failures["interrupt"] = "${it.javaClass.simpleName}: ${it.message?.take(160)}" }
+                            }
+                            hideAttempted = true
+                            runCatching { c.nativeRpc("session.set_hidden", json("session_id" to stored, "hidden" to true)) }
+                                .onFailure { failures["hide"] = "${it.javaClass.simpleName}: ${it.message?.take(160)}" }
+                            if (binding != null) {
+                                runCatching { c.nativeRpc("session.close", json("session_id" to binding.runtimeSessionId)) }
+                                    .onFailure { failures["close"] = "${it.javaClass.simpleName}: ${it.message?.take(160)}" }
+                            }
+                        } finally { c.closeNative() }
+                    }
+                    // The demo gateway this audit runs against answers session.set_hidden/session.close with JSON-RPC -32601, so the
+                    // run's own chat is deleted through the app's supported conversation action and must not stay behind.
+                    removed = runBlocking {
+                        withContext(Dispatchers.Main.immediate) { vm.conversationAction(stored, "/api/session/delete", done = "Deleted") }.join()
+                        withTimeoutOrNull(60_000) { while (vm.ui.value.notice != "Deleted") delay(500); true } == true
+                    }
+                    if (!removed) failures["delete"] = "the run's chat was not deleted: notice='${vm.ui.value.notice}' error='${vm.ui.value.error.take(160)}'"
+                    steps.add("Chat cleanup: " + (if (removed) "chat deleted" else "chat NOT deleted") + "; " +
+                        (if (failures.isEmpty()) "interrupted and hidden, then closed" else failures.entries.joinToString("; ") { "${it.key} failed (${it.value})" }))
                 }
+                assertTrue("Chat cleanup must attempt hiding even when interrupt fails, and remove this run's chat: ${steps.last()}", hideAttempted && removed)
             }
             capture("completed")
             assertTrue("No native identity error may surface during navigation", !vm.ui.value.error.contains("session identity", true))

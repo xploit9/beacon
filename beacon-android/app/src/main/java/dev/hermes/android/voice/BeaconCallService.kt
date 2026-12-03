@@ -25,6 +25,7 @@ import dev.hermes.android.data.VoiceSessionCredentials
 import dev.hermes.android.data.voiceProviderSupported
 import dev.hermes.android.data.authorizesPushSource
 import dev.hermes.android.data.cachedScopeFor
+import dev.hermes.android.data.changeBox
 import kotlinx.coroutines.*
 import kotlinx.coroutines.android.asCoroutineDispatcher
 import kotlinx.coroutines.flow.*
@@ -45,6 +46,19 @@ data class CallState(val active: Boolean = false, val state: String = "idle", va
     val callerName: String = "")
 internal fun CallState.failedCallConversation(expectedId: String): Scope? =
     conversationScope.takeIf { !active && callId == expectedId && failureReason.isNotBlank() }
+internal fun CallState.watchedCallFailure(watchedStart: Long): String =
+    if (!active && watchedStart > 0 && startedAt == watchedStart) failureReason.ifBlank { error } else ""
+/**
+ * tailnet-129 (Root msg_93c0a9e8404d, C2): the owner's words of each hand-over Hermes never got before the call ended wait in [chat]'s box as a message
+ * waiting for the connection; the outbox sends each once when Hermes answers again, and its answer comes in the chat (no call back).
+ */
+internal suspend fun keepUnsentWork(cache: dev.hermes.android.data.ProjectionCache, chat: Scope, words: List<String>, currentSignIn: () -> Boolean): Boolean {
+    if (words.isEmpty()) return true
+    if (chat.session.isBlank() || !currentSignIn()) return false
+    // Check again inside the projection transaction, through the same cache lock as account cleanup.
+    return cache.changeBox(chat) { saved -> if (!currentSignIn()) null else (saved ?: dev.hermes.android.core.Draft()).let { box ->
+        box.copy(queued = box.queued + words.map { dev.hermes.android.core.QueuedMessage(it, state = "queued", outcome = dev.hermes.android.OFFLINE_OUTCOME) }) } } != null
+}
 internal fun callEndNotSentText(count: Int): String =
     if (count == 1) "1 request wasn't sent before the call ended." else "$count requests weren't sent before the call ended."
 internal fun callEndUnknownText(count: Int): String =
@@ -116,9 +130,119 @@ internal class CallSpec(val client: BeaconClient, val admission: Deferred<JSONOb
     /** Whether the phone was unlocked when the call started, or since; until then no tool runs and the brief holds nothing private. Held back unless a start says otherwise. */
     val trust: CallTrust = CallTrust { true },
     /** An authenticated, scoped context read started before the service/Telecom pipeline; never used until the normal call boundary validates it. */
-    val earlyContext: Deferred<JSONObject?>? = null, val earlyContextAt: Long = 0) {
+    val earlyContext: Deferred<JSONObject?>? = null, val earlyContextAt: Long = 0,
+    /** A chat prepared for this tap; a start that never becomes active retires it, so a failed tap leaves no hidden chat behind. */
+    val preparedFresh: dev.hermes.android.data.NativeSessionBinding? = null,
+    /** The client that prepared [preparedFresh]: its native connection holds the binding the verified delete resumes. */
+    val preparedClient: BeaconClient? = null) {
     constructor(client: BeaconClient, grant: JSONObject) : this(client, CompletableDeferred(grant))
     val grant: JSONObject get() = if (admission.isCompleted && !admission.isCancelled) runCatching { admission.getCompleted() }.getOrElse { JSONObject() } else JSONObject()
+}
+
+/** Whether the chat's own row allows the verified retire: it holds no words, and the unused viewer only takes hidden ones. */
+internal fun freshConversationCanBeRetired(details: JSONObject, mustStayHidden: Boolean): Boolean =
+    details.optInt("message_count", -1) == 0 &&
+        (!mustStayHidden || dev.hermes.android.data.nativeSessionFlag(details, "hidden"))
+
+/**
+ * REVIEW-DELTA6-129 SHOULD 1: what this app held for a prepared chat when its start failed. [typed] is composed text or files that are not
+ * queued yet, [drafts] the draft's waiting rows. Any word here means the chat must not be retired.
+ */
+internal data class PreparedShellWords(val send: Boolean, val drafts: Int, val outbox: Boolean, val typed: Boolean = false) {
+    val none: Boolean get() = !send && drafts == 0 && !outbox && !typed
+}
+
+/**
+ * REVIEW-DELTA6-129 SHOULD 1: deletes [prepared] only while it is still the empty chat the call prepared: the verified delete for a chat prepared
+ * for a call that never made it to active. [mustStayHidden] is the unused-viewer rule; a tapped call retires its chat after the tap published it.
+ *
+ * A canonical chat is fenced on the revision its snapshot read: a first message that lands between the read and the delete moves the revision and
+ * Hermes refuses (revision_conflict, stale_generation, session_busy or unknown_execution), so the chat stays. A chat without that authority reads
+ * its row again immediately before the legacy delete, and the owner's own activity for it since the tap ([words]) aborts too: a send, a draft's
+ * waiting rows or an outbox row. Words written by another device between the re-read and the delete remain possible on the legacy path only.
+ */
+internal suspend fun retireFreshConversation(client: BeaconClient, prepared: dev.hermes.android.data.NativeSessionBinding,
+                                             mustStayHidden: Boolean = true, words: PreparedShellWords) {
+    if (prepared.scope != client.scope) return
+    // The owner's own words reached this chat since the tap: it is not the untouched shell any more.
+    if (!words.none) return
+    withTimeoutOrNull(5_000) {
+        try {
+            val lease = client.nativeTurnLease(prepared.storedSessionId, prepared.runtimeSessionId)
+            val details = client.nativeGet("/api/sessions/${prepared.storedSessionId}", mapOf("profile" to prepared.scope.profile))
+            if (!freshConversationCanBeRetired(details, mustStayHidden)) return@withTimeoutOrNull
+            if (lease.authority) {
+                val snapshot = client.nativeTurnRpc(lease, "session.resume", JSONObject().put("session_id", prepared.runtimeSessionId).put("omit_messages", true))
+                require(dev.hermes.android.data.nativeSessionBinding(client.scope, snapshot) == prepared) { "Conversation identity changed; nothing was deleted." }
+                val revision = dev.hermes.android.data.nativeReplayNumber(snapshot.opt("revision"))?.takeIf { it >= 0 }
+                    ?: error("The chat has no revision to fence its delete on")
+                val generation = dev.hermes.android.data.nativeReplayNumber(snapshot.opt("execution_generation"))?.takeIf { it >= 0 }
+                    ?: error("The chat has no generation to fence its delete on")
+                // The app's own delete fence: a word that lands after this read moves the revision and Hermes refuses the delete.
+                val result = client.nativeTurnRpc(lease, "session.mutate", JSONObject().put("session_id", prepared.runtimeSessionId)
+                    .put("profile", prepared.scope.profile)
+                    .put("request_id", java.util.UUID.randomUUID().toString())
+                    .put("expected_revision", revision)
+                    .put("expected_generation", generation)
+                    .put("operation", "delete")
+                    .put("payload", JSONObject()))
+                require(result.string("session_id") == prepared.runtimeSessionId && result.string("operation") == "delete") { "Deletion was not confirmed." }
+                require(result.optJSONArray("deleted_ids")?.let { ids -> (0 until ids.length()).any { ids.optString(it) == prepared.storedSessionId } } == true) { "Deletion was not confirmed." }
+            } else {
+                // No revision fence on this gateway: resume and close the chat as the app's legacy delete does, then read its row again immediately
+                // before the delete. A word that arrived since the first read is seen here and the chat stays.
+                val fresh = client.nativeRpc("session.resume", json("session_id" to prepared.storedSessionId, "omit_messages" to true, "close_on_disconnect" to false))
+                val target = dev.hermes.android.data.nativeSessionBinding(client.scope, fresh)
+                require(target.storedSessionId == prepared.storedSessionId) { "Conversation identity changed; nothing was deleted." }
+                require(fresh.opt("running") is Boolean) { "Refresh this chat to see if the reply is still running." }
+                require(fresh.opt("running") == false && fresh.opt("inflight") in listOf(null, JSONObject.NULL) && fresh.opt("queued") in listOf(null, JSONObject.NULL)) { "Stop the reply before deleting this chat." }
+                val closed = client.nativeRpc("session.close", json("session_id" to target.runtimeSessionId))
+                require(closed.opt("closed") == true) { "Conversation close was not confirmed." }
+                // The re-read is the legacy path's only fence: words that reached the chat since the first read abort here, right before the delete.
+                val again = client.nativeGet("/api/sessions/${prepared.storedSessionId}", mapOf("profile" to prepared.scope.profile))
+                // An aborted legacy retire leaves the row stored but its runtime closed, and the next open resumes it.
+                if (!freshConversationCanBeRetired(again, mustStayHidden)) return@withTimeoutOrNull
+                client.nativeRpc("session.delete", json("session_id" to prepared.storedSessionId))
+            }
+
+        } catch (cancelled: CancellationException) { throw cancelled }
+        catch (_: Exception) { /* The unused conversation remains hidden. */ }
+    }
+}
+
+
+/**
+ * REVIEW-DELTA6-129 SHOULD 1: what this app holds for [chat] right now, from the rows the app itself writes: a send's pending record, the chat's draft
+ * with its typed words, files or waiting rows, and the account's queued and offline outbox lists. Any of them means the chat must stay.
+ */
+internal fun preparedShellWordsFrom(sendRaw: String?, draftRaw: String?, queuedIds: List<String>, offlineIds: List<String>, chat: String): PreparedShellWords {
+    val draft = draftRaw?.let { raw -> runCatching { dev.hermes.android.core.Draft.decodeStored(raw) }.getOrNull() }
+    return PreparedShellWords(send = sendRaw != null, drafts = draft?.queued?.size ?: 0,
+        typed = draft != null && (draft.text.isNotBlank() || draft.attachments.isNotEmpty()),
+        outbox = chat.isNotBlank() && (chat in queuedIds || chat in offlineIds))
+}
+
+/** The saved rows [preparedShellWords] asks for, so a JVM fixture can drive the same wiring without Room's transaction executor. */
+internal typealias ShellWordsReader = suspend (Scope, List<String>) -> Map<String, String>
+
+/**
+ * REVIEW-FIX6-129 MUST 1: what the app holds for [prepared]'s own chat right now. The draft and the send's pending record are read at the chat's
+ * scope, where the composer and [dev.hermes.android.BeaconViewModel] write them, and the account's queued and offline outbox lists keep only the
+ * rows that name this chat. Any of them means the chat is not the untouched shell the call prepared.
+ */
+internal suspend fun preparedShellWords(prepared: dev.hermes.android.data.NativeSessionBinding, read: ShellWordsReader): PreparedShellWords {
+    val chat = prepared.scope.session(prepared.storedSessionId)
+    val saved = read(chat, listOf("draft", "pending"))
+    val outbox = read(chat.copy(session = ""), listOf(dev.hermes.android.QUEUED_OUTBOX_KIND, dev.hermes.android.OFFLINE_OUTBOX_KIND))
+    return preparedShellWordsFrom(saved["pending"], saved["draft"],
+        dev.hermes.android.data.outboxIds(outbox[dev.hermes.android.QUEUED_OUTBOX_KIND]),
+        dev.hermes.android.data.outboxIds(outbox[dev.hermes.android.OFFLINE_OUTBOX_KIND]), prepared.storedSessionId)
+}
+
+/** REVIEW-FIX6-129 MUST 2: a prepare or start that never took [prepared] retires it with the words the app already holds for it, on every failed-tap leg. */
+internal suspend fun retireUnstartedPreparedChat(client: BeaconClient, prepared: dev.hermes.android.data.NativeSessionBinding,
+                                                 mustStayHidden: Boolean = false, read: ShellWordsReader) {
+    retireFreshConversation(client, prepared, mustStayHidden = mustStayHidden, words = preparedShellWords(prepared, read))
 }
 
 /** What the owner reads when the phone itself can't start a call; {0} is the assistant's name. The precise reason stays in diagnostics. */
@@ -303,15 +427,17 @@ class CallController(private val app: BeaconApplication) {
      * line it showed ([shownLine], before translation). A refusal before the grant was sent leaves no row.
      */
     internal fun recordStart(call: CallSpec, failed: Boolean, shownLine: String?) {
-        val stages = stageLog.toList()
-        if (stages.none { it.optString("stage") == "grant_sent" }) return
         val account = call.client.scope.copy(session = "")
+        val allStages = stageLog.toList()
+        if (allStages.none { it.optString("stage") == "grant_sent" }) return
         val context = call.context ?: call.earlyContext?.takeIf { it.isCompleted && !it.isCancelled }?.let { runCatching { it.getCompleted() }.getOrNull() }
         val tappedAtEpoch = System.currentTimeMillis() - (android.os.SystemClock.elapsedRealtime() - call.tappedAt)
         val callId = call.grant.optString("call_id")
         // A hang-up can end the call from the main thread: the store's disk work runs in the background.
         background.launch {
             context?.let { startDiagnostics.learned(account, it) }
+            // A Hermes without the capability refuses a row that carries network samples, so they are left out there.
+            val stages = startStagesFor(allStages, startDiagnostics.takesNetwork(account))
             val row = callStartRow(java.util.UUID.randomUUID().toString(), callId, tappedAtEpoch, call.credentials?.provider.orEmpty(),
                 when { call.incoming -> "callback_answer"; call.phoneOrigin == dev.hermes.android.phone.PhoneOrigin.Overlay -> "overlay"; else -> "tap" },
                 dev.hermes.android.BuildConfig.VERSION_NAME, startDiagnostics.contract(account), stages, failed, shownLine)
@@ -349,12 +475,55 @@ class CallController(private val app: BeaconApplication) {
         stageLog.add(JSONObject().put("type", "media_diagnostic").put("stage", "reach_failed").put("elapsed_ms", android.os.SystemClock.elapsedRealtime() - tappedAt)
             .put("provider", provider).put("attempt", 0).put("error_code", diagnosticErrorCode(error)).put("cause_class", voiceTransportCause(error)))
     }
-    suspend fun start(client: BeaconClient, conversationId: String? = null, phoneOrigin: dev.hermes.android.phone.PhoneOrigin = dev.hermes.android.phone.PhoneOrigin.LiveCall) {
+    internal suspend fun prepareFreshConversation(client: BeaconClient): dev.hermes.android.data.NativeSessionBinding {
+        // A titled create opens the existing chat with that title on canonical Hermes.
+        val entry = client.nativeCreate(JSONObject().put("hidden", true))
+        try {
+            val details = client.nativeGet("/api/sessions/${entry.storedSessionId}", mapOf("profile" to entry.scope.profile))
+            require(details.optInt("message_count", -1) == 0)
+            if (!dev.hermes.android.data.nativeSessionFlag(details, "hidden")) setFreshConversationHidden(client, entry, true)
+            return entry
+        } catch (error: Exception) {
+            background.launch { discardFreshConversation(client, entry) }
+            throw error
+        }
+    }
+
+    private suspend fun setFreshConversationHidden(client: BeaconClient, entry: dev.hermes.android.data.NativeSessionBinding, hidden: Boolean) {
+        require(entry.scope == client.scope)
+        client.call("/api/session/archive", method = "POST",
+            data = JSONObject().put("session_id", entry.storedSessionId).put("archived", hidden))
+    }
+
+    internal suspend fun discardFreshConversation(client: BeaconClient, prepared: dev.hermes.android.data.NativeSessionBinding) {
+        // REVIEW-FIX6-129 MUST 2: this failed prepare goes through the same word check as every other unstarted chat.
+        retireUnstartedPreparedChat(client, prepared, mustStayHidden = true, read = app.cache::readMany)
+    }
+
+    suspend fun start(client: BeaconClient, conversationId: String? = null,
+        phoneOrigin: dev.hermes.android.phone.PhoneOrigin = dev.hermes.android.phone.PhoneOrigin.LiveCall,
+        preparedFresh: dev.hermes.android.data.NativeSessionBinding? = null) {
         val tappedAt=android.os.SystemClock.elapsedRealtime()
-        check(!switching.get()) { "Wait for the voice model switch to finish" }
-        val keyStore=VoiceKeyStore(app)
-        val credentials=withContext(Dispatchers.IO) { keyStore.session() }?:throw MissingVoiceKeyException(keyStore.settings().provider)
-        start(client, null, conversationId,credentials,tappedAt,phoneOrigin)
+        try {
+            check(!switching.get()) { "Wait for the voice model switch to finish" }
+            val keyStore=VoiceKeyStore(app)
+            val credentials=withContext(Dispatchers.IO) { keyStore.session() }?:throw MissingVoiceKeyException(keyStore.settings().provider)
+            if (preparedFresh != null) {
+                require(conversationId == null && preparedFresh.scope == client.scope)
+                if (!client.signInPermit().invoke {}) throw CancellationException("Sign-in changed")
+            }
+            start(client, null, preparedFresh?.storedSessionId ?: conversationId, credentials, tappedAt, phoneOrigin, preparedFresh)
+        } catch (error: Throwable) {
+            // The tap already took this chat from the viewer: a start the service never took must not leave it in History.
+            preparedFresh?.let { entry -> background.launch { retireUnstartedPreparedChat(client, entry, read = app.cache::readMany) } }
+            throw error
+        }
+        if (preparedFresh != null) background.launch {
+            // Publishing the conversation in History can run beside the grant and the live greeting.
+            try { withTimeoutOrNull(15_000) { setFreshConversationHidden(client, preparedFresh, false) } }
+            catch (cancelled: CancellationException) { throw cancelled }
+            catch (_: Exception) { /* The call keeps its admitted conversation. */ }
+        }
     }
     suspend fun switchToGemini(expectedId:String):String {
         val before=state.value
@@ -398,7 +567,8 @@ class CallController(private val app: BeaconApplication) {
         } finally { app.push.retryInvitation(source, event) }
     }
     private suspend fun start(client: BeaconClient, incoming: IncomingCall?, conversationId: String? = null, voiceSettings:VoiceSessionCredentials,
-        tappedAt: Long = android.os.SystemClock.elapsedRealtime(), phoneOrigin: dev.hermes.android.phone.PhoneOrigin = dev.hermes.android.phone.PhoneOrigin.LiveCall) {
+        tappedAt: Long = android.os.SystemClock.elapsedRealtime(), phoneOrigin: dev.hermes.android.phone.PhoneOrigin = dev.hermes.android.phone.PhoneOrigin.LiveCall,
+        preparedFresh: dev.hermes.android.data.NativeSessionBinding? = null) {
         fun refuse(template: String): Nothing = throw CallStartRefused(callText(app, template))
         // The last call's camera, screen or microphone release is unconfirmed: nothing new starts until it is.
         if (_state.value.audioStopPending) refuse(CALL_MIC_STILL_ON)
@@ -449,10 +619,11 @@ class CallController(private val app: BeaconApplication) {
             val early = java.util.Collections.synchronizedList(mutableListOf<JSONObject>())
             earlyStage(early, "grant_sent", tappedAt, voiceSettings.provider)
             suspend fun admit(): JSONObject {
-                // A grant with no answer within its reach budget, or a connection that never opened, ends the call at once saying Hermes can't be reached.
-                val value = reachHermes(callStartReachMs(callbackAnswer = incoming != null), unreachable = { unreachable(tappedAt, voiceSettings.provider, it) }) {
-                    if (incoming == null) frozen.nativeRequest("/api/plugins/beacon/mobile/calls", "POST", phoneKeyCallBody(voiceSettings.provider,frozen.auth.profile,conversationId,ownerName))
-                    else frozen.nativeRequest("/api/plugins/beacon/mobile/callbacks/" + incoming.event + "/answer", "POST", phoneKeyAnswerBody(voiceSettings.provider))
+                val onUnreachable: (Throwable) -> Unit = { unreachable(tappedAt, voiceSettings.provider, it) }
+                val value = if (incoming == null) reachCallGrant(onUnreachable) { written ->
+                    frozen.nativeRequest("/api/plugins/beacon/mobile/calls", "POST", phoneKeyCallBody(voiceSettings.provider, frozen.auth.profile, conversationId, ownerName), onBodyWritten = written)
+                } else reachHermes(callStartReachMs(callbackAnswer = true), onUnreachable) {
+                    frozen.nativeRequest("/api/plugins/beacon/mobile/callbacks/" + incoming.event + "/answer", "POST", phoneKeyAnswerBody(voiceSettings.provider))
                 }
                 require(value.string("provider")==voiceSettings.provider&&voiceProviderSupported(voiceSettings.provider)&&
                     value.string("transport")==voiceSettings.provider+"_live_direct") { "Unsupported voice transport" }
@@ -463,8 +634,8 @@ class CallController(private val app: BeaconApplication) {
                 if (startDiagnostics.takes(frozen.scope)) sendStartDiagnostics(frozen)
                 return value
             }
-            val admission: Deferred<JSONObject> = if (target != null) {
-                // Admission runs alongside the voice connection; the call shows connecting until it lands.
+            val admission: Deferred<JSONObject> = if (incoming == null) {
+                // The provider can open while Hermes makes a fresh conversation or admits a prepared one.
                 background.async { admit() }.also { pending ->
                     parallel = pending
                     pending.invokeOnCompletion { error ->
@@ -475,18 +646,20 @@ class CallController(private val app: BeaconApplication) {
                 }
             } else {
                 grant = admit()
-                if (incoming != null) app.push.discardInvitation(incoming.source, incoming.event)
+                app.push.discardInvitation(incoming.source, incoming.event)
                 if (generation != epoch.get()) { release(CallSpec(frozen, grant)); return }
-                if (incoming != null) {
-                    if (!app.push.permitsIncoming(incoming.source)) refuse(CALL_SIGN_IN_TO_ANSWER)
-                    if (!uiVisible && !dialerVisible) refuse(CALL_OPEN_TO_ANSWER)
-                }
+                if (!app.push.permitsIncoming(incoming.source)) refuse(CALL_SIGN_IN_TO_ANSWER)
+                if (!uiVisible && !dialerVisible) refuse(CALL_OPEN_TO_ANSWER)
                 CompletableDeferred(grant)
             }
-            val call = CallSpec(frozen, admission, incoming != null, voiceSettings, tappedAt, warm, prefetched, target?.session.orEmpty(), early, phoneOrigin, trust, earlyContext, earlyContextAt)
+            val call = CallSpec(frozen, admission, incoming != null, voiceSettings, tappedAt, warm, prefetched, target?.session.orEmpty(), early, phoneOrigin, trust, earlyContext, earlyContextAt, preparedFresh, preparedFresh?.let { client })
             spec = call
             // Ended while it was being set up: nothing starts, and the admission is released once it lands (unless the hangup took it).
-            if (generation != epoch.get()) { if (spec === call) { spec = null; warm?.close(); background.launch { release(call) } }; return }
+            if (generation != epoch.get()) {
+                if (spec === call) { spec = null; warm?.close(); background.launch { release(call) } }
+                preparedFresh?.let { entry -> background.launch { retireUnstartedPreparedChat(client, entry, read = app.cache::readMany) } }
+                return
+            }
             _state.update { it.copy(voiceProvider = voiceSettings.provider, visionAvailable = voiceSettings.provider == "gemini").let { call -> grant?.let { g -> call.copy(conversationScope = frozen.scope.session(g.getString("conversation_id")), callId = g.getString("call_id")) } ?: call }.withOverlayPermission(android.provider.Settings.canDrawOverlays(app)) }
             ContextCompat.startForegroundService(app, Intent(app, BeaconCallService::class.java).setAction(BeaconCallService.START))
             started = true
@@ -503,6 +676,8 @@ class CallController(private val app: BeaconApplication) {
             // The service never took this start: its row is kept here (a refusal before the grant leaves none; the stage log is this start's).
             if (!started && this.tappedAt == tappedAt) recordStart(CallSpec(frozen, CompletableDeferred(grant ?: JSONObject()), incoming != null, voiceSettings, tappedAt, phoneOrigin = phoneOrigin),
                 failed, if (e is ApiFailure || e is java.io.IOException || e is TimeoutCancellationException) grantFailureText(e) else null)
+            // A chat prepared for this tap never reached the service: retire it here (the public start repeats this for its earlier refusals).
+            if (!started) preparedFresh?.let { entry -> background.launch { retireUnstartedPreparedChat(client, entry, read = app.cache::readMany) } }
             grant?.takeIf { it.string("call_id").isNotBlank() }?.let { release(CallSpec(frozen, it), failed) }
                 // A service that never started leaves the parallel admission to release here.
                 ?: parallel?.takeIf { !started }?.let { pending -> background.launch { release(CallSpec(frozen, pending), failed) } }
@@ -520,6 +695,7 @@ class CallController(private val app: BeaconApplication) {
         spec = null
         pending.warm?.close()
         _state.update { it.copy(active = false, state = "idle", error = message) }
+        if (failed) pending.preparedFresh?.let { entry -> background.launch { retireUnstartedPreparedChat(pending.preparedClient ?: pending.client, entry, read = app.cache::readMany) } }
         CoroutineScope(SupervisorJob() + Dispatchers.IO).launch { release(pending, failed) }
     }
     fun hangup() { epoch.incrementAndGet(); service?.hangup() ?: run { val pending = spec; spec = null; pending?.warm?.close(); _state.update { it.copy(active = false, state = "idle") }; if (pending != null) CoroutineScope(SupervisorJob() + Dispatchers.IO).launch { release(pending) } } }
@@ -552,6 +728,9 @@ class BeaconCallService : Service() {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val closed = AtomicBoolean(false)
     private var spec: CallSpec? = null
+    /** The current call's network samples; stopped with the call, so no later moment is recorded against it. */
+    private var networkSampler: CallNetworkSampler? = null
+    private var networkTimelineEnabled: Boolean? = null
     private var directVoice: DirectVoice? = null
     private var pcm: NativePcm? = null
     private var transcriptSync: NativeCallTranscriptSync? = null
@@ -628,6 +807,10 @@ class BeaconCallService : Service() {
             app.calls.rejectPendingStart(callText(this, CALL_SIGN_IN_AND_MIC), failed = true); stopSelf(); return START_NOT_STICKY
         }
         spec = pending; app.calls.spec = null; app.calls.service = this
+        networkSampler?.stop()
+        networkSampler = callNetworkSource(this)?.let { source ->
+            CallNetworkSampler(source, origin = pending.tappedAt.takeIf { it > 0 } ?: -1) { sample -> networkSample(pending, sample) }
+        }.also { it?.start() }
         // Hermes' admission may still be running: the call's text sync starts when it lands, and a refusal ends the call with its reason.
         pending.admission.invokeOnCompletion { error ->
             if (error == null) scope.launch(mediaDispatcher) { admitted(pending) }
@@ -706,6 +889,23 @@ class BeaconCallService : Service() {
         app.calls.stageLog.add(value)
         if (transcriptSync != null) syncEvent(diagnosticReceipt(value)) else spec.early.add(value)
     }
+    /** One network sample, kept for the call's start row and its timeline only on a Hermes that takes it. */
+    @Synchronized private fun networkSample(spec: CallSpec, sample: CallNetworkSample) {
+        if (closed.get() || this.spec !== spec) return
+        val value = networkStage(sample)
+        app.calls.stageLog.add(value)
+        if (networkTimelineEnabled == true) syncEvent(diagnosticReceipt(value))
+    }
+    @Synchronized private fun networkContext(spec: CallSpec, context: JSONObject) {
+        if (closed.get() || this.spec !== spec) return
+        app.calls.startDiagnostics.learned(spec.client.scope, context)
+        val enabled = takesNetworkDiagnostics(context)
+        if (networkTimelineEnabled == null && enabled) {
+            app.calls.stageLog.filter { it.optString("stage") == NETWORK_SAMPLE_STAGE }
+                .forEach { syncEvent(diagnosticReceipt(it)) }
+        }
+        networkTimelineEnabled = enabled
+    }
     private fun openTransport(spec: CallSpec) {
         val service = this
         // The voice connection keeps its own 20 s limit once it starts; this one covers the steps before it, so a start that
@@ -745,13 +945,14 @@ class BeaconCallService : Service() {
                     directVoice?.setVisualState(source,"failed",reason)
                 },{ stopScreen() })
                 spec.trust.watch(applicationContext)
-                val direct=DirectVoice(spec.client,spec.grant.optString("call_id"),spec.conversation.ifBlank { spec.grant.getString("conversation_id") },scope,{bytes ->
+                val direct=DirectVoice(spec.client,spec.grant.optString("call_id"),spec.conversation.ifBlank { spec.grant.optString("conversation_id") },scope,{bytes ->
                     if(!held&&!closed.get()) { if(!audio.enqueue(bytes)&&!closed.get()) { audio.interrupt();app.calls.updateFrom(this@BeaconCallService) { it.copy(error="The call audio stalled. Call again.") } } }
                 },::directEvent,::failure,voiceSettings,ownerName=ownerName,ownerFence=closed,ownerActive={ !closed.get() },
                     clock=android.os.SystemClock::elapsedRealtime,tappedAt=spec.tappedAt,warm=spec.warm,prefetched=spec.context,earlyContext=spec.earlyContext,earlyContextAt=spec.earlyContextAt,admission=spec.admission,callback=spec.incoming,streamsMicrophone=true,
                     recentSpeech={ app.calls.state.value.transcripts.takeLast(10).joinToString("\n") { "${it.role}: ${it.text}" }.takeLast(6000) },
                     phone=PhoneVoiceBridge(applicationContext,spec.phoneOrigin,trust=spec.trust),trust=spec.trust,
                     microphoneMuted={ microphoneGate.snapshot().muted })
+                direct.onVerifiedContext = { networkContext(spec, it) }
                 directVoice=direct;direct.start()
             } catch(e:Exception) { if(!closed.get()) failure("Call audio didn't start. Try again.") }
             }
@@ -805,7 +1006,7 @@ class BeaconCallService : Service() {
             "turn_complete" -> {
                 finishDirectTurn();app.calls.updateFrom(this) { it.copy(state="listening",remoteSpeaking=false) }
             }
-            "state" -> app.calls.updateFrom(this) { it.copy(state=value.string("state")) }
+            "state" -> app.calls.updateFrom(this) { it.copy(state = if (spec?.admission?.isCompleted == true) value.string("state") else "connecting") }
             "warning" -> handleControl(value)
             "tool_approval" -> {
                 val approval=runCatching { CallToolApproval.from(value) }.getOrNull() ?: return
@@ -1034,7 +1235,13 @@ class BeaconCallService : Service() {
             app.calls.updateFrom(this) { it.withTranscript(value,pending.grant.string("conversation_id"),pending.grant.string("call_id")) }
         }
     }
-    private fun endCall(error:String?,failedConnection:Boolean=false) { finishCallOnce(closed,{ pcm?.mute(true);syncRemainingTranscript() }) { fenceFailure ->
+    private fun endCall(error:String?,failedConnection:Boolean=false) {
+        val endedSpec = spec
+        val signIn = endedSpec?.client?.signInPermit()
+        val heldChat = endedSpec?.let { it.client.scope.session(it.grant.string("conversation_id")) }
+        val freshChatWentActive = directVoice?.hasConnected == true
+        finishCallOnce(closed,{ pcm?.mute(true);syncRemainingTranscript() }) { fenceFailure ->
+        networkSampler?.stop();networkSampler=null
         spec?.let { app.calls.recordStart(it,failedConnection,failureLine) }
         getSystemService(NotificationManager::class.java).cancel(TOOL_NOTIFICATION)
         overlayAuthority.close();overlayAuthorityJob?.cancel();connectionJob?.cancel();cameraRequested=false;screenRequested=false;cameraGate.invalidate();screenGate.invalidate()
@@ -1057,6 +1264,12 @@ class BeaconCallService : Service() {
                 ended.complete(Unit)
                 val stopped=captureReleased
                 app.calls.cameraTrack(this@BeaconCallService,null)
+                // tailnet-129: hand-overs that waited for Hermes wait on in the call's chat, saved before the app hears the call ended.
+                // One that could not be saved is said as not sent, as before.
+                val keptSaved=endDisposition.kept.isEmpty()||runCatching {
+                    heldChat!=null&&keepUnsentWork(app.cache,heldChat,endDisposition.kept) { signIn?.invoke {} == true }
+                }.getOrDefault(false)
+                if(!keptSaved) endDisposition=endDisposition.copy(notSent=endDisposition.notSent+endDisposition.kept.size)
                 app.calls.updateFrom(this@BeaconCallService) { it.copy(active=false,state="ending",endedAt=System.currentTimeMillis(),cameraSharing=false,cameraBusy=false,screenSharing=false,screenBusy=false,cameraStopPending=!stopped,screenStopPending=!stopped,audioStopPending=!audioReleased,minimized=false,error=listOfNotNull(error?:it.error,if(!audioReleased) "The microphone may still be on. Close Beacon if it stays on." else null,if(endDisposition.notSent>0) callEndNotSentText(endDisposition.notSent) else null,if(endDisposition.submissionUnknown>0) callEndUnknownText(endDisposition.submissionUnknown) else null).filter(String::isNotBlank).joinToString(" "),failureReason=if(failedConnection) error.orEmpty() else it.failureReason).afterTerminalControls(fenceFailure) }
                 // An admission still running when the call ended is released once it lands; a refused one has nothing to release.
                 val admittedId=spec?.let { pending -> withTimeoutOrNull(20_000) { runCatching { pending.admission.await() }.getOrNull() }?.optString("call_id") }.orEmpty()
@@ -1070,6 +1283,10 @@ class BeaconCallService : Service() {
                     sync?.finish(failed=failedConnection)==true
                 }
                 if(!transcriptClosed) app.calls.updateFrom(this@BeaconCallService) { it.copy(transcriptStatus="partial") }
+                // A start that failed before it connected leaves the chat it prepared: retire it once its words (if any) are saved.
+                if (failedConnection && !freshChatWentActive) endedSpec?.preparedFresh?.let { prepared ->
+                    retireUnstartedPreparedChat(endedSpec.preparedClient ?: endedSpec.client, prepared, read = app.cache::readMany)
+                }
                 spec?.takeIf { admittedId.isNotBlank() }?.let { pending ->
                     val deleted=confirmHostCallCleanup { method ->
                         pending.client.nativeRequest("/api/plugins/beacon/mobile/calls/$admittedId",method,

@@ -102,11 +102,9 @@ internal class BackgroundActivityFixture(val app: BeaconApplication) : AutoClose
                 check(edit.commit()) { "Could not restore synthetic delivery-log changes" }
                 check(deliveryPrefs.all.filterKeys { it in deliveryKeys } == originalDelivery) { "Delivery-log restoration was not retained" }
             } finally {
-                // The external device runner already restores a denied baseline; revoking an already
-                // denied runtime permission would kill this instrumentation process mid-suite.
-                if (Build.VERSION.SDK_INT >= 33 && !permission &&
-                    app.checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) == android.content.pm.PackageManager.PERMISSION_GRANTED)
-                    InstrumentationRegistry.getInstrumentation().uiAutomation.revokeRuntimePermission(app.packageName, Manifest.permission.POST_NOTIFICATIONS)
+                // The runner grants POST_NOTIFICATIONS before a run and restores the baseline after it. A revoke here kills the
+                // app process (ActivityManager: permissions revoked) and the whole instrumentation run with it, so the restore is
+                // the runner's, never this fixture's.
             }
         }
     }

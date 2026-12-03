@@ -93,7 +93,8 @@ import kotlin.math.sin
     Box(Modifier.fillMaxSize(), contentAlignment = androidx.compose.ui.Alignment.TopCenter) {
         AppUpdateContent(state, BuildConfig.VERSION_NAME, callBusy, now,
             onCheck = updates::checkNow,
-            onUpdate = { updates.startUpdate(account, pluginAbsent) },
+            // While the row waits for a scheduled job the hero's only button is Update now (no step retry shows beside it): it forces.
+            onUpdate = { updates.startUpdate(account, pluginAbsent, forceRestart = state.plugin.status == PluginStatus.Waiting && state.plugin.scheduledJob) },
             onRetry = { if (state.failure?.retriesCheck == true) updates.checkNow() else updates.startUpdate(account, pluginAbsent) },
             onCancel = updates::cancel,
             onAllow = { context.startActivity(Intent(Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES, Uri.parse("package:${context.packageName}")).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)) },
@@ -390,7 +391,8 @@ private class HeroSpec(
         // The plugin itself updated; only the dashboard restart is left, and the button asks for just that.
         PluginStatus.DashboardFailed -> HeroSpec(SettingsStatus.Attention, uiText("Restart needed"), longLine = message, primary = primary, callPill = callBusy)
         PluginStatus.Busy -> HeroSpec(SettingsStatus.Off, uiText("Hermes is busy"), longLine = message, primary = primary, callPill = callBusy)
-        PluginStatus.Waiting -> HeroSpec(SettingsStatus.Working, uiText("Waiting"), longLine = message)
+        // A scheduled job's wait carries Update now (heroActions); Hermes busy with chats has no button.
+        PluginStatus.Waiting -> HeroSpec(SettingsStatus.Working, uiText("Waiting"), longLine = message, primary = primary, callPill = callBusy && primary != null)
         PluginStatus.DashboardRestart -> HeroSpec(SettingsStatus.Attention, uiText("Restart needed"), longLine = message, secondary = secondary)
         PluginStatus.Newer -> HeroSpec(SettingsStatus.Attention, uiText("Newer than app"), longLine = message)
         else -> HeroSpec(SettingsStatus.Attention, uiText("Update available"), primary = primary, callPill = callBusy)

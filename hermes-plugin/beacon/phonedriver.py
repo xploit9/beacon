@@ -162,8 +162,7 @@ class Task:
         self.verification_only = False
 
     def check(self):
-        from tools.interrupt import is_interrupted
-        if is_interrupted() or (self.cancelled and self.cancelled()):
+        if sys.modules['beacon_compat'].is_interrupted() or (self.cancelled and self.cancelled()):
             raise Failure('cancelled', 'The phone task was stopped.')
         if time.monotonic() >= self.deadline:
             raise Failure('timeout', 'The phone task reached its time limit.')
@@ -330,7 +329,10 @@ class Task:
 
     def reserve(self):
         # Claim the native turn before the first possible effect, across retries, crashes and concurrent gateway processes.
-        from tools.approval_context import _approval_turn_id
+        try:
+            from approval.context import _approval_turn_id
+        except ImportError:
+            from tools.approval_context import _approval_turn_id
         s = self.step
         turn = _approval_turn_id.get() or s.task
         if not turn:

@@ -14,8 +14,11 @@ import org.junit.Assert.assertNull
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertSame
 import org.junit.Test
 import java.lang.reflect.Proxy
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.Executors
 import java.util.concurrent.LinkedBlockingQueue
 import java.util.concurrent.TimeUnit
 import kotlin.coroutines.CoroutineContext
@@ -25,6 +28,7 @@ internal class CanonicalStoreFixture {
     private val prefs = Proxy.newProxyInstance(SharedPreferences::class.java.classLoader, arrayOf(SharedPreferences::class.java)) { _, method, args ->
         when (method.name) {
             "getString" -> values[args!![0] as String] ?: args[1]
+            "contains" -> values.containsKey(args!![0] as String)
             "edit" -> {
                 val writes = mutableMapOf<String, String?>()
                 lateinit var editor: SharedPreferences.Editor
@@ -47,6 +51,44 @@ internal class CanonicalStoreFixture {
 }
 
 class AuthStoreTest {
+    @Suppress("UNCHECKED_CAST")
+    private fun AuthStore.fixtureAdmissions(): MutableMap<String, SignInAdmission> =
+        AuthStore::class.java.getDeclaredField("signInAdmissions").let {
+            it.isAccessible = true
+            it.get(this) as MutableMap<String, SignInAdmission>
+        }
+
+    @Test fun admissionCanBeCheckedWhileAReplacementHoldsTheStoreMonitor() {
+        val store = CanonicalStoreFixture().newStore()
+        val origin = "https://native.example"
+        val old = SignInAdmission()
+        val replacement = SignInAdmission()
+        val admissions = store.fixtureAdmissions()
+        synchronized(store) { admissions[origin] = old }
+        assertTrue(store.signInCurrent(origin, old))
+        val holding = CountDownLatch(1)
+        val release = CountDownLatch(1)
+        val workers = Executors.newFixedThreadPool(2)
+        val writer = workers.submit {
+            synchronized(store) {
+                admissions[origin] = replacement
+                holding.countDown()
+                check(release.await(5, TimeUnit.SECONDS))
+            }
+        }
+        try {
+            assertTrue(holding.await(3, TimeUnit.SECONDS))
+            val check = workers.submit<Pair<Boolean, Boolean>> {
+                store.signInCurrent(origin, old) to store.signInCurrent(origin, replacement)
+            }
+            assertEquals(false to true, check.get(3, TimeUnit.SECONDS))
+        } finally {
+            release.countDown()
+            workers.shutdown()
+            writer.get(5, TimeUnit.SECONDS)
+        }
+    }
+
     @Test fun nonAsciiCredentialsCannotReachHttpHeaders() {
         val origin = "https://native.example"
         for (value in listOf("fixture-\u00e9", "fixture-\u00a0", "fixture-\u007f", "fixture\nother")) {
@@ -124,13 +166,16 @@ class AuthStoreTest {
             val store = AuthStore(object : ContextWrapper(null) {
                 override fun getSharedPreferences(ignored: String, mode: Int) = prefs
             }, AppCipher())
+            val origin = "https://native.example"
+            val admission = SignInAdmission()
+            store.fixtureAdmissions()[origin] = admission
             val scheduled = LinkedBlockingQueue<Runnable>()
             store.ioDispatcher = object : CoroutineDispatcher() {
                 override fun dispatch(context: CoroutineContext, block: Runnable) { scheduled.put(block) }
             }
             val job = async(start = CoroutineStart.UNDISPATCHED) {
-                if (conditional) store.removeIfUnchanged("https://native.example", store.authorityEpoch.readVersion())
-                else { store.remove("https://native.example"); true }
+                if (conditional) store.removeIfUnchanged(origin, store.authorityEpoch.readVersion(), admission)
+                else { store.remove(origin); true }
             }
             val task = scheduled.poll(1, TimeUnit.SECONDS)
             try {
@@ -243,6 +288,41 @@ class AuthStoreTest {
         assertFalse(store.persist(initial, captured, snapshot = false))
         assertFalse(store.persist(initial, captured))
         assertEquals(fresh, store.stored)
+    }
+
+    private fun loopbackSignIn(origin: String, token: String) = AuthContext(origin, emptyList(), "local", "default", backend = "hermes-dashboard",
+        loopbackSession = LoopbackSessionRecord(token, origin, "local", verified = true, persisted = true))
+
+    @Test fun aFreshSignInCannotBorrowTheSavedAdmissionWhenItsOwnCommitIsFenced() = runBlocking {
+        val origin = "https://native.example"
+        val stored = loopbackSignIn(origin, "fixture-stored").also { it.signInAdmission = SignInAdmission() }
+        val incoming = loopbackSignIn(origin, "fixture-incoming")
+        assertNull("A fresh sign-in needs its own commit",
+            retainedAuthForInstall(incoming, savedReconnect = false, capturedAdmission = null, persist = { null }, read = { stored }))
+    }
+
+    @Test fun aSavedReconnectContinuesOnlyWhileItsCapturedAdmissionIsStillStored() = runBlocking {
+        val origin = "https://native.example"
+        val captured = SignInAdmission()
+        val stored = loopbackSignIn(origin, "fixture-stored").also { it.signInAdmission = captured }
+        val reconnect = loopbackSignIn(origin, "fixture-renewed")
+        assertSame(reconnect, retainedAuthForInstall(reconnect, savedReconnect = true, captured, persist = { null }, read = { stored }))
+        stored.signInAdmission = SignInAdmission()
+        assertNull(retainedAuthForInstall(reconnect, savedReconnect = true, captured, persist = { null }, read = { stored }))
+    }
+
+    @Test fun aSavedReconnectCannotContinueAnotherAccountOrCredential() = runBlocking {
+        val origin = "https://native.example"
+        val captured = SignInAdmission()
+        val reconnect = loopbackSignIn(origin, "fixture-renewed")
+        val otherOwner = loopbackSignIn(origin, "fixture-stored").copy(owner = "someone").also { it.signInAdmission = captured }
+        val otherOrigin = loopbackSignIn("https://other.example", "fixture-stored").also { it.signInAdmission = captured }
+        for (stored in listOf(otherOwner, otherOrigin)) {
+            assertNull(retainedAuthForInstall(reconnect, savedReconnect = true, captured, persist = { null }, read = { stored }))
+        }
+        val bearer = snapshotContext().also { it.signInAdmission = captured }
+        val moved = bearer.copy(bearer = bearer.bearer!!.copy(accessToken = "another-access"))
+        assertNull(retainedAuthForInstall(moved, savedReconnect = true, captured, persist = { null }, read = { bearer }))
     }
 
     @Test fun concurrentSnapshotKeepsExactRefreshWithEqualOrBackwardIssueSeconds() {

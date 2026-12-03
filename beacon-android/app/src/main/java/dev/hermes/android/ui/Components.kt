@@ -65,7 +65,7 @@ import java.util.UUID
 enum class FieldType { TEXT, MULTILINE, SECRET, INTEGER, DECIMAL, BOOLEAN, CHOICE, LIST, MAP }
 data class Field(val key: String, val label: String = key.replace('_', ' ').replaceFirstChar { it.titlecase() }, val type: FieldType = FieldType.TEXT, val required: Boolean = false, val options: List<String> = emptyList(), val help: String = "", val inverse: Boolean = false, val optionLabels: Map<String, String> = emptyMap(), val section: String = "", val ltr: Boolean = false, val errorHere: Boolean = false)
 internal fun busyLabel(action: String) = when (action) { "Save" -> "Saving…"; "Run" -> "Running…"; else -> "Working…" }
-data class ActionForm(val title: String, val path: String, val fields: List<Field>, val seed: JSONObject = JSONObject(), val method: String = "POST", val values: Map<String, String> = emptyMap(), val explanation: String = "", val actionLabel: String = "Save", val id: String = UUID.randomUUID().toString(), val onResult: (suspend (JSONObject) -> Unit)? = null, val error: String = "", val destructive: Boolean = false, val shape: ((JSONObject) -> JSONObject)? = null)
+data class ActionForm(val title: String, val path: String, val fields: List<Field>, val seed: JSONObject = JSONObject(), val method: String = "POST", val values: Map<String, String> = emptyMap(), val explanation: String = "", val actionLabel: String = "Save", val id: String = UUID.randomUUID().toString(), val onResult: (suspend (JSONObject) -> Unit)? = null, val error: String = "", val destructive: Boolean = false, val modelWarnings: List<String>? = null, val shape: ((JSONObject) -> JSONObject)? = null)
 
 fun fieldValue(seed: JSONObject, key: String): Any? { var value: Any? = seed; key.split('.').forEach { value = (value as? JSONObject)?.opt(it) }; return value?.takeUnless { it == JSONObject.NULL } }
 fun formValues(form: ActionForm): Map<String, String> = form.fields.associate { f -> f.key to when (val v = fieldValue(form.seed, f.key)) { is JSONArray -> v.strings().joinToString("\n"); is JSONObject -> if (f.type == FieldType.MAP) v.keys().asSequence().joinToString("\n") { "$it=${v.opt(it)}" } else v.toString(); else -> v?.toString().orEmpty() } }
@@ -88,33 +88,20 @@ fun formBody(form: ActionForm): JSONObject {
     return form.shape?.invoke(result) ?: result
 }
 
+/** The app's snackbar in the Lantern look: the raised tone with the accent action, never Material's lavender default. Every host passes it. */
+@Composable internal fun LanternSnackbar(data: SnackbarData) {
+    val scheme = MaterialTheme.colorScheme
+    Snackbar(data, shape = MaterialTheme.shapes.large, containerColor = scheme.surfaceContainerHighest, contentColor = scheme.onSurface,
+        actionColor = scheme.primary, dismissActionContentColor = scheme.onSurfaceVariant)
+}
+
 @Composable fun Glass(modifier: Modifier = Modifier, content: @Composable () -> Unit) {
     val scheme = MaterialTheme.colorScheme
     val light = scheme.background.luminance() > .5f
     val surface = nativeGlassFill(scheme)
-    val edge = Brush.linearGradient(if (light)
-        listOf(Color.White.copy(alpha = .95f), scheme.onSurface.copy(alpha = .04f), scheme.primary.copy(alpha = .22f))
-        else listOf(Color.White.copy(alpha = .28f), Color.White.copy(alpha = .05f), Color.White.copy(alpha = .14f)))
-    val highlightAlpha = nativeGlassHighlightAlpha(scheme)
-    Surface(modifier, shape = RoundedCornerShape(26.dp), color = surface,
-        border = BorderStroke(1.dp, edge), tonalElevation = GlassElevation.dp,
-        shadowElevation = 0.dp) {
-        Box(Modifier.drawWithCache {
-            val highlight = Brush.linearGradient(
-                listOf(Color.White.copy(alpha = highlightAlpha), Color.Transparent, Color.White.copy(alpha = .018f)),
-                end = Offset(size.width * .7f, size.height),
-            )
-            onDrawBehind {
-                drawRect(highlight)
-                val inset = 2.dp.toPx()
-                if (size.width > inset * 2 && size.height > inset * 2) drawRoundRect(
-                    Color.White.copy(alpha = if (light) .55f else .035f), topLeft = Offset(inset, inset),
-                    size = androidx.compose.ui.geometry.Size(size.width - inset * 2, size.height - inset * 2),
-                    cornerRadius = CornerRadius(24.dp.toPx()), style = Stroke(.5.dp.toPx()),
-                )
-            }
-        }) { content() }
-    }
+    // Lantern: the card's own tone sets it off the page (no rim, no inner hairline); light cards add a soft shadow for depth.
+    Surface(modifier, shape = RoundedCornerShape(26.dp), color = surface, tonalElevation = GlassElevation.dp,
+        shadowElevation = if (light) 1.dp else 0.dp) { content() }
 }
 /** [icon] adds the Settings icon tile in front of the label. */
 @Composable fun LabeledToggle(label: String, checked: Boolean, onCheckedChange: (Boolean) -> Unit, description: String = "", checkbox: Boolean = false, enabled: Boolean = true, icon: ImageVector? = null) {
@@ -138,7 +125,9 @@ val LocalOpenNavigationMenu = staticCompositionLocalOf<(() -> Unit)?> { null }
 @Composable fun EmptyState(title: String, description: String, icon: ImageVector? = Icons.Rounded.ChatBubbleOutline, action: String = "", onAction: () -> Unit = {}, centered: Boolean = false) {
     val align = if (centered) androidx.compose.ui.text.style.TextAlign.Center else androidx.compose.ui.text.style.TextAlign.Start
     Column(Modifier.fillMaxWidth().padding(32.dp), verticalArrangement = Arrangement.spacedBy(12.dp), horizontalAlignment = if (centered) androidx.compose.ui.Alignment.CenterHorizontally else androidx.compose.ui.Alignment.Start) {
-        if (icon != null) Icon(icon, null, modifier = Modifier.size(32.dp), tint = MaterialTheme.colorScheme.primary)
+        if (icon != null) Box(Modifier.size(64.dp).background(MaterialTheme.colorScheme.primaryContainer, RoundedCornerShape(20.dp)), contentAlignment = androidx.compose.ui.Alignment.Center) {
+            Icon(icon, null, modifier = Modifier.size(30.dp), tint = MaterialTheme.colorScheme.primary)
+        }
         Text(title, Modifier.semantics { heading() }, style = MaterialTheme.typography.headlineSmall, textAlign = align)
         if (description.isNotBlank()) Text(description, style = MaterialTheme.typography.bodyLarge, color = MaterialTheme.colorScheme.onSurfaceVariant, textAlign = align)
         if (action.isNotBlank()) Button(onClick = onAction, modifier = Modifier.padding(top = if (description.isBlank()) 8.dp else 0.dp).heightIn(min = 48.dp)) { Text(action) }
@@ -370,7 +359,11 @@ internal fun resolveChoiceStyle(style: ChoiceStyle, labels: List<String>, fontSc
     val error: @Composable () -> Unit = { if (form.error.isNotBlank()) Text(uiText(form.error), color = MaterialTheme.colorScheme.error, modifier = Modifier.semantics { liveRegion = androidx.compose.ui.semantics.LiveRegionMode.Polite }) }
     val fields: @Composable () -> Unit = {
         if (!longForm && form.fields.none { it.errorHere }) error()
-        if (form.explanation.isNotBlank()) Text(uiText(form.explanation), style = MaterialTheme.typography.bodyLarge, color = MaterialTheme.colorScheme.onSurfaceVariant)
+        val explanation = form.modelWarnings?.let { warnings ->
+            val label = uiText("Model: {0}").replace("{0}", form.seed.string("model"))
+            (listOf(label) + warnings.map { uiText(it) }).joinToString("\n\n")
+        } ?: uiText(form.explanation)
+        if (explanation.isNotBlank()) Text(explanation, style = MaterialTheme.typography.bodyLarge, color = MaterialTheme.colorScheme.onSurfaceVariant)
         val renderField: @Composable (Field) -> Unit = { field ->
             val value = form.values[field.key].orEmpty()
             when (field.type) {

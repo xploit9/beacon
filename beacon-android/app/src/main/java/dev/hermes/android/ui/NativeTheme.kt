@@ -1,5 +1,8 @@
 package dev.hermes.android.ui
 
+import androidx.compose.animation.core.Animatable
+import androidx.compose.animation.core.FastOutSlowInEasing
+import androidx.compose.animation.core.tween
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Modifier
@@ -7,9 +10,9 @@ import androidx.compose.ui.draw.drawWithCache
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.Brush
-import androidx.compose.ui.graphics.ImageBitmap
-import androidx.compose.ui.graphics.asImageBitmap
-import androidx.compose.ui.graphics.toArgb
+import androidx.compose.ui.graphics.CompositingStrategy
+import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.graphics.layer.drawLayer
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.graphics.lerp
 import androidx.compose.ui.graphics.luminance
@@ -19,6 +22,7 @@ import androidx.compose.ui.platform.LocalLayoutDirection
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.LayoutDirection
+import androidx.compose.ui.unit.DpOffset
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.Lifecycle
@@ -27,12 +31,35 @@ import dev.hermes.android.core.string
 import org.json.JSONObject
 
 val NativeSkins = listOf("default", "ares", "mono", "graphite", "github", "codex", "terracotta", "slate", "poseidon", "sisyphus", "charizard", "sienna", "catppuccin", "hepburn", "nous", "neon", "neon-soft", "neon-paint", "geist-contrast", "zeus", "verdigris")
-const val GlassSurfaceOpacity = .72f
+const val GlassSurfaceOpacity = .96f
 const val GlassHighlightAlpha = .09f
 const val GlassElevation = 0
 
-fun nativeGlassFill(scheme: ColorScheme): Color = if (scheme.background.luminance() > .5f)
-    Color.White.copy(alpha = .44f) else scheme.surfaceContainer.copy(alpha = GlassSurfaceOpacity)
+/**
+ * A card is the ladder's grouped-card step: tone separates it from the page, not an outline. A light card is opaque, because its soft
+ * shadow would otherwise show through the fill as a box inside the card; a dark one has no shadow and stays nearly opaque.
+ */
+fun nativeGlassFill(scheme: ColorScheme): Color = scheme.surfaceContainer.copy(alpha = if (scheme.background.luminance() > .5f) 1f else GlassSurfaceOpacity)
+
+/** Lantern's six icon tones (Telegram's coloured setting tiles): one lightness, each at least 3.5:1 under a white glyph. */
+internal val LanternTones = listOf(Color(0xFFB9782F), Color(0xFF4E7FA8), Color(0xFF5B9270), Color(0xFFC0634A), Color(0xFF8A68A8), Color(0xFF3E8C8A))
+internal fun lanternTone(key: String): Color = LanternTones[Math.floorMod(key.hashCode(), LanternTones.size)]
+
+/**
+ * The owner's own bubble is the accent itself (gold in dark, deep brown in light). Its content reads from this scheme: the accent's own ink,
+ * a quiet ink tinted from the gold and still 4.5:1, links in the ink, `primaryContainer` = the bubble so the ticks pick their blue against it,
+ * and gold-tinted inner surfaces (quotes, code) whose text stays the ink.
+ */
+internal fun ownBubbleScheme(scheme: ColorScheme): ColorScheme {
+    val gold = scheme.primary
+    val ink = scheme.onPrimary
+    val quiet = readableInk(lerp(ink, gold, .3f)) { listOf(gold) }
+    // Inner surfaces step away from the ink, so its contrast only grows.
+    val inner = lerp(gold, if (ink.luminance() < .5f) Color.White else Color.Black, .12f)
+    return scheme.copy(onSurface = ink, onSurfaceVariant = quiet, onBackground = ink, primary = ink, onPrimary = gold, primaryContainer = gold, onPrimaryContainer = ink,
+        secondary = quiet, tertiary = ink, outline = quiet, outlineVariant = quiet.copy(alpha = .4f), surface = inner, surfaceVariant = inner,
+        surfaceContainerLowest = inner, surfaceContainerLow = inner, surfaceContainer = inner, surfaceContainerHigh = inner, surfaceContainerHighest = inner)
+}
 fun nativeGlassHighlightAlpha(scheme: ColorScheme): Float = if (scheme.background.luminance() > .5f) .55f else GlassHighlightAlpha
 
 fun nativeAmbientColors(scheme: ColorScheme): List<Color> = listOf(
@@ -67,37 +94,19 @@ internal fun beaconEmbers(width: Float, height: Float, spacing: Float, maxRadius
 @Composable fun Modifier.chatBeaconBackground(): Modifier {
     val light = MaterialTheme.colorScheme.primary
     return drawWithCache {
-        val image = ChatBackdropCache.image(size, light, 34.dp.toPx(), 1.6.dp.toPx())
-        onDrawBehind { drawImage(image) }
-    }
-}
-
-/** One full-screen ARGB_8888 backdrop per size and theme colour; recomposition and streaming reuse it instead of repainting ~100 embers. */
-private object ChatBackdropCache {
-    private var key: String = ""
-    private var cached: ImageBitmap? = null
-
-    @Synchronized fun image(size: androidx.compose.ui.geometry.Size, light: Color, spacing: Float, maxRadius: Float): ImageBitmap {
-        val width = size.width.toInt().coerceAtLeast(1)
-        val height = size.height.toInt().coerceAtLeast(1)
-        val next = "${width}x${height}:${light.toArgb()}:${spacing.toBits()}:${maxRadius.toBits()}"
-        cached?.takeIf { next == key }?.let { return it }
-        val bitmap = android.graphics.Bitmap.createBitmap(width, height, android.graphics.Bitmap.Config.ARGB_8888)
-        val canvas = android.graphics.Canvas(bitmap)
-        val paint = android.graphics.Paint(android.graphics.Paint.ANTI_ALIAS_FLAG)
-        paint.shader = android.graphics.RadialGradient(size.width / 2f, -size.height * .04f, maxOf(size.width, size.height) * .72f,
-            intArrayOf(light.copy(alpha = .13f).toArgb(), light.copy(alpha = .04f).toArgb(), Color.Transparent.toArgb()),
-            floatArrayOf(0f, .5f, 1f), android.graphics.Shader.TileMode.CLAMP)
-        canvas.drawRect(0f, 0f, size.width, size.height, paint)
-        paint.shader = null
-        beaconEmbers(size.width, size.height, spacing, maxRadius).forEach {
-            paint.color = light.copy(alpha = it.alpha).toArgb()
-            canvas.drawCircle(it.x, it.y, it.radius, paint)
+        if (size.width <= 0f || size.height <= 0f) return@drawWithCache onDrawBehind { }
+        val glow = Brush.radialGradient(
+            0f to light.copy(alpha = .13f), .5f to light.copy(alpha = .04f), 1f to Color.Transparent,
+            center = Offset(size.width / 2f, -size.height * .04f), radius = maxOf(size.width, size.height) * .72f,
+        )
+        val embers = beaconEmbers(size.width, size.height, 34.dp.toPx(), 1.6.dp.toPx())
+        val layer = obtainGraphicsLayer()
+        // A resize records new drawing commands. Scrolling reuses that display list.
+        layer.record {
+            drawRect(glow)
+            embers.forEach { ember -> drawCircle(light.copy(alpha = ember.alpha), ember.radius, Offset(ember.x, ember.y)) }
         }
-        val image = bitmap.asImageBitmap()
-        key = next
-        cached = image
-        return image
+        onDrawBehind { drawLayer(layer) }
     }
 }
 
@@ -123,6 +132,33 @@ private val LocalNativeMotion = compositionLocalOf<Boolean?> { null }
 }
 
 @Composable fun rememberNativeMotionEnabled(): Boolean = LocalNativeMotion.current ?: observeNativeMotion()
+
+/** The first surface is visible immediately. Subsequent entries move a single composition in its existing layout slot. */
+@Composable internal fun Modifier.contentEntry(
+    target: Any,
+    motionEnabled: Boolean = rememberNativeMotionEnabled(),
+    from: DpOffset = DpOffset(0.dp, 8.dp),
+): Modifier {
+    if (!motionEnabled) return this
+    val lastShown = remember { mutableStateOf(target) }
+    val progress = remember(target) { if (target == lastShown.value) null else Animatable(0f) }
+    if (lastShown.value != target) SideEffect { lastShown.value = target }
+    if (progress == null) return this
+    var finished by remember(progress) { mutableStateOf(false) }
+    LaunchedEffect(progress) {
+        progress.animateTo(1f, tween(180, easing = FastOutSlowInEasing))
+        finished = true
+    }
+    if (finished) return this
+    val horizontalDirection = if (from.x != 0.dp && LocalLayoutDirection.current == LayoutDirection.Rtl) -1 else 1
+    return graphicsLayer {
+        val fraction = progress.value
+        compositingStrategy = CompositingStrategy.ModulateAlpha
+        alpha = .8f + .2f * fraction
+        translationX = from.x.toPx() * horizontalDirection * (1f - fraction)
+        translationY = from.y.toPx() * (1f - fraction)
+    }
+}
 
 @Composable private fun observeNativeMotion(): Boolean {
     val resolver = LocalContext.current.contentResolver
@@ -171,7 +207,22 @@ fun nativeSkinColorScheme(values: JSONObject, dark: Boolean): ColorScheme {
     val background = color("bg", defaults.background)
     val surface = color("surface", background)
     val chrome = color("sidebar", surface)
-    fun containers(primary: Color) = defaults.copy(background = background, surface = background, surfaceContainerLowest = background, surfaceContainerLow = lerp(background, chrome, .5f), surfaceContainer = chrome, surfaceContainerHigh = surface, surfaceContainerHighest = surface, surfaceDim = chrome, surfaceBright = surface, surfaceVariant = chrome, primary = primary, surfaceTint = primary, primaryContainer = lerp(chrome, primary, .13f), secondaryContainer = lerp(chrome, primary, .13f))
+    val ink = color("text", defaults.onSurface)
+    // Lantern (design-129): one tonal ladder by role, page < grouped card < raised (bubbles, tiles) < menus and sheets. Dark climbs along the
+    // skin's own page -> surface step and then toward its text; light climbs toward white, or toward the text on a page that is nearly white.
+    // Without a distinct skin surface, the smallest step toward the text that clears 1.12:1 (near pure black a fixed 6 % barely moves).
+    val rise = if (nativeContrast(surface, background) >= 1.1f) surface
+        else (3..15).map { lerp(background, ink, it * .02f) }.firstOrNull { nativeContrast(it, background) >= 1.12f } ?: lerp(background, ink, .3f)
+    // A cream page lifts toward white; a page within ~12 % of white has no room there, so its cards step toward the text instead.
+    val lift = if (nativeContrast(background, Color.White) >= 1.12f) Color.White else lerp(background, ink, .07f)
+    fun step(k: Float): Color = when {
+        !dark -> lerp(background, lift, k)
+        k <= 1f -> lerp(background, rise, k)
+        else -> lerp(rise, ink, (k - 1f) * .09f)
+    }
+    val (low, mid, high, top) = (if (dark) listOf(.6f, 1.25f, 1.75f, 2.3f) else listOf(.3f, .65f, .9f, 1f)).map(::step)
+    // surfaceVariant sits between two steps: contentColorFor checks it before the containers, so it must equal none that text sits on.
+    fun containers(primary: Color) = defaults.copy(background = background, surface = background, surfaceContainerLowest = background, surfaceContainerLow = low, surfaceContainer = mid, surfaceContainerHigh = high, surfaceContainerHighest = top, surfaceDim = chrome, surfaceBright = top, surfaceVariant = lerp(low, mid, .5f), primary = primary, surfaceTint = primary, primaryContainer = lerp(mid, primary, .16f), secondaryContainer = lerp(mid, primary, .16f))
     val primary = readableInk(color("accent-text", color("accent", defaults.primary))) { nativeRoleBackgrounds(containers(it)) }
     val base = containers(primary)
     val backgrounds = nativeRoleBackgrounds(base)
@@ -195,7 +246,14 @@ fun nativeSkinColorScheme(values: JSONObject, dark: Boolean): ColorScheme {
     val spacing = if (skin == "geist-contrast") (-.16).sp else 0.sp
     val base = Typography()
     val typography = base.copy(displayLarge = base.displayLarge.copy(fontFamily = family), displayMedium = base.displayMedium.copy(fontFamily = family), displaySmall = base.displaySmall.copy(fontFamily = family), headlineLarge = base.headlineLarge.copy(fontFamily = family), headlineMedium = base.headlineMedium.copy(fontFamily = family), headlineSmall = base.headlineSmall.copy(fontFamily = family), bodyLarge = base.bodyLarge.copy(fontFamily = family, fontWeight = weight, letterSpacing = spacing, fontSize = 16.sp, lineHeight = 23.sp), bodyMedium = base.bodyMedium.copy(fontFamily = family, fontWeight = weight, letterSpacing = spacing, fontSize = 15.sp, lineHeight = 22.sp), bodySmall = base.bodySmall.copy(fontFamily = family, letterSpacing = spacing), titleLarge = base.titleLarge.copy(fontFamily = family), titleMedium = base.titleMedium.copy(fontFamily = family), titleSmall = base.titleSmall.copy(fontFamily = family), labelLarge = base.labelLarge.copy(fontFamily = family), labelMedium = base.labelMedium.copy(fontFamily = family), labelSmall = base.labelSmall.copy(fontFamily = family))
-    MaterialTheme(colorScheme = scheme, typography = typography, shapes = Shapes(small = androidx.compose.foundation.shape.RoundedCornerShape(10.dp), medium = androidx.compose.foundation.shape.RoundedCornerShape(16.dp), large = androidx.compose.foundation.shape.RoundedCornerShape(24.dp), extraLarge = androidx.compose.foundation.shape.RoundedCornerShape(28.dp))) {
+    // Lantern: headings and titles in semibold, headings a touch tighter; same family and sizes.
+    val titled = typography.copy(
+        headlineLarge = typography.headlineLarge.copy(fontWeight = FontWeight.SemiBold, letterSpacing = (-.3).sp),
+        headlineMedium = typography.headlineMedium.copy(fontWeight = FontWeight.SemiBold, letterSpacing = (-.25).sp),
+        headlineSmall = typography.headlineSmall.copy(fontWeight = FontWeight.SemiBold, letterSpacing = (-.2).sp),
+        titleLarge = typography.titleLarge.copy(fontWeight = FontWeight.SemiBold),
+        titleMedium = typography.titleMedium.copy(fontWeight = FontWeight.SemiBold), titleSmall = typography.titleSmall.copy(fontWeight = FontWeight.SemiBold))
+    MaterialTheme(colorScheme = scheme, typography = titled, shapes = Shapes(small = androidx.compose.foundation.shape.RoundedCornerShape(10.dp), medium = androidx.compose.foundation.shape.RoundedCornerShape(16.dp), large = androidx.compose.foundation.shape.RoundedCornerShape(24.dp), extraLarge = androidx.compose.foundation.shape.RoundedCornerShape(28.dp))) {
         CompositionLocalProvider(LocalContentColor provides scheme.onBackground) { NativeMotionProvider(content) }
     }
 }
