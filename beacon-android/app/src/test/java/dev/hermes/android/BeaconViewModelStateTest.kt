@@ -37,6 +37,20 @@ class BeaconViewModelStateTest {
         assertFalse(restoreReasoningSelection(chatWithReasoningSelection(bare, "high"), "high", null).raw.has("reasoning_effort"))
     }
 
+    /** fix21c: a model switch keeps the chat on a level the new model offers, with Hermes' own nearest-weaker rule. */
+    @Test fun aModelSwitchUsesTheLevelsTheModelOffers() {
+        assertEquals("max", supportedReasoningEffort("max", listOf("high", "xhigh", "max")))
+        assertEquals("high", supportedReasoningEffort("max", listOf("low", "medium", "high")))
+        assertEquals("medium", supportedReasoningEffort("xhigh", listOf("low", "medium")))
+        assertEquals("low", supportedReasoningEffort("medium", listOf("low", "high")))
+        // A provider's floor is the closest honest match, and "none" is never a degradation target (Hermes' clamp_effort).
+        assertEquals("medium", supportedReasoningEffort("low", listOf("medium", "high")))
+        assertEquals("low", supportedReasoningEffort("none", listOf("low", "high")))
+        // Unknown support and bespoke provider words stay as they are.
+        assertEquals("bespoke", supportedReasoningEffort("bespoke", listOf("low")))
+        assertEquals("max", supportedReasoningEffort("max", emptyList()))
+    }
+
     @Test fun registeredAssistantConversationIsAdoptedOnlyWhenItChanges() {
         assertEquals("shared-chat", assistantConversationToAdopt("phone-chat", "shared-chat"))
         assertNull(assistantConversationToAdopt("shared-chat", "shared-chat"))

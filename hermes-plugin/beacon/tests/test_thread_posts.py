@@ -5,6 +5,7 @@ import importlib
 import os
 from pathlib import Path
 import sys
+import time
 from types import SimpleNamespace
 
 import pytest
@@ -169,6 +170,17 @@ def test_dropping_a_held_post_needs_its_owner_and_profile(poster):
     assert held(poster.api) == []
 
 
+def test_held_posts_created_in_the_same_instant_come_back_in_insert_order(poster):
+    """A scheduled queue sends in the order the posts were held, not by their random keys when created ties."""
+    mobile = poster.api.mobile
+    keys = ['phone-cron-' + letter * 32 for letter in ('c', 'b', 'a')]
+    for index, key in enumerate(keys):
+        mobile.hold_post('owner', 'basic', 'default', THREAD, key, 'Post %d' % index, 'News')
+    with mobile.connect() as conn:
+        conn.execute('UPDATE held_posts SET created=?', (time.time(),))
+    assert [row['text'] for row in mobile.held_posts('owner', 'default')] == ['Post 0', 'Post 1', 'Post 2']
+
+
 def test_a_thread_post_notification_shows_the_thread_name_over_the_post(poster, monkeypatch):
     monkeypatch.setattr(poster.api.native, 'threads', lambda *args: [{'id': THREAD, 'title': '🛡️ Cybersecurity news'}])
     sent = asyncio.run(poster.phone.standalone_send({}, THREAD, envelope()))
@@ -280,8 +292,10 @@ def test_post_fails_closed_without_a_store_or_the_native_row_writer(store):
     assert notes == []
 
 
-def test_threads_are_the_beacon_and_relay_threads_only():
+def test_threads_are_the_beacon_and_relay_threads_only(monkeypatch):
     native = load_private('native')
+    # The long read, which is what a store without the fast read's columns answers (round 3).
+    monkeypatch.setattr(native, 'thread_page', lambda *args, **kwargs: None)
     native.conversation_list = lambda owner, provider, profile: {'sessions': [
         {'id': 'a', 'title': 'Cybersecurity news', 'source': 'android_thread'},
         {'id': 'b', 'title': '', 'source': 'phone'},
@@ -294,7 +308,8 @@ def test_threads_are_the_beacon_and_relay_threads_only():
 
 def test_the_thread_list_is_owner_and_profile_scoped(harness, monkeypatch):
     api, client, cfg, _, _ = harness
-    monkeypatch.setattr(api.native, 'threads', lambda owner, provider, profile: [{'id': THREAD, 'title': 'Cybersecurity news'}])
+    # The route now forwards the caller's own window (round 3), so the stand-in takes the call's shape.
+    monkeypatch.setattr(api.native, 'threads', lambda *args: [{'id': THREAD, 'title': 'Cybersecurity news'}])
 
     assert client.get(BASE).json() == {'threads': [{'id': THREAD, 'title': 'Cybersecurity news'}]}
     assert client.get(BASE, headers={'x-fixture-owner': 'foreign'}).status_code == 403

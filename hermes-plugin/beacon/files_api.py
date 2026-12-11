@@ -1,9 +1,44 @@
 """Phone text editing with native path policy, stale checks and atomic byte-preserving saves."""
 import asyncio
+import importlib.util
 import os
+import sys
 from pathlib import Path
 import tempfile
+from contextlib import asynccontextmanager
 from fastapi import APIRouter, HTTPException, Request
+
+
+class _KeyedLocks:
+    """One lock per key; a key's lock goes away once nobody holds or waits for it."""
+
+    def __init__(self):
+        self._entries = {}
+
+    @asynccontextmanager
+    async def hold(self, key):
+        entry = self._entries.get(key)
+        if entry is None:
+            entry = self._entries[key] = [asyncio.Lock(), 0]
+        entry[1] += 1
+        try:
+            async with entry[0]:
+                yield
+        finally:
+            entry[1] -= 1
+            if entry[1] == 0:
+                self._entries.pop(key, None)
+
+
+def _atomic():
+    """The save helper beside this file (``atomic_write.py``), loaded by path the way the plugin loads its siblings."""
+    key = 'beacon_atomic_write'
+    if key not in sys.modules:
+        spec = importlib.util.spec_from_file_location(key, Path(__file__).resolve().parent / 'atomic_write.py')
+        module = importlib.util.module_from_spec(spec)
+        sys.modules[key] = module
+        spec.loader.exec_module(module)
+    return sys.modules[key]
 
 
 def create_file(path, content):
@@ -72,7 +107,7 @@ def save_text(path, content, expected):
         os.chmod(staged, mode)
         if target.read_bytes() != original:
             raise HTTPException(409, 'The file changed on your computer. Reopen it and review your retained draft.')
-        os.replace(staged, target)
+        _atomic().replace(staged, target)
     except PermissionError:
         raise HTTPException(403, 'This file is not writable') from None
     except OSError:
@@ -84,7 +119,8 @@ def save_text(path, content, expected):
 
 def build_router(identity, read_body, native):
     router = APIRouter()
-    edit_lock = asyncio.Lock()
+    # Saves to different files never wait for each other; only the same file's save is serialized (CHAT-121 P5).
+    edit_locks = _KeyedLocks()
 
     def managed_path(request, path, *, write=False):
         from hermes_cli.web_server_files import _resolve_managed_path
@@ -135,7 +171,7 @@ def build_router(identity, read_body, native):
             raise HTTPException(400, 'Choose valid UTF-8 text before saving.') from None
         if size > 512 * 1024:
             raise HTTPException(400, 'Reopen the file before saving text of up to 512 KiB')
-        async with edit_lock:
+        async with edit_locks.hold(path):
             current = await text_read(request, path)
             if current.get('binary') or current.get('truncated') or current.get('content') != expected:
                 raise HTTPException(409, 'The file changed on your computer. Reopen it and review your retained draft.')

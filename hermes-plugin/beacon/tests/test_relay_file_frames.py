@@ -227,12 +227,13 @@ def test_a_text_frame_over_the_frame_limit_is_refused_unparsed(transport, monkey
     assert hermes.sent == [] and all(size <= transport.MAX_FRAME for size in parsed)
 
 
-def test_one_file_at_a_time_per_phone_and_a_budget_across_phones(transport):
-    # A file the budget cannot take now (this phone has one in flight, or all phones together are at the budget) is answered "busy" for its own
-    # request id, at once, and its file socket ends (the phone's next try opens a new one). Once the file in flight is sent, the budget takes the next one.
+def test_a_phones_files_share_its_budget_and_the_budget_spans_phones(transport):
+    # JOINBFIX-121: a message's files open together, so a phone may hold more than one file at once. The byte budget still bounds them,
+    # and a file it cannot take (another phone's, or one too large) is answered "busy" for its own request id, at once, and its socket
+    # ends. Once the first phone's file is sent and its bytes go back, the next try goes.
     budget = transport.AttachBudget(3 * MIB)
     frame_a, pieces_a = _phone_file(transport, 2 * MIB, ident='a1')
-    _, pieces_a2 = _phone_file(transport, 1024, ident='a2')
+    frame_a2, pieces_a2 = _phone_file(transport, 1024, ident='a2')
     frame_b, pieces_b = _phone_file(transport, 2 * MIB, ident='b1')
     busy = lambda ident: json.loads(json.dumps({'jsonrpc': '2.0', 'id': ident, 'error': {'code': 503, 'message': 'Canonical gateway busy', 'data': {'source': 'beacon'}}}))
 
@@ -243,8 +244,8 @@ def test_one_file_at_a_time_per_phone_and_a_budget_across_phones(transport):
         first = asyncio.ensure_future(file_relay(transport, phone_a, hermes_a, budget, key='phone-a'))
         while budget.used == 0:
             await asyncio.sleep(0.01)
-        # The same phone, on a second socket: busy, its pieces never taken, the socket ends.
-        phone_a2 = Phone([CAPS, RESUME, *pieces_a2], leave=False)
+        # The same phone, on a second socket: the budget takes it, so its pieces go and Hermes gets the file.
+        phone_a2 = Phone([CAPS, RESUME, *pieces_a2])
         await file_relay(transport, phone_a2, hermes_a2, budget, key='phone-a', timeout=5)
         # Another phone whose file the budget cannot take with phone-a's in flight: busy too.
         phone_b = Phone([CAPS, RESUME, *pieces_b], leave=False)
@@ -255,7 +256,7 @@ def test_one_file_at_a_time_per_phone_and_a_budget_across_phones(transport):
         await file_relay(transport, Phone([CAPS, RESUME, *pieces_b]), hermes_b2, budget, key='phone-b')
         return phone_a2, hermes_a, hermes_a2, phone_b, hermes_b, hermes_b2
     phone_a2, hermes_a, hermes_a2, phone_b, hermes_b, hermes_b2 = asyncio.run(scenario())
-    assert [json.loads(raw) for raw in phone_a2.got] == [busy('a2')] and hermes_a2.sent == [CAPS, RESUME]
+    assert hermes_a2.sent == [CAPS, RESUME, frame_a2]
     assert [json.loads(raw) for raw in phone_b.got] == [busy('b1')] and hermes_b.sent == [CAPS, RESUME]
     assert hermes_a.sent == [CAPS, RESUME, frame_a] and hermes_b2.sent == [CAPS, RESUME, frame_b]
     assert (budget.used, budget.phones) == (0, set())

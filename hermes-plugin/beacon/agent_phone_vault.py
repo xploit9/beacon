@@ -17,12 +17,13 @@ never the request's profile; 1Password and Bitwarden need a per-session unlock, 
 Hermes is never patched; every Hermes name used here is read by compat.py and checked by the Hermes contract test.
 """
 import functools
+import importlib.util
 import json
 import logging
-import os
 import re
 import secrets
 import string
+import sys
 import threading
 import time
 from datetime import datetime, timezone
@@ -228,6 +229,17 @@ def submit_outcome(trees):
 
 # -- the sidecar ------------------------------------------------------------------------------------------------------
 
+def _atomic():
+    """The save helper beside this file (``atomic_write.py``), loaded by path the way the plugin loads its siblings."""
+    key = 'beacon_atomic_write'
+    if key not in sys.modules:
+        spec = importlib.util.spec_from_file_location(key, Path(__file__).resolve().parent / 'atomic_write.py')
+        module = importlib.util.module_from_spec(spec)
+        sys.modules[key] = module
+        spec.loader.exec_module(module)
+    return sys.modules[key]
+
+
 class Sidecar:
     """handle -> {package, certs, status, last_success, replaces}; browsers -> {package: certs}. Metadata only, owner-only file."""
 
@@ -237,7 +249,7 @@ class Sidecar:
 
     def _read(self):
         try:
-            data = json.loads(self.path.read_text(encoding='utf-8'))
+            data = json.loads(_atomic().read_text(self.path))
         except (OSError, ValueError):
             data = {}
         if not isinstance(data, dict):
@@ -247,14 +259,7 @@ class Sidecar:
         return data
 
     def _write(self, data):
-        self.path.parent.mkdir(parents=True, exist_ok=True)
-        part = self.path.with_name(f'{self.path.name}.part-{os.getpid()}-{threading.get_ident()}')
-        part.write_text(json.dumps(data, indent=1, sort_keys=True), encoding='utf-8')
-        try:
-            os.chmod(part, 0o600)
-        except OSError:
-            pass
-        os.replace(part, self.path)
+        _atomic().write(self.path, json.dumps(data, indent=1, sort_keys=True), mode=0o600)
 
     def item(self, handle):
         with self._lock:

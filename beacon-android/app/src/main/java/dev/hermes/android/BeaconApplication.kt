@@ -11,6 +11,8 @@ import dev.hermes.android.data.AuthStore
 import dev.hermes.android.data.ProjectionCache
 import dev.hermes.android.voice.CallController
 import kotlinx.coroutines.*
+import kotlinx.coroutines.flow.drop
+import kotlinx.coroutines.flow.first
 
 val android.content.Context.preferences by preferencesDataStore(name = "hermes-preferences")
 
@@ -33,6 +35,12 @@ class BeaconApplication : Application() {
     var firebaseConfigured = false; private set
     override fun onCreate() {
         super.onCreate()
+        val previousCrashHandler = Thread.getDefaultUncaughtExceptionHandler()
+        Thread.setDefaultUncaughtExceptionHandler { thread, error ->
+            // A release build has no Bugsink: the stack goes to the log file at the crash and is sent at the next start.
+            runCatching { dev.hermes.android.data.AppLog.crash(error) }
+            previousCrashHandler?.uncaughtException(thread, error)
+        }
         // Large picked chat files kept until they are sent (CHAT-121 follow-up 4); old ones go in the background.
         dev.hermes.android.data.ChatAttachmentStore.dir = java.io.File(filesDir, "chat-attachments")
         Thread { runCatching { dev.hermes.android.data.ChatAttachmentStore.sweep() } }.start()
@@ -59,7 +67,28 @@ class BeaconApplication : Application() {
         updates.schedule()
         CoroutineScope(SupervisorJob() + Dispatchers.IO).launch {
             if (dev.hermes.android.ui.nativeLanguageFor(java.util.Locale.getDefault()) != "en") launch { readTranslations() }
+            // The log starts off: read the saved switch first, then load the files, and only then recover or record anything.
+            val savedPreferences = runCatching { preferences.data.first() }.getOrNull()
+            val sendLogs = savedPreferences?.let { dev.hermes.android.data.AppPreferences.read(it).sendAppLogs }
+            dev.hermes.android.data.AppLog.open(java.io.File(noBackupFilesDir, "app-log.json"),
+                java.io.File(noBackupFilesDir, "app-log-crash.txt"))
+            dev.hermes.android.data.AppLog.enabled = sendLogs == true
+            when (sendLogs) {
+                true -> {
+                    dev.hermes.android.data.AppLog.recover()
+                    dev.hermes.android.data.AppLog.record("app_start", "start " + BuildConfig.VERSION_NAME)
+                }
+                false -> dev.hermes.android.data.AppLog.clear()
+                null -> Unit
+            }
             launch { preferences.data.collect { dev.hermes.android.data.currentAssistantName = dev.hermes.android.data.AppPreferences.read(it).assistantName } }
+            launch { preferences.data.drop(1).collect { values ->
+                val on = dev.hermes.android.data.AppPreferences.read(values).sendAppLogs
+                if (on != dev.hermes.android.data.AppLog.enabled) {
+                    dev.hermes.android.data.AppLog.enabled = on
+                    if (!on) dev.hermes.android.data.AppLog.clear()
+                }
+            } }
             runCatching { push.reconcileIncomingDeadlines() }
             // Why the last process ended (Android keeps only a few), then Keep connected back on if the owner wants it and Android stopped it.
             runCatching { dev.hermes.android.push.DeliveryLog.recordProcessExit(this@BeaconApplication) }
@@ -67,11 +96,12 @@ class BeaconApplication : Application() {
             runCatching { dev.hermes.android.push.KeepConnectedService.startIfEnabled(this@BeaconApplication) }
             runCatching { cache.trim() }
             // Only temporary content created by this client, within its private cache directory.
+            val appTasks = runCatching {
+                getSystemService(android.app.ActivityManager::class.java)?.appTasks
+                    ?.mapTo(mutableSetOf()) { it.taskInfo.taskId }.orEmpty()
+            }.getOrDefault(emptySet())
             runCatching {
-                cacheDir.listFiles()?.filter { it.isFile && it.lastModified() < temporaryCacheCutoff && it.name.startsWithAny("preview", "read-aloud", "upload", "pasted", "recorded", "hermes-export-") }?.forEach { it.delete() }
-                // A camera result can still be waiting in another task after a process restart.
-                val cameraCutoff = temporaryCacheCutoff - CAMERA_RESERVATION_MAX_AGE_MILLIS
-                cacheDir.resolve("camera").listFiles()?.filter { it.isFile && it.lastModified() < cameraCutoff }?.forEach { it.delete() }
+                sweepTemporaryCache(cacheDir, temporaryCacheCutoff) { it in appTasks }
             }.onFailure { android.util.Log.w("BeaconCache", "Temporary cache cleanup failed", it) }
         }
         if (BuildConfig.FIREBASE_APP_ID.isNotBlank() && BuildConfig.FIREBASE_API_KEY.isNotBlank() && BuildConfig.FIREBASE_PROJECT_ID.isNotBlank() && BuildConfig.FIREBASE_SENDER_ID.isNotBlank()) {
@@ -82,7 +112,38 @@ class BeaconApplication : Application() {
     }
 }
 
-private const val CAMERA_RESERVATION_MAX_AGE_MILLIS = 24L * 60 * 60 * 1000
+internal const val CAMERA_RESERVATION_MAX_AGE_MILLIS = 24L * 60 * 60 * 1000
+internal const val CAMERA_PENDING_SUFFIX = ".pending"
+
+internal fun cameraPendingMarker(reservation: java.io.File) =
+    java.io.File(reservation.parentFile, reservation.name + CAMERA_PENDING_SUFFIX)
+
+/**
+ * Delete only this client's temporary cache. A camera reservation with bytes and a pending marker stays while its task
+ * can still deliver the result; an empty reservation is abandoned even with a marker. A capture from a build before the
+ * marker follows the 24-hour rule. A task id reused after a reboot can only keep a file longer, never delete one early.
+ */
+internal fun sweepTemporaryCache(cacheDir: java.io.File, now: Long, taskExists: (Int) -> Boolean) {
+    cacheDir.listFiles()?.filter { it.isFile && it.lastModified() < now && it.name.startsWithAny("preview", "read-aloud", "upload", "pasted", "recorded", "hermes-export-") }?.forEach { it.delete() }
+    val camera = java.io.File(cacheDir, "camera")
+    val files = camera.listFiles()?.filter { it.isFile }.orEmpty()
+    val markers = files.filter { it.name.endsWith(CAMERA_PENDING_SUFFIX) }
+        .associateBy { it.name.removeSuffix(CAMERA_PENDING_SUFFIX) }
+    val cutoff = now - CAMERA_RESERVATION_MAX_AGE_MILLIS
+    for (file in files) {
+        if (file.name.endsWith(CAMERA_PENDING_SUFFIX)) continue
+        if (file.lastModified() >= cutoff) continue
+        val marker = markers[file.name]
+        val owner = marker?.let { runCatching { it.readText().trim().toIntOrNull() }.getOrNull() }
+        if (file.length() > 0 && owner != null && taskExists(owner)) continue
+        file.delete()
+        marker?.delete()
+    }
+    for (marker in markers.values) {
+        if (!marker.exists()) continue
+        if (!java.io.File(camera, marker.name.removeSuffix(CAMERA_PENDING_SUFFIX)).exists()) marker.delete()
+    }
+}
 
 private fun String.startsWithAny(vararg prefixes: String) = prefixes.any(::startsWith)
 

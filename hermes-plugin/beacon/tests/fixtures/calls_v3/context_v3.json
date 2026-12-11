@@ -46,7 +46,8 @@
     "handover": true,
     "call_diagnostics": true,
     "tool_receipt_cause": true,
-    "network_diagnostics": true
+    "network_diagnostics": true,
+    "idempotent_grant": true
   },
   "tool_declarations": [
     {

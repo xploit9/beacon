@@ -57,6 +57,17 @@ def _sibling(name):
     return sys.modules[key]
 
 
+def _atomic():
+    """The save helper beside this file (``atomic_write.py``), loaded by path the way the plugin loads its siblings."""
+    key = 'beacon_atomic_write'
+    if key not in sys.modules:
+        spec = importlib.util.spec_from_file_location(key, Path(__file__).resolve().parent / 'atomic_write.py')
+        module = importlib.util.module_from_spec(spec)
+        sys.modules[key] = module
+        spec.loader.exec_module(module)
+    return sys.modules[key]
+
+
 class PhoneError(Exception):
     """The phone could not do what was asked. The text is plain and holds no token, path of a secret or command."""
 
@@ -250,16 +261,12 @@ def ports_free(ports):
 
 
 def write_json(path, data):
-    path = Path(path)
-    path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = path.with_name(path.name + '.tmp')
-    tmp.write_text(json.dumps(data, indent=1), encoding='utf-8')
-    os.replace(tmp, path)
+    _atomic().write(path, json.dumps(data, indent=1))
 
 
 def read_json(path):
     try:
-        return json.loads(Path(path).read_text(encoding='utf-8'))
+        return json.loads(_atomic().read_text(path))
     except (OSError, ValueError):
         return None
 
@@ -625,20 +632,16 @@ class PhoneHost:
         fill happened. A stop while that record exists saves no snapshot and drops the old one, which deletes them
         (``_drop_quick_boot``), and every start that boots cold deletes them; a hard kill that keeps an old snapshot leaves them (that
         snapshot was saved with no fill on record). Removing the phone deletes its folder."""
-        for name in ('masks.json', 'masks.json.tmp'):
+        for path in self.folder.run.glob('masks.json*'):  # the record and any temp a save of it left behind
             try:
-                (self.folder.run / name).unlink()
+                path.unlink()
             except OSError:
                 pass
 
     def new_session(self):
         """Every start begins a new phone session: a new id in ``run/session``. Every ``MaskSet`` of this phone compares it, and a process
         that kept sets for the last session (code apps, watches, fill records) forgets them (REVIEW-FIX-PHONE-121 R6-3)."""
-        path = self.folder.run / 'session'
-        path.parent.mkdir(parents=True, exist_ok=True)
-        tmp = path.with_name('session.tmp')
-        tmp.write_text(os.urandom(16).hex(), encoding='utf-8')
-        os.replace(tmp, path)
+        _atomic().write(self.folder.run / 'session', os.urandom(16).hex())
 
     # -- the ANR check --
     def anr_check(self, adb=None):
@@ -834,6 +837,8 @@ class PhoneHost:
     def install_keeper(self):
         self.folder.root.mkdir(parents=True, exist_ok=True)
         shutil.copyfile(Path(__file__).resolve().parent / 'agent_phone_keeper.py', self.folder.keeper_py)
+        # The keeper's own saves go through the shared put-in-place too, and it runs here without the plugin beside it.
+        shutil.copyfile(Path(__file__).resolve().parent / 'atomic_write.py', self.folder.root / 'atomic_write.py')
 
     @contextlib.contextmanager
     def lock(self, seconds=BOOT_SECONDS + 2 * STOP_SECONDS):
@@ -1056,7 +1061,7 @@ class PhoneHost:
     def fill_on_record(self):
         """True while any fill is on record: the kept masks file exists, whatever it holds (a record that is empty, cut or unreadable is
         still a fill the stop must not forget), or its temporary file does."""
-        return any((self.folder.run / name).exists() for name in ('masks.json', 'masks.json.tmp'))
+        return any(self.folder.run.glob('masks.json*'))
 
     def _drop_quick_boot(self):
         """Deletes the Quick Boot snapshot and, with it, the masks that were hiding what its screen shows."""

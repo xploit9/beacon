@@ -559,7 +559,10 @@ internal fun settingsHost(address: String): String {
         value = withContext(Dispatchers.Default) {
             runCatching {
                 val palettes = context.assets.open("native-skins.json").bufferedReader().use { JSONObject(it.readText()) }
+                // Default draws the glass look, so its tile shows the glass scheme, not the palette entry nothing renders.
+                val glass = glassColorScheme(if (dark) DarkGlassTokens else LightGlassTokens)
                 NativeSkins.mapNotNull { skin ->
+                    if (skin == "default") return@mapNotNull skin to (glass.primary to glass.background)
                     val values = palettes.optJSONObject(skin)?.optJSONObject(if (dark) "dark" else "light") ?: return@mapNotNull null
                     nativeSkinColorScheme(values, dark).let { skin to (it.primary to it.background) }
                 }.toMap()

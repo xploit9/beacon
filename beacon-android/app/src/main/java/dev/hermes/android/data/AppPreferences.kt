@@ -24,6 +24,8 @@ data class AppPreferences(
     val assistantName: String = DEFAULT_ASSISTANT_NAME, val ownerName: String = "", val assistantProfile: String = DEFAULT_ASSISTANT_PROFILE,
     /** Blank = the profile's default model. */
     val assistantModel: String = "", val assistantProvider: String = "", val busySendAction: String = "steer", val busySendLoaded: Boolean = false,
+    /** Send app logs to Hermes: on until the owner turns it off; it only ever goes to this phone's own linked Hermes. */
+    val sendAppLogs: Boolean = true,
 ) {
     companion object {
         fun read(p: Preferences) = AppPreferences(
@@ -33,6 +35,7 @@ data class AppPreferences(
             p[stringPreferencesKey("assistant_profile")]?.takeIf(String::isNotBlank) ?: DEFAULT_ASSISTANT_PROFILE,
             p[stringPreferencesKey("assistant_model")].orEmpty(), p[stringPreferencesKey("assistant_provider")].orEmpty(),
             p[stringPreferencesKey("busy_send_action")]?.takeIf { it in setOf("steer", "queue") } ?: "steer", true,
+            p[stringPreferencesKey("send_app_logs")] != "off",
         )
     }
 }

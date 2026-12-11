@@ -163,7 +163,7 @@ internal const val BOT_MODE_ROSTER_KEY = "bot-mode:roster"
     val headerActions: @Composable RowScope.() -> Unit = {
         if (shared) Box {
             IconButton(onClick = { menu = true }, modifier = Modifier.size(48.dp)) { Icon(Icons.Rounded.MoreVert, uiText("Shared-space actions")) }
-            DropdownMenu(menu, { menu = false }) {
+            GlassDropdownMenu(menu, { menu = false }) {
                 DropdownMenuItem({ Text(uiText("Edit shared space")) }, onClick = { menu = false; dialog.value = "renameSpace:${state.selectedSpace}" })
                 DropdownMenuItem({ Text(uiText("Create another space")) }, onClick = { menu = false; controller.home(); openNewChat() }, enabled = !state.loading)
                 HorizontalDivider()

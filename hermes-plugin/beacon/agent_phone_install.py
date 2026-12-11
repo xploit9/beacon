@@ -210,6 +210,17 @@ def _sibling(name):
     return sys.modules[key]
 
 
+def _atomic():
+    """The save helper beside this file (``atomic_write.py``), loaded by path the way the plugin loads its siblings."""
+    key = 'beacon_atomic_write'
+    if key not in sys.modules:
+        spec = importlib.util.spec_from_file_location(key, Path(__file__).resolve().parent / 'atomic_write.py')
+        module = importlib.util.module_from_spec(spec)
+        sys.modules[key] = module
+        spec.loader.exec_module(module)
+    return sys.modules[key]
+
+
 # -- the host and the folder -----------------------------------------------------------------------------------------------
 
 def host_platform(platform=None, machine=None):
@@ -301,16 +312,12 @@ def _remove_tree(path, root):
 
 
 def _write_json(path, data):
-    path = Path(path)
-    path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = path.with_name(f'{path.name}.{os.getpid()}.{threading.get_ident()}.tmp')
-    tmp.write_text(json.dumps(data, indent=2, ensure_ascii=False), encoding='utf-8')
-    os.replace(tmp, path)
+    _atomic().write(path, json.dumps(data, indent=2, ensure_ascii=False))
 
 
 def _read_json(path):
     try:
-        return json.loads(Path(path).read_text(encoding='utf-8'))
+        return json.loads(_atomic().read_text(path))
     except (OSError, ValueError):
         return None
 
@@ -621,7 +628,7 @@ def download(url, dest, size, sha1, *, opener=None, control=None, progress=None,
                 raise InstallError('offline', retry=True)
         control.check()
         if part.stat().st_size == size and sha1_file(part, algorithm) == sha1:
-            os.replace(part, dest)
+            _atomic().replace(part, dest)
             return dest
         report(event='damaged', bytes=-part.stat().st_size, line=WORDS['damaged'])
         part.unlink()
@@ -727,9 +734,9 @@ def install_package(folder, pick, *, opener=None, control=None, progress=None, p
     if dest.exists():
         old = dest.with_name(dest.name + '.old')
         _remove_tree(old, f.root)
-        os.replace(dest, old)
+        _atomic().replace(dest, old)
         _remove_tree(old, f.root)
-    os.replace(top, dest)
+    _atomic().replace(top, dest)
     _remove_tree(stage, f.root)
     archive.unlink(missing_ok=True)
     return {'key': pick['key'], 'path': pick['path'], 'revision': pick['revision'], 'bytes': pick['size'], 'sha1': pick['sha1'],

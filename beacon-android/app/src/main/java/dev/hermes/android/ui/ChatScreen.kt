@@ -6,13 +6,16 @@ import dev.hermes.android.data.nativeSessionFlag
 import dev.hermes.android.data.nativeSessionFlagOrNull
 import dev.hermes.android.data.ApiFailure
 import dev.hermes.android.data.appErrorText
+import dev.hermes.android.cameraPendingMarker
 
 
 import android.Manifest
 import android.annotation.SuppressLint
+import android.app.Activity
 import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
+import android.content.ContextWrapper
 import android.content.Intent
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
@@ -69,6 +72,7 @@ import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalFocusManager
+import androidx.compose.ui.platform.LocalLayoutDirection
 import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.platform.testTag
@@ -95,6 +99,7 @@ import androidx.compose.ui.semantics.SemanticsProperties
 import androidx.compose.ui.text.input.TextFieldValue
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.IntOffset
+import androidx.compose.ui.unit.LayoutDirection
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.compose.LocalLifecycleOwner
@@ -119,6 +124,7 @@ import dev.hermes.android.ui.sphere.resolveSphereState
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.async
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.CancellationException
@@ -528,6 +534,9 @@ internal fun failureShownUnder(newest: dev.hermes.android.Message?, status: Stri
 private val DrawerItemFade = tween<Float>(150, easing = FastOutSlowInEasing)
 private val DrawerItemMove = tween<IntOffset>(180, easing = FastOutSlowInEasing)
 
+/** Saved rows are already on screen: their refresh starts at once. Typing, or an empty list, waits out the keystrokes. */
+internal fun historyRefreshDelay(hasSavedRows: Boolean, search: String): Long = if (hasSavedRows && search.isBlank()) 0L else 250L
+
 @Composable fun SessionList(vm: BeaconViewModel, modifier: Modifier = Modifier, beforeHistory: @Composable () -> Unit = {}) {
     val ui by vm.ui.collectAsStateWithLifecycle()
     // Only the open chat's id matters to the list: a streamed token must not recompose every row.
@@ -567,8 +576,11 @@ private val DrawerItemMove = tween<IntOffset>(180, easing = FastOutSlowInEasing)
     // While searching, the destinations fold away and the field stays on top, so results have the room above the keyboard.
     val searching = searchFocused || search.isNotBlank()
     LaunchedEffect(allProfiles, ui.origin, ui.owner) { if (allProfiles) vm.ensureLoaded("navigation-profiles", "/api/profiles") }
-    LaunchedEffect(search, archived, view, hidden, order, allProfiles) { kotlinx.coroutines.delay(250); vm.refreshSessions(search, archived, force = false, threads = view == HistoryView.Threads, allProfiles = allProfiles) }
-    LaunchedEffect(ui.showSessions) { if (ui.showSessions) vm.refreshSessions(search, archived, force = true, threads = view == HistoryView.Threads, allProfiles = allProfiles, joinActive = true) }
+    LaunchedEffect(search, archived, view, hidden, order, allProfiles) {
+        kotlinx.coroutines.delay(historyRefreshDelay(ui.sessions.isNotEmpty(), search))
+        vm.refreshSessions(search, archived, force = false, threads = view == HistoryView.Threads, allProfiles = allProfiles)
+    }
+    LaunchedEffect(ui.showSessions) { if (ui.showSessions) vm.refreshSessions(search, archived, force = true, threads = view == HistoryView.Threads, allProfiles = allProfiles) }
     // The rows are worked out once per input, not on every recomposition of the list.
     val owner = vm.client?.scope ?: vm.restoredScope()
     val scopeKey = owner?.key
@@ -587,31 +599,46 @@ private val DrawerItemMove = tween<IntOffset>(180, easing = FastOutSlowInEasing)
             it.string("query") == search && it.string("scope_key") == scopeKey && it.optBoolean("archived") == archived &&
                 it.optBoolean("threads") == (view == HistoryView.Threads) && it.optBoolean("all_profiles") == allProfiles &&
                 it.string("hidden_sources") == hidden.sorted().joinToString(",") && it.string("order") == order.key
-        }?.rows("sessions") ?: owner?.takeIf { !allProfiles }?.let {
-            vm.screens.exact(it, "history-filter", dev.hermes.android.data.historyFilterRequest(search, archived, view == HistoryView.Threads, hidden.sorted().joinToString(","), order.key))?.value?.rows("sessions")
+        }?.rows("sessions") ?: owner?.let {
+            vm.screens.exact(it, "history-filter", dev.hermes.android.data.historyFilterRequest(search, archived, view == HistoryView.Threads, hidden.sorted().joinToString(","), order.key, allProfiles))?.value?.rows("sessions")
         }
     }
-    val rows = remember(loaded, search, matches, view, order, ui.profile, preferences.assistantProfile, ui.assistantSessionId) {
-        historyRows(historySearchRows(loaded, search, matches, ui.profile), view, order, ui.profile, preferences.assistantProfile, ui.assistantSessionId)
+    val rows = remember(loaded, search, matches, view, order, ui.profile, ui.assistantSessionId) {
+        historyRows(historySearchRows(loaded, search, matches, ui.profile), view, order, ui.profile, assistantSessionId = ui.assistantSessionId)
     }
     // One scroll owner keeps destinations, search, projects and history reachable with the IME.
     // Closing search brings the destinations and New chat back above the list; the list goes back to the top with them instead of staying scrolled past.
     val drawerList = rememberLazyListState()
+    val historyVisible = ui.showSessions || LocalPersistentNavigation.current
+    LaunchedEffect(vm, owner, historyVisible, drawerList) {
+        if (historyVisible) {
+            try {
+                snapshotFlow {
+                    drawerList.layoutInfo.visibleItemsInfo.mapNotNull { item ->
+                        (item.key as? String)?.takeIf { it.startsWith("session:") }?.removePrefix("session:")
+                    }
+                }.collect { vm.historyViewport(owner, it) }
+            } finally { vm.historyViewport(owner, emptyList()) }
+        }
+    }
     var wasSearching by remember { mutableStateOf(searching) }
     LaunchedEffect(searching) { if (wasSearching && !searching) drawerList.scrollToItem(0); wasSearching = searching }
-    LazyColumn(modifier.background(MaterialTheme.colorScheme.surfaceContainer), state = drawerList, contentPadding = PaddingValues(bottom = 16.dp)) {
+    LazyColumn(modifier.then(if (LocalGlassEnabled.current) Modifier else Modifier.background(MaterialTheme.colorScheme.surfaceContainer)), state = drawerList, contentPadding = PaddingValues(bottom = 16.dp)) {
         if (!searching) item("destinations", contentType = "destinations") { beforeHistory() }
         // Beacon is the always-there agent: a presence card above History, not a row among the chats. Its tab keeps its conversation.
         if (view != HistoryView.Threads && !archived && (search.isBlank() || assistantTitle.contains(search.trim(), ignoreCase = true))) item("beacon-row", contentType = "beacon") {
-            val assistantRow = loaded.firstOrNull { rowIsChat(it, ui.assistantSessionId) && it.string("profile", ui.profile) == preferences.assistantProfile }
-            val glance = glances.rows["${preferences.assistantProfile}:${ui.assistantSessionId}"]
+            val assistantRow = loaded.firstOrNull { rowIsChat(it, ui.assistantSessionId) && it.string("profile", ui.profile) == ui.profile }
+            val glance = glances.rows["${ui.profile}:${ui.assistantSessionId}"]
             val activity = assistantRow?.let(::rowActivityMillis) ?: 0L
             val presence = rememberBeaconPresence(vm, ui.assistantSessionId, assistantRow?.string("active_stream_id").orEmpty().isNotBlank())
+            val idle = remember(assistantRow, glance, youLabel, oneMessage, manyMessages) {
+                assistantRow?.let { chatPreviewLine(it, glance, youLabel, oneMessage, manyMessages) }.orEmpty()
+            }
             BeaconPresenceCard(
                 title = assistantTitle,
-                idle = assistantRow?.let { chatPreviewLine(it, glance, youLabel, oneMessage, manyMessages) }.orEmpty().ifBlank { uiText("Chat and calls") },
+                idle = idle.ifBlank { uiText("Chat and calls") },
                 presence = presence,
-                unread = chatUnread(activity, glance, glances.base[preferences.assistantProfile] ?: Long.MAX_VALUE, open = ui.tab == "Beacon"),
+                unread = chatUnread(activity, glance, glances.base[ui.profile] ?: Long.MAX_VALUE, open = ui.tab == "Beacon"),
                 isOpen = ui.tab == "Beacon",
                 // The drawer stays composed while closed; its halo only moves when it can be seen.
                 animate = LocalPersistentNavigation.current || ui.showSessions,
@@ -669,7 +696,7 @@ private val DrawerItemMove = tween<IntOffset>(180, easing = FastOutSlowInEasing)
                         onClick = { filtersOpen = true },
                         modifier = Modifier.testTag("history-filter").semantics { selected = filtered },
                     ) { Icon(Icons.Rounded.FilterList, uiText("History filters")) }
-                    DropdownMenu(filtersOpen, { filtersOpen = false }) {
+                    GlassDropdownMenu(filtersOpen, { filtersOpen = false }) {
                         Text(uiText("Profiles"), Modifier.padding(horizontal = 16.dp, vertical = 8.dp), style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
                         DropdownMenuItem(
                             text = { Text(uiText("This profile")) },
@@ -719,7 +746,8 @@ private val DrawerItemMove = tween<IntOffset>(180, easing = FastOutSlowInEasing)
             if (search.isNotBlank()) Box(Modifier.testTag("history-no-matches").semantics(mergeDescendants = true) {}) {
                 EmptyState(uiText("No matching chats"), uiText("Try another search."), Icons.Rounded.SearchOff)
             }
-            else if (ui.historyLoading) Box(Modifier.testTag("history-loading")) { SettingsSkeletonRows(4) }
+            // Saved rows for this view stay on screen; the skeleton is only the answer to a list with nothing saved yet.
+            else if (ui.historyLoading && loaded.isEmpty()) Box(Modifier.testTag("history-loading")) { SettingsSkeletonRows(4) }
             else when (view) {
                 HistoryView.Threads -> EmptyState(uiText("No threads yet"), "", action = uiText("New thread"), onAction = { NewThreadDraft.from = "history" })
                 HistoryView.Pinned -> EmptyState(uiText("No pinned chats"), "")
@@ -738,9 +766,15 @@ private val DrawerItemMove = tween<IntOffset>(180, easing = FastOutSlowInEasing)
             val glance = if (local) null else glances.rows[rowKey]
             val activity = rowActivityMillis(row)
             val openHere = rowProfile == ui.profile && id == openSessionId
+            // Labels depend on this row's own fields; compute them when one of those changes, not on
+            // every frame the drawer scrolls or a notice lands over it.
+            val profileLabel = remember(rowProfile, profileRows, profileLoading, allProfiles) {
+                if (allProfiles) profileDisplayLabel(rowProfile, profileRows, profileLoading) else ""
+            }
+            val sourceLabel = remember(source, external) { if (external) historySourceLabel(source) else "" }
             val caption = listOfNotNull(
-                profileDisplayLabel(rowProfile, profileRows, profileLoading).takeIf { allProfiles },
-                uiText(historySourceLabel(source)).takeIf { external },
+                profileLabel.takeIf { it.isNotBlank() },
+                uiText(sourceLabel).takeIf { sourceLabel.isNotBlank() },
             ).joinToString(" · ")
             val line = remember(row, glance, youLabel, manyMessages) { chatPreviewLine(row, glance, youLabel, oneMessage, manyMessages) }
             val messageAt = glance?.at ?: 0L
@@ -749,6 +783,8 @@ private val DrawerItemMove = tween<IntOffset>(180, easing = FastOutSlowInEasing)
                 fadeInSpec = DrawerItemFade, placementSpec = DrawerItemMove, fadeOutSpec = DrawerItemFade,
             ) else Modifier
             val open = { vm.tab("Chat"); vm.openConversation(row) }
+            // The chat under the finger starts its read at the press, so the tap opens a saved copy (perf-g, finding 3).
+            val pressed = remember(row) { Modifier.pressReport { vm.pressChat(row) } }
             val rowAction = if (local) Modifier.clickable(onClick = open)
                 else Modifier.combinedClickable(onLongClickLabel = uiText("Chat actions"), onLongClick = { menuFor = rowKey }, onClick = open)
             Box(itemMotion) {
@@ -758,9 +794,9 @@ private val DrawerItemMove = tween<IntOffset>(180, easing = FastOutSlowInEasing)
                     time = time, pinned = nativeSessionFlag(row, "pinned"), thread = thread,
                     unread = chatUnread(activity, glance, glances.base[rowProfile] ?: Long.MAX_VALUE, open = openHere && ui.tab in setOf("Chat", "Beacon")),
                     streaming = row.string("active_stream_id").isNotBlank(), selected = openHere, cutOff = "$rowProfile:$id" in ui.lostChats,
-                    modifier = Modifier.semantics { selected = openHere }.then(rowAction).testTag("history-row:$rowTag"),
+                    modifier = Modifier.semantics { selected = openHere }.then(pressed).then(rowAction).testTag("history-row:$rowTag"),
                 )
-                if (!local) DropdownMenu(menuFor == rowKey, { menuFor = null }, modifier = Modifier.testTag("history-row-menu")) {
+                if (!local) GlassDropdownMenu(menuFor == rowKey, { menuFor = null }, modifier = Modifier.testTag("history-row-menu")) {
                     ConversationMenuItems(vm, row, onDone = { menuFor = null }, onRename = { renaming = row }, onProject = { projectFor = id },
                         onDelete = { if (openHere) { vm.toggleSessions(false); chatAction(vm, "Delete conversation") } else deleting = row })
                 }
@@ -1040,6 +1076,23 @@ internal fun chatHeaderLine(streaming: Boolean, hasReplyText: Boolean, inCall: B
 /** Which body the chat column is showing; the transcript's list state is hoisted, so it survives either swap. */
 private enum class ChatStage { Conversation, Call, CallFailure }
 
+/**
+ * Everything the transcript folds. A stream token changes only live words, which are not here: the
+ * saved turn is re-folded when one of these values changes, never because the live bubble moved.
+ */
+internal data class ChatTimelineInputs(
+    val sessionId: String,
+    val messages: List<Message>,
+    val callMessages: List<CallTranscript>,
+    val alerts: List<ChatAlert>,
+    val queued: List<QueuedMessage>,
+    val keptReplies: List<Pair<Message, String>>,
+    val replacing: dev.hermes.android.BeaconViewModel.ReplacingTurn?,
+)
+
+internal fun chatTimelineInputs(state: ChatState, keptReplies: List<Pair<Message, String>>, replacing: dev.hermes.android.BeaconViewModel.ReplacingTurn?): ChatTimelineInputs =
+    ChatTimelineInputs(state.sessionId, state.messages, state.callMessages, state.alerts, state.queued, keptReplies, replacing)
+
 @Composable private fun ChatScreenBody(vm: BeaconViewModel, beacon: Boolean, onComposerHeight: (Int) -> Unit, navigationBack: (() -> Unit)?, titleOverride: String?, feedbackInsetPx: Int) {
     val ui by vm.ui.collectAsStateWithLifecycle()
     val profileDefaults by vm.data.collectAsStateWithLifecycle()
@@ -1060,14 +1113,22 @@ private enum class ChatStage { Conversation, Call, CallFailure }
     // fixrev-menu part 5 (UX-REVIEW-FINAL-129 P1-3): a Try again / Edit on its way in this chat.
     val replacingTurn by vm.replacing.collectAsStateWithLifecycle()
     val inPlace = replacingTurn?.takeIf { it.scope.session == chatState.sessionId }
-    // Saved call turns and alerts sit among the messages by the time they happened.
-    val messages = remember(chatState.messages, chatState.callMessages, chatState.alerts, chatState.sessionId, chatState.queued, chatState.raw, inPlace) {
-        val native = replacingTranscript(dev.hermes.android.foldRepeatedFinal(visibleTranscriptMessages(chatState.messages)), inPlace, inPlace?.standsIn(chatState.queued) == true)
-        val inputs = dev.hermes.android.chatTimelineMessages(native, chatState.queued)
-        val withKept = placeKeptReplies(inputs, chatState.raw.rows("_unconfirmed_replies").mapIndexed { index, row -> Message.from(row, index, chatState.sessionId) to dev.hermes.android.keptTurnPrompt(row, chatState.raw.rows("messages")).takeIf { row.string("_history_row_id").isBlank() }.orEmpty() })
+    // Saved call turns and alerts sit among the messages by the time they happened. The kept replies
+    // are raw's only part of this fold; keeping them in their own remember means a snapshot that
+    // replaces raw's identity (but not its rows) leaves the timeline key equal.
+    val keptReplies = remember(chatState.raw, chatState.sessionId) {
+        chatState.raw.rows("_unconfirmed_replies").mapIndexed { index, row ->
+            Message.from(row, index, chatState.sessionId) to dev.hermes.android.keptTurnPrompt(row, chatState.raw.rows("messages")).takeIf { row.string("_history_row_id").isBlank() }.orEmpty()
+        }
+    }
+    val timelineInputs = chatTimelineInputs(chatState, keptReplies, inPlace)
+    val messages = remember(timelineInputs) {
+        val native = replacingTranscript(dev.hermes.android.foldRepeatedFinal(visibleTranscriptMessages(timelineInputs.messages)), timelineInputs.replacing, timelineInputs.replacing?.standsIn(timelineInputs.queued) == true)
+        val inputs = dev.hermes.android.chatTimelineMessages(native, timelineInputs.queued)
+        val withKept = placeKeptReplies(inputs, timelineInputs.keptReplies)
         dev.hermes.android.voice.interleaveCallMessages(
-            dev.hermes.android.voice.interleaveCallMessages(withKept, chatState.callMessages.map { Message("call:${it.eventId}", it.role, it.text, sessionId = chatState.sessionId, recordedAt = it.at) }),
-            chatState.alerts.map { Message("alert:${it.noticeId}", "assistant", it.text, sessionId = chatState.sessionId, recordedAt = it.createdAt) },
+            dev.hermes.android.voice.interleaveCallMessages(withKept, timelineInputs.callMessages.map { Message("call:${it.eventId}", it.role, it.text, sessionId = timelineInputs.sessionId, recordedAt = it.at) }),
+            timelineInputs.alerts.map { Message("alert:${it.noticeId}", "assistant", it.text, sessionId = timelineInputs.sessionId, recordedAt = it.createdAt) },
         )
     }
     val alertsByMessageId = remember(chatState.alerts) { chatState.alerts.associateBy { "alert:${it.noticeId}" } }
@@ -1120,9 +1181,12 @@ private enum class ChatStage { Conversation, Call, CallFailure }
     // UX-121 P3-10: a re-open of the Beacon chat already on screen (from the cache) keeps it shown, with the composer idle; the skeleton is for nothing to show.
     val keptWhileOpening = beacon && !ready && ui.beaconOpening && ui.beaconError.isBlank() && vm.isBeaconConversation(whileOpening = true)
     val beaconOpeningShown = beaconOpeningSkeletonShown(beacon, ready, ui.beaconOpening, ui.beaconError) && !keptWhileOpening
+    // The phone has no handle yet: the composer draws at the tap and the chat it becomes is looked up behind it.
+    val beaconComposerOnly = beacon && !ready && ui.beaconComposer && ui.beaconError.isBlank() && !keptWhileOpening
     val proactiveScope = (vm.pcScope() ?: Scope(ui.origin, ui.owner, ui.profile)).copy(profile = preferences.assistantProfile, session = "")
     val proactiveKey = proactiveSettingsKey(proactiveScope)
-    val proactive = profileDefaults[proactiveKey]
+    val configuredAssistant = ui.profile == preferences.assistantProfile
+    val proactive = profileDefaults[proactiveKey].takeIf { configuredAssistant }
     val proactiveLoaded = proactive != null && proactive.has("enabled") && !proactive.has("_error")
     val proactiveEnabled = proactiveLoaded && proactive?.optBoolean("enabled") == true
     val pluginStatus = ui.bootstrap.optJSONObject("optional_features")?.optString("plugin").orEmpty()
@@ -1286,11 +1350,12 @@ private enum class ChatStage { Conversation, Call, CallFailure }
     val matchingCallGroups = remember(callTranscriptGroups, findQuery) { callTranscriptGroupsMatchingSearch(callTranscriptGroups, findQuery) }
     val matchingCallIds = remember(matchingCallGroups) { matchingCallGroups.mapTo(mutableSetOf()) { it.callId } }
     // Find keeps the whole transcript: matches are highlighted and stepped through, never filtered.
-    val visibleMessages = remember(messages, foldedToolResults, callIdByMessageId, firstCallMessageIdByCallId) {
+    val visibleMessages = remember(messages, foldedToolResults, callIdByMessageId, firstCallMessageIdByCallId, chatState.learningNotes) {
         messages.withIndex().filter { (_, message) ->
             val callId = callIdByMessageId[message.id]
             (callId == null || firstCallMessageIdByCallId[callId] == message.id) && message.id !in foldedToolResults.foldedMessageIds
-        }.let(::mergeToolOnlyRuns)
+        }.let(::mergeToolOnlyRuns).map { it.index to it.value }.let { dev.hermes.android.interleaveLearningNotes(it, chatState.learningNotes) }
+            .map { IndexedValue(it.first, it.second) }
     }
     // Ids of the rows that match, oldest first; a call card matches through any of its lines.
     val findMatches = remember(visibleMessages, findQuery, foldedToolResults, callIdByMessageId, matchingCallIds) {
@@ -1304,7 +1369,7 @@ private enum class ChatStage { Conversation, Call, CallFailure }
     // 0 is the newest match, as in Telegram; Up steps to older ones.
     var findPosition by rememberSaveable(ui.origin, ui.owner, ui.profile, chat.sessionId, search) { mutableIntStateOf(0) }
     val currentMatchId = findMatches.getOrNull(findMatches.size - 1 - findPosition.coerceIn(0, (findMatches.size - 1).coerceAtLeast(0)))
-    val dayStarts = remember(visibleMessages) { messageDayStarts(visibleMessages.map { it.value.id to it.value.recordedAt }) }
+    val dayStarts = remember(visibleMessages) { messageDayStarts(visibleMessages.filter { it.value.displayKind != "learning" }.map { it.value.id to it.value.recordedAt }) }
     val liveShown = chat.streamId.isNotBlank() || hasLiveText || hasLiveReasoning
     val liveBubble = hasLiveText || chat.liveSealed.isNotEmpty()
     val sendingShown = chatSendInFlight(chat)
@@ -1333,7 +1398,7 @@ private enum class ChatStage { Conversation, Call, CallFailure }
     // The reply being written and the message being sent join the run before them, as their stored forms will.
     val groups = remember(visibleMessages, dayStarts, callGroupByFirstMessageId, alertsByMessageId, liveShown, liveBubble, sendingShown, inPlace != null) {
         bubbleGroups(
-            visibleMessages.map { it.value } + listOfNotNull(
+            visibleMessages.filter { it.value.displayKind != "learning" }.map { it.value } + listOfNotNull(
                 Message(LIVE_REPLY_ID, "assistant", if (liveBubble) "live" else "").takeIf { liveShown || inPlace != null },
                 Message(SENDING_MESSAGE_ID, "user", "sending").takeIf { sendingShown },
             ),
@@ -1560,7 +1625,8 @@ private enum class ChatStage { Conversation, Call, CallFailure }
             // Re-arm on the empty-to-content transition only: a chat that composes empty has no collector until its first
             // row or word arrives, while keying on the text or counts restarted the follow animation on every token.
             val transcriptHasContent = chat.messages.isNotEmpty() || hasLiveText || chat.queued.isNotEmpty()
-            LaunchedEffect(anchorRestored, follow, search, transcriptHasContent) {
+            // list is a key: a chat switch swaps the list state, and an effect that kept the old one could never follow the new chat.
+            LaunchedEffect(list, anchorRestored, follow, search, transcriptHasContent) {
                 if (anchorRestored && follow && search.isBlank() && transcriptHasContent) {
                     if (chat.anchor > 0 || chat.anchorOffset > 0 || chat.anchorId.isNotBlank()) vm.anchor(0, 0, "")
                     // Markdown, media and fold layouts can grow after the first measurement.
@@ -1569,12 +1635,12 @@ private enum class ChatStage { Conversation, Call, CallFailure }
                     // every token cancelled the last one and snapped the list, which was the bump (owner, 25 Nov). A measured tail
                     // moves by the small distance to its bottom, so the status row stays visible without a long jump.
                     val requests = MutableSharedFlow<TranscriptFollow>(extraBufferCapacity = 1, onBufferOverflow = BufferOverflow.DROP_OLDEST)
-                    launch { requests.collect { request -> when (request) {
+                    // Subscribe before the first measurement emits: tryEmit with no collector drops it, and distinctUntilChanged never repeats it.
+                    launch(start = CoroutineStart.UNDISPATCHED) { requests.collect { request -> when (request) {
                         is TranscriptFollow.ToItem -> {
-                            // A far new tail moves in bounded steps; the measured tail's small bottom delta follows.
-                            var tries = 0
-                            while (tries++ < 30 && list.canScrollForward && list.layoutInfo.visibleItemsInfo.none { it.index == request.index })
-                                list.animateScrollBy(160f, tween(80))
+                            // A tail that is off screen is reached in one step: bounded 160 px animations stopped
+                            // short of the newest row on a long chat. The measured tail's small bottom delta still follows.
+                            list.scrollToItem(request.index)
                         }
                         is TranscriptFollow.By -> if (request.px > .5f) list.animateScrollBy(request.px, tween(120))
                     } } }
@@ -1597,7 +1663,8 @@ private enum class ChatStage { Conversation, Call, CallFailure }
                     }
                 }
             }
-            LaunchedEffect(follow, search, chat.anchorId, chat.anchor, chat.anchorOffset) {
+            // list is a key here too: a saved reading position is restored on this chat's own list, not the last chat's.
+            LaunchedEffect(list, follow, search, chat.anchorId, chat.anchor, chat.anchorOffset) {
                 if (!follow && search.isBlank() && chat.anchorId.isNotBlank()) {
                     val index = anchoredIndex(messageIds, chat.anchorId, chat.anchor) ?: return@LaunchedEffect
                     snapshotFlow { list.layoutInfo.visibleItemsInfo.map { it.index to it.size } }.collect {
@@ -1621,15 +1688,22 @@ private enum class ChatStage { Conversation, Call, CallFailure }
             if (canonical && showSearch) FindBar(search, { search = it }, onClose = { showSearch = false; search = "" }, focusRequester = searchFocusRequester)
             // While the conversation opens (answering a call does this too) the chat shows its skeleton, with the composer below in place.
             if (beaconOpeningShown) ChatSkeleton(Modifier.weight(1f).fillMaxWidth())
-            else if (beacon && !ready && !keptWhileOpening) Box(Modifier.weight(1f).fillMaxWidth().verticalScroll(rememberScrollState())) {
+            else if (beacon && !ready && !keptWhileOpening && !beaconComposerOnly) Box(Modifier.weight(1f).fillMaxWidth().verticalScroll(rememberScrollState())) {
                 // Not opening, so it is either unavailable (with its error) or waiting for a retry.
                 EmptyState(assistantText(if (ui.beaconError.isBlank()) "Opening Beacon…" else "Can't open Beacon"), uiText(ui.beaconError), action = if (ui.beaconOpening) "" else uiText("Retry"), onAction = { vm.openBeacon() })
             } else if (chat.sessionId.isBlank() || chat.status in BeaconOffLines) BoxWithConstraints(Modifier.weight(1f).fillMaxWidth()) {
                 // Leave room for the new-chat heading when the keyboard shrinks the conversation.
                 val sphereRoom = if (chat.sessionId.isBlank()) maxHeight * .6f else maxHeight
                 val sphereSize = minOf(280.dp, maxWidth * .9f, sphereRoom)
+                val emptyBubbleMax = (maxWidth * .8f).coerceAtMost(560.dp)
                 Column(Modifier.fillMaxWidth().verticalScroll(rememberScrollState()), horizontalAlignment = Alignment.CenterHorizontally) {
                     Box(Modifier.size(sphereSize).clipToBounds().testTag("chat-sphere-empty")) { ChatSphere(Modifier.fillMaxSize(), sphereState, sphereIntensity, sphereToolCallBurst, !sphereMotionEnabled) }
+                    // Finding 11: the tap's bubble is here on the very first frame, while the chat it will open is still being made.
+                    if (chatSendInFlight(chat)) {
+                        Box(Modifier.fillMaxWidth().padding(horizontal = 20.dp)) {
+                            SendingMessage(vm, vm.pendingSendText(), vm.pendingSendTime(), BubbleGroup(startsRun = true, joinedTop = false, tail = true), emptyBubbleMax)
+                        }
+                    }
                     // A chat the owner opened where Hermes refused Beacon (and the phone could not turn it on) stays that chat: the same card, its button opening it again.
                     FirstChatCard(vm, ui, existingChatLine = if (chat.sessionId.isNotBlank()) chat.status else "")
                 }
@@ -1692,7 +1766,7 @@ private enum class ChatStage { Conversation, Call, CallFailure }
                         if (savedConversation(chatState.messages.size, chat.raw.optInt("message_count"), openRowMessageCount)) EmptyState(uiText("Nothing to show here yet"), "", Icons.Rounded.ChatBubbleOutline, centered = true)
                         else Column(Modifier.fillMaxWidth(), horizontalAlignment = Alignment.CenterHorizontally) {
                             Box(Modifier.heightIn(max = (viewportHeight - 210.dp).coerceIn(64.dp, 280.dp)).widthIn(max = 280.dp).fillMaxWidth(.9f).aspectRatio(1f).clipToBounds().testTag("chat-sphere-empty")) { ChatSphere(Modifier.fillMaxSize(), sphereState, sphereIntensity, sphereToolCallBurst, !sphereMotionEnabled) }
-                            EmptyState(if (beacon) LocalAssistantName.current else profileTitle(ui.profile, vm.data.collectAsStateWithLifecycle().value["navigation-profiles"]?.rows("profiles").orEmpty(), LocalAssistantName.current, preferences.assistantProfile), if (beacon) uiText("Text and calls share this chat.") else "", icon = null, centered = true)
+                            EmptyState(if (beacon) LocalAssistantName.current else profileTitle(ui.profile, vm.data.collectAsStateWithLifecycle().value["navigation-profiles"]?.rows("profiles").orEmpty(), LocalAssistantName.current, preferences.assistantProfile), if (beacon && configuredAssistant) uiText("Text and calls share this chat.") else "", icon = null, centered = true)
                         }
                     }
                     items(visibleMessages, key = { (_, message) -> callGroupByFirstMessageId[message.id]?.let { "call:${it.callId}" } ?: message.id },
@@ -1702,7 +1776,9 @@ private enum class ChatStage { Conversation, Call, CallFailure }
                         val alert = alertsByMessageId[message.id]
                         val findHit = when { search.isBlank() || message.id !in findMatchSet -> FindHit.None; message.id == currentMatchId -> FindHit.Current; else -> FindHit.Match }
                         val local = chat.queued.firstOrNull { "queued:${it.id}" == message.id }
-                        if (local != null && message.displayKind in setOf("local_input", "local_input_unresolved")) {
+                        if (message.displayKind == "learning") {
+                            LearningLine(message)
+                        } else if (local != null && message.displayKind in setOf("local_input", "local_input_unresolved")) {
                             QueuedMessageRow(vm, local, bubbleMax, answered = message.id in answeredIds)
                         } else if (message.displayKind == "unconfirmed_reply") {
                             // The tool steps said around these words stay with them, in the order said, as finished steps.
@@ -1731,12 +1807,16 @@ private enum class ChatStage { Conversation, Call, CallFailure }
                     }
                     // fixrev-menu part 5: while a Try again / Edit is on its way the Working line stands where the reply was.
                     if (liveShown || inPlace != null) item("live", contentType = "live") {
-                        val live = observed.value
+                        // The live words are their own small state: a token redraws this item and
+                        // nothing else in the transcript.
+                        val liveText by remember(observed) { derivedStateOf { observed.value.liveText } }
+                        val liveReasoning by remember(observed) { derivedStateOf { observed.value.liveReasoning } }
+                        val liveStatus by remember(observed) { derivedStateOf { liveStatusLine(observed.value) } }
                         // Same bubble and spacing as the stored reply, so replacing this row does not move the text.
                         val liveGroup = groups[LIVE_REPLY_ID] ?: BubbleGroup(startsRun = true, joinedTop = false, tail = true)
                         Column(Modifier.fillMaxWidth().padding(top = if (liveGroup.startsRun) 10.dp else 3.dp).testTag("live-reply"), verticalArrangement = Arrangement.spacedBy(3.dp)) {
                             // Words the model said before a tool step stay here, as ordinary bubbles in the order said, until the saved rows hold them.
-                            val liveWords = chat.liveSealed + listOfNotNull(live.liveText.takeIf { it.isNotBlank() })
+                            val liveWords = chat.liveSealed + listOfNotNull(liveText.takeIf { it.isNotBlank() })
                             chat.liveSealed.forEachIndexed { index, words ->
                                 ChatBubble(own = false, BubbleGroup(startsRun = liveGroup.startsRun && index == 0, joinedTop = index > 0 || liveGroup.joinedTop, tail = index == liveWords.lastIndex), if (holdsMarkdownTable(words)) transcriptMax else bubbleMax, Modifier.testTag("live-sealed:$index")) {
                                     // A reply still arriving shows file names only; its cards come once it is stored (its last tag may be half a path).
@@ -1744,15 +1824,15 @@ private enum class ChatStage { Conversation, Call, CallFailure }
                             }
                             // queue-design: the steer this reply took is quoted at its top, and the reply glows once as it joins.
                             val steerTaken = if (liveShown) joinedSteer(chat.queued, chat.messages, replying = true) else null
-                            if (steerTaken != null && live.liveText.isBlank()) SteerQuote(steerTaken)
+                            if (steerTaken != null && liveText.isBlank()) SteerQuote(steerTaken)
                             // A blank meta line holds the place of the stored reply time.
-                            if (live.liveText.isNotBlank()) ChatBubble(own = false, if (chat.liveSealed.isEmpty()) liveGroup else BubbleGroup(startsRun = false, joinedTop = true, tail = true), if (holdsMarkdownTable(live.liveText)) transcriptMax else bubbleMax, Modifier.steerJoinGlow(steerTaken?.id)) { steerTaken?.let { SteerQuote(it) }; CompositionLocalProvider(LocalFileTags provides FileTags.Names) { BubbleText(live.liveText, vm, vm.authenticatedScope(), interactive = false) }; BubbleMeta(0L, LIVE_REPLY_ID, null, reserve = true) }
+                            if (liveText.isNotBlank()) ChatBubble(own = false, if (chat.liveSealed.isEmpty()) liveGroup else BubbleGroup(startsRun = false, joinedTop = true, tail = true), if (holdsMarkdownTable(liveText)) transcriptMax else bubbleMax, Modifier.steerJoinGlow(steerTaken?.id)) { steerTaken?.let { SteerQuote(it) }; CompositionLocalProvider(LocalFileTags provides FileTags.Names) { BubbleText(liveText, vm, vm.authenticatedScope(), interactive = false) }; BubbleMeta(0L, LIVE_REPLY_ID, null, reserve = true) }
                             Row(Modifier.heightIn(min = 32.dp).testTag("live-status"), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                                 BeaconSignal(BeaconMotionMode.Pulse, size = 18.dp)
                                 // Hermes' own wait line shows as Hermes wrote it; the app's own lines are translated.
-                                Text(turnLineText(if (liveShown) liveStatusLine(live) else "Working"), Modifier.testTag("message-activity-status").semantics { liveRegion = LiveRegionMode.Polite }, style = if (lostReplyLine(chat.status)) MaterialTheme.typography.bodyMedium else MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                                Text(turnLineText(if (liveShown) liveStatus else "Working"), Modifier.testTag("message-activity-status").semantics { liveRegion = LiveRegionMode.Polite }, style = if (lostReplyLine(chat.status)) MaterialTheme.typography.bodyMedium else MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
                             }
-                            Box(Modifier.widthIn(max = bubbleMax)) { MessageActivity(live.liveReasoning.takeIf { settings.optBoolean("show_thinking", true) }.orEmpty(), chat.liveTools, "", streaming = true, onToolExpanded = { expanded -> follow = followAfterToolToggle(follow, expanded) }, vm = vm, scope = vm.authenticatedScope()?.session(chat.sessionId)) }
+                            Box(Modifier.widthIn(max = bubbleMax)) { MessageActivity(liveReasoning.takeIf { settings.optBoolean("show_thinking", true) }.orEmpty(), chat.liveTools, "", streaming = true, onToolExpanded = { expanded -> follow = followAfterToolToggle(follow, expanded) }, vm = vm, scope = vm.authenticatedScope()?.session(chat.sessionId)) }
                         }
                     }
                     chat.approval?.let { p -> item("approval:${p.string("approval_id", p.string("id"))}", contentType = "approval") {
@@ -1828,18 +1908,19 @@ private enum class ChatStage { Conversation, Call, CallFailure }
     ) else MaterialTheme.colorScheme
     Column(Modifier.fillMaxSize()) {
         MaterialTheme(colorScheme = headerColorScheme) {
-            Glass(Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = if (shortWindow) 0.dp else 8.dp)) {
+            // Tagged before the padding, so the node's top bound is the pill's own top edge (the status-bar check reads it).
+            GlassPanel(Modifier.fillMaxWidth().testTag("chat-header").padding(horizontal = 12.dp, vertical = if (shortWindow) 0.dp else 8.dp), GlassMaterial.Regular, RoundedCornerShape(26.dp)) {
                 Row(Modifier.padding(horizontal = 8.dp), verticalAlignment = Alignment.CenterVertically) {
                     if (navigationBack != null) IconButton(onClick = navigationBack, modifier = Modifier.testTag("bot-chat-back")) { Icon(Icons.AutoMirrored.Rounded.ArrowBack, uiText("Back to bots")) }
                     else IconButton(onClick = LocalOpenNavigationMenu.current ?: { vm.toggleSessions(!ui.showSessions) }, modifier = Modifier.testTag("navigation-toggle")) { Icon(Icons.Rounded.Menu, uiText(if (LocalPersistentNavigation.current) "Hide navigation" else "Show navigation")) }
                     val headerTitle = titleOverride ?: if (beacon || activeHere) LocalAssistantName.current else chatTitleText(chat.title)
                     // The Beacon chat has its own header: the assistant's living mark and the card's status line. Other chats keep the generic one.
-                    val presence = if (beacon) beaconPresence(call.active, ready && chat.streamId.isNotBlank()) else BeaconPresence.Idle
+                    val presence = if (beacon) beaconPresence(activeHere, ready && chat.streamId.isNotBlank()) else BeaconPresence.Idle
                     if (beacon) BeaconPresenceMark(headerTitle, presence, size = 48.dp, description = assistantText("Beacon"))
                     else ChatAvatar(headerTitle, chat.sessionId, size = 40.dp, beacon = activeHere, description = if (activeHere) assistantText("Beacon") else null)
                     // The title opens the same chat menu as the dots.
                     Column(Modifier.weight(1f).padding(start = 10.dp).heightIn(min = 48.dp).clickable(enabled = ready, onClickLabel = uiText("Chat actions")) { menu = true }.padding(vertical = 4.dp).testTag("chat-header-title"), verticalArrangement = Arrangement.Center) {
-                        Text(plainTitle(headerTitle), Modifier.semantics { heading() }, style = MaterialTheme.typography.titleMedium.contentDirection(), maxLines = 1, overflow = androidx.compose.ui.text.style.TextOverflow.Ellipsis)
+                        Text(plainTitle(headerTitle), Modifier.semantics { heading() }, style = MaterialTheme.typography.titleMedium.contentDirection(), maxLines = 2, overflow = androidx.compose.ui.text.style.TextOverflow.Ellipsis)
                         // Read from the cached project answer, so the project shows with the chat; nothing shows for a chat in no project.
                         val headerProject = if (chat.confirmedDeleted) null else chatProjectOf(profileDefaults["project-of:${chat.sessionId}"], chat.sessionId)
                         // In the Beacon chat a running turn or a call is the status line; otherwise the project or tagline.
@@ -1867,7 +1948,7 @@ private enum class ChatStage { Conversation, Call, CallFailure }
                             DropdownMenuItem({ Column { Text(conversationMenuTitle(uiText(label))); if (blocked) Text(endCall, style = MaterialTheme.typography.labelSmall) } }, onClick = { menu = false; moreMenu = false; chatAction(vm, title) }, enabled = nativeConversationAction(title) && (canonical && !chat.confirmedDeleted || title == "New conversation") && !blocked, leadingIcon = { Icon(chatActionIcon(label), null) },
                                 colors = MenuDefaults.itemColors(textColor = ink, leadingIconColor = ink), modifier = Modifier.testTag("conversation-action:$title"))
                         }
-                        DropdownMenu(menu && ready, { menu = false }, modifier = Modifier.heightIn(max = actionMenuHeight).testTag("conversation-actions-menu")) {
+                        GlassDropdownMenu(menu && ready, { menu = false }, modifier = Modifier.heightIn(max = actionMenuHeight).testTag("conversation-actions-menu")) {
                             if (beacon) { DropdownMenuItem({ Text(uiText("Call history")) }, { menu = false; showCallHistorySheet = true }, leadingIcon = { Icon(Icons.Rounded.History, null) }, modifier = Modifier.testTag("call-history-open")); HorizontalDivider() }
                             // Groups are split by dividers, without headings; Delete sits apart at the very end, in red.
                             val menuGroups = conversationMenuGroups(conversationActionGroups.values.toList(), dropNewConversation = permanentBotChat)
@@ -1891,7 +1972,7 @@ private enum class ChatStage { Conversation, Call, CallFailure }
                             DropdownMenuItem({ Text(uiText("Chat preferences")) }, { menu = false; vm.more("Settings") }, leadingIcon = { Icon(Icons.Rounded.Tune, null) })
                             if (menuGroups.destructive.isNotEmpty()) { HorizontalDivider(); menuGroups.destructive.forEach { actionItem(it) } }
                         }
-                        DropdownMenu(moreMenu && ready, { moreMenu = false }, modifier = Modifier.heightIn(max = actionMenuHeight).testTag("conversation-more-menu")) {
+                        GlassDropdownMenu(moreMenu && ready, { moreMenu = false }, modifier = Modifier.heightIn(max = actionMenuHeight).testTag("conversation-more-menu")) {
                             conversationMoreActions.forEach { actionItem(it) }
                             // A developer aid: debug builds only.
                             if (BuildConfig.DEBUG) DropdownMenuItem({ Text(uiText("Copy conversation ID")) }, { moreMenu = false
@@ -1977,9 +2058,10 @@ private enum class ChatStage { Conversation, Call, CallFailure }
                 onOlder = { if (findMatches.isNotEmpty()) findPosition = (findPosition + 1).coerceAtMost(findMatches.size - 1) },
                 onNewer = { findPosition = (findPosition - 1).coerceAtLeast(0) })
         }
-        if ((ready || beaconOpeningShown || keptWhileOpening) && !finding) {
+        if ((ready || beaconOpeningShown || keptWhileOpening || beaconComposerOnly) && !finding) {
             val composer: @Composable () -> Unit = {
                 Column(Modifier.fillMaxWidth().onSizeChanged { onComposerHeight(it.height) }) {
+                    if (ready) SessionPlanBlock(chat.plan)
                     if (!shortWindow && ready) Box(Modifier.fillMaxWidth().widthIn(max = 840.dp).align(Alignment.CenterHorizontally)) { ChatActivityStrip(backgroundActivity ?: BackgroundActivitySummary()) { activitySheet = true } }
                     // Leaving for a call, it keeps the look it had a moment before: the call state is read again only after it is gone.
                     Box(Modifier.fillMaxWidth(), contentAlignment = Alignment.Center) { Composer(vm, false, !call.active || activeHere, callThisChat, composerDetails, { composerDetails = it }, opening = !ready) }
@@ -1992,17 +2074,22 @@ private enum class ChatStage { Conversation, Call, CallFailure }
                 enter = if (motionEnabled) fadeIn(tween(180, easing = FastOutSlowInEasing)) + expandVertically(tween(180, easing = FastOutSlowInEasing), expandFrom = Alignment.Top) else EnterTransition.None,
                 exit = if (motionEnabled) fadeOut(tween(180, easing = FastOutSlowInEasing)) + shrinkVertically(tween(180, easing = FastOutSlowInEasing), shrinkTowards = Alignment.Top) else ExitTransition.None,
                 label = "composer",
-            ) { composer() }
+            ) {
+                // ExitTransition.None still ends a frame after the call stage appears; with motion off the composer leaves in that same frame.
+                if (motionEnabled || !activeHere) composer()
+            }
         }
     }
     // queue-design: messages leaving the box (or a steer typed in) fly over everything to their place in the chat.
     HandOffOverlay(handOff, Modifier.matchParentSize(), drawn = remember(messages) { messages.mapNotNullTo(HashSet()) { m -> m.id.removePrefix("queued:").takeIf { m.id.startsWith("queued:") } } })
     }
     }
-    side?.takeIf { ready }?.let { question -> AlertDialog(onDismissRequest = vm::closeSideQuestion, title = { Text(uiText("Side question")) }, text = { Column(Modifier.heightIn(max = 520.dp).verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(12.dp)) { Text(question.question, style = MaterialTheme.typography.titleMedium); Text(question.status, color = MaterialTheme.colorScheme.onSurfaceVariant); Markdown(question.text, vm, question.scope.session(question.sessionId), interactive = false) } }, confirmButton = { TextButton(onClick = vm::closeSideQuestion) { Text(uiText("Close")) } }, dismissButton = { TextButton(onClick = vm::resumeSideQuestion) { Text(uiText("Reconnect")) } }) }
+    side?.takeIf { ready && it.scope == vm.authenticatedScope() }?.let { question -> AlertDialog(onDismissRequest = vm::closeSideQuestion, title = { Text(uiText("Side question")) }, text = { Column(Modifier.heightIn(max = 520.dp).verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(12.dp)) { Text(question.question, style = MaterialTheme.typography.titleMedium); Text(question.status, color = MaterialTheme.colorScheme.onSurfaceVariant); Markdown(question.text, vm, question.scope.session(question.sessionId), interactive = false) } }, confirmButton = { TextButton(onClick = vm::closeSideQuestion) { Text(uiText("Close")) } }, dismissButton = { TextButton(onClick = vm::resumeSideQuestion) { Text(uiText("Reconnect")) } }) }
     // A command's long report, in the side question's own dialog: scrollable, Markdown drawn as in the chat, closed only by the person.
     commandReport?.takeIf { ready }?.let { report -> AlertDialog(onDismissRequest = vm::closeCommandReport, title = { Text(report.title) }, text = { Column(Modifier.heightIn(max = 520.dp).verticalScroll(rememberScrollState()).testTag("command-report")) { Markdown(report.text, vm, interactive = false) } }, confirmButton = { TextButton(onClick = vm::closeCommandReport, modifier = Modifier.testTag("command-report-close")) { Text(uiText("Close")) } }) }
-    if (canonical) NativeCatalog(vm)
+    if (canonical) {
+        if (LocalGlassEnabled.current) GlassModelPickerSheet(vm, vm::closeCatalog) else NativeCatalog(vm)
+    }
     if (activitySheet && ready) ChatActivitySheet(backgroundActivity, stopBackground = { item ->
         val source = vm.client
         if (source == null) backgroundStopFailureMessage(item) else {
@@ -2048,6 +2135,8 @@ internal data class ComposerChat(
     /** fixrev-queue2: the messages the chat draws as the phone's own copy ([localCopies]); only these take a flight from the tray. */
     val ownCopies: Set<String> = emptySet(),
 )
+/** The composer reads the same one meaning: only a stream it shows is a running reply. */
+internal fun ComposerChat.replyRunning(): Boolean = streamId.isNotBlank()
 internal fun composerChat(state: ChatState) = ComposerChat(state.sessionId, state.raw, state.queued, state.status, state.streamId, state.uncertain,
     state.projectionReady, state.sessionReasoningEffort, lostChoiceShown(state), chatSendInFlight(state), state.messages.any { it.role == "assistant" }, state.clarification != null,
     localCopies(state.messages, state.queued).mapTo(HashSet()) { it.id })
@@ -2073,6 +2162,26 @@ internal fun reserveCameraPhoto(directory: File, now: LocalDateTime = LocalDateT
         next++
     }
     return file
+}
+
+/** The Activity whose task owns a pending camera result, through the composer's themed context wrappers. */
+private fun Context.cameraTaskId(): Int? {
+    var current: Context? = this
+    while (current != null) {
+        if (current is Activity) return current.taskId
+        current = (current as? ContextWrapper)?.baseContext
+    }
+    return null
+}
+
+/** The composer's outer shell: the glass skin replaces its solid pane; every other skin keeps the exact Surface. */
+@Composable private fun ComposerShell(modifier: Modifier, border: BorderStroke, content: @Composable () -> Unit) {
+    if (LocalGlassEnabled.current) {
+        // The material draws its own visible rim, so only the focused 2 dp ring is passed on top of it.
+        GlassPanel(modifier, GlassMaterial.Regular, RoundedCornerShape(24.dp), border.takeIf { it.width.value > 1f }) { content() }
+    } else {
+        Surface(modifier, shape = RoundedCornerShape(24.dp), color = MaterialTheme.colorScheme.surfaceContainerHigh, border = border) { content() }
+    }
 }
 
 /** [opening]: Beacon's conversation is still opening, so the composer holds its place but is idle and shows nothing of the chat that was open before. */
@@ -2106,6 +2215,8 @@ internal fun reserveCameraPhoto(directory: File, now: LocalDateTime = LocalDateT
     val inputScope = vm.authenticatedScope()
     val mobileCommands = mobileSlashCommands(data["slash:catalog"]?.rows("commands").orEmpty())
     val commandName = nativeSlashName(draft.text, mobileCommands.map { it.string("name") })
+    // A command Hermes only builds a message for (/plan check these …) reads as the message it is: no command list under it and no "Run command".
+    val buildsMessage = commandBuildsMessage(commandName.orEmpty(), data["slash:catalog"]?.rows("commands").orEmpty())
     val explicitQueue = Regex("^/queue(?=\\s|$)", RegexOption.IGNORE_CASE).find(draft.text)
     val submit: () -> Unit = {
         if (preparing.isNotEmpty()) vm.notice("Finish or remove attachments before sending")
@@ -2148,8 +2259,8 @@ internal fun reserveCameraPhoto(directory: File, now: LocalDateTime = LocalDateT
         if (uris.isNotEmpty()) {
             vm.viewModelScope.launch {
                 for (uri in uris.distinct()) {
-                    val upload = vm.uploadPickedAttachment(uri, request) ?: break
-                    upload.join()
+                    // Each picked file stages on its own; its chip is usable as soon as its own read finishes.
+                    vm.uploadPickedAttachment(uri, request) ?: break
                 }
             }
         }
@@ -2197,7 +2308,11 @@ internal fun reserveCameraPhoto(directory: File, now: LocalDateTime = LocalDateT
         if (uri == null) return
 
         val resolver = vm.app.contentResolver
-        fun deleteReservation() { runCatching { resolver.delete(uri, null, null) } }
+        val marker = uri.lastPathSegment?.let { cameraPendingMarker(File(context.cacheDir, "camera/$it")) }
+        fun deleteReservation() {
+            runCatching { resolver.delete(uri, null, null) }
+            marker?.delete()
+        }
         val adoption = if (taken) vm.uploadPickedAttachment(uri, request) else null
         if (adoption == null) deleteReservation() else adoption.invokeOnCompletion { deleteReservation() }
     }
@@ -2217,11 +2332,13 @@ internal fun reserveCameraPhoto(directory: File, now: LocalDateTime = LocalDateT
         runCatching {
             val file = reserveCameraPhoto(File(context.cacheDir, "camera"))
             reservation = file
+            context.cameraTaskId()?.let { taskId -> runCatching { cameraPendingMarker(file).writeText(taskId.toString()) } }
             val uri = androidx.core.content.FileProvider.getUriForFile(context, context.packageName + ".files", file)
             photo = uri.toString()
             camera.launch(uri)
         }.onFailure {
             reservation?.delete()
+            reservation?.let { runCatching { cameraPendingMarker(it).delete() } }
             photo = null
             photoRequest = null
             vm.notice("No camera app is available")
@@ -2236,9 +2353,18 @@ internal fun reserveCameraPhoto(directory: File, now: LocalDateTime = LocalDateT
     LaunchedEffect(ui.origin, ui.owner, ui.profile) { vm.loadSlashCatalog() }
     // A provider-only row can still have a runtime pin. A confirmed empty read permits the profile fallback.
     val effort = chat.raw.string("reasoning_effort", chat.raw.string("reasoning"))
-    val reasoning = if (chat.sessionReasoningEffort.isBlank() && effort.isBlank() && chat.sessionId.isNotBlank())
-        vm.savedReasoning(data["picker:reasoning"], includeLevelOnly = true) else null
-    val sessionEffort = chat.sessionReasoningEffort.ifBlank { reasoning?.string("value").orEmpty() }
+    val reasoning = if (chat.sessionId.isNotBlank()) vm.savedReasoning(data["picker:reasoning"], includeLevelOnly = true) else null
+    // A model that manages reasoning itself has no level to show; the same answer that names its options names that.
+    val automaticReasoning = reasoning?.let { it.optBoolean("known") && it.optJSONArray("options")?.length() == 0 } == true
+    // A failed read leaves no valid level to claim; the model sheet keeps its existing error and Retry.
+    val reasoningFailed = reasoning?.let { recordError(it).isNotBlank() } == true
+    // Hermes does not know this model's levels: keep the model, but do not claim or rewrite a level.
+    val reasoningUnknown = reasoning?.let { it.has("known") && !it.optBoolean("known") && recordError(it).isBlank() } == true
+    val baseHideReasoning = automaticReasoning || reasoningFailed || reasoningUnknown
+    val sessionEffort = if (baseHideReasoning) "" else chat.sessionReasoningEffort.ifBlank { reasoning?.string("value").orEmpty() }
+    val reasoningOptions = reasoning?.optJSONArray("options")?.strings().orEmpty()
+    // A level the current answer does not list is not a claim to keep; this also covers a later read after a failed rollback.
+    val hideReasoning = baseHideReasoning || reasoningOptions.isNotEmpty() && sessionEffort.isNotBlank() && sessionEffort !in reasoningOptions
     LaunchedEffect(vm, vm.client, vm.reasoningSelection, ui.connected, chat.sessionId, chat.projectionReady, chat.raw.string("model"), chat.raw.string("model_provider")) {
         if (ui.connected && chat.sessionId.isNotBlank() && chat.projectionReady) vm.refreshChatEffort()
     }
@@ -2253,7 +2379,7 @@ internal fun reserveCameraPhoto(directory: File, now: LocalDateTime = LocalDateT
         // P2-3: on a composer 600 dp or wider the tray keeps each row's pill and × next to its message.
         val wideTray = maxWidth >= 600.dp
         val availableHeight = maxHeight
-        val showCommands = draft.text.startsWith("/")
+        val showCommands = draft.text.startsWith("/") && !(buildsMessage && draft.text.contains(' '))
         // The Remove the view model offers to undo (one clock with its file hold, REVIEW-5LANES-129 MUST 5), for this chat only; a row whose
         // Remove is still being saved is already out of the box.
         val undo by vm.queueUndoOffer.collectAsStateWithLifecycle()
@@ -2264,7 +2390,7 @@ internal fun reserveCameraPhoto(directory: File, now: LocalDateTime = LocalDateT
         val replacing by vm.replacing.collectAsStateWithLifecycle()
         val standIn = replacing?.takeIf { it.scope.session == chat.sessionId }?.carrierId
         val queueBox = queueBoxItems(chat.queued).filterNot { it.id == removing || it.id == standIn }
-        val streaming = chat.streamId.isNotBlank()
+        val streaming = chat.replyRunning()
         val sending = chat.sendInFlight
         val heldBySend = sending && !opening && vm.heldBySend()
         // steer-129 part 4 (UX review P1-2): while a send holds its words the field shows none, so the composer looks as an empty one does (voice button,
@@ -2347,12 +2473,13 @@ internal fun reserveCameraPhoto(directory: File, now: LocalDateTime = LocalDateT
                     AnimatedVisibility(boxShown,
                         enter = if (motion) expandVertically(tween(260, easing = FastOutSlowInEasing), expandFrom = Alignment.Bottom) + fadeIn(tween(200)) else EnterTransition.None,
                         exit = if (motion) shrinkVertically(tween(220, easing = FastOutSlowInEasing), shrinkTowards = Alignment.Bottom) + fadeOut(tween(160)) else ExitTransition.None,
-                        label = "queue-box") { QueueStack(vm, boxRows[0].first, replying = streaming, question = chat.question, departing = boxRows[0].second, head = queueHead(chat.queued)?.id, looking = turnLook?.second, onRemove = removeQueued, holdShownAbove = chat.lostChoice, justLeft = leaving.toSet(), wide = wideTray) }
+                        // As `departing` above: once Hermes' saved row replaces a leaving row's own copy, the folding tray drops it in that frame, not after its hold ends.
+                        label = "queue-box") { QueueStack(vm, boxRows[0].first.filter { it.id !in boxRows[0].second || it.id in leaving || it.id in chat.ownCopies }, replying = streaming, question = chat.question, departing = boxRows[0].second, head = queueHead(chat.queued)?.id, looking = turnLook?.second, onRemove = removeQueued, holdShownAbove = chat.lostChoice, justLeft = leaving.toSet(), wide = wideTray) }
                     offered?.let { removal -> QueueUndo(onUndo = { vm.restoreQueued(removal.item.id) }) }
                 }
             }
             // Relay-style composer surface: one pill with a hairline border.
-            Surface(Modifier.fillMaxWidth(), shape = RoundedCornerShape(24.dp), color = MaterialTheme.colorScheme.surfaceContainerHigh, border = BorderStroke(if (inputFocused) 2.dp else 1.dp, if (inputFocused) (if (streaming && !voiceAction && intent == BusyIntent.Queue) LanternTones[1] else MaterialTheme.colorScheme.primary) else MaterialTheme.colorScheme.outlineVariant)) {
+            ComposerShell(Modifier.fillMaxWidth(), BorderStroke(if (inputFocused) 2.dp else 1.dp, if (inputFocused) (if (streaming && !voiceAction) busyIntentTone(intent) else MaterialTheme.colorScheme.primary) else MaterialTheme.colorScheme.outlineVariant)) {
                 Column(Modifier.padding(horizontal = 6.dp, vertical = pillPadding)) {
                     if (visibleRefusal != null) Text(uiText(visibleRefusal), Modifier.fillMaxWidth().padding(horizontal = 12.dp).testTag("composer-send-refusal"),
                         style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
@@ -2415,7 +2542,7 @@ internal fun reserveCameraPhoto(directory: File, now: LocalDateTime = LocalDateT
                                 // No conversation yet: open it, then show the choices, so the tap is never lost.
                                 else composerScope.launch { vm.initialChatOpening()?.join(); if (vm.authenticatedScope() != null) attachMenu = true }
                             }, enabled = composerAttachEnabled(canonical, editable, callActive, readOnly, retainedPage), modifier = Modifier.testTag("composer-attach")) { Icon(Icons.Rounded.Add, uiText("Attach a file")) }
-                            DropdownMenu(attachMenu, { attachMenu = false }, modifier = Modifier.testTag("attach-menu")) {
+                            GlassDropdownMenu(attachMenu, { attachMenu = false }, modifier = Modifier.testTag("attach-menu")) {
                                 DropdownMenuItem({ Text(uiText("Photos")) }, { attachMenu = false; attachmentRequest = vm.attachmentPickerRequest(); photoPicker.launch(PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly)) }, leadingIcon = { Icon(Icons.Rounded.PhotoLibrary, null) }, modifier = Modifier.testTag("attach-photos"))
                                 DropdownMenuItem({ Text(uiText("Files")) }, { attachMenu = false; attachmentRequest = vm.attachmentPickerRequest(); filePicker.launch(arrayOf("*/*")) }, leadingIcon = { Icon(Icons.Rounded.AttachFile, null) }, modifier = Modifier.testTag("attach-files"))
                                 DropdownMenuItem({ Text(uiText("Camera")) }, { attachMenu = false; photoRequest = vm.attachmentPickerRequest()
@@ -2431,7 +2558,7 @@ internal fun reserveCameraPhoto(directory: File, now: LocalDateTime = LocalDateT
                         Box(Modifier.weight(1f, fill = false).widthIn(max = 168.dp)) {
                             val modelLabel = chatModelTitle(chatModelLabel(chat.raw.string("model"), defaults?.string("model").orEmpty()), data["picker:models"]?.rows("groups").orEmpty())
                             val profileEffort = defaults?.takeIf { chat.sessionId.isBlank() || reasoning?.opt("value") == "" }?.string("reasoning_effort").orEmpty()
-                            val effortLabel = chatReasoningLabel(sessionEffort, effort, profileEffort)
+                            val effortLabel = if (hideReasoning) "" else chatReasoningLabel(sessionEffort, effort, profileEffort)
                             val modelOptionsDescription = uiText("Choose model and reasoning options")
                             val reasoningLabel = uiText("Reasoning effort")
                             // Owner, 30 Nov: the model's name is one line, without its route or note; the chip's spoken label keeps the whole name.
@@ -2483,12 +2610,12 @@ internal fun reserveCameraPhoto(directory: File, now: LocalDateTime = LocalDateT
                             FilledIconButton(onClick = onCall, shape = CircleShape, modifier = Modifier.minimumInteractiveComponentSize().size(composerActionSize).testTag("chat-call-beacon"), enabled = callEnabled, interactionSource = callPress) { Icon(Icons.Rounded.GraphicEq, assistantText("Call Beacon in this chat"), Modifier.size(composerActionIconSize)) }
                         }
                         else -> {
-                            val sendLabel = if (explicitQueue != null) "Queue" else if (commandName != null) "Run command" else if (inFlight || chat.streamId.isNotBlank() && (busyAction == "queue" || files.isNotEmpty() || chat.question) || chat.streamId.isBlank() && chat.queued.any { it.kind == "queue" && it.state !in setOf("sent", "settled") }) "Queue" else if (chat.streamId.isNotBlank()) "Steer" else "Send"
-                            // queue-design: the glyph and tone say what the tap does (Steer gold, Queue slate blue), and morph when that changes.
+                            val sendLabel = if (explicitQueue != null) "Queue" else if (showCommands) "Run command" else if (inFlight || streaming && (busyAction == "queue" || files.isNotEmpty() || chat.question) || !streaming && chat.queued.any { it.kind == "queue" && it.state !in setOf("sent", "settled") }) "Queue" else if (streaming) "Steer" else "Send"
+                            // queue-design: the glyph and tone morph with the send intent.
                             val sendIntent = when (sendLabel) { "Steer" -> BusyIntent.Steer; "Queue" -> BusyIntent.Queue; else -> null }
-                            val sendTone by animateColorAsState(if (sendIntent == BusyIntent.Queue) LanternTones[1] else MaterialTheme.colorScheme.primary, if (motion) tween(220) else snap(), label = "send-tone")
+                            val sendTone by animateColorAsState(busyIntentTone(sendIntent), if (motion) tween(220) else snap(), label = "send-tone")
                             FilledIconButton(onClick = submit, shape = CircleShape, modifier = Modifier.minimumInteractiveComponentSize().size(composerActionSize).testTag("message-send"), enabled = composerSendEnabled(editable, preparing.isNotEmpty(), chat.uncertain.isNotBlank(), callActive, readOnly, retainedPage) && sendReady,
-                                colors = IconButtonDefaults.filledIconButtonColors(containerColor = sendTone, contentColor = if (sendIntent == BusyIntent.Queue) Color.White else MaterialTheme.colorScheme.onPrimary)) {
+                                colors = IconButtonDefaults.filledIconButtonColors(containerColor = sendTone, contentColor = if (sendIntent == BusyIntent.Queue) MaterialTheme.colorScheme.onTertiary else MaterialTheme.colorScheme.onPrimary)) {
                                 val label = uiText(sendLabel)
                                 AnimatedContent(sendIntent, transitionSpec = { glyphSwap(motion) }, label = "send-glyph") { shown ->
                                     Icon(busyIntentIcon(shown), label, Modifier.size(composerActionIconSize).glyphBlur(this, motion))
@@ -2578,18 +2705,18 @@ internal fun contextRingReadsStoredTotals(createdHere: Boolean, messages: List<M
 private const val LIVE_REPLY_ID = "live-reply"
 private const val SENDING_MESSAGE_ID = "sending-message"
 
-/** A bubble: the owner's on the right in the accent itself (gold), the assistant's on the left on the ladder's card step; no outlines. */
+/** A bubble: the owner's on the right in the accent tint, the assistant's on the left on a surface. */
 @Composable private fun ChatBubble(own: Boolean, group: BubbleGroup, bubbleMax: Dp, modifier: Modifier = Modifier, findHit: FindHit = FindHit.None, content: @Composable ColumnScope.() -> Unit) {
-    val scheme = MaterialTheme.colorScheme
-    @Composable fun bubble(fill: Color, ink: Color) = Surface(
+    Surface(
         modifier.widthIn(max = bubbleMax),
         shape = bubbleShape(own, group.joinedTop, group.tail),
-        color = fill, contentColor = ink,
-        border = findBorder(findHit),
+        color = if (own) MaterialTheme.colorScheme.primaryContainer else MaterialTheme.colorScheme.surfaceContainerLow,
+        border = findBorder(findHit) ?: if (own) null else assistantBubbleBorder(MaterialTheme.colorScheme.background.luminance() < .5f, MaterialTheme.colorScheme.outlineVariant),
     ) { Column(Modifier.padding(start = 12.dp, end = 12.dp, top = 7.dp, bottom = 5.dp), content = content) }
-    if (own) MaterialTheme(colorScheme = remember(scheme) { ownBubbleScheme(scheme) }) { bubble(scheme.primary, scheme.onPrimary) }
-    else bubble(scheme.surfaceContainer, scheme.onSurface)
 }
+
+/** The assistant bubble's edge: a full 1 dp outline in a dark theme, where its surface is almost the background; a hairline in a light one. */
+internal fun assistantBubbleBorder(dark: Boolean, outline: Color): BorderStroke = if (dark) BorderStroke(1.dp, outline) else BorderStroke(.5.dp, outline.copy(alpha = .6f))
 
 /** Where a row stands in an open find: not a match, a match, or the match the find bar is on. */
 internal enum class FindHit { None, Match, Current }
@@ -3665,6 +3792,43 @@ internal fun composerSendEnabled(editable: Boolean, preparing: Boolean, unconfir
     }
 }
 
+/** A quiet line under the reply it followed: Telegram-like, small, left-aligned, no bubble. */
+@Composable internal fun LearningLine(message: Message) {
+    Text(message.text, Modifier.fillMaxWidth().padding(start = 16.dp, end = 16.dp, top = 2.dp, bottom = 4.dp)
+        .testTag("learning-line:${message.id.removePrefix(LEARNING_ROW_PREFIX)}"),
+        style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+}
+
+/** Hermes' goal and newest todo plan, compact above the composer (the Ink plan panel's content, without its controls). */
+@Composable internal fun SessionPlanBlock(plan: ChatPlan) {
+    val goal = plan.goal
+    val todos = planTodos(plan)
+    if (goal == null && todos.isEmpty()) return
+    Box(Modifier.fillMaxWidth(), contentAlignment = Alignment.Center) {
+        Surface(Modifier.widthIn(max = 840.dp).fillMaxWidth().padding(horizontal = 20.dp, vertical = 2.dp).testTag("chat-plan"),
+            color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = .35f), shape = RoundedCornerShape(12.dp)) {
+            Column(Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 7.dp), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                goal?.let { value ->
+                    Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        Icon(Icons.Rounded.Flag, contentDescription = null, modifier = Modifier.size(14.dp).testTag("chat-plan-goal-label"), tint = MaterialTheme.colorScheme.primary)
+                        Text(value.string("title"), Modifier.weight(1f).testTag("chat-plan-goal"), style = MaterialTheme.typography.bodySmall, maxLines = 2, overflow = androidx.compose.ui.text.style.TextOverflow.Ellipsis)
+                        if (value.optInt("max_turns", 0) > 0) Text(value.optInt("turns_used", 0).toString() + "/" + value.optInt("max_turns"), style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant, maxLines = 1)
+                    }
+                }
+                todos.forEach { todo ->
+                    Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                        // The mark reads the same in Arabic: its own LTR paragraph stops "[>]" mirroring to "[<]".
+                        CompositionLocalProvider(LocalLayoutDirection provides LayoutDirection.Ltr) {
+                            Text(planTodoMarker(todo.status), style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                        }
+                        Text(todo.content, Modifier.weight(1f).testTag("chat-plan-todo"), style = MaterialTheme.typography.bodySmall, maxLines = 1, overflow = androidx.compose.ui.text.style.TextOverflow.Ellipsis)
+                    }
+                }
+            }
+        }
+    }
+}
+
 /** Compact summary of background work, separate from the current reply's transcript activity. */
 @Composable internal fun ChatActivityStrip(activity: BackgroundActivitySummary, onClick: () -> Unit) {
     if (!activity.active) return
@@ -3869,6 +4033,16 @@ private fun Modifier.promptSettle(settle: PromptSettle): Modifier = this
             }
         }
     }
+
+/** Reports a finger going down on a row, without taking part in the touch: the row's own click still lands. */
+private fun Modifier.pressReport(onPress: () -> Unit): Modifier = this.pointerInput(onPress) {
+    awaitPointerEventScope {
+        while (true) {
+            val event = awaitPointerEvent(androidx.compose.ui.input.pointer.PointerEventPass.Initial)
+            if (event.changes.any { it.pressed && !it.previousPressed }) { onPress(); return@awaitPointerEventScope }
+        }
+    }
+}
 
 /** A card that came up after another one fades in, so the owner sees a new request arrive; the first card of a chat appears as it always did. */
 @Composable private fun PromptEntrance(promoted: Boolean, motionEnabled: Boolean, content: @Composable () -> Unit) {

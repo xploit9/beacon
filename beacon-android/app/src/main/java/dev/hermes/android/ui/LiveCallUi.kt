@@ -72,6 +72,7 @@ val LocalPersistentNavigation = staticCompositionLocalOf { false }
     BoxWithConstraints(Modifier.fillMaxSize()) {
         val wide = persistentCallNavigation(maxWidth.value, scale)
         val persistent = wide && showNavigation
+        val glass = LocalGlassEnabled.current
         val entry = if (wide) {
             Modifier.contentEntry(persistent, from = DpOffset(if (persistent) (-8).dp else 8.dp, 0.dp))
         } else Modifier
@@ -79,11 +80,17 @@ val LocalPersistentNavigation = staticCompositionLocalOf { false }
         CompositionLocalProvider(LocalPersistentNavigation provides persistent) {
             // Keep the content at one composition location when navigation changes.
             ModalNavigationDrawer(drawerState = if (wide) closedDrawer else drawer, gesturesEnabled = !wide, drawerContent = {
-                if (!wide) ModalDrawerSheet(Modifier.widthIn(max = 360.dp), drawerContainerColor = MaterialTheme.colorScheme.surfaceContainer) { navigation(false) }
+                if (!wide) ModalDrawerSheet(Modifier.widthIn(max = 360.dp), drawerContainerColor = if (glass) Color.Transparent else MaterialTheme.colorScheme.surfaceContainer) {
+                    if (glass) GlassPanel(Modifier.fillMaxSize(), GlassMaterial.Thick, RoundedCornerShape(topEnd = 28.dp, bottomEnd = 28.dp)) { navigation(false) }
+                    else navigation(false)
+                }
             }) {
                 Row(Modifier.fillMaxSize().then(entry).testTag("beacon-adaptive-navigation")) {
                     if (persistent) {
-                        Surface(Modifier.width(persistentCallNavigationWidthDp.dp).fillMaxHeight().testTag("beacon-persistent-navigation"), color = MaterialTheme.colorScheme.surfaceContainer) {
+                        if (glass) GlassPanel(Modifier.width(persistentCallNavigationWidthDp.dp).fillMaxHeight().testTag("beacon-persistent-navigation"), GlassMaterial.Thick, RoundedCornerShape(topEnd = 28.dp, bottomEnd = 28.dp)) {
+                            Box(Modifier.windowInsetsPadding(WindowInsets.safeDrawing)) { navigation(true) }
+                        }
+                        else Surface(Modifier.width(persistentCallNavigationWidthDp.dp).fillMaxHeight().testTag("beacon-persistent-navigation"), color = MaterialTheme.colorScheme.surfaceContainer) {
                             Box(Modifier.windowInsetsPadding(WindowInsets.safeDrawing)) { navigation(true) }
                         }
                         VerticalDivider()
@@ -320,7 +327,7 @@ internal data class CallUiActions(
                 colors = IconButtonDefaults.filledIconButtonColors(containerColor = CallControl, contentColor = CallText,
                     disabledContainerColor = CallControlDisabledContainer, disabledContentColor = CallControlDisabledContent),
             ) { Icon(Icons.AutoMirrored.Rounded.VolumeUp, null) }
-            DropdownMenu(routes, { routes = false }) {
+            GlassDropdownMenu(routes, { routes = false }) {
                 call.routes.forEach { route ->
                     DropdownMenuItem(
                         text = { Text(route.name) },

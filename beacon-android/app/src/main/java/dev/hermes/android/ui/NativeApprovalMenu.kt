@@ -129,7 +129,7 @@ internal fun approvalFromProjection(raw: JSONObject, setting: JSONObject?, chat:
             modifier = Modifier.size(48.dp).testTag("composer-approvals").semantics { contentDescription = description }) {
             ApprovalShield(selection)
         }
-        DropdownMenu(open, { open = false }, modifier = Modifier.heightIn(max = 360.dp).testTag("approvals-menu")) {
+        GlassDropdownMenu(open, { open = false }, modifier = Modifier.heightIn(max = 360.dp).testTag("approvals-menu")) {
             DropdownMenuItem({ Text(uiText("Approvals in this chat")) }, {}, enabled = false)
             if (loading || busy) DropdownMenuItem({ Text(uiText(if (busy) "Saving…" else "Checking…")) }, {}, enabled = false)
             if (record == null && !loading) DropdownMenuItem({ Text(uiText("Couldn't load approvals")) }, { vm.loadChatApprovals(passive = false, force = true) })
@@ -174,6 +174,8 @@ internal fun approvalFromProjection(raw: JSONObject, setting: JSONObject?, chat:
     var saving by remember(active, version) { mutableStateOf(false) }
     var loading by remember(active, version) { mutableStateOf(false) }
     var failed by remember(active, version) { mutableStateOf(false) }
+    // The mode this tap chose shows at once; a refusal or a changed setting puts the stored one back.
+    var asked by remember(active, version) { mutableStateOf<String?>(null) }
     var readGeneration by remember(active, version) { mutableIntStateOf(0) }
     val busy = saving || selecting
     val key = "profile:approvals"
@@ -205,6 +207,7 @@ internal fun approvalFromProjection(raw: JSONObject, setting: JSONObject?, chat:
     fun save(mode: String) {
         if (active != null && vm.settingsProfileCurrent(active, version) && !saving) {
             saving = true
+            asked = mode
             ++readGeneration
             scope.launch {
                 val c = active.detached()
@@ -232,12 +235,12 @@ internal fun approvalFromProjection(raw: JSONObject, setting: JSONObject?, chat:
                     if (vm.settingsProfileCurrent(active, version)) { vm.profileSettingsFailure(e); if (vm.settingsProfileCurrent(active, version)) vm.notice(appErrorText(e)) }
                 } finally {
                     c.closeNative()
-                    if (vm.settingsProfileCurrent(active, version)) { saving = false; loading = false }
+                    if (vm.settingsProfileCurrent(active, version)) { saving = false; loading = false; asked = null }
                 }
             }
         }
     }
-    val mode = value?.string("value").orEmpty()
+    val mode = asked ?: value?.string("value").orEmpty()
     SettingsSection(title = uiText("Approvals"), testTag = "profile-approvals") {
         when {
             // Nothing read yet for this profile: Retry replaces the choice; the first read shows a placeholder, never a bare spinner.

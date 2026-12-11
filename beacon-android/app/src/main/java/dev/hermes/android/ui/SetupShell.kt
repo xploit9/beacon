@@ -107,7 +107,9 @@ private val SetupError = Color(0xfff2a49c)
 internal fun setupColorScheme(base: ColorScheme): ColorScheme =
     // A light theme would leave its own light roles in every slot below that the wizard does not set (the secondary, tertiary and error
     // containers, the dim and bright surfaces, the tint). Status chips read their ink against all of them, so none then read on the dark card.
-    (if (base.background.luminance() > .5f) darkColorScheme() else base).copy(
+    // A light base becomes the app's dark glass palette, which is the wizard's own ink in either system theme; Material's stock
+    // dark scheme differs in the containers and the tint, so its status ink no longer matched the dark theme's.
+    (if (base.background.luminance() > .5f) glassColorScheme(DarkGlassTokens) else base).copy(
         background = SetupSea, onBackground = SetupInk,
         surface = SetupSurface, onSurface = SetupInk, surfaceVariant = Color(0xff172b35), onSurfaceVariant = SetupMuted,
         surfaceContainerLowest = Color(0xff0b1d27), surfaceContainerLow = SetupSurface,

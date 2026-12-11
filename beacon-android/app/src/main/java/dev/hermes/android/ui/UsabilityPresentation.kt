@@ -324,8 +324,8 @@ private val terminalOnlyCommand = Regex("(?:\\bcli|\\bterminal)[ -]only\\b|termi
  * Only Hermes' own entries are hidden: a quick command, plugin command or skill is marked `own` when the catalog is read and always stays listed,
  * with its own description, even when it shares one of these names.
  */
-internal val computerOnlyCommands = setOf("prompt", "worktree", "statusbar", "battery", "timestamps", "verbose", "focus", "indicator", "palette", "quit", "wake", "pet", "hatch",
-    "copy", "paste", "image", "browser", "skin", "density", "mouse")
+internal val computerOnlyCommands = setOf("prompt", "worktree", "backup", "statusbar", "battery", "timestamps", "verbose", "focus", "indicator", "palette", "quit", "wake", "pet", "hatch",
+    "copy", "paste", "image", "browser", "skin", "density", "mouse", "mcp")
 /** A command's report shown whole, in a dialog the person closes: [title] is the command as typed ("/context"), [text] Hermes' Markdown. */
 internal data class CommandReport(val title: String, val text: String)
 /** About two lines of a notice: a longer report, or one of several lines, opens whole in the report dialog instead of a notice that closes by itself. */
@@ -335,6 +335,47 @@ internal fun commandReportIsLong(output: String): Boolean = output.trim().let { 
 internal fun commandNoticeText(output: String): String = output.replace(Regex("\\*\\*|__|`"), "").replace(Regex("(?m)^#+\\s+"), "").trim()
 /** A command that ran empties the composer when it still holds that command, as typed or as the list inserts it ("/status "); other words stay. */
 internal fun commandRanClearsDraft(draft: String, command: String): Boolean = draft.isNotBlank() && draft.trim() == command.trim()
+
+/**
+ * What a typed command asks the phone to do, read from Hermes' answer to slash.exec / command.dispatch: `_prompt_builtin` (/learn, /plan,
+ * /init), `_dispatch_skill` and `_dispatch_bundle` return a `send` / `skill` whose `message` is the turn; `_cmd_goal` adds a notice, and a
+ * resume has `display` "/goal resume"; `/undo` returns `prefill`; a quick command's alias returns `alias`; everything else printed it.
+ * A `send` / `skill` `message` is model-facing scaffolding, so a UI shows `display` (or the command as typed), never it
+ * (tui_gateway/methods_tools.py:604, apps/desktop .../use-prompt-actions/slash.ts:201-205,471-496).
+ */
+internal sealed interface SlashDispatch {
+    /** Send [message] as this chat's next turn; its bubble shows [display], and [notice] is Hermes' own line beside it. */
+    data class Send(val message: String, val display: String, val notice: String = "") : SlashDispatch
+    /** Put [text] in the composer instead of sending it. */
+    data class Fill(val text: String, val notice: String = "") : SlashDispatch
+    /** Run [target] once, with the same words. */
+    data class Again(val target: String) : SlashDispatch
+    /** What the command printed. */
+    data class Report(val output: String) : SlashDispatch
+}
+
+internal fun slashDispatch(result: JSONObject, typed: String): SlashDispatch = when (result.string("type")) {
+    "send", "skill" -> result.string("message").trim().takeIf(String::isNotEmpty)?.let { message ->
+        SlashDispatch.Send(message, result.string("display").trim().ifBlank { typed.trim() }, result.string("notice"))
+    } ?: SlashDispatch.Report(result.string("output", result.string("notice", "Done")))
+    "prefill" -> SlashDispatch.Fill(result.string("message"), result.string("notice"))
+    "alias" -> SlashDispatch.Again(result.string("target"))
+    else -> SlashDispatch.Report(result.string("output", result.string("notice", "Done")))
+}
+
+/**
+ * Hermes' built-ins that only build the next turn's text (`_prompt_builtin` for /learn, /plan, /init; `_cmd_queue`; `_cmd_goal`), so a phone
+ * may run one while a reply runs and let its message wait in the box. A skill or bundle is the same by construction: the catalog row carries
+ * `skill` (tui_gateway/command_discovery.py:223-269). Everything else changes the running chat — /undo rewinds before it answers `prefill`,
+ * /retry rewinds, /compress rewrites the context — so it keeps today's wait.
+ */
+internal val messageBuildingCommands = setOf("plan", "learn", "init", "queue", "goal")
+internal fun commandBuildsMessage(name: String, catalog: List<JSONObject>): Boolean {
+    val key = name.removePrefix("/").trim()
+    if (key.isBlank()) return false
+    val row = catalog.firstOrNull { it.string("name").removePrefix("/").trim().equals(key, ignoreCase = true) } ?: return false
+    return row.optBoolean("skill") || !row.optBoolean("own") && key.lowercase() in messageBuildingCommands
+}
 
 /** A typed `/name` that Hermes' catalog lists but the phone leaves out: it is answered on the phone and never sent to the model as a message. */
 internal fun phoneHiddenCommand(draft: String, catalog: List<JSONObject>): Boolean {
@@ -357,17 +398,17 @@ internal fun mobileSlashCommands(commands: List<JSONObject>): List<JSONObject> =
 
 /**
  * Short user text for every built-in command of Hermes' registry that its command catalog offers to a client (the catalog leaves out the
- * gateway-only ones: start, topic, discard, pause, approve, deny, sethome, commands, restart, platform). Only commands the owner wrote
+ * gateway-only ones: start, topic, approve, deny, sethome, commands, restart, platform). Only commands the owner wrote
  * (quick commands, plugin commands, skills) keep Hermes' own words.
  */
 private val slashCommandTexts = mapOf(
     "new" to "New chat", "reset" to "New chat", "clear" to "Start fresh", "history" to "Show history", "save" to "Export chat",
     "retry" to "Try again", "undo" to "Undo last message", "rewind" to "Return to an earlier prompt", "title" to "Rename chat", "branch" to "Branch chat", "fork" to "Branch chat",
     "compress" to "Shorten history", "stop" to "Stop reply", "status" to "Show status", "model" to "Change model", "usage" to "Show usage",
-    "help" to "Show commands", "queue" to "Queue a message", "background" to "Run in background", "bg" to "Run in background", "reasoning" to "Set reasoning level",
+    "help" to "Show commands", "queue" to "Queue a message", "discard" to "Recover a lost turn", "pause" to "Pause new work", "background" to "Run in background", "bg" to "Run in background", "reasoning" to "Set reasoning level",
     "skills" to "Browse skills", "tools" to "Choose tools",
     "prompt" to "Write a prompt in your editor", "handoff" to "Hand off to a messaging app", "worktree" to "Manage git worktrees",
-    "rollback" to "Restore a saved checkpoint", "snapshot" to "Save or restore a snapshot", "export" to "Export a profile", "import" to "Import a profile",
+    "backup" to "Back up a profile", "rollback" to "Restore a saved checkpoint", "snapshot" to "Save or restore a snapshot", "export" to "Export a profile", "import" to "Import a profile",
     "btw" to "Ask a side question", "agents" to "Show active agents", "journey" to "Open the learning timeline", "steer" to "Change the reply now",
     "goal" to "Set a standing goal", "heartbeat" to "Repeat a prompt when idle", "refine" to "Save lessons from this chat", "review" to "Get an independent review",
     "loop" to "Repeat a prompt on a schedule", "plan" to "Write a plan without running it", "moa" to "Ask several models at once", "subgoal" to "Refine the current goal",
@@ -380,8 +421,8 @@ private val slashCommandTexts = mapOf(
     "autoprune" to "Clean up old chats automatically", "toolsets" to "List available tools", "memory" to "Review memory changes", "bundles" to "List skill bundles",
     "pet" to "Show or hide your pet", "hatch" to "Create a new pet", "learn" to "Learn a skill from anything", "init" to "Create project instructions",
     "cron" to "Manage schedules", "suggestions" to "Review suggested automations", "blueprint" to "Set up an automation", "curator" to "Tidy up skills",
-    "kanban" to "Open the task board", "reload" to "Reload environment settings", "reload-mcp" to "Reload MCP servers", "reload-skills" to "Reload skills",
-    "browser" to "Connect your browser", "plugins" to "List installed plugins", "palette" to "Open the command palette", "subscription" to "Manage your plan",
+    "kanban" to "Open the task board", "reload" to "Reload environment settings", "reload-mcp" to "Reload MCP servers", "mcp" to "Manage MCP servers", "reload-skills" to "Reload skills",
+    "browser" to "Connect your browser", "plugins" to "List installed plugins", "palette" to "Open the command palette", "subscription" to "Manage your plan", "billing" to "Show balance and plan",
     "login" to "Sign in to your Nous account", "topup" to "Show balance and billing", "insights" to "Show usage insights", "platforms" to "Show messaging platforms",
     "copy" to "Copy the last reply", "paste" to "Attach a clipboard image", "image" to "Attach an image", "update" to "Update Hermes",
     "version" to "Show the Hermes version", "debug" to "Share a debug report", "quit" to "Exit", "density" to "Switch compact view",

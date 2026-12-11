@@ -74,7 +74,8 @@ class NativeGatewayProtocolTest {
         var legacyPhotoHistory = false
         var historyProfile = "work"
         var historyMessages = JSONArray()
-        val httpRequests = mutableListOf<Request>()
+        // Two chat reads of one open run on their own threads and both land here (as in NativeGatewayBindingTest).
+        val httpRequests = java.util.Collections.synchronizedList(mutableListOf<Request>())
         var activeSessions = JSONArray().put(json("id" to "runtime-a", "session_key" to "stored-a", "status" to "working"))
         var replayEvents = JSONArray().put(json("session_id" to "runtime-a", "seq" to 1, "type" to "message.delta", "payload" to json("text" to "hello")))
         lateinit var listener: WebSocketListener
@@ -160,7 +161,8 @@ class NativeGatewayProtocolTest {
             // steps against the actual call's client, so a detached request exercises its own jar.
             val jar = (chain.call().javaClass.getMethod("getClient").invoke(chain.call()) as OkHttpClient).cookieJar
             val cookieHeader = jar.loadForRequest(chain.request().url).joinToString("; ") { "${it.name}=${it.value}" }.ifBlank { null }
-            requestCookies?.add(path to cookieHeader)
+            // Two chat reads of one open run on their own threads; this fixture is shared, so its list takes them one at a time.
+            requestCookies?.let { list -> synchronized(list) { list.add(path to cookieHeader) } }
             val history = path == "/api/sessions/stored-a/messages"
             val payload = when {
                 path == CANONICAL_TICKET_PATH -> json("detail" to "Not Found")
@@ -1324,12 +1326,12 @@ class NativeGatewayProtocolTest {
         } finally { collector.cancelAndJoin(); c.closeNative() }
     }
 
-    @Test(timeout = 5_000) fun reviewSummaryReachesTheChatAsAWarningLine() = runBlocking<Unit> {
+    @Test(timeout = 5_000) fun reviewSummaryReachesTheChatAsALearningLine() = runBlocking<Unit> {
         val wire = Wire(); val c = client(wire)
         val warnings = mutableListOf<JSONObject>()
         val collector = async {
             c.stream("/api/chat/stream", mapOf("session_id" to "stored-a")) { event ->
-                if (event.type == "warning") warnings.add(event.payload())
+                if (event.type == "review_summary") warnings.add(event.payload())
             }
         }
         try {
@@ -1342,6 +1344,38 @@ class NativeGatewayProtocolTest {
             withTimeout(2_000) { collector.await() }
             assertEquals(1, warnings.size)
             assertEquals("💾 Self-improvement review: Skill 'synthetic-note' patched", warnings.single().string("message"))
+        } finally { collector.cancelAndJoin(); c.closeNative() }
+    }
+
+    @Test(timeout = 5_000) fun fallbackAndSideResultsMapToTheirOwnChatLines() = runBlocking<Unit> {
+        val wire = Wire(); val c = client(wire)
+        val seen = mutableListOf<Pair<String, JSONObject>>()
+        val collector = async {
+            c.stream("/api/chat/stream", mapOf("session_id" to "stored-a")) { event -> seen.add(event.type to event.payload()) }
+        }
+        try {
+            withTimeout(2_000) { while (wire.sent.count { it.string("method") == "session.events.since" } < 2) yield() }
+            val events = listOf(
+                "status.update" to json("kind" to "fallback", "text" to "Switched to fallback model: synthetic"),
+                "btw.complete" to json("text" to "synthetic answer", "question" to "why", "task_id" to "t1"),
+                "background.complete" to json("text" to "synthetic result", "task_id" to "t2"),
+                "plugin.card" to json("text" to "synthetic card", "card_id" to "card-1"),
+                "notification.show" to json("text" to "synthetic notice", "key" to "k1"),
+                "notification.clear" to json("key" to "k1"),
+                "session.control.update" to json("control" to json("goal" to json("title" to "synthetic goal", "status" to "active"), "revision" to "r1")),
+                "todo.updated" to json("todos" to JSONArray().put(json("id" to "1", "content" to "synthetic step", "status" to "pending")), "revision" to 2),
+            )
+            events.forEachIndexed { index, (type, payload) ->
+                wire.listener.onMessage(wire.ws, json("method" to "event", "params" to json("session_id" to "runtime-a", "seq" to index + 3,
+                    "type" to type, "payload" to payload)).toString())
+            }
+            wire.listener.onMessage(wire.ws, json("method" to "message.complete", "params" to json("text" to "complete")).toString())
+            withTimeout(2_000) { collector.await() }
+            assertEquals(listOf("fallback_switch", "btw_complete", "background_complete", "plugin_card", "notification", "notification_clear", "control", "todo"),
+                seen.map { it.first }.filter { it !in setOf("server_turn_started", "metering", "done") })
+            assertEquals("Switched to fallback model: synthetic", seen.first { it.first == "fallback_switch" }.second.string("message"))
+            assertEquals("synthetic answer", seen.first { it.first == "btw_complete" }.second.string("message"))
+            assertEquals("why", seen.first { it.first == "btw_complete" }.second.string("question"))
         } finally { collector.cancelAndJoin(); c.closeNative() }
     }
 

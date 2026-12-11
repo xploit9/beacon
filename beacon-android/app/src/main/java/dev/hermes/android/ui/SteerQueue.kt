@@ -90,7 +90,7 @@ import kotlin.math.sin
 /*
  * queue-design-129: how a message sent while Beacon replies looks and moves.
  *
- * - The composer says what a tap will do: an intent chip (Steer in gold, Queue in Lantern's slate blue) that one tap flips, and a send
+ * - The composer says what a tap will do: an intent chip (Steer in the accent, Queue in the info color) that one tap flips, and a send
  *   button whose glyph and tone follow it.
  * - Waiting messages are ghosts of the owner's own bubbles: the same shape and side, translucent gold, numbered in send order, in a tray
  *   docked on the composer: the next messages waiting to go.
@@ -274,7 +274,7 @@ internal val LocalHandOff = staticCompositionLocalOf<HandOffState?> { null }
 /** The tray the box and its ghosts sit on: one step under the composer, so the composer reads on top. */
 @Composable private fun trayColor() = MaterialTheme.colorScheme.surfaceContainer
 
-/** A waiting message is a ghost of the owner's own bubble: its gold, translucent. Not sent warms toward the error tone; held or offline go quiet. */
+/** A waiting message uses a tint of the chat accent. Not sent warms toward the error tone; held or offline go quiet. */
 @Composable private fun ghostColor(look: QueueRowLook): Color {
     val scheme = MaterialTheme.colorScheme
     val dark = scheme.background.luminance() < .5f
@@ -318,7 +318,6 @@ internal val LocalHandOff = staticCompositionLocalOf<HandOffState?> { null }
     val rowFill = ghostColor(QueueRowLook.Waiting)
     val density = LocalDensity.current
     val lift = with(density) { flight.motion.liftDp.dp.toPx() }
-    val ownInk = remember(scheme) { ownBubbleScheme(scheme).onSurface }
     Box(Modifier
         .layout { measurable, _ ->
             val t = progress.value
@@ -332,7 +331,7 @@ internal val LocalHandOff = staticCompositionLocalOf<HandOffState?> { null }
             shape = if (flight.fromRow) bubbleShape(own = true, joinedTop = false, tail = true) else fieldToBubble(progress.value)
             clip = true
         }
-        .drawWithContent { drawRect(lerp(rowFill, scheme.primary, progress.value)); drawContent() }
+        .drawWithContent { drawRect(lerp(rowFill, scheme.primaryContainer, progress.value)); drawContent() }
         // The ghost is a picture of the message in motion: TalkBack and finders read the bubble it becomes, not it.
         .testTag("hand-off-ghost:${flight.id}").clearAndSetSemantics { }) {
         // The tray's words fade out as the bubble's fade in, each at its own width, so nothing reflows mid-flight.
@@ -342,7 +341,7 @@ internal val LocalHandOff = staticCompositionLocalOf<HandOffState?> { null }
         flight.target?.let { to ->
             Text(flight.text, Modifier.align(Alignment.TopEnd).wrapContentSize(Alignment.TopEnd, unbounded = true).width(with(density) { to.width.toDp() })
                 .graphicsLayer { alpha = ((progress.value - .3f) / .5f).coerceIn(0f, 1f) }.padding(start = 12.dp, end = 12.dp, top = 7.dp, bottom = 5.dp),
-                style = MaterialTheme.typography.bodyLarge.contentDirection(), color = ownInk)
+                style = MaterialTheme.typography.bodyLarge.contentDirection(), color = scheme.onPrimaryContainer)
         }
     }
 }
@@ -421,8 +420,8 @@ private fun fieldToBubble(t: Float): RoundedCornerShape {
 
 // ---------------------------------------------------------------- the composer's intent
 
-/** The tone of an intent: Steer (and a command) in Beacon's gold, Queue in Lantern's slate blue. */
-@Composable internal fun busyIntentTone(intent: BusyIntent): Color = if (intent == BusyIntent.Queue) LanternTones[1] else MaterialTheme.colorScheme.primary
+@Composable internal fun busyIntentTone(intent: BusyIntent?): Color =
+    if (intent == BusyIntent.Queue) MaterialTheme.colorScheme.tertiary else MaterialTheme.colorScheme.primary
 
 /** A glyph or word changing in place (Steer, Queue, Send, Stop): it crossfades with a little scale and blur, never a hard swap (owner's reference). */
 internal fun glyphSwap(motion: Boolean): ContentTransform =

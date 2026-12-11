@@ -349,8 +349,9 @@ class QueueDepartureUiTest {
         // No chat watcher here: its passive drain would send the waiting message before its Send is tapped (the red run's setup timed out on that).
         val words = "Book the window seat"
         val waiting = QueuedMessage(words, createdAt = System.currentTimeMillis() - 30_000)
+        // Send drains the saved box (outbox 736146da; checkpointNow keeps the saved queue), so the row is saved first, as the aRetry case does.
+        runBlocking { app.cache.write(fixture.scope.session("chat-a"), "draft", Draft(queued = listOf(waiting)).encode(), true) }
         compose.runOnIdle { flow<ChatState>(vm, "_chat").value = vm.chat.value.copy(queued = listOf(waiting)) }
-        runBlocking { vm.checkpointNow() }
         compose.waitUntil(15_000) { compose.onAllNodesWithTag("queue-send:${waiting.id}").fetchSemanticsNodes().isNotEmpty() }
         watchDeparture(vm, waiting.id, words, "send") { compose.onNodeWithTag("queue-send:${waiting.id}").performClick() }
         assertEquals("sent once", listOf(words), submits(fixture))
@@ -364,8 +365,9 @@ class QueueDepartureUiTest {
     @Test fun aSendWhoseRowHermesSavesAMomentLaterIsNeverDrawnTwice() = withFixture(canonical = false) { vm, fixture ->
         val words = "Book the aisle seat"
         val waiting = QueuedMessage(words, createdAt = System.currentTimeMillis() - 30_000)
+        // As above: the Send drains the saved row.
+        runBlocking { app.cache.write(fixture.scope.session("chat-a"), "draft", Draft(queued = listOf(waiting)).encode(), true) }
         compose.runOnIdle { flow<ChatState>(vm, "_chat").value = vm.chat.value.copy(queued = listOf(waiting)) }
-        runBlocking { vm.checkpointNow() }
         compose.waitUntil(15_000) { compose.onAllNodesWithTag("queue-send:${waiting.id}").fetchSemanticsNodes().isNotEmpty() }
         fixture.holdPromptAcknowledgement = true
         watchDeparture(vm, waiting.id, words, "send-later", onFrame = { if (it == 10) fixture.releasePromptAcknowledgement() }) {

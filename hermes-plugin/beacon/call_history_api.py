@@ -67,7 +67,7 @@ def _page(mobile, owner, provider, profile, limit, before, principal, verify):
             "c.id,c.conversation,c.created,c.ended,c.closed,c.status,c.voice_config,c.receipt,c.principal,"
             "COALESCE(NULLIF(c.callback_context,'{}'),(SELECT json_object('id',n.id,'reason',n.reason) "
             "FROM notices n WHERE n.call_id=c.id AND n.owner=c.owner AND n.profile=c.profile "
-            "AND n.state='answered' ORDER BY n.created DESC LIMIT 1),'{}') AS callback_context,"
+            "AND n.state='answered' ORDER BY n.created DESC,n.rowid DESC LIMIT 1),'{}') AS callback_context,"
             "(SELECT CASE WHEN l.feedback_verdict IS NULL THEN NULLIF(l.email_notice_id,'') END "
             "FROM call_log l WHERE l.call_id=c.id AND l.owner=c.owner AND l.profile=c.profile LIMIT 1) AS email_notice_id,"
             "EXISTS(SELECT 1 FROM timeline t WHERE t.call_id=c.id "

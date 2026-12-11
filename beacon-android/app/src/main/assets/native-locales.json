@@ -2690,7 +2690,16 @@
     "check the script settings.": "Check the script settings.",
     "no reply came back.": "No reply came back.",
     "its tools were blocked.": "Its tools were blocked.",
-    "added {0}": "Added {0}"
+    "back up a profile": "Back up a profile",
+    "recover a lost turn": "Recover a lost turn",
+    "pause new work": "Pause new work",
+    "show balance and plan": "Show balance and plan",
+    "added {0}": "Added {0}",
+    "phone log": "Phone log",
+    "send app logs to hermes": "Send app logs to Hermes",
+    "send now": "Send now",
+    "couldn't send": "Couldn't send",
+    "this command shortcut doesn't work.": "This command shortcut doesn't work."
   },
   "it": {
     "this model may cost more.": "Questo modello può costare di più.",
@@ -7253,7 +7262,18 @@
     "check the script settings.": "Controlla le impostazioni dello script.",
     "no reply came back.": "Non è arrivata alcuna risposta.",
     "its tools were blocked.": "Gli strumenti sono stati bloccati.",
-    "added {0}": "Aggiunto {0}"
+    "back up a profile": "Salva una copia del profilo",
+    "recover a lost turn": "Recupera un turno perso",
+    "pause new work": "Metti in pausa il nuovo lavoro",
+    "show balance and plan": "Mostra saldo e piano",
+    "added {0}": "Aggiunto {0}",
+    "allowing...": "Consentendo…",
+    "denying...": "Negando…",
+    "phone log": "Registro del telefono",
+    "send app logs to hermes": "Invia i log dell'app a Hermes",
+    "send now": "Invia ora",
+    "manage mcp servers": "Gestisci i server MCP",
+    "this command shortcut doesn't work.": "Questa scorciatoia del comando non funziona."
   },
   "ja": {
     "this model may cost more.": "このモデルは料金が高くなる場合があります。",
@@ -8971,7 +8991,7 @@
     "scheduled posts": "予約投稿",
     "sending...": "送信中…",
     "sending": "送信中",
-    "sent": "送信済み",
+    "sent": "送信しました",
     "not confirmed": "未確認",
     "start thread": "スレッドを開始",
     "text and voice, together": "テキストと音声をひとつに",
@@ -11819,7 +11839,18 @@
     "check the script settings.": "スクリプトの設定を確認してください。",
     "no reply came back.": "応答がありませんでした。",
     "its tools were blocked.": "ツールの使用がブロックされました。",
-    "added {0}": "{0} に追加"
+    "back up a profile": "プロフィールをバックアップ",
+    "recover a lost turn": "失われたターンを復元",
+    "pause new work": "新しい作業を一時停止",
+    "show balance and plan": "残高とプランを表示",
+    "added {0}": "{0} に追加",
+    "allowing...": "許可しています…",
+    "denying...": "拒否しています…",
+    "phone log": "スマホのログ",
+    "send app logs to hermes": "アプリのログをHermesに送る",
+    "send now": "今すぐ送信",
+    "manage mcp servers": "MCPサーバーを管理",
+    "this command shortcut doesn't work.": "このコマンドのショートカットは使えません。"
   },
   "ru": {
     "this model may cost more.": "Эта модель может стоить дороже.",
@@ -16385,7 +16416,18 @@
     "check the script settings.": "Проверьте настройки скрипта.",
     "no reply came back.": "Ответ не получен.",
     "its tools were blocked.": "Использование инструментов заблокировано.",
-    "added {0}": "Добавлено {0}"
+    "back up a profile": "Резервная копия профиля",
+    "recover a lost turn": "Восстановить потерянный ход",
+    "pause new work": "Приостановить новую работу",
+    "show balance and plan": "Показать баланс и план",
+    "added {0}": "Добавлено {0}",
+    "allowing...": "Разрешаю…",
+    "denying...": "Запрещаю…",
+    "phone log": "Журнал телефона",
+    "send app logs to hermes": "Отправлять журналы приложения в Hermes",
+    "send now": "Отправить сейчас",
+    "manage mcp servers": "Управление серверами MCP",
+    "this command shortcut doesn't work.": "Этот ярлык команды не работает."
   },
   "es": {
     "this model may cost more.": "Este modelo puede costar más.",
@@ -20915,7 +20957,18 @@
     "check the script settings.": "Revisa la configuración del script.",
     "no reply came back.": "No se recibió ninguna respuesta.",
     "its tools were blocked.": "Se bloquearon sus herramientas.",
-    "added {0}": "Añadido {0}"
+    "back up a profile": "Guardar una copia del perfil",
+    "recover a lost turn": "Recuperar un turno perdido",
+    "pause new work": "Pausar el trabajo nuevo",
+    "show balance and plan": "Mostrar saldo y plan",
+    "added {0}": "Añadido {0}",
+    "allowing...": "Permitiendo…",
+    "denying...": "Denegando…",
+    "phone log": "Registro del teléfono",
+    "send app logs to hermes": "Enviar los registros de la app a Hermes",
+    "send now": "Enviar ahora",
+    "manage mcp servers": "Gestionar servidores MCP",
+    "this command shortcut doesn't work.": "Este atajo de comando no funciona."
   },
   "de": {
     "this model may cost more.": "Dieses Modell kann mehr kosten.",
@@ -25435,7 +25488,18 @@
     "check the script settings.": "Prüfe die Einstellungen des Skripts.",
     "no reply came back.": "Es kam keine Antwort zurück.",
     "its tools were blocked.": "Die Werkzeuge wurden blockiert.",
-    "added {0}": "Hinzugefügt am {0}"
+    "back up a profile": "Profil sichern",
+    "recover a lost turn": "Verlorenen Zug wiederherstellen",
+    "pause new work": "Neue Arbeit pausieren",
+    "show balance and plan": "Guthaben und Plan anzeigen",
+    "added {0}": "Hinzugefügt am {0}",
+    "allowing...": "Zulassen…",
+    "denying...": "Ablehnen…",
+    "phone log": "Telefon-Protokoll",
+    "send app logs to hermes": "App-Protokolle an Hermes senden",
+    "send now": "Jetzt senden",
+    "manage mcp servers": "MCP-Server verwalten",
+    "this command shortcut doesn't work.": "Diese Befehlsverknüpfung funktioniert nicht."
   },
   "zh": {
     "this model may cost more.": "此模型可能会产生更高的费用。",
@@ -29955,7 +30019,18 @@
     "check the script settings.": "请检查脚本设置。",
     "no reply came back.": "未收到回复。",
     "its tools were blocked.": "工具调用被拦截。",
-    "added {0}": "添加于 {0}"
+    "back up a profile": "备份个人资料",
+    "recover a lost turn": "恢复丢失的回合",
+    "pause new work": "暂停新工作",
+    "show balance and plan": "查看余额和套餐",
+    "added {0}": "添加于 {0}",
+    "allowing...": "正在允许…",
+    "denying...": "正在拒绝…",
+    "phone log": "手机日志",
+    "send app logs to hermes": "将应用日志发送到 Hermes",
+    "send now": "立即发送",
+    "manage mcp servers": "管理 MCP 服务器",
+    "this command shortcut doesn't work.": "此命令快捷方式无法使用。"
   },
   "zh-Hant": {
     "this model may cost more.": "此模型可能會產生較高的費用。",
@@ -34521,7 +34596,18 @@
     "check the script settings.": "請檢查指令碼設定。",
     "no reply came back.": "未收到回覆。",
     "its tools were blocked.": "工具呼叫遭到封鎖。",
-    "added {0}": "新增於 {0}"
+    "back up a profile": "備份個人資料",
+    "recover a lost turn": "恢復遺失的回合",
+    "pause new work": "暫停新工作",
+    "show balance and plan": "查看餘額和方案",
+    "added {0}": "新增於 {0}",
+    "allowing...": "正在允許…",
+    "denying...": "正在拒絕…",
+    "phone log": "手機日誌",
+    "send app logs to hermes": "將應用程式日誌傳送到 Hermes",
+    "send now": "立即傳送",
+    "manage mcp servers": "管理 MCP 伺服器",
+    "this command shortcut doesn't work.": "此命令捷徑無法使用。"
   },
   "pt": {
     "this model may cost more.": "Este modelo pode custar mais.",
@@ -38946,7 +39032,18 @@
     "check the script settings.": "Confira as configurações do script.",
     "no reply came back.": "Nenhuma resposta foi recebida.",
     "its tools were blocked.": "As ferramentas foram bloqueadas.",
-    "added {0}": "Adicionado em {0}"
+    "back up a profile": "Salvar uma cópia do perfil",
+    "recover a lost turn": "Recuperar um turno perdido",
+    "pause new work": "Pausar o trabalho novo",
+    "show balance and plan": "Mostrar saldo e plano",
+    "added {0}": "Adicionado em {0}",
+    "allowing...": "Permitindo…",
+    "denying...": "Negando…",
+    "phone log": "Logs do telefone",
+    "send app logs to hermes": "Enviar logs do app para o Hermes",
+    "send now": "Enviar agora",
+    "manage mcp servers": "Gerenciar servidores MCP",
+    "this command shortcut doesn't work.": "Este atalho de comando não funciona."
   },
   "ko": {
     "this model may cost more.": "이 모델은 비용이 더 들 수 있습니다.",
@@ -43512,7 +43609,18 @@
     "check the script settings.": "스크립트 설정을 확인하세요.",
     "no reply came back.": "응답을 받지 못했습니다.",
     "its tools were blocked.": "도구 사용이 차단되었습니다.",
-    "added {0}": "{0}에 추가됨"
+    "back up a profile": "프로필 백업",
+    "recover a lost turn": "손실된 턴 복구",
+    "pause new work": "새 작업 일시 중지",
+    "show balance and plan": "잔액과 요금제 보기",
+    "added {0}": "{0}에 추가됨",
+    "allowing...": "허용 중…",
+    "denying...": "거부 중…",
+    "phone log": "휴대폰 로그",
+    "send app logs to hermes": "앱 로그를 Hermes로 보내기",
+    "send now": "지금 보내기",
+    "manage mcp servers": "MCP 서버 관리",
+    "this command shortcut doesn't work.": "이 명령 바로 가기가 작동하지 않습니다."
   },
   "fr": {
     "this model may cost more.": "Ce modèle peut coûter plus cher.",
@@ -48078,7 +48186,18 @@
     "check the script settings.": "Vérifiez les paramètres du script.",
     "no reply came back.": "Aucune réponse n'a été reçue.",
     "its tools were blocked.": "Ses outils ont été bloqués.",
-    "added {0}": "Ajouté le {0}"
+    "back up a profile": "Sauvegarder le profil",
+    "recover a lost turn": "Récupérer un tour perdu",
+    "pause new work": "Mettre le travail en pause",
+    "show balance and plan": "Afficher solde et forfait",
+    "added {0}": "Ajouté le {0}",
+    "allowing...": "Autorisation…",
+    "denying...": "Refus…",
+    "phone log": "Journal du téléphone",
+    "send app logs to hermes": "Envoyer les journaux de l'app à Hermes",
+    "send now": "Envoyer maintenant",
+    "manage mcp servers": "Gérer les serveurs MCP",
+    "this command shortcut doesn't work.": "Ce raccourci de commande ne fonctionne pas."
   },
   "cs": {
     "this model may cost more.": "Tento model může stát více.",
@@ -52644,7 +52763,18 @@
     "check the script settings.": "Zkontrolujte nastavení skriptu.",
     "no reply came back.": "Nepřišla žádná odpověď.",
     "its tools were blocked.": "Použití nástrojů bylo zablokováno.",
-    "added {0}": "Přidáno {0}"
+    "back up a profile": "Zálohovat profil",
+    "recover a lost turn": "Obnovit ztracený tah",
+    "pause new work": "Pozastavit novou práci",
+    "show balance and plan": "Zobrazit zůstatek a plán",
+    "added {0}": "Přidáno {0}",
+    "allowing...": "Povolování…",
+    "denying...": "Odmítání…",
+    "phone log": "Záznam telefonu",
+    "send app logs to hermes": "Odesílat záznamy aplikace do Hermes",
+    "send now": "Odeslat nyní",
+    "manage mcp servers": "Spravovat servery MCP",
+    "this command shortcut doesn't work.": "Tato zkratka příkazu nefunguje."
   },
   "tr": {
     "this model may cost more.": "Bu model daha pahalı olabilir.",
@@ -57210,7 +57340,18 @@
     "check the script settings.": "Betik ayarlarını kontrol edin.",
     "no reply came back.": "Yanıt gelmedi.",
     "its tools were blocked.": "Araçları engellendi.",
-    "added {0}": "Eklendi: {0}"
+    "back up a profile": "Profili yedekle",
+    "recover a lost turn": "Kayıp turu kurtar",
+    "pause new work": "Yeni işi duraklat",
+    "show balance and plan": "Bakiye ve planı göster",
+    "added {0}": "Eklendi: {0}",
+    "allowing...": "İzin veriliyor…",
+    "denying...": "Reddediliyor…",
+    "phone log": "Telefon günlüğü",
+    "send app logs to hermes": "Uygulama günlüklerini Hermes'e gönder",
+    "send now": "Şimdi gönder",
+    "manage mcp servers": "MCP sunucularını yönet",
+    "this command shortcut doesn't work.": "Bu komut kısayolu çalışmıyor."
   },
   "pl": {
     "this model may cost more.": "Ten model może kosztować więcej.",
@@ -61776,7 +61917,18 @@
     "check the script settings.": "Sprawdź ustawienia skryptu.",
     "no reply came back.": "Nie otrzymano odpowiedzi.",
     "its tools were blocked.": "Narzędzia zostały zablokowane.",
-    "added {0}": "Dodano {0}"
+    "back up a profile": "Utwórz kopię profilu",
+    "recover a lost turn": "Odzyskaj utraconą turę",
+    "pause new work": "Wstrzymaj nową pracę",
+    "show balance and plan": "Pokaż saldo i plan",
+    "added {0}": "Dodano {0}",
+    "allowing...": "Zezwalanie…",
+    "denying...": "Odmawianie…",
+    "phone log": "Dziennik telefonu",
+    "send app logs to hermes": "Wysyłaj dzienniki aplikacji do Hermes",
+    "send now": "Wyślij teraz",
+    "manage mcp servers": "Zarządzaj serwerami MCP",
+    "this command shortcut doesn't work.": "Ten skrót polecenia nie działa."
   },
   "vi": {
     "this model may cost more.": "Mô hình này có thể tốn nhiều chi phí hơn.",
@@ -66342,7 +66494,18 @@
     "check the script settings.": "Hãy kiểm tra cài đặt tập lệnh.",
     "no reply came back.": "Không nhận được phản hồi.",
     "its tools were blocked.": "Các công cụ của tác vụ đã bị chặn.",
-    "added {0}": "Đã thêm {0}"
+    "back up a profile": "Sao lưu hồ sơ",
+    "recover a lost turn": "Khôi phục lượt bị mất",
+    "pause new work": "Tạm dừng việc mới",
+    "show balance and plan": "Xem số dư và gói",
+    "added {0}": "Đã thêm {0}",
+    "allowing...": "Đang cho phép…",
+    "denying...": "Đang từ chối…",
+    "phone log": "Nhật ký điện thoại",
+    "send app logs to hermes": "Gửi nhật ký ứng dụng đến Hermes",
+    "send now": "Gửi ngay",
+    "manage mcp servers": "Quản lý máy chủ MCP",
+    "this command shortcut doesn't work.": "Lối tắt lệnh này không hoạt động."
   },
   "ar": {
     "this model may cost more.": "قد يكلّف هذا النموذج أكثر.",
@@ -69533,6 +69696,17 @@
     "check the script settings.": "تحقّق من إعدادات البرنامج النصي.",
     "no reply came back.": "لم يصل أي رد.",
     "its tools were blocked.": "مُنع استخدام أدوات المهمة.",
-    "added {0}": "أُضيف {0}"
+    "back up a profile": "احفظ نسخة من ملفك الشخصي",
+    "recover a lost turn": "استرجع الدور المفقود",
+    "pause new work": "إيقاف العمل الجديد مؤقتًا",
+    "show balance and plan": "عرض الرصيد والخطة",
+    "added {0}": "أُضيف {0}",
+    "allowing...": "جارٍ السماح…",
+    "denying...": "جارٍ الرفض…",
+    "phone log": "سجل الهاتف",
+    "send app logs to hermes": "إرسال سجلات التطبيق إلى Hermes",
+    "send now": "إرسال الآن",
+    "manage mcp servers": "إدارة خوادم MCP",
+    "this command shortcut doesn't work.": "اختصار هذا الأمر لا يعمل."
   }
 }

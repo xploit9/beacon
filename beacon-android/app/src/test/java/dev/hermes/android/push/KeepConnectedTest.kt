@@ -60,8 +60,8 @@ class KeepConnectedTest {
         val connected = KeepConnectedService.STATUS_CONNECTED
         val reconnecting = KeepConnectedService.STATUS_RECONNECTING
         assertEquals(reconnecting, freshKeepConnectedStatus(connected, 0, 200_000))
-        assertEquals(connected, freshKeepConnectedStatus(connected, 100_000, 190_000))
-        assertEquals(reconnecting, freshKeepConnectedStatus(connected, 100_000, 190_001))
+        assertEquals(connected, freshKeepConnectedStatus(connected, 100_000, 100_000 + KEEP_CONNECTED_RESPONSE_FRESH_MILLIS))
+        assertEquals(reconnecting, freshKeepConnectedStatus(connected, 100_000, 100_001 + KEEP_CONNECTED_RESPONSE_FRESH_MILLIS))
         assertEquals(reconnecting, freshKeepConnectedStatus(connected, 200_000, 100_000))
         for (state in listOf(KeepConnectedService.STATUS_OFF, KeepConnectedService.STATUS_STARTING, KeepConnectedService.STATUS_SIGNED_OUT)) {
             assertEquals(state, freshKeepConnectedStatus(state, 0, 200_000))
@@ -561,27 +561,28 @@ class KeepConnectedTest {
         }
     }
 
-    @Test fun readTimeoutIsReportedAndTheDefaultClientAllowsTheTwentyFiveSecondLongPoll() = runTest {
+    @Test fun theLongPollRaisesItsOwnReadTimeoutAboveItsHoldAndTheSharedClientStaysShort() = runTest {
         val server = MockWebServer().apply { start() }
         val defaultClient = client(server)
         try {
             assertEquals(60_000, defaultClient.http.readTimeoutMillis)
             assertEquals(0, defaultClient.http.callTimeoutMillis)
-            assertTrue(defaultClient.http.readTimeoutMillis > KEEP_CONNECTED_LONG_POLL_SECONDS * 1_000)
+            assertTrue("only the held poll gets the longer read", KEEP_CONNECTED_READ_TIMEOUT_MILLIS > KEEP_CONNECTED_LONG_POLL_SECONDS * 1_000)
+            assertTrue("the shared client is not stretched for every call", defaultClient.http.readTimeoutMillis < KEEP_CONNECTED_LONG_POLL_SECONDS * 1_000)
         } finally {
             defaultClient.closeNative()
         }
 
         server.enqueue(MockResponse().setSocketPolicy(SocketPolicy.NO_RESPONSE))
-        val shortTimeoutClient = client(server, readTimeoutMillis = 150)
+        val shortTimeoutClient = client(server)
         try {
             val error = runCatching {
                 shortTimeoutClient.nativeGetForProfile(
                     "/api/plugins/beacon/mobile/notifications/events", "default", listOf("default"),
-                    query = mapOf("after" to "0", "wait" to KEEP_CONNECTED_LONG_POLL_SECONDS.toString()),
+                    query = mapOf("after" to "0", "wait" to "0"), readTimeoutMillis = 150,
                 )
             }.exceptionOrNull()
-            assertTrue("expected read timeout, got $error", error is SocketTimeoutException)
+            assertTrue("expected the per-call read timeout, got $error", error is SocketTimeoutException)
             assertEquals("Lost the connection to Hermes", keepConnectedFailureReason("default", error!!))
         } finally {
             shortTimeoutClient.closeNative()

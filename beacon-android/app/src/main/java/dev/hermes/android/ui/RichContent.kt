@@ -380,11 +380,32 @@ internal fun imagePanOffset(scale: Float, offset: androidx.compose.ui.geometry.O
         }
     }
 }
+/** Whether a file sent in a message has a preview here: a picture, a PDF, audio or video Hermes can hand back. A .docx, a .zip or a file this phone cannot name on Hermes is only its chip. */
+internal fun sentFileHasPreview(attachment: JSONObject, reference: NativeReference): Boolean = when (reference) {
+    is NativeReference.HistoryImage, is NativeReference.DataImage, is NativeReference.ExternalMedia -> true
+    is NativeReference.LocalMedia -> receivedFileMime(attachment.string("name").ifBlank { reference.path.substringAfterLast('/').substringAfterLast('\\') }, attachment.string("mime"))
+        .let { it.startsWith("image/") || it.startsWith("video/") || it.startsWith("audio/") || it == "application/pdf" }
+    else -> false
+}
+
 @Composable fun SecureAttachment(vm: BeaconViewModel, attachment: JSONObject, origin: Scope? = vm.authenticatedScope(), snapshots: Map<String, String> = emptyMap()) {
     var open by remember(attachment, origin?.key) { mutableStateOf(false) }
     val name = attachment.string("name", attachment.string("filename", uiText("Attachment")))
-    OutlinedButton(onClick = { open = !open }) { Icon(Icons.Rounded.AttachFile, null); Text(name, Modifier.padding(start = 8.dp)) }
-    if (open) { if (origin != null) NativeReferencePreview(vm, resolveAttachmentReference(attachment, origin, snapshots), name, origin, knownAspect(attachment.optInt("width"), attachment.optInt("height"))) else Text(uiText("This file isn't available."), color = MaterialTheme.colorScheme.error) }
+    val size = attachment.optLong("size", -1L).takeIf { it >= 0 }?.let(::formatFileSize)
+    val reference = remember(attachment, origin?.key, snapshots) { origin?.let { resolveAttachmentReference(attachment, it, snapshots) } }
+    val label: @Composable RowScope.() -> Unit = {
+        Icon(Icons.Rounded.AttachFile, null)
+        Text(name, Modifier.padding(start = 8.dp).weight(1f, fill = false), maxLines = 1, overflow = TextOverflow.Ellipsis)
+        size?.let { Text(it, Modifier.padding(start = 8.dp), color = MaterialTheme.colorScheme.onSurfaceVariant, maxLines = 1) }
+    }
+    // A preview opens under its own chip, never over it (attach-chips); a file with no preview here is a plain chip, so a tap never ends in an error.
+    Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+        if (reference != null && sentFileHasPreview(attachment, reference)) OutlinedButton(onClick = { open = !open }, content = label)
+        else Surface(shape = ButtonDefaults.outlinedShape, color = Color.Transparent, border = ButtonDefaults.outlinedButtonBorder(), modifier = Modifier.semantics(mergeDescendants = true) {}) {
+            Row(Modifier.heightIn(min = ButtonDefaults.MinHeight).padding(ButtonDefaults.ContentPadding), verticalAlignment = androidx.compose.ui.Alignment.CenterVertically, content = label)
+        }
+        if (open && origin != null && reference != null) NativeReferencePreview(vm, reference, name, origin, knownAspect(attachment.optInt("width"), attachment.optInt("height")))
+    }
 }
 @Composable fun MediaPreview(vm: BeaconViewModel, path: String, name: String = path, endpoint: String = "/api/file/raw", origin: Scope? = vm.authenticatedScope()) {
     if (origin != null) NativeReferencePreview(vm, NativeReference.LocalMedia(path, origin.session, null, endpoint), name, origin)

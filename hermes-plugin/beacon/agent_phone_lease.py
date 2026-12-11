@@ -17,9 +17,11 @@ device, never a ticket or a token.
 """
 import contextlib
 import hashlib
+import importlib.util
 import json
 import os
 import secrets
+import sys
 import threading
 import time
 from dataclasses import asdict, dataclass, field
@@ -31,6 +33,17 @@ IDLE_SECONDS = 15 * 60  # §4.3: or 15 min without input
 INPUT_NOTE_SECONDS = 10.0  # a viewer's input is written at most this often
 LOCK_SECONDS = 10.0
 OWNER_HOLDS = 'The owner is setting up your phone. Actions and captures wait until they hand it back.'
+
+
+def _atomic():
+    """The save helper beside this file (``atomic_write.py``), loaded by path the way the plugin loads its siblings."""
+    key = 'beacon_atomic_write'
+    if key not in sys.modules:
+        spec = importlib.util.spec_from_file_location(key, Path(__file__).resolve().parent / 'atomic_write.py')
+        module = importlib.util.module_from_spec(spec)
+        sys.modules[key] = module
+        spec.loader.exec_module(module)
+    return sys.modules[key]
 
 
 class OwnerHasPhone(RuntimeError):
@@ -132,7 +145,7 @@ class PhoneLease:
     # -- disk --
     def _read(self):
         try:
-            raw = self.path.read_text(encoding='utf-8-sig')
+            raw = _atomic().read_text(self.path, encoding='utf-8-sig')
         except FileNotFoundError:
             return Lease(since=self.clock())
         except OSError:
@@ -149,21 +162,7 @@ class PhoneLease:
             return _corrupt('lease file corrupt')
 
     def _write(self, lease):
-        self.path.parent.mkdir(parents=True, exist_ok=True)
-        tmp = self.path.with_name(self.path.name + '.tmp')
-        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | getattr(os, 'O_BINARY', 0), 0o600)
-        try:
-            os.write(fd, json.dumps(lease.as_dict()).encode('utf-8'))
-        finally:
-            os.close(fd)
-        for attempt in range(50):  # Windows: a reader outside the lock holding the file open refuses the replace for a moment
-            try:
-                os.replace(tmp, self.path)
-                return
-            except PermissionError:
-                if attempt == 49:
-                    raise
-                time.sleep(0.01)
+        _atomic().write(self.path, json.dumps(lease.as_dict()), mode=0o600)
 
     def _expired(self, lease, now):
         if lease.holder != HUMAN or lease.viewer_id == 'unreadable-lease':

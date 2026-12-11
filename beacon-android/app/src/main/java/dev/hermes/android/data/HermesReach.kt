@@ -30,6 +30,8 @@ object HermesReach {
     private val lock = Any()
     private class Answer(val at: Long)
     private val lastAnswer = mutableMapOf<String, Answer>()
+    /** Monotonic nanoseconds when each origin was last marked unreachable. */
+    private val markedAt = mutableMapOf<String, Long>()
     private val probing = mutableSetOf<String>()
     private val openStalls = mutableSetOf<String>()
     private val probes = CoroutineScope(SupervisorJob() + Dispatchers.IO)
@@ -45,9 +47,18 @@ object HermesReach {
 
     fun answered(origin: String) { answered(origin, null) }
 
-    internal fun answered(origin: String, stalls: StallPermit?) = synchronized(lock) {
+    internal fun answered(origin: String, stalls: StallPermit?) = answered(origin, stalls, issuedAt = null)
+
+    /**
+     * [issuedAt] is the monotonic nanosecond stamp from when the request that answered was sent. One sent before the origin was marked says nothing about now, so it does not
+     * clear the line: under load such an answer cleared the mark within a frame and a person never saw that Hermes was out of reach
+     * (ne-fix-b, 9 Dec 2026). The line goes as soon as a request sent after the mark answers, or on Retry.
+     */
+    internal fun answered(origin: String, stalls: StallPermit?, issuedAt: Long?) = synchronized(lock) {
+        if (issuedAt != null && markedAt[origin]?.let { issuedAt - it <= 0 } == true) return@synchronized
         lastAnswer[origin] = Answer(nowMs())
         if (origin in openStalls && record(stalls, false)) openStalls -= origin
+        markedAt -= origin
         if (origin in unreachable.value) unreachable.value -= origin
     }
 
@@ -97,6 +108,7 @@ object HermesReach {
 
     private fun mark(origin: String, stalls: StallPermit?) {
         if (origin.isBlank()) return
+        markedAt[origin] = System.nanoTime()
         if (record(stalls, true)) openStalls += origin
         if (origin !in unreachable.value) unreachable.value += origin
     }

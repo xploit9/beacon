@@ -211,9 +211,16 @@ internal fun kanbanHintShown(dismissed: Boolean, cards: List<NativeBoardCard>): 
     var boards by remember(origin?.key) { mutableStateOf(cachedChoices?.first.orEmpty()) }
     var board by rememberSaveable(origin?.key) { mutableStateOf(cachedChoices?.let { (list, current) -> current.takeIf { slug -> list.any { it.slug == slug } } ?: list.firstOrNull()?.slug }.orEmpty()) }
     val handOff = remember(vm, origin, board) { origin?.takeIf { board.isNotBlank() }?.let { vm.kanbanHandOff(it, board) } }
-    var serverCards by remember(origin?.key, board) { mutableStateOf(vm.data.value[kanbanBoardKey(board)]?.let { runCatching { nativeBoardCards(it) }.getOrNull() }.orEmpty()) }
+    val savedCards = remember(origin?.key, board) {
+        board.takeIf(String::isNotBlank)?.let { vm.data.value[kanbanBoardKey(it)] }
+            ?.let { runCatching { nativeBoardCards(it) }.getOrNull() }
+    }
+    var serverCards by remember(origin?.key, board) { mutableStateOf(savedCards.orEmpty()) }
+    // A saved board is already the whole screen: no skeleton, bar or disabled cards while it refreshes.
+    var haveBoard by remember(origin?.key, board) { mutableStateOf(savedCards != null) }
     val cards by remember(vm, origin, board, handOff) { derivedStateOf { handOff?.overlay(serverCards) ?: serverCards } }
-    var loading by remember(origin?.key, board) { mutableStateOf(true) }
+    var loading by remember(origin?.key, board) { mutableStateOf(savedCards == null) }
+    var refreshing by remember(origin?.key, board) { mutableStateOf(false) }
     var busy by remember(origin?.key, board) { mutableStateOf(false) }
     var error by remember(origin?.key, board) { mutableStateOf("") }
     var menu by remember { mutableStateOf(false) }
@@ -272,38 +279,52 @@ internal fun kanbanHintShown(dismissed: Boolean, cards: List<NativeBoardCard>): 
         }
     }
     suspend fun refresh() {
-        if (repo == null) return
-        handOff?.failure = ""
-        if (board.isBlank()) {
-            loading = true; error = ""
-            try {
-                val choices = repo.choices()
-                if (current()) { boards = choices.first; board = choices.second.takeIf { candidate -> boards.any { it.slug == candidate } } ?: boards.firstOrNull()?.slug.orEmpty() }
-            } catch (e: Exception) { if (e is CancellationException) throw e; if (current()) error = "Couldn't load boards. Check your connection and try again." }
-            finally { if (current()) loading = false }
-            return
-        }
-        val requestedBoard = board
-        loading = true; error = ""; mutations++
-        val receipts = handOff?.receipts.orEmpty()
+        if (repo == null || refreshing) return
+        refreshing = true
         try {
-            val result = repo.read(requestedBoard)
-            if (current(requestedBoard)) {
-                val before = cards
-                serverCards = result
-                handOff?.acknowledge(receipts)
-                kanbanFollowColumn(selectedColumn, before, cards)?.let { selectedColumn = it }
+            handOff?.failure = ""
+            if (board.isBlank()) {
+                loading = true; error = ""
+                try {
+                    val choices = repo.choices()
+                    if (current()) { boards = choices.first; board = choices.second.takeIf { candidate -> boards.any { it.slug == candidate } } ?: boards.firstOrNull()?.slug.orEmpty() }
+                } catch (e: Exception) { if (e is CancellationException) throw e; if (current()) error = "Couldn't load boards. Check your connection and try again." }
+                finally { if (current()) loading = false }
+                return
             }
-        }
-        catch (e: Exception) { if (e is CancellationException) throw e; if (current(requestedBoard)) error = "Couldn't load this board. Check your connection and try again." }
-        finally { if (current(requestedBoard)) loading = false }
+            val requestedBoard = board
+            val quiet = haveBoard
+            if (!quiet) loading = true
+            error = ""; mutations++
+            val mark = mutations
+            val receipts = handOff?.receipts.orEmpty()
+            try {
+                val result = repo.read(requestedBoard)
+                if (current(requestedBoard)) {
+                    haveBoard = true
+                    // A save or move that landed while this read ran wins; its own state is newer.
+                    if (mark == mutations) {
+                        val before = cards
+                        serverCards = result
+                        handOff?.acknowledge(receipts)
+                        kanbanFollowColumn(selectedColumn, before, cards)?.let { selectedColumn = it }
+                    }
+                }
+            }
+            catch (e: Exception) { if (e is CancellationException) throw e; if (current(requestedBoard)) error = "Couldn't load this board. Check your connection and try again." }
+            finally { if (!quiet && current(requestedBoard)) loading = false }
+        } finally { refreshing = false }
     }
     LaunchedEffect(ui.origin, ui.owner, ui.connected) { if (ui.connected) vm.ensureLoaded("navigation-profiles", "/api/profiles") }
+    // The board read starts first; the list below only feeds the switcher and must not hold it up.
+    LaunchedEffect(client, origin?.key, board) {
+        if (origin != null && board.isNotBlank()) refresh()
+    }
     LaunchedEffect(client, origin?.key) {
         try {
             val result = repo?.choices() ?: return@LaunchedEffect
             if (current()) { boards = result.first; if (boards.none { it.slug == board }) board = result.second.takeIf { choice -> boards.any { it.slug == choice } } ?: boards.firstOrNull()?.slug.orEmpty(); if (board.isBlank()) loading = false }
-        } catch (e: Exception) { if (e is CancellationException) throw e; if (current()) { error = "Couldn't load boards. Check your connection and try again."; loading = false } }
+        } catch (e: Exception) { if (e is CancellationException) throw e; if (current() && board.isBlank()) { error = "Couldn't load boards. Check your connection and try again."; loading = false } }
     }
     LaunchedEffect(client, origin?.key, board) {
         if (origin != null && board.isNotBlank()) {
@@ -318,7 +339,6 @@ internal fun kanbanHintShown(dismissed: Boolean, cards: List<NativeBoardCard>): 
                 }
             } }
             catch (e: Exception) { if (e is CancellationException) throw e; if (current(requestedBoard)) vm.notice(draftReadFailed) }
-            refresh()
         }
     }
     fun act(action: suspend () -> Unit) {
@@ -381,7 +401,7 @@ internal fun kanbanHintShown(dismissed: Boolean, cards: List<NativeBoardCard>): 
         lifecycle.repeatOnLifecycle(Lifecycle.State.STARTED) {
             while (true) {
                 delay(KANBAN_LIVE_POLL_MS)
-                if (busy || loading || editing || confirm != null || handOff?.pending != null) continue
+                if (busy || loading || refreshing || editing || confirm != null || handOff?.pending != null) continue
                 val requestedBoard = board; val mark = mutations; val before = cards
                 val receipts = handOff?.receipts.orEmpty()
                 val fresh = try { repo.read(requestedBoard) } catch (e: Exception) { if (e is CancellationException) throw e; continue }
@@ -396,11 +416,11 @@ internal fun kanbanHintShown(dismissed: Boolean, cards: List<NativeBoardCard>): 
     }
     Column(Modifier.fillMaxSize().testTag("kanban-screen")) {
         Header(uiText("Kanban"), menu = LocalOpenNavigationMenu.current) {
-            IconButton(onClick = { scope.launch { refresh() } }, enabled = !loading && !busy) { Icon(Icons.Rounded.Refresh, uiText("Refresh board")) }
+            IconButton(onClick = { scope.launch { refresh() } }, enabled = !loading && !busy && !refreshing) { Icon(Icons.Rounded.Refresh, uiText("Refresh board")) }
         }
         Row(Modifier.fillMaxWidth().padding(horizontal = 16.dp), verticalAlignment = Alignment.CenterVertically) {
             // One board needs no switcher (Hermes starts every install with one); with more, the pill reads as the board picker.
-            if (boards.size > 1) Box { OutlinedButton(onClick = { menu = true }, enabled = !busy, modifier = Modifier.heightIn(min = 48.dp)) { Icon(Icons.Rounded.ViewKanban, null, Modifier.padding(end = 8.dp).size(18.dp)); Text(boards.firstOrNull { it.slug == board }?.name ?: uiText("Choose board")); Icon(Icons.Rounded.ExpandMore, null) }; DropdownMenu(menu, { menu = false }) { boards.forEach { choice -> DropdownMenuItem({ Text(choice.name) }, { menu = false; editing = false; board = choice.slug }) } } }
+            if (boards.size > 1) Box { OutlinedButton(onClick = { menu = true }, enabled = !busy, modifier = Modifier.heightIn(min = 48.dp)) { Icon(Icons.Rounded.ViewKanban, null, Modifier.padding(end = 8.dp).size(18.dp)); Text(boards.firstOrNull { it.slug == board }?.name ?: uiText("Choose board")); Icon(Icons.Rounded.ExpandMore, null) }; GlassDropdownMenu(menu, { menu = false }) { boards.forEach { choice -> DropdownMenuItem({ Text(choice.name) }, { menu = false; editing = false; board = choice.slug }) } } }
             Spacer(Modifier.weight(1f)); if (cards.isNotEmpty()) Text(uiText(if (cards.size == 1) "1 task" else "{0} tasks").replace("{0}", "${cards.size}"), style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
         }
         if (records.length() > 0 && !editing) OutlinedButton(onClick = { if (!records.has(draftTaskKey)) draftTaskKey = records.keys().next(); editing = true }, enabled = !busy && !loading, modifier = Modifier.padding(horizontal = 16.dp).heightIn(min = 48.dp)) { Icon(Icons.Rounded.EditNote, null); Text(uiText("Continue saved task draft"), Modifier.padding(start = 8.dp)) }
@@ -441,7 +461,7 @@ internal fun kanbanHintShown(dismissed: Boolean, cards: List<NativeBoardCard>): 
                                     }
                                     Box {
                                         IconButton(onClick = { moving = true }, enabled = !busy && !beingGiven) { Icon(Icons.Rounded.MoreVert, uiText("Task actions")) }
-                                        DropdownMenu(moving, { moving = false }) {
+                                        GlassDropdownMenu(moving, { moving = false }) {
                                             if (kanbanCanGive(card, assistant)) {
                                                 DropdownMenuItem({ Text(uiText("Give to {0}").replace("{0}", assistantName)) }, { moving = false; give(card) },
                                                     enabled = !loading && !busy && handOff?.pending == null, leadingIcon = { BeaconMark(size = 20.dp) })
@@ -479,7 +499,7 @@ internal fun kanbanHintShown(dismissed: Boolean, cards: List<NativeBoardCard>): 
             val addLabel = uiText("Add task")
             ExtendedFloatingActionButton(onClick = { edit(null) }, modifier = Modifier.align(Alignment.BottomEnd).padding(16.dp).heightIn(min = 56.dp).testTag("kanban-new-task"),
                 icon = { Icon(Icons.Rounded.Add, null) }, text = { Text(addLabel) })
-            SnackbarHost(undoHost, Modifier.align(Alignment.BottomCenter).padding(bottom = 80.dp).testTag("kanban-undo")) { LanternSnackbar(it) }
+            SnackbarHost(undoHost, Modifier.align(Alignment.BottomCenter).padding(bottom = 80.dp).testTag("kanban-undo")) { BeaconSnackbar(it) }
         }
     }
     confirm?.let { (card, destination) ->
@@ -541,7 +561,7 @@ internal fun kanbanHintShown(dismissed: Boolean, cards: List<NativeBoardCard>): 
                         Text(uiText("Bot profile: {0}").replace("{0}", label(record.string("assignee"))), Modifier.weight(1f))
                         Icon(Icons.Rounded.ExpandMore, null)
                     }
-                    DropdownMenu(profileMenu, { profileMenu = false }) {
+                    GlassDropdownMenu(profileMenu, { profileMenu = false }) {
                         DropdownMenuItem(text = { Text(uiText("Unassigned")) }, onClick = { profileMenu = false; change("assignee", "") })
                         when {
                             profileCatalog == null || profileCatalog.optBoolean("_loading") -> DropdownMenuItem(text = { Text(uiText("Loading profiles…")) }, onClick = {}, enabled = false)

@@ -134,7 +134,9 @@ internal class CallSpec(val client: BeaconClient, val admission: Deferred<JSONOb
     /** A chat prepared for this tap; a start that never becomes active retires it, so a failed tap leaves no hidden chat behind. */
     val preparedFresh: dev.hermes.android.data.NativeSessionBinding? = null,
     /** The client that prepared [preparedFresh]: its native connection holds the binding the verified delete resumes. */
-    val preparedClient: BeaconClient? = null) {
+    val preparedClient: BeaconClient? = null,
+    /** When the grant attempt started: the connect deadline counts from here (the tap when no attempt started). */
+    val admissionAt: Long = 0) {
     constructor(client: BeaconClient, grant: JSONObject) : this(client, CompletableDeferred(grant))
     val grant: JSONObject get() = if (admission.isCompleted && !admission.isCancelled) runCatching { admission.getCompleted() }.getOrElse { JSONObject() } else JSONObject()
 }
@@ -305,11 +307,12 @@ internal class LineOnce {
 }
 
 /** [ownerName] lets the grant's greeting use the name the owner typed in Beacon, as the call context does. */
-internal fun phoneKeyCallBody(provider:String,profile:String,conversationId:String?,ownerName:String=""):JSONObject {
+internal fun phoneKeyCallBody(provider:String,profile:String,conversationId:String?,ownerName:String="",clientRequestId:String?=null):JSONObject {
     require(voiceProviderSupported(provider))
     return JSONObject().put("profile",profile).put("voice_provider",provider).put("client_key",true).apply {
         conversationId?.let { put("conversation_id",it) }
         ownerName.trim().takeIf { it.isNotEmpty() }?.let { put("owner_name",it) }
+        clientRequestId?.let { put("client_request_id",it) }
     }
 }
 internal fun phoneKeyAnswerBody(provider:String):JSONObject {
@@ -617,11 +620,25 @@ class CallController(private val app: BeaconApplication) {
                 }.also { read -> read.invokeOnCompletion { error -> if (error == null) read.getCompleted()?.let { startDiagnostics.learned(frozen.scope, it) } } }
             } else null
             val early = java.util.Collections.synchronizedList(mutableListOf<JSONObject>())
+            val grantBody = if (incoming == null)
+                phoneKeyCallBody(voiceSettings.provider, frozen.auth.profile, conversationId, ownerName, newCallRequestId()) else null
+            // Only a context that proved idempotent admission lets the copies of one start overlap: an older plugin
+            // would create a duplicate call, so it keeps the sequential retry. A stale capability ends at the hedge
+            // route's 404 instead of a second call on the old route.
+            val hedgedGrant = prefetched?.let(::takesIdempotentGrant) == true
             earlyStage(early, "grant_sent", tappedAt, voiceSettings.provider)
+            val admissionAt=android.os.SystemClock.elapsedRealtime()
             suspend fun admit(): JSONObject {
                 val onUnreachable: (Throwable) -> Unit = { unreachable(tappedAt, voiceSettings.provider, it) }
-                val value = if (incoming == null) reachCallGrant(onUnreachable) { written ->
-                    frozen.nativeRequest("/api/plugins/beacon/mobile/calls", "POST", phoneKeyCallBody(voiceSettings.provider, frozen.auth.profile, conversationId, ownerName), onBodyWritten = written)
+                val value = if (incoming == null) {
+                    val body = checkNotNull(grantBody)
+                    if (target == null) reachCallGrant(onUnreachable) { written ->
+                        frozen.nativeCallGrant(body, onBodyWritten = written)
+                    } else retryCallGrant(body, { android.os.SystemClock.elapsedRealtime() - admissionAt }, onUnreachable,
+                        hedgedGrant,
+                        hedgedRequest = frozen::nativeCallGrantHedge,
+                        onRouteMissing = { target?.let { prewarm.invalidateContext(it) } },
+                        request = frozen::nativeCallGrant)
                 } else reachHermes(callStartReachMs(callbackAnswer = true), onUnreachable) {
                     frozen.nativeRequest("/api/plugins/beacon/mobile/callbacks/" + incoming.event + "/answer", "POST", phoneKeyAnswerBody(voiceSettings.provider))
                 }
@@ -652,7 +669,7 @@ class CallController(private val app: BeaconApplication) {
                 if (!uiVisible && !dialerVisible) refuse(CALL_OPEN_TO_ANSWER)
                 CompletableDeferred(grant)
             }
-            val call = CallSpec(frozen, admission, incoming != null, voiceSettings, tappedAt, warm, prefetched, target?.session.orEmpty(), early, phoneOrigin, trust, earlyContext, earlyContextAt, preparedFresh, preparedFresh?.let { client })
+            val call = CallSpec(frozen, admission, incoming != null, voiceSettings, tappedAt, warm, prefetched, target?.session.orEmpty(), early, phoneOrigin, trust, earlyContext, earlyContextAt, preparedFresh, preparedFresh?.let { client }, admissionAt)
             spec = call
             // Ended while it was being set up: nothing starts, and the admission is released once it lands (unless the hangup took it).
             if (generation != epoch.get()) {
@@ -687,7 +704,7 @@ class CallController(private val app: BeaconApplication) {
     }
     /** Releases a call Hermes admitted; an admission still running is released once it lands. */
     private suspend fun release(pending: CallSpec, failed: Boolean = false) { withContext(NonCancellable) {
-        val grant = withTimeoutOrNull(20_000) { runCatching { pending.admission.await() }.getOrNull() } ?: return@withContext
+        val grant = withTimeoutOrNull(CALL_GRANT_TOTAL_MS) { runCatching { pending.admission.await() }.getOrNull() } ?: return@withContext
         withTimeoutOrNull(5000) { runCatching { pending.client.nativeRequest("/api/plugins/beacon/mobile/calls/${grant.getString("call_id")}", "DELETE", JSONObject().put("failed", failed)) } }
     } }
     internal fun rejectPendingStart(message: String = callText(app, CALL_STILL_ENDING), failed: Boolean = false) {
@@ -951,7 +968,7 @@ class BeaconCallService : Service() {
                     clock=android.os.SystemClock::elapsedRealtime,tappedAt=spec.tappedAt,warm=spec.warm,prefetched=spec.context,earlyContext=spec.earlyContext,earlyContextAt=spec.earlyContextAt,admission=spec.admission,callback=spec.incoming,streamsMicrophone=true,
                     recentSpeech={ app.calls.state.value.transcripts.takeLast(10).joinToString("\n") { "${it.role}: ${it.text}" }.takeLast(6000) },
                     phone=PhoneVoiceBridge(applicationContext,spec.phoneOrigin,trust=spec.trust),trust=spec.trust,
-                    microphoneMuted={ microphoneGate.snapshot().muted })
+                    microphoneMuted={ microphoneGate.snapshot().muted },admissionAt=spec.admissionAt)
                 direct.onVerifiedContext = { networkContext(spec, it) }
                 directVoice=direct;direct.start()
             } catch(e:Exception) { if(!closed.get()) failure("Call audio didn't start. Try again.") }
@@ -1272,7 +1289,7 @@ class BeaconCallService : Service() {
                 if(!keptSaved) endDisposition=endDisposition.copy(notSent=endDisposition.notSent+endDisposition.kept.size)
                 app.calls.updateFrom(this@BeaconCallService) { it.copy(active=false,state="ending",endedAt=System.currentTimeMillis(),cameraSharing=false,cameraBusy=false,screenSharing=false,screenBusy=false,cameraStopPending=!stopped,screenStopPending=!stopped,audioStopPending=!audioReleased,minimized=false,error=listOfNotNull(error?:it.error,if(!audioReleased) "The microphone may still be on. Close Beacon if it stays on." else null,if(endDisposition.notSent>0) callEndNotSentText(endDisposition.notSent) else null,if(endDisposition.submissionUnknown>0) callEndUnknownText(endDisposition.submissionUnknown) else null).filter(String::isNotBlank).joinToString(" "),failureReason=if(failedConnection) error.orEmpty() else it.failureReason).afterTerminalControls(fenceFailure) }
                 // An admission still running when the call ended is released once it lands; a refused one has nothing to release.
-                val admittedId=spec?.let { pending -> withTimeoutOrNull(20_000) { runCatching { pending.admission.await() }.getOrNull() }?.optString("call_id") }.orEmpty()
+                val admittedId=spec?.let { pending -> withTimeoutOrNull(CALL_GRANT_TOTAL_MS) { runCatching { pending.admission.await() }.getOrNull() }?.optString("call_id") }.orEmpty()
                 val transcriptClosed=admittedId.isNotBlank()&&finishTranscriptSyncForCleanup {
                     // Android admission can fail before transport initialization creates the text sync; its early stages still upload.
                     val sync=synchronized(this@BeaconCallService) { transcriptSync?:spec?.let { pending ->

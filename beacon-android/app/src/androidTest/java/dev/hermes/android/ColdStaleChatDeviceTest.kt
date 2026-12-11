@@ -82,10 +82,12 @@ class ColdStaleChatDeviceTest {
     private val openSection = mutableStateOf("")
 
     /** Sample the first draw containing the destination, including its reconnect alternative. A later refresh cannot satisfy it. */
-    private fun firstDraw(label: String, destination: (Set<String>) -> Boolean, content: (Set<String>) -> Boolean, navigate: () -> Unit) {
+    private fun firstDraw(label: String, destination: (Set<String>) -> Boolean, content: (Set<String>) -> Boolean, state: () -> String = { "" }, navigate: () -> Unit) {
         val view = compose.activity.window.decorView
         val observed = java.util.concurrent.atomic.AtomicReference<Boolean?>(null)
         val markers = java.util.concurrent.atomic.AtomicReference("")
+        // A destination that never draws leaves nothing behind; the last draw that missed says what was on screen instead.
+        val sheets = java.util.concurrent.atomic.AtomicReference("")
         val listener = ViewTreeObserver.OnDrawListener {
             if (observed.get() == null) {
                 val values = mutableSetOf<String>()
@@ -107,13 +109,20 @@ class ColdStaleChatDeviceTest {
                         .filter(values::contains).joinToString())
                     observed.set(content(values))
                 }
-                if (observed.get() == null) view.postInvalidateOnAnimation()
+                if (observed.get() == null) {
+                    sheets.set(values.filter { "reasoning" in it || "catalog" in it || "composer" in it || "settings-skel" in it || "settings-recon" in it }
+                        .sorted().take(12).joinToString())
+                    view.postInvalidateOnAnimation()
+                }
             }
         }
         try {
             compose.runOnIdle { view.viewTreeObserver.addOnDrawListener(listener); navigate() }
             compose.waitUntil(20_000) { observed.get() != null }
             assertEquals("First draw of $label [${markers.get()}]", true, observed.get())
+        } catch (error: Throwable) {
+            if (error.javaClass.simpleName != "ComposeTimeoutException") throw error
+            throw AssertionError("First draw of $label: ${error.message}; on screen [${sheets.get()}] state ${runCatching(state).getOrElse { "unavailable: $it" }}", error)
         } finally { compose.runOnUiThread { view.viewTreeObserver.removeOnDrawListener(listener) } }
     }
 
@@ -127,6 +136,8 @@ class ColdStaleChatDeviceTest {
     @Suppress("UNCHECKED_CAST")
     private fun <T> flow(vm: BeaconViewModel, name: String) = BeaconViewModel::class.java.getDeclaredField(name).apply { isAccessible = true }.get(vm) as MutableStateFlow<T>
     private fun selecting(vm: BeaconViewModel) = (BeaconViewModel::class.java.getDeclaredField("selectionJob").apply { isAccessible = true }.get(vm) as Job?)?.isActive == true
+    private fun any(vm: BeaconViewModel, name: String): Any? = BeaconViewModel::class.java.getDeclaredField(name).apply { isAccessible = true }.get(vm)
+    private fun set(vm: BeaconViewModel, name: String, value: Any?) { BeaconViewModel::class.java.getDeclaredField(name).apply { isAccessible = true }.set(vm, value) }
     private fun shell(command: String): String =
         InstrumentationRegistry.getInstrumentation().uiAutomation.executeShellCommand(command).use { java.io.FileInputStream(it.fileDescriptor).bufferedReader().readText().trim() }
 
@@ -141,17 +152,42 @@ class ColdStaleChatDeviceTest {
     private fun describe(vm: BeaconViewModel, fixture: NativeExperienceFixture): String {
         val chat = vm.chat.value; val ui = vm.ui.value
         return "chat='${chat.sessionId}' title='${chat.title}' rows=${chat.messages.size} status='${chat.status}' projection=${chat.projectionReady} " +
-            "connected=${ui.connected} tab=${ui.tab} wizard=${ui.setupWizard} appError='${ui.error}' creates=${fixture.requests.count { it.string("method") == "session.create" }} " +
+            "connected=${ui.connected} authenticated=${ui.authenticated} initialReady=${ui.initialChatReady} tab=${ui.tab} wizard=${ui.setupWizard} appError='${ui.error}' creates=${fixture.requests.count { it.string("method") == "session.create" }} " +
             "ofTheDeletedChat=${fixture.requests.filter { it.toString().contains(GONE) }.map { "${it.string("method")} ${it.string("path")}" }}"
+    }
+
+    /** What the Server pages hold when one of them is opened cold: the phone's saved copy, the load, and the scope the page bound to. */
+    private fun serverPages(vm: BeaconViewModel, fixture: NativeExperienceFixture): String {
+        val state = vm.phoneSettings.server.value
+        val scope = vm.client?.scope ?: vm.restoredScope()
+        val saved = scope?.let { runCatching { vm.screens.exact(it, "settings:backups") }.getOrNull() }
+        return "server asked=${state.asked} loading=${state.loading} error='${state.error}' answered=${state.answered.sorted()} " +
+            "checkpoints=${state.checkpoints.size} bytes=${state.checkpointBytes} savedRow=${saved != null} savedAt=${saved?.at} " +
+            "client=${vm.client != null} uiLoading=${vm.ui.value.loading} restoring=${vm.ui.value.restoringSession} bound='${vm.phoneSettings.scopeKey}'"
+    }
+
+    /** Samples what the screen holds every 100 ms until stopped, so a red says what it went through and not only where it ended. */
+    private fun trace(vm: BeaconViewModel, fixture: NativeExperienceFixture): Pair<Thread, () -> String> {
+        val seen = java.util.Collections.synchronizedList(ArrayList<String>())
+        val began = android.os.SystemClock.elapsedRealtime()
+        val thread = Thread {
+            while (!Thread.currentThread().isInterrupted) {
+                seen += "+${android.os.SystemClock.elapsedRealtime() - began}ms " + runCatching { describe(vm, fixture) }.getOrElse { "state unavailable: $it" }
+                try { Thread.sleep(100) } catch (_: InterruptedException) { return@Thread }
+            }
+        }.apply { isDaemon = true; name = "cold-stale-trace"; start() }
+        // Asked in order: an open that never went out has no read in it, and one that made a chat shows where.
+        return thread to { thread.interrupt(); seen.joinToString("\n") + "\nasked: " + fixture.requests.map { "${it.string("method")} ${it.string("path")}" } }
     }
 
     /**
      * A phone that was closed with [GONE] open: the saved sign-in (a bearer, so a start restores the saved account), the saved selection and the saved copy.
      * [setupDone]: the wizard is over (a plain cold start) or the debug app's first run, where `finishSetupWizard` follows the sign-in as the visual tour does.
      */
-    private fun withColdPhone(canonical: Boolean = true, setupDone: Boolean, sessionReadDelayMs: Long = 0, assistantReturn: String? = null, goneDraft: Draft? = null, copy: SavedCopy = SavedCopy.Readable, block: ViewModelStore.(BeaconViewModel, NativeExperienceFixture) -> Unit) {
+    private fun withColdPhone(canonical: Boolean = true, setupDone: Boolean, sessionReadDelayMs: Long = 0, identityReadDelayMs: Long = 0, assistantReturn: String? = null, goneDraft: Draft? = null, copy: SavedCopy = SavedCopy.Readable, block: ViewModelStore.(BeaconViewModel, NativeExperienceFixture) -> Unit) {
         check(!app.calls.state.value.active && app.calls.service == null) { "Never replace an active real call" }
         val fixture = NativeExperienceFixture().apply { canonicalAuthority = canonical; currentRefreshToken = "cold-refresh" }
+        fixture.identityReadDelayMs = identityReadDelayMs
         val scope = fixture.scope
         val auth = AuthContext(scope.origin, emptyList(), scope.owner, scope.profile, backend = "hermes-dashboard", nativeProvider = scope.nativeProvider,
             bearer = NativeBearerRecord("cold-access", "cold-refresh", 2_000_000_000L, scope.origin, scope.owner, scope.profile, scope.nativeProvider, issuedAt = 200))
@@ -297,7 +333,7 @@ class ColdStaleChatDeviceTest {
                 "composer-approvals" in it && "composer-model-effort" in it
         }, { words ->
             "Approvals: Don't ask" in words && words.any { it.equals("Fixture Atlas", true) } && words.any { it.equals("high", true) }
-        }, navigate)
+        }, navigate = navigate)
     }
 
     @Test(timeout = 120_000) fun aFreshViewModelShowsSavedComposerAndSettingsBeforeAnyServerAnswer() = withColdPhone(setupDone = true) { _, fixture ->
@@ -330,7 +366,7 @@ class ColdStaleChatDeviceTest {
             firstDraw("Memory", { "memory-page" in it || "settings-reconnect" in it }, { "Persisted fixture note" in it }) { vm.more("Memory") }
             firstDraw("Server updates", { "server-update-hero" in it || "settings-reconnect" in it }, { it.any { line -> "9.8.7" in line } }) { vm.more("Server updates") }
             firstDraw("File backups", { "File backups" in it && ("No backups yet." in it || "settings-skeleton" in it || "settings-reconnect" in it) },
-                { "No backups yet." in it }) { vm.more("Session checkpoints") }
+                { "No backups yet." in it }, state = { serverPages(vm, fixture) }) { vm.more("Session checkpoints") }
             firstDraw("Session usage", { "usage-page" in it || "settings-reconnect" in it }, { "37" in it && "14" in it }) { vm.more("Session usage") }
             firstDraw("Agent phone", { "agent-phone-page" in it || "settings-reconnect" in it }, { "agent-phone-use" in it || "agent-phone-hero-line" in it }) { vm.more(AGENT_PHONE_ROUTE) }
             firstDraw("Skills", { "skills-page" in it || "settings-reconnect" in it }, { "Offline planning" in it }) { vm.more("Skills") }
@@ -342,8 +378,13 @@ class ColdStaleChatDeviceTest {
             firstDraw("Linked phones", { "Other phones" in it || "Reconnect to see devices" in it }, { "Previously linked fixture phone" in it }) { openSection.value = "Phones" }
             firstDraw("Call history", { "call-history-close" in it }, { "Saved fixture call" in it }) { openSection.value = "Call history" }
             compose.runOnIdle { openSection.value = ""; vm.tab("Chat") }
-            firstDraw("Reasoning", { "reasoning-skeleton" in it || "reasoning-level:high" in it }, { "reasoning-level:high" in it && "reasoning-skeleton" !in it }) {
+            var openNotice = ""
+            firstDraw("Reasoning", { "reasoning-skeleton" in it || "reasoning-level:high" in it }, { "reasoning-level:high" in it && "reasoning-skeleton" !in it },
+                state = { "catalog='${vm.catalog.value}' notice='${vm.ui.value.notice}' openNotice='$openNotice' selecting=${selecting(vm)} " +
+                    "data=${vm.data.value.keys.sorted()} ${describe(vm, fixture)}" }) {
                 vm.openCatalog("Reasoning")
+                // What the tap itself said: a refused tap leaves a notice that the page clears again long before a timeout reports.
+                openNotice = vm.ui.value.notice
             }
             assertFalse(vm.ui.value.connected)
         }
@@ -363,6 +404,65 @@ class ColdStaleChatDeviceTest {
         }
     }
 
+    /** Finding 1 (perf-a): the saved sign-in's screen is usable, and says connected, before Hermes' identity read returns. */
+    @Test(timeout = 120_000) fun aColdStartUsesTheSavedScreenBeforeTheIdentityAnswers() =
+        withColdPhone(setupDone = true, identityReadDelayMs = 3_000, goneDraft = Draft("Saved cold-start draft")) { vm, fixture ->
+            val (watcher, trail) = trace(vm, fixture)
+            compose.runOnIdle { vm.connect(fixture.scope.origin) }
+            val painted = System.currentTimeMillis() + 10_000
+            while (System.currentTimeMillis() < painted && !(vm.ui.value.authenticated && vm.chat.value.sessionId == GONE && vm.chat.value.projectionReady)) Thread.sleep(20)
+            assertTrue("The saved chat is painted: ${describe(vm, fixture)}\n${trail()}", vm.ui.value.authenticated && vm.chat.value.sessionId == GONE && vm.chat.value.projectionReady)
+            assertTrue("The saved sign-in is usable before the identity read: ${describe(vm, fixture)}\n${trail()}", vm.ui.value.connected)
+            watcher.interrupt()
+            assertEquals(listOf(STALE_ONE, STALE_TWO), vm.chat.value.messages.map { it.text })
+            assertEquals("Saved cold-start draft", vm.composer.value.text)
+            compose.waitUntil(20_000) { vm.ui.value.connected && vm.client != null }
+        }
+
+    /** Finding 6 (perf-a): the tap paints the destination profile's saved chat and draft before the catalog answers. */
+    @Test(timeout = 120_000) fun aProfileSwitchPaintsTheDestinationsSavedChatBeforeTheCatalogAnswers() = withColdPhone(setupDone = true) { vm, fixture ->
+        compose.runOnIdle { vm.connect(fixture.scope.origin) }
+        compose.waitUntil(30_000) { vm.ui.value.connected && vm.client != null }
+        val coder = fixture.scope.copy(profile = "coder")
+        val saved = staleSnapshot(fixture).apply { put("profile", "coder") }
+        runBlocking {
+            app.cache.write(coder, "selected-session", GONE, protected = true)
+            app.cache.write(coder.session(GONE), "session", saved.toString())
+            app.cache.write(coder.session(GONE), "draft", Draft("Saved coder draft").encode(), protected = true)
+        }
+        fixture.profileReadDelayMs = 3_000
+        val switching = compose.runOnIdle { vm.switchProfile("coder") }
+        val deadline = System.currentTimeMillis() + 1_500
+        while (System.currentTimeMillis() < deadline && (vm.ui.value.profile != "coder" || vm.chat.value.sessionId != GONE ||
+                !vm.chat.value.projectionReady || vm.chat.value.messages.size < 2 || vm.composer.value.text != "Saved coder draft")) Thread.sleep(20)
+        assertEquals("The tap painted the destination's saved copy: ${describe(vm, fixture)}", "coder", vm.ui.value.profile)
+        assertEquals(GONE, vm.chat.value.sessionId)
+        assertEquals(listOf(STALE_ONE, STALE_TWO), vm.chat.value.messages.map { it.text })
+        assertEquals("Saved coder draft", vm.composer.value.text)
+        runBlocking { withTimeout(20_000) { switching.join() } }
+        fixture.profileReadDelayMs = 0
+        compose.waitUntil(20_000) { vm.ui.value.connected && vm.ui.value.profile == "coder" }
+    }
+
+    /** A call or Beacon task keeps the profile it had until Hermes confirms the switch. */
+    @Test(timeout = 120_000) fun aProvisionalProfileSwitchKeepsTheCallsOwnProfile() = withColdPhone(setupDone = true) { vm, fixture ->
+        compose.runOnIdle { vm.connect(fixture.scope.origin) }
+        compose.waitUntil(30_000) { vm.ui.value.connected && vm.client != null }
+        val before = app.calls.ownerScope
+        assertEquals("the call starts on the signed-in profile", fixture.scope, before)
+        fixture.profileReadDelayMs = 3_000
+        try {
+            val switching = compose.runOnIdle { vm.switchProfile("coder") }
+            compose.waitUntil(10_000) { vm.ui.value.profile == "coder" }
+            assertEquals("a call keeps its own profile while the switch is unconfirmed", before, app.calls.ownerScope)
+            runBlocking { withTimeout(20_000) { switching.join() } }
+            compose.waitUntil(20_000) { vm.ui.value.profile == "coder" }
+            assertEquals("the confirmed switch owns the call's profile", fixture.scope.copy(profile = "coder"), app.calls.ownerScope)
+        } finally {
+            fixture.profileReadDelayMs = 0
+        }
+    }
+
     private fun trackRestoreOwners(vm: BeaconViewModel, vararg fixtures: NativeExperienceFixture): List<Scope> {
         val owners = mutableListOf<Scope>()
         fixtures.forEach { it.refuseConnection = true }
@@ -377,12 +477,12 @@ class ColdStaleChatDeviceTest {
         return owners
     }
 
-    private fun leaveDuringComposerRestore(vm: BeaconViewModel, owner: Scope, whileReading: () -> Unit = {}) {
+    private fun leaveDuringComposerRestore(vm: BeaconViewModel, owner: Scope, readScope: Scope = owner.session(GONE), whileReading: () -> Unit = {}) {
         val held = CompletableDeferred<Unit>()
         val release = CompletableDeferred<Unit>()
         try {
             val opening = compose.runOnIdle {
-                vm.restoreReadGateForTest = { if (it == owner.session(GONE) && held.complete(Unit)) release.await() }
+                vm.restoreReadGateForTest = { if (it == readScope && held.complete(Unit)) release.await() }
                 vm.connect(owner.origin)
             }
             runBlocking { withTimeout(10_000) { held.await() } }
@@ -501,6 +601,359 @@ class ColdStaleChatDeviceTest {
             }
         }
 
+    @Test(timeout = 120_000) fun leavingDuringTheInitialDraftReadKeepsTheWordsAndFiles() =
+        withColdPhone(setupDone = true, copy = SavedCopy.None) { vm, fixture ->
+            val owner = fixture.scope
+            val saved = unreadDraft(owner)
+            runBlocking {
+                app.cache.delete(owner, "selected-session")
+                app.cache.write(owner, "initial-draft", saved.encode(), protected = true)
+            }
+            val attempts = trackRestoreOwners(vm, fixture)
+            leaveDuringComposerRestore(vm, owner, readScope = owner)
+            checkpointComposer(vm)
+            assertSavedComposer(saved, owner, "initial-draft")
+            val reconnect = compose.runOnIdle {
+                vm.foreground(true)
+                vm.connect(owner.origin)
+            }
+            runBlocking { withTimeout(15_000) { reconnect.join() } }
+            assertEquals(listOf(owner, owner), attempts)
+            assertEquals("", vm.chat.value.sessionId)
+            assertEquals(saved.text, vm.composer.value.text)
+            assertEquals(saved.attachments.map(JSONObject::toString), vm.attachments.value.map(JSONObject::toString))
+            assertTrue(vm.ui.value.initialChatReady)
+        }
+
+    /**
+     * H1 (hardening backlog): a cold restore's interrupted draft read leaves the account's own composer unread, and every word typed
+     * on the New chat page is held out of storage until a reconnect. The owner opens a chat from History, then taps New chat: what is
+     * typed there is saved at once, and the words already saved come back rather than an empty box (fix22a, the test above, is the other
+     * side of that promise).
+     */
+    @Test(timeout = 120_000) fun typingOnNewChatAfterAnInterruptedReadIsSaved() =
+        withColdPhone(setupDone = true, copy = SavedCopy.None) { vm, fixture ->
+            val owner = fixture.scope
+            val saved = unreadDraft(owner)
+            runBlocking {
+                app.cache.delete(owner, "selected-session")
+                app.cache.write(owner, "initial-draft", saved.encode(), protected = true)
+            }
+            trackRestoreOwners(vm, fixture)
+            leaveDuringComposerRestore(vm, owner, readScope = owner)
+            assertTrue("the interrupted read leaves this account's own composer unread",
+                (any(vm, "unreadComposerScopes") as MutableSet<*>).contains(owner))
+            // The connected phone the tap comes from: a chat opened from History, on the account the read belongs to.
+            val auth = runBlocking { requireNotNull(app.auth.read(owner.origin)) }
+            val active = compose.runOnIdle { requireNotNull(vm.profileSwitchClientFactoryForTest).invoke(auth) }
+            compose.runOnIdle {
+                set(vm, "client", active)
+                set(vm, "cachedOwnerScope", owner)
+                set(vm, "cachedOwnerAdmission", active.capturedSignInAdmission())
+                set(vm, "sourceScope", owner.session("chat-a"))
+                flow<ChatState>(vm, "_chat").value = ChatState(sessionId = "chat-a", projectionReady = true)
+            }
+            val tapped = compose.runOnIdle { vm.newChat() }
+            runBlocking { withTimeout(15_000) { tapped.join() } }
+            assertEquals("the tap shows the account's saved words", saved.text, vm.composer.value.text)
+            compose.runOnIdle { vm.composer(androidx.compose.ui.text.input.TextFieldValue("Typed on New chat after the interrupted read")) }
+            checkpointComposer(vm)
+            assertSavedComposer(saved.copy(text = "Typed on New chat after the interrupted read"), owner, "initial-draft")
+        }
+
+    @Test(timeout = 120_000) fun backgroundingDuringAHistoryDraftReadKeepsTheWordsFilesAndQueue() =
+        withColdPhone(setupDone = true) { vm, fixture ->
+            val owner = fixture.scope
+            val scope = owner.session("chat-a")
+            val saved = unreadDraft(scope).copy(queued = listOf(QueuedMessage("Waiting in History")))
+            trackRestoreOwners(vm, fixture)
+            val opening = compose.runOnIdle { vm.connect(owner.origin) }
+            runBlocking {
+                withTimeout(15_000) { opening.join() }
+                app.cache.writeSession(scope, fixture.snapshot(scope.session).put("profile", owner.profile).toString())
+                app.cache.write(scope, "draft", saved.encode(), protected = true)
+            }
+            val held = CompletableDeferred<Unit>()
+            val release = CompletableDeferred<Unit>()
+            try {
+                compose.runOnIdle {
+                    vm.restoreReadGateForTest = { if (it == scope) { held.complete(Unit); release.await() } }
+                    vm.selectSession(scope.session)
+                }
+                runBlocking { withTimeout(10_000) { held.await() } }
+                compose.runOnIdle { vm.foreground(false) }
+                checkpointComposer(vm)
+                assertSavedComposer(saved, scope, "draft")
+                release.complete(Unit)
+                runBlocking { withTimeout(10_000) { vm.awaitSelection() } }
+                assertEquals(saved.text, vm.composer.value.text)
+                assertEquals(saved.attachments.map(JSONObject::toString), vm.attachments.value.map(JSONObject::toString))
+                assertEquals(saved.queued, vm.chat.value.queued)
+                assertTrue(vm.chat.value.projectionReady)
+
+                compose.runOnIdle {
+                    vm.composer(androidx.compose.ui.text.input.TextFieldValue())
+                    vm.removeAttachment(0)
+                }
+                checkpointComposer(vm)
+                assertSavedComposer(saved.copy(text = "", attachments = emptyList()), scope, "draft")
+            } finally {
+                release.complete(Unit)
+                compose.runOnIdle { vm.restoreReadGateForTest = null }
+            }
+        }
+
+    private fun unreadDraft(scope: Scope): Draft = Draft("Saved words before leaving",
+        attachments = listOf(json("id" to "unread-file", "name" to "notes.txt", "mime" to "text/plain",
+            "state" to "ready", "scope_key" to scope.key, "staged_base64" to "bm90ZXM=")))
+
+    private fun checkpointComposer(vm: BeaconViewModel) {
+        val checkpoint = compose.runOnIdle { vm.viewModelScope.launch { vm.checkpointNow() } }
+        runBlocking { withTimeout(10_000) { checkpoint.join() } }
+    }
+
+    private fun assertSavedComposer(saved: Draft, scope: Scope, kind: String) {
+        val disk = runBlocking { app.cache.read(scope, kind) }?.let(Draft::decodeStored) ?: Draft()
+        assertEquals("A foreground checkpoint must save only an already read composer", saved.text, disk.text)
+        assertEquals(saved.attachments.map(JSONObject::toString), disk.attachments.map(JSONObject::toString))
+        assertEquals(saved.queued, disk.queued)
+    }
+
+    @Test(timeout = 120_000) fun aMissingLocalHistoryRowLeavesTheOpenComposerSelected() =
+        withColdPhone(setupDone = true, goneDraft = Draft("Words in the open chat")) { vm, fixture ->
+            val owner = fixture.scope
+            trackRestoreOwners(vm, fixture)
+            val opening = compose.runOnIdle { vm.connect(owner.origin) }
+            runBlocking { withTimeout(15_000) { opening.join() } }
+            compose.runOnIdle {
+                vm.openConversation(json("session_id" to "chat-b", "_local_deleted" to true, "_scope_key" to owner.key))
+            }
+            runBlocking { withTimeout(10_000) { vm.awaitSelection() } }
+            assertEquals(owner.session(GONE), vm.authenticatedScope())
+            assertEquals("Words in the open chat", vm.composer.value.text)
+            assertNull(runBlocking { app.cache.read(owner.session("chat-b"), "draft") })
+        }
+
+    @Test(timeout = 120_000) fun aTabChangeDuringOfflineReconnectRunsOneCachedFallback() =
+        withColdPhone(setupDone = true, copy = SavedCopy.None, goneDraft = Draft("Words in the fallback",
+            queued = listOf(QueuedMessage("Waiting in local History")))) { vm, fixture ->
+            val owner = fixture.scope
+            val scope = owner.session(GONE)
+            trackRestoreOwners(vm, fixture)
+            leaveDuringComposerRestore(vm, owner)
+            runBlocking {
+                assertNotNull(app.cache.confirmDeletedHistory(scope, "Deleted fixture chat", NativePairing.capture(owner)) { true })
+            }
+            val checkpoint = BeaconViewModel::class.java.getDeclaredField("editorCheckpoint").apply { isAccessible = true }
+            val held = CompletableDeferred<Unit>()
+            val release = CompletableDeferred<Unit>()
+            var reads = 0
+            try {
+                val reconnect = compose.runOnIdle {
+                    vm.restoreReadGateForTest = { if (it == scope) reads++ }
+                    vm.viewModelScope.launch(Dispatchers.Unconfined, start = CoroutineStart.UNDISPATCHED) {
+                        vm.ui.first { state -> state.localDeletedChats.any { sessionRowId(it) == GONE } }
+                        vm.viewModelScope.launch(start = CoroutineStart.UNDISPATCHED) {
+                            withContext(NonCancellable) {
+                                held.complete(Unit)
+                                release.await()
+                            }
+                        }.also { checkpoint.set(vm, it) }
+                    }
+                    vm.foreground(true)
+                    vm.connect(owner.origin)
+                }
+                runBlocking { withTimeout(10_000) { held.await() } }
+                compose.runOnIdle { vm.tab("More") }
+                release.complete(Unit)
+                runBlocking { withTimeout(15_000) { reconnect.join() } }
+                assertEquals("The local-only selection leaves just one fallback read after switching tabs", 1, reads)
+                assertEquals("More", vm.ui.value.tab)
+                assertEquals("Words in the fallback", vm.composer.value.text)
+            } finally {
+                release.complete(Unit)
+                compose.runOnIdle { vm.restoreReadGateForTest = null }
+            }
+        }
+
+    @Test(timeout = 120_000) fun offlineReconnectKeepsMainResponsiveWhileUnlinkSaves() =
+        reconnectWhileUnlinkSaves(holdHistoryCapture = false)
+
+    @Test(timeout = 120_000) fun offlineHistoryReadKeepsMainResponsiveWhileUnlinkSaves() =
+        reconnectWhileUnlinkSaves(holdHistoryCapture = true)
+
+    private fun reconnectWhileUnlinkSaves(holdHistoryCapture: Boolean) =
+        withColdPhone(setupDone = true, copy = SavedCopy.None, goneDraft = Draft("Words during unlink")) { vm, fixture ->
+            val owner = fixture.scope
+            trackRestoreOwners(vm, fixture)
+            leaveDuringComposerRestore(vm, owner)
+            val main = android.os.Handler(android.os.Looper.getMainLooper())
+            val gate = PrefsGate()
+            val prefsName = "fix22a-unlink-fixture"
+            val context = unlinkContext(prefsName, gate)
+            val mainPulse = CompletableDeferred<Unit>()
+            val reconnect = CompletableDeferred<Job>()
+            val beforeHistory = CompletableDeferred<Unit>()
+            val readHistory = CompletableDeferred<Unit>()
+            fun resume() {
+                main.post {
+                    vm.foreground(true)
+                    reconnect.complete(vm.connect(owner.origin))
+                }
+            }
+            compose.runOnIdle {
+                if (holdHistoryCapture) {
+                    vm.beforeLocalDeletedHistoryCaptureForTest = {
+                        if (it == owner && beforeHistory.complete(Unit)) {
+                            readHistory.await()
+                            main.post { mainPulse.complete(Unit) }
+                        }
+                    }
+                } else {
+                    val factory = checkNotNull(vm.profileSwitchClientFactoryForTest)
+                    vm.profileSwitchClientFactoryForTest = { auth ->
+                        main.post { mainPulse.complete(Unit) }
+                        factory(auth)
+                    }
+                }
+            }
+            try {
+                runBlocking {
+                    if (holdHistoryCapture) {
+                        resume()
+                        withTimeout(10_000) { beforeHistory.await() }
+                    }
+                    val unlink = async(Dispatchers.IO) { NativePairing.clearDeviceId(context, owner) }
+                    val responsive = try {
+                        assertTrue("The synthetic unlink must reach its held prefs save",
+                            gate.entered.await(10, java.util.concurrent.TimeUnit.SECONDS))
+                        if (holdHistoryCapture) readHistory.complete(Unit) else resume()
+                        kotlinx.coroutines.withTimeoutOrNull(5_000) { mainPulse.await(); true } == true
+                    } finally {
+                        gate.release.countDown()
+                        unlink.await()
+                        app.deleteSharedPreferences(prefsName)
+                    }
+                    withTimeout(15_000) { reconnect.await().join() }
+                    assertTrue("The reconnect left the main looper blocked on the pairing prefs commit", responsive)
+                    assertEquals("Words during unlink", vm.composer.value.text)
+                }
+            } finally {
+                readHistory.complete(Unit)
+                compose.runOnIdle { vm.beforeLocalDeletedHistoryCaptureForTest = null }
+            }
+        }
+
+    @Test(timeout = 120_000) fun aNewerSelectionDuringReconnectAdmissionOwnsTheCachedRead() =
+        reconnectAfterStallCapture(reselect = true)
+
+    @Test(timeout = 120_000) fun anUnchangedReconnectAdmissionRestoresTheCachedComposer() =
+        reconnectAfterStallCapture(reselect = false)
+
+    private fun reconnectAfterStallCapture(reselect: Boolean) =
+        withColdPhone(setupDone = true, copy = SavedCopy.None, goneDraft = Draft("Words after the reconnect permit")) { vm, fixture ->
+            val owner = fixture.scope
+            trackRestoreOwners(vm, fixture)
+            leaveDuringComposerRestore(vm, owner)
+            val permitCaptured = CompletableDeferred<Unit>()
+            val finishPermit = CompletableDeferred<Unit>()
+            val selectionReading = CompletableDeferred<Unit>()
+            val finishSelection = CompletableDeferred<Unit>()
+            var reads = 0
+            try {
+                val reconnect = compose.runOnIdle {
+                    vm.afterConnectStallCaptureForTest = {
+                        permitCaptured.complete(Unit)
+                        finishPermit.await()
+                    }
+                    vm.restoreReadGateForTest = {
+                        if (it == owner.session(GONE)) {
+                            reads++
+                            if (reselect && selectionReading.complete(Unit)) finishSelection.await()
+                        }
+                    }
+                    vm.foreground(true)
+                    vm.connect(owner.origin)
+                }
+                runBlocking { withTimeout(10_000) { permitCaptured.await() } }
+                if (reselect) {
+                    compose.runOnIdle { vm.selectSession(GONE) }
+                    runBlocking { withTimeout(10_000) { selectionReading.await() } }
+                }
+                finishPermit.complete(Unit)
+                runBlocking { withTimeout(15_000) { reconnect.join() } }
+                assertEquals("Only the current selection reads the cached composer", 1, reads)
+                finishSelection.complete(Unit)
+                runBlocking { withTimeout(10_000) { vm.awaitSelection() } }
+                assertEquals("Words after the reconnect permit", vm.composer.value.text)
+                assertTrue(vm.chat.value.projectionReady)
+            } finally {
+                finishPermit.complete(Unit)
+                finishSelection.complete(Unit)
+                compose.runOnIdle {
+                    vm.afterConnectStallCaptureForTest = null
+                    vm.restoreReadGateForTest = null
+                }
+            }
+        }
+
+    @Test(timeout = 120_000) fun unlinkAfterHistoryAdmissionRefusesTheRetiredProjection() =
+        historyPublicationAfterAdmission(retire = true)
+
+    @Test(timeout = 120_000) fun unchangedLinkAfterHistoryAdmissionPublishesTheProjection() =
+        historyPublicationAfterAdmission(retire = false)
+
+    private fun historyPublicationAfterAdmission(retire: Boolean) =
+        withColdPhone(setupDone = true, copy = SavedCopy.None, goneDraft = Draft("Words after History admission",
+            queued = listOf(QueuedMessage("Waiting after History admission")))) { vm, fixture ->
+            val owner = fixture.scope
+            val scope = owner.session(GONE)
+            trackRestoreOwners(vm, fixture)
+            val link = NativePairing.capture(owner)
+            runBlocking { assertNotNull(app.cache.confirmDeletedHistory(scope, "Local fixture History", link) { true }) }
+            val admitted = CompletableDeferred<Unit>()
+            val release = CompletableDeferred<Unit>()
+            val published = CompletableDeferred<Unit>()
+            val prefsName = "fix22a-retired-projection-fixture"
+            val monitor = compose.runOnIdle {
+                vm.viewModelScope.launch(Dispatchers.Unconfined, start = CoroutineStart.UNDISPATCHED) {
+                    vm.ui.first { ui -> ui.localDeletedChats.any { sessionRowId(it) == GONE } }
+                    published.complete(Unit)
+                }
+            }
+            try {
+                val connect = compose.runOnIdle {
+                    vm.beforeLocalDeletedHistoryPublishForTest = { if (it == owner && admitted.complete(Unit)) release.await() }
+                    vm.connect(owner.origin)
+                }
+                runBlocking {
+                    withTimeout(10_000) { admitted.await() }
+                    if (retire) withContext(Dispatchers.IO) { NativePairing.clearDeviceId(unlinkContext(prefsName), owner) }
+                    assertEquals(!retire, link.isCurrent())
+                    release.complete(Unit)
+                    withTimeout(15_000) { connect.join() }
+                }
+                assertEquals("Only the unchanged link may publish a local History row", !retire, published.isCompleted)
+                assertEquals(!retire, vm.chat.value.confirmedDeleted)
+                assertEquals("Words after History admission", vm.composer.value.text)
+                assertEquals("Waiting after History admission", vm.chat.value.queued.single().text)
+            } finally {
+                release.complete(Unit)
+                monitor.cancel()
+                compose.runOnIdle { vm.beforeLocalDeletedHistoryPublishForTest = null }
+                app.deleteSharedPreferences(prefsName)
+            }
+        }
+
+    private fun unlinkContext(prefsName: String, gate: PrefsGate? = null) = object : android.content.ContextWrapper(app) {
+        override fun getApplicationContext(): android.content.Context = this
+        override fun getSharedPreferences(name: String, mode: Int): android.content.SharedPreferences {
+            check(name == "native-pairing")
+            val prefs = app.getSharedPreferences(prefsName, mode)
+            return if (gate == null) prefs else GatedPrefs(prefs, gate)
+        }
+    }
+
     @Test(timeout = 120_000) fun signingOutDuringSavedComposerRestorePreventsForegroundResume() = withColdPhone(setupDone = true) { vm, fixture ->
         val owner = fixture.scope
         val attempts = trackRestoreOwners(vm, fixture)
@@ -517,37 +970,55 @@ class ColdStaleChatDeviceTest {
         compose.onNodeWithTag("composer-approvals").assertDoesNotExist()
     }
 
-    @Test(timeout = 120_000) fun switchingAccountsDuringSavedComposerRestoreDrawsOnlyTheNewAccount() = withColdPhone(setupDone = true) { vm, fixture ->
+    @Test(timeout = 120_000) fun switchingAccountsDuringSavedComposerRestoreDrawsOnlyTheNewAccount() =
+        switchingAccountsDuringSavedComposerRestore(pinned = false)
+
+    @Test(timeout = 120_000) fun switchingAccountsDuringSavedComposerRestoreShowsOnlyTheNewAccountsPinnedModel() =
+        switchingAccountsDuringSavedComposerRestore(pinned = true)
+
+    private fun switchingAccountsDuringSavedComposerRestore(pinned: Boolean) = withColdPhone(setupDone = true) { vm, fixture ->
         val other = NativeExperienceFixture("composer-switch-other")
         val owner = other.scope
         val selection = owner.session(GONE)
-        val model = "Second Account Model"
+        val firstModel = "First Account Model"
+        val defaultModel = "Second Account Model"
+        val pinnedModel = "Synthetic Model"
+        val expectedModel = if (pinned) pinnedModel else defaultModel
+        val unexpectedModel = if (pinned) defaultModel else pinnedModel
         val words = "Only the second account's saved chat"
-        val saved = staleSnapshot(other).put("message_count", 1).put("messages",
-            JSONArray().put(json("role" to "user", "text" to words, "row_id" to 1)))
         val otherAuth = other.client.auth.copy(bearer = NativeBearerRecord(
             "composer-access", "composer-refresh", 2_000_000_000L, owner.origin, owner.owner, owner.profile, owner.nativeProvider,
         ))
         val attempts = trackRestoreOwners(vm, fixture, other)
         try {
-            withSavedComposerAndSettings(other, model) {
-                runBlocking {
-                    app.cache.write(owner, "selected-session", GONE, protected = true)
-                    app.cache.write(selection, "session", saved.toString())
+            withSavedComposerAndSettings(fixture, firstModel) {
+                withSavedComposerAndSettings(other, defaultModel) {
+                    runBlocking {
+                        val saved = if (pinned) staleSnapshot(other)
+                            else JSONObject(requireNotNull(app.cache.read(selection, "session")))
+                        saved.put("message_count", 1).put("messages",
+                            JSONArray().put(json("role" to "user", "text" to words, "row_id" to 1)))
+                        app.cache.write(owner, "selected-session", GONE, protected = true)
+                        app.cache.write(selection, "session", saved.toString())
+                    }
+                    leaveDuringComposerRestore(vm, fixture.scope) { runBlocking { app.auth.persist(otherAuth) } }
+                    compose.runOnIdle {
+                        vm.foreground(true)
+                        assertFalse(vm.ui.value.loading)
+                        assertEquals(listOf(fixture.scope), attempts)
+                    }
+                    firstDraw("second account's saved composer", {
+                        vm.ui.value.authenticated && vm.authenticatedScope() == selection && "composer-model-effort" in it
+                    }, { labels ->
+                        labels.any { it.equals(expectedModel, true) } &&
+                            labels.none { it.contains(firstModel, ignoreCase = true) || it.contains(unexpectedModel, ignoreCase = true) } &&
+                            STALE_ONE !in labels && STALE_TWO !in labels
+                    }) { vm.connect(owner.origin) }
+                    compose.waitUntil(10_000) {
+                        !vm.ui.value.loading && !vm.ui.value.restoringSession && vm.chat.value.messages.map { it.text } == listOf(words)
+                    }
+                    compose.runOnIdle { assertEquals(listOf(fixture.scope, owner), attempts) }
                 }
-                leaveDuringComposerRestore(vm, fixture.scope) { runBlocking { app.auth.persist(otherAuth) } }
-                compose.runOnIdle {
-                    vm.foreground(true)
-                    assertFalse(vm.ui.value.loading)
-                    assertEquals(listOf(fixture.scope), attempts)
-                }
-                firstDraw("second account's saved composer", {
-                    vm.ui.value.authenticated && vm.authenticatedScope() == selection && "composer-model-effort" in it
-                }, { it.any { it.equals(model, true) } && STALE_ONE !in it && STALE_TWO !in it }) { vm.connect(owner.origin) }
-                compose.waitUntil(10_000) {
-                    !vm.ui.value.loading && !vm.ui.value.restoringSession && vm.chat.value.messages.map { it.text } == listOf(words)
-                }
-                compose.runOnIdle { assertEquals(listOf(fixture.scope, owner), attempts) }
             }
         } finally {
             other.client.closeNative()
@@ -614,14 +1085,18 @@ class ColdStaleChatDeviceTest {
         val saved = BeaconViewModel::class.java.getDeclaredField("saved").apply { isAccessible = true }.get(vm) as SavedStateHandle
         val cacheLock = app.cache.javaClass.getDeclaredField("lock").apply { isAccessible = true }.get(app.cache) as kotlinx.coroutines.sync.Mutex
         compose.runOnIdle {
-            vm.restoreReadGateForTest = { scope ->
-                if (scope == fixture.scope.session(GONE) && vm.client != null && saved.get<String>(pointer) == GONE) fixture.holdHistoryFor = GONE
-            }
+            // perf-h: the open's own read leaves at the tap, before the saved-read gate, so hold every read of it from the start.
+            fixture.holdEveryHistoryFor = GONE
         }
         var locked = false
         try {
             startUp(vm, fixture, wizard = false)
             compose.waitUntil(5_000) { fixture.historyReadHeld.count == 0L }
+            // perf-h: the read left at the tap; wait until the open's local chain has painted and cleared its saved-copy line, the point just before it awaits that read.
+            compose.waitUntil(10_000) {
+                vm.chat.value.sessionId == GONE && vm.chat.value.projectionReady && vm.chat.value.status.isEmpty() &&
+                    compose.runOnUiThread { saved.get<String>(pointer) } == GONE
+            }
             assertEquals(GONE, vm.chat.value.sessionId)
             assertEquals(listOf(STALE_ONE, STALE_TWO), vm.chat.value.messages.map { it.text })
             assertEquals(GONE, compose.runOnUiThread { saved.get<String>(pointer) })
@@ -665,14 +1140,57 @@ class ColdStaleChatDeviceTest {
      * page drew for the saved copy ("Saved copy · reconnect to update", ChatScreen.transcriptStatusShown hides it only while not connected) is on screen with nothing left to reconnect.
      */
     @Test(timeout = 120_000) fun connectedWhileHermesIsSlowToAnswerTheSavedCopyLineIsNotOnScreen() = withColdPhone(setupDone = true, sessionReadDelayMs = 6_000) { vm, fixture ->
+        val (watcher, trail) = trace(vm, fixture)
         startUp(vm, fixture, wizard = false)
         // The tour's own wait before a capture.
         Thread.sleep(2_500)
         compose.waitForIdle()
         capture("slow-hermes-connected")
         val line = compose.onAllNodesWithText("Saved copy · reconnect to update", useUnmergedTree = true).fetchSemanticsNodes().size
-        assertTrue("Connected and the open of the saved chat is still waiting for Hermes: ${describe(vm, fixture)}", vm.ui.value.connected && selecting(vm))
+        assertTrue("Connected and the open of the saved chat is still waiting for Hermes: ${describe(vm, fixture)}\n${trail()}", vm.ui.value.connected && selecting(vm))
+        watcher.interrupt()
         assertEquals("'Saved copy · reconnect to update' is drawn while the app is connected: ${describe(vm, fixture)}", 0, line)
+    }
+
+    /**
+     * hard-d round 2 (H4 + H6-B): a failed attempt, and the retry after it, must keep the sheet the person has open and the chat the screen shows.
+     * While Hermes is out of reach `checkHermesReach` runs this very attempt again every few seconds, which is the window the fresh case's Reasoning
+     * step races (1 red in its 9 valid runs): the attempt's `clearDetails()` closed the sheet, dropped its records, and nothing opened it again. Forced
+     * here in order — the chat on screen, the sheet open over it, one attempt that fails, then the retry with Hermes back.
+     */
+    @Test(timeout = 120_000) fun aRetryKeepsTheOpenPickerAndTheChatItShows() = withColdPhone(setupDone = true) { vm, fixture ->
+        startUp(vm, fixture, wizard = false)
+        // The start opens the gone chat first and Hermes' 404 ends that open: a selection this case made in that window was overridden by the start's
+        // own recovery (one class-order run at 20 s), so the case waits for the start to settle before it chooses the chat it holds the sheet over.
+        settle(vm, fixture)
+        compose.runOnIdle { vm.selectSession("chat-a") }
+        compose.waitUntil(30_000) { vm.chat.value.sessionId == "chat-a" && !selecting(vm) }
+        compose.runOnIdle { vm.openCatalog("Reasoning") }
+        compose.waitUntil(10_000) { vm.catalog.value == "Reasoning" }
+        fixture.refuseConnection = true
+        val readyBefore = vm.ui.value.initialChatReady
+        val createsBefore = fixture.requests.count { it.string("method") == "session.create" }
+        try {
+            val failed = compose.runOnIdle { vm.connect(fixture.scope.origin) }
+            runBlocking { withTimeout(30_000) { failed.join() } }
+            assertEquals("a failed attempt keeps the sheet the person has open: ${describe(vm, fixture)}", "Reasoning", vm.catalog.value)
+            assertEquals("and the chat it belongs to on screen: ${describe(vm, fixture)}", "chat-a", vm.chat.value.sessionId)
+            assertEquals("and prepares no chat it did not before: ${describe(vm, fixture)}", readyBefore, vm.ui.value.initialChatReady)
+            assertEquals("and sends no chat it did not before: ${describe(vm, fixture)}", createsBefore, fixture.requests.count { it.string("method") == "session.create" })
+        } finally {
+            fixture.refuseConnection = false
+        }
+        val mark = fixture.requests.size
+        val retry = compose.runOnIdle { vm.connect(fixture.scope.origin) }
+        runBlocking { withTimeout(30_000) { retry.join() } }
+        assertEquals("the retry keeps the sheet: ${describe(vm, fixture)}", "Reasoning", vm.catalog.value)
+        assertEquals("and the chat on screen: ${describe(vm, fixture)}", "chat-a", vm.chat.value.sessionId)
+        assertTrue("the sheet is still drawn", compose.onAllNodes(androidx.compose.ui.test.hasTestTag("catalog-sheet")).fetchSemanticsNodes().isNotEmpty())
+        assertTrue("and it draws its own answer, not a skeleton: ${vm.data.value.keys}", vm.data.value["picker:reasoning"] != null)
+        assertTrue("it asked again now the client is back: ${fixture.requests.drop(mark).map { "${it.string("method")} ${it.string("path")}" }}",
+            fixture.requests.drop(mark).any { "reasoning" in it.toString() })
+        assertEquals("and the retry prepared no chat either: ${describe(vm, fixture)}", readyBefore, vm.ui.value.initialChatReady)
+        assertEquals("and sent none: ${describe(vm, fixture)}", createsBefore, fixture.requests.count { it.string("method") == "session.create" })
     }
 
     /**
@@ -771,7 +1289,12 @@ class ColdStaleChatDeviceTest {
             val checkpoint = checkNotNull(runBlocking { app.cache.read(owner, DELETED_HISTORY_KIND) })
             assertFalse(checkpoint.contains(STALE_ONE) || checkpoint.contains(STALE_TWO) || checkpoint.contains(waiting.text))
             fun openHistoryWith(model: BeaconViewModel, id: String) {
-                if (!model.ui.value.showSessions) compose.onNodeWithTag("navigation-toggle").performClick()
+                // Restoring the session id can finish before the restarted toolbar exposes its merged navigation button.
+                compose.waitUntil(10_000) {
+                    model.ui.value.showSessions ||
+                        compose.onAllNodes(androidx.compose.ui.test.hasTestTag("navigation-toggle")).fetchSemanticsNodes().size == 1
+                }
+                if (!model.ui.value.showSessions) compose.onNodeWithTag("navigation-toggle").assertIsDisplayed().performClick()
                 compose.onNodeWithTag("history-row:$id").performClick()
                 runBlocking { withTimeout(10_000) { model.awaitSelection() } }
             }
@@ -813,6 +1336,57 @@ class ColdStaleChatDeviceTest {
             } finally {
                 compose.runOnUiThread { restartedModel.value = null; restarted.clear() }
             }
+        }
+    }
+
+    /**
+     * drawer-fresh (11 Dec 2026): a chat that got a reply while the app was away is on top the moment the app is back after a cold start, and in
+     * History. Keep connected saved the chat list for that reply; the return paints it, and neither the start-up list read nor History's own open
+     * may paint History's older saved copy over it while Hermes' answer for a long history is on its way. Synthetic ids only.
+     */
+    @Test(timeout = 180_000) fun aChatAnsweredWhileAwayStaysOnTopThroughAColdStart() = withColdPhone(setupDone = true, copy = SavedCopy.None) { vm, fixture ->
+        startUp(vm, fixture, wizard = false)
+        val owner = fixture.scope
+        fun top(model: BeaconViewModel) = model.ui.value.sessions.firstOrNull()?.let(::sessionRowId)
+        // History was read before, so its saved copy holds the list as it was then.
+        runBlocking { withTimeout(30_000) { compose.runOnIdle { vm.refreshSessions() }.join() } }
+        runBlocking { vm.screens.flush(owner) }
+        // While the app is away a chat gets a reply, and Keep connected saves the chat list for that event as its refreshChatList does.
+        val answered = "cold-answered"
+        fixture.addListedChat(answered, "Synthetic chat answered while away", System.currentTimeMillis() / 1000.0 + 60)
+        val listed = runBlocking(Dispatchers.IO) {
+            requireNotNull(vm.client).get("/api/sessions", mapOf("profile" to owner.profile, "include_archived" to "0", "order" to "recent")).rows("sessions")
+        }
+        assertEquals("Hermes lists the answered chat first", answered, listed.firstOrNull()?.let(::sessionRowId))
+        runBlocking { app.cache.write(owner, "conversation-index", JSONObject().put("sessions", JSONArray(listed.map { it.put("profile", owner.profile) })).toString()) }
+        compose.runOnUiThread { vm.client?.closeNative(); clear() }
+        runBlocking { app.preferences.edit { it[stringPreferencesKey("origin")] = "" } }
+        // The return's list read is slow, as a long history on the demo link is.
+        fixture.sessionListDelayMs = 6_000
+        val restarted = ViewModelStore()
+        try {
+            val next = compose.runOnUiThread {
+                ViewModelProvider(restarted, viewModelFactory { initializer { BeaconViewModel(app, SavedStateHandle()) } })[BeaconViewModel::class.java]
+            }
+            compose.waitUntil(10_000) { !next.ui.value.restoringSession }
+            compose.runOnIdle {
+                next.profileSwitchClientFactoryForTest = { auth -> fixture.freshClientFor(auth, app.auth) }
+                flow<AppState>(next, "_ui").value = next.ui.value.copy(setupWizard = false, setupComplete = true, tab = "Chat")
+                restartedModel.value = next
+            }
+            val waiting = fixture.sessionListsWaiting.get()
+            compose.runOnIdle { next.connect(owner.origin) }
+            compose.waitUntil(30_000) { next.ui.value.authenticated && fixture.sessionListsWaiting.get() > waiting }
+            compose.waitForIdle()
+            assertEquals("The chat list keeps the reply saved while away as the start-up read goes out", answered, top(next))
+            compose.runOnIdle { next.toggleSessions(true); next.refreshSessions() }
+            compose.waitForIdle()
+            assertEquals("History opens with it on top", answered, top(next))
+            compose.waitUntil(30_000) { !next.ui.value.historyLoading }
+            assertEquals("Hermes' own answer keeps it there", answered, top(next))
+        } finally {
+            fixture.sessionListDelayMs = 0
+            compose.runOnUiThread { restartedModel.value = null; restarted.clear() }
         }
     }
 

@@ -76,7 +76,7 @@ class BeaconCallConnectionTest {
         val call = vm.substringAfter("fun callBeacon() {").substringBefore("private suspend fun beaconChatOpened(")
         val wait = call.indexOf("awaitCallConnection(_ui, { client != null }, BEACON_CALL_CONNECT_MS")
         assertTrue("callBeacon waits for the connection", wait >= 0)
-        assertTrue("before it reads the kept chat", wait < call.indexOf("keptBeaconChat()"))
-        assertTrue("before it opens Beacon", wait < call.indexOf("navigate(\"Beacon\")"))
+        assertTrue("before it reads the kept chat", wait < call.indexOf("keptBeaconChat(target)"))
+        assertTrue("before it opens Beacon", wait < call.indexOf("showAssistant(profile)"))
     }
 }

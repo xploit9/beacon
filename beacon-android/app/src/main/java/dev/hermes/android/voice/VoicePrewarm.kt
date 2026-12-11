@@ -333,6 +333,9 @@ internal class CallPrewarm(private val app: BeaconApplication, private val owner
         context?.takeIf { it.scope == target && it.ownerName == ownerName && clock() - it.at <= PREWARM_CONTEXT_MAX_AGE_MS }?.value?.let { JSONObject(it.toString()) }
     }
 
+    /** Drops the cached context after its advertised capability proved stale, so the next start reads it again. */
+    internal fun invalidateContext(target: Scope) = synchronized(lock) { if (context?.scope == target) context = null }
+
     /**
      * Closes the warm session (no entry, no key, no context), unless a starting call is about to take it. What it showed is learned first. One whose
      * setup is still on its way is kept, never presented, until it is answered or [WARM_SLOW_ANSWER_MS] has passed, and learned from then: the Call

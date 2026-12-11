@@ -30,8 +30,9 @@ def test_admission_gateway_ticket_contract_exists_for_authenticated_profile(harn
     assert response.status_code == 200, 'Authenticated canonical admission route is missing'
     value = response.json()
     # attach_frame_limit since CHAT-121 follow-up 4: the phone reads only the keys it knows, so a 1.2.0 app is unaffected.
-    assert set(value) == {'ticket', 'path', 'profile', 'canonical', 'expires_in', 'attach_frame_limit', 'attach_pieces', 'attach_file_limit', 'attach_image_limit'}
+    assert set(value) == {'ticket', 'path', 'profile', 'canonical', 'expires_in', 'attach_frame_limit', 'attach_pieces', 'attach_parallel', 'attach_file_limit', 'attach_image_limit'}
     assert value['attach_frame_limit'] == transport.attach_frame_limit() and value['attach_pieces'] == transport.ATTACH_PIECES == 4
+    assert value['attach_parallel'] == transport.ATTACH_PARALLEL == 3
     assert (value['attach_file_limit'], value['attach_image_limit']) == transport.attach_file_limits()
     assert value['path'] == '/api/plugins/beacon/gateway/ws'
     assert value['profile'] == 'default' and value['canonical'] is True
@@ -455,7 +456,7 @@ def test_the_socket_route_confirms_on_workers_of_its_own_while_admissions_queue(
 
 
 def test_a_socket_that_finds_no_worker_within_its_one_wait_is_refused_with_429(admission_harness, monkeypatch):
-    # CHAT-121 P3-4: each of the socket's five steps before accept could wait 2 s, up to 10 s against the phone's 15 s ready limit,
+    # CHAT-121 P3-4: each of the socket's steps before accept could wait 2 s, up to 10 s against the phone's 15 s ready limit,
     # and a refusal after that wait was the same 403 the phone asks again on. The steps now share one wait, and a socket that found
     # no worker in it is refused with 429 (Starlette's denial response; the dashboard's uvicorn websockets protocol supports it).
     from fastapi import HTTPException
@@ -468,7 +469,7 @@ def test_a_socket_that_finds_no_worker_within_its_one_wait_is_refused_with_429(a
         if not socket_phase:  # the ticket's steps
             return await real(workers, fn, *args, timeout=timeout, wait=wait, keep_place=keep_place)
         waits.append(wait)
-        if len(waits) < 5:  # each step before the exchange gets its worker after 0.1 s
+        if len(waits) < 3:  # the admission and the discovery get their worker after 0.1 s (CHAT-121 P4 joined the admission's proofs)
             await asyncio.sleep(0.1)
             return await real(workers, fn, *args, timeout=timeout, wait=wait, keep_place=keep_place)
         await asyncio.sleep(wait)  # the exchange finds none in what is left of the wait
@@ -483,13 +484,13 @@ def test_a_socket_that_finds_no_worker_within_its_one_wait_is_refused_with_429(a
             pass
     took = time.monotonic() - begun
     assert refused.value.status_code == 429
-    assert len(waits) == 5 and all(a > b for a, b in zip(waits, waits[1:])) and waits[0] <= 0.5, waits
+    assert len(waits) == 3 and all(a > b for a, b in zip(waits, waits[1:])) and waits[0] <= 0.5, waits
     assert took < 0.5 + 0.4, took
     assert not created
 
 
 def test_the_ticket_steps_share_one_wait_and_keep_their_place(admission_harness, monkeypatch):
-    # REVIEW-121B FU-P3-3: the ticket gave each of its five steps its own 2 s wait for a worker, about 10 s in all on a pool that frees now
+    # REVIEW-121B FU-P3-3: the ticket gave each of its steps its own 2 s wait for a worker, about 10 s in all on a pool that frees now
     # and then, and each step went back to the end of the line behind newer requests. Its steps now share one wait, as the socket's do, and
     # every step after the first keeps the request's place.
     _, client, _, transport, _, device, created = admission_harness
@@ -503,9 +504,9 @@ def test_the_ticket_steps_share_one_wait_and_keep_their_place(admission_harness,
     monkeypatch.setattr(transport, 'bounded_call', spy)
     _admit(client, device)
     waits = [wait for wait, _ in steps]
-    assert len(steps) == 5, steps
+    assert len(steps) == 3, steps  # the admission's three proofs are one step (CHAT-121 P4), then discovery and exchange
     assert all(wait is not None for wait in waits) and waits[0] <= 0.5 and all(a > b for a, b in zip(waits, waits[1:])), waits
-    assert [keep for _, keep in steps] == [False, True, True, True, True], steps
+    assert [keep for _, keep in steps] == [False, True, True], steps
 
 
 def test_a_started_request_keeps_its_place_ahead_of_newer_ones(transport):
@@ -657,6 +658,54 @@ def test_a_file_socket_has_a_ticket_of_its_own_and_a_phones_newer_one_ends_its_o
         raw = '{"id":1,"method":"session.info","params":{"profile":"default"}}'
         chat.send_text(raw)
         assert created[0].sent_event.wait(2) and created[0].sent == [raw]
+
+
+def test_files_of_one_message_open_together_and_a_retry_ends_only_its_own(admission_harness):
+    # JOINBFIX-121: a message's files carry their own request ids, so three sockets of one phone open together; a newer socket of the
+    # same id (the phone's next try after this one failed on its side) still ends its older one. The ticket refuses an id it cannot hold.
+    from starlette.websockets import WebSocketDisconnect
+    _, client, _, transport, _, device, created = admission_harness
+    path = '/api/plugins/beacon/gateway/ws'
+    headers = lambda: {'x-beacon-device-id': device}
+
+    def ticket(body):
+        return client.post('/api/plugins/beacon/mobile/gateway-ticket?beacon_profile=default', json=body, headers=headers())
+
+    assert ticket({'purpose': 'file', 'request_id': 'a' * 32}).status_code == 200
+    assert ticket({'purpose': 'file', 'request_id': 'bad id'}).status_code == 400
+    assert ticket({'purpose': 'file', 'request_id': 'a' * 65}).status_code == 400
+    caps = '{"jsonrpc":"2.0","id":"c1","method":"client.capabilities","params":{"server_requests":false}}'
+    resume = '{"jsonrpc":"2.0","id":"r1","method":"session.resume","params":{"profile":"default","session_id":"s","omit_messages":true,"source":"android"}}'
+    frame, pieces = _phone_file(transport, 2048, ident='a1', piece=1024)
+    with client.websocket_connect(path, subprotocols=_protocols(ticket({'purpose': 'file', 'request_id': 'a' * 32}).json()['ticket']), headers=headers()) as first:
+        first.receive_json()
+        first.send_text(caps)
+        first.send_text(resume)
+        with client.websocket_connect(path, subprotocols=_protocols(ticket({'purpose': 'file', 'request_id': 'b' * 32}).json()['ticket']), headers=headers()) as second:
+            second.receive_json()
+            second.send_text(caps)
+            second.send_text(resume)
+            # The second id did not end the first socket: its file still reaches Hermes whole.
+            for piece in pieces:
+                first.send_bytes(piece)
+            until = time.monotonic() + 5
+            while len(created[0].sent) < 3 and time.monotonic() < until:
+                time.sleep(0.01)
+            assert created[0].sent == [caps, resume, frame]
+            # A retry of the first id ends only the first socket, with the normal close.
+            with client.websocket_connect(path, subprotocols=_protocols(ticket({'purpose': 'file', 'request_id': 'a' * 32}).json()['ticket']), headers=headers()) as retry:
+                retry.receive_json()
+                while True:
+                    message = first.receive()
+                    if message['type'] == 'websocket.close':
+                        assert message['code'] == 1000
+                        break
+                for piece in pieces:
+                    second.send_bytes(piece)
+                until = time.monotonic() + 5
+                while len(created[1].sent) < 3 and time.monotonic() < until:
+                    time.sleep(0.01)
+                assert created[1].sent == [caps, resume, frame]  # the other id was left alone
 
 
 def test_admission_requires_existing_owner_and_device_scope(transport):

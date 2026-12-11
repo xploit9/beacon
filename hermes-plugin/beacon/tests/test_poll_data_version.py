@@ -1,6 +1,9 @@
 """The notification long poll does no repeated work: it re-queries only after the database changed and shares its upkeep."""
 from concurrent.futures import ThreadPoolExecutor
+import sqlite3
 import time
+
+import pytest
 
 from test_mobile import harness
 
@@ -77,7 +80,7 @@ def test_long_poll_sees_a_notice_committed_between_its_snapshot_and_its_first_wa
     assert [row['event_id'] for row in response.json()['events']] == [state['event']]
 
 
-def test_long_poll_releases_its_connection(harness, monkeypatch):
+def test_long_poll_uses_pooled_connections_and_releases_its_one_shot_probe(harness, monkeypatch):
     api, client, _, _, _ = harness
     quiet_upkeep(api, monkeypatch)
     monkeypatch.setattr(api, 'POLL_INTERVAL_SECONDS', 0.05)
@@ -92,12 +95,12 @@ def test_long_poll_releases_its_connection(harness, monkeypatch):
     monkeypatch.setattr(api.mobile, 'connect', tracked)
     client.get(EVENTS, params={'wait': 0.3})
 
-    import sqlite3
-    import pytest
-    assert opened
-    for conn in opened:
-        with pytest.raises(sqlite3.ProgrammingError):
-            conn.execute('SELECT 1')
+    pooled = [conn for conn in opened if getattr(conn, '_pooled', False)]
+    probes = [conn for conn in opened if not getattr(conn, '_pooled', False)]
+    # Reads share their thread's connection; the version check gets one one-shot handle, closed after the poll.
+    assert pooled and len(probes) == 1
+    with pytest.raises(sqlite3.ProgrammingError):
+        probes[0].execute('SELECT 1')
 
 
 def test_long_polls_share_one_upkeep_pass_a_second(harness, monkeypatch):

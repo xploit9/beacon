@@ -42,6 +42,25 @@ class CallLinkStateTest {
         assertEquals(Link.OK, link.link)
     }
 
+    /**
+     * ne-fix-b, 10 Dec 2026: the phone's own reach mark is a finding, not an ambiguous request failure, so it loses the link at once and
+     * the call hears it — an answer arriving beside it is never a reason to wait, which sent a hand-over into a silent Hermes.
+     */
+    @Test fun thePhonesReachMarkLosesTheLinkWithoutWaitingOnAnOverlappingAnswer() {
+        var completion: ((Throwable?) -> Unit)? = null
+        var losses = 0
+        val told = mutableListOf<String>()
+        val link = CallLinkState({ 0L }, { replies, _ -> replies.forEach { told += it.result.getString("status") } },
+            lostLink = { losses++ }, verifyOverlap = { completion = it })
+        link.open("w-before", "hermes_work", "w-before", hermes = true, retrySafe = true)
+        link.answered()
+        link.unreachable(CallRequestTimeout())
+        assertNull("a reach mark was sent to the overlap's check", completion)
+        assertEquals(1, losses)
+        assertEquals(Link.LOST, link.link)
+        assertEquals(listOf("hermes_unreachable"), told)
+    }
+
     @Test fun anOlderVerifierCannotRecoverAnOutageAfterANewerGenerationBreaks() {
         var completion: ((Throwable?) -> Unit)? = null
         val link = CallLinkState({ 0L }, { _, _ -> }, verifyOverlap = { completion = it })

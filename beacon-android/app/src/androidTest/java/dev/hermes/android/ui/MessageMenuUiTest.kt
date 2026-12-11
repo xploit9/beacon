@@ -24,6 +24,7 @@ import androidx.test.platform.app.InstrumentationRegistry
 import dev.hermes.android.BeaconTheme
 import dev.hermes.android.BeaconViewModel
 import dev.hermes.android.Message
+import dev.hermes.android.core.Draft
 import dev.hermes.android.core.QueuedMessage
 import dev.hermes.android.core.json
 import dev.hermes.android.uiux.gaps.GapsOwner
@@ -258,8 +259,8 @@ class MessageMenuUiTest {
     @Test fun failedRowUsesTheSameMenuAndDeletesOnlyItsOwnItem() = withClientlessVm(compose) { vm ->
         val failed = QueuedMessage("Book a table.", id = "failed", state = "settled", outcome = "cancelled")
         val waiting = QueuedMessage("Add a window seat.", id = "waiting")
-        // Delete works from the chat's saved box when there is one: a box an earlier run saved for this synthetic chat must not stand in for this one's.
-        runBlocking { vm.app.cache.delete(GapsOwner.session("message-menu-failed"), "draft") }
+        // Delete takes the row from the chat's saved box (outbox 736146da), so this chat's box is saved as the app saves it, replacing any box an earlier run left.
+        runBlocking { vm.app.cache.write(GapsOwner.session("message-menu-failed"), "draft", Draft(queued = listOf(failed, waiting)).encode(), true) }
         compose.runOnIdle {
             vm.openSyntheticChat("message-menu-failed", scoped = true)
             vm.chatFlow.value = vm.chatFlow.value.copy(queued = listOf(failed, waiting))

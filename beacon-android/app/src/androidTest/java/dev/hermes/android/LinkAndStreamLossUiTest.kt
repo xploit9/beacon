@@ -47,7 +47,8 @@ class LinkAndStreamLossUiTest {
         BeaconViewModel::class.java.getDeclaredField(name).apply { isAccessible = true }.set(vm, value)
     }
 
-    private fun withFixture(canonical: Boolean, block: (BeaconViewModel, NativeExperienceFixture) -> Unit) {
+    /** [savedSignIn]: the installed client holds the saved sign-in, as a signed-in app's does; a profile switch must prove it (REVIEW-DELTA12-129 MUST 3). */
+    private fun withFixture(canonical: Boolean, savedSignIn: Boolean = false, block: (BeaconViewModel, NativeExperienceFixture) -> Unit) {
         check(!app.calls.state.value.active && app.calls.service == null) { "Never replace an active real call" }
         val prior = runBlocking { app.preferences.data.first() }
         val fixture = NativeExperienceFixture().apply { canonicalAuthority = canonical }
@@ -58,6 +59,7 @@ class LinkAndStreamLossUiTest {
         val priorOutbox = runBlocking { app.cache.read(fixture.scope.copy(session = ""), dev.hermes.android.OFFLINE_OUTBOX_KIND) }
         lateinit var vm: BeaconViewModel
         var constructed: BeaconViewModel? = null
+        var installed: dev.hermes.android.data.BeaconClient? = null
         try {
             runBlocking {
                 app.preferences.edit { it[stringPreferencesKey("origin")] = ""; it.remove(stringPreferencesKey("busy_send_action")) }
@@ -66,9 +68,10 @@ class LinkAndStreamLossUiTest {
             }
             compose.runOnUiThread { vm = ViewModelProvider(store, viewModelFactory { initializer { BeaconViewModel(app, SavedStateHandle()) } })[BeaconViewModel::class.java] }
             constructed = vm
+            installed = if (savedSignIn) fixture.clientFor(app.auth.read(scope.origin), app.auth) else fixture.client
             compose.runOnIdle {
                 field(vm, "originGeneration", 100)
-                field(vm, "client", fixture.client)
+                field(vm, "client", installed)
                 field(vm, "profileSwitchClientFactoryForTest", { auth: dev.hermes.android.data.AuthContext -> fixture.freshClientFor(auth, app.auth) })
                 field(vm, "sourceScope", scope)
                 flow<AppState>(vm, "_ui").value = AppState(origin = scope.origin, owner = scope.owner, profile = scope.profile, authenticated = true, connected = true, restoringSession = false)
@@ -83,7 +86,7 @@ class LinkAndStreamLossUiTest {
         } finally {
             fixture.holdReady.set(0)
             fixture.releasePromptAcknowledgement()
-            compose.runOnUiThread { constructed?.client?.closeNative(); store.clear(); fixture.client.closeNative() }
+            compose.runOnUiThread { constructed?.client?.closeNative(); store.clear(); installed?.closeNative(); fixture.client.closeNative() }
             runBlocking {
                 cacheKinds.forEach { kind -> priorCache[kind]?.let { app.cache.write(scope, kind, it, true) } ?: app.cache.delete(scope, kind) }
                 priorOutbox?.let { app.cache.write(fixture.scope.copy(session = ""), dev.hermes.android.OFFLINE_OUTBOX_KIND, it, true) }
@@ -205,7 +208,7 @@ class LinkAndStreamLossUiTest {
      * CHATFIX-121 follow-up 3 (Root): "Not sent yet" belongs to its profile. A switch to another profile clears it; the first profile's message still
      * waits, as "Not sent" in its own row.
      */
-    @Test(timeout = 200_000) fun theNotSentYetNoticeBelongsToItsProfile() = withFixture(canonical = true) { vm, fixture ->
+    @Test(timeout = 200_000) fun theNotSentYetNoticeBelongsToItsProfile() = withFixture(canonical = true, savedSignIn = true) { vm, fixture ->
         compose.waitUntil(15_000) { vm.preferences.value.busySendLoaded }
         fixture.holdReady.set(Int.MAX_VALUE)
         // steer-129 part 7: a real drop also ends the sockets already open, as OkHttp reports it (Part 5 keeps the open chat's own).

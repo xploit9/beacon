@@ -1,7 +1,6 @@
 """Hot queries are served by an index, and the connection helpers stay cheap and leak-free."""
 import ast
 import re
-import sqlite3
 from pathlib import Path
 
 import pytest
@@ -34,9 +33,9 @@ def test_query_plan_notices_filters_use_an_index(harness):
             ("SELECT COUNT(*) FROM notices WHERE owner=? AND profile=? AND push='sent'", ('o', 'p')),
             ("SELECT * FROM notices WHERE call_id=? AND owner=? AND profile=? AND state='answered'", ('c', 'o', 'p')),
             ("SELECT * FROM notices WHERE owner=? AND profile=? AND kind IN ('working','approval','clarify') AND activity_key!='' AND state='pending'", ('o', 'p')),
-            ("SELECT id FROM notices WHERE owner=? AND profile=? AND conversation=? AND job_id=? AND kind='task_result' AND expires>? ORDER BY created DESC LIMIT 1", ('o', 'p', 'c', 'j', 0)),
+            ("SELECT id FROM notices WHERE owner=? AND profile=? AND conversation=? AND job_id=? AND kind='task_result' AND expires>? ORDER BY created DESC,rowid DESC LIMIT 1", ('o', 'p', 'c', 'j', 0)),
             ("DELETE FROM notices WHERE expires<? AND NOT(activity_key!='' AND state='pending' AND kind IN ('working','approval','clarify'))", (0,)),
-            ("SELECT json_object('id',n.id) FROM notices n WHERE n.call_id=? AND n.owner=? AND n.profile=? AND n.state='answered' ORDER BY n.created DESC LIMIT 1", ('c', 'o', 'p')),
+            ("SELECT json_object('id',n.id) FROM notices n WHERE n.call_id=? AND n.owner=? AND n.profile=? AND n.state='answered' ORDER BY n.created DESC,n.rowid DESC LIMIT 1", ('c', 'o', 'p')),
         ):
             assert_indexed(conn, 'notices', sql, args, alias='n')
 
@@ -137,24 +136,24 @@ def test_new_indexes_upgrade_an_existing_database_in_place(harness):
         for name in NEW_INDEXES: conn.execute('DROP INDEX ' + name)
         conn.execute("INSERT INTO meta(key,value) VALUES('keep-me',?)", (b'1',))
     mobile._SCHEMA_READY.clear()  # a fresh process meets the old database
+    mobile._LOCAL.connection = None  # ... and has no pooled connection from the old one
     with mobile.connect() as conn:
         names = {r['name'] for r in conn.execute("SELECT name FROM sqlite_master WHERE type='index'")}
         assert set(NEW_INDEXES) <= names
         assert conn.execute("SELECT value FROM meta WHERE key='keep-me'").fetchone()[0] == b'1'
 
 
-def test_connection_context_manager_closes_the_handle_and_commits(harness):
+def test_connection_context_manager_commits_and_rolls_back(harness):
     api = harness[0]
     with api.mobile.connect() as conn:
         conn.execute("INSERT INTO meta(key,value) VALUES('closed-check',?)", (b'1',))
-    with pytest.raises(sqlite3.ProgrammingError):
-        conn.execute('SELECT 1')
+    # A pooled connection belongs to its thread: it stays open for the next caller and has committed this block.
+    assert conn.execute("SELECT COUNT(*) FROM meta WHERE key='closed-check'").fetchone()[0] == 1
     with pytest.raises(RuntimeError):
         with api.mobile.connect() as failing:
             failing.execute("INSERT INTO meta(key,value) VALUES('rolled-back',?)", (b'1',))
             raise RuntimeError('caller failure')
-    with pytest.raises(sqlite3.ProgrammingError):
-        failing.execute('SELECT 1')
+    assert failing.execute("SELECT COUNT(*) FROM meta WHERE key='rolled-back'").fetchone()[0] == 0
     with api.mobile.connect() as conn:
         assert conn.execute("SELECT COUNT(*) FROM meta WHERE key='closed-check'").fetchone()[0] == 1
         assert conn.execute("SELECT COUNT(*) FROM meta WHERE key='rolled-back'").fetchone()[0] == 0

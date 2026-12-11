@@ -79,7 +79,7 @@ class KeepConnectedRecoveryDeviceTest {
                         val elapsed = SystemClock.elapsedRealtime() - from
                         val now = seen()
                         if (trail.lastOrNull()?.substringAfter(": ") != now) trail += "+${elapsed / 1000}s: $now".also { println("K2_TRAIL $step $it") }
-                        if ((control("/__stats")?.optInt("answered_seq") ?: 0) > since.first && keep.getLong(KeepConnectedService.KEY_LAST_RESPONSE, 0) > since.second) {
+                        if ((control("/__stats")?.optInt("answered_seq") ?: 0) > since.first && KeepConnectedService.lastResponseAt() > since.second) {
                             results[step] = elapsed
                             note("$step polled again $elapsed ms after the break ended | ${trail.joinToString(" | ")}")
                             return
@@ -118,7 +118,7 @@ class KeepConnectedRecoveryDeviceTest {
                 control("/__mode?m=slow")
                 val slowFrom = SystemClock.elapsedRealtime()
                 Thread.sleep(45_000)
-                // A held poll then runs 37 s, past its 35 s timeout: one try fails and the next, answered 12 s late, connects.
+                // A held poll now lasts four minutes: a 12 s late answer arrives inside it, and the phone takes it as the answer.
                 awaitPoll("hermes-12s-late", since, 90_000, slowFrom)
                 control("/__mode?m=normal")
 

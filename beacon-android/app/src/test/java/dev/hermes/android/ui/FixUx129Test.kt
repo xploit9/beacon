@@ -49,11 +49,11 @@ class FixUx129Test {
         assertEquals("Markdown's own rule holds for Hermes' replies", "one two", inlineAnnotations(paragraph, Color.Black).text)
     }
 
-    // P1-2: a light card's shadow must not show through its fill.
-    @Test fun lightGlassCardsAreOpaqueAndDarkOnesUnchanged() {
+    // The restored glass uses the original light wash and dark translucency.
+    @Test fun glassUsesItsOriginalTranslucentFills() {
         for (skin in NativeSkins) for (dark in listOf(false, true)) {
             val s = scheme(skin, dark)
-            val expected = if (s.background.luminance() > .5f) 1f else GlassSurfaceOpacity
+            val expected = if (s.background.luminance() > .5f) .44f else .72f
             assertEquals("$skin dark=$dark", expected, nativeGlassFill(s).alpha, .002f)
         }
     }

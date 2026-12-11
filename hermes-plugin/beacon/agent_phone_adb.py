@@ -22,10 +22,11 @@ Nothing here logs or raises with a command's arguments or output: they can hold 
 """
 import base64
 import contextlib
-import os
+import importlib.util
 import socket
 import struct
 import subprocess
+import sys
 import time
 from pathlib import Path
 
@@ -81,16 +82,19 @@ def android_pubkey(public_key):
     return base64.b64encode(blob).decode('ascii') + ' ' + KEY_COMMENT
 
 
+def _atomic():
+    """The save helper beside this file (``atomic_write.py``), loaded by path the way the plugin loads its siblings."""
+    key = 'beacon_atomic_write'
+    if key not in sys.modules:
+        spec = importlib.util.spec_from_file_location(key, Path(__file__).resolve().parent / 'atomic_write.py')
+        module = importlib.util.module_from_spec(spec)
+        sys.modules[key] = module
+        spec.loader.exec_module(module)
+    return sys.modules[key]
+
+
 def _write_private(path, data):
-    path = Path(path)
-    tmp = path.with_name(path.name + '.tmp')
-    flags = os.O_WRONLY | os.O_CREAT | os.O_TRUNC | getattr(os, 'O_BINARY', 0)
-    fd = os.open(tmp, flags, 0o600)
-    try:
-        os.write(fd, data)
-    finally:
-        os.close(fd)
-    os.replace(tmp, path)
+    _atomic().write(path, data, mode=0o600)
 
 
 def generate_phone_key(home):

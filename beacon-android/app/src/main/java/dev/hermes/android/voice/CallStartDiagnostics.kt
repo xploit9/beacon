@@ -3,11 +3,18 @@ package dev.hermes.android.voice
 import dev.hermes.android.core.Scope
 import dev.hermes.android.data.APP_CONNECTION_ERROR
 import dev.hermes.android.data.ApiFailure
+import dev.hermes.android.data.DeviceRemovedFailure
+import dev.hermes.android.data.LoopbackSessionRefreshFailed
+import dev.hermes.android.data.NativeAuthException
+import dev.hermes.android.data.NativeAuthExpiredException
 import dev.hermes.android.data.requestNeverSent
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.async
 import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.selects.select
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
@@ -15,6 +22,8 @@ import kotlinx.coroutines.withTimeoutOrNull
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
+import java.io.IOException
+import java.util.UUID
 
 /** The short reach probe while the saved sign-in is reconnecting. */
 internal const val GRANT_REACH_MS = 3_000L
@@ -22,8 +31,20 @@ internal const val GRANT_REACH_MS = 3_000L
 private const val OUTGOING_ADMISSION_MS = 15_000L
 /** A callback's answer does more than a grant and Hermes takes the one-time invitation with it: a slow answer is waited for, as in 1.2.0. */
 internal const val CALLBACK_ANSWER_REACH_MS = 15_000L
-/** The reach budget of a call's first request: the grant, or the answer to a callback ([callbackAnswer]). */
+internal const val CALL_GRANT_TOTAL_MS = 28_500L
+internal const val CALL_CONNECT_DEADLINE_MS = 32_000L
+/** Hedge times from the grant attempt's start: a lost reply is retried while the first copy is still in flight. */
+private val GRANT_HEDGE_OFFSETS_MS = listOf(0L, 1_000L, 2_500L, 5_000L, 9_000L, 14_000L, 20_500L, 25_500L)
+/** Sequential retry times for a plugin that has not proved idempotent admission. */
+private val GRANT_RETRY_OFFSETS_MS = listOf(15_500L, 20_500L, 25_500L)
+/** A hedged copy may retry a 5xx: its route answers from the stored call. */
+private fun ApiFailure.transientHedgeFailure(): Boolean = status in setOf(408, 429) || status in 500..599
+/** The legacy start keeps its old policy: a 5xx can follow a committed call, so only 408 and 429 are retried. */
+private fun ApiFailure.transientLegacyFailure(): Boolean = status in setOf(408, 429)
+/** The reach budget of a single outgoing request or a callback answer. */
 internal fun callStartReachMs(callbackAnswer: Boolean): Long = if (callbackAnswer) CALLBACK_ANSWER_REACH_MS else OUTGOING_ADMISSION_MS
+
+internal fun newCallRequestId(): String = UUID.randomUUID().toString().replace("-", "")
 
 /** Hermes returned no grant within this request's budget. */
 internal class HermesUnreachable(beforeWrite: Boolean = false) : java.net.SocketTimeoutException(
@@ -43,7 +64,7 @@ internal suspend fun reachHermes(reachMs: Long = GRANT_REACH_MS, unreachable: (T
     throw failure
 }
 
-/** Give a sent grant the admission budget while preserving the short deadline to reach Hermes. */
+/** A grant with no existing chat gets one try so a lost answer cannot create a second chat. */
 internal suspend fun reachCallGrant(unreachable: (Throwable) -> Unit, request: suspend (() -> Unit) -> JSONObject): JSONObject =
     reachHermes(callStartReachMs(callbackAnswer = false), unreachable) {
         coroutineScope {
@@ -59,6 +80,123 @@ internal suspend fun reachCallGrant(unreachable: (Throwable) -> Unit, request: s
             reply.await()
         }
     }
+
+/**
+ * Sends one call start's grant until a reply arrives. [hedge] is true only when the call's context proved the
+ * plugin answers a repeated client_request_id from the stored call: then every copy uses that idempotent route on a
+ * fresh connection, and a lost reply is recovered by the next copy. Without that proof the copies stay sequential on
+ * the route every plugin serves, so an older plugin never sees two live starts and cannot create a duplicate call.
+ */
+internal suspend fun retryCallGrant(
+    body: JSONObject,
+    elapsedMs: () -> Long,
+    unreachable: (Throwable) -> Unit,
+    hedge: Boolean,
+    hedgedRequest: (suspend (JSONObject, Long, () -> Unit) -> JSONObject)? = null,
+    onRouteMissing: () -> Unit = {},
+    request: suspend (JSONObject, Long, () -> Unit) -> JSONObject,
+): JSONObject = if (hedge) hedgedCallGrant(body, elapsedMs, unreachable, hedgedRequest ?: request, onRouteMissing)
+                else sequentialCallGrant(body, elapsedMs, unreachable, request)
+
+/**
+ * A plugin with idempotent admission: every copy uses the route only that plugin serves. If the route is absent the
+ * capability was stale; the start ends here instead of falling back to the old route and risking a second call.
+ */
+private suspend fun hedgedCallGrant(
+    body: JSONObject,
+    elapsedMs: () -> Long,
+    unreachable: (Throwable) -> Unit,
+    request: suspend (JSONObject, Long, () -> Unit) -> JSONObject,
+    onRouteMissing: () -> Unit,
+): JSONObject = coroutineScope {
+    require(body.optString("conversation_id").isNotBlank())
+    val wroteAny = java.util.concurrent.atomic.AtomicBoolean(false)
+    val routeMissing = java.util.concurrent.atomic.AtomicBoolean(false)
+    val outcome = CompletableDeferred<JSONObject>()
+    val jobs = mutableListOf<Job>()
+    suspend fun attempt(offset: Long) {
+        delay((offset - elapsedMs()).coerceAtLeast(0))
+        if (outcome.isCompleted || routeMissing.get()) return
+        val replyMs = minOf(OUTGOING_ADMISSION_MS, CALL_GRANT_TOTAL_MS - elapsedMs())
+        if (replyMs <= 0) return
+        try {
+            val reply = withTimeoutOrNull(replyMs) { request(body, replyMs) { wroteAny.set(true) } }
+            if (reply != null) { outcome.complete(reply); return }
+        } catch (error: CancellationException) {
+            throw error
+        } catch (error: ApiFailure) {
+            // The route is only absent when the cached capability was stale: an old plugin answers the GET/DELETE
+            // shape with 405, or no route at all with FastAPI's own 404.
+            if (error.status == 405 || error.status == 404 && error.message == "Not Found") {
+                if (routeMissing.compareAndSet(false, true)) { onRouteMissing(); outcome.completeExceptionally(error) }
+                return
+            }
+            if (!error.transientHedgeFailure()) { outcome.completeExceptionally(error); return }
+        } catch (error: IOException) {
+            if (error is DeviceRemovedFailure || error is LoopbackSessionRefreshFailed ||
+                error is NativeAuthException || error is NativeAuthExpiredException) {
+                outcome.completeExceptionally(error); return
+            }
+        }
+    }
+    for (offset in GRANT_HEDGE_OFFSETS_MS) jobs += launch { attempt(offset) }
+    jobs += launch {
+        delay((CALL_GRANT_TOTAL_MS - elapsedMs()).coerceAtLeast(0))
+        outcome.completeExceptionally(HermesUnreachable(beforeWrite = !wroteAny.get()))
+    }
+    try {
+        outcome.await()
+    } catch (error: Throwable) {
+        if (error is HermesUnreachable) unreachable(error)
+        throw error
+    } finally {
+        jobs.forEach { it.cancel() }
+    }
+}
+
+/** An older or unknown plugin: one attempt at a time, later copies only after a failure. */
+private suspend fun sequentialCallGrant(
+    body: JSONObject,
+    elapsedMs: () -> Long,
+    unreachable: (Throwable) -> Unit,
+    request: suspend (JSONObject, Long, () -> Unit) -> JSONObject,
+): JSONObject {
+    require(body.optString("conversation_id").isNotBlank())
+    var wroteAny = false
+    var neverSentAttempts = 0
+    try {
+        return reachCallGrant({}) { written ->
+            request(body, OUTGOING_ADMISSION_MS) { wroteAny = true; written() }
+        }
+    } catch (error: ApiFailure) {
+        if (!error.transientLegacyFailure()) throw error
+    } catch (error: IOException) {
+        if (error is DeviceRemovedFailure || error is LoopbackSessionRefreshFailed ||
+            error is NativeAuthException || error is NativeAuthExpiredException) throw error
+        if (!wroteAny) neverSentAttempts++
+    }
+    for ((index, offset) in GRANT_RETRY_OFFSETS_MS.withIndex()) {
+        delay((offset - elapsedMs()).coerceAtLeast(0))
+        val deadline = GRANT_RETRY_OFFSETS_MS.getOrNull(index + 1) ?: CALL_GRANT_TOTAL_MS
+        val replyMs = minOf(GRANT_REACH_MS, deadline - elapsedMs())
+        if (replyMs <= 0) continue
+        try {
+            val reply = withTimeoutOrNull(replyMs) { request(body, replyMs) { wroteAny = true } }
+            if (reply != null) return reply
+        } catch (error: ApiFailure) {
+            if (!error.transientLegacyFailure()) throw error
+            neverSentAttempts = 0
+            continue
+        } catch (error: IOException) {
+            if (error is DeviceRemovedFailure || error is LoopbackSessionRefreshFailed ||
+                error is NativeAuthException || error is NativeAuthExpiredException) throw error
+        }
+        if (!wroteAny && ++neverSentAttempts == 3) break
+    }
+    val failure = HermesUnreachable(beforeWrite = !wroteAny)
+    unreachable(failure)
+    throw failure
+}
 
 /**
  * The plugin's few call-start refusals already written for the owner. Their exact words are in the catalog, so Arabic reads them
@@ -168,6 +306,10 @@ internal fun callStartRow(eventId: String, callId: String?, tappedAtEpochMs: Lon
 internal fun takesStartDiagnostics(context: JSONObject): Boolean =
     context.optInt("call_contract", 0) >= 3 && context.optJSONObject("call_capabilities")?.optBoolean("call_diagnostics") == true
 
+/** Whether this Hermes answers a repeated call start from the stored call, so copies of one start may overlap safely. */
+internal fun takesIdempotentGrant(context: JSONObject): Boolean =
+    context.optInt("call_contract", 0) >= 3 && context.optJSONObject("call_capabilities")?.optBoolean("idempotent_grant") == true
+
 /** Whether this Hermes takes a call's in-call network samples (a 1.2.8 plugin refuses a row that carries them). */
 internal fun takesNetworkDiagnostics(context: JSONObject): Boolean =
     context.optInt("call_contract", 0) >= 3 && context.optJSONObject("call_capabilities")?.optBoolean("network_diagnostics") == true
@@ -204,6 +346,10 @@ internal class CallStartDiagnostics(private val file: File, private val now: () 
     }
 
     fun record(scope: Scope, row: JSONObject) = synchronized(lock) {
+        // Lane applog: a call that could not start is one short row for Hermes, beside the fuller call record.
+        row.optString("failed_stage").takeIf(String::isNotBlank)?.let { stage ->
+            dev.hermes.android.data.AppLog.record("call_start_failed", "stage " + stage.take(24) + " " + row.optString("shown").take(24), error = true)
+        }
         save((load() + JSONObject().put("scope", key(scope)).put("saved_at", now()).put("row", row)).takeLast(maxRows))
     }
     fun pending(scope: Scope): List<JSONObject> = synchronized(lock) { key(scope).let { k -> load().filter { it.optString("scope") == k }.map { it.getJSONObject("row") } } }

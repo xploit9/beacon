@@ -45,9 +45,9 @@ internal class CanonicalStoreFixture {
             else -> error("Unexpected preference operation: ${method.name}")
         }
     } as SharedPreferences
-    fun newStore() = AuthStore(object : ContextWrapper(null) {
+    fun newStore(cipher: AppCipher = AppCipher()) = AuthStore(object : ContextWrapper(null) {
         override fun getSharedPreferences(ignored: String, mode: Int) = prefs
-    }, AppCipher())
+    }, cipher)
 }
 
 class AuthStoreTest {

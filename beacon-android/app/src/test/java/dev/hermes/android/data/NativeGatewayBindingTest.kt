@@ -8,6 +8,8 @@ import okhttp3.*
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.ResponseBody.Companion.toResponseBody
 import okio.ByteString
+import okio.ByteString.Companion.encodeUtf8
+import okio.ByteString.Companion.toByteString
 import org.json.JSONArray
 import org.json.JSONObject
 import org.junit.Assert.*
@@ -45,6 +47,8 @@ class NativeGatewayBindingTest {
         val fileFirst = mutableListOf<Int>()
         /** How many next sockets that carry a file's pieces are lost at their sixth piece (a link that cannot carry the file: Hermes' dashboard closes it). */
         var socketDrops = 0
+        /** Opt-in capture at WebSocket.send, including the piece that a failed attempt drops. */
+        var fileAttempts: MutableList<FileAttempt>? = null
         /** The chat's socket is lost under a file sent in one text frame (data_url), as Hermes' dashboard closes one whose pong waits behind it. */
         var loseSocketOnTextFile = false
         /** The chat's own socket is lost at a file socket's this-many-th piece (0: never): a deep drop on the one upload queue takes it with the file's pieces. */
@@ -52,6 +56,9 @@ class NativeGatewayBindingTest {
         /** Every socket lost, the tickets asked for a file's own socket ({"purpose": "file"}), and what those answer (null: as relayStatus). */
         val lostSockets = mutableListOf<WebSocket>()
         var fileTickets = 0
+        /** The body of each file ticket this wire asked for, in order (JOINBFIX-121: its own request id). */
+        val fileTicketBodies = java.util.Collections.synchronizedList(mutableListOf<String>())
+        @Volatile var fileSocketIndex = 0
         var fileTicketStatus: Int? = null
         /** The plugin's rule across one phone's clients (canonical_transport file_phones): a newer file socket ends the older one. Shared by every Wire of one phone. */
         var filePhone: FilePhone? = null
@@ -86,9 +93,10 @@ class NativeGatewayBindingTest {
                 httpRequests += request
                 val relay = request.url.encodedPath == "/api/plugins/beacon/mobile/gateway-ticket"
                 // A file's own socket (form 4) asks its ticket with {"purpose": "file"}; the plugin's answer says so.
-                val file = relay && request.body?.let { okio.Buffer().also(it::writeTo).readUtf8() }.orEmpty().contains("\"purpose\":\"file\"")
+                val ticketBody = request.body?.let { okio.Buffer().also(it::writeTo).readUtf8() }.orEmpty()
+                val file = relay && ticketBody.contains("\"purpose\":\"file\"")
                 if (relay && !file) onTicket?.invoke()
-                if (file) fileTickets++
+                if (file) { fileTickets++; fileTicketBodies += ticketBody }
                 val status = if (file) fileTicketStatus ?: relayStatus else if (relay) relayStatus else 200
                 val body = if (file && status == 200) JSONObject(relayBody).put("purpose", "file").put("ticket", "fixture-file-ticket").toString()
                     else if (relay) relayBody else json("ticket" to "fixture-ticket").toString()
@@ -106,6 +114,8 @@ class NativeGatewayBindingTest {
             connectionFrames += connectionMessages
             // A file's own socket leaves the chat's socket and listener where they are, for the tests that speak on them.
             val fileSocket = request.header("Sec-WebSocket-Protocol").orEmpty().contains("fixture-file-ticket")
+            val fileKey = if (fileSocket) synchronized(this) { fileTicketBodies.getOrNull(fileSocketIndex++) }
+                .let { body -> runCatching { JSONObject(body.orEmpty()).optString("request_id") }.getOrDefault("") } else ""
             val wire = this  // for a file socket's own fake to reach the chat's socket and listener
             val silent = fileSocket && silentFileSockets > 0 && run { silentFileSockets--; true }
             if (!fileSocket) this.listener = listener
@@ -122,6 +132,7 @@ class NativeGatewayBindingTest {
                 private var ident = ""
                 private var held = 0L
                 private var filePieces = 0
+                private var capturedAttempt: FileAttempt? = null
                 // As the plugin's relay (follow-ups 6 and 8): a header with the frame's text around the file's base64, then the base64, each piece acknowledged
                 // with the base64 held; the frame is joined from them and Hermes gets it as text. A file it cannot take now is answered "busy" at the header,
                 // one it gives up on "stalled", and its pieces are dropped.
@@ -132,6 +143,9 @@ class NativeGatewayBindingTest {
                     when (bytes[0].toInt()) {
                         3 -> {
                             val head = JSONObject(bytes.substring(1).utf8()).also { header = it }
+                            capturedAttempt = fileAttempts?.let { attempts ->
+                                FileAttempt(attempts.size + 1, connectionIndex + 1).also(attempts::add)
+                            }
                             ident = JSONObject(head.getString("head") + head.getString("tail")).getString("id")
                             held = 0; filePieces = 0; fileLargest += 0; fileFirst += 0
                             refused = pieceBusy
@@ -140,6 +154,7 @@ class NativeGatewayBindingTest {
                             return true
                         }
                         0, 1 -> {
+                            capturedAttempt?.pieces?.add(bytes)
                             val last = bytes[0].toInt() == 1
                             if (refused) { if (last) { header = null; refused = false }; return true }
                             fileLargest[fileLargest.lastIndex] = maxOf(fileLargest.last(), bytes.size - 1)
@@ -245,19 +260,81 @@ class NativeGatewayBindingTest {
             listener.onOpen(socket, Response.Builder().request(request).protocol(Protocol.HTTP_1_1).code(101).message("Fixture").build())
             if (advertiseReady) listener.onMessage(socket, json("jsonrpc" to "2.0", "method" to "event", "params" to json("type" to "gateway.ready", "payload" to if (canonical) json("session_authority" to true) else json())).toString())
             // The plugin accepted it: the phone's older file socket ends with a normal close.
-            if (fileSocket) filePhone?.accept(socket) { socket.ended = true; listener.onClosing(socket, 1000, "a newer file socket") }
+            if (fileSocket) filePhone?.accept(socket, fileKey) { socket.ended = true; listener.onClosing(socket, 1000, "a newer file socket") }
             return socket
         }
     }
 
-    /** One phone's file sockets as the plugin keeps them (canonical_transport.file_phones): accepting a newer one ends the older one that is still open. */
+    private class FileAttempt(val number: Int, val socket: Int) {
+        // ByteString is immutable. Retain send()'s input without changing the fixture's Buffer or its read path.
+        val pieces = mutableListOf<ByteString>()
+
+        fun sample(offset: Int): String {
+            var start = 0
+            for ((index, frame) in pieces.withIndex()) {
+                val end = start + frame.size - 1
+                if (offset < end) {
+                    val at = 1 + offset - start
+                    val hex = frame.substring(at, minOf(at + 32, frame.size)).hex()
+                    return "try=$number socket=$socket piece=${index + 1} pieceOffset=${at - 1} sendHex=$hex"
+                }
+                start = end
+            }
+            return "try=$number socket=$socket piece=missing sendHex="
+        }
+    }
+
+    private fun assertFilePieceBytes(wire: Wire, source: java.io.File, joined: String? = null) {
+        val attempts = checkNotNull(wire.fileAttempts)
+        assertTrue("captured the file's send() calls", attempts.isNotEmpty() && attempts.all { it.pieces.isNotEmpty() })
+        // Okio's encoder is independent of the app's java.util.Base64 encoder.
+        val expected = source.readBytes().toByteString().base64().encodeUtf8()
+        val prefix = "data:application/pdf;base64,"
+        val actual = joined?.removePrefix(prefix)
+        val expectedHex = { offset: Int ->
+            expected.substring(offset, minOf(offset + 32, expected.size)).hex()
+        }
+        val diagnostics = mutableListOf<String>()
+        for (attempt in attempts) {
+            var start = 0
+            for (frame in attempt.pieces) {
+                val size = frame.size - 1
+                if (!frame.rangeEquals(1, expected, start, size)) {
+                    val inRange = minOf(size, expected.size - start)
+                    val mismatch = (0 until inRange).firstOrNull { frame[it + 1] != expected[start + it] } ?: inRange
+                    val offset = start + mismatch
+                    diagnostics += "send mismatch base64Offset=$offset expectedHex=${expectedHex(offset)} ${attempt.sample(offset)}"
+                    break
+                }
+                start += size
+            }
+        }
+        if (joined != null && joined != prefix + expected.utf8()) {
+            val body = checkNotNull(actual)
+            val inRange = minOf(body.length, expected.size)
+            val offset = (0 until inRange).firstOrNull { body[it].code != expected[it].toInt() } ?: inRange
+            val joinedHex = body.substring(offset, minOf(offset + 32, body.length)).encodeUtf8().hex()
+            diagnostics += "joined mismatch base64Offset=$offset expectedLength=${expected.size} actualLength=${body.length} " +
+                "expectedHex=${expectedHex(offset)} joinedHex=$joinedHex ${attempts.last().sample(offset)}"
+        }
+        assertTrue(diagnostics.joinToString("\n"), diagnostics.isEmpty())
+    }
+
+    /** One phone's file sockets as the plugin keeps them (canonical_transport.file_phones): a newer socket of the same request id ends
+     *  its older one; different files (different ids) open together. */
     private class FilePhone {
-        private var current: Pair<WebSocket, () -> Unit>? = null
+        private val current = mutableMapOf<String, Pair<WebSocket, () -> Unit>>()
         @Volatile var opened = 0
+        @Volatile var maxOpen = 0
         @Volatile var ended = 0
-        @Synchronized fun accept(socket: WebSocket, end: () -> Unit) { opened++; current?.let { ended++; it.second() }; current = socket to end }
+        @Synchronized fun accept(socket: WebSocket, key: String, end: () -> Unit) {
+            opened++
+            current[key]?.let { ended++; it.second() }
+            current[key] = socket to end
+            maxOpen = maxOf(maxOpen, current.size)
+        }
         /** A socket that closed or was cancelled is no longer the phone's file socket. */
-        @Synchronized fun release(socket: WebSocket) { if (current?.first === socket) current = null }
+        @Synchronized fun release(socket: WebSocket) { current.entries.removeAll { it.value.first === socket } }
     }
 
     private fun relayTicket(profile: String = "default") = json(
@@ -919,7 +996,7 @@ class NativeGatewayBindingTest {
         val file = java.io.File.createTempFile("synthetic", ".pdf").apply { writeBytes(ByteArray(9 * 1024 * 1024) { (it * 31 % 251).toByte() }); deleteOnExit() }
         val limits = relayTicket().put("attach_frame_limit", 384L * 1024 * 1024).put("attach_pieces", ATTACHMENT_PIECES_FORM).put("attach_file_limit", 256L * 1024 * 1024)
         for (stalls in listOf(2, 3)) {
-            val wire = Wire().apply { canonical = true; runtime = "stored-a"; relayStatus = 200; relayBody = limits.toString(); pieceStalls = stalls }
+            val wire = Wire().apply { canonical = true; runtime = "stored-a"; relayStatus = 200; relayBody = limits.toString(); pieceStalls = stalls; fileAttempts = mutableListOf() }
             try {
                 val binding = wire.client.nativeSession("stored-a")
                 val lease = wire.client.nativeTurnLease(binding.storedSessionId, binding.runtimeSessionId)
@@ -931,11 +1008,12 @@ class NativeGatewayBindingTest {
                 if (stalls == 2) {
                     assertTrue("${sent.exceptionOrNull()}", sent.isSuccess)
                     val frame = wire.connectionFrames.flatten().single { it.optString("method") == "file.attach" }.getJSONObject("params")
-                    assertEquals("data:application/pdf;base64," + java.util.Base64.getEncoder().encodeToString(file.readBytes()), frame.getString("data_url"))
+                    assertFilePieceBytes(wire, file, frame.getString("data_url"))
                 } else {
                     val failure = sent.exceptionOrNull()
                     assertTrue("$failure", failure is AttachmentStalled && waitsForOwner(failure))
                     assertTrue(wire.methods.none { it == "file.attach" })
+                    assertFilePieceBytes(wire, file)
                 }
             } finally { wire.client.closeNative() }
         }
@@ -951,7 +1029,7 @@ class NativeGatewayBindingTest {
         val file = java.io.File.createTempFile("synthetic", ".pdf").apply { writeBytes(ByteArray(9 * 1024 * 1024) { (it * 37 % 241).toByte() }); deleteOnExit() }
         val limits = relayTicket().put("attach_frame_limit", 384L * 1024 * 1024).put("attach_pieces", ATTACHMENT_PIECES_FORM).put("attach_file_limit", 256L * 1024 * 1024)
         for (drops in listOf(2, 3)) {
-            val wire = Wire().apply { canonical = true; runtime = "stored-a"; relayStatus = 200; relayBody = limits.toString(); socketDrops = drops }
+            val wire = Wire().apply { canonical = true; runtime = "stored-a"; relayStatus = 200; relayBody = limits.toString(); socketDrops = drops; fileAttempts = mutableListOf() }
             try {
                 val binding = wire.client.nativeSession("stored-a")
                 val chat = wire.socket
@@ -971,11 +1049,12 @@ class NativeGatewayBindingTest {
                 if (drops == 2) {
                     assertTrue("${sent.exceptionOrNull()}", sent.isSuccess)
                     val frame = wire.connectionFrames.flatten().single { it.optString("method") == "file.attach" }.getJSONObject("params")
-                    assertEquals("data:application/pdf;base64," + java.util.Base64.getEncoder().encodeToString(file.readBytes()), frame.getString("data_url"))
+                    assertFilePieceBytes(wire, file, frame.getString("data_url"))
                 } else {
                     val failure = sent.exceptionOrNull()
                     assertTrue("$failure", failure is AttachmentStalled && waitsForOwner(failure))
                     assertTrue(wire.methods.none { it == "file.attach" })
+                    assertFilePieceBytes(wire, file)
                 }
                 // The turn goes on, on the chat's same socket.
                 val submitted = runCatching { wire.client.nativeTurnRpc(lease, "prompt.submit", json("session_id" to binding.runtimeSessionId, "text" to "after the file", "submission_id" to "sub-$drops")) }
@@ -1036,6 +1115,36 @@ class NativeGatewayBindingTest {
             assertEquals("a file socket is never ended by a newer one", 0, phone.ended)
             assertEquals("one file socket each", listOf(1, 1), wires.map { it.fileTickets })
             wires.forEach { wire -> assertEquals(1, wire.connectionFrames.flatten().count { it.optString("method") == "file.attach" }) }
+        } finally { hold.complete(Unit); wires.forEach { it.client.closeNative() } }
+    }
+
+    /**
+     * JOINBFIX-121: a plugin that advertises `attach_parallel` gives every file of a message its own request id, so the message's three
+     * files open their sockets together instead of waiting for each other. A plugin without the key keeps the one-at-a-time path (the
+     * tests above).
+     */
+    @Test(timeout = 30_000) fun aPluginThatTakesFilesTogetherOpensThreeFileSocketsAtOnceWithTheirOwnIds() = runBlocking {
+        val file = java.io.File.createTempFile("synthetic", ".pdf").apply { writeBytes(ByteArray(300 * 1024) { (it * 29 % 247).toByte() }); deleteOnExit() }
+        val limits = relayTicket().put("attach_frame_limit", 384L * 1024 * 1024).put("attach_pieces", ATTACHMENT_PIECES_FORM)
+            .put("attach_file_limit", 256L * 1024 * 1024).put("attach_parallel", 3)
+        val phone = FilePhone()
+        val hold = CompletableDeferred<Unit>()
+        val wires = List(3) { Wire().apply { canonical = true; runtime = "stored-a"; relayStatus = 200; relayBody = limits.toString(); filePhone = phone; holdFileAnswers = hold } }
+        try {
+            val sends = wires.map { wire ->
+                val binding = wire.client.nativeSession("stored-a")
+                val lease = wire.client.nativeTurnLease(binding.storedSessionId, binding.runtimeSessionId)
+                async(Dispatchers.IO) { runCatching { wire.client.nativeTurnRpc(lease, "file.attach", json("session_id" to binding.runtimeSessionId, "name" to "a.pdf"),
+                    InlineFile(file, "data_url", "data:application/pdf;base64,")) } }
+            }
+            withTimeoutOrNull(8_000) { while (phone.opened < 3) delay(10) }
+            assertEquals("all three file sockets opened before any was answered", 3, phone.opened)
+            assertEquals("three sockets open at once", 3, phone.maxOpen)
+            assertEquals("none ended by a newer one", 0, phone.ended)
+            val ids = wires.flatMap { it.fileTicketBodies }.map { JSONObject(it).optString("request_id") }
+            assertEquals("a request id on each file ticket", 3, ids.filter(String::isNotBlank).toSet().size)
+            hold.complete(Unit)
+            sends.awaitAll().forEachIndexed { at, sent -> assertTrue("file $at: ${sent.exceptionOrNull()}", sent.isSuccess) }
         } finally { hold.complete(Unit); wires.forEach { it.client.closeNative() } }
     }
 

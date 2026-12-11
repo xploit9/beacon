@@ -239,19 +239,16 @@ internal fun drawerUpdateReady(state: AppUpdateUi): Boolean = state.supported &&
 }
 
 @Composable private fun NavigationTile(name: String, botMode: Boolean, active: Boolean, enabled: Boolean, updateReady: Boolean, onClick: () -> Unit, modifier: Modifier = Modifier) {
-    val fill = if (active) MaterialTheme.colorScheme.secondaryContainer else Color.Transparent
+    val fill = if (active) MaterialTheme.colorScheme.secondaryContainer else MaterialTheme.colorScheme.surfaceContainerHigh
     val waiting = if (updateReady) uiText("Update ready") else ""
     Surface(
         onClick = onClick, enabled = enabled,
         modifier = modifier.semantics { role = Role.Button; selected = active; if (updateReady) stateDescription = waiting }.testTag("navigation-${name.lowercase()}"),
-        shape = RoundedCornerShape(16.dp), color = fill,
+        shape = RoundedCornerShape(12.dp), color = fill, border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
     ) {
         Column(Modifier.fillMaxWidth().heightIn(min = 64.dp).padding(horizontal = 4.dp, vertical = 10.dp), horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.spacedBy(5.dp)) {
             Box {
-                // Each destination in its own tone, the same family as the Settings tiles.
-                Box(Modifier.size(30.dp).background(lanternTone(name), RoundedCornerShape(9.dp)), contentAlignment = Alignment.Center) {
-                    Icon(navigationIcon(name), null, Modifier.size(18.dp), tint = Color.White)
-                }
+                Icon(navigationIcon(name), null, Modifier.size(20.dp), tint = if (LocalGlassEnabled.current) MaterialTheme.colorScheme.primary else LocalContentColor.current)
                 if (updateReady) UpdateDot(fill, Modifier.align(Alignment.TopEnd).offset(x = 5.dp, y = (-4).dp))
             }
             Text(uiText(if (botMode) navigationBotLabel(name) else navigationLabel(name)), style = MaterialTheme.typography.labelMedium, maxLines = 1, overflow = TextOverflow.Ellipsis)
@@ -263,10 +260,10 @@ internal fun drawerUpdateReady(state: AppUpdateUi): Boolean = state.supported &&
 @Composable private fun NavigationMoreTile(onClick: () -> Unit, modifier: Modifier = Modifier) {
     Surface(
         onClick = onClick, modifier = modifier.fillMaxWidth().semantics { role = Role.Button }.testTag("navigation-more"),
-        shape = RoundedCornerShape(16.dp), color = MaterialTheme.colorScheme.surfaceContainerHigh,
+        shape = RoundedCornerShape(12.dp), color = MaterialTheme.colorScheme.surfaceContainerHigh, border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
     ) {
         Row(Modifier.fillMaxWidth().heightIn(min = 56.dp).padding(horizontal = 16.dp), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(12.dp)) {
-            Icon(Icons.Rounded.MoreHoriz, null, Modifier.size(20.dp))
+            Icon(Icons.Rounded.MoreHoriz, null, Modifier.size(20.dp), tint = if (LocalGlassEnabled.current) MaterialTheme.colorScheme.primary else LocalContentColor.current)
             Text(uiText("More"), Modifier.weight(1f), style = MaterialTheme.typography.labelLarge)
             Icon(Icons.AutoMirrored.Rounded.KeyboardArrowRight, null, Modifier.size(20.dp))
         }
@@ -302,7 +299,7 @@ internal fun drawerUpdateReady(state: AppUpdateUi): Boolean = state.supported &&
     expanded: Boolean, width: Dp, catalog: JSONObject?, profileRows: List<JSONObject>, currentProfile: String,
     onDismiss: () -> Unit, onChoose: (String) -> Unit, onRetry: () -> Unit, onManage: () -> Unit,
 ) {
-    DropdownMenu(expanded = expanded, onDismissRequest = onDismiss, modifier = (if (width > 0.dp) Modifier.width(width) else Modifier).testTag("navigation-profile-menu")) {
+    GlassDropdownMenu(expanded = expanded, onDismissRequest = onDismiss, modifier = (if (width > 0.dp) Modifier.width(width) else Modifier).testTag("navigation-profile-menu")) {
         when {
             catalog == null || catalog.optBoolean("_loading") -> {
                 val loading = uiText("Loading profiles…")

@@ -21,7 +21,7 @@ INSTANT = 1.0
 import yaml
 
 from test_gateway_tools import Mobile, _hermes_agent_source
-from mcp_fixtures import mcp_source, native_mcp
+from mcp_fixtures import manager_layout, mcp_source, native_mcp, use_flat_mcp
 
 ROOT = Path(__file__).resolve().parents[1]
 spec = importlib.util.spec_from_file_location('beacon_mcp_cache_test', ROOT / 'gateway_tools.py')
@@ -110,7 +110,8 @@ def hermes(shared_home, tmp_path, monkeypatch):
     g.CATALOG_CACHE.clear()
     g.CATALOG_SETTLED.clear()
     monkeypatch.setattr(g.NativeMcp, '_seen', threading.local())
-    monkeypatch.setattr(core, '_MCP_DISCOVERY_LOCK_PATH', None)
+    if not manager_layout(source):
+        monkeypatch.setattr(core, '_MCP_DISCOVERY_LOCK_PATH', None)
     monkeypatch.setattr(g, 'native_catalog', lambda: [])
     saved = {name: (dict(value) if isinstance(value, dict) else set(value)) for name in LEDGERS
              for value in [getattr(core, name, None)] if value is not None}
@@ -189,6 +190,33 @@ def tool_named(api, profile, name):
 
 # --- the cache makes a cold process complete and instant ---------------------------------------------------------
 
+def test_beacon_lists_a_tool_from_the_real_hermes_schema_cache(tmp_path, monkeypatch, caplog):
+    source = _hermes_agent_source()
+    monkeypatch.syspath_prepend(str(source))
+    monkeypatch.setenv('HERMES_HOME', str(tmp_path))
+    from tools.registry import registry
+    cache = native_mcp('schema_cache')
+    server = 'beacon_catalogue_fixture'
+    config = server_config(server)
+    (tmp_path / 'config.yaml').write_text(yaml.safe_dump({'mcp_servers': {server: config}}), encoding='utf-8')
+    cache.write_cache_entry(server, cache.config_fingerprint(config), tools=tool_entries(server, 2))
+    try:
+        rows = [row for row in g.NativeMcp().catalog(discover=False) if row.get('_server') == server]
+        assert {(row['_raw'], row['read_only']) for row in rows} == {
+            (f'delete_{server}_0', False), (f'search_{server}_1', True),
+        }
+        from test_mobile import load_private
+        plugin = load_private('__init__')
+        read = next(row for row in rows if row['read_only'])
+        assert plugin._mcp_tool_entry(read['name'], None) == (read['_raw'], True, server, 'full')
+        assert 'Beacon could not load the Hermes MCP catalogue' not in caplog.text
+    finally:
+        native_mcp('discovery')._forget_lazy_server(native_mcp('scope')._resolve_server_key(server))
+        for entry in registry.get_all_entries():
+            if entry.toolset == f'mcp-{server}':
+                registry.deregister(entry.name)
+
+
 def test_the_cached_catalogue_uses_the_native_mcp_package_layout(hermes):
     rows = g.NativeMcp().catalog(discover=False)
     assert len(rows) == SERVERS * TOOLS_PER_SERVER
@@ -199,7 +227,7 @@ def test_the_cached_catalogue_uses_the_native_mcp_package_layout(hermes):
 def test_a_missing_mcp_import_leaves_other_call_tools_available(monkeypatch, caplog):
     row = {'name': 'synthetic_native'}
     monkeypatch.setattr(g, 'native_catalog', lambda: [row])
-    monkeypatch.setitem(sys.modules, 'tools.mcp', None)
+    use_flat_mcp(monkeypatch)
     monkeypatch.setitem(sys.modules, 'tools.mcp_tool_config', None)
     assert g.NativeMcp().catalog(discover=False) == [row]
     assert 'Beacon could not load the Hermes MCP catalogue' in caplog.text
@@ -544,10 +572,11 @@ def test_cached_tools_are_classified_exactly_as_live_ones(gateway, hermes):
             for field in ('description', 'parameters', 'read_only', '_trust', '_timeout'):
                 assert live[raw][field] == lazy[raw][field], (trust, raw, field)
         assert not lazy['delete_mail']['read_only'] and not lazy['update_note']['read_only'], 'a write verb or no hint is a write'
-        assert lazy['search_mail']['read_only'] is True
+        native_read_only = trust == 'full' or not manager_layout(hermes.source)
+        assert lazy['search_mail']['read_only'] is native_read_only
         assert not lazy['http_make_request']['read_only']
         assert lazy['http_make_request']['parameters']['properties']['method']['enum'] == ['GET'], 'a generic request tool reads only'
-        assert lazy['get_summary']['read_only'] is True
+        assert lazy['get_summary']['read_only'] is native_read_only
         assert '_connect_timeout' in lazy['get_summary'] and '_connect_timeout' not in live['get_summary']
     assert by_tool('lazyuntrusted')['search_mail']['_trust'] == 'untrusted'
     # What the call sees: Hermes' connector tools are never offered, and nothing a server wrote can reach the model unplain.
@@ -571,7 +600,7 @@ def test_a_cached_tool_is_a_write_to_approve_unless_it_and_its_name_say_it_reads
          'annotations': {'readOnlyHint': True}},
         {'name': 'fetch_page', 'description': 'No hint', 'inputSchema': {'type': 'object', 'properties': {}}}])
     rows = {row['_raw']: row for row in g.NativeMcp().catalog(discover=False) if row['_server'] == 'wire'}
-    assert rows['get_status']['read_only'] is True
+    assert rows['get_status']['read_only'] is (not manager_layout(hermes.source))
     assert rows['notify_team']['read_only'] is False and rows['fetch_page']['read_only'] is False
     receipt = gateway.invoke(SCOPE, {'request_id': 'w1', 'tool_id': rows['notify_team']['tool_id'], 'arguments': {}})
     assert receipt['status'] == 'needs_approval' and hermes.connections.log == []
@@ -671,7 +700,9 @@ def schema_cache_contract(source):
         node = registration['_register_from_cache_sync']
         if [a.arg for a in node.args.args] != ['name', 'config', 'entry']: problems.append('_register_from_cache_sync(name, config, entry) changed')
         body = ast.unparse(node)
-        for ledger in ('_lazy_server_configs', '_lazy_server_fingerprints', '_lazy_server_tool_names'):
+        ledgers = ('_store.lazy_configs', '_store.lazy_fingerprints', '_store.lazy_tool_names') if manager_layout(source) else (
+            '_lazy_server_configs', '_lazy_server_fingerprints', '_lazy_server_tool_names')
+        for ledger in ledgers:
             if ledger not in body: problems.append(f'_register_from_cache_sync no longer fills {ledger}')
         if '_record_tool_trust_metadata' not in body: problems.append('a cached registration no longer records the same trust metadata')
     discovery = functions(parsed(source, 'discovery'))
@@ -680,7 +711,8 @@ def schema_cache_contract(source):
         elif [a.arg for a in discovery[name].args.args] != params: problems.append(f'{name}({", ".join(params)}) changed')
     if 'discover_mcp_tools' not in discovery or 'allowed_mcp_names' not in [a.arg for a in discovery['discover_mcp_tools'].args.args]:
         problems.append('discover_mcp_tools(allowed_mcp_names) is missing')
-    if '_select_new_servers' not in discovery or 'not in _core._lazy_server_configs' not in ast.unparse(discovery['_select_new_servers']):
+    lazy_configs = '_store.lazy_configs' if manager_layout(source) else '_core._lazy_server_configs'
+    if '_select_new_servers' not in discovery or f'not in {lazy_configs}' not in ast.unparse(discovery['_select_new_servers']):
         problems.append('discovery no longer skips a lazily registered server')
     if '_discover_and_register_server' not in ast.unparse(discovery.get('_ensure_lazy_server_connected', ast.Pass())):
         problems.append('the first call to a lazy server no longer connects just that server')
@@ -693,14 +725,20 @@ def test_hermes_still_has_the_schema_cache_and_lazy_registration_the_tool_list_r
 
 def test_the_contract_check_names_what_a_later_hermes_changes(tmp_path):
     source = _hermes_agent_source()
+    targets = {}
+    if (source / 'tools/mcp/__init__.py').is_file():
+        package = tmp_path / 'tools/mcp'
+        package.mkdir(parents=True)
+        (package / '__init__.py').touch()
     for component in ('schema_cache', 'registration', 'discovery'):
-        target = mcp_source(tmp_path, component)
+        native = mcp_source(source, component)
+        target = targets[component] = tmp_path / native.relative_to(source)
         target.parent.mkdir(parents=True, exist_ok=True)
-        target.write_text(mcp_source(source, component).read_text(encoding='utf-8-sig'), encoding='utf-8')
+        target.write_text(native.read_text(encoding='utf-8-sig'), encoding='utf-8')
     assert schema_cache_contract(tmp_path) == []
-    cache = tmp_path / 'tools/mcp_schema_cache.py'
+    cache = targets['schema_cache']
     cache.write_text(cache.read_text(encoding='utf-8').replace('def config_fingerprint(', 'def config_fingerprint_renamed('), encoding='utf-8')
-    registration = tmp_path / 'tools/mcp_tool_registration.py'
+    registration = targets['registration']
     registration.write_text(registration.read_text(encoding='utf-8').replace(
         'def _register_from_cache_sync(name: str, config: dict, entry: dict)', 'def _register_from_cache_sync(name: str, config: dict)'), encoding='utf-8')
     problems = schema_cache_contract(tmp_path)

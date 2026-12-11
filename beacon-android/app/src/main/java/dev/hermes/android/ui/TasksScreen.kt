@@ -293,7 +293,7 @@ internal fun scheduleFailureReason(job: JSONObject): String {
     val error = MaterialTheme.colorScheme.error
     Box {
         SettingsIconButton(Icons.Rounded.MoreVert, uiText("Schedule actions"), { open = true }, Modifier.testTag("schedule-menu:$id"))
-        DropdownMenu(open, { open = false }) {
+        GlassDropdownMenu(open, { open = false }) {
             if (canEdit) DropdownMenuItem({ Text(uiText("Edit")) }, { open = false; onEdit() }, Modifier.testTag("schedule-action:$id:edit"), leadingIcon = { Icon(Icons.Rounded.Edit, null) }, enabled = enabled)
             if (onHistory != null) DropdownMenuItem({ Text(uiText("Run history")) }, { open = false; onHistory() }, Modifier.testTag("schedule-action:$id:history"), leadingIcon = { Icon(Icons.Rounded.History, null) })
             DropdownMenuItem({ Text(uiText(if (paused) "Resume" else "Pause")) }, { open = false; onPause() }, Modifier.testTag("schedule-action:$id:pause"),

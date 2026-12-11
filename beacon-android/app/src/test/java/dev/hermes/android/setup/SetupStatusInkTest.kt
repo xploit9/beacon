@@ -1,13 +1,14 @@
 package dev.hermes.android.setup
 
 import androidx.compose.material3.ColorScheme
-import androidx.compose.material3.darkColorScheme
 import androidx.compose.material3.lightColorScheme
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.compositeOver
+import dev.hermes.android.ui.DarkGlassTokens
 import dev.hermes.android.ui.SettingsStatus
 import dev.hermes.android.ui.SettingsStatusTint
 import dev.hermes.android.ui.SetupSea
+import dev.hermes.android.ui.glassColorScheme
 import dev.hermes.android.ui.nativeContrast
 import dev.hermes.android.ui.nativeRoleBackgrounds
 import dev.hermes.android.ui.setupColorScheme
@@ -23,7 +24,8 @@ import org.junit.Test
  */
 class SetupStatusInkTest {
     private val light = lightColorScheme(primary = Color(0xFF80511D), error = Color(0xFFA93128))
-    private val dark = darkColorScheme(primary = Color(0xFFE7B579), error = Color(0xFFFFB4AB))
+    // The app's dark theme is the glass palette since d68ef4d8, so that is the dark system theme the wizard is drawn over.
+    private val dark = glassColorScheme(DarkGlassTokens)
     private val minimum = 4.5f
 
     /** What the wizard really draws on: the sea, and the cards and panes that sit on it. */

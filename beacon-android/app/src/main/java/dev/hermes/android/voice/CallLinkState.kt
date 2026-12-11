@@ -109,11 +109,18 @@ internal class CallLinkState(
     private val lostLink: () -> Unit = {},
     /** Runs a block after a delay (the call's scope); null sends every state at once, and nothing is noticed or let go by time. */
     private val later: ((Long, () -> Unit) -> Unit)? = null,
+    /** How long a call the model waits on goes before it is told it is going on; a test shortens it (H3). */
+    private val noticeAfterMs: Long = CALL_NOTICE_MS,
     /** Function call [id] has its final result (whether or not it was sent yet): what waits on it may go on. */
     private val settled: (id: String) -> Unit = {},
     /** The call runs a probe while the link is lost (DirectVoice's): a retry then waits for the link's return ([retryDelay]). */
     private val probed: Boolean = false,
     private val verifyOverlap: (((Throwable?) -> Unit) -> Unit)? = null,
+    /**
+     * Whether the phone still holds this call's origin out of reach ([dev.hermes.android.data.HermesReach]): an answer to a request that was
+     * already on its way when the origin was marked says nothing about the link, so it does not bring it back (ne-fix-b, 10 Dec 2026).
+     */
+    private val reachable: () -> Boolean = { true },
 ) {
     private class Pending(val name: String, val requestId: String, val startedAt: Long, val hermes: Boolean, val retrySafe: Boolean) {
         var ran: Boolean? = null
@@ -194,11 +201,7 @@ internal class CallLinkState(
         if (hermes && link == Link.LOST) stateResult(call, "hermes_unreachable", "connection_lost", cause()).let { state ->
             if (outageHeard) tell(id, call, state, settleMs = SPOKEN_STATE_SETTLE_MS) else tell(id, call, outageState(state))
         }
-        // Timed by the call's scheduler, never by comparing clocks (a test's clock may stand still).
-        later?.let { wait ->
-            wait(CALL_NOTICE_MS) { update { if (call.clockEpoch == 0) notice(id, call) } }
-            wait(CALL_HOLD_MS) { update { if (call.clockEpoch == 0) { call.holdOver = true; release() } } }
-        }
+        armClock(id, call)
         true
     }
     /** The calls of one provider frame, before they open: their results answer together after a shared notice ([FRAME_GATHER_MS]). */
@@ -222,7 +225,21 @@ internal class CallLinkState(
     fun queued(id: String, waiting: Boolean) = update {
         val call = calls[id] ?: return@update
         call.queued = waiting
-        if (!waiting) { call.noticeMissed = false; val epoch = call.clockEpoch; later?.invoke(CALL_NOTICE_MS) { update { if (call.clockEpoch == epoch) notice(id, call) } } }
+        if (!waiting) {
+            call.noticeMissed = false
+            call.clockFrom = clock()
+            call.holdOver = false
+            armClock(id, call)
+        }
+    }
+
+    private fun armClock(id: String, call: Pending) {
+        // A delayed timer from before a wait must not announce the call as soon as it starts running again.
+        val epoch = ++call.clockEpoch
+        later?.let { wait ->
+            wait(noticeAfterMs) { update { if (call.clockEpoch == epoch) notice(id, call) } }
+            wait(CALL_HOLD_MS) { update { if (call.clockEpoch == epoch) { call.holdOver = true; release() } } }
+        }
     }
 
     /** The provider cancelled function call [id] (the owner cut the model off): it is answered no more and holds nothing back. */
@@ -269,9 +286,12 @@ internal class CallLinkState(
 
     // The link: any answer from Hermes (an error status too) means it is reachable.
     private fun markAnswered(): Boolean {
-        val back = link == Link.LOST
         answers++
         timeouts = 0
+        // A request that was already on its way when the phone found Hermes out of reach can answer just after it: the phone's own finding
+        // still stands, so the link stays lost until a request sent after it answers (ne-fix-b, 10 Dec 2026).
+        if (!reachable()) return false
+        val back = link == Link.LOST
         link = Link.OK
         outageSpoken = false
         if (back) { returned.complete(Unit); linkBack() }
@@ -280,6 +300,11 @@ internal class CallLinkState(
     fun answered() { if (update { markAnswered() }) recovered() }
     fun timedOut(sinceAnswer: Long = answers) = failedAttempt(sinceAnswer, true, CallRequestTimeout())
     fun connectionFailed(cause: Throwable? = null, sinceAnswer: Long = answers) = failedAttempt(sinceAnswer, false, cause)
+    /**
+     * The phone itself found Hermes out of reach ([dev.hermes.android.data.HermesReach]): the link is lost now. A request's failure is
+     * ambiguous (the answer may have been in flight) and goes to the overlap's check; the app's own reach mark is not (ne-fix-b, 10 Dec 2026).
+     */
+    fun unreachable(cause: Throwable? = null) { if (update { lost("connection_lost", cause?.javaClass?.simpleName) }) lostLink() }
 
     private fun failedAttempt(sinceAnswer: Long, timeout: Boolean, cause: Throwable?) {
         var checkAt: Long? = null
@@ -479,7 +504,7 @@ internal class CallLinkState(
      */
     private fun noticeAll(ids: Collection<String>, window: Long = 0L) {
         val now = clock()
-        fun near(call: Pending) = now - call.clockFrom >= CALL_NOTICE_MS - NOTICE_GATHER_MS
+        fun near(call: Pending) = now - call.clockFrom >= noticeAfterMs - NOTICE_GATHER_MS
         if (link == Link.OK) for ((other, pending) in calls) if (other !in ids && near(pending) && calls[other] === pending && !pending.final &&
             !pending.cancelled && !pending.noticed && !pending.queued) dropLinkState(pending)
         val told = calls.entries.filter { (other, pending) -> other in ids || noticeable(other, pending) && near(pending) }.map { it.value }
@@ -518,15 +543,13 @@ internal class CallLinkState(
      * its frame and a phone tool are left as they were.
      */
     private fun restartHeld() {
-        val wait = later ?: return
+        if (later == null) return
         val now = clock()
         for ((id, call) in calls) if (call.hermes && !call.final && !call.cancelled && !call.queued && !call.waitedBeforeLoss &&
             call.last?.optString("status") in LINK_STATES) {
             dropLinkState(call)
             call.noticed = false; call.holdOver = false; call.clockFrom = now
-            val epoch = ++call.clockEpoch
-            wait(CALL_NOTICE_MS) { update { if (call.clockEpoch == epoch) notice(id, call) } }
-            wait(CALL_HOLD_MS) { update { if (call.clockEpoch == epoch) { call.holdOver = true; release() } } }
+            armClock(id, call)
         }
     }
     /**

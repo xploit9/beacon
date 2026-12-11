@@ -48,7 +48,7 @@ class S1SendNeverSilentTest {
         val asked = org.json.JSONObject().put("role", "assistant").put("content", "").put("row_id", 2).put("finish_reason", "tool_calls")
             .put("tool_calls", org.json.JSONArray().put(org.json.JSONObject().put("id", "call-1").put("function", org.json.JSONObject().put("name", "clarify"))))
         assertTrue("a read cannot end it", passiveReadKeepsTurn("runtime-a", namesStream = false, rows = listOf(ask, asked)))
-        assertTrue("the box waits for a blank stream", drainSource().contains("it.streamId.isBlank()"))
+        assertTrue("the box waits for no running reply", drainSource().contains("!it.replyRunning()"))
         val module = requireNotNull(listOf(".", "app", "beacon-android/app").map { File(it) }.firstOrNull { File(it, "src/main/assets/native-locales.json").isFile })
         val vm = File(module, "src/main/java/dev/hermes/android/BeaconViewModel.kt").readText().replace("\r\n", "\n")
         val start = vm.indexOf("private suspend fun followRunningTurn(")
@@ -64,14 +64,14 @@ class S1SendNeverSilentTest {
     @Test fun aSendStoppedBeforeHermesWaitsInTheBoxNeverBackInTheDraft() {
         val module = requireNotNull(listOf(".", "app", "beacon-android/app").map { File(it) }.firstOrNull { File(it, "src/main/assets/native-locales.json").isFile })
         val vm = File(module, "src/main/java/dev/hermes/android/BeaconViewModel.kt").readText().replace("\r\n", "\n")
-        val send = vm.substring(vm.indexOf("    fun send(queued: QueuedMessage? = null)"), vm.indexOf("val model = queued?.model ?: _chat.value.raw.string(\"model\")"))
+        val send = vm.substring(vm.indexOf("    fun send(queued: QueuedMessage? = null"), vm.indexOf("val model = queued?.model ?: _chat.value.raw.string(\"model\")"))
         val stop = send.substring(send.indexOf("if (!request.current() || !foreground || queued != null && !queuedMayWrite()) {"))
-        assertTrue("a direct send stopped here waits in the box and goes by itself", stop.contains("else try { returnUnsentWords(scope, send, offline = true) }"))
+        assertTrue("a direct send stopped here waits in the box and goes by itself", stop.contains("else try { returnUnsentWords(scope, send, offline = true, slash = slash) }"))
         assertTrue("and the chat says so", stop.contains("notice(\"Couldn't send it now. It's in the queue.\")"))
         val unsent = vm.substring(vm.indexOf("private suspend fun returnUnsentWords("), vm.indexOf("private suspend fun queueOffline("))
         assertFalse("never back into the composer", unsent.contains("toComposer"))
         assertTrue("only the Beacon-off page, which says why with its Retry (G3H), keeps them in the composer",
-            unsent.contains("back = page && ") && vm.contains("returnUnsentWords(scope, send, offline, page = sendFailureView(e) == SendFailureView.BeaconOffPage, gone = gone)"))
+            unsent.contains("back = page && ") && vm.contains("returnUnsentWords(scope, send, offline, page = sendFailureView(e) == SendFailureView.BeaconOffPage, gone = gone, slash = slash)"))
         assertTrue("words the send still held leave the composer after durable save", unsent.contains("if (composerEdits == edits &&") &&
             unsent.contains("leaves && textUnchanged && filesUnchanged") &&
             unsent.contains("_composer.value = TextFieldValue(next.text, TextRange(next.selectionEnd))"))

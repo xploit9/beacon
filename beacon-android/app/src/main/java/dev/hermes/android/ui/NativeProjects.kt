@@ -186,7 +186,7 @@ private data class ProjectEditDraft(val id: String, val originalName: String, va
             if (selected.isBlank()) IconButton(onClick = { edit() }) { Icon(Icons.Rounded.Add, uiText("New project")) }
             else if (project != null) Box {
                 IconButton(onClick = { menu = true }) { Icon(Icons.Rounded.MoreVert, uiText("Project actions")) }
-                DropdownMenu(menu, { menu = false }) {
+                GlassDropdownMenu(menu, { menu = false }) {
                     DropdownMenuItem({ Text(uiText("Edit project")) }, onClick = { menu = false; edit(project) })
                     DropdownMenuItem({ Text(uiText("Delete project"), color = MaterialTheme.colorScheme.error) }, onClick = {
                         menu = false
@@ -269,7 +269,7 @@ private data class ProjectEditDraft(val id: String, val originalName: String, va
                                     cutOff = "${ui.profile}:$sessionId" in ui.lostChats, modifier = Modifier.weight(1f).clickable { vm.tab("Chat"); vm.selectSession(sessionId) })
                                 Box {
                                     SettingsIconButton(Icons.Rounded.MoreVert, uiText("Chat project actions"), { actions = true })
-                                    DropdownMenu(actions, { actions = false }) { DropdownMenuItem({ Text(uiText("Remove from project")) }, { actions = false; detach(row) }) }
+                                    GlassDropdownMenu(actions, { actions = false }) { DropdownMenuItem({ Text(uiText("Remove from project")) }, { actions = false; detach(row) }) }
                                 }
                             }
                         }
@@ -335,7 +335,7 @@ private data class ProjectEditDraft(val id: String, val originalName: String, va
             if (primary) SettingsBadge(uiText("Main"), testTag = "project-folder-main")
             Box {
                 SettingsIconButton(Icons.Rounded.MoreVert, uiText("Folder actions"), { actions = true })
-                DropdownMenu(actions, { actions = false }) {
+                GlassDropdownMenu(actions, { actions = false }) {
                     if (onMakeMain != null) DropdownMenuItem({ Text(uiText("Use as main folder")) }, onClick = { actions = false; onMakeMain() })
                     DropdownMenuItem({ Text(uiText("Unlink folder")) }, onClick = { actions = false; onUnlink() })
                 }

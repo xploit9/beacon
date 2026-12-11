@@ -3,6 +3,7 @@ package dev.hermes.android.core
 import androidx.compose.material3.darkColorScheme
 import androidx.compose.material3.lightColorScheme
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.compositeOver
 import dev.hermes.android.Message
 import dev.hermes.android.data.externalMediaRequest
 import dev.hermes.android.ui.*
@@ -31,10 +32,8 @@ class NativeReviewTest {
         val beacon = scope.session("beacon-session")
         assertFalse(canonicalConversationReady(owner, beacon, beacon.session, true, beacon.session, opening = true))
         assertFalse(canonicalConversationReady(owner, beacon, beacon.session, true, beacon.session, resolutionError = true))
-        assertFalse(canonicalConversationReady(owner.copy(profile = "research"), beacon.copy(profile = "research"), beacon.session, true, beacon.session))
-        // The assistant tab may be bound to another profile in Settings › Assistant.
-        assertTrue(canonicalConversationReady(owner.copy(profile = "research"), beacon.copy(profile = "research"), beacon.session, true, beacon.session, assistantProfile = "research"))
-        assertFalse(canonicalConversationReady(owner, beacon, beacon.session, true, beacon.session, assistantProfile = "research"))
+        assertTrue(canonicalConversationReady(owner.copy(profile = "research"), beacon.copy(profile = "research"), beacon.session, true, beacon.session))
+        assertFalse(canonicalConversationReady(owner, beacon.copy(profile = "research"), beacon.session, true, beacon.session))
         assertFalse(canonicalConversationReady(null, null, beacon.session, true, beacon.session))
         assertFalse(canonicalConversationReady(owner, beacon, scope.session, true, beacon.session))
         assertTrue(canonicalConversationReady(owner, beacon, beacon.session, true, beacon.session))
@@ -178,6 +177,37 @@ class NativeReviewTest {
             backgrounds.forEach { background -> assertTrue("$skin dark=$dark tertiary=${scheme.tertiary} background=$background", nativeContrast(scheme.tertiary, background) >= 4.5f) }
             assertTrue(nativeContrast(scheme.onTertiary, scheme.tertiary) >= 4.5f)
         } }
+    }
+
+    /**
+     * Default draws the glass scheme, so its real colours get the same sweep the 21 palette skins get. Two backgrounds are
+     * not this skin's: the palette's ambient gradient (the glass skin paints its own field, measured from its tokens by the
+     * lane's contrast check) and the chat's own bronze bubble, the only container with its own ink, checked as that pair the
+     * same way this test checks every palette's on-primary and on-error pairs.
+     */
+    @Test fun theDefaultGlassSchemeInkMeetsContrastOnItsContainersAndGlassHighlights() {
+        listOf(false, true).forEach { dark ->
+            val scheme = glassColorScheme(if (dark) DarkGlassTokens else LightGlassTokens)
+            val label = "glass dark=$dark"
+            val fill = nativeGlassFill(scheme)
+            val highlight = Color.White.copy(alpha = nativeGlassHighlightAlpha(scheme))
+            val ownBubble = listOf(scheme.primaryContainer, fill.compositeOver(scheme.primaryContainer), highlight.compositeOver(fill.compositeOver(scheme.primaryContainer)))
+            val backgrounds = nativeRoleBackgrounds(scheme, includeAmbient = false).filterNot { it in ownBubble }
+            assertTrue(backgrounds.contains(scheme.secondaryContainer))
+            assertTrue(backgrounds.size >= 50)
+            listOf(scheme.onSurface, scheme.onSurfaceVariant, scheme.primary, scheme.error).forEach { ink -> backgrounds.forEach { background -> assertTrue("$label ink=$ink background=$background ratio=${nativeContrast(ink, background)}", nativeContrast(ink, background) >= 4.5f) } }
+            assertTrue(nativeContrast(scheme.onPrimary, scheme.primary) >= 4.5f)
+            assertTrue(nativeContrast(scheme.onError, scheme.error) >= 4.5f)
+            assertTrue("$label own bubble ink", nativeContrast(scheme.onPrimaryContainer, scheme.primaryContainer) >= 4.5f)
+            backgrounds.forEach { background -> assertTrue("$label outline=${scheme.outline} background=$background ratio=${nativeContrast(scheme.outline, background)}", nativeContrast(scheme.outline, background) >= 3f) }
+            val material = if (dark) darkColorScheme() else lightColorScheme()
+            assertTrue("$label muted ink on surfaceVariant", nativeContrast(scheme.onSurfaceVariant, scheme.surfaceVariant) >= 4.5f)
+            assertTrue("$label surfaceVariant is the glass scheme's own", scheme.surfaceVariant != material.surfaceVariant)
+            assertTrue("$label tertiary is the glass scheme's own", scheme.tertiary != material.tertiary)
+            backgrounds.forEach { background -> assertTrue("$label tertiary=${scheme.tertiary} background=$background", nativeContrast(scheme.tertiary, background) >= 4.5f) }
+            assertTrue(nativeContrast(scheme.onTertiary, scheme.tertiary) >= 4.5f)
+            assertTrue("$label search mark ink", nativeContrast(scheme.onTertiaryContainer, scheme.tertiaryContainer) >= 4.5f)
+        }
     }
 
     @Test fun messageMediaReferencesRetainExactSnapshotsAndCanonicalOriginatingSession() {

@@ -3,7 +3,7 @@ package dev.hermes.android.data
 import android.content.Context
 import android.security.keystore.KeyGenParameterSpec
 import android.security.keystore.KeyProperties
-import android.util.Base64
+import dev.hermes.android.BuildConfig
 import dev.hermes.android.core.digest
 import dev.hermes.android.core.Scope
 import dev.hermes.android.core.trustedOrigin
@@ -21,8 +21,15 @@ import javax.crypto.spec.GCMParameterSpec
 
 internal const val APP_CIPHER_IV_BYTES = 12
 internal const val APP_CIPHER_OVERHEAD = APP_CIPHER_IV_BYTES + 16
+/** A 16 MiB draft is sealed and opened in 1 MiB pieces: one whole-array doFinal allocated ~13 MiB inside keystore on top of its output. */
+private const val APP_CIPHER_CHUNK_BYTES = 1 shl 20
 
 class AppCipher {
+    internal val encryptions = java.util.concurrent.atomic.AtomicInteger()
+    internal val decryptions = java.util.concurrent.atomic.AtomicInteger()
+    /** Test seams: a probe can hold the work to prove the cache lock does not cover it. */
+    @Volatile internal var beforeEncryptForTest: (() -> Unit)? = null
+    @Volatile internal var beforeDecryptForTest: (() -> Unit)? = null
     private val key: SecretKey by lazy {
         val store = KeyStore.getInstance("AndroidKeyStore").apply { load(null) }
         (store.getKey("hermes-private-v1", null) as? SecretKey) ?: KeyGenerator.getInstance(KeyProperties.KEY_ALGORITHM_AES, "AndroidKeyStore").apply {
@@ -30,13 +37,60 @@ class AppCipher {
         }.generateKey()
     }
     fun encrypt(value: ByteArray, binding: String): ByteArray {
-        val cipher = Cipher.getInstance("AES/GCM/NoPadding").apply { init(Cipher.ENCRYPT_MODE, key); updateAAD(binding.toByteArray()) }
-        check(cipher.iv.size == APP_CIPHER_IV_BYTES) { "Unexpected encrypted state IV size" }
-        return cipher.iv + cipher.doFinal(value)
+        val started = if (BuildConfig.DEBUG) System.nanoTime() else 0L
+        try {
+            beforeEncryptForTest?.invoke()
+            val cipher = Cipher.getInstance("AES/GCM/NoPadding").apply { init(Cipher.ENCRYPT_MODE, key); updateAAD(binding.toByteArray()) }
+            check(cipher.iv.size == APP_CIPHER_IV_BYTES) { "Unexpected encrypted state IV size" }
+            return cipherSealed(cipher, value)
+        } finally {
+            if (BuildConfig.DEBUG) { encryptions.incrementAndGet(); DataLockTiming.encrypt(System.nanoTime() - started) }
+        }
     }
     fun decrypt(value: ByteArray, binding: String): ByteArray {
-        require(value.size >= APP_CIPHER_OVERHEAD) { "Encrypted state is damaged" }
-        return Cipher.getInstance("AES/GCM/NoPadding").apply { init(Cipher.DECRYPT_MODE, key, GCMParameterSpec(128, value.copyOfRange(0, APP_CIPHER_IV_BYTES))); updateAAD(binding.toByteArray()) }.doFinal(value.copyOfRange(APP_CIPHER_IV_BYTES, value.size))
+        val started = if (BuildConfig.DEBUG) System.nanoTime() else 0L
+        try {
+            beforeDecryptForTest?.invoke()
+            require(value.size >= APP_CIPHER_OVERHEAD) { "Encrypted state is damaged" }
+            val cipher = Cipher.getInstance("AES/GCM/NoPadding").apply {
+                init(Cipher.DECRYPT_MODE, key, GCMParameterSpec(128, value, 0, APP_CIPHER_IV_BYTES))
+                updateAAD(binding.toByteArray())
+            }
+            return cipherOpened(cipher, value)
+        } finally {
+            if (BuildConfig.DEBUG) { decryptions.incrementAndGet(); DataLockTiming.decrypt(System.nanoTime() - started) }
+        }
+    }
+    /**
+     * IV || ciphertext || tag, filled in place from bounded chunks. The provider's own doFinal over a whole 16 MiB value
+     * concatenated its internal pieces into another full-size array, which is what a phone with a full draft box ran out of.
+     */
+    private fun cipherSealed(cipher: Cipher, value: ByteArray): ByteArray {
+        val out = ByteArray(APP_CIPHER_IV_BYTES + value.size + 16)
+        cipher.iv.copyInto(out, 0)
+        var at = APP_CIPHER_IV_BYTES
+        var offset = 0
+        while (offset < value.size) {
+            val length = minOf(APP_CIPHER_CHUNK_BYTES, value.size - offset)
+            cipher.update(value, offset, length)?.takeIf { it.isNotEmpty() }?.let { part -> part.copyInto(out, at); at += part.size }
+            offset += length
+        }
+        cipher.doFinal().takeIf { it.isNotEmpty() }?.let { tag -> tag.copyInto(out, at); at += tag.size }
+        return if (at == out.size) out else out.copyOf(at)
+    }
+    /** The inverse, reading the IV and tag in place: no ciphertext copy is made to strip either. */
+    private fun cipherOpened(cipher: Cipher, value: ByteArray): ByteArray {
+        val out = ByteArray(value.size - APP_CIPHER_OVERHEAD)
+        var at = 0
+        val bodyEnd = value.size - 16
+        var offset = APP_CIPHER_IV_BYTES
+        while (offset < bodyEnd) {
+            val length = minOf(APP_CIPHER_CHUNK_BYTES, bodyEnd - offset)
+            cipher.update(value, offset, length)?.takeIf { it.isNotEmpty() }?.let { part -> part.copyInto(out, at); at += part.size }
+            offset += length
+        }
+        cipher.doFinal(value, bodyEnd, 16).takeIf { it.isNotEmpty() }?.let { tail -> tail.copyInto(out, at); at += tail.size }
+        return if (at == out.size) out else out.copyOf(at)
     }
 }
 
@@ -65,6 +119,8 @@ internal fun validNativeBearerToken(value: String) = value.isNotEmpty() && value
 
 internal class SignInAdmission(val id: String = java.util.UUID.randomUUID().toString()) {
     val beaconTurnOn by lazy { ProfileTurnOnAttempts() }
+    /** The token saved for this sign-in, kept by [AuthStore] as it saves or reads the record ([AuthStore.currentBearer]). */
+    @Volatile internal var bearer: NativeBearerRecord? = null
 }
 
 data class AuthContext(
@@ -237,40 +293,59 @@ class AuthStore(
     internal val authorityEpoch = CredentialEpoch()
     // Credential reads and saves bind reach to a sign-in without another preference read.
     private val signInAdmissions = java.util.concurrent.ConcurrentHashMap<String, SignInAdmission>()
+    private data class DecodedAuth(val context: AuthContext, val incidentAdmission: String?)
+    private data class CachedAdmission(val version: Long, val scopeKey: String, val admission: String)
+    private var admissionCache: CachedAdmission? = null
     // Allows a regression to hold the actual disk write after the caller's authority check.
     @Volatile internal var ioDispatcher: kotlinx.coroutines.CoroutineDispatcher = kotlinx.coroutines.Dispatchers.IO
-    @Synchronized fun read(origin: String): AuthContext {
-        return try {
-            val raw = prefs.getString(origin.digest(), null) ?: return AuthContext(origin, emptyList())
-            val o = JSONObject(String(cipher.decrypt(Base64.decode(raw, Base64.NO_WRAP), origin), Charsets.UTF_8))
-            val arr = o.optJSONArray("cookies") ?: JSONArray()
-            val owner = o.optString("owner")
-            val profile = o.optString("profile", "default")
-            val backend = o.optString("backend")
-            val bearer = o.optJSONObject("bearer")?.let {
-                NativeBearerRecord(it.optString("access_token"), it.optString("refresh_token"), it.optLong("expires_at"), it.optString("origin"), it.optString("owner"), it.optString("profile"), it.optString("provider"), it.optLong("issued_at"))
-            }?.takeIf { token ->
-                validNativeBearerToken(token.accessToken) &&
-                    token.refreshToken.isNotBlank() && token.origin == origin && token.owner == o.optString("owner") &&
-                    token.profile == profile
+    /** The store monitor, timed only in debug builds; a caller that already holds it is not counted twice. */
+    private fun <T> withStoreMonitor(block: () -> T): T {
+        if (Thread.holdsLock(this)) return block()
+        if (!BuildConfig.DEBUG) return synchronized(this) { block() }
+        val waitStart = System.nanoTime()
+        return synchronized(this) {
+            val acquired = System.nanoTime()
+            try { block() } finally { DataLockTiming.auth(acquired - waitStart, System.nanoTime() - acquired) }
+        }
+    }
+    private fun incidentAdmissionOf(o: JSONObject): String? = o.optString("incident_admission").takeIf { value ->
+        runCatching { java.util.UUID.fromString(value).toString() }.getOrNull() == value
+    }
+    /** Decrypts and parses one saved sign-in; callers hold the monitor while it runs. */
+    private fun decode(origin: String, raw: String): DecodedAuth {
+        val o = JSONObject(String(cipher.decrypt(java.util.Base64.getMimeDecoder().decode(raw), origin), Charsets.UTF_8))
+        val arr = o.optJSONArray("cookies") ?: JSONArray()
+        val owner = o.optString("owner")
+        val profile = o.optString("profile", "default")
+        val backend = o.optString("backend")
+        val bearer = o.optJSONObject("bearer")?.let {
+            NativeBearerRecord(it.optString("access_token"), it.optString("refresh_token"), it.optLong("expires_at"), it.optString("origin"), it.optString("owner"), it.optString("profile"), it.optString("provider"), it.optLong("issued_at"))
+        }?.takeIf { token ->
+            validNativeBearerToken(token.accessToken) &&
+                token.refreshToken.isNotBlank() && token.origin == origin && token.owner == o.optString("owner") &&
+                token.profile == profile
+        }
+        val loopbackSession = o.optJSONObject("loopback_session")?.let {
+            LoopbackSessionRecord(it.optString("token"), it.optString("origin"), it.optString("owner"), it.optBoolean("verified"), persisted = true)
+        }?.takeIf { session ->
+            bearer == null && backend == "hermes-dashboard" && session.owner == "local" && session.verified &&
+                session.origin == origin && session.owner == owner && validLoopbackSessionToken(session.token)
+        }
+        val provider = o.optString("native_provider").ifBlank { bearer?.provider.orEmpty().ifBlank { if (loopbackSession != null) "loopback" else "" } }
+        require(bearer == null || bearer.provider.isBlank() || bearer.provider == provider)
+        require(loopbackSession == null || provider == "loopback")
+        val context = AuthContext(origin, (0 until arr.length()).map { arr.getString(it) }, owner, profile, o.optString("csrf"), backend, bearer, loopbackSession, provider)
+            .also {
+                if (owner.isNotBlank()) it.signInAdmission = signInAdmissions.getOrPut(origin) {
+                    // Use the sealed record as a stable seed for a picker opened before a legacy record is rewritten.
+                    SignInAdmission(o.optString("sign_in_admission").ifBlank { raw.digest() })
+                }.also { admission -> admission.bearer = bearer }
             }
-            val loopbackSession = o.optJSONObject("loopback_session")?.let {
-                LoopbackSessionRecord(it.optString("token"), it.optString("origin"), it.optString("owner"), it.optBoolean("verified"), persisted = true)
-            }?.takeIf { session ->
-                bearer == null && backend == "hermes-dashboard" && session.owner == "local" && session.verified &&
-                    session.origin == origin && session.owner == owner && validLoopbackSessionToken(session.token)
-            }
-            val provider = o.optString("native_provider").ifBlank { bearer?.provider.orEmpty().ifBlank { if (loopbackSession != null) "loopback" else "" } }
-            require(bearer == null || bearer.provider.isBlank() || bearer.provider == provider)
-            require(loopbackSession == null || provider == "loopback")
-            AuthContext(origin, (0 until arr.length()).map { arr.getString(it) }, owner, profile, o.optString("csrf"), backend, bearer, loopbackSession, provider)
-                .also {
-                    if (owner.isNotBlank()) it.signInAdmission = signInAdmissions.getOrPut(origin) {
-                        // Use the sealed record as a stable seed for a picker opened before a legacy record is rewritten.
-                        SignInAdmission(o.optString("sign_in_admission").ifBlank { raw.digest() })
-                    }
-                }
-        } catch (_: Exception) { AuthContext(origin, emptyList()) }
+        return DecodedAuth(context, incidentAdmissionOf(o))
+    }
+    fun read(origin: String): AuthContext = withStoreMonitor {
+        val raw = prefs.getString(origin.digest(), null) ?: return@withStoreMonitor AuthContext(origin, emptyList())
+        try { decode(origin, raw).context } catch (_: Exception) { AuthContext(origin, emptyList()) }
     }
     suspend fun persist(auth: AuthContext) = kotlinx.coroutines.withContext(ioDispatcher) { write(auth) }
     internal suspend fun persistIfUnchanged(auth: AuthContext, version: Long?, snapshot: Boolean = false, selectProfileIf: (() -> Boolean)? = null): Boolean =
@@ -313,27 +388,29 @@ class AuthStore(
     }
     suspend fun remove(origin: String) = kotlinx.coroutines.withContext(ioDispatcher) { clear(origin) }
     fun write(auth: AuthContext) {
-        authorityEpoch.mutate { synchronized(this) { writeRecord(auth.withNewestBearer(read(auth.origin).bearer), newAdmission = true) } }
+        authorityEpoch.mutate { withStoreMonitor { writeRecord(auth.withNewestBearer(read(auth.origin).bearer), newAdmission = true) } }
     }
     private fun storedIncidentAdmission(origin: String): String? = runCatching {
         val raw = prefs.getString(origin.digest(), null) ?: return@runCatching null
-        JSONObject(String(cipher.decrypt(Base64.decode(raw, Base64.NO_WRAP), origin), Charsets.UTF_8))
-            .optString("incident_admission").takeIf { it == java.util.UUID.fromString(it).toString() }
+        decode(origin, raw).incidentAdmission
     }.getOrNull()
     /**
      * A random token that names one saved sign-in (kept as `incident_admission` in the sealed record; the name is from the removed incident log
      * and stays so saved accounts keep it). It changes with every new sign-in, so work started under an old one is refused: device removal and
      * secure replies check it ([deviceRemovalAuthority], [withIncidentAdmission]).
      */
-    @Synchronized internal fun incidentAdmission(scope: Scope): String? {
-        val version = authorityEpoch.readVersion() ?: return null
-        val current = read(scope.origin)
-        if (current.cachedScopeFor(scope.origin, replacingAccount = false) != scope) return null
-        val admission = storedIncidentAdmission(scope.origin) ?: run {
-            writeRecord(current)
-            storedIncidentAdmission(scope.origin)
+    internal fun incidentAdmission(scope: Scope): String? = withStoreMonitor {
+        val version = authorityEpoch.readVersion() ?: return@withStoreMonitor null
+        admissionCache?.takeIf { it.version == version && it.scopeKey == scope.key }?.let { return@withStoreMonitor it.admission }
+        val raw = prefs.getString(scope.origin.digest(), null) ?: return@withStoreMonitor null
+        val decoded = runCatching { decode(scope.origin, raw) }.getOrNull() ?: return@withStoreMonitor null
+        if (decoded.context.cachedScopeFor(scope.origin, replacingAccount = false) != scope) return@withStoreMonitor null
+        val admission = decoded.incidentAdmission ?: run {
+            writeRecord(decoded.context)
+            val refreshed = prefs.getString(scope.origin.digest(), null) ?: return@withStoreMonitor null
+            runCatching { decode(scope.origin, refreshed).incidentAdmission }.getOrNull() ?: return@withStoreMonitor null
         }
-        return admission.takeIf { authorityEpoch.current(version) }
+        admission.takeIf { authorityEpoch.current(version) }?.also { admissionCache = CachedAdmission(version, scope.key, it) }
     }
     @Synchronized internal fun withIncidentAdmission(scope: Scope, admission: String, enqueue: () -> Boolean): Boolean =
         incidentAdmission(scope) == admission && enqueue()
@@ -380,6 +457,7 @@ class AuthStore(
     @Synchronized internal fun withLegacyCanonicalPermit(scope: Scope, version: Long?, send: () -> Boolean): Boolean =
         version != null && authorityEpoch.current(version) && !canonicalRequired(scope) && send()
     private fun writeRecord(auth: AuthContext, newAdmission: Boolean = false): SignInAdmission? {
+        admissionCache = null
         val previous = if (newAdmission) null else read(auth.origin)
         val admission = if (previous?.scope() == auth.scope()) storedIncidentAdmission(auth.origin) else null
         val signIn = if (auth.owner.isBlank()) null else {
@@ -401,10 +479,18 @@ class AuthStore(
             require(session.verified && auth.bearer == null && auth.backend == "hermes-dashboard" && session.owner == "local" && session.origin == auth.origin && session.owner == auth.owner) { "Loopback session authority does not match the saved account" }
             o.put("loopback_session", JSONObject().put("token", session.token).put("origin", session.origin).put("owner", session.owner).put("verified", session.verified))
         }
-        check(prefs.edit().putString(auth.origin.digest(), Base64.encodeToString(cipher.encrypt(o.toString().toByteArray(), auth.origin), Base64.NO_WRAP)).commit()) { "Could not retain sign-in" }
+        // java.util.Base64 writes the same text android.util.Base64 NO_WRAP did, and a JVM test can save a sign-in with it (the android one is a stub there).
+        check(prefs.edit().putString(auth.origin.digest(), java.util.Base64.getEncoder().encodeToString(cipher.encrypt(o.toString().toByteArray(), auth.origin))).commit()) { "Could not retain sign-in" }
         if (signIn == null) signInAdmissions.remove(auth.origin) else signInAdmissions[auth.origin] = signIn
+        signIn?.bearer = auth.bearer
         return signIn
     }
+    /**
+     * The newest token saved for the sign-in [admission] names, while it is still the saved one: every client of that sign-in sends this token, whichever
+     * client refreshed it (reconnect 1.2.10: Bot Mode's reader kept its own copy and sent the replaced token on every poll until the app restarted).
+     */
+    internal fun currentBearer(origin: String, admission: SignInAdmission?): NativeBearerRecord? =
+        admission?.takeIf { signInAdmissions[origin] === it }?.bearer
     internal fun replaceBearer(expected: NativeBearerRecord, replacement: NativeBearerRecord, admission: SignInAdmission?): Boolean = synchronized(this) {
         if (!signInCurrent(expected.origin, admission)) return@synchronized false
         val replacementContext = read(expected.origin).compareAndSetBearer(expected, replacement) ?: return@synchronized false
@@ -438,7 +524,8 @@ class AuthStore(
     }
     fun clear(origin: String) {
         authorityEpoch.mutate {
-            synchronized(this) {
+            withStoreMonitor {
+                admissionCache = null
                 retireStalls(origin) {
                     check(prefs.edit().remove(origin.digest()).remove(canonicalKey(origin)).commit())
                     signInAdmissions.remove(origin)

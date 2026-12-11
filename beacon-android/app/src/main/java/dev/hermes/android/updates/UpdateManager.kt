@@ -24,7 +24,6 @@ import dev.hermes.android.R
 import dev.hermes.android.core.Release
 import dev.hermes.android.core.sha256
 import dev.hermes.android.data.BeaconClient
-import dev.hermes.android.push.KeepConnectedService
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -188,17 +187,15 @@ class UpdateManager internal constructor(private val app: BeaconApplication, pri
     }
 
     /** The periodic job. */
-    suspend fun backgroundCheck() { if (selfUpdates) runCheck(force = false, visible = false, window = checkWindow(offered = false, onUpdateScreen = false, keepConnected = keepConnectedOn())) }
-    /** Keep connected's public state, read only: its connection also calls [backgroundCheck] every minute, so a live one checks every 5 minutes. */
-    private fun keepConnectedOn() = runCatching { keepConnectedLive(KeepConnectedService.isEnabled(app), KeepConnectedService.status(app)) }.getOrDefault(false)
+    suspend fun backgroundCheck() { if (selfUpdates) runCheck(force = false, visible = false, window = checkWindow(offered = false, onUpdateScreen = false)) }
     /**
-     * Beacon came to the foreground; checks only when the last check is older than 6 hours (5 minutes while Keep connected is live).
+     * Beacon came to the foreground; checks only when the last check is older than 6 hours.
      * An offer already on screen stays put while it refreshes behind it, and on the update screen ([onUpdateScreen]) that refresh is due after 30 minutes.
      */
     internal fun checkIfDue(onUpdateScreen: Boolean = false) {
         if (!selfUpdates) return
         val offered = _state.value.phase == UpdatePhase.Available
-        scope.launch { runCheck(force = false, visible = !offered, window = checkWindow(offered, onUpdateScreen, keepConnectedOn())) }
+        scope.launch { runCheck(force = false, visible = !offered, window = checkWindow(offered, onUpdateScreen)) }
     }
     /**
      * Hermes saw a new Beacon release on GitHub and said so over Keep connected (owner, 3 Nov: a published release always reaches the

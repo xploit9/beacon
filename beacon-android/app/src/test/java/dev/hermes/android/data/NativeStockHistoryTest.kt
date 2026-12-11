@@ -214,6 +214,32 @@ class NativeStockHistoryTest {
         assertTrue(probe.opened.isEmpty())
     }
 
+    @Test fun archivedSearchFindsVisibleMessageTextOnlyInArchivedOrHiddenChats() = runBlocking<Unit> {
+        val stock = Stock()
+        stock.override = { request ->
+            when (request.url.encodedPath) {
+                "/api/sessions/search" -> 200 to json("results" to JSONArray()
+                    .put(contentHit("archived-0", archived = true).put("role", "user"))
+                    .put(contentHit("archived-1", archived = true).put("role", "user"))
+                    .put(contentHit("hidden-hit")).put(contentHit("active-0"))
+                    .put(contentHit("unverified-hidden").put("hidden", true))
+                    .put(contentHit("cron-hit", source = "cron", archived = true))
+                    .put(contentHit("other-profile", archived = true, profile = "other"))).toString()
+                "/api/sessions/hidden-hit" -> 200 to json("profile" to "work", "hidden" to true).toString()
+                "/api/sessions/unverified-hidden" -> 200 to json("profile" to "work", "hidden" to false).toString()
+                "/api/sessions/archived-0/messages" -> 200 to json("messages" to JSONArray()
+                    .put(json("role" to "user", "content" to "A weekend in Venice"))).toString()
+                "/api/sessions/archived-1/messages" -> 200 to json("messages" to JSONArray()
+                    .put(json("role" to "user", "content" to photoNote + "An unrelated caption"))).toString()
+                else -> null
+            }
+        }
+        val results = list(client(stock, SocketProbe(archiveListing = true)), archived = true, query = "Venice")
+        assertEquals(listOf("archived-0", "hidden-hit"), ids(results))
+        assertTrue(results.rows("sessions").all { it.getBoolean("archived") })
+        assertProfiled(stock)
+    }
+
     /** Hermes stores a photo's own note in front of the caption and its search reads that note too; the phone shows the caption only. */
     private val photoNote = "[The user sent an image~ Here's what I can see: A red rectangle and a small square on a white page]\n" +
         "[If you need a closer look, use vision_analyze with image_url: /tmp/synthetic/upload_1.png ~]\n\n"

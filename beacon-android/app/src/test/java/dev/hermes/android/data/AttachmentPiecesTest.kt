@@ -109,6 +109,12 @@ class AttachmentPiecesTest {
         val new = advertisedAttachmentLimits(json("attach_frame_limit" to 384L * 1024 * 1024, "attach_pieces" to ATTACHMENT_PIECES_FORM,
             "attach_file_limit" to 256L * 1024 * 1024, "attach_image_limit" to 25L * 1024 * 1024))
         assertTrue(new.pieces)
+        // JOINBFIX-121: a plugin that takes a message's files together says how many; the phone caps it at its own three. No key, or a
+        // value that is not a positive number, keeps one file on the way (the older plugin's path).
+        assertEquals(3, advertisedAttachmentLimits(json("attach_parallel" to 3)).parallel)
+        assertEquals(3, advertisedAttachmentLimits(json("attach_parallel" to 9)).parallel)
+        assertEquals(1, advertisedAttachmentLimits(json()).parallel)
+        for (bad in listOf(0, -2, "3", JSONObject.NULL)) assertEquals("$bad", 1, advertisedAttachmentLimits(json("attach_parallel" to bad)).parallel)
         // A plugin whose pieces have another form (follow-up 4's had no header, and named none): one text frame, as with a 1.2.0 plugin.
         for (form in listOf(null, 1, 2, "3")) {
             val other = advertisedAttachmentLimits(json("attach_frame_limit" to 384L * 1024 * 1024, "attach_pieces" to form, "attach_file_limit" to 256L * 1024 * 1024))

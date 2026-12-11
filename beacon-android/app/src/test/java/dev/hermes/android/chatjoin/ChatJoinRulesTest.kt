@@ -94,8 +94,8 @@ class ChatJoinRulesTest {
         val db = File(module, "src/main/java/dev/hermes/android/data/ProjectionDb.kt").readText().replace("\r\n", "\n")
         val sweep = db.substringAfter("internal suspend fun deleteUnprotected(", "").substringBefore("\n    }\n")
         assertTrue("deleteUnprotected is there", sweep.isNotBlank())
-        assertTrue("it clears the transcripts held in memory under the lock", sweep.contains("lock.withLock { recent.clear();"))
-        assertTrue("delete() still forgets its own kind", db.contains("lock.withLock { forgetRecent(kind, scope); db.withTransaction {"))
+        assertTrue("it clears the transcripts held in memory under the lock", sweep.contains("locked { recent.clear();"))
+        assertTrue("delete() still forgets its own kind", db.contains("locked { forgetRecent(kind, scope); db.withTransaction {"))
     }
 
     // Chat join (rules22): sign-out, an account change and a phone removed on the computer drop the agent phone's copies too: the activity page

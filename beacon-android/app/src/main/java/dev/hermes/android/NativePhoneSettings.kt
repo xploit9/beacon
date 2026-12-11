@@ -7,6 +7,7 @@ import dev.hermes.android.ui.parseNativeMarkdown
 import dev.hermes.android.ui.skillInstructionBody
 import dev.hermes.android.ui.memoryEntries
 import dev.hermes.android.ui.withSkillEnabled
+import dev.hermes.android.ui.serverCheckpointPage
 import dev.hermes.android.core.*
 import androidx.lifecycle.SavedStateHandle
 import org.json.JSONObject
@@ -247,6 +248,10 @@ class NativePhoneSettings(private val jobs: CoroutineScope, private val saved: S
         if (!_server.value.asked) (global()?.scope ?: cachedScope())?.let { host -> _server.update { if (it.asked) it else savedServer(host, it) } }
     }
 
+    /** The saved copy of [page] under [scope] as the pages last showed it, or null when the phone holds none: the page's first frame, before any read starts. */
+    fun savedServerPage(page: String, scope: Scope): NativeServerState? =
+        savedServer(scope, NativeServerState()).takeIf { (if (serverCheckpointPage(page)) "Session checkpoints" else page) in it.answered }
+
     /** The last health, update check and backups of this account's profile, as the pages last showed them. Log lines are never saved. */
     private fun savedServer(scope: Scope?, base: NativeServerState): NativeServerState {
         if (scope == null) return base
@@ -359,7 +364,11 @@ class NativePhoneSettings(private val jobs: CoroutineScope, private val saved: S
     fun saveSkill() {
         val original = _skills.value.content ?: return
         val draft = _skills.value.draft
-        skillsRequest(true) { api ->
+        // The draft is the instructions the page draws while Hermes answers; a refusal puts the editor and the base back.
+        skillsRequest(true,
+            optimistic = { it.copy(content = original.copy(content = draft), draft = "", editing = false, notice = null) },
+            undo = { it.copy(content = original, draft = draft, editing = true, notice = null) },
+        ) { api ->
             api.save(original.name, draft, original.revision)
             val saved = api.read(original.name)
             _skills.value.copy(content = saved, draft = "", editing = false, notice = "Instructions saved. New chats use this change.")
@@ -416,7 +425,11 @@ class NativePhoneSettings(private val jobs: CoroutineScope, private val saved: S
         val state = _memory.value
         if (state.saving || state.scope != active.scope.key) return
         val document = state.documents.firstOrNull { it.target == state.editing } ?: return
-        _memory.update { it.copy(saving = true, error = "", message = "") }
+        // The draft is the note the page draws while Hermes answers; a refusal puts the old note and the editor back.
+        _memory.update { before -> before.copy(
+            documents = before.documents.map { old -> if (old.target == document.target) old.copy(content = state.draft) else old },
+            saving = true, error = "", message = "", editing = "", draft = "",
+        ) }
         memoryJob = jobs.launch {
             val c = active.detached()
             try {
@@ -430,7 +443,13 @@ class NativePhoneSettings(private val jobs: CoroutineScope, private val saved: S
                 if (current(active, revision)) cacheAttempt { screens?.remove(c.scope, "settings:memory") }
                 if (current(active, revision)) { memoryAt = System.currentTimeMillis(); _memory.update { it.copy(documents = it.documents.map { old -> if (old.target == confirmed.target) confirmed else old }, saving = false, editing = "", draft = "", message = "Notes saved. New chats use this change.") }; draftChanged() }
             } catch (e: CancellationException) { throw e }
-            catch (e: Exception) { if (current(active, revision)) { _memory.update { it.copy(saving = false, error = appErrorText(e)) }; profileFailure(e) } }
+            catch (e: Exception) { if (current(active, revision)) {
+                _memory.update { now -> now.copy(
+                    documents = now.documents.map { old -> if (old.target == document.target) old.copy(content = document.content) else old },
+                    saving = false, error = appErrorText(e), message = "", editing = document.target, draft = state.draft,
+                ) }
+                profileFailure(e)
+            } }
             finally { c.closeNative() }
         }
     }

@@ -477,7 +477,7 @@ class SetupWizardUiTest {
                 field(vm, "originGeneration", 100)
                 field(vm, "client", fixture.client)
                 field(vm, "sourceScope", chatScope)
-                field(vm, "assistantReturnValue", null)
+                saved["assistant-return"] = null
                 flow<AppState>(vm, "_ui").value = AppState(
                     origin = fixture.scope.origin, owner = fixture.scope.owner, profile = fixture.scope.profile,
                     authenticated = true, connected = true, restoringSession = false, setupWizard = true, setupStep = "done",

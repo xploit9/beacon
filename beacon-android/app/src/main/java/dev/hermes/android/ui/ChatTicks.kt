@@ -20,9 +20,6 @@ internal fun sendTickBlue(tick: SendTick): Boolean = tick == SendTick.Answered
 
 private const val BLUE_FOR_DARK_BUBBLES = 0xFF2196F3L
 private const val BLUE_FOR_LIGHT_BUBBLES = 0xFF1565C0L
-/** For a bubble between both blues (the light theme's own bubble is the accent's dark brown; a blue accent is mid-blue): a pale and a navy blue. */
-private const val BLUE_FOR_DEEP_BUBBLES = 0xFF90CAF9L
-private const val BLUE_FOR_BRIGHT_BUBBLES = 0xFF0B2E6BL
 
 /** WCAG relative luminance of an ARGB colour (alpha ignored). */
 internal fun relativeLuminance(argb: Long): Double {
@@ -40,10 +37,8 @@ internal fun contrastRatio(a: Long, b: Long): Double {
 }
 
 /** The blue of the two ticks of an answered message: the one of two blues that reads better on this bubble colour (a light bubble needs the darker blue). */
-internal fun answeredTickBlueArgb(bubbleArgb: Long): Long {
-    val pick = if (contrastRatio(BLUE_FOR_LIGHT_BUBBLES, bubbleArgb) > contrastRatio(BLUE_FOR_DARK_BUBBLES, bubbleArgb)) BLUE_FOR_LIGHT_BUBBLES else BLUE_FOR_DARK_BUBBLES
-    return if (contrastRatio(pick, bubbleArgb) >= 3.0) pick else listOf(BLUE_FOR_DEEP_BUBBLES, BLUE_FOR_BRIGHT_BUBBLES).maxBy { contrastRatio(it, bubbleArgb) }
-}
+internal fun answeredTickBlueArgb(bubbleArgb: Long): Long =
+    if (contrastRatio(BLUE_FOR_LIGHT_BUBBLES, bubbleArgb) > contrastRatio(BLUE_FOR_DARK_BUBBLES, bubbleArgb)) BLUE_FOR_LIGHT_BUBBLES else BLUE_FOR_DARK_BUBBLES
 
 /** The tick of a message Hermes has saved. */
 internal fun historySendTick(answered: Boolean): SendTick = if (answered) SendTick.Answered else SendTick.Delivered

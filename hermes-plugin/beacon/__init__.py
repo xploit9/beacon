@@ -15,7 +15,7 @@ def _stale(module):
     seen=getattr(module,'_beacon_mtime',None)
     try: return seen is not None and seen!=Path(module.__file__).stat().st_mtime_ns
     except (OSError,TypeError): return True
-_MODULE_NAMES=('session_store','mobile','native','observers','proactive','phone_delivery','live_context','phone_tools','email_drafts','voice_context','gateway_tools','voice_continuation','compat')
+_MODULE_NAMES=('session_store','mobile','native','observers','proactive','phone_delivery','live_context','phone_tools','email_drafts','voice_context','gateway_tools','voice_continuation','compat','learning','atomic_write')
 # Only purge the siblings loaded here; dashboard-only modules may still serve live routes.
 if any(_stale(sys.modules.get('beacon_'+name)) for name in _MODULE_NAMES):
     for name in _MODULE_NAMES: sys.modules.pop('beacon_'+name,None)
@@ -28,6 +28,7 @@ for name in _MODULE_NAMES:
 mobile=sys.modules['beacon_mobile'];native=sys.modules['beacon_native'];observers=sys.modules['beacon_observers']
 proactive=sys.modules['beacon_proactive'];phone_delivery=sys.modules['beacon_phone_delivery']
 live_context=sys.modules['beacon_live_context'];phone_tools=sys.modules['beacon_phone_tools'];email_drafts=sys.modules['beacon_email_drafts']
+learning=sys.modules['beacon_learning']
 
 def _cron_fallback_allowed(cfg,row):
     if row.get('source')!='cron' or cfg.get('scheduled_callbacks_enabled') is not True: return False
@@ -231,6 +232,32 @@ def native_mailbox_observation(tool_name=None,result=None,status=None,session_id
     except (ImportError,LookupError,RuntimeError,ValueError):
         return
 
+
+def native_learning_notes(tool_name=None,args=None,result=None,status=None,session_id=None,tool_call_id=None,**kwargs):
+    """Keep the line a successful memory/skill write earns in its own chat (read-only toward Hermes).
+
+    The background review's fork shares the parent chat's session id (agent/background_review.py,
+    ``review_agent.session_id = agent.session_id``), and its tool calls fire this public hook with
+    that id. A normal turn's write does too, and is just as true to show. Hermes' summary itself
+    only lives in an in-memory replay ring, so the phone reads this copy on open.
+    """
+    if tool_name not in ('memory','skill_manage') or not session_id or status not in (None,'ok'):
+        return
+    try:
+        cfg=mobile.settings()
+        profile=current_profile(cfg)
+        cfg=mobile.settings(profile)
+        owner,provider=cfg.get('owner_id'),cfg.get('owner_provider')
+        if not owner or not provider: return
+        kind='memory' if tool_name=='memory' else 'skill'
+        found=learning.lines(tool_name,args if isinstance(args,dict) else {},result)
+        identity=str(tool_call_id or '') or f"{time.time_ns()}"
+        for index,text in enumerate(found):
+            mobile.record_session_note(owner,profile,session_id,f"{identity}:{index}",kind,text)
+    except Exception:
+        # A side record must never fail or slow the tool call Hermes is running.
+        return
+
 def email_notice(args,session_id=None,**kwargs):
     if not isinstance(args,dict) or 'source' in args:
         return json.dumps({'error':'Item id and reason are required; request_id is optional'})
@@ -430,12 +457,9 @@ def _plain_mail_read(raw_name):
 def _mcp_server_trust(server_name):
     # Read like the call gateway, from the profile's MCP config (call inside its profile scope); anything unreadable is untrusted.
     try:
-        try:
-            from tools.mcp_tool_config import _load_mcp_config
-            from tools.mcp_tool_registration import _normalize_server_trust
-        except ImportError:
-            from tools.mcp.config import _load_mcp_config
-            from tools.mcp.registration import _normalize_server_trust
+        gateway = _gateway_tools()
+        _load_mcp_config, _ = gateway._mcp_config_helpers()
+        _, _, _normalize_server_trust = gateway._mcp_route_helpers()
         config=_load_mcp_config().get(server_name)
         return _normalize_server_trust(config.get('trust')) if isinstance(config,dict) else 'untrusted'
     except Exception:
@@ -444,18 +468,13 @@ def _mcp_server_trust(server_name):
 def _mcp_tool_entry(tool_name,profile):
     try:
         from hermes_cli.web_server_profiles import _profile_scope
-        try:
-            from tools import mcp_tool
-            from tools.mcp_tool_schema import mcp_prefixed_tool_name
-            from tools.mcp_tool_scope import _resolve_server_key
-        except ImportError:
-            from tools.mcp import client as mcp_tool
-            from tools.mcp.schema import mcp_prefixed_tool_name
-            from tools.mcp.scope import _resolve_server_key
-        server_name=mcp_tool._mcp_tool_server_names.get(tool_name)
+        gateway = _gateway_tools()
+        names, read_only_hints, mcp_prefixed_tool_name = gateway.mcp_tool_metadata()
+        _resolve_server_key = gateway._mcp_scope_key()
+        server_name=names.get(tool_name)
         if not isinstance(server_name,str) or not server_name: return None
         with _profile_scope(profile):
-            hints=mcp_tool._tool_read_only_hints.get(_resolve_server_key(server_name),{}) or {}
+            hints=read_only_hints.get(_resolve_server_key(server_name),{}) or {}
             trust=_mcp_server_trust(server_name)
         for raw_name,hint in hints.items():
             if mcp_prefixed_tool_name(server_name,raw_name)==tool_name:
@@ -505,13 +524,8 @@ _MCP_UTILITY_READS=('list_resources','read_resource','list_prompts','list_event_
 def _mcp_utility_read(tool_name):
     """The server whose read utility this is, or None."""
     try:
-        try:
-            from tools import mcp_tool
-            from tools.mcp_tool_schema import mcp_prefixed_tool_name
-        except ImportError:
-            from tools.mcp import client as mcp_tool
-            from tools.mcp.schema import mcp_prefixed_tool_name
-        server_name=mcp_tool._mcp_tool_server_names.get(tool_name)
+        names, _, mcp_prefixed_tool_name = _gateway_tools().mcp_tool_metadata()
+        server_name=names.get(tool_name)
         if isinstance(server_name,str) and server_name and any(mcp_prefixed_tool_name(server_name,name)==tool_name for name in _MCP_UTILITY_READS):
             return server_name
     except Exception:
@@ -877,6 +891,7 @@ def register(ctx):
     ctx.register_hook('on_human_input_request',native_human_input)
     ctx.register_hook('on_human_input_resolved',native_human_input_resolved)
     ctx.register_hook('post_tool_call',native_mailbox_observation)
+    ctx.register_hook('post_tool_call',native_learning_notes)
     ctx.register_hook('pre_tool_call',native_proactive_read_only_guard)
     if callable(getattr(ctx,'on_unload',None)): ctx.on_unload(pause_proactive_jobs)
     phone_delivery.register(ctx)

@@ -154,7 +154,7 @@ def create(owner, profile, session, kind, payload, bind=None):
         if kind == 'needs_you':
             # The newest notices stay: the oldest beyond the cap ends.
             for row in conn.execute("SELECT id FROM agent_phone_approvals WHERE owner=? AND status='pending' AND kind='needs_you' "
-                                    'ORDER BY created DESC LIMIT -1 OFFSET ?', (owner, NEEDS_YOU_LIMIT - 1)).fetchall():
+                                    'ORDER BY created DESC,rowid DESC LIMIT -1 OFFSET ?', (owner, NEEDS_YOU_LIMIT - 1)).fetchall():
                 conn.execute("UPDATE agent_phone_approvals SET status='expired' WHERE id=?", (row['id'],))
                 conn.execute("UPDATE notices SET state='expired' WHERE id=? AND state='pending'", (row['id'],))
         elif conn.execute("SELECT COUNT(*) FROM agent_phone_approvals WHERE owner=? AND status='pending' AND kind!='needs_you'",
@@ -188,7 +188,7 @@ def open_records(owner):
     with mobile.LOCK, mobile.connect() as conn:
         _expire(conn, now)
         query = ("SELECT id,kind,payload,created,expires FROM agent_phone_approvals WHERE owner=? AND status='pending' AND expires>? "
-                 'AND (kind=?)=? ORDER BY created LIMIT ?')
+                 'AND (kind=?)=? ORDER BY created,rowid LIMIT ?')
         rows = (conn.execute(query, (owner, now, 'needs_you', 0, OPEN_LIMIT)).fetchall()
                 + conn.execute(query, (owner, now, 'needs_you', 1, NEEDS_YOU_LIMIT)).fetchall())
     return [_shown(row, now) for row in rows]

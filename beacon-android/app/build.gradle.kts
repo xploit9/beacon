@@ -5,6 +5,7 @@ plugins {
     id("org.jetbrains.kotlin.android")
     id("org.jetbrains.kotlin.plugin.compose")
     id("com.google.devtools.ksp")
+    id("androidx.baselineprofile")
 }
 
 val owner = Properties().apply {
@@ -37,8 +38,8 @@ android {
         applicationId = "dev.hermes.android"
         minSdk = 29
         targetSdk = 36
-        versionCode = 155
-        versionName = "1.2.9"
+        versionCode = 156
+        versionName = "1.2.10"
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
         buildConfigField("String", "DEFAULT_ORIGIN", quoted(owner.getProperty("native.origin", "")))
         buildConfigField("String", "FIREBASE_APP_ID", quoted(owner.getProperty("firebase.appId", "")))
@@ -88,6 +89,18 @@ android {
             matchingFallbacks += listOf("release")
             signingConfig = if (stableSigningConfigured) signingConfigs.getByName("stable") else null
         }
+        // Baseline Profile generation installs this build: release resources and signing, with
+        // shrinking off so the generator drives unobfuscated code. AGP maps the profile onto release.
+        create("benchmark") {
+            initWith(getByName("release"))
+            signingConfig = signingConfigs.getByName("debug")
+            matchingFallbacks += listOf("release")
+            isDebuggable = false
+            // Baseline Profile generation runs against unobfuscated code; R8 renames the class and
+            // field names the generator reads, and the profile is mapped onto the release build.
+            isMinifyEnabled = false
+            isShrinkResources = false
+        }
     }
     compileOptions { sourceCompatibility = JavaVersion.VERSION_17; targetCompatibility = JavaVersion.VERSION_17 }
     buildFeatures { compose = true; buildConfig = true }
@@ -95,6 +108,16 @@ android {
     // The calls contract fixtures (calls_v3/) have one copy, the plugin's: its route tests prove them, the app's tests read them.
     sourceSets["test"].resources.srcDir("../../hermes-plugin/beacon/tests/fixtures")
     packaging { resources.excludes += "/META-INF/{AL2.0,LGPL2.1}" }
+}
+
+baselineProfile {
+    saveInSrc = true
+}
+
+composeCompiler {
+    reportsDestination = layout.buildDirectory.dir("compose_compiler")
+    metricsDestination = layout.buildDirectory.dir("compose_compiler")
+    stabilityConfigurationFiles.add(rootProject.layout.projectDirectory.file("compose-stability.conf"))
 }
 
 dependencies {
@@ -109,6 +132,7 @@ dependencies {
     implementation("androidx.compose.ui:ui")
     implementation("androidx.compose.material3:material3")
     implementation("androidx.compose.material:material-icons-extended")
+    implementation("dev.chrisbanes.haze:haze:1.6.10")
     implementation("androidx.window:window:1.4.0")
     implementation("androidx.core:core-telecom:1.0.0")
     implementation("androidx.room:room-runtime:2.8.2")

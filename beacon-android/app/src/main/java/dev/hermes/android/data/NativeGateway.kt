@@ -4,7 +4,9 @@ import dev.hermes.android.core.*
 import kotlinx.coroutines.*
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.Semaphore
 import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.sync.withPermit
 import okhttp3.*
 import okio.ByteString
 import org.json.JSONObject
@@ -55,7 +57,8 @@ internal class NativeTurnLease internal constructor(
  * pieces when over CANONICAL_RELAY_FRAME_BYTES) and Hermes' own caps on one file and one image ([fileBytes], [imageBytes], null when not given). A 1.2.0
  * plugin, or a socket without the plugin, gives none: one text frame of 8 MiB, about 6 MB of file.
  */
-internal data class AttachmentLimits(val frameBytes: Long = CANONICAL_RELAY_FRAME_BYTES.toLong(), val fileBytes: Long? = null, val imageBytes: Long? = null) {
+internal data class AttachmentLimits(val frameBytes: Long = CANONICAL_RELAY_FRAME_BYTES.toLong(), val fileBytes: Long? = null, val imageBytes: Long? = null,
+                                     val parallel: Int = 1) {
     val pieces get() = frameBytes > CANONICAL_RELAY_FRAME_BYTES
 }
 
@@ -68,7 +71,9 @@ internal fun advertisedAttachmentLimits(admission: JSONObject): AttachmentLimits
     val gib = 1L shl 30
     val pieces = admission.opt("attach_pieces").let { it is Int && it == ATTACHMENT_PIECES_FORM }
     return AttachmentLimits((if (pieces) bytes("attach_frame_limit", CANONICAL_RELAY_FRAME_BYTES.toLong()..gib) else null) ?: CANONICAL_RELAY_FRAME_BYTES.toLong(),
-        bytes("attach_file_limit", 1L..gib), bytes("attach_image_limit", 1L..gib))
+        bytes("attach_file_limit", 1L..gib), bytes("attach_image_limit", 1L..gib),
+        // JOINBFIX-121: the plugin's fixed number of files one message may open together; a plugin without it keeps one at a time.
+        (admission.opt("attach_parallel") as? Int)?.coerceIn(1, MAX_FILE_UPLOADS) ?: 1)
 }
 
 /** steer-129 part 3: a canonical resume shows [admission] running as [generation]. Hermes lists the claimed admission in `pending` as `started` (gateway/session_contract.py). */
@@ -95,11 +100,17 @@ internal fun nativeConnectionTicket(value: String): String {
 }
 
 /**
- * One file on the way per phone (JOINBFIX-121, REVIEW-JOINB-121 P2-1). The plugin keeps one file socket and one share of its memory budget per phone, and a
- * newer file socket ends the older one, so two files sent at once ended each other's socket and both ended "Not sent". Every send runs on its own detached
- * client with its own gateway, so the lock is the process's: a second file waits for the first, and the chat's own frames are not held.
+ * JOINBFIX-121: a plugin that names `attach_parallel` keys each file's socket by its own request id, so a message's files open together (up to
+ * [MAX_FILE_UPLOADS]) without ending each other. An older plugin keeps one file on the way: that path holds every permit, so it is the same single
+ * queue as before. Every send runs on its own detached client with its own gateway, so the chat's own frames are not held either way.
  */
-private val fileUploads = Mutex()
+private const val MAX_FILE_UPLOADS = 3
+private val fileUploads = Semaphore(MAX_FILE_UPLOADS)
+private val oneFileUpload = Mutex()
+
+private suspend fun <T> withUploadSlot(parallel: Int, block: suspend () -> T): T =
+    if (parallel <= 1) oneFileUpload.withLock { fileUploads.withPermit { block() } }
+    else fileUploads.withPermit { block() }
 
 /** A request whose frame may have reached Hermes; [requestNeverSent] reads this to keep such sends uncertain. */
 internal const val NATIVE_OUTCOME_UNKNOWN = "Native request outcome may be unknown; reconcile history before resending"
@@ -155,11 +166,16 @@ internal fun admissionBusy(error: Throwable, ticketMs: Long): Boolean = generate
 }
 
 internal class NativeGateway(private val client: BeaconClient, private val socketFactory: WebSocket.Factory = client.http, private val rpcTimeoutMs: Long = 60000) {
+    private class PendingRpc {
+        val result = CompletableDeferred<JSONObject>()
+        @Volatile var issuedAt: Long? = null
+    }
+
     private class Connection(val identity: BeaconClient.GatewayIdentity, val canonical: Boolean, val stalls: StallPermit) {
         val authorityVersion = identity.authority
         val secureAdmission = identity.admission
         val frames = Channel<JSONObject>(256)
-        val pending = ConcurrentHashMap<String, CompletableDeferred<JSONObject>>()
+        val pending = ConcurrentHashMap<String, PendingRpc>()
         val requestLock = Any()
         val serverRequests = linkedMapOf<String, NativeServerRequest>()
         val retiredServerRequests = linkedSetOf<NativeRequestIdentity>()
@@ -284,31 +300,47 @@ internal class NativeGateway(private val client: BeaconClient, private val socke
         // chat failed with "Couldn't open the chat" before Hermes saw it). Nothing reaches Hermes before the socket is ready, so the
         // admission is asked again after a short pause ([admissionBusy]: never a newer plugin's "busy", which has already waited); any other
         // failure, and a refused one after the last pause, stays as it was.
-        for (pause in NATIVE_ADMISSION_BUSY_PAUSES_MS) {
-            try { return@withLock admit(attempt) }
-            catch (e: Exception) { if (e is CancellationException || !admissionBusy(e, failedTicketMs)) throw e }
-            // S1: the plugin may be full of this app's own idle sockets; end them so the next ask gets in, in this process.
-            endIdleSockets(client.scope.origin, 0, NATIVE_SOCKET_REFUSED_IDLE_MS)
-            delay(pause)
+        try {
+            for (pause in NATIVE_ADMISSION_BUSY_PAUSES_MS) {
+                try { return@withLock admit(attempt) }
+                catch (e: Exception) { if (e is CancellationException || !admissionBusy(e, failedTicketMs)) throw e }
+                // S1: the plugin may be full of this app's own idle sockets; end them so the next ask gets in, in this process.
+                endIdleSockets(client.scope.origin, 0, NATIVE_SOCKET_REFUSED_IDLE_MS)
+                delay(pause)
+            }
+            admit(attempt)
+        } catch (e: LinkChangedDuringAdmission) {
+            // The phone links itself beside a start (a sign-in, a profile switch): that link landed while this admission
+            // held the link it began with. The sign-in did not change, so the admission goes again on the link Hermes just
+            // named. A removal (an unlinked mark) is not a link to continue on.
+            if (client.stallPermit().link.unlinked) throw e
+            admit(attempt)
         }
-        admit(attempt)
     }
     /** How long the last admission's ticket call took when it failed (read by [connect] under connectLock, which [admit] runs under). */
     private var failedTicketMs = Long.MAX_VALUE
+    /** A device link landed while this admission was in flight: the same sign-in and scope, only the link moved. */
+    private class LinkChangedDuringAdmission : IllegalStateException("Native device link changed during ticket admission")
     private suspend fun admit(attempt: Long): Connection {
         failedTicketMs = Long.MAX_VALUE
         val identity = client.gatewayIdentity()
         val stalls = client.stallPermit()
         fun current(checkAdmission: Boolean = false) = attempt == generation.get() && client.gatewayIdentityCurrent(identity, checkAdmission) &&
             stalls.scope == identity.scope && stalls.link.isCurrent()
-        check(current(true)) { "Native identity changed during ticket admission" }
+        /** The admission still belongs to the same sign-in and scope; a link the phone made for it is not a change. */
+        fun currentNow() {
+            if (attempt == generation.get() && client.gatewayIdentityCurrent(identity, true) && stalls.scope == identity.scope && !stalls.link.isCurrent())
+                throw LinkChangedDuringAdmission()
+            check(current(true)) { "Native identity changed during ticket admission" }
+        }
+        currentNow()
         endIdleSockets(identity.scope.origin, NATIVE_SOCKET_BUDGET - 1, NATIVE_SOCKET_IDLE_MS)
         val verifiedTicket = client.captureGatewayTicketVerification(stalls)
         val started = System.nanoTime()
         val admission = try {
             client.nativeRequest(CANONICAL_TICKET_PATH, "POST", JSONObject(), stalls)
         } catch (e: CanonicalRouteMissing) {
-            check(current(true)) { "Native identity changed during ticket admission" }
+            currentNow()
             if (synchronized(lifecycle) { identity.scope in canonicalScopes } || client.canonicalRequired(identity)) throw e
             null
         } catch (e: Exception) {
@@ -316,7 +348,7 @@ internal class NativeGateway(private val client: BeaconClient, private val socke
             throw e
         }
         currentCoroutineContext().ensureActive()
-        check(current(true)) { "Native identity changed during ticket admission" }
+        currentNow()
         val canonical = admission != null
         val attachLimits = admission?.let(::advertisedAttachmentLimits) ?: AttachmentLimits()
         val ticket: String
@@ -329,7 +361,7 @@ internal class NativeGateway(private val client: BeaconClient, private val socke
             deadline = started + seconds * 1_000_000_000L
             check(System.nanoTime() < deadline) { "Canonical gateway ticket expired" }
             synchronized(lifecycle) {
-                check(current(true)) { "Native identity changed during ticket admission" }
+                currentNow()
                 canonicalScopes += identity.scope
             }
         } else {
@@ -340,7 +372,7 @@ internal class NativeGateway(private val client: BeaconClient, private val socke
         }
         currentCoroutineContext().ensureActive()
         val mine = Connection(identity, canonical, stalls).also { it.attachLimits = attachLimits }
-        synchronized(lifecycle) { check(current(true)) { "Native identity changed during ticket admission" }; connection = mine }
+        synchronized(lifecycle) { currentNow(); connection = mine }
         return try {
             val path = if (canonical) CANONICAL_SOCKET_PATH else "/api/ws"
             val protocols = if (canonical) "beacon-canonical-v1, beacon-ticket.$ticket" else "hermes-gateway-v1, hermes-gateway-ticket.$ticket"
@@ -400,8 +432,8 @@ internal class NativeGateway(private val client: BeaconClient, private val socke
                             val error = frame.optJSONObject("error")
                             val success = frame.has("result") && !frame.has("error")
                             val refusal = !frame.has("result") && error?.opt("code") is Number && error.opt("message") is String
-                            if (pending.complete(frame) && frame.opt("jsonrpc") == "2.0" && (success || refusal))
-                                gatewayAnswered(mine)
+                            if (pending.result.complete(frame) && frame.opt("jsonrpc") == "2.0" && (success || refusal))
+                                pending.issuedAt?.let { gatewayAnswered(mine, it) }
                         }
                     }
                     else if (method == "approval" || method == "clarify" || method in SECURE_SERVER_REQUESTS) {
@@ -470,7 +502,7 @@ internal class NativeGateway(private val client: BeaconClient, private val socke
         held.remove(mine)
         mine.ready.completeExceptionally(error)
         mine.sessionAuthority.complete(null)
-        mine.pending.values.forEach { it.completeExceptionally(unknown(error)) }; mine.pending.clear()
+        mine.pending.values.forEach { it.result.completeExceptionally(unknown(error)) }; mine.pending.clear()
         // Channel closure cannot be dropped when the queue is full and wakes an idle collector.
         mine.frames.close(error)
     }
@@ -497,8 +529,9 @@ internal class NativeGateway(private val client: BeaconClient, private val socke
             if (sendGuard != null) throw NativeTurnNotSent("Native connection changed before the request")
             throw IOException("Native connection changed before request")
         }
-        val id = UUID.randomUUID().toString(); val result = CompletableDeferred<JSONObject>()
-        mine.pending[id] = result
+        val id = UUID.randomUUID().toString()
+        val pending = PendingRpc()
+        mine.pending[id] = pending
         try {
             mine.failure?.let { if (sendGuard != null) throw NativeTurnNotSent("Native connection changed before the request", it) else throw unknown(it) }
             val requestScope = client.scope
@@ -541,7 +574,7 @@ internal class NativeGateway(private val client: BeaconClient, private val socke
             val frame = json("jsonrpc" to "2.0", "id" to id, "method" to method, "params" to wireParams).toString()
             if (mine.canonical && method == "prompt.submit" && frame.toByteArray(Charsets.UTF_8).size > CANONICAL_RELAY_FRAME_BYTES)
                 throw NativePromptRefused()
-            sendFrame(mine, frame, sendGuard, sendLock)
+            sendFrame(mine, frame, pending, sendGuard, sendLock)
             // tailnet-129: a socket that hears nothing at all while a request waits (a frozen tailnet path) asks a quick probe whether Hermes can be reached.
             val askedAt = idleSocketNowMs()
             val suspicion = CoroutineScope(currentCoroutineContext()).launch {
@@ -551,23 +584,27 @@ internal class NativeGateway(private val client: BeaconClient, private val socke
                     if (now - askedAt >= REACH_SUSPECT_MS && now - mine.heardAt >= REACH_SUSPECT_MS) { client.suspectReach(mine.stalls); break }
                 }
             }
-            val response = try { withTimeout(replyTimeoutMs) { result.await() } } catch (e: TimeoutCancellationException) { currentCoroutineContext().ensureActive(); throw unknown(e) }
+            val response = try { withTimeout(replyTimeoutMs) { pending.result.await() } } catch (e: TimeoutCancellationException) { currentCoroutineContext().ensureActive(); throw unknown(e) }
                 finally { suspicion.cancel() }
             return finishRpc(method, params, response, canonicalCreate, requestScope)
         } finally { mine.pending.remove(id); mine.usedAt = idleSocketNowMs() }
     }
 
     /** Sends one frame as text, after the same checks as always; anything that fails after it may have left the phone is an unknown outcome. */
-    private fun sendFrame(mine: Connection, frame: String, sendGuard: (() -> Unit)?, sendLock: Any?) {
+    private fun sendFrame(mine: Connection, frame: String, pending: PendingRpc, sendGuard: (() -> Unit)?, sendLock: Any?) {
             val sent = synchronized(lifecycle) {
                 val guardedSend = {
                     if (connection !== mine || mine.failure != null || !connectionIdentityCurrent(mine)) throw NativeTurnNotSent("Native connection changed before the request")
                     sendGuard?.invoke()
+                    val send = {
+                        pending.issuedAt = System.nanoTime()
+                        mine.socket?.send(frame) == true
+                    }
                     try {
-                        if (mine.canonical) mine.socket?.send(frame)
+                        if (mine.canonical) send()
                         else {
                             var attempted = false
-                            val sent = client.withLegacyCanonicalPermit(mine.identity) { attempted = true; mine.socket?.send(frame) == true }
+                            val sent = client.withLegacyCanonicalPermit(mine.identity) { attempted = true; send() }
                             if (!attempted) throw NativeTurnNotSent("Canonical gateway authority is required")
                             sent
                         }
@@ -614,11 +651,13 @@ internal class NativeGateway(private val client: BeaconClient, private val socke
             throw NativeTurnNotSent("The file is larger than this connection takes")
         var sizer = PieceSizer()
         var tries = 0
+        // The same id on every retry: the plugin ends this file's older socket, and leaves a different file's alone.
+        val requestId = UUID.randomUUID().toString()
         while (true) {
             synchronized(lifecycle) { bound() }
-            // One try at a time holds the lock (a second file waits here, and goes between a stuck file's tries); every wait inside a try has a bound
-            // ([attachFileOnce]), so the lock is never held for ever. A cancelled wait takes nothing.
-            try { return fileUploads.withLock { finishRpc(method, params, attachFileOnce(mine, binding, method, wire, inline, sizer, bound), false, requestScope) } }
+            // A plugin that takes the files together gets up to its own number of slots; an older one holds every slot, so its second file waits
+            // here, and goes between a stuck file's tries. Every wait inside a try has a bound ([attachFileOnce]), so a slot is never held for ever.
+            try { return withUploadSlot(limits.parallel) { finishRpc(method, params, attachFileOnce(mine, binding, method, wire, inline, sizer, bound, requestId), false, requestScope) } }
             catch (e: FileLinkLost) {
                 if (++tries >= ATTACHMENT_STALL_TRIES) throw AttachmentStalled(e)
                 // The next try starts again from a small piece and grows only on its own acknowledgments (follow-up 10).
@@ -634,8 +673,8 @@ internal class NativeGateway(private val client: BeaconClient, private val socke
 
     /** One try of [attachFile]: the file's socket opened, attached to the chat's session, the frame sent; Hermes' answer, or [FileLinkLost]. */
     private suspend fun attachFileOnce(mine: Connection, binding: NativeSessionBinding, method: String, wire: JSONObject, inline: InlineFile,
-        sizer: PieceSizer, bound: () -> Unit): JSONObject {
-        val link = openFileLink(mine)
+        sizer: PieceSizer, bound: () -> Unit, requestId: String): JSONObject {
+        val link = openFileLink(mine, requestId)
         var answered = false
         try {
             fun live() { synchronized(lifecycle) { bound() }; link.failure?.let { throw FileLinkLost(it) } }
@@ -680,12 +719,14 @@ internal class NativeGateway(private val client: BeaconClient, private val socke
         }
     }
 
-    /** Opens a socket of one file ([attachFile]): its own ticket ({"purpose": "file"}), the chat's device and profile; a failure is [FileLinkLost]. */
-    private suspend fun openFileLink(mine: Connection): FileLink {
+    /** Opens a socket of one file ([attachFile]): its own ticket ({"purpose": "file"}, and its request id on a plugin that takes files together), the
+     *  chat's device and profile; a failure is [FileLinkLost]. */
+    private suspend fun openFileLink(mine: Connection, requestId: String): FileLink {
         if (!connectionIdentityCurrent(mine)) throw NativeTurnNotSent("Native connection changed before the request")
         val verifiedTicket = client.captureGatewayTicketVerification(mine.stalls)
         val started = System.nanoTime()
-        val admission = try { client.nativeRequest(CANONICAL_TICKET_PATH, "POST", json("purpose" to "file"), mine.stalls) }
+        val ticketBody = json("purpose" to "file").apply { if (mine.attachLimits.parallel > 1) put("request_id", requestId) }
+        val admission = try { client.nativeRequest(CANONICAL_TICKET_PATH, "POST", ticketBody, mine.stalls) }
             catch (e: CancellationException) { throw e } catch (e: Exception) { throw FileLinkLost(e) }
         currentCoroutineContext().ensureActive()
         if (!connectionIdentityCurrent(mine)) throw NativeTurnNotSent("Native connection changed before the request")
@@ -1442,9 +1483,9 @@ internal class NativeGateway(private val client: BeaconClient, private val socke
         terminate(mine, IOException("Native connection closed while idle")); mine.socket?.cancel()
         return true
     }
-    private fun gatewayAnswered(mine: Connection) {
+    private fun gatewayAnswered(mine: Connection, issuedAt: Long? = null) {
         if (mine.ready.isCompleted && connection === mine && mine.failure == null && connectionIdentityCurrent(mine))
-            client.noteReachAnswer(mine.stalls)
+            client.noteReachAnswer(mine.stalls, issuedAt)
     }
 
     private suspend fun deliver(mine: Connection, frame: JSONObject, callback: suspend (JSONObject) -> Unit) {

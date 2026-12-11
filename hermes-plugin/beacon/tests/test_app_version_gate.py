@@ -1,6 +1,8 @@
 """The file note goes only to an owner whose phone shows file cards (REVIEW-RECV FU2-P3-4), and again when Hermes dropped it (FU2-P3-5);
 summaries name a file even in code. An app with file cards reports its version (X-Beacon-App-Version) on Beacon requests; the
 released 1.2.0 app reports none, so it is never told to expect MEDIA: lines it would show as raw paths."""
+import time
+
 from test_mobile import harness, load_private  # noqa: F401  (fixture)
 
 
@@ -22,6 +24,19 @@ def test_a_phone_reports_its_app_version_on_beacon_requests(harness):
     # Not a version: ignored, the last good one stays.
     client.get("/api/plugins/beacon/mobile/bootstrap", headers={"x-beacon-device-id": device, "x-beacon-app-version": "1.2.1; drop table"})
     assert api.mobile.newest_app_version("owner", "basic") == "1.2.1"
+
+
+def test_a_tie_on_last_seen_lets_the_latest_linked_phone_decide(harness):
+    api, *_ = harness
+    mobile = api.mobile
+    first = mobile.link_device('owner', 'basic', 'First phone')['device_id']
+    second = mobile.link_device('owner', 'basic', 'Second phone')['device_id']
+    mobile.touch_device('owner', 'basic', 'default', first, app_version='1.2.0')
+    mobile.touch_device('owner', 'basic', 'default', second, app_version='1.2.1')
+    with mobile.connect() as conn:
+        conn.execute('UPDATE beacon_devices SET last_seen=?', (time.time(),))
+    # Both phones were seen in the same instant: the one linked last decides, not the first row SQLite happens to scan.
+    assert mobile.newest_app_version('owner', 'basic') == '1.2.1'
 
 
 def test_the_note_waits_for_a_phone_that_shows_file_cards(harness, monkeypatch):

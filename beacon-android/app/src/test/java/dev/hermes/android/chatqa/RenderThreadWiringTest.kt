@@ -15,13 +15,17 @@ class RenderThreadWiringTest {
     @Test fun theNewestRenderProjectionIsAssignedOnlyAfterTheEncodeGuard() {
         val body = model.substringAfter("private suspend fun renderSession(", "").substringBefore("\n    private suspend fun", "")
         assertTrue("renderSession body found", body.isNotBlank())
-        assertTrue("the encoded projection is kept in a local", body.contains("val encoded = encodeProjection(response)"))
+        assertTrue("the projection is prepared off Main", body.contains("val prepared = withContext(Dispatchers.Default)"))
         assertFalse("the projection must not be encoded inline into the assignment", body.contains("renderedServerProjection = scope to encodeProjection(response)"))
-        val guard = body.indexOf("if (sourceScope != scope || revision != chatHistoryRevision) return")
-        val assignment = body.indexOf("renderedServerProjection = scope to encoded")
-        val decode = body.indexOf("val mapped = withContext(Dispatchers.Default)")
-        assertTrue("the encode guard precedes the assignment", guard >= 0 && assignment > guard)
-        assertTrue("the assignment precedes the decode", decode > assignment)
+        val guard = body.indexOf("if (!admitted() || sourceScope != scope || revision != chatHistoryRevision")
+        val assignment = body.indexOf("renderedServerProjection = scope to prepared.encoded")
+        val publish = body.indexOf("_chat.update")
+        assertTrue("the admission and revision guard precedes the assignment", guard >= 0 && assignment > guard)
+        assertTrue("the assignment precedes publishing", publish > assignment)
+        val prepare = model.substringAfter("private suspend fun prepareSessionRender(", "").substringBefore("\n    private suspend fun renderSession(")
+        assertTrue("prepareSessionRender found", prepare.isNotBlank())
+        assertTrue("the projection is encoded on the preparation thread", prepare.contains("val encoded = response.toString()"))
+        assertTrue("Messages are mapped on the preparation thread", prepare.contains("messageReuse.map("))
     }
 
     @Test fun noWriteSessionSerializesATranscriptOnTheFrameThread() {

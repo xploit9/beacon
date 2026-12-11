@@ -16,6 +16,23 @@ from fastapi import FastAPI,Request
 from fastapi.testclient import TestClient
 
 ROOT=Path(__file__).resolve().parents[1]
+
+_EXTENDED=chr(92)*2+'?'+chr(92)
+
+def _real(path):
+    """The real path in one spelling: resolve(), then without the extended prefix Windows adds for a long or odd path.
+
+    join8 (10 Dec): resolve() gave that prefixed form for the folder the plugin protects and the plain one for tmp_path, so
+    two names of one folder never matched."""
+    text=os.path.normcase(str(Path(path).resolve()))
+    if text.startswith(_EXTENDED+'UNC'+chr(92)): return chr(92)*2+text[8:]
+    return text[4:] if text.startswith(_EXTENDED) else text
+
+def _under(path,root):
+    """True when ``path`` is ``root`` or inside it, compared in that one spelling."""
+    real,base=_real(path),_real(root)
+    return real==base or real.startswith(base.rstrip(os.sep)+os.sep)
+
 @pytest.fixture
 def harness(tmp_path,monkeypatch):
     monkeypatch.setenv('HERMES_HOME',str(tmp_path))
@@ -39,7 +56,7 @@ def harness(tmp_path,monkeypatch):
     monkeypatch.setattr(api.mobile,'home',lambda:tmp_path)
     # Synthetic homes need no owner SID lookup or Windows ACL subprocess.
     def protect_fixture(path):
-        assert Path(path).resolve().is_relative_to(tmp_path.resolve())
+        assert _under(path,tmp_path)
         Path(path).mkdir(parents=True,exist_ok=True)
     monkeypatch.setattr(api.mobile,'protect',protect_fixture)
     monkeypatch.setattr(api.native,'verify',lambda *args:{'messages':[]})
@@ -977,7 +994,10 @@ def test_voice_history_snapshot_survives_real_retention_and_rowid_reuse(harness,
               'text':'Original scoped words','final':True,'at_ms':10}
     mobile.events(cid,'owner',{'events':[original]})
     mobile.finalize(cid,'owner',{})
-    original_connect=mobile.connect
+    # A reader and the retention writer are different connections, as two worker threads are in the dashboard. A thread's shared
+    # connection would make this interleaving happen inside the reader's own transaction, which is not what it proves.
+    real_connect=mobile.connect
+    original_connect=lambda: real_connect(True)
     with original_connect() as conn:
         assert conn.execute('PRAGMA journal_mode').fetchone()[0].lower()=='wal'
         schema=conn.execute("SELECT sql FROM sqlite_master WHERE name='timeline'").fetchone()[0]
@@ -2088,3 +2108,205 @@ def test_pin_route_refuses_a_keyed_row_its_canonical_receipt_already_owns(harnes
     answer=c.post('/api/plugins/beacon/mobile/session/pin',json={'profile':'default','session_id':'xara_adopted_keyed','pinned':True})
     assert answer.status_code==409,answer.text
     assert writes==[],'a keyed adopted row belongs to canonical session.mutate'
+
+
+GRANT_FIELDS={'call_id','conversation_id','profile','transport','recording_status','transcript_status',
+              'provider','model','voice','personality','personality_instruction','capabilities'}
+
+
+def grant(client,request_id='',conversation=''):
+    value={'profile':'default','voice_provider':'gemini','client_key':True}
+    if request_id: value['client_request_id']=request_id
+    if conversation: value['conversation_id']=conversation
+    return client.post('/api/plugins/beacon/mobile/calls',json=value)
+
+
+def hedge_grant(client,request_id='',conversation=''):
+    value={'profile':'default','voice_provider':'gemini','client_key':True}
+    if request_id: value['client_request_id']=request_id
+    if conversation: value['conversation_id']=conversation
+    return client.post('/api/plugins/beacon/mobile/hedged-calls',json=value)
+
+
+def assert_grant(answer):
+    assert set(answer)==GRANT_FIELDS,answer
+    assert answer['transport']==answer['provider']+'_live_direct'
+    assert answer['profile']=='default'
+
+
+def test_same_client_request_id_creates_one_call_and_one_conversation(harness,monkeypatch):
+    api,client,_,_,_=harness
+    created=[]
+    monkeypatch.setattr(api.native,'create',lambda *args: created.append(args) or 'native-stored')
+
+    first=grant(client,'a'*32)
+    second=grant(client,'a'*32)
+
+    assert first.status_code==200,first.text
+    assert second.status_code==200,second.text
+    assert len(created)==1
+    assert first.json()==second.json()
+    assert_grant(first.json())
+    with api.mobile.connect() as conn:
+        assert conn.execute('SELECT COUNT(*) FROM calls').fetchone()[0]==1
+
+
+def test_same_client_request_id_on_a_given_conversation_creates_one_call(harness,monkeypatch):
+    api,client,_,_,_=harness
+    reserved=[]
+    monkeypatch.setattr(api.native,'reserve_conversation',lambda *args: reserved.append(args))
+
+    first=grant(client,'b'*32,'native-stored')
+    second=grant(client,'b'*32,'native-stored')
+
+    assert first.status_code==200,first.text
+    assert second.status_code==200,second.text
+    assert len(reserved)==1
+    assert first.json()['call_id']==second.json()['call_id']
+    with api.mobile.connect() as conn:
+        assert conn.execute("SELECT COUNT(*) FROM calls WHERE conversation='native-stored'").fetchone()[0]==1
+
+
+def test_hedged_route_requires_a_client_request_id(harness):
+    api,client,_,_,_=harness
+    answer=hedge_grant(client)
+    assert answer.status_code==400,answer.text
+    with api.mobile.connect() as conn:
+        assert conn.execute('SELECT COUNT(*) FROM calls').fetchone()[0]==0
+
+
+def test_hedged_route_answers_the_same_call_as_the_normal_route(harness,monkeypatch):
+    api,client,_,_,_=harness
+    reserved=[]
+    monkeypatch.setattr(api.native,'reserve_conversation',lambda *args: reserved.append(args))
+
+    first=grant(client,'e'*32,'native-stored')
+    second=hedge_grant(client,'e'*32,'native-stored')
+
+    assert first.status_code==200,first.text
+    assert second.status_code==200,second.text
+    assert first.json()==second.json()
+    assert len(reserved)==1
+    with api.mobile.connect() as conn:
+        assert conn.execute('SELECT COUNT(*) FROM calls').fetchone()[0]==1
+
+
+def test_a_hedged_first_copy_creates_the_call_the_normal_copy_then_answers(harness,monkeypatch):
+    api,client,_,_,_=harness
+    reserved=[]
+    monkeypatch.setattr(api.native,'reserve_conversation',lambda *args: reserved.append(args))
+
+    first=hedge_grant(client,'f'*32,'native-stored')
+    second=grant(client,'f'*32,'native-stored')
+
+    assert first.status_code==200,first.text
+    assert second.status_code==200,second.text
+    assert first.json()==second.json()
+    assert len(reserved)==1
+    with api.mobile.connect() as conn:
+        assert conn.execute('SELECT COUNT(*) FROM calls').fetchone()[0]==1
+
+
+def test_different_client_request_ids_create_two_calls(harness,monkeypatch):
+    api,client,_,_,_=harness
+    monkeypatch.setattr(api.native,'create',lambda *args: 'native-stored')
+
+    first=grant(client,'c'*32)
+    second=grant(client,'d'*32)
+
+    assert first.status_code==200,first.text
+    assert second.status_code==200,second.text
+    assert first.json()['call_id']!=second.json()['call_id']
+    with api.mobile.connect() as conn:
+        assert conn.execute('SELECT COUNT(*) FROM calls').fetchone()[0]==2
+
+
+def test_no_client_request_id_keeps_creating_a_call_per_request(harness,monkeypatch):
+    api,client,_,_,_=harness
+    monkeypatch.setattr(api.native,'create',lambda *args: 'native-stored')
+
+    first=grant(client)
+    second=grant(client)
+
+    assert first.status_code==200,first.text
+    assert second.status_code==200,second.text
+    assert first.json()['call_id']!=second.json()['call_id']
+    with api.mobile.connect() as conn:
+        assert conn.execute('SELECT COUNT(*) FROM calls').fetchone()[0]==2
+
+
+def test_one_client_request_id_in_two_profiles_creates_two_calls(harness):
+    api,_,_,_,_=harness
+    request_id='9'*32
+
+    first=api.mobile.reserve('owner','default','chat-a',{'provider':'gemini'},client_request_id=request_id)
+    second=api.mobile.reserve('owner','work','chat-b',{'provider':'gemini'},client_request_id=request_id)
+
+    assert first['call_id']!=second['call_id']
+    assert first['profile']=='default' and second['profile']=='work'
+    assert api.mobile.existing_grant('owner','default',request_id)['call_id']==first['call_id']
+    assert api.mobile.existing_grant('owner','work',request_id)['call_id']==second['call_id']
+
+
+@pytest.mark.parametrize('request_id',['A'*32,'a'*31,'a'*33,'g'*32,123,True,None])
+def test_an_invalid_client_request_id_is_refused(harness,request_id):
+    api,client,_,_,_=harness
+
+    answer=client.post('/api/plugins/beacon/mobile/calls',json={
+        'profile':'default','voice_provider':'gemini','client_key':True,'client_request_id':request_id,
+    })
+
+    assert answer.status_code==400,answer.text
+    with api.mobile.connect() as conn:
+        assert conn.execute('SELECT COUNT(*) FROM calls').fetchone()[0]==0
+
+
+def test_two_threads_with_one_client_request_id_create_one_call_and_one_conversation(harness,monkeypatch):
+    api,_,_,_,app=harness
+    created=[]
+
+    def create(*args):
+        time.sleep(0.05)
+        created.append(args)
+        return 'native-stored'
+
+    monkeypatch.setattr(api.native,'create',create)
+    start=threading.Barrier(3)
+    answers=[]
+    def run():
+        client=TestClient(app);client.headers['x-fixture-owner']='owner'
+        start.wait(15)
+        answers.append(grant(client,'e'*32))
+    threads=[threading.Thread(target=run) for _ in range(2)]
+    for thread in threads: thread.start()
+    start.wait(15)
+    for thread in threads: thread.join(30)
+
+    assert len(answers)==2
+    assert all(answer.status_code==200 for answer in answers),[answer.text for answer in answers]
+    assert len(created)==1
+    assert len({answer.json()['call_id'] for answer in answers})==1
+    assert len({answer.json()['conversation_id'] for answer in answers})==1
+    with api.mobile.connect() as conn:
+        assert conn.execute('SELECT COUNT(*) FROM calls').fetchone()[0]==1
+
+
+def test_reserve_returns_the_winner_when_another_process_stored_the_client_request_first(harness,monkeypatch):
+    api,_,_,_,_=harness
+    request_id='f'*32
+    def winner_between_the_lookup_and_insert(conn,owner):
+        with api.mobile.connect() as other:
+            other.execute('INSERT INTO calls(id,owner,profile,conversation,created,voice_config,client_request) VALUES(?,?,?,?,?,?,?)',
+                          ('winner',owner,'default','native-stored',time.time(),json.dumps({
+                              'provider':'gemini','model':'model','voice':'voice','personality':'balanced',
+                              'personality_instruction':'instruction','transport':'gemini_live_direct',
+                              'capabilities':{'vision':True}}),request_id))
+        return 0
+    monkeypatch.setattr(api.mobile,'active_calls',winner_between_the_lookup_and_insert)
+
+    answer=api.mobile.reserve('owner','default','loser-chat',{'provider':'gemini'},client_request_id=request_id)
+
+    assert answer['call_id']=='winner' and answer['conversation_id']=='native-stored'
+    assert answer['transport']=='gemini_live_direct' and 'client_key' not in answer
+    with api.mobile.connect() as conn:
+        assert conn.execute('SELECT COUNT(*) FROM calls').fetchone()[0]==1

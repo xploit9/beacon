@@ -11,12 +11,12 @@ internal class ProfileTurnOnAttempts {
     private val profiles = mutableMapOf<Scope, Profile>()
 
     @Synchronized fun forLink(link: NativePairing.Link): Profile? {
-        if (!link.isCurrent()) return null
-        return profiles[link.scope]?.takeIf { it.link.isCurrent() }
-            ?: Profile(link).also { profiles[link.scope] = it }
+        // A device link the phone makes for its own sign-in keeps the profile; a removal still retires it.
+        if (!link.isCurrent() && !link.relinked()) return null
+        return profiles[link.scope] ?: Profile().also { profiles[link.scope] = it }
     }
 
-    internal class Profile(val link: NativePairing.Link) {
+    internal class Profile {
         private class Flight(val revision: Long) {
             val answer = CompletableDeferred<Result<Boolean?>>()
         }

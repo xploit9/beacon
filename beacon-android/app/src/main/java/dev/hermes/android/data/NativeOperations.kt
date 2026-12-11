@@ -14,8 +14,15 @@ import org.json.JSONArray
 import org.json.JSONObject
 import java.io.IOException
 
+/** One uploaded file's contribution to a turn; a parallel send merges these in pick order. */
+private class StagedAttachment(val ref: String? = null, val canonical: JSONObject? = null, val staged: JSONObject? = null,
+                                val receipt: JSONObject, val queuedPath: String? = null)
+
 /** The characters Hermes turns into spaces before it searches (hermes_state_search._FTS5_SPECIAL_CHARS, outside a quoted phrase). */
 private const val HERMES_SEARCH_SPECIAL = "+{}():\"^@/#&|~[]<>,;!?\$=\\'"
+
+/** Hermes' own fallback switch wording (agent/fallback_notice.py) when an older gateway sends no `kind`. */
+private val fallbackStatusLine = Regex("model fallback|provider fallback|switched to fallback|switching to fallback", RegexOption.IGNORE_CASE)
 
 /**
  * Whether [text] holds a word of a search [query] as Hermes' own message search reads one: a quoted phrase is one term (held apart, so its punctuation stays), every other
@@ -419,7 +426,7 @@ private const val MARKED_THREAD_FETCH_LIMIT = 40
 /** When each account last asked the plugin which chats are threads (only a throttle; the answer joins [ThreadMarks]). */
 internal val threadMarkReads = HashMap<String, Long>()
 
-private class PromptBindFailed(cause: Throwable) : NativeTurnNotSent("Couldn't open the chat. Your message is kept.", cause)
+internal class PromptBindFailed(cause: Throwable) : NativeTurnNotSent("Couldn't open the chat. Your message is kept.", cause)
 
 internal class NativeOperations(private val c: BeaconClient, private val beforeSubmit: (suspend (Boolean, JSONArray) -> Unit)? = null) {
     suspend fun call(path: String, q: Map<String, String>, method: String, body: JSONObject?, maxBytes: Int): JSONObject {
@@ -646,10 +653,14 @@ internal class NativeOperations(private val c: BeaconClient, private val beforeS
                 val result = c.nativeRpc("commands.catalog"); val pairs = result.optJSONArray("pairs") ?: JSONArray(); val own = ownCommandEntries(result); val commands = JSONArray()
                 // A shared gateway runs only some built-ins for a phone ([sharedGatewayRuns]); with its readiness unknown the list stays whole, as before.
                 val shared = try { c.nativeSessionAuthority() } catch (e: CancellationException) { throw e } catch (e: Exception) { false }
+                // Hermes lists the skill and bundle names it answers with a skill turn (`skills`, tui_gateway/command_discovery.py:223-269): a typed one
+                // is a message, not a command that changes this chat, so the composer can say so before it is run.
+                val skills = result.optJSONObject("skills")?.keys()?.asSequence()?.toSet().orEmpty()
                 for (i in 0 until pairs.length()) {
                     val pair = pairs.optJSONArray(i) ?: continue
                     val name = pair.optString(0).removePrefix("/")
                     commands.put(json("name" to name, "description" to pair.optString(1)).apply {
+                        if (pair.optString(0) in skills) put("skill", true)
                         if (pair.optString(0) to pair.optString(1) in own) put("own", true) else if (shared && !sharedGatewayRuns(name)) put("runs", false)
                     })
                 }
@@ -814,10 +825,15 @@ internal class NativeOperations(private val c: BeaconClient, private val beforeS
                         Triple(item, kept, data)
                     }
                 }
-                for ((attachment, kept, data) in files) {
+                suspend fun stage(attachment: JSONObject, kept: java.io.File?, data: String): StagedAttachment {
                     require(attachment.string("scope_key") == c.scope.session(bound.storedSessionId).key) { "Attachment belongs to another conversation" }
                     val mime = attachment.string("mime")
-                    val receipt = if (lease.authority && mime in canonicalImageSuffix) {
+                    var ref: String? = null
+                    var canonical: JSONObject? = null
+                    var stagedPart: JSONObject? = null
+                    var queued: String? = null
+                    val receipt: JSONObject
+                    if (lease.authority && mime in canonicalImageSuffix) {
                         val name = attachment.string("name").ifBlank { "Attachment" }
                         val filename = imageStagingName(name, mime)
                         val staged = try {
@@ -832,10 +848,9 @@ internal class NativeOperations(private val c: BeaconClient, private val beforeS
                         }
                         require(staged.optBoolean("attached") && staged.string("path").isNotBlank()) { "Native image staging was not confirmed" }
                         if (staged.string("mime") != mime) throw AttachmentRefused(name, ATTACHMENT_REFUSED_LINE)
-                        val part = json("path" to staged.string("path"), "mime" to staged.string("mime"))
-                        canonicalAttachments.put(part)
-                        stagedPayload.put(part)
-                        staged
+                        canonical = json("path" to staged.string("path"), "mime" to staged.string("mime"))
+                        stagedPart = canonical
+                        receipt = staged
                     } else if (lease.authority) {
                         // Any other file is staged as Hermes' own Desktop does (gateway/session_ancillary.attach_file, since 5551a2c342): file.attach with
                         // the bytes, and its @file: reference travels in the text of the submit, as on a chat without session authority.
@@ -847,17 +862,17 @@ internal class NativeOperations(private val c: BeaconClient, private val beforeS
                             else c.nativeTurnRpc(lease, "file.attach", json("session_id" to bound.runtimeSessionId, "data_url" to "data:$type;base64,$data", "name" to name))
                         }
                         catch (e: ApiFailure) { if (hermesRefusesFile(e)) throw AttachmentRefused(name, ATTACHMENT_REFUSED_LINE, e) else throw e }
-                        val ref = staged.string("ref_text")
-                        require(staged.optBoolean("attached") && ref.startsWith("@file:") && ref.length <= 2048 && ref.none { it == '\n' || it == '\r' || it == '\u0000' }) { "Native file staging was not confirmed" }
-                        refs.add(ref)
-                        stagedPayload.put(json("ref_text" to ref))
-                        staged
+                        val stagedRef = staged.string("ref_text")
+                        require(staged.optBoolean("attached") && stagedRef.startsWith("@file:") && stagedRef.length <= 2048 && stagedRef.none { it == '\n' || it == '\r' || it == '\u0000' }) { "Native file staging was not confirmed" }
+                        ref = stagedRef
+                        stagedPart = json("ref_text" to stagedRef)
+                        receipt = staged
                     } else if (mime.startsWith("image/")) {
                         require(attachment.getString("id").matches(Regex("[a-fA-F0-9-]{36}")) && validUploadName(attachment.getString("name"))) { "This staged attachment has an invalid filename or identity. Rename it without quotes, slashes, dollar signs, percent signs or control characters, then attach it again." }
                         val uploadPath = workspacePath(bound.storedSessionId, ".beacon-attachments/${attachment.getString("id")}-${attachment.getString("name")}")
                         c.nativeRequest("/api/files/upload", "POST", json("path" to uploadPath, "data_url" to "data:$mime;base64,$data", "overwrite" to true))
-                        queuedPaths.add(uploadPath)
-                        try {
+                        queued = uploadPath
+                        receipt = try {
                             c.nativeTurnRpc(lease, "image.attach", json("session_id" to bound.runtimeSessionId, "path" to "\"$uploadPath\""))
                         } catch (e: ApiFailure) {
                             if (e.status == 4016 && (e.detail.startsWith("unsupported image: ") || e.detail.startsWith("unsupported image extension: "))) {
@@ -865,11 +880,26 @@ internal class NativeOperations(private val c: BeaconClient, private val beforeS
                             }
                             throw e
                         }
-                    } else c.nativeTurnRpc(lease, "file.attach", json("session_id" to bound.runtimeSessionId, "data_url" to "data:$mime;base64,$data", "name" to attachment.string("name")))
+                    } else receipt = c.nativeTurnRpc(lease, "file.attach", json("session_id" to bound.runtimeSessionId, "data_url" to "data:$mime;base64,$data", "name" to attachment.string("name")))
                     require(receipt.optBoolean("attached")) { "Native attachment was not accepted" }
-                    if (!lease.authority) receipt.string("path").takeIf { it.isNotBlank() && mime.startsWith("image/") }?.let(queuedPaths::add)
-                    receipts.put(receipt.copy().put("id", attachment.string("id")).put("name", attachment.string("name")).put("mime", mime))
-                    if (!lease.authority) receipt.string("ref_text").takeIf { it.isNotBlank() }?.let(refs::add)
+                    if (!lease.authority) receipt.string("path").takeIf { it.isNotBlank() && mime.startsWith("image/") }?.let { queued = it }
+                    if (!lease.authority) receipt.string("ref_text").takeIf { it.isNotBlank() }?.let { ref = it }
+                    return StagedAttachment(ref, canonical, stagedPart, receipt.copy().put("id", attachment.string("id")).put("name", attachment.string("name")).put("mime", mime), queued)
+                }
+                // A plugin that takes a message's files together gets its own number of slots; an older one keeps the one-at-a-time order.
+                val staged = if (files.size <= 1 || !lease.authority || lease.attachLimits.parallel <= 1) {
+                    files.map { stage(it.first, it.second, it.third) }
+                } else coroutineScope {
+                    files.mapIndexed { index, file -> async { index to stage(file.first, file.second, file.third) } }.awaitAll()
+                        .sortedBy { it.first }.map { it.second }
+                }
+                // Receipts, references and staged parts keep the order the files were picked in whatever order they finished.
+                for (part in staged) {
+                    part.ref?.let(refs::add)
+                    part.canonical?.let(canonicalAttachments::put)
+                    part.staged?.let(stagedPayload::put)
+                    receipts.put(part.receipt)
+                    part.queuedPath?.let(queuedPaths::add)
                 }
                 val text = (listOf(d.string("message", d.string("text"))) + refs).joinToString("\n")
                 val params = json("session_id" to bound.runtimeSessionId, "text" to text)
@@ -1485,20 +1515,21 @@ internal class NativeOperations(private val c: BeaconClient, private val beforeS
         return result.put("content", actual.string("text")).put("byteSize", actual.optLong("byteSize")).put("path", actual.string("path", path))
     }
 
-    /** The optional plugin's voice archive. Any failure, including its own 401, only marks voice history unavailable. */
-    private suspend fun withVoiceHistory(snapshot: JSONObject, id: String): JSONObject {
+    /** The optional plugin's voice archive. Any failure, including its own 401, only leaves it unavailable. */
+    private suspend fun voiceArchive(id: String): JSONObject? = try {
+        // Only this local timeout yields null; an external cancellation still propagates below.
+        kotlinx.coroutines.withTimeoutOrNull(OPTIONAL_VOICE_HISTORY_TIMEOUT_MS) {
+            c.detached().nativeGet("/api/plugins/beacon/mobile/sessions/$id/voice-history", mapOf("profile" to c.auth.profile), persistAuth = false)
+        }
+    } catch (e: kotlinx.coroutines.CancellationException) { throw e }
+    catch (_: Exception) { null }
+
+    private fun withVoiceHistory(snapshot: JSONObject, id: String, archive: JSONObject?): JSONObject {
         require(id.matches(storedSessionId)) { "Invalid native stored session identity" }
-        try {
-            // Only this local timeout yields null; an external cancellation still propagates below.
-            val archive = kotlinx.coroutines.withTimeoutOrNull(OPTIONAL_VOICE_HISTORY_TIMEOUT_MS) {
-                c.detached().nativeGet("/api/plugins/beacon/mobile/sessions/$id/voice-history", mapOf("profile" to c.auth.profile), persistAuth = false)
-            }
-            if (archive == null) unavailableVoiceHistory(snapshot) else {
-                archivedVoiceTranscripts(c.scope.session(id), archive)
-                snapshot.put("voice_transcripts", archive.optJSONArray("events") ?: JSONArray()).put("voice_transcripts_available", true).put("voice_transcripts_truncated", archive.optBoolean("truncated"))
-            }
-        } catch (e: kotlinx.coroutines.CancellationException) { throw e }
-        catch (_: Exception) { unavailableVoiceHistory(snapshot) }
+        if (archive == null) unavailableVoiceHistory(snapshot) else try {
+            archivedVoiceTranscripts(c.scope.session(id), archive)
+            snapshot.put("voice_transcripts", archive.optJSONArray("events") ?: JSONArray()).put("voice_transcripts_available", true).put("voice_transcripts_truncated", archive.optBoolean("truncated"))
+        } catch (_: Exception) { unavailableVoiceHistory(snapshot) }
         return snapshot.put("profile", c.auth.profile)
     }
     private fun unavailableVoiceHistory(snapshot: JSONObject) = snapshot.put("voice_transcripts_available", false).put("voice_transcripts", JSONArray())
@@ -1608,7 +1639,7 @@ internal class NativeOperations(private val c: BeaconClient, private val beforeS
             .map { (id, row) -> id to row }
         // Words inside the messages find a chat too: Hermes' own search answers for the chats a title cannot.
         val found = listed.map { it.first }.toSet()
-        val shown = listed + (if (query.isBlank() || archived) emptyList() else sessionContentHits(query, threads, hiddenSources, found))
+        val shown = listed + (if (query.isBlank()) emptyList() else sessionContentHits(query, archived, threads, hiddenSources, found))
         return json("sessions" to JSONArray(shown.map { (id, row) -> row.copy().put("session_id", id).put("profile", c.auth.profile).put("archived", nativeSessionFlag(row, "archived") || nativeSessionFlag(row, "hidden")).put("pinned", nativeSessionFlag(row, "pinned")) }),
             "search_scope" to "Conversation titles and message text", "limit" to SESSION_INDEX_WINDOW)
     }
@@ -1654,8 +1685,9 @@ internal class NativeOperations(private val c: BeaconClient, private val beforeS
     }
 
     /** The chats whose message text matches [query], from Hermes' own search (the stock dashboard route); a search that fails only leaves the title matches. */
-    private suspend fun sessionContentHits(query: String, threads: Boolean, hidden: List<String>, alreadyListed: Set<String>): List<Pair<String, JSONObject>> {
-        val scope = if (threads) mapOf("sources" to THREAD_SOURCES.joinToString(",")) else mapOf("exclude_sources" to (listOf("cron") + hidden).distinct().joinToString(","))
+    private suspend fun sessionContentHits(query: String, archived: Boolean, threads: Boolean, hiddenSources: List<String>,
+        alreadyListed: Set<String>): List<Pair<String, JSONObject>> {
+        val scope = if (threads) mapOf("sources" to THREAD_SOURCES.joinToString(",")) else mapOf("exclude_sources" to (listOf("cron") + hiddenSources).distinct().joinToString(","))
         val page = try { c.nativeGet("/api/sessions/search", mapOf("profile" to c.auth.profile, "q" to query.trim().take(200), "limit" to "30") + scope) }
             catch (e: CancellationException) { throw e }
             catch (e: Exception) {
@@ -1664,13 +1696,21 @@ internal class NativeOperations(private val c: BeaconClient, private val beforeS
             }
         val hits = page.rows("results").mapNotNull { row ->
             val id = row.string("session_id", row.string("id"))
+            val source = row.string("source").lowercase()
             // A chat the title search already lists is not read again for its message text.
-            if (id in alreadyListed || !id.matches(storedSessionId) || !ownedByProfile(row) || nativeSessionFlag(row, "archived") || nativeSessionFlag(row, "hidden") || row.string("source").lowercase() == "cron") null else id to row
+            if (id in alreadyListed || !id.matches(storedSessionId) || !ownedByProfile(row) || source == "cron" ||
+                archived && (if (threads) source !in THREAD_SOURCES else source in hiddenSources) ||
+                !archived && (nativeSessionFlag(row, "archived") || nativeSessionFlag(row, "hidden"))) null else id to row
         }
         // Hermes searches the stored text, which includes the notes it writes into a user row (a photo's description and file path). Only words the owner can see count.
         return coroutineScope {
             val permits = Semaphore(4)
-            hits.map { hit -> async { permits.withPermit { hit.takeIf { visibleContentHit(it.first, it.second, query) }?.let { (id, row) -> id to row.copy().put("hidden", contentHitHidden(id)) } } } }.awaitAll().filterNotNull()
+            hits.map { (id, row) -> async { permits.withPermit {
+                if (!visibleContentHit(id, row, query)) return@withPermit null
+                val hidden = contentHitHidden(id)
+                if (archived && !hidden && !nativeSessionFlag(row, "archived")) null
+                else id to row.copy().put("hidden", hidden)
+            } } }.awaitAll().filterNotNull()
         }
     }
 
@@ -1703,54 +1743,73 @@ internal class NativeOperations(private val c: BeaconClient, private val beforeS
         require(requested.matches(storedSessionId)) { "Invalid native stored session identity" }
         val scoped = mapOf("profile" to c.auth.profile)
         val link = NativePairing.capture(c.scope)
-        val meta = try { c.nativeGet("/api/sessions/$requested", scoped) } catch (error: ApiFailure) {
-            val messages = liveShell?.optJSONArray("messages")
-            // Native unpersisted resumes name stored_session_id; only runtime pivots may precede the first prompt.
-            if (error.status != 404 || liveShell == null || liveShell.has("session_key") || liveShell.string("stored_session_id") != requested ||
-                messages == null || liveShell.opt("message_count") !is Number || liveShell.optDouble("message_count") != messages.length().toDouble() ||
-                messages.objects().size != messages.length() || messages.objects().any { it.string("display_kind") != "model_switch" } ||
-                liveShell.optBoolean("running") || liveShell.opt("inflight") !in listOf(null, JSONObject.NULL)) {
-                throw if (exactHistoryNotFound(error)) HistorySessionNotFound(error, link) else error
+        return coroutineScope {
+            // The three reads leave together; the projection below still applies metadata, messages, then voice.
+            val voice = async { voiceArchive(requested) }
+            val metaRead = async {
+                try { Result.success(c.nativeGet("/api/sessions/$requested", scoped)) }
+                catch (e: CancellationException) { throw e }
+                catch (e: Throwable) { Result.failure(e) }
             }
-            return withVoiceHistory(sessionProjection(liveShell, nativeSessionBinding(c.scope, liveShell)), requested)
-        }
-        require(meta.string("id", meta.string("session_id")) == requested && ownedByProfile(meta)) { "Conversation scope changed" }
-        val page = c.nativeGet("/api/sessions/$requested/messages", scoped + mapOf("order" to "latest", "limit" to "$HISTORY_WINDOW", "offset" to "0", "inline_images" to "false"))
-        val messages = page.opt("messages") as? JSONArray ?: error("Hermes returned an unreadable conversation history")
-        require(ownedByProfile(page)) { "Conversation scope changed" }
-        val resolved = page.string("session_id")
-        require(resolved.matches(storedSessionId)) { "Hermes returned a conversation without a valid identity" }
-        if (resolved != requested) requireDescendant(requested, resolved, scoped)
-        val rows = JSONArray()
-        for (index in 0 until messages.length()) {
-            val row = (messages.opt(index) as? JSONObject)?.copy() ?: error("Hermes returned an unreadable conversation history")
-            // Dashboard rows carry the SQLite row id as numeric `id`; gateway rows name it `row_id` (Relay MessageItem.resolvedRowId).
-            val rowId = row.opt("id")
-            if (!row.has("row_id") && (rowId is Number || rowId is String && rowId.toLongOrNull() != null)) row.put("row_id", rowId)
-            if (row.string("role") == "user") {
-                val content = row.string("content")
-                val paths = persistedImagePaths(content)
-                val attachments = row.optJSONArray("attachments") ?: JSONArray()
-                paths.filterNot { path -> attachments.objects().any { it.string("path") == path } }.forEach { path ->
-                    attachments.put(json("path" to path, "name" to path.substringAfterLast('/').substringAfterLast('\\')))
+            // A live shell names a runtime the stored row may not have yet: its own messages are the transcript, so the page is read only
+            // once metadata proves the row exists (the old order); a normal open reads it beside metadata.
+            val pageRead = if (liveShell == null) async {
+                try {
+                    Result.success(c.nativeGet("/api/sessions/$requested/messages",
+                        scoped + mapOf("order" to "latest", "limit" to "$HISTORY_WINDOW", "offset" to "0", "inline_images" to "false")))
+                } catch (e: CancellationException) { throw e }
+                catch (e: Throwable) { Result.failure(e) }
+            } else null
+            val meta = try { metaRead.await().getOrThrow() } catch (error: ApiFailure) {
+                val messages = liveShell?.optJSONArray("messages")
+                // Native unpersisted resumes name stored_session_id; only runtime pivots may precede the first prompt.
+                if (error.status != 404 || liveShell == null || liveShell.has("session_key") || liveShell.string("stored_session_id") != requested ||
+                    messages == null || liveShell.opt("message_count") !is Number || liveShell.optDouble("message_count") != messages.length().toDouble() ||
+                    messages.objects().size != messages.length() || messages.objects().any { it.string("display_kind") != "model_switch" } ||
+                    liveShell.optBoolean("running") || liveShell.opt("inflight") !in listOf(null, JSONObject.NULL)) {
+                    throw if (exactHistoryNotFound(error)) HistorySessionNotFound(error, link) else error
                 }
-                // Saved inline bytes stay authoritative even if the original file changes or disappears.
-                val images = Regex("(?m)^\\[image]$").findAll(content).toList()
-                if (row.optLong("row_id") > 0) images.forEachIndexed { imageIndex, _ ->
-                    val canonical = if (paths.size == images.size) attachments.objects().firstOrNull { it.string("path") == paths[imageIndex] && !it.has("history_image_index") } else null
-                    (canonical ?: json("name" to "Image ${imageIndex + 1}").also(attachments::put))
-                        .put("history_row_id", row.optLong("row_id")).put("history_image_index", imageIndex)
-                }
-                if (attachments.length() > 0) row.put("attachments", attachments)
+                return@coroutineScope withVoiceHistory(sessionProjection(liveShell, nativeSessionBinding(c.scope, liveShell)), requested, voice.await())
             }
-            rows.put(row)
+            require(meta.string("id", meta.string("session_id")) == requested && ownedByProfile(meta)) { "Conversation scope changed" }
+            val page = pageRead?.await()?.getOrThrow() ?: c.nativeGet("/api/sessions/$requested/messages",
+                scoped + mapOf("order" to "latest", "limit" to "$HISTORY_WINDOW", "offset" to "0", "inline_images" to "false"))
+            val messages = page.opt("messages") as? JSONArray ?: error("Hermes returned an unreadable conversation history")
+            require(ownedByProfile(page)) { "Conversation scope changed" }
+            val resolved = page.string("session_id")
+            require(resolved.matches(storedSessionId)) { "Hermes returned a conversation without a valid identity" }
+            if (resolved != requested) requireDescendant(requested, resolved, scoped)
+            val rows = JSONArray()
+            for (index in 0 until messages.length()) {
+                val row = (messages.opt(index) as? JSONObject)?.copy() ?: error("Hermes returned an unreadable conversation history")
+                // Dashboard rows carry the SQLite row id as numeric `id`; gateway rows name it `row_id` (Relay MessageItem.resolvedRowId).
+                val rowId = row.opt("id")
+                if (!row.has("row_id") && (rowId is Number || rowId is String && rowId.toLongOrNull() != null)) row.put("row_id", rowId)
+                if (row.string("role") == "user") {
+                    val content = row.string("content")
+                    val paths = persistedImagePaths(content)
+                    val attachments = row.optJSONArray("attachments") ?: JSONArray()
+                    paths.filterNot { path -> attachments.objects().any { it.string("path") == path } }.forEach { path ->
+                        attachments.put(json("path" to path, "name" to path.substringAfterLast('/').substringAfterLast('\\')))
+                    }
+                    // Saved inline bytes stay authoritative even if the original file changes or disappears.
+                    val images = Regex("(?m)^\\[image]$").findAll(content).toList()
+                    if (row.optLong("row_id") > 0) images.forEachIndexed { imageIndex, _ ->
+                        val canonical = if (paths.size == images.size) attachments.objects().firstOrNull { it.string("path") == paths[imageIndex] && !it.has("history_image_index") } else null
+                        (canonical ?: json("name" to "Image ${imageIndex + 1}").also(attachments::put))
+                            .put("history_row_id", row.optLong("row_id")).put("history_image_index", imageIndex)
+                    }
+                    if (attachments.length() > 0) row.put("attachments", attachments)
+                }
+                rows.put(row)
+            }
+            val returned = page.optJSONObject("pagination")?.optInt("returned", messages.length()) ?: messages.length()
+            val projection = meta.copy().apply { remove("id"); remove("runtime_session_id"); remove("active_stream_id"); if (has("provider")) put("model_provider", opt("provider")); if (has("cwd")) put("workspace", opt("cwd")) }
+                .put("session_id", requested).put("stored_session_id", resolved).put("profile", c.auth.profile)
+                .put("_history_metadata_stamp", nativeHistoryStamp(meta)?.let(::JSONArray))
+                .put("messages", rows).put("history_limit", HISTORY_WINDOW).put("history_truncated", returned >= HISTORY_WINDOW)
+            withVoiceHistory(storedSessionSettings(projection), requested, voice.await())
         }
-        val returned = page.optJSONObject("pagination")?.optInt("returned", messages.length()) ?: messages.length()
-        val projection = meta.copy().apply { remove("id"); remove("runtime_session_id"); remove("active_stream_id"); if (has("provider")) put("model_provider", opt("provider")); if (has("cwd")) put("workspace", opt("cwd")) }
-            .put("session_id", requested).put("stored_session_id", resolved).put("profile", c.auth.profile)
-            .put("_history_metadata_stamp", nativeHistoryStamp(meta)?.let(::JSONArray))
-            .put("messages", rows).put("history_limit", HISTORY_WINDOW).put("history_truncated", returned >= HISTORY_WINDOW)
-        return withVoiceHistory(storedSessionSettings(projection), requested)
     }
 
     internal suspend fun historyImage(requested: String, rowId: Long, imageIndex: Int): NativeMediaBytes {
@@ -1854,12 +1913,25 @@ internal class NativeOperations(private val c: BeaconClient, private val beforeS
                 // A local-viewer review summary (gateway/session_refine.py, run_turn_runner.py) is a learning line, not a turn.
                 "review.summary" -> {
                     val summary = payload.string("text")
-                    if (summary.isBlank()) "native_event" else { payload.put("message", summary); "warning" }
+                    if (summary.isBlank()) "native_event" else { payload.put("message", summary); "review_summary" }
                 }
                 "status.update" -> {
-                    payload.string("text").takeIf(String::isNotBlank)?.let { payload.put("message", it) }
-                    "warning"
+                    val text = payload.string("text")
+                    if (text.isBlank()) "warning" else {
+                        payload.put("message", text)
+                        // A fallback switch is the one status line a reopen must keep: the answer came from another model.
+                        if (payload.string("kind") == "fallback" || fallbackStatusLine.containsMatchIn(text))
+                            "fallback_switch" else "warning"
+                    }
                 }
+                // Hermes' side results and cards are lines of their own, not a warning over the chat.
+                "btw.complete" -> if (payload.string("text").isBlank()) "native_event" else { payload.put("message", payload.string("text")); "btw_complete" }
+                "background.complete" -> if (payload.string("text").isBlank()) "native_event" else { payload.put("message", payload.string("text")); "background_complete" }
+                "plugin.card" -> if (payload.string("text").isBlank()) "native_event" else { payload.put("message", payload.string("text")); "plugin_card" }
+                "notification.show" -> "notification"
+                "notification.clear" -> "notification_clear"
+                "session.control.update" -> "control"
+                "todo.updated" -> "todo"
                 else -> "native_event"
             }
             if (raw.has("id")) {

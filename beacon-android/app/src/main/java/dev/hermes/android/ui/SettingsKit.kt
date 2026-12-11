@@ -168,14 +168,7 @@ private fun Modifier.kitTag(tag: String): Modifier = if (tag.isBlank()) this els
 
 @Composable internal fun SettingsIconTile(icon: ImageVector, modifier: Modifier = Modifier, destructive: Boolean = false, tint: Color? = null, size: Dp = SettingsKit.TileSize) {
     val scheme = MaterialTheme.colorScheme
-    // Lantern: a filled tile in the icon's own tone with a white glyph (Telegram's settings language); a given tint or a destructive row keeps its ink.
-    if (tint == null && !destructive) {
-        Box(modifier.size(size).clip(RoundedCornerShape(size * .3f)).background(lanternTone(icon.name)), contentAlignment = Alignment.Center) {
-            Icon(icon, null, Modifier.size(size * .55f), tint = Color.White)
-        }
-        return
-    }
-    val ink = tint ?: scheme.error
+    val ink = tint ?: if (destructive) scheme.error else scheme.primary
     val alpha = when { destructive -> .10f; scheme.background.luminance() > .5f -> .12f; else -> .09f }
     Box(modifier.size(size).clip(RoundedCornerShape(size * .325f)).background(ink.copy(alpha = alpha)), contentAlignment = Alignment.Center) {
         Icon(icon, null, Modifier.size(size * .525f), tint = ink)
@@ -582,7 +575,7 @@ internal fun settingsGlyphMoves(status: SettingsStatus, signal: Boolean, motion:
             SettingsRowText(label, translatedChoiceLabel(selected, optionLabels, selected in options), null, "", MaterialTheme.colorScheme.onSurface, valueTestTag = valueTestTag)
             Icon(Icons.Rounded.ExpandMore, null, tint = MaterialTheme.colorScheme.onSurfaceVariant)
         }
-        DropdownMenu(expanded, { expanded = false }) {
+        GlassDropdownMenu(expanded, { expanded = false }) {
             options.forEachIndexed { index, option ->
                 DropdownMenuItem(text = { Text(labels[index]) }, enabled = enabled, onClick = { expanded = false; if (option != selected) onSelect(option) },
                     leadingIcon = if (option == selected) ({ Icon(Icons.Rounded.Check, null, tint = MaterialTheme.colorScheme.primary) }) else null,

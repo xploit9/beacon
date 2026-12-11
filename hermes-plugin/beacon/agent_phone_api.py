@@ -56,7 +56,7 @@ def touch_call_activity(profile, home=None):
     """
     try:
         base = Path(home) if home is not None else Path(os.environ.get('HERMES_HOME') or ROOT.parent.parent)
-        pointer = json.loads((base / 'plugin-data' / 'beacon' / 'agent-phone.json').read_text(encoding='utf-8'))
+        pointer = json.loads(_atomic().read_text(base / 'plugin-data' / 'beacon' / 'agent-phone.json'))
         if pointer.get('profile') != profile:
             return False
         folder = Path(pointer['folder'])
@@ -154,13 +154,24 @@ def need(name):
     return module
 
 
+def _atomic():
+    """The file helpers beside this one (``atomic_write.py``), loaded by path the way the plugin loads its siblings."""
+    key = 'beacon_atomic_write'
+    if key not in sys.modules:
+        spec = importlib.util.spec_from_file_location(key, Path(__file__).resolve().parent / 'atomic_write.py')
+        module = importlib.util.module_from_spec(spec)
+        sys.modules[key] = module
+        spec.loader.exec_module(module)
+    return sys.modules[key]
+
+
 def read_pointer(home):
     """``<home>/plugin-data/beacon/agent-phone.json`` (L1a): ``folder``, ``profile``, ``dashboard``; None when there is none."""
     install = sibling('agent_phone_install')
     if install is not None:
         return install.read_pointer(home)
     try:
-        value = json.loads((Path(home) / 'plugin-data' / 'beacon' / 'agent-phone.json').read_text(encoding='utf-8'))
+        value = json.loads(_atomic().read_text(Path(home) / 'plugin-data' / 'beacon' / 'agent-phone.json'))
     except (OSError, ValueError):
         return None
     return value if isinstance(value, dict) and value.get('folder') else None

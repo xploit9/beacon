@@ -114,7 +114,9 @@ def test_the_keeper_reads_hermes_record_of_the_current_runtime(tmp_path, m):
 def keeper_folder(tmp_path, m, conf=None):
     folder = tmp_path / 'phone'
     (folder / 'run').mkdir(parents=True)
+    # What install_keeper copies, both files: the keeper's own saves go through the shared put-in-place beside it.
     (folder / 'keeper.py').write_bytes((PLUGIN / 'agent_phone_keeper.py').read_bytes())
+    (folder / 'atomic_write.py').write_bytes((PLUGIN / 'atomic_write.py').read_bytes())
     (folder / 'run' / 'keeper.json').write_text(json.dumps(conf or {'idle_minutes': 30}), encoding='utf-8')
     return folder
 
@@ -191,6 +193,7 @@ def test_plugin_load_moves_a_keeper_off_a_replaced_runtime_and_keeps_the_phone(p
         assert host.follow_runtime() == 'moved'
         assert spawned == [(new.python, True)] and keeper.wait(10) is not None  # the old keeper is ended
         assert (phone.folder / 'keeper.py').read_bytes() == (PLUGIN / 'agent_phone_keeper.py').read_bytes()
+        assert (phone.folder / 'atomic_write.py').read_bytes() == (PLUGIN / 'atomic_write.py').read_bytes()
     finally:
         keeper.kill()
 

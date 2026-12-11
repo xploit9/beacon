@@ -64,7 +64,7 @@ def test_every_contract_fixture_is_valid_json_with_synthetic_ids_only():
     assert context['tool_declarations_digest'] == hashlib.sha256(
         tools().encoded(context['tool_declarations']).encode()).hexdigest()[:16]
     assert set(context['call_capabilities']) == {'tool_declarations', 'invoke_wait', 'call_updates', 'handover', 'call_diagnostics',
-                                                 'tool_receipt_cause', 'network_diagnostics'}
+                                                 'tool_receipt_cause', 'network_diagnostics', 'idempotent_grant'}
     for item in context['tool_declarations']:
         assert tools().DECLARED_NAME.fullmatch(item['name']) and len(item['tool_id']) == 64
         assert tools().portable_schema(item['parameters']) == item['parameters'], 'fixture declarations are already portable'

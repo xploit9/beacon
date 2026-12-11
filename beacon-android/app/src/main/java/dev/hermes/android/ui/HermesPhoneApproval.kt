@@ -18,6 +18,7 @@ import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -128,7 +129,7 @@ internal fun HermesPhoneApprovalHost(client: BeaconClient?) {
         )
         return
     }
-    PhoneApprovalCard(
+    key(card.request.id) { PhoneApprovalCard(
         headline = headline,
         expired = ended || card.request.deadline <= now,
         locked = locked,
@@ -141,7 +142,7 @@ internal fun HermesPhoneApprovalHost(client: BeaconClient?) {
         details = details,
         preview = shown.preview,
         retry = retry,
-    )
+    ) }
 }
 
 /**
@@ -163,6 +164,9 @@ internal fun PhoneApprovalCard(
     preview: String = "",
     retry: Boolean = false,
 ) {
+    // The answer is shown the moment the finger lands; busy keeps the card from taking another one until Hermes answers.
+    var chosen by remember { mutableStateOf<String?>(null) }
+    LaunchedEffect(busy, expired, locked, retry) { if (!busy && (expired || locked || retry)) chosen = null }
     AlertDialog(
         onDismissRequest = if (expired) onClose else onLater,
         properties = DialogProperties(dismissOnClickOutside = false),
@@ -180,6 +184,7 @@ internal fun PhoneApprovalCard(
                         Text(preview, Modifier.fillMaxWidth().padding(12.dp).testTag("phone-request-preview"), style = MaterialTheme.typography.bodyMedium.merge(ContentDirection))
                     }
                 }
+                if (chosen != null && !expired && !locked && !retry) Text(uiText(if (chosen == "allow") "Allowing…" else "Denying…"), Modifier.testTag("phone-request-choice"), style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.primary)
                 if (expired) Text(uiText("This request expired."), modifier = Modifier.testTag("phone-request-note"))
                 else if (locked) Text(uiText("Unlock your phone to allow this."), modifier = Modifier.testTag("phone-request-note"))
                 else if (retry) Text(uiText("Hermes didn't answer. Try again."), modifier = Modifier.testTag("phone-request-note"))
@@ -187,10 +192,10 @@ internal fun PhoneApprovalCard(
         },
         confirmButton = {
             if (expired) TextButton(onClick = onClose, modifier = Modifier.heightIn(min = 48.dp).testTag("phone-request-close")) { Text(uiText("Done")) }
-            else Button(onClick = onAllow, enabled = !locked && !busy, modifier = Modifier.heightIn(min = 48.dp).testTag("phone-request-allow")) { Text(uiText("Allow once")) }
+            else Button(onClick = { chosen = "allow"; onAllow() }, enabled = !locked && !busy, modifier = Modifier.heightIn(min = 48.dp).testTag("phone-request-allow")) { Text(uiText(if (chosen == "allow") "Allowing…" else "Allow once")) }
         },
         dismissButton = {
-            if (!expired) OutlinedButton(onClick = onDeny, enabled = !busy, modifier = Modifier.heightIn(min = 48.dp).testTag("phone-request-deny")) { Text(uiText("Deny")) }
+            if (!expired) OutlinedButton(onClick = { chosen = "deny"; onDeny() }, enabled = !busy, modifier = Modifier.heightIn(min = 48.dp).testTag("phone-request-deny")) { Text(uiText(if (chosen == "deny") "Denying…" else "Deny")) }
         },
     )
 }

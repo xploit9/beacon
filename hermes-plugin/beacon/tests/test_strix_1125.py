@@ -373,6 +373,8 @@ class Mobile:
 
 
 def mcp_environment(monkeypatch, server, description):
+    from mcp_fixtures import use_flat_mcp
+    use_flat_mcp(monkeypatch)
     def entry(name):
         def handler(): return name
         server_name, tool_name, tool_timeout = server, name, 10
@@ -383,7 +385,7 @@ def mcp_environment(monkeypatch, server, description):
     cfg = {'url': 'https://example.invalid'}
     registry = SimpleNamespace(current_scope_key=lambda: 'scope', get_all_entries=lambda: [entry('read_mail')])
     modules = {
-        'tools': SimpleNamespace(mcp_tool=SimpleNamespace(_servers={}, _lazy_server_configs={server: cfg})),
+        'tools': SimpleNamespace(mcp_tool=SimpleNamespace(_lock=threading.Lock(), _servers={}, _lazy_server_configs={server: cfg})),
         'tools.mcp_tool_config': SimpleNamespace(_load_mcp_config=lambda: {server: cfg}),
         'tools.mcp_tool_common': SimpleNamespace(mcp_server_enabled=lambda cfg: True),
         'tools.mcp_tool_discovery': SimpleNamespace(discover_mcp_tools=lambda: None),

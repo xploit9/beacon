@@ -4,6 +4,7 @@ import android.app.ActivityManager.RunningAppProcessInfo
 import dev.hermes.android.core.Release
 import org.junit.Assert.*
 import org.junit.Test
+import java.io.File
 
 class UpdatePolicyTest {
     private val signer = "a".repeat(64)
@@ -13,6 +14,8 @@ class UpdatePolicyTest {
     private fun rejected(value: Release, installed: Long = 2) {
         try { candidate(value, installed); fail("Untrusted release accepted") } catch (_: IllegalArgumentException) { }
     }
+    private fun module() = requireNotNull(listOf(".", "app", "beacon-android/app").map(::File).firstOrNull { File(it, "src/main/assets/native-locales.json").isFile })
+    private fun source(path: String) = File(module(), path).readText().replace("\r\n", "\n")
 
     @Test fun newerOrInstalledOrOlder() {
         assertEquals(release, candidate())
@@ -80,22 +83,29 @@ class UpdatePolicyTest {
         assertTrue(updateCheckDue(1_000, now, true, lastAttempt = now))
     }
 
-    @Test fun aLiveKeepConnectedChecksEveryFiveMinutesAndEverythingElseKeepsItsSchedule() {
+    @Test fun keepConnectedDoesNotShortenTheSixHourSchedule() {
         val minute = 60_000L
         val hour = 60 * minute
         assertEquals(6 * hour, checkWindow(offered = false, onUpdateScreen = false))
         assertEquals(6 * hour, checkWindow(offered = true, onUpdateScreen = false))
         assertEquals(30 * minute, checkWindow(offered = true, onUpdateScreen = true))
-        // Owner, 3 Nov: a release published while the phone is connected must reach it within minutes, not half an hour.
-        assertEquals(5 * minute, checkWindow(offered = false, onUpdateScreen = false, keepConnected = true))
-        assertEquals(5 * minute, checkWindow(offered = true, onUpdateScreen = true, keepConnected = true))
-        val window = checkWindow(offered = false, onUpdateScreen = false, keepConnected = true)
-        // Keep connected asks every minute; the 5-minute window makes only one of those a request, and a failed attempt still waits 15 minutes.
+        val window = checkWindow(offered = false, onUpdateScreen = false)
+        // Keep connected asks every minute; the 6-hour window leaves the phone's own GitHub check to the periodic job. Hermes' app_update
+        // notice is what reaches the phone when a release is published.
         assertFalse(updateCheckDue(1_000, 1_000 + 5 * minute - 1, false, window = window))
-        assertTrue(updateCheckDue(1_000, 1_000 + 5 * minute, false, window = window))
-        assertFalse(updateCheckDue(1_000, 1_000 + 5 * minute, false, lastAttempt = 1_000 + 5 * minute - 4 * minute, window = window))
-        // Without Keep connected the same moment is not yet due.
+        assertFalse(updateCheckDue(1_000, 1_000 + 5 * minute, false, window = window))
+        assertTrue(updateCheckDue(1_000, 1_000 + 6 * hour, false, window = window))
+        assertFalse(updateCheckDue(1_000, 1_000 + 6 * hour, false, lastAttempt = 1_000 + 6 * hour - 14 * minute, window = window))
         assertFalse(updateCheckDue(1_000, 1_000 + 5 * minute, false, window = checkWindow(false, false)))
+    }
+
+    @Test fun thePhoneNoLongerRunsItsOwnFiveMinuteCheckWhileConnected() {
+        val policy = source("src/main/java/dev/hermes/android/updates/UpdatePolicy.kt")
+        val manager = source("src/main/java/dev/hermes/android/updates/UpdateManager.kt")
+        assertFalse("the live 5-minute window is gone", policy.contains("UPDATE_LIVE_REFRESH_MS"))
+        assertFalse("nothing derives a window from Keep connected", policy.contains("keepConnectedLive"))
+        assertFalse("the manager no longer reads Keep connected's state", manager.contains("keepConnectedOn") || manager.contains("keepConnectedLive"))
+        assertFalse("the manager no longer imports the service", manager.contains("push.KeepConnectedService"))
     }
 
     @Test fun theUpdateNoticePopsUpUnlessTheOwnerHadTurnedUpdatesOff() {
@@ -103,15 +113,6 @@ class UpdatePolicyTest {
         assertEquals(android.app.NotificationManager.IMPORTANCE_HIGH, updateChannelImportance(android.app.NotificationManager.IMPORTANCE_DEFAULT))
         assertEquals(android.app.NotificationManager.IMPORTANCE_HIGH, updateChannelImportance(android.app.NotificationManager.IMPORTANCE_LOW))
         assertEquals(android.app.NotificationManager.IMPORTANCE_NONE, updateChannelImportance(android.app.NotificationManager.IMPORTANCE_NONE))
-    }
-
-    @Test fun keepConnectedCountsOnlyWhenEnabledAndConnected() {
-        assertTrue(keepConnectedLive(enabled = true, status = "connected"))
-        assertFalse(keepConnectedLive(enabled = true, status = "reconnecting"))
-        assertFalse(keepConnectedLive(enabled = true, status = "starting"))
-        assertFalse(keepConnectedLive(enabled = true, status = "signed_out"))
-        assertFalse(keepConnectedLive(enabled = false, status = "connected"))
-        assertFalse(keepConnectedLive(enabled = false, status = "off"))
     }
 
     @Test fun oneNotificationPerVersion() {

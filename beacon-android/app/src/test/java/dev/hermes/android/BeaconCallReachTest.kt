@@ -197,8 +197,8 @@ class BeaconCallReachTest {
         assertTrue("only by a model with no client, by the existing rule", call.contains("val fresh = client == null && reconnectOnNetworkReturn(before)"))
         assertTrue("Hermes is asked directly", call.contains("hermesReachFailure { readHermesStatus(origin, viewModelScope) { readGotSomewhere.set(true) } }"))
         assertTrue("the press's end is said", call.contains("if (connection is CallConnection.Failed) {") && call.contains("beaconCallFailed(connection.line); return@launch"))
-        assertFalse("never the old notice in its place", call.substringBefore("keptBeaconChat()").contains("didn't open in time"))
-        assertTrue("before it reads the kept chat", wait < call.indexOf("keptBeaconChat()"))
+        assertFalse("never the old notice in its place", call.substringBefore("keptBeaconChat(target)").contains("didn't open in time"))
+        assertTrue("before it reads the kept chat", wait < call.indexOf("keptBeaconChat(target)"))
         val vm = source("BeaconViewModel.kt")
         val head = "internal suspend fun readHermesStatus(origin: String, reads: CoroutineScope, dns: okhttp3.Dns? = null, gotSomewhere: () -> Unit = {}) {"
         assertTrue("the status read is where the test looks", vm.contains(head))

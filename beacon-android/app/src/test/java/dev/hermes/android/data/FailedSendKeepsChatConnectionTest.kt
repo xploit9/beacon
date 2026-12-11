@@ -4,6 +4,7 @@ import dev.hermes.android.LINK_RETRY_PAUSES_MS
 import dev.hermes.android.core.json
 import dev.hermes.android.linkCouldNotCarry
 import dev.hermes.android.nextLinkTryPause
+import dev.hermes.android.refusedWithItsOwnWords
 import kotlinx.coroutines.runBlocking
 import okhttp3.*
 import okhttp3.MediaType.Companion.toMediaType
@@ -100,6 +101,10 @@ class FailedSendKeepsChatConnectionTest {
         assertFalse("a file that could not get through has its own rule", linkCouldNotCarry(AttachmentStalled(java.io.IOException("lost"))))
         assertFalse("a refusal with its own words", linkCouldNotCarry(NativeTurnNotSent("The model changed. Pick this message's model to send it.")))
         assertFalse("not a send that never left", linkCouldNotCarry(java.io.IOException("Native connection admission timed out")))
+        // perf-g: a sign-in refresh that ran past its wait binds the chat no more than a slow gateway does, so the words wait in the box.
+        val slowRefresh = NativeTurnNotSent("Couldn't open the chat. Your message is kept.", SignInRefreshSlow())
+        assertTrue("a slow sign-in refresh queues the send instead of refusing it", linkCouldNotCarry(slowRefresh))
+        assertFalse("and it is no refusal with its own words", refusedWithItsOwnWords(slowRefresh))
     }
 
     @Test fun aSendTheLinkCouldNotCarryGoesAgainTwiceThenWaitsForSend() {

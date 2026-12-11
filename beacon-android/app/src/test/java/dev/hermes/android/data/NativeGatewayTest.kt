@@ -5,12 +5,15 @@ import dev.hermes.android.Message
 import dev.hermes.android.releaseTerminalChat
 import dev.hermes.android.core.*
 import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.async
 import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withTimeout
 import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.coroutines.channels.Channel
+import dev.hermes.android.voice.CallLinkState
+import dev.hermes.android.voice.Link
 import okhttp3.*
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.ResponseBody.Companion.toResponseBody
@@ -83,6 +86,7 @@ class NativeGatewayTest {
         var socketCount = 0
         var rejectCapabilities = false
         var requestDuringResume: JSONObject? = null
+        var holdReply: ((() -> Unit) -> Unit)? = null
         var currentSocket: WebSocket? = null
         var currentListener: WebSocketListener? = null
         val client = BeaconClient(AuthContext("https://native.example", emptyList(), "owner", "default", backend = "hermes-dashboard"), null,
@@ -121,7 +125,11 @@ class NativeGatewayTest {
                             requestDuringResume = null
                             listener.onMessage(this, it.toString())
                         }
-                        listener.onMessage(this, json("jsonrpc" to "2.0", "id" to frame.getString("id"), "result" to result).toString())
+                        val reply = {
+                            listener.onMessage(this, json("jsonrpc" to "2.0", "id" to frame.getString("id"), "result" to result).toString())
+                        }
+                        val hold = holdReply
+                        if (method == "session.active_list" && hold != null) hold(reply) else reply()
                         return true
                     }
                 }
@@ -185,6 +193,40 @@ class NativeGatewayTest {
             HermesReach.answered(other)
         }
     }
+    @Test fun aGatewayRpcAlreadyInFlightCannotBringTheCallBackFromAnOutage() = runBlocking<Unit> {
+        val fixture = GatewayFixture()
+        val origin = fixture.client.auth.origin
+        val held = CompletableDeferred<() -> Unit>()
+        var time = 0L
+        val call = CallLinkState(clock = { time }, send = { _, _ -> }, reachable = { origin !in HermesReach.origins.value })
+        try {
+            fixture.client.nativeRpc("session.active_list")
+            fixture.holdReply = { held.complete(it) }
+            val oldRequest = async { fixture.client.nativeRpc("session.active_list") }
+            val oldReply = withTimeout(3_000) { held.await() }
+            // Advance beyond the issuing instant before placing the mark, then deliver the old answer.
+            val beforeMark = HermesReach.nowMs()
+            while (HermesReach.nowMs() == beforeMark) Thread.yield()
+            time = 100
+            HermesReach.failed(origin, java.net.ConnectException("Synthetic outage"))
+            call.unreachable()
+            oldReply()
+            oldRequest.await()
+            call.answered()
+            assertTrue("The late RPC cannot clear the shared outage", origin in HermesReach.origins.value)
+            assertEquals(Link.LOST, call.link)
+            fixture.holdReply = null
+            time = 200
+            fixture.client.nativeRpc("session.active_list")
+            call.answered()
+            assertFalse(origin in HermesReach.origins.value)
+            assertEquals(Link.OK, call.link)
+        } finally {
+            fixture.client.closeNative()
+            HermesReach.answered(origin)
+        }
+    }
+
     @Test fun replyOnAnExistingChatSocketClearsTheOfflineBannerForItsOrigin() = runBlocking<Unit> {
         val fixture = GatewayFixture()
         val origin = fixture.client.auth.origin

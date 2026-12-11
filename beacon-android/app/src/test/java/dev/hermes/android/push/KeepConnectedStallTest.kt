@@ -9,6 +9,7 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.test.runTest
 import okhttp3.Protocol
+import okhttp3.ConnectionPool
 import okhttp3.mockwebserver.Dispatcher
 import okhttp3.mockwebserver.MockResponse
 import okhttp3.mockwebserver.MockWebServer
@@ -28,6 +29,7 @@ import java.net.ServerSocket
 import java.net.Socket
 import java.net.SocketTimeoutException
 import java.util.concurrent.CopyOnWriteArrayList
+import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicInteger
 import kotlin.concurrent.thread
 
@@ -114,6 +116,9 @@ class KeepConnectedStallTest {
     private fun client(proxy: StallProxy, protocol: Protocol = Protocol.H2_PRIOR_KNOWLEDGE): BeaconClient =
         BeaconClient(AuthContext(origin, emptyList(), owner = "owner", profile = "default", backend = "hermes-dashboard"), null, persistContext = false) { builder ->
             builder.protocols(if (protocol == Protocol.H2_PRIOR_KNOWLEDGE) listOf(Protocol.H2_PRIOR_KNOWLEDGE) else listOf(Protocol.HTTP_1_1))
+            // These scenarios follow one connection the phone keeps. The shared client's 4 s idle drop is Hermes' keep-alive rule,
+            // not this scenario's: on a loaded host a pause between tries could evict the silent connection and fake a recovery.
+            builder.connectionPool(ConnectionPool(5, 60, TimeUnit.SECONDS))
             builder.addInterceptor { chain ->
                 val request = chain.request()
                 chain.proceed(request.newBuilder().url(request.url.newBuilder().scheme("http").host("127.0.0.1").port(proxy.port).build()).build())
@@ -130,7 +135,8 @@ class KeepConnectedStallTest {
             val proxy = proxyFor(server)
             val client = client(proxy, protocol)
             try {
-                suspend fun page() = runCatching { keepConnectedEvents(client, "default", profiles, 0, 1, 700) }
+                // 2 s, not 700 ms: on a loaded host the baseline's 100 ms hold must not look like a timeout.
+                suspend fun page() = runCatching { keepConnectedEvents(client, "default", profiles, 0, 1, 2_000) }
                 assertTrue("$protocol baseline", page().isSuccess)
                 assertEquals(1, proxy.accepted.get())
                 proxy.up = false
@@ -385,9 +391,14 @@ class KeepConnectedStallTest {
             assertTrue(rig.delays.last() in 58_000L..60_000L)
 
             rig.proxy.up = true
-            // Connections opened during the outage now deliver the requests they held (their tries had already given up); let them land.
-            delay(500)
-            val served = rig.server.requestCount
+            // Connections opened during the outage now deliver the requests they held (their tries had already given up): wait until the last lands.
+            // A fixed wait let the last one land inside the nudged try on a loaded host, where it looked like a second try.
+            var served = rig.server.requestCount
+            var quietSince = System.nanoTime()
+            while (System.nanoTime() - quietSince < 1_000_000_000L) {
+                delay(25)
+                if (rig.server.requestCount != served) { served = rig.server.requestCount; quietSince = System.nanoTime() }
+            }
             assertTrue("without a sign nothing is tried before the minute is up", rig.cycle(poller, wait = false) is KeepConnectedCycle.Reconnecting)
             assertEquals(served, rig.server.requestCount)
 
@@ -448,23 +459,18 @@ class KeepConnectedStallTest {
     }
 
     /**
-     * K2 (22 Nov 2026): the owner's phone stopped polling and sat on a reason-less "Retrying…". Every timeout inside a try runs on a clock
-     * that stops while Android pauses Beacon, so the CPU lease's tick, timed on the clock that keeps counting, restarts a loop that stopped.
+     * K2 (22 Nov 2026): the owner's phone stopped polling and sat on a reason-less Retrying line. Every timeout inside a try runs on a clock
+     * that stops while Android pauses Beacon; a try timed on the clock that keeps counting now says so when it returns, without a
+     * permanent wake lock and its 30 s tick.
      */
-    @Test fun aLoopThatStoppedTryingIsRestartedAndTheNoticeSaysWhy() {
-        val tick = KEEP_CONNECTED_CPU_RENEW_MILLIS
-        assertEquals("a loop that tries is left alone", null, keepConnectedRestartReason(true, KEEP_CONNECTED_POLL_TIMEOUT_MILLIS, tick))
-        assertEquals(null, keepConnectedRestartReason(true, KEEP_CONNECTED_STALL_MILLIS, tick))
-        assertEquals("no try for 90 s", "Lost the connection to Hermes", keepConnectedRestartReason(true, KEEP_CONNECTED_STALL_MILLIS + 1, tick))
-        assertEquals("a loop that ended", "Lost the connection to Hermes", keepConnectedRestartReason(false, 0, tick))
-        // The tick itself came minutes late: Android froze Beacon or let the phone sleep, and the notice says so.
-        assertEquals(KEEP_CONNECTED_PAUSED, keepConnectedRestartReason(true, 600_000, 600_000))
-        assertEquals("a pause the loop already came back from", null, keepConnectedRestartReason(true, 1_000, 600_000))
-        assertEquals("Reconnecting…" to "Android paused Beacon. Retrying…",
+    @Test fun aTryThatOutlivedItsTimeoutSaysAndroidPausedBeacon() {
+        val budget = KEEP_CONNECTED_POLL_TIMEOUT_MILLIS
+        assertFalse("a try that ended inside its own timeout", keepConnectedPauseDetected(budget, budget))
+        assertFalse("the pause grace itself is not a pause", keepConnectedPauseDetected(budget + KEEP_CONNECTED_PAUSE_GRACE_MILLIS, budget))
+        assertTrue("past the timeout and the grace, Android froze the process",
+            keepConnectedPauseDetected(budget + KEEP_CONNECTED_PAUSE_GRACE_MILLIS + 1, budget))
+        assertEquals("Reconnecting\u2026" to "Android paused Beacon. Retrying\u2026",
             keepConnectedNotificationText(KeepConnectedService.STATUS_RECONNECTING, "Beacon", KEEP_CONNECTED_PAUSED, online = true))
-        // A healthy loop starts a try or ends a wait well inside the bound: a long poll, a profile read and a probe, or the longest backoff.
-        assertTrue(KEEP_CONNECTED_POLL_TIMEOUT_MILLIS + 2 * KEEP_CONNECTED_PROBE_TIMEOUT_MILLIS < KEEP_CONNECTED_STALL_MILLIS)
-        assertTrue(keepConnectedBackoffMs(Int.MAX_VALUE) + KEEP_CONNECTED_PROBE_TIMEOUT_MILLIS < KEEP_CONNECTED_STALL_MILLIS)
     }
 
     @OptIn(kotlinx.coroutines.ExperimentalCoroutinesApi::class)

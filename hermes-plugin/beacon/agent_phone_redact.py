@@ -10,11 +10,14 @@ A code the helper read from a notification and filled itself never reaches the h
 look for: the helper reports the fields it filled (code_filled ``targets``: AutofillId, view id, screen bounds) and the guard
 masks those fields' text in every capture and tree until the field changes or the screen goes (EMU-JOIN fu1).
 """
+import contextlib
 import hashlib
 import hmac
+import importlib.util
 import json
 import os
 import re
+import sys
 import threading
 import time
 import xml.etree.ElementTree as ET
@@ -65,7 +68,7 @@ def _digest(key, text):
 def _read_store(path):
     """{'key', 'packages', 'code_apps', 'digests'} from a kept-masks file, or None when it is missing or not ours."""
     try:
-        data = json.loads(Path(path).read_text(encoding='utf-8'))
+        data = json.loads(_atomic().read_text(path))
         key = bytes.fromhex(data['key'])
         if data.get('v') != STORE_VERSION or len(key) != 32:
             return None
@@ -74,6 +77,17 @@ def _read_store(path):
                 'digests': list(dict.fromkeys(d for d in data.get('digests', []) if isinstance(d, str) and len(d) == 64))}  # oldest first
     except (OSError, ValueError, KeyError, TypeError, AttributeError):
         return None
+
+
+def _atomic():
+    """The save helper beside this file (``atomic_write.py``), loaded by path the way the plugin loads its siblings."""
+    key = 'beacon_atomic_write'
+    if key not in sys.modules:
+        spec = importlib.util.spec_from_file_location(key, Path(__file__).resolve().parent / 'atomic_write.py')
+        module = importlib.util.module_from_spec(spec)
+        sys.modules[key] = module
+        spec.loader.exec_module(module)
+    return sys.modules[key]
 
 
 class MaskSet:
@@ -160,7 +174,7 @@ class MaskSet:
         if stamp == self._session_stamp:
             return
         try:
-            current = self._session_path.read_text(encoding='utf-8').strip()
+            current = _atomic().read_text(self._session_path).strip()
         except OSError:
             return
         self._session_stamp = stamp
@@ -213,12 +227,18 @@ class MaskSet:
                 code_apps = set(self._code_apps)
                 data = {'v': STORE_VERSION, 'key': self._store_key.hex(), 'packages': sorted(packages), 'code_apps': sorted(code_apps),
                         'digests': ordered}
-            tmp = self._store.with_name(self._store.name + '.tmp')
-            fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-            with os.fdopen(fd, 'w', encoding='utf-8') as out:
-                json.dump(data, out)
-            written = os.stat(tmp)  # the stamp of what this process wrote, before the replace: another process's replace right after ours is then read
-            os.replace(tmp, self._store)
+            atomic = _atomic()
+            tmp = atomic.temp(self._store)
+            try:
+                fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+                with os.fdopen(fd, 'w', encoding='utf-8') as out:
+                    json.dump(data, out)
+                written = os.stat(tmp)  # the stamp of what this process wrote, before the replace: another process's replace right after ours is then read
+                atomic.replace(tmp, self._store)
+            except BaseException:
+                with contextlib.suppress(OSError):
+                    tmp.unlink()
+                raise
             with self._lock:  # only a write that landed counts as kept: a failed one is tried again at the next register
                 self._order = ordered
                 self._digests |= set(ordered)
@@ -276,7 +296,7 @@ class MaskSet:
             self._order.clear()
             self._store_key = self._seen = None
         if self._store is not None:
-            for path in (self._store, self._store.with_name(self._store.name + '.tmp')):
+            for path in (self._store, *self._store.parent.glob(self._store.name + '*.*')):
                 try:
                     path.unlink()
                 except OSError:

@@ -22,6 +22,7 @@ import dev.hermes.android.BeaconViewModel
 import dev.hermes.android.core.*
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.launch
+import org.json.JSONArray
 import org.json.JSONObject
 import java.net.URLEncoder
 
@@ -48,6 +49,35 @@ internal fun mcpTestPill(testedTools: Int?, testFailed: Boolean): ToolPill = whe
     else -> ToolPill(ToolPillKind.NotTested, SettingsStatus.Off)
 }
 
+/**
+ * The record the page draws with one switch moved: [rowsKey] is "items" for tools and "servers" for MCP. The answer in `data` is not
+ * changed in place (the background refresh replaces it wholesale); null means the record or that row is not there.
+ */
+internal fun toolRecordSwitched(record: JSONObject?, rowsKey: String, name: String, enabled: Boolean): JSONObject? {
+    val rows = record?.optJSONArray(rowsKey) ?: return null
+    var found = false
+    val next = JSONArray()
+    for (index in 0 until rows.length()) {
+        val row = rows.optJSONObject(index) ?: continue
+        if (row.string("name") == name) {
+            found = true
+            next.put(row.shallowCopy().put("enabled", enabled))
+        } else next.put(row)
+    }
+    return if (found) record.shallowCopy().put(rowsKey, next) else null
+}
+
+/** A copy the switch can change without parsing every row again: nested values are shared and never written. */
+private fun JSONObject.shallowCopy(): JSONObject {
+    val copy = JSONObject()
+    val names = keys()
+    while (names.hasNext()) {
+        val key = names.next()
+        copy.put(key, get(key))
+    }
+    return copy
+}
+
 @Composable private fun toolPillText(pill: ToolPill, plugin: String): String = when (pill.kind) {
     ToolPillKind.NotTested -> uiText("Not tested")
     ToolPillKind.TestFailed -> uiText("Test failed")
@@ -62,9 +92,13 @@ internal fun mcpTestPill(testedTools: Int?, testFailed: Boolean): ToolPill = whe
  */
 @Composable internal fun NativeToolSettings(vm: BeaconViewModel, mcp: Boolean = false, @Suppress("UNUSED_PARAMETER") containedActions: Boolean = false) {
     val ui by vm.ui.collectAsStateWithLifecycle()
-    val data by vm.data.collectAsStateWithLifecycle()
-    val refreshing by vm.refreshing.collectAsStateWithLifecycle()
     val key = if (mcp) "native-mcp" else "native-tools"
+    // Only this page's own record and the per-server test rows; another screen read must not
+    // recompose the page.
+    val record = vm.dataValue(key)
+    val all = vm.data.collectAsStateWithLifecycle()
+    val tests = remember(all) { derivedStateOf(structuralEqualityPolicy()) { all.value.filterKeys { key -> key.startsWith("mcp-test:") } } }.value
+    val refreshing by vm.refreshing.collectAsStateWithLifecycle()
     val path = if (mcp) "/api/mcp/servers" else "/api/tools/toolsets"
     val loading = key in refreshing
     val client = vm.client
@@ -73,7 +107,6 @@ internal fun mcpTestPill(testedTools: Int?, testFailed: Boolean): ToolPill = whe
     var error by remember(client, ui.origin, ui.owner, ui.profile, mcp) { mutableStateOf("") }
     var failedTests by remember(client, ui.origin, ui.owner, ui.profile, mcp) { mutableStateOf(emptySet<String>()) }
     var opened by remember(client, ui.origin, ui.owner, ui.profile, mcp) { mutableStateOf("") }
-    val saved = uiText("Saved for new chats")
     val couldNotFinish = uiText("Couldn't finish. Try again.")
     val notConfirmed = uiText("Hermes didn't confirm. Refresh to check.")
     val couldNotSave = uiText(if (mcp) "Couldn't save the MCP server. Try again." else "Couldn't save the tool change. Try again.")
@@ -83,25 +116,35 @@ internal fun mcpTestPill(testedTools: Int?, testFailed: Boolean): ToolPill = whe
     val shown = remember(mcp) { java.util.concurrent.atomic.AtomicBoolean(true) }
     DisposableEffect(mcp) { onDispose { shown.set(false) } }
     fun operate(name: String, enabled: Boolean? = null) {
+        // The switch moves in the view model's record before the request starts; Hermes' next answer replaces it.
+        if (enabled != null) {
+            if (vm.client == null) { vm.notice("Reconnect before saving changes."); return }
+            busy = name; error = ""
+            vm.setToolEnabled(key, mcp, name, enabled,
+                onFailure = { error = couldNotFinish; if (!shown.get()) vm.notice(couldNotSave) },
+                onDone = { if (busy == name) busy = "" },
+            )
+            return
+        }
         val active = vm.client ?: run { vm.notice("Reconnect before saving changes."); return }
         val c = active.detached()
         busy = name; error = ""
         vm.viewModelScope.launch {
             try {
                 val encoded = URLEncoder.encode(name, "UTF-8").replace("+", "%20")
-                val operation = if (mcp) "$path/$encoded/${if (enabled == null) "test" else "enabled"}" else "$path/$encoded"
-                val response = c.nativeGet(operation, mapOf("profile" to c.auth.profile), method = if (enabled == null) "POST" else "PUT", data = if (enabled == null) json() else json("enabled" to enabled, "profile" to c.auth.profile))
+                val operation = if (mcp) "$path/$encoded/test" else "$path/$encoded"
+                val response = c.nativeGet(operation, mapOf("profile" to c.auth.profile), method = "POST", data = json())
                 require(response.optBoolean("ok")) { notConfirmed }
                 if (vm.client === active) {
-                    if (enabled == null) { failedTests = failedTests - name; vm.storeData("mcp-test:$name", response) }
-                    else { vm.notice(saved); if (mcp) vm.storeData("mcp-test:$name", json()); refresh() }
+                    failedTests = failedTests - name; vm.storeData("mcp-test:$name", response)
                 }
             } catch (e: CancellationException) { throw e }
-            catch (e: Exception) { if (vm.client === active) { error = couldNotFinish; if (enabled == null) failedTests = failedTests + name; if (!shown.get()) vm.notice(couldNotSave) } }
+            catch (e: Exception) { if (vm.client === active) {
+                error = couldNotFinish; failedTests = failedTests + name; if (!shown.get()) vm.notice(couldNotSave)
+            } }
             finally { c.closeNative(); if (vm.client === active) busy = "" }
         }
     }
-    val record = data[key]
     val problem = error.ifBlank { recordError(record) }
     val rows = record?.rows(if (mcp) "servers" else "items").orEmpty().filter { search.isBlank() || (it.string("name") + it.string("label") + it.string("description")).contains(search, true) }
     val retry = uiText("Retry")
@@ -130,7 +173,7 @@ internal fun mcpTestPill(testedTools: Int?, testFailed: Boolean): ToolPill = whe
                 rows.forEachIndexed { index, row ->
                     val name = row.string("name")
                     if (index > 0) SettingsDivider()
-                    val test = if (mcp) data["mcp-test:$name"]?.takeIf { row.optBoolean("enabled") } else null
+                    val test = if (mcp) tests["mcp-test:$name"]?.takeIf { row.optBoolean("enabled") } else null
                     val tools = if (mcp) test?.rows("tools")?.map { it.string("name") }.orEmpty() else row.optJSONArray("tools")?.strings().orEmpty()
                     // A quiet refresh leaves the switches usable; only the row being saved shows its own spinner.
                     ToolRow(row, mcp, saving = busy == name, enabled = busy.isBlank() || busy == name, idle = idle,

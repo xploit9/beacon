@@ -61,7 +61,7 @@ def test_owner_and_native_authority_fail_closed(env):
 def test_callback_script_is_not_published_when_atomic_replace_fails(env,monkeypatch):
     cb,m,n,cfg,jobs,tmp=env
     target=tmp/'scripts'/'beacon-callback-test.py'
-    monkeypatch.setattr(cb,'os',SimpleNamespace(replace=lambda *args:(_ for _ in ()).throw(OSError('fixture replace failure'))),raising=False)
+    monkeypatch.setattr(cb._atomic(),'replace',lambda *args:(_ for _ in ()).throw(OSError('fixture replace failure')))
 
     with pytest.raises(OSError):cb.script_file(tmp,target.name,'callback source')
 

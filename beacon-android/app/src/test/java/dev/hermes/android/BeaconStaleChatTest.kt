@@ -111,8 +111,8 @@ class BeaconStaleChatTest {
         val vm = source("BeaconViewModel.kt")
         val call = vm.substringAfter("fun callBeacon() {").substringBefore("private suspend fun beaconChatOpened(")
         // Checked while it opens, not before: a held chat costs the call nothing.
-        assertTrue(call.indexOf("beaconChatHeld(") in 0 until call.indexOf("navigate(\"Beacon\")"))
-        assertTrue(call.contains("beaconChatOpened { refusedEarly }"))
+        assertTrue(call.indexOf("beaconChatHeld(") in 0 until call.indexOf("showAssistant(profile)"))
+        assertTrue(call.contains("beaconChatOpened(target) { refusedEarly }"))
         // Hermes' answer is waited for, not cut at a fixed time (round 3, F1); its own bound is the call's reach budget.
         assertTrue(call.contains("val verdict = if (held == null || opened == \"\") null else held.await()"))
         assertFalse("No fixed cut of the check", vm.contains("BEACON_CHAT_CHECK_MS"))
@@ -120,7 +120,7 @@ class BeaconStaleChatTest {
         assertTrue(call.contains("beaconCallChat(kept.second, opened, verdict) == null) opened = replaceGoneBeaconChat(kept)"))
         val recover = vm.substringAfter("private suspend fun replaceGoneBeaconChat(").substringBefore("private suspend fun beaconChatOpened(")
         assertTrue(recover.indexOf("forgetBeaconChat(") in 0 until recover.indexOf("openBeacon("))
-        assertTrue(recover.indexOf("return beaconChatOpened()") > recover.indexOf("openBeacon("))
+        assertTrue(recover.indexOf("return beaconChatOpened(kept.first.scope)") > recover.indexOf("openBeacon("))
         assertTrue("No line for the owner on the way", !recover.contains("notice("))
         assertTrue(call.contains("_voiceCallRequest.value = VoiceCallRequest(active.scope, chat)"))
         // A chat that still passed the quick check and is then refused at its grant or context: the refusal is the answer too (round 3, F1).

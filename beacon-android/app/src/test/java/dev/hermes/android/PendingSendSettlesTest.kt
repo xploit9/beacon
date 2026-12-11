@@ -77,7 +77,7 @@ class PendingSendSettlesTest {
 
     /** A cold open puts a send still in that phase back in the box as Not sent (words and files), unless this app is staging it now; it is never uncertain. */
     @Test fun theColdOpenReturnsASendCutBeforeItsWriteToTheBox() {
-        val send = body("    fun send(queued: QueuedMessage? = null) = viewModelScope.launch {")
+        val send = body("    private fun send(queued: QueuedMessage?, wire: String, slash: SlashInput?) = viewModelScope.launch {")
         assertTrue("the first record is the pre-write phase", send.contains("state = SEND_PREPARING"))
         assertTrue("the phase belongs to this app while it runs", send.contains("sendsBeforeWrite.add(send.submissionId)") && send.contains("sendsBeforeWrite -= send.submissionId"))
         assertTrue("a queued send must win the shared claim", send.indexOf("app.cache.claimQueued(send)") in 0 until send.indexOf("c.post(\"/api/chat/start\""))

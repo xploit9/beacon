@@ -135,7 +135,10 @@ class ComposerContextSteadyUiTest {
         runBlocking { app.preferences.edit { it[originKey] = "" } }
         val store = ViewModelStore()
         val fixture = NativeExperienceFixture().apply { canonicalAuthority = canonical }
-        runBlocking { app.auth.persist(fixture.client.auth) }
+        runBlocking {
+            app.auth.persist(fixture.client.auth)
+            fixture.client.markAuthPersisted(checkNotNull(app.auth.read(fixture.scope.origin).signInAdmission))
+        }
         lateinit var vm: BeaconViewModel
         val account = fixture.scope.copy(profile = "", session = "")
         var screensRow: String? = null

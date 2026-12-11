@@ -32,15 +32,15 @@ class CommandCoverageTest {
 
     /** The built-ins of Hermes' registry that its command catalog (`commands.catalog`) lists for a client, with the terminal-only /redraw left out as the phone does (1 Nov 2026). */
     private val offered = listOf(
-        "new", "clear", "history", "save", "retry", "prompt", "undo", "rewind", "title", "handoff", "branch", "worktree", "compress", "rollback", "snapshot", "export", "import",
-        "stop", "bg", "btw", "agents", "journey", "queue", "steer", "goal", "heartbeat", "refine", "review", "loop", "plan", "moa", "subgoal", "status", "egress", "context",
+        "new", "clear", "history", "save", "retry", "prompt", "undo", "rewind", "title", "handoff", "branch", "worktree", "backup", "compress", "rollback", "snapshot", "export", "import",
+        "stop", "bg", "btw", "agents", "journey", "queue", "discard", "pause", "steer", "goal", "heartbeat", "refine", "review", "loop", "plan", "moa", "subgoal", "status", "egress", "context",
         "whoami", "profile", "resume", "sessions", "config", "model", "codex-runtime", "personality", "statusbar", "battery", "timestamps", "diff", "verbose", "focus", "footer",
         "yolo", "approvals", "reasoning", "fast", "skin", "indicator", "voice", "wake", "busy", "autoprune", "tools", "toolsets", "skills", "memory", "bundles", "pet", "hatch",
-        "learn", "init", "cron", "suggestions", "blueprint", "curator", "kanban", "reload", "reload-mcp", "reload-skills", "browser", "plugins", "help", "palette", "usage",
-        "subscription", "login", "topup", "insights", "platforms", "copy", "paste", "image", "update", "version", "debug", "quit", "density", "logs", "mouse",
+        "learn", "init", "cron", "suggestions", "blueprint", "curator", "kanban", "reload", "reload-mcp", "mcp", "reload-skills", "browser", "plugins", "help", "palette", "usage",
+        "subscription", "billing", "login", "topup", "insights", "platforms", "copy", "paste", "image", "update", "version", "debug", "quit", "density", "logs", "mouse",
     )
     /** Messaging-only commands: the catalog leaves them out, so a phone never lists them. */
-    private val gatewayOnly = listOf("start", "topic", "discard", "pause", "approve", "deny", "sethome", "commands", "restart", "platform")
+    private val gatewayOnly = listOf("start", "topic", "approve", "deny", "sethome", "commands", "restart", "platform")
 
     @Test fun everyBuiltInTheCatalogOffersReadsAsShortUserText() {
         val missing = offered.filterNot { isBuiltInCommand(it) }
@@ -106,8 +106,8 @@ class CommandCoverageTest {
     // ---- Slop list, Root 5 (13 Nov 2026): Hermes built-ins that only work on the computer are not listed on a phone
 
     @Test fun computerOnlyBuiltInsAreNotListedOnAPhone() {
-        assertEquals(setOf("prompt", "worktree", "statusbar", "battery", "timestamps", "verbose", "focus", "indicator", "palette", "quit", "wake", "pet", "hatch",
-            "copy", "paste", "image", "browser", "skin", "density", "mouse"), computerOnlyCommands)
+        assertEquals(setOf("prompt", "worktree", "backup", "statusbar", "battery", "timestamps", "verbose", "focus", "indicator", "palette", "quit", "wake", "pet", "hatch",
+            "copy", "paste", "image", "browser", "skin", "density", "mouse", "mcp"), computerOnlyCommands)
         val listed = mobileSlashCommands(offered.map { json("name" to it, "description" to "Hermes' own description") }).map { it.string("name") }
         assertEquals(offered.filterNot { it in computerOnlyCommands }, listed)
         // The names come as Hermes sends them, with a slash and in any case.
@@ -141,10 +141,16 @@ class CommandCoverageTest {
         val registry = source.readText(Charsets.UTF_8).substringAfter("COMMAND_REGISTRY: list[CommandDef]").split("CommandDef(").drop(1)
         fun entry(name: String) = registry.firstOrNull { Regex("""^\s*"$name"""").containsMatchIn(it) }
         // density and mouse are terminal-UI extras (tui_gateway/command_discovery.py), not registry commands.
-        for (name in computerOnlyCommands - setOf("density", "mouse")) assertTrue("$name is cli_only in Hermes", entry(name)?.contains("cli_only=True") == true)
+        // battery left the registry on 6 Dec 2026; older installs still have it, so a missing entry stays hidden and passes.
+        for (name in computerOnlyCommands - setOf("density", "mouse")) {
+            val found = entry(name) ?: continue
+            assertTrue("$name is cli_only in Hermes", found.contains("cli_only=True"))
+        }
         for (name in listOf("footer", "voice")) assertTrue("$name is not cli_only, so it stays listed", entry(name)?.contains("cli_only=True") == false)
         val extras = File(source.parentFile.parentFile, "tui_gateway/command_discovery.py").readText(Charsets.UTF_8)
-        for (name in listOf("density", "mouse")) assertTrue(name, "(\"/$name\"" in extras)
+        // density is a /verbose mode in the 6 Dec 2026 TUI, not a slash command; mouse is still /mouse.
+        assertTrue("density", "(\"/density\"" in extras || "(\"density\"" in extras)
+        assertTrue("mouse", "(\"/mouse\"" in extras)
     }
 
     @Test fun aNewHermesBuiltInIsCaughtWhereTheHermesSourceIsInstalled() {

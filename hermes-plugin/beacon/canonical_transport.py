@@ -12,6 +12,7 @@ import json
 import logging
 import os
 from pathlib import Path
+import re
 import secrets
 import socket
 import sys
@@ -50,6 +51,8 @@ ATTACH_METHODS = frozenset({'file.attach', 'image.attach_bytes'})
 # frame), and its marker 2 (PIECE_DROP) with it.
 PIECE_MORE, PIECE_LAST, PIECE_HEAD, PIECE_ACK = 0, 1, 3, 4
 ATTACH_PIECES = 4
+# Files of one message open their sockets at once: up to this many on one phone, each keyed by its own request id (JOINBFIX-121).
+ATTACH_PARALLEL = 3
 # The largest piece of a file's base64 (the phone sends 1 MiB), and of a header (the frame's text without the file).
 PIECE_MAX = 4 * 1024 * 1024
 HEAD_MAX = 64 * 1024
@@ -87,14 +90,16 @@ def attach_budget_bytes():
 
 
 class AttachBudget:
-    """The file frames held at once: at most [limit] bytes across every phone, and one file per phone ([take] says False when either is full)."""
+    """The file frames held at once: at most [limit] bytes across every phone ([take] says False when it is full). One phone may hold
+    several files at once now that a message's files open together; the byte budget is what bounds them."""
 
     def __init__(self, limit):
         self.limit, self.used, self.phones, self.lock = limit, 0, set(), threading.Lock()
 
     def take(self, phone, size):
         with self.lock:
-            if phone in self.phones or self.used + size > self.limit:
+            # Files of one message share the phone's memory budget, so a phone may now hold more than one file at once.
+            if self.used + size > self.limit:
                 return False
             self.phones.add(phone)
             self.used += size
@@ -453,7 +458,7 @@ SOCKET_WAIT_SECONDS = 2.0
 # it). So confirmations get one worker per socket, apart from admissions: they never wait for a worker, never for an admission, and are never
 # skipped for want of one (REVIEW-121B FU-P2-1). They are short local proofs (state.db reads, one mobile-store write).
 MAX_SOCKETS = 8
-# File sockets (form 4) open at once, beside MAX_SOCKETS so a file never keeps a chat out; one per phone (its newer one ends its older one).
+# File sockets (form 4) open at once, beside MAX_SOCKETS so a file never keeps a chat out; a phone may open one per file of a message.
 MAX_FILE_SOCKETS = 4
 
 
@@ -1234,18 +1239,30 @@ def build_router(mobile, dashboard_identity, enforce, profile_names, check_devic
     @router.post('/mobile/gateway-ticket')
     async def admission(request: Request):
         step = admission_steps(workers)
-        await check_update(step)
-        owner, provider, profile = await authenticate(request, step)
+        # One worker step for the three local proofs: waiting for a worker three times in a row made two chats opening together
+        # queue behind each other for no work of their own (CHAT-121 P4).
+        def admit():
+            if update_in_progress():
+                raise HTTPException(503, 'Update in progress')
+            owner, provider, profile = authorize_request(request, mobile, dashboard_identity, enforce, profile_names, check_device)
+            return owner, provider, profile, native_policy(profile)
+        owner, provider, profile, home = await step(admit)
         value = await body(request, 1024)
-        # {} for the chat's socket; {"purpose": "file"} for a socket of one file (form 4).
-        if value not in ({}, {'purpose': 'file'}):
-            raise HTTPException(400, 'Invalid admission')
+        # {} for the chat's socket; {"purpose": "file"} for a socket of one file (form 4), with the request id that identifies the
+        # file (a retry of the same file ends its older socket; files of one message open together under different ids).
         purpose = value.get('purpose', 'chat')
+        if purpose == 'file':
+            request_id = value.get('request_id', '')
+            if (set(value) - {'purpose', 'request_id'} or not isinstance(request_id, str)
+                    or request_id and not re.fullmatch(r'[A-Za-z0-9_-]{1,64}', request_id)):
+                raise HTTPException(400, 'Invalid admission')
+        else:
+            if value: raise HTTPException(400, 'Invalid admission')
+            request_id = ''
         session = request.state.session
         expires = getattr(session, 'expires_at', None)
         if type(expires) is not int or expires <= time.time():
             raise HTTPException(401, 'Verified native session required')
-        home = await step(native_policy, profile)
         endpoint = await step(discover, home)
         try:
             ticket = cache.issue(None, loop=asyncio.get_running_loop())
@@ -1267,7 +1284,8 @@ def build_router(mobile, dashboard_identity, enforce, profile_names, check_devic
             binding = {'owner': owner, 'provider': provider, 'profile': profile,
                        'device': request.headers.get('x-beacon-device-id'), 'expires': expires,
                        'home': home_digest(home), 'endpoint': endpoint, 'epoch':epoch, 'upstream': upstream,
-                       'subject':subject_digest(session),'access_token':session.access_token,'deadline':deadline,'purpose':purpose}
+                       'subject':subject_digest(session),'access_token':session.access_token,'deadline':deadline,'purpose':purpose,
+                       'request_id':request_id}
             binding['principal']=sys.modules['beacon_gateway_tools'].request_principal(request,owner,provider)
             stage = 'ticket'
             if not cache.replace(ticket, binding):
@@ -1292,6 +1310,7 @@ def build_router(mobile, dashboard_identity, enforce, profile_names, check_devic
         return JSONResponse({'ticket': ticket, 'path': '/api/plugins/beacon/gateway/ws',
                              'profile': profile, 'canonical': True, 'expires_in': expires_in,
                              'attach_frame_limit': attach_frame_limit(), 'attach_pieces': ATTACH_PIECES,
+                             'attach_parallel': ATTACH_PARALLEL,
                              'attach_file_limit': file_cap, 'attach_image_limit': image_cap,
                              **({'purpose': 'file'} if purpose == 'file' else {})},
                             headers={'Cache-Control': 'no-store'})
@@ -1319,10 +1338,13 @@ def build_router(mobile, dashboard_identity, enforce, profile_names, check_devic
         step = admission_steps(workers)
         accepted = False
         try:
-            if await step(update_in_progress):
-                raise HTTPException(503, 'Update in progress')
-            await step(revalidate_binding, socket, binding, mobile, profile_names, check_device)
-            home = await step(native_policy, binding['profile'])
+            # The socket's own three proofs share one worker step, as the ticket's do (CHAT-121 P4).
+            def admit():
+                if update_in_progress():
+                    raise HTTPException(503, 'Update in progress')
+                revalidate_binding(socket, binding, mobile, profile_names, check_device)
+                return native_policy(binding['profile'])
+            home = await step(admit)
             endpoint = await step(discover, home)
             if (home_digest(home) != binding['home'] or not _same_endpoint(endpoint, binding['endpoint'])):
                 raise ValueError('Gateway changed')
@@ -1355,17 +1377,19 @@ def build_router(mobile, dashboard_identity, enforce, profile_names, check_devic
                 if not file_socket:
                     await relay_sockets(socket, upstream, binding['profile'],mobile,binding,bounded,confirm=confirmed,budget=files,phone=phone)
                 else:
-                    # One file socket per phone: a newer one (the phone's next try after this one failed on its side) ends this one, so a socket
-                    # the phone has given up on never holds its file's budget until its quiet time.
+                    # One file socket per file: a newer socket for the same request id (the phone's next try after this one failed on its side)
+                    # ends this one, so a socket the phone has given up on never holds its file's budget until its quiet time. Different
+                    # files of one message carry different ids and open together.
                     ended = asyncio.Event()
-                    earlier, file_phones[phone] = file_phones.get(phone), ended
+                    file_key = (phone, binding.get('request_id') or '')
+                    earlier, file_phones[file_key] = file_phones.get(file_key), ended
                     if earlier is not None:
                         earlier.set()
                     try:
                         await relay_sockets(socket, upstream, binding['profile'], budget=files, phone=phone, file_socket=True, ended=ended)
                     finally:
-                        if file_phones.get(phone) is ended:
-                            del file_phones[phone]
+                        if file_phones.get(file_key) is ended:
+                            del file_phones[file_key]
                     await socket.close(code=1000)
             finally:
                 await settle(upstream.close())

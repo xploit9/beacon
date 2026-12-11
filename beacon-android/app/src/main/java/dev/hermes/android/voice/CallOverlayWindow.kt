@@ -30,7 +30,6 @@ import androidx.compose.ui.unit.dp
 import androidx.lifecycle.*
 import androidx.savedstate.*
 import dev.hermes.android.BuildConfig
-import dev.hermes.android.BeaconTheme
 import dev.hermes.android.ui.*
 import kotlinx.coroutines.*
 import kotlin.math.roundToInt
@@ -43,8 +42,9 @@ private class BubbleOwner : LifecycleOwner, SavedStateRegistryOwner, ViewModelSt
     override val viewModelStore=ViewModelStore()
     init { saved.performAttach();saved.performRestore(null);registry.currentState=Lifecycle.State.CREATED }
 }
-/** The bubble lives in its own window, so it carries the app's language and the assistant's name itself. */
-@Composable private fun BubbleTheme(content: @Composable () -> Unit) = BeaconTheme(dark=true,skin="default") {
+/** The bubble lives in its own window, so it carries the app's language and the assistant's name itself. Nothing of the app is
+ * behind this small clear window for glass to sample, so it keeps the palette's solid default. */
+@Composable private fun BubbleTheme(content: @Composable () -> Unit) = NativePaletteTheme(dark=true,skin="default") {
     NativeLocalization(nativeLanguageFor(LocalConfiguration.current.locales[0])) {
         CompositionLocalProvider(LocalAssistantName provides dev.hermes.android.data.currentAssistantName,content=content)
     }

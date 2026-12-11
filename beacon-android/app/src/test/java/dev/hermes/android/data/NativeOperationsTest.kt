@@ -59,6 +59,12 @@ class NativeOperationsTest {
         val pieceBytes = java.util.concurrent.atomic.AtomicLong()
         /** The sockets of one file each (form 4) the phone opened: its file frames in pieces go on them, never on the chat's. */
         val fileSockets = java.util.concurrent.atomic.AtomicInteger()
+        val openedSockets = java.util.concurrent.atomic.AtomicInteger()
+        /** JOINBFIX-121: the plugin takes this many files of one message at once (absent: the older one-at-a-time path). */
+        var attachParallel: Int? = null
+        /** File sockets open at once as the fixture answers them, and the most that were open together. */
+        @Volatile var openFileSockets = 0
+        @Volatile var maxOpenFileSockets = 0
         private fun reply(id: String, result: JSONObject) = json("jsonrpc" to "2.0", "id" to id, "result" to result).toString()
         val client = BeaconClient(AuthContext("https://native.example", emptyList(), "owner", "default", backend = "hermes-dashboard"), null, this) { builder ->
             builder.addInterceptor { chain ->
@@ -74,7 +80,10 @@ class NativeOperationsTest {
                 val body = when {
                     path == CANONICAL_TICKET_PATH && relayPieces -> json("ticket" to "fixture-relay-ticket", "path" to "/api/plugins/beacon/gateway/ws", "profile" to "default",
                         "canonical" to true, "expires_in" to 25, "attach_frame_limit" to 384L * 1024 * 1024, "attach_pieces" to ATTACHMENT_PIECES_FORM,
-                        "attach_file_limit" to 256L * 1024 * 1024, "attach_image_limit" to 25L * 1024 * 1024).apply { if (file) put("purpose", "file") }
+                        "attach_file_limit" to 256L * 1024 * 1024, "attach_image_limit" to 25L * 1024 * 1024).apply {
+                            if (file) put("purpose", "file")
+                            attachParallel?.let { put("attach_parallel", it) }
+                        }
                     path == "/api/auth/ws-ticket" -> json("ticket" to "fixture-ticket")
                     path == "/api/model/options" -> modelInventoryOverride?.copy() ?: json("model" to profileModel, "provider" to "fixture", "providers" to JSONArray())
                     path == "/api/sessions/stored-a" -> json("id" to "stored-a", "profile" to "default", "title" to "Fixture", "message_count" to 0)
@@ -94,11 +103,18 @@ class NativeOperationsTest {
         }
 
         override fun newWebSocket(request: Request, listener: WebSocketListener): WebSocket {
+            // The chat's socket opens before any file ticket; a socket opened after one is that file's (this fixture's tickets carry
+            // no purpose on the wire beyond the count).
+            val fileSocket = fileSockets.get() > openedSockets.get()
+            if (fileSocket) openedSockets.incrementAndGet()
+            if (fileSocket) synchronized(this) { openFileSockets++; maxOpenFileSockets = maxOf(maxOpenFileSockets, openFileSockets) }
+            val released = java.util.concurrent.atomic.AtomicBoolean()
+            fun release() { if (fileSocket && released.compareAndSet(false, true)) synchronized(this) { openFileSockets-- } }
             val socket = object : WebSocket {
                 override fun request() = request
                 override fun queueSize() = 0L
-                override fun cancel() = Unit
-                override fun close(code: Int, reason: String?) = true
+                override fun cancel() { release() }
+                override fun close(code: Int, reason: String?) = true.also { release() }
                 private val body = okio.Buffer()
                 private var header: JSONObject? = null
                 private var held = 0L
@@ -122,6 +138,9 @@ class NativeOperationsTest {
                 override fun send(text: String): Boolean {
                     val frame = JSONObject(text)
                     calls += frame.copy()
+                    if (fileSocket && frame.optString("method") == "file.attach") synchronized(this@Fixture) {
+                        maxOpenFileSockets = maxOf(maxOpenFileSockets, openFileSockets)
+                    }
                     if (!frame.has("method") && frame.has("result")) {
                         val index = (0 until openRequests.length()).firstOrNull { openRequests.getJSONObject(it).opt("id") == frame.opt("id") }
                             ?: return false
@@ -131,8 +150,11 @@ class NativeOperationsTest {
                     val method = frame.getString("method")
                     methods += method
                     val waitMs = answerDelaysMs[method]
-                    if (waitMs == null) return answer(frame, method)
-                    java.util.concurrent.CompletableFuture.delayedExecutor(waitMs, java.util.concurrent.TimeUnit.MILLISECONDS).execute { answer(frame, method) }
+                    if (waitMs == null) return answer(frame, method).also { if (fileSocket && method == "file.attach") release() }
+                    java.util.concurrent.CompletableFuture.delayedExecutor(waitMs, java.util.concurrent.TimeUnit.MILLISECONDS).execute {
+                        answer(frame, method)
+                        if (fileSocket && method == "file.attach") release()
+                    }
                     return true
                 }
                 private fun answer(frame: JSONObject, method: String): Boolean {
@@ -437,6 +459,32 @@ class NativeOperationsTest {
             assertEquals("$relay", if (relay) 4 else 0, fixture.fileSockets.get())
         } finally { fixture.client.closeNative() }
         }
+    }
+
+    /**
+     * JOINBFIX-121: a message's three files go up together on a plugin that says so (`attach_parallel`), so the slowest one decides the
+     * send instead of the sum, and their references and receipts stay in the order they were picked.
+     */
+    @Test fun aMessageWithThreeFilesSendsThemTogetherAndKeepsThePickOrder() = runBlocking {
+        val fixture = Fixture(canonical = true).apply { relayPieces = true; attachParallel = 3; answerDelaysMs["file.attach"] = 400 }
+        try {
+            val key = fixture.client.scope.session("stored-a").key
+            val names = listOf("First.pdf", "Second.docx", "Third.txt")
+            val files = names.mapIndexed { at, name ->
+                json("id" to "doc-$at", "name" to name, "mime" to "application/octet-stream", "staged_base64" to "c3ludGhldGlj", "scope_key" to key)
+            }
+            val began = System.nanoTime()
+            val result = fixture.client.post("/api/chat/start", json("session_id" to "stored-a", "message" to "Read these", "client_request_id" to "local-parallel",
+                "attachments" to JSONArray(files)))
+            val tookMs = (System.nanoTime() - began) / 1_000_000
+            assertEquals("admission-a", result.string("admission_id"))
+            assertEquals("the three files were open together", 3, fixture.maxOpenFileSockets)
+            assertTrue("three 400 ms files took $tookMs ms: they waited for each other", tookMs < 900)
+            val sent = fixture.calls.single { it.string("method") == "prompt.submit" }.getJSONObject("params")
+            assertEquals("Read these\n@file:attachments/First.pdf\n@file:attachments/Second.docx\n@file:attachments/Third.txt", sent.string("text"))
+            val receipts = result.getJSONArray("attachment_receipts")
+            assertEquals(names, (0 until receipts.length()).map { receipts.getJSONObject(it).string("name") })
+        } finally { fixture.client.closeNative() }
     }
 
     @Test fun aPromptTooLargeForTheRelayIsRefusedBeforeItsWireWrite() = runBlocking {

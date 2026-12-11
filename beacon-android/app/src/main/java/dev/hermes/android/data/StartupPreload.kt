@@ -101,20 +101,67 @@ fun readWarmConditions(context: Context): WarmConditions = try {
     )
 } catch (_: Exception) { WarmConditions() }
 
-const val WARM_CHATS = 6
-const val WARM_CHAT_PARALLELISM = 2
+const val WARM_CHATS = 10
+const val WARM_CHAT_PARALLELISM = 4
 /** Its own budget: the Beacon chat and the other recent chats no longer share one. */
 const val WARM_BEACON_BUDGET = 8_000L
 /** What the list of chats may take before the recent ones are read, and then what those reads may take together. */
 const val WARM_INDEX_WAIT = 20_000L
 const val WARM_CHAT_BUDGET = 30_000L
 
-/** How many recent chats to warm: six, three on a metered network or with Data Saver, two with both, one under battery saver. */
+/** How many recent chats to warm: ten, three on a metered network or with Data Saver, two with both, one under battery saver. */
 fun warmChatLimit(conditions: WarmConditions): Int = when {
     conditions.powerSave -> 1
     conditions.metered && conditions.dataSaver -> 2
     conditions.metered || conditions.dataSaver -> 3
     else -> WARM_CHATS
+}
+
+/** A bearer closer than this to its expiry is refreshed beside a request, not inside the next 401 that meets it. */
+const val BEARER_REFRESH_LEAD_SECONDS = 90L
+
+/**
+ * Whether a bearer is inside [leadSeconds] of its expiry ([expiresAt] is unix seconds, as the token record's own issued-at is). A token
+ * with no expiry named, and one already past it, are not refreshed here: the 401 path owns those, and it can retire a dead sign-in
+ * instead of asking again on every request.
+ */
+fun bearerRefreshDue(expiresAt: Long, nowMs: Long, leadSeconds: Long = BEARER_REFRESH_LEAD_SECONDS): Boolean {
+    if (expiresAt <= 0 || nowMs <= 0) return false
+    val remaining = expiresAt - nowMs / 1000
+    return remaining > 0 && remaining <= leadSeconds
+}
+
+/** A warm belongs to the plain list, in the foreground, online and off a call: a tap and a live call both come first. */
+fun warmAllowed(foreground: Boolean, connected: Boolean, callActive: Boolean): Boolean = foreground && connected && !callActive
+
+/**
+ * The chats to read next, less the ones whose warm already failed at this same activity: a read that failed (an error, or a chat over the
+ * read's size cap) waits for that chat's activity to change instead of being asked again on every tick. A row with no activity stamp has
+ * nothing to compare, so it keeps its one try per tick.
+ */
+fun warmUnfailed(targets: List<WarmRow>, missed: Map<String, Long>): List<WarmRow> =
+    targets.filter { it.activityMs == 0L || missed[it.id] != it.activityMs }
+
+/**
+ * The list a return paints before its read: every shown row stays, a saved row the phone no longer shows is added in the saved order, and
+ * a row both hold takes the newer [stamp]. A saved index of another profile is ignored row by row.
+ */
+fun returnedSessionRows(shown: List<org.json.JSONObject>, saved: List<org.json.JSONObject>, profile: String,
+    stamp: (org.json.JSONObject) -> Long): List<org.json.JSONObject> {
+    if (saved.isEmpty()) return shown
+    fun id(row: org.json.JSONObject) = row.optString("session_id", row.optString("id"))
+    val kept = shown.associateByTo(LinkedHashMap()) { id(it) }
+    val added = LinkedHashMap<String, org.json.JSONObject>()
+    for (row in saved) {
+        val key = id(row)
+        if (key.isBlank() || row.optString("profile", profile).let { it.isNotBlank() && it != profile }) continue
+        val existing = kept[key]
+        when {
+            existing == null -> added[key] = row
+            stamp(row) > stamp(existing) -> kept[key] = row
+        }
+    }
+    return added.values + kept.values
 }
 
 /** Battery saver warms the few small reads the screens open on, and nothing else. */

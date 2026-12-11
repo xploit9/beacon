@@ -621,7 +621,7 @@ def _waiting(owner, profile, draft_id):
     with _db() as conn:
         if draft_id is not None:
             return _load(conn, owner, profile, draft_id)
-        rows = [_decode(row) for row in conn.execute('SELECT * FROM email_drafts WHERE owner=? AND profile=? AND waiting=1 ORDER BY updated', (owner, profile))]
+        rows = [_decode(row) for row in conn.execute('SELECT * FROM email_drafts WHERE owner=? AND profile=? AND waiting=1 ORDER BY updated,rowid', (owner, profile))]
     if not rows: raise ValueError('No email is waiting to be sent: the owner has not pressed Send on a draft.')
     if len(rows) > 1:
         raise ValueError('More than one email is waiting: ' + ', '.join('%s (%s)' % (row['id'], row['versions'][row['cursor']]['subject'][:40]) for row in rows))

@@ -1,5 +1,7 @@
 package dev.hermes.android.ui
 
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.ui.unit.dp
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
@@ -35,14 +37,19 @@ import dev.hermes.android.newChatAction
         opening && vm.hasFirstChatDraft(draft) -> uiText("Your draft is kept.")
         else -> ""
     }
-    EmptyState(title, description, icon = null,
-        action = if (turningOn) "" else uiText(newChatAction(error, opening)),
-        onAction = {
-            when {
-                error == PROFILE_PLUGIN_OFF_ERROR -> vm.turnOnBeaconForProfile(auto = false)
-                error in BeaconOffLines -> vm.turnOnBeaconForProfile(auto = true)
-                else -> vm.retryInitialChat()
-            }
-        },
-        centered = true)
+    val card: @Composable () -> Unit = {
+        EmptyState(title, description, icon = null,
+            action = if (turningOn) "" else uiText(newChatAction(error, opening)),
+            onAction = {
+                when {
+                    error == PROFILE_PLUGIN_OFF_ERROR -> vm.turnOnBeaconForProfile(auto = false)
+                    error in BeaconOffLines -> vm.turnOnBeaconForProfile(auto = true)
+                    else -> vm.retryInitialChat()
+                }
+            },
+            centered = true)
+    }
+    // The spec lets one welcoming card be glass; every ordinary content card stays solid.
+    if (LocalGlassEnabled.current) GlassPanel(material = GlassMaterial.Thin, shape = RoundedCornerShape(20.dp)) { card() }
+    else card()
 }

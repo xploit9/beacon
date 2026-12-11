@@ -365,6 +365,17 @@ class QueueDesignUiTest {
     /** One look at the tree for any of [tags] (each fetch costs real time inside a timed loop). */
     private fun anyShown(vararg tags: String) =
         compose.onAllNodes(tags.map { hasTestTag(it) }.reduce { a, b -> a or b }, useUnmergedTree = true).fetchSemanticsNodes().isNotEmpty()
+    /**
+     * [anyShown] as the last stepped frame left the screen, read on the UI thread without first waiting for Compose to go idle. fetchSemanticsNodes
+     * waits for idle before it reads (ui-test 1.9.4 AndroidTestOwner.getRoots), and with the clock stepped by hand that wait held the next frame back
+     * (pre-reds-send diag2: 150-180 ms after the tap), so a tap was measured slower than the screen draws it.
+     */
+    private fun drawnNow(vararg tags: String): Boolean = compose.runOnUiThread {
+        fun android.view.View.roots(): List<androidx.compose.ui.node.RootForTest> = (this as? androidx.compose.ui.node.RootForTest)?.let(::listOf)
+            ?: (this as? android.view.ViewGroup)?.let { group -> (0 until group.childCount).flatMap { group.getChildAt(it).roots() } }.orEmpty()
+        fun androidx.compose.ui.semantics.SemanticsNode.has(): Boolean = config.getOrNull(SemanticsProperties.TestTag) in tags || children.any { it.has() }
+        compose.activity.window.decorView.roots().any { it.semanticsOwner.unmergedRootSemanticsNode.has() }
+    }
     /** A node's place, unclipped: boundsInRoot clips, so a ghost placed off screen would read as an empty rect. */
     private fun rect(tag: String): Rect = compose.onNodeWithTag(tag, useUnmergedTree = true).fetchSemanticsNode().let { node ->
         Rect(node.positionInRoot, androidx.compose.ui.geometry.Size(node.size.width.toFloat(), node.size.height.toFloat()))
@@ -493,9 +504,11 @@ class QueueDesignUiTest {
             compose.waitUntil(15_000) { vm.chat.value.streamId == "runtime-chat-a" && fixture.liveCollectorSubscriptions.get() > 0 }
             fixture.emitNativeEvent("message.delta", json("text" to "Existing live output"))
             compose.waitUntil(15_000) { vm.chat.value.liveText == "Existing live output" }
-            fun shown(tag: String) = anyShown(tag)
             // performClick waits for Compose to go idle, and the tray's entry and the sending hold keep it busy for a second; so the clock is
-            // paused for the tap and frames are stepped at the screen's own pace (16 ms of real time each) until the change is on screen.
+            // paused for the tap and frames are stepped at the screen's own pace (16 ms of real time each) until the change is on screen
+            // ([drawnNow]: checked between frames without an idle wait of its own).
+            // The tap's own instant: the view model's time below is read from it, not from before the wait for the button.
+            var tapAt = 0L
             fun timed(target: String, visible: () -> Boolean): Long {
                 // The button is on screen (clock running) before the clock stops for the tap.
                 compose.waitUntil(15_000) { compose.onAllNodesWithTag(target).fetchSemanticsNodes().isNotEmpty() }
@@ -507,6 +520,7 @@ class QueueDesignUiTest {
                 compose.mainClock.autoAdvance = false
                 try {
                     val start = System.nanoTime()
+                    tapAt = start
                     node.performClick()
                     var frames = 0
                     while (!visible() && frames++ < 300) { compose.mainClock.advanceTimeByFrame(); Thread.sleep(16) }
@@ -515,20 +529,20 @@ class QueueDesignUiTest {
             }
             // How long the view model itself takes to change the message (its saving before any post, steer-129's part), seen from the same tap.
             var stateAt = 0L
-            fun watchState(start: Long, changed: () -> Boolean) = kotlinx.coroutines.CoroutineScope(kotlinx.coroutines.Dispatchers.Default).launch {
+            fun watchState(changed: () -> Boolean) = kotlinx.coroutines.CoroutineScope(kotlinx.coroutines.Dispatchers.Default).launch {
                 while (!changed()) kotlinx.coroutines.delay(2)
-                stateAt = (System.nanoTime() - start) / 1_000_000
+                stateAt = (System.nanoTime() - tapAt) / 1_000_000
             }
             compose.onNodeWithTag("message-input").performTextInput("Please focus on cost")
-            val queueWatch = watchState(System.nanoTime()) { vm.chat.value.queued.any { it.text == "Please focus on cost" } }
+            val queueWatch = watchState { vm.chat.value.queued.any { it.text == "Please focus on cost" } }
             val queueMs = timed("message-send") {
-                vm.chat.value.queued.firstOrNull { it.text == "Please focus on cost" }?.let { shown("queue-row:${it.id}") } == true }
+                vm.chat.value.queued.firstOrNull { it.text == "Please focus on cost" }?.let { drawnNow("queue-row:${it.id}") } == true }
             runBlocking { queueWatch.join() }
             val queueStateMs = stateAt
             val queued = vm.chat.value.queued.single { it.text == "Please focus on cost" }.id
             fixture.holdSteerAcknowledgement = true
-            val steerWatch = watchState(System.nanoTime()) { vm.chat.value.queued.any { it.id == queued && it.state != "queued" } }
-            val steerMs = timed("queue-steer:$queued") { anyShown("queue-sending:$queued", "queue-departing:$queued", "hand-off-ghost:$queued", "queued-bubble:$queued") }
+            val steerWatch = watchState { vm.chat.value.queued.any { it.id == queued && it.state != "queued" } }
+            val steerMs = timed("queue-steer:$queued") { drawnNow("queue-sending:$queued", "queue-departing:$queued", "hand-off-ghost:$queued", "queued-bubble:$queued") }
             runBlocking { steerWatch.join() }
             val steerStateMs = stateAt
             fixture.releasePromptAcknowledgement()
@@ -537,9 +551,9 @@ class QueueDesignUiTest {
             compose.waitUntil(15_000) { vm.preferences.value.busySendAction == "steer" }
             compose.onNodeWithTag("message-input").performTextInput("Be concise")
             compose.waitForIdle()
-            val typedWatch = watchState(System.nanoTime()) { vm.chat.value.queued.any { it.text == "Be concise" } }
+            val typedWatch = watchState { vm.chat.value.queued.any { it.text == "Be concise" } }
             val typedMs = timed("message-send") {
-                vm.chat.value.queued.firstOrNull { it.text == "Be concise" }?.let { anyShown("hand-off-ghost:${it.id}", "queued-bubble:${it.id}") } == true }
+                vm.chat.value.queued.firstOrNull { it.text == "Be concise" }?.let { drawnNow("hand-off-ghost:${it.id}", "queued-bubble:${it.id}") } == true }
             runBlocking { typedWatch.join() }
             val typedStateMs = stateAt
             android.util.Log.i("QD", "QD_LATENCY queue_tap_to_row_ms=$queueMs (view model $queueStateMs) steer_tap_to_visible_ms=$steerMs (view model $steerStateMs) " +

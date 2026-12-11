@@ -407,7 +407,8 @@ class ProactiveUiTest {
     }
 
     @Test fun chatEmailPromptOpensSettingsWithoutStartingASetupSheet() = withFixture { vm, fixture ->
-        compose.runOnIdle { vm.tab("Beacon") }
+        // The assistant entry opens Beacon on the Settings profile (coder); tapping the tab keeps the selected one (6 Dec).
+        compose.runOnIdle { vm.openAssistant() }
         await { vm.ui.value.tab == "Beacon" && vm.ui.value.profile == "coder" && vm.chat.value.projectionReady }
         await { vm.data.value[proactiveKey(fixture)]?.has("enabled") == true }
         await { compose.onAllNodesWithText("Let Beacon tell you what needs you").fetchSemanticsNodes().isNotEmpty() }
@@ -597,7 +598,8 @@ class ProactiveUiTest {
 
     // Was: a delivered alert filled the pinned card. Now the open Beacon chat reads its alerts from the plugin.
     @Test fun emailAlertDeliveredWhileBeaconChatIsOpenMakesTheChatReadItsAlerts() = withFixture { vm, fixture ->
-        compose.runOnIdle { vm.tab("Beacon") }
+        // The assistant entry opens Beacon on the Settings profile (coder); tapping the tab keeps the selected one (6 Dec).
+        compose.runOnIdle { vm.openAssistant() }
         await { vm.ui.value.tab == "Beacon" && vm.chat.value.projectionReady && vm.isBeaconConversation() }
         val scope = requireNotNull(vm.authenticatedScope()).session(vm.chat.value.sessionId)
         await { app.push.emailAlerts.subscriptionCount.value > 0 }
@@ -759,7 +761,8 @@ class ProactiveUiTest {
         // The email card offers the plugin install instead of its controls.
         await { compose.onAllNodesWithTag("missing-plugin-install").fetchSemanticsNodes().isNotEmpty() }
         compose.onAllNodesWithTag("assistant-proactive-toggle").assertCountEquals(0)
-        compose.runOnIdle { vm.tab("Beacon") }
+        // The assistant entry opens Beacon on the Settings profile (coder); tapping the tab keeps the selected one (6 Dec).
+        compose.runOnIdle { vm.openAssistant() }
         await { vm.ui.value.tab == "Beacon" && vm.ui.value.profile == "coder" && vm.chat.value.projectionReady }
         // 8a344aec: the strip summarizes the open chat's background agents and processes, read from Hermes itself after its poll (BackgroundActivityUiTest holds the
         // strip's own cases); a running schedule is no longer part of it, so with the plugin absent and nothing running for this chat there is no strip.
@@ -804,6 +807,8 @@ class ProactiveUiTest {
                 }
             }
         }
+        // The client holds the sign-in it was saved with, as NativeExperienceUiTest's does (3aa7f5ef): a profile switch requires that admission.
+        fixture.client.markAuthPersisted(checkNotNull(app.auth.read(fixture.scope.origin).signInAdmission))
         lateinit var vm: BeaconViewModel
         val profileSwitchClientFactory: (AuthContext) -> BeaconClient = { auth -> fixture.freshClientFor(auth, app.auth) }
         try {
@@ -873,8 +878,12 @@ class ProactiveUiTest {
         val fixture = diagnosticFixture ?: return "no fixture"
         val data = vm.data.value[proactiveKey(fixture)]
         val calls = fixture.requests.toList().takeLast(10).joinToString { "${it.string("method")} ${it.string("path")}".trim() }
+        val ui = vm.ui.value
+        val chat = vm.chat.value
         return "watch data: rules=${data?.optJSONArray("rules")?.length()} learned=${data?.optJSONArray("learned")?.length()} proposal=${data?.optJSONArray("learned_proposal")?.length()} loading=${data?.optBoolean("_loading")}; " +
-            "rule bodies posted=${fixture.proactiveLearnedRuleBodies.size}; notice='${vm.ui.value.notice}' error='${vm.ui.value.error}'; last calls: $calls"
+            "rule bodies posted=${fixture.proactiveLearnedRuleBodies.size}; notice='${ui.notice}' error='${ui.error}'; " +
+            "tab=${ui.tab} profile=${ui.profile} beaconOpening=${ui.beaconOpening} beaconError='${ui.beaconError}' chat=${chat.sessionId} ready=${chat.projectionReady} status='${chat.status}' " +
+            "beacon=${runCatching { vm.isBeaconConversation() }.getOrNull()}; last calls: $calls"
     }
 
     /** The Watch model row after a pick, as the fixture's model list names it ("<provider name> · <model name>"). */

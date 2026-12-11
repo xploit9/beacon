@@ -54,6 +54,7 @@ class SettingsProfileIsolationUiTest {
         lateinit var vm: BeaconViewModel
         runBlocking {
             app.auth.persist(fixture.client.auth)
+            fixture.client.markAuthPersisted(checkNotNull(app.auth.read(fixture.scope.origin).signInAdmission))
             fixture.notificationProfiles.forEach { profile -> app.cache.delete(fixture.scope.copy(profile = profile), "phone-editors") }
         }
         try {

@@ -1,12 +1,17 @@
 package dev.hermes.android.voice
 
 import dev.hermes.android.data.AuthContext
+import dev.hermes.android.data.ApiFailure
 import dev.hermes.android.core.json
 import dev.hermes.android.data.BeaconClient
 import dev.hermes.android.data.VoiceSessionCredentials
 import dev.hermes.android.data.defaultVoiceModel
 import dev.hermes.android.data.defaultVoiceName
 import kotlinx.coroutines.*
+import kotlinx.coroutines.test.advanceTimeBy
+import kotlinx.coroutines.test.currentTime
+import kotlinx.coroutines.test.runCurrent
+import kotlinx.coroutines.test.runTest
 import okhttp3.Protocol
 import okhttp3.Response
 import okhttp3.MediaType.Companion.toMediaType
@@ -28,6 +33,142 @@ import org.junit.Test
 import java.util.concurrent.atomic.AtomicInteger
 
 class DirectVoiceStartupTest {
+    /** Owner, 5 Dec 2026 (option B): a busy Hermes (503) is not a refusal; the start holds and re-reads after the grant. */
+    @Test(timeout=15000) fun aTransientServerRefusalOfTheFirstContextReadAlsoWaitsForTheGrant() = runBlocking {
+        val reads = AtomicInteger()
+        val admission = CompletableDeferred<JSONObject>()
+        val events = java.util.concurrent.CopyOnWriteArrayList<JSONObject>()
+        val fail = CompletableDeferred<String>()
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+        val client = client("stored", contextRead = { if (reads.incrementAndGet() == 1) throw ApiFailure(503, "Hermes is reconnecting", plugin = true) })
+        val voice = DirectVoice(client, "call", "stored", scope, {}, { events += it }, { fail.complete(it) },
+            credentials = credentials(), providerSocketFactory = providerFactory(true), admission = admission)
+        try {
+            voice.start()
+            assertTrue("The first context read must fail", withTimeoutOrNull(3000) { while (reads.get() == 0) delay(5); true } == true)
+            delay(300)
+            assertFalse("A 503 must not end the call", fail.isCompleted)
+            admission.complete(json("call_id" to "call-synthetic", "conversation_id" to "stored"))
+            assertTrue("The call must connect after the re-read", withTimeoutOrNull(6000) { while (events.none { it.optString("state") == "listening" }) delay(5); true } == true)
+            assertEquals("The context is read again once the grant landed", 2, reads.get())
+        } finally { voice.close(); scope.cancel(); client.closeNative() }
+    }
+
+    /** A real refusal still ends the start at once, without waiting for the grant. */
+    @Test(timeout=10000) fun aRefusedFirstContextReadStillEndsTheStart() = runBlocking {
+        val reads = AtomicInteger()
+        val admission = CompletableDeferred<JSONObject>()
+        val fail = CompletableDeferred<String>()
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+        val client = client("stored", contextRead = { reads.incrementAndGet(); throw ApiFailure(403, "Refused", plugin = true) })
+        val voice = DirectVoice(client, "call", "stored", scope, {}, {}, { fail.complete(it) },
+            credentials = credentials(), providerSocketFactory = providerFactory(true), admission = admission)
+        try {
+            voice.start()
+            assertEquals("A refusal is the call's reason, before the grant", CALL_SIGN_IN_EXPIRED, withTimeout(6000) { fail.await() })
+            assertEquals("A refused context is never re-read", 1, reads.get())
+        } finally { voice.close(); scope.cancel(); client.closeNative() }
+    }
+
+    /** Owner, 5 Dec 2026 (option B): an existing chat with no cached context holds its start after a transient first read, then reads again once the grant lands. */
+    @Test(timeout=15000) fun transientFirstContextReadWaitsForTheGrantThenReadsAgain() = runBlocking {
+        val reads = AtomicInteger()
+        val admission = CompletableDeferred<JSONObject>()
+        val events = java.util.concurrent.CopyOnWriteArrayList<JSONObject>()
+        val fail = CompletableDeferred<String>()
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+        val client = client("stored", contextRead = { if (reads.incrementAndGet() == 1) throw java.io.IOException("Network handover") })
+        val voice = DirectVoice(client, "call", "stored", scope, {}, { events += it }, { fail.complete(it) },
+            credentials = credentials(), providerSocketFactory = providerFactory(true), admission = admission)
+        try {
+            voice.start()
+            assertTrue("The first context read must fail", withTimeoutOrNull(3000) { while (reads.get() == 0) delay(5); true } == true)
+            delay(300)
+            assertEquals("A transient first read must not be retried before the grant settles", 1, reads.get())
+            assertFalse("A transient first read must not end the call", fail.isCompleted)
+            assertTrue("The start must hold for the grant, not connect without it", events.none { it.optString("state") == "listening" })
+            admission.complete(json("call_id" to "call-synthetic", "conversation_id" to "stored"))
+            assertTrue("The call must connect after the re-read", withTimeoutOrNull(6000) { while (events.none { it.optString("state") == "listening" }) delay(5); true } == true)
+            assertEquals("The context is read again once the grant landed", 2, reads.get())
+            assertTrue("The re-read is the verified context", events.any { it.optString("stage") == "context_ok" })
+            assertFalse(fail.isCompleted)
+        } finally { voice.close(); scope.cancel(); client.closeNative() }
+    }
+
+    /** Owner, 5 Dec 2026 (option B): a context that stays down still ends the call, but only after the grant settles. */
+    @Test(timeout=15000) fun aContextThatStaysDownEndsTheCallOnlyAfterTheGrantSettles() = runBlocking {
+        val reads = AtomicInteger()
+        val admission = CompletableDeferred<JSONObject>()
+        val events = java.util.concurrent.CopyOnWriteArrayList<JSONObject>()
+        val fail = CompletableDeferred<String>()
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+        val client = client("stored", contextRead = { reads.incrementAndGet(); throw java.io.IOException("Network handover") })
+        val voice = DirectVoice(client, "call", "stored", scope, {}, { events += it }, { fail.complete(it) },
+            credentials = credentials(), providerSocketFactory = providerFactory(true), admission = admission)
+        try {
+            voice.start()
+            assertTrue("The first context read must fail", withTimeoutOrNull(3000) { while (reads.get() == 0) delay(5); true } == true)
+            delay(300)
+            assertFalse("A down context must not end the call before the grant is heard", fail.isCompleted)
+            admission.complete(json("call_id" to "call-synthetic", "conversation_id" to "stored"))
+            assertEquals("A down context still ends the call", CALL_HERMES_NO_ANSWER, withTimeout(6000) { fail.await() })
+            assertEquals(2, reads.get())
+            assertTrue("It ends naming the context stage", events.any { it.optString("stage") == "voice_error" && it.optString("failed_stage") == "context_ok" })
+        } finally { voice.close(); scope.cancel(); client.closeNative() }
+    }
+
+    @OptIn(ExperimentalCoroutinesApi::class)
+    @Test fun pendingGrantAndContextCanFinishAfterTwentySeconds() = runTest {
+        val admission = CompletableDeferred<JSONObject>()
+        val context = CompletableDeferred<JSONObject?>()
+        val events = mutableListOf<JSONObject>()
+        val failures = mutableListOf<String>()
+        val client = client("stored")
+        val voice = DirectVoice(client, "", "stored", backgroundScope, {}, { events += it }, { failures += it },
+            credentials = credentials(), providerSocketFactory = providerFactory(true), clock = { currentTime },
+            earlyContext = context, admission = admission)
+        try {
+            voice.start()
+            advanceTimeBy(24_000)
+            runCurrent()
+            assertTrue("The last grant attempt can still be in flight", failures.isEmpty())
+            context.complete(json("profile" to "default", "selected_session_id" to "stored"))
+            runCurrent()
+            assertTrue(events.any { it.optString("stage") == "provider_setup_ok" })
+            assertFalse(events.any { it.optString("state") == "listening" })
+            admission.complete(json("call_id" to "call-synthetic", "conversation_id" to "stored"))
+            runCurrent()
+            assertTrue(events.any { it.optString("state") == "listening" })
+            assertTrue(failures.isEmpty())
+        } finally {
+            voice.close()
+            client.closeNative()
+        }
+    }
+
+    @OptIn(ExperimentalCoroutinesApi::class)
+    @Test fun aLateGrantEntryKeepsTheFullConnectWindow() = runTest {
+        val admission = CompletableDeferred<JSONObject>()
+        val failures = mutableListOf<String>()
+        val client = client("stored")
+        // The tap was 22 s ago (a slow teardown); the grant attempt starts now, so the deadline starts now too.
+        val voice = DirectVoice(client, "", "stored", backgroundScope, {}, {}, { failures += it },
+            credentials = credentials(), providerSocketFactory = providerFactory(true), clock = { currentTime + 22_000 },
+            tappedAt = 1, admission = admission, admissionAt = 22_000)
+        try {
+            voice.start()
+            advanceTimeBy(24_000)
+            runCurrent()
+            assertTrue("A late start keeps its whole window", failures.isEmpty())
+            admission.complete(json("call_id" to "call-synthetic", "conversation_id" to "stored"))
+            runCurrent()
+            assertTrue(failures.isEmpty())
+        } finally {
+            voice.close()
+            client.closeNative()
+        }
+    }
+
     @Test(timeout=14000) fun earlyContextIsUsedOnlyAfterItsScopeMatchesAndFallsBackWhenStaleOrCancelled() = runBlocking {
         suspend fun exercise(early: Deferred<JSONObject?>?, expectedReads: Int) {
             val reads=java.util.concurrent.atomic.AtomicInteger()
@@ -464,7 +605,7 @@ class DirectVoiceStartupTest {
         } finally { voice.close();scope.cancel();client.closeNative() }
     }
 
-    @Test(timeout=30000) fun phoneKeyReconnectsShareOneInitialConnectionDeadlineWithoutTokenFetches() = runBlocking {
+    @Test(timeout=60000) fun phoneKeyReconnectsShareOneInitialConnectionDeadlineWithoutTokenFetches() = runBlocking {
         val connections=AtomicInteger()
         val failed=CompletableDeferred<String>()
         val scope=CoroutineScope(SupervisorJob()+Dispatchers.Default)
@@ -473,10 +614,10 @@ class DirectVoiceStartupTest {
         val start=System.nanoTime()
         try {
             voice.start()
-            val message=withTimeout(25000) { failed.await() }
+            val message=withTimeout(40000) { failed.await() }
             val elapsed=(System.nanoTime()-start)/1_000_000
             assertEquals("A provider that never answers setup is named as the failed stage",CALL_VOICE_NO_ANSWER,message)
-            assertTrue("Elapsed $elapsed ms",elapsed in 19000..24000)
+            assertTrue("Elapsed $elapsed ms",elapsed in 31000..37000)
             assertTrue(connections.get() in 1..3)
         } finally { voice.close();scope.cancel();client.closeNative() }
     }
@@ -543,6 +684,67 @@ class DirectVoiceStartupTest {
             assertTrue(runCatching { refresh() }.isFailure);assertEquals(false,ready.get(voice))
             assertEquals("Fresh revision 2",(context.get(voice) as JSONObject).getString("system_instruction"));assertEquals(3,reads.get())
         } finally { voice.close();scope.cancel();client.closeNative() }
+    }
+
+    @Test fun expiredCallbackConsentHasOnlyOneOutcomeWithItsOriginalNoticeHeld() = runTest {
+        callbackWithNoticeHeld(approved = false)
+    }
+
+    @Test fun approvedCallbackStartsItsRequestWithTheOriginalNoticeInvalidated() = runTest {
+        callbackWithNoticeHeld(approved = true)
+    }
+
+    @OptIn(kotlinx.coroutines.ExperimentalCoroutinesApi::class)
+    private suspend fun kotlinx.coroutines.test.TestScope.callbackWithNoticeHeld(approved: Boolean) {
+        val originalNotice = CALL_NOTICE_MS
+        val replies = mutableListOf<JSONObject>()
+        var held: (() -> Unit)? = null
+        var requestStarted = false
+        var noticeClock = 0L
+        val link = CallLinkState(clock = { noticeClock }, send = { results, _ -> replies += results.map { it.result } },
+            later = { ms, action ->
+                if (ms == originalNotice) {
+                    if (held == null) held = action
+                    // The overdue timer gets the first opportunity as the new notice is armed.
+                    else held?.invoke()
+                }
+            })
+        val client = BeaconClient(AuthContext("https://callback-held.example", emptyList(), "owner", "default",
+            backend = "hermes-dashboard"), null) { builder ->
+            builder.addInterceptor { chain ->
+                assertEquals("/api/plugins/beacon/mobile/calls/call/callback", chain.request().url.encodedPath)
+                requestStarted = true
+                Response.Builder().request(chain.request()).protocol(Protocol.HTTP_1_1).code(200).message("Fixture")
+                    .body(json("status" to "subscribed").toString().toResponseBody("application/json".toMediaType())).build()
+            }
+        }
+        val voice = DirectVoice(client, "call", "stored", backgroundScope, {}, {}, {}, credentials = credentials())
+        fun field(name: String) = DirectVoice::class.java.getDeclaredField(name).apply { isAccessible = true }.get(voice)
+        DirectVoice::class.java.getDeclaredField("link").apply { isAccessible = true }.set(voice, link)
+        (field("callBackAskedAt") as java.util.concurrent.atomic.AtomicLong).set(0)
+        val words = field("ownerWords") as java.util.concurrent.atomic.AtomicLong
+        val tool = DirectVoice::class.java.getDeclaredMethod("tool", JSONObject::class.java, java.lang.Long.TYPE,
+            Continuation::class.java).apply { isAccessible = true }
+        try {
+            val callback = launch {
+                suspendCoroutineUninterceptedOrReturn<Unit> { continuation ->
+                    tool.invoke(voice, json("id" to "callback", "name" to "hermes_callback", "args" to json("scope" to "latest")),
+                        0L, continuation)
+                }
+            }
+            runCurrent()
+            assertNotNull("The original notice has been scheduled", held)
+            assertTrue("The callback is waiting for the owner's answer", callback.isActive)
+            assertTrue(replies.isEmpty())
+            noticeClock = originalNotice
+            if (approved) words.incrementAndGet()
+            advanceTimeBy(OWNER_WORDS_GRACE_MS + 1)
+            callback.join()
+            held?.invoke()
+            assertEquals(approved, requestStarted)
+            assertEquals(listOf(if (approved) "subscribed" else "failed"), replies.map { it.getString("status") })
+            if (!approved) assertEquals("owner_has_not_answered", replies.single().getString("detail"))
+        } finally { voice.close(); client.closeNative() }
     }
 
     @Test fun callbackControlUsesTheBoundCallAndNeverReplaysAPost()=runBlocking {

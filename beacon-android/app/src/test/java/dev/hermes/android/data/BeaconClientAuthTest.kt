@@ -532,10 +532,47 @@ class BeaconClientAuthTest {
             val q = mapOf("profile" to "default")
             assertEquals(1, client.nativeGet("/api/status", q).getInt("n"))
             Thread.sleep(5_000)   // as long as Hermes keeps an idle connection
+            // The pool's cleaner is a background thread: wait for it to drop the idle connection instead of assuming the pause was enough.
+            val dropBy = System.nanoTime() + 15_000_000_000L
+            while (client.http.connectionPool.idleConnectionCount() > 0 && System.nanoTime() < dropBy) Thread.sleep(50)
+            assertEquals("The connection Hermes has closed is no longer pooled", 0, client.http.connectionPool.idleConnectionCount())
             assertEquals(2, client.nativeGet("/api/hermes/update/check", q + ("force" to "false")).getInt("n"))
             assertEquals(0, server.takeRequest().sequenceNumber)
             assertEquals("The read after the pause must not go on the connection Hermes has closed by then", 0, server.takeRequest().sequenceNumber)
         } finally { client.closeNative(); server.shutdown() }
+    }
+
+    // r7a SHOULD 3 (Beacon 1.2.10): the 8 s cap wrapped a blocking refresh it cannot cancel, so a refresh that had already saved a new token was
+    // still reported as a slow sign-in and the request failed. The saved token is the request's answer now; only a wait that refreshed nothing is slow.
+    @Test fun aRefreshThatSavedANewTokenPastTheCapRetriesWithItInsteadOfFailingSlow() = runBlocking {
+        val origin = "https://native.example"
+        val old = NativeBearerRecord("old-access", "old-refresh", 4_000_000_000, origin, "alice", "default", "basic")
+        val saved = NativeBearerRecord("new-access", "new-refresh", 4_000_000_000, origin, "alice", "default", "basic")
+        // The reach probe that starts during the long refresh retries on its own thread at the same instant as this read: a plain list lost one of the two.
+        val requests = java.util.concurrent.CopyOnWriteArrayList<Request>()
+        val client = BeaconClient(AuthContext(origin, emptyList(), "alice", "default", backend = "hermes-dashboard", bearer = old), null) { builder ->
+            builder.addInterceptor { chain ->
+                val request = chain.request(); requests += request
+                val refresh = request.url.encodedPath == "/auth/native/refresh"
+                // The refresh is already past the cap when it answers: it saves its token first and the wait gives up after it returns.
+                if (refresh) Thread.sleep(REFRESH_WAIT_MS + 1_500)
+                val code = if (refresh || request.header("Authorization") == "Bearer ${saved.accessToken}") 200 else 401
+                val body = if (refresh) """{"access_token":"new-access","refresh_token":"new-refresh","expires_at":4000000000,"user_id":"alice","provider":"basic","token_type":"Bearer"}"""
+                    else if (code == 200) """{"ok":true}""" else """{"detail":"Unauthorized"}"""
+                Response.Builder().request(request).protocol(Protocol.HTTP_1_1).code(code).message("X")
+                    .body(body.toResponseBody("application/json".toMediaType())).build()
+            }
+        }
+        try {
+            val answer = client.nativeRequest("/api/sessions/fixture-chat")
+            val reads = requests.filter { it.url.encodedPath == "/api/sessions/fixture-chat" }
+            assertEquals("the question goes out again instead of failing", 2, reads.size)
+            assertEquals("the first read carried the token the request started with", "Bearer ${old.accessToken}", reads.first().header("Authorization"))
+            assertEquals("the retry goes out with the token that was saved", "Bearer ${saved.accessToken}", reads.last().header("Authorization"))
+            assertTrue("the refresh sits between the two reads",
+                requests.indexOfFirst { it.url.encodedPath == "/auth/native/refresh" } in 1 until requests.indexOfLast { it.url.encodedPath == "/api/sessions/fixture-chat" })
+            assertTrue("the request is answered instead of reported slow", answer.getBoolean("ok"))
+        } finally { client.closeNative() }
     }
 
     @Test fun nativeUnauthorizedRemains401() = runBlocking {

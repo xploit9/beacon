@@ -4,7 +4,6 @@ from datetime import datetime, timedelta, timezone
 import hashlib
 import json
 import math
-import os
 from pathlib import Path
 import re
 import sys
@@ -20,6 +19,13 @@ observers=sys.modules.get(_OBSERVER_KEY)
 if observers is None:
     spec=importlib.util.spec_from_file_location(_OBSERVER_KEY,Path(__file__).with_name('observers.py'))
     observers=importlib.util.module_from_spec(spec);sys.modules[_OBSERVER_KEY]=observers;spec.loader.exec_module(observers)
+
+def _atomic():
+    key='beacon_atomic_write'
+    if key not in sys.modules:
+        spec=importlib.util.spec_from_file_location(key,Path(__file__).with_name('atomic_write.py'))
+        module=importlib.util.module_from_spec(spec);sys.modules[key]=module;spec.loader.exec_module(module)
+    return sys.modules[key]
 
 # Every scheduled-callback marker key starts with this; a key range reads just those meta rows (LIKE scans them all).
 _MARKER_RANGE=('scheduled-callback:','scheduled-callback;')
@@ -146,7 +152,7 @@ def script_file(home, name, source):
             if target.exists():
                 if target.read_text('utf-8')!=source: raise ValueError('Callback script differs; inspect on host')
             else:
-                os.replace(temporary,target)
+                _atomic().replace(temporary,target)
         finally:
             if temporary: temporary.unlink(missing_ok=True)
     return name

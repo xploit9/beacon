@@ -177,14 +177,16 @@ private fun copyServerText(context: Context, text: String) {
 
 /** The four Server pages. The Header is drawn by NativeServerPage; this is the body, loaded from cache first. */
 @Composable fun NativeServerSettings(page: String, state: NativeServerState,
-    onCheckUpdate: () -> Unit, onApplyUpdate: () -> Unit, onLogFile: (String) -> Unit, onLogSearch: (String) -> Unit, onReviewUnknown: () -> Unit = {}) {
+    onCheckUpdate: () -> Unit, onApplyUpdate: () -> Unit, onLogFile: (String) -> Unit, onLogSearch: (String) -> Unit, onReviewUnknown: () -> Unit = {},
+    sendLogs: Boolean = true, onSendLogs: (Boolean) -> Unit = {}, onSendLogsNow: () -> Unit = {},
+    sendLogResult: String = "", sendLogBusy: Boolean = false) {
     val context = LocalContext.current
     SettingsList(refreshing = state.loading && serverHasCache(page, state)) {
         if (state.error.isNotBlank()) item { SettingsSection(testTag = "server-error") { SettingsErrorRow(uiText(state.error), onCheckUpdate, uiText("Retry"), retryTestTag = "server-retry") } }
         if (state.notice.isNotBlank() && !(page == "Server updates" && serverMessageRestatesHero(state.notice, serverUpdateIsCurrent(state)))) item { SettingsSection(testTag = "server-notice") { SettingsValueRow(uiText(state.notice), icon = Icons.Rounded.Info) } }
         when (page) {
             "Health" -> serverHealth(context, state)
-            "Logs" -> serverLogs(state, onLogFile, onLogSearch, onCheckUpdate)
+            "Logs" -> serverLogs(state, onLogFile, onLogSearch, onCheckUpdate, sendLogs, onSendLogs, onSendLogsNow, sendLogResult, sendLogBusy)
             "Server updates" -> serverUpdates(context, state, onCheckUpdate, onApplyUpdate, onReviewUnknown)
             "Session checkpoints", "Rollback checkpoints" -> serverCheckpoints(context, state)
         }
@@ -321,7 +323,18 @@ internal fun logFiltersWrap(fontScale: Float): Boolean = isLargeText(fontScale)
 /** How long typing in the log search pauses before the lines are read again. */
 internal const val LogSearchPauseMillis = 400L
 
-private fun LazyListScope.serverLogs(state: NativeServerState, onLogFile: (String) -> Unit, onLogSearch: (String) -> Unit, onReload: () -> Unit) {
+private fun LazyListScope.serverLogs(state: NativeServerState, onLogFile: (String) -> Unit, onLogSearch: (String) -> Unit, onReload: () -> Unit,
+    sendLogs: Boolean = true, onSendLogs: (Boolean) -> Unit = {}, onSendLogsNow: () -> Unit = {},
+    sendLogResult: String = "", sendLogBusy: Boolean = false) {
+    item {
+        // Live-testing log, lane applog: one switch and one action, in the owner's own words.
+        SettingsSection(title = uiText("Phone log"), testTag = "app-log-controls") {
+            SettingsSwitchRow(uiText("Send app logs to Hermes"), sendLogs, onSendLogs, icon = Icons.Rounded.BugReport, testTag = "app-log-switch")
+            SettingsDivider()
+            SettingsActionRow(uiText("Send now"), onSendLogsNow, icon = Icons.Rounded.Send, enabled = sendLogs, busy = sendLogBusy,
+                value = if (sendLogResult.isBlank()) "" else uiText(sendLogResult), testTag = "app-log-send-now")
+        }
+    }
     item { LogFilterChips(state, onLogFile) }
     item {
         // Typing only changes the term; the lines narrow when it pauses. Opening the page already read them, so the first value is not a change.

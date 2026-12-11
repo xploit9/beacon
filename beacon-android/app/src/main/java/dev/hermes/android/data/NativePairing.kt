@@ -16,6 +16,7 @@ import kotlinx.coroutines.withContext
 import okhttp3.Response
 import org.json.JSONObject
 import java.io.IOException
+import java.util.concurrent.ConcurrentHashMap
 
 internal data class PairedDevice(val id: String, val name: String, val lastSeen: String, val createdAt: Long = 0L)
 
@@ -41,7 +42,7 @@ internal object NativePairing {
     @Volatile private var store: android.content.SharedPreferences? = null
     private val linkLock = Mutex()
     private val pairingState = Any()
-    private val linkGenerations = mutableMapOf<String, Any>()
+    private val linkGenerations = ConcurrentHashMap<String, Any>()
     private var retryStallPurges: () -> Unit = {}
 
     /** Lets every plugin request name this phone, so Hermes updates "last seen" and can refuse a removed phone. */
@@ -54,7 +55,20 @@ internal object NativePairing {
     internal class Link(val scope: Scope, val deviceId: String?, val unlinked: Boolean, private val generation: Any?) {
         private val key = unlinkedKey(scope)
 
-        fun isCurrent(): Boolean = synchronized(pairingState) { linkGenerations[key] === generation }
+        /** Lock-free: projection transactions read this while a removal or relink may hold the pairing monitor for its prefs save. */
+        fun isCurrent(): Boolean = linkGenerations[key] === generation
+
+        /**
+         * The phone linked (or relinked) this account to a device after this link was captured: Hermes still knows the
+         * account, and the link it names now is this link's own device, not the different one a removal leaves behind.
+         * Work already on the wire belongs to the same sign-in, so it does not lose its turn-on to the link the phone
+         * made for it a moment later. A link captured before a device removal names the device that removal took away:
+         * it is never relinked, even once the phone has linked again.
+         */
+        fun relinked(): Boolean = !isCurrent() && sameDevice(capture(scope))
+
+        /** [now] still names this link's device (or the first one it was waiting for), and no removal stands between them. */
+        private fun sameDevice(now: Link) = !now.unlinked && now.deviceId != null && (deviceId == null || deviceId == now.deviceId)
 
         fun ifCurrent(action: () -> Unit): Boolean = synchronized(pairingState) {
             if (!isCurrent()) false else { action(); true }
@@ -127,8 +141,9 @@ internal object NativePairing {
                 synchronized(pairingState) {
                     if (linkGenerations[unlinkedKey] !== generation) throw DeviceRemovedFailure()
                     if (id != known || unlinked) {
-                        val saved = prefs.edit().putString(accountKey(scope), id).remove(unlinkedKey).commit()
+                        // Retire the old link before the save; a reader never sees it current while the save is in flight.
                         linkGenerations[unlinkedKey] = Any()
+                        val saved = prefs.edit().putString(accountKey(scope), id).remove(unlinkedKey).commit()
                         if (!saved) throw PairingFailure("This phone linked, but Beacon couldn't save its device ID.")
                     }
                     linked = Link(scope, id, false, linkGenerations[unlinkedKey])
@@ -172,10 +187,11 @@ internal object NativePairing {
         if (scope.nativeProvider.isBlank()) return
         synchronized(pairingState) {
             val key = unlinkedKey(scope)
+            // Retire the link before the save; a projection predicate must not wait for this disk commit.
+            linkGenerations[key] = Any()
             val saved = context.applicationContext.getSharedPreferences("native-pairing", Context.MODE_PRIVATE)
                 .edit().remove(accountKey(scope)).remove(legacyAccountKey(scope)).putBoolean(key, true)
                 .putBoolean("$REMOVED_STALL_PURGE_PREFIX${scope.origin.digest()}", true).commit()
-            linkGenerations[key] = Any()
             if (!saved) android.util.Log.w("BeaconPairing", "Could not retain device removal")
             retryStallPurges()
         }

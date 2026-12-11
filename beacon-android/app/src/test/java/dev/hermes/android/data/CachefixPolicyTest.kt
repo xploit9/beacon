@@ -29,7 +29,7 @@ class CachefixPolicyTest {
     // P1-3, P2-5
 
     @Test fun theWarmUpFollowsTheMeteredNetworkDataSaverAndBatterySaver() {
-        assertEquals(6, warmChatLimit(WarmConditions()))
+        assertEquals("the ten newest, the lane brief's number", 10, warmChatLimit(WarmConditions()))
         assertEquals("a metered network warms the top few", 3, warmChatLimit(WarmConditions(metered = true)))
         assertEquals("Data Saver warms the top few", 3, warmChatLimit(WarmConditions(dataSaver = true)))
         assertEquals("both warm two", 2, warmChatLimit(WarmConditions(metered = true, dataSaver = true)))
@@ -66,7 +66,7 @@ class CachefixPolicyTest {
         val targets = startupWarmTargets(rows, "beacon", 3, { saved[it] ?: 0L }, now).map { it.id }
         assertEquals("top three listed, less the one saved after its last activity", listOf("chat-2", "chat-3"), targets)
         assertEquals(listOf("chat-1", "chat-2", "chat-3"), startupWarmCandidates(rows, "beacon", 3).map { it.id })
-        assertEquals(6, startupWarmCandidates(rows, "beacon", warmChatLimit(WarmConditions())).size)
+        assertEquals("every listed chat but the Beacon one", 9, startupWarmCandidates(rows, "beacon", warmChatLimit(WarmConditions())).size)
         assertTrue("every listed chat saved up to date: nothing is read", startupWarmTargets(rows, "beacon", 6, { now - 1 }, now).isEmpty())
         assertEquals(listOf("chat-1"), startupWarmCandidates(rows + rows, "beacon", 1).map { it.id })
     }

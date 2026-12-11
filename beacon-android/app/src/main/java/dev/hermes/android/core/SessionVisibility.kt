@@ -13,3 +13,6 @@ fun visibleSessionRows(rows: List<JSONObject>, confirmed: List<JSONObject>, quer
 }
 
 fun sessionIndexCurrent(request: Long, latest: Long, revision: Long, currentRevision: Long): Boolean = request == latest && revision == currentRevision
+
+/** A blank query can paint its own saved rows; a search keeps its separate result list. */
+fun listRowsPaintable(query: String, archived: Boolean, threads: Boolean): Boolean = query.isBlank()

@@ -42,6 +42,7 @@ import androidx.lifecycle.ViewModelProvider
 import androidx.lifecycle.ViewModelStore
 import androidx.lifecycle.viewmodel.initializer
 import androidx.lifecycle.viewmodel.viewModelFactory
+import androidx.room.Room
 import androidx.test.core.app.ApplicationProvider
 import androidx.test.platform.app.InstrumentationRegistry
 import dev.hermes.android.core.*
@@ -55,6 +56,7 @@ import dev.hermes.android.data.INLINE_RECEIPT_BYTES
 import dev.hermes.android.data.MAX_PROJECTION_BYTES
 import dev.hermes.android.data.NativeDeviceRemoval
 import dev.hermes.android.data.NativePairing
+import dev.hermes.android.data.ProjectionCache
 import dev.hermes.android.data.ProjectionDb
 import dev.hermes.android.data.ThreadMarks
 import dev.hermes.android.data.attachmentFitsLocalCheckpoint
@@ -64,6 +66,7 @@ import dev.hermes.android.data.rememberDeletedHistoryChat
 import dev.hermes.android.data.requireQueueReceiptFits
 import dev.hermes.android.data.stageDeletedHistoryRetry
 import dev.hermes.android.data.VoiceKeyStore
+import dev.hermes.android.cameraPendingMarker
 import dev.hermes.android.ui.*
 import dev.hermes.android.voice.*
 import kotlinx.coroutines.Job
@@ -93,7 +96,12 @@ import kotlin.coroutines.intrinsics.suspendCoroutineUninterceptedOrReturn
 
 /** Real Compose controls and Android rendering, explicitly synthetic state and native responses. */
 class NativeExperienceUiTest {
-    companion object { private var artifactsPrepared = false }
+    companion object {
+        private var artifactsPrepared = false
+        /** Heap probe: what the previous cases still hold, by weak reference, so a leak names its own objects. */
+        private val caseCanaries = mutableListOf<java.lang.ref.WeakReference<Any>>()
+        private var caseNumber = 0
+    }
     @get:Rule val compose = createAndroidComposeRule<ComponentActivity>()
     private val args get() = InstrumentationRegistry.getArguments()
     private val app get() = ApplicationProvider.getApplicationContext<BeaconApplication>()
@@ -139,7 +147,13 @@ class NativeExperienceUiTest {
         language: String = args.getString("native_ui_language", "en").orEmpty(), block: (BeaconViewModel, NativeExperienceFixture) -> Unit) {
         check(args.getString("native_ui_probe") == "1") { "Explicit synthetic UI probe flag required" }
         check(!app.calls.state.value.active && app.calls.service == null) { "Never replace an active real call" }
+        val heapProbeOn = args.getString("native_ui_heap_probe") == "1"
+        if (heapProbeOn) {
+            caseNumber++
+            heapProbe("start:$caseNumber")
+        }
         prepareWindow()
+        val caseActivity = compose.activity
         val originKey = stringPreferencesKey("origin")
         val prior = runBlocking { app.preferences.data.first() }
         runBlocking { app.preferences.edit { it[originKey] = "" } }
@@ -149,7 +163,10 @@ class NativeExperienceUiTest {
         val priorAnimatorScale = shellRun("settings get global animator_duration_scale")
         shellRun("settings put global animator_duration_scale 0")
         val store = ViewModelStore()
-        val fixture = NativeExperienceFixture().apply { canonicalAuthority = canonical }
+        // Each case gets its own owner scope: a fixed owner let one case's saved chats, bot chat or previews leak into the next.
+        val fixture = NativeExperienceFixture("synthetic-owner-${System.nanoTime()}").apply { canonicalAuthority = canonical }
+        // The fixture origin is shared by every case: a reach failure another case left is not this case's starting state.
+        runBlocking { dev.hermes.android.data.HermesReach.answered(fixture.scope.origin) }
         runBlocking { app.auth.persist(fixture.client.auth) }
         runBlocking {
             for (key in listOf("read-invalidated-at", "settings:skills", "settings:memory")) app.cache.delete(fixture.scope, key)
@@ -210,15 +227,53 @@ class NativeExperienceUiTest {
             block(vm, fixture)
         } finally {
             compose.runOnUiThread { noticeWatch?.cancel(); noticeWatch = null; store.clear(); fixture.client.closeNative(); fixture.clearCustomTabSeam(); app.calls.ownerScope = null }
+            if (heapProbeOn) {
+                heapProbe("end:$caseNumber")
+                caseCanaries += java.lang.ref.WeakReference<Any>(vm)
+                caseCanaries += java.lang.ref.WeakReference<Any>(fixture)
+                caseCanaries += java.lang.ref.WeakReference<Any>(caseActivity)
+                if (caseCanaries.size > 1_200) caseCanaries.subList(0, caseCanaries.size - 1_200).clear()
+            }
             // Restore every preference, including setup_* written by wizard and sign-out cases, so the real app never reopens on the wizard.
             runBlocking { app.preferences.updateData { prior } }
             shellRun(if (priorAnimatorScale == "null" || priorAnimatorScale.isBlank()) "settings delete global animator_duration_scale" else "settings put global animator_duration_scale $priorAnimatorScale")
             runBlocking {
                 app.auth.remove(fixture.scope.origin)
                 if (priorChatPreferences == null) app.cache.delete(fixture.scope, "chat-preferences") else app.cache.write(fixture.scope, "chat-preferences", priorChatPreferences, true)
+                dev.hermes.android.data.HermesReach.answered(fixture.scope.origin)
             }
             runBlocking { app.cache.delete(fixture.scope, "bot-mode-return"); app.cache.delete(fixture.scope, "beacon-session"); app.cache.delete(fixture.scope, "beacon-opening"); app.cache.delete(fixture.scope, "phone-editors"); app.cache.delete(fixture.scope, "editor:C:/synthetic-workspace/notes.md") }
         }
+    }
+
+    /** A heap line per case: used and max Java heap, native heap, and which earlier case objects are still reachable. */
+    private fun heapProbe(label: String) {
+        System.gc(); System.gc()
+        val runtime = Runtime.getRuntime()
+        val usedMb = (runtime.totalMemory() - runtime.freeMemory()) / 1_048_576
+        val nativeMb = android.os.Debug.getNativeHeapAllocatedSize() / 1_048_576
+        val alive = caseCanaries.mapNotNull { it.get()?.javaClass?.simpleName }.groupingBy { it }.eachCount()
+        InstrumentationRegistry.getInstrumentation().sendStatus(2, android.os.Bundle().apply {
+            putString("heap_probe", "$label used=${usedMb}MB max=${runtime.maxMemory() / 1_048_576}MB native=${nativeMb}MB alive=${alive.values.sum()}/${caseCanaries.size} $alive")
+        })
+        // One dump of the live set, taken where the class run died (start of the 16 MiB Retry case); proof of what the class retains.
+        if (args.getString("native_ui_heap_dump") == caseNumber.toString()) {
+            val dump = File(app.filesDir, "ne-class-heap.hprof")
+            android.os.Debug.dumpHprofData(dump.absolutePath)
+            InstrumentationRegistry.getInstrumentation().sendStatus(2, android.os.Bundle().apply {
+                putString("heap_dump", "$label file=${dump.absolutePath} bytes=${dump.length()}")
+            })
+        }
+    }
+
+    /** The working set at one heavy step of the 16 MiB draft case, for the peak before and after the cipher change. */
+    private fun heapStep(label: String) {
+        if (args.getString("native_ui_heap_probe") != "1") return
+        val runtime = Runtime.getRuntime()
+        val usedMb = (runtime.totalMemory() - runtime.freeMemory()) / 1_048_576
+        InstrumentationRegistry.getInstrumentation().sendStatus(2, android.os.Bundle().apply {
+            putString("heap_step", "$label used=${usedMb}MB max=${runtime.maxMemory() / 1_048_576}MB")
+        })
     }
 
     private inline fun withStallLink(client: dev.hermes.android.data.BeaconClient, block: () -> Unit) {
@@ -277,7 +332,7 @@ class NativeExperienceUiTest {
         val vm = diagnosticVm ?: return "no case running"
         val chat = vm.chat.value; val ui = vm.ui.value; val room = vm.botMode.state.value
         return "client=${vm.client?.scope?.profile} uiProfile=${ui.profile} newChatOpening=${ui.newChatOpening} newChatError='${ui.newChatError}'; ${internals(vm)}; " +
-            "chat=${chat.sessionId} streamId='${chat.streamId}' status='${chat.status}' ready=${chat.projectionReady}; tab=${ui.tab} assistantSessionId='${ui.assistantSessionId}' listed=${ui.sessions.size} historyLoading=${ui.historyLoading}; notice='${ui.notice}' error='${ui.error}'; " +
+            "chat=${chat.sessionId} streamId='${chat.streamId}' status='${chat.status}' ready=${chat.projectionReady} raw=${chat.raw.length()}; tab=${ui.tab} assistantSessionId='${ui.assistantSessionId}' listed=${ui.sessions.size} historyLoading=${ui.historyLoading}; notice='${ui.notice}' error='${ui.error}'; " +
             "botMode loading=${room.loading} sending=${room.sending} space='${room.selectedSpace}' draft='${room.draft.take(30)}' error='${room.error}'; " +
             "${promptState(vm)}; " +
             "history revision=${historyRevision(vm)}; sockets (id, method): ${diagnosticFixture?.nativeSocketMethods?.toList().orEmpty().takeLast(10)}; " +
@@ -332,6 +387,16 @@ class NativeExperienceUiTest {
         val profile = call.optString("profile").ifBlank { call.optJSONObject("params")?.optString("profile").orEmpty() }
         "${call.string("method")} ${call.string("path")}".trim() + profile.takeIf(String::isNotBlank)?.let { " [$it]" }.orEmpty()
     }
+    /** Every read of one chat, in the order asked, so a failure says which path kept asking about it. */
+    private fun recoveryAsked(fixture: NativeExperienceFixture, id: String) = fixture.requests.filter { call ->
+        call.string("path") == "/api/sessions/$id" || call.optJSONObject("params")?.string("session_id") == id
+    }.map { call -> "${call.string("method")} ${call.string("path").ifBlank { "socket" }}".trim() }
+    /** The chat each scope would resume instead of starting fresh: a resume of a chat Hermes deleted is asked because it is still remembered here. */
+    private fun rememberedShells(vm: BeaconViewModel) = runCatching {
+        @Suppress("UNCHECKED_CAST") val shells = BeaconViewModel::class.java.getDeclaredField("initialShells")
+            .apply { isAccessible = true }.get(vm) as Map<String, String>
+        shells.entries.joinToString { (scope, id) -> "${scope.takeLast(12)}->$id" }
+    }.getOrElse { "shells unavailable: $it" }
     /** The view model's own counters and jobs that decide whether a profile switch or a new chat is still going on or was dropped; read by reflection, so a wait that times out says which. */
     private fun internals(vm: BeaconViewModel): String = runCatching {
         @Suppress("UNCHECKED_CAST") fun <T> read(name: String): T? = BeaconViewModel::class.java.getDeclaredField(name).apply { isAccessible = true }.get(vm) as T?
@@ -991,6 +1056,39 @@ class NativeExperienceUiTest {
             // Compose's clipped and unclipped bounds can round fractional coordinates differently.
             assertTrue("Opening title ends at $titleBottom, visible through $clippedBottom, composer starts at $refusalTop",
                 titleBottom <= clippedBottom + 1.dp && titleBottom <= refusalTop)
+        } finally { fixture.releaseCreateAcknowledgement() }
+    }
+
+    /** Finding 11: the tap's bubble is on the failed first chat's page before the retry create exists, and a refused retry keeps the words. */
+    @Test fun aFreshChatTapShowsItsBubbleAndADroppedCreateKeepsTheWords() = withFixture { vm, fixture ->
+        fixture.gatewayDown = true
+        try {
+            compose.runOnIdle {
+                field(vm, "sourceScope", null)
+                flow<ChatState>(vm, "_chat").value = ChatState()
+                flow<AppState>(vm, "_ui").value = vm.ui.value.copy(tab = "Chat", setupWizard = true, initialChatReady = true)
+                vm.finishSetupWizard(keepConnected = false)
+            }
+            await { vm.ui.value.newChatError.isNotBlank() && !vm.ui.value.newChatOpening }
+            // The Retry's create is held, so the tap's own frame is observable before the chat exists.
+            fixture.gatewayDown = false
+            fixture.holdCreateAcknowledgement = true
+            val words = "Send this before the chat exists"
+            compose.runOnIdle { vm.composer(TextFieldValue(words)); vm.send() }
+            // The tap's own frame: the words belong to the failed page's bubble, not to a composer waiting for the retry.
+            assertEquals(words, vm.pendingSendText())
+            assertTrue("the opening page has the send's id", vm.chat.value.uncertain.isNotBlank())
+            assertEquals("Sending", vm.chat.value.status)
+            assertTrue("the composer hides the words it handed to the bubble", vm.heldBySend())
+            compose.waitUntil(10_000) { compose.onAllNodesWithTag("sending-message").fetchSemanticsNodes().isNotEmpty() }
+            dev.hermes.android.ui.fixUxShot("perff-send-bubble-at-tap")
+            // The create is refused: the same words come back to the composer with the existing Retry card, and no bubble is left to send them twice.
+            fixture.dropHeldAcknowledgements()
+            await { !vm.ui.value.newChatOpening && vm.chat.value.uncertain.isBlank() }
+            assertEquals("the words survive a refused create", words, vm.composer.value.text)
+            assertTrue(vm.ui.value.newChatError.isNotBlank())
+            assertTrue("no stale sending bubble", compose.onAllNodesWithTag("sending-message").fetchSemanticsNodes().isEmpty())
+            receipts += "A fresh chat's Send shows its bubble on the tap; a refused create returns the words to the composer and its Retry."
         } finally { fixture.releaseCreateAcknowledgement() }
     }
 
@@ -2053,7 +2151,7 @@ class NativeExperienceUiTest {
                 staged += vm.attachments.value
                 // UX-REVIEW2-129 P2-6: a file the phone can't open says so, not "Can't reach Hermes" or "Hermes couldn't do that".
                 // The failed file's chip sits after the ready ones in a row that scrolls sideways: bring it into view for the shot.
-                val unreadable = vm.attachmentPreparation.value.single()
+                val unreadable = vm.attachmentPreparation.value.single { it.string("status") == "error" }
                 val readError = "Can't open this file on this phone."
                 compose.onNodeWithText("${unreadable.string("name")} · ${shown(readError)}").performScrollTo().assertIsDisplayed()
                 capture("unreadable-file-row")
@@ -2148,8 +2246,13 @@ class NativeExperienceUiTest {
             // holdRestore: the restore from the phone waits for the cache, taken from the reset that opens the reopen's gap. "read": let go once the whole
             // file is read (Root msg_75cf557c72ef c); "never": only after the case ends, a reopen that doesn't settle within the bound.
             // Root msg_22c3d6485bbc: the line on screen in the feedback bar over the restore logo, not only in the model.
-            fun lineOnLogo() = compose.onAllNodesWithTag("session-restore-logo").fetchSemanticsNodes().isNotEmpty() &&
-                compose.onAllNodes(hasText(shown(line)) and hasAnyAncestor(hasTestTag("native-feedback")), useUnmergedTree = true).fetchSemanticsNodes().isNotEmpty()
+            fun lineSaid() = compose.onAllNodes(hasText(shown(line)) and hasAnyAncestor(hasTestTag("native-feedback")), useUnmergedTree = true).fetchSemanticsNodes().isNotEmpty()
+            fun logoShown() = compose.onAllNodesWithTag("session-restore-logo").fetchSemanticsNodes().isNotEmpty()
+            // Root, 10 Dec: never a blank screen. While the reopen runs the person has the saved screen the phone could draw, or the logo where
+            // it had nothing to draw; the line is read on whichever they have.
+            fun neverBlank() = logoShown() || compose.onAllNodesWithTag("conversation-transcript").fetchSemanticsNodes().isNotEmpty()
+            fun lineOnScreen() = lineSaid() && neverBlank()
+            fun lineOnLogo() = logoShown() && lineSaid()
             val selection = BeaconViewModel::class.java.getDeclaredField("selectionJob").apply { isAccessible = true }
             fun selectionJob() = selection.get(vm) as kotlinx.coroutines.Job?
             // spanReselect: the file is let go only once the bootstrap's reselect of the chat (a new selection job) has finished.
@@ -2175,11 +2278,19 @@ class NativeExperienceUiTest {
                     cacheLock.lock()
                     try { restoreHeld.complete(Unit); releaseRestore.await() } finally { cacheLock.unlock() }
                 }
+                // A chip or a line that comes and goes is what this case reports: the trace says which appeared and when it went.
+                val trail = java.util.Collections.synchronizedList(mutableListOf<String>())
+                var tracer: Thread? = null
                 try {
                     pick(listOf(held))
                     await { readerOpen.count == 0L }
-                    // Files picked one by one while the held one reads wait their turn behind it (one pick's files start one after another).
-                    if (withExtras) { more.forEach { pick(listOf(it)); await { uploads.size == 1 + more.indexOf(it) + 1 } } }
+                    // Files picked while the held one reads stage on their own; wait for each to announce itself, not to queue behind the held read.
+                    if (withExtras) {
+                        more.forEach { file ->
+                            pick(listOf(file))
+                            await { vm.attachments.value.any { it.string("name") == file.name } || vm.attachmentPreparation.value.any { it.string("name") == file.name } }
+                        }
+                    }
                     // Back from the picker: the app reopens its saved chat while the file is still being read.
                     val before = generation.getInt(vm)
                     val selectedBefore = selectionJob()
@@ -2197,6 +2308,17 @@ class NativeExperienceUiTest {
                         }
                     }
                     val reopened = android.os.SystemClock.elapsedRealtime()
+                    tracer = kotlin.concurrent.thread(isDaemon = true) {
+                        var shown = chips(); var said = vm.ui.value.notice == line
+                        while (!Thread.currentThread().isInterrupted) {
+                            val nowChips = chips(); val nowSaid = vm.ui.value.notice == line
+                            if (nowChips != shown || nowSaid != said) {
+                                trail += "+${android.os.SystemClock.elapsedRealtime() - reopened}ms chips=$nowChips line=$nowSaid names=${vm.attachments.value.map { it.string("name") }} links=${fixture.requests.count { it.string("path") == "/api/plugins/beacon/devices/link" }} owner=${vm.client?.scope == owner} scope=${vm.authenticatedScope() == chat} uploading=${uploads.size}"
+                                shown = nowChips; said = nowSaid
+                            }
+                            try { Thread.sleep(20) } catch (e: InterruptedException) { break }
+                        }
+                    }
                     if (holdRestore.isNotEmpty()) {
                         compose.waitUntil(15_000) { restoreHeld.isCompleted }
                         release.countDown()
@@ -2212,7 +2334,7 @@ class NativeExperienceUiTest {
                     val met = runCatching { compose.waitUntil(timeoutMs) { outcome() } }.isSuccess
                     val took = android.os.SystemClock.elapsedRealtime() - reopened
                     if (shot.isNotEmpty()) capture(shot)
-                    if (!met) problems += "$case: chips=${chips()} notice='${vm.ui.value.notice}' lineOnLogo=${lineOnLogo()} chat=${vm.authenticatedScope()?.session} signedIn=${vm.ui.value.authenticated} client=${vm.client != null} preparing=${vm.attachmentPreparation.value.size} uploads=${uploads.size} took=$took"
+                    if (!met) problems += "$case: chips=${chips()} notice='${vm.ui.value.notice}' lineOnLogo=${lineOnLogo()} chat=${vm.authenticatedScope()?.session} signedIn=${vm.ui.value.authenticated} client=${vm.client != null} preparing=${vm.attachmentPreparation.value.size} uploads=${uploads.size} took=$took trail=${trail.joinToString()}"
                     else if (took > maxMs) problems += "$case: ended $took ms after the reopen began, past the $maxMs ms allowance"
                     else if (maxMs != Long.MAX_VALUE) {
                         val duration = "$case: ended $took ms after the reopen began ($maxMs ms allowance)"
@@ -2220,6 +2342,7 @@ class NativeExperienceUiTest {
                         InstrumentationRegistry.getInstrumentation().sendStatus(2, android.os.Bundle().apply { putString("fix14b_reopen_duration", duration) })
                     }
                 } finally {
+                    tracer?.interrupt()
                     releaseRestore.complete(Unit); busy?.cancel()
                     runCatching { compose.waitUntil(30_000) { !vm.ui.value.loading && !vm.ui.value.restoringSession } }
                     release.countDown()
@@ -2238,8 +2361,9 @@ class NativeExperienceUiTest {
                 acrossTheReopen("reconnects", chat.session, { keptChip() && vm.client != null }, spanReselect = true) { fixture.refuseConnection = false }
                 acrossTheReopen("restore-held", chat.session, keptChip, holdRestore = "read")
                 acrossTheReopen("other-chat", "chat-b", { vm.ui.value.notice == line && chips() == 0 })
-                // Root msg_2d68488dc12c: a reopen that doesn't settle; three files picked together all say so by about 20 s after it began (one deadline per reopen).
-                acrossTheReopen("never-settles", chat.session, { uploads.isEmpty() && vm.ui.value.notice == line && chips() == 0 && lineOnLogo() }, timeoutMs = 80_000, holdRestore = "never", withExtras = true, maxMs = 30_000, shot = "attachment-line-over-restore-logo")
+                // Root msg_2d68488dc12c: a reopen that doesn't settle; three files picked together all say so by about 20 s after it began (one deadline per
+                // reopen). Root, 10 Dec: on whichever screen the person has (the saved chat still drawn, or the restore logo), never a blank screen.
+                acrossTheReopen("never-settles", chat.session, { uploads.isEmpty() && vm.ui.value.notice == line && chips() == 0 && lineOnScreen() }, timeoutMs = 80_000, holdRestore = "never", withExtras = true, maxMs = 30_000, shot = "attachment-line-over-restore-screen")
                 // Root msg_733f4026d2c0: the restore has named this chat but is still running at the deadline: the file says so, no chip.
                 acrossTheReopen("named-past-deadline", chat.session, { uploads.isEmpty() && vm.ui.value.notice == line && chips() == 0 && lineOnLogo() }, timeoutMs = 40_000, holdRestore = "named")
                 acrossTheReopen("replacement-sign-in", chat.session, { uploads.isEmpty() && vm.ui.value.notice == line && chips() == 0 },
@@ -2255,7 +2379,7 @@ class NativeExperienceUiTest {
                 fixture.refuseConnection = false
             }
             assertTrue("a large file read across the offline reopen: $problems", problems.isEmpty())
-            receipts += "A large file still reading while an app opened offline really reopens its saved chat keeps its chip when the same chat comes back, also when Hermes is back and the bootstrap reselects it, and with the restore held until the whole file is read; it says the chat changed when another chat comes back, when the reopen fails, and, over the restore logo, for three files by about 20 s when the reopen doesn't settle and when the restore has named the chat but not finished."
+            receipts += "A large file still reading while an app opened offline really reopens its saved chat keeps its chip when the same chat comes back, also when Hermes is back and the bootstrap reselects it, and with the restore held until the whole file is read; it says the chat changed when another chat comes back, when the reopen fails, and, on the saved screen or the restore logo with no blank screen, for three files by about 20 s when the reopen doesn't settle and when the restore has named the chat but not finished."
         }
     }
 
@@ -2299,9 +2423,12 @@ class NativeExperienceUiTest {
                 val reopened = compose.runOnIdle { vm.connect(origin) }
                 compose.waitForIdle()
                 assertTrue("the reopen is held in its checkpoint", reopened.isActive && vm.ui.value.restoringSession)
-                val subscribers = ui.subscriptionCount.value
                 release.countDown()
-                compose.waitUntil(10_000) { ui.subscriptionCount.value > subscribers }
+                // Root, 10 Dec: the reopen's restored end state by condition - the saved chat still drawn, the restore logo where the phone had nothing
+                // to draw, or the sign-in screen it comes back to - with the file's read finished (its writer gone); a subscriber count only moves when
+                // the screen happens to swap to one that reads the state again.
+                fun shown(tag: String) = compose.onAllNodesWithTag(tag).fetchSemanticsNodes().isNotEmpty()
+                await { !writer.isAlive && (shown("session-restore-logo") || shown("conversation-transcript") || !vm.ui.value.authenticated) }
                 assertTrue("the attachment is waiting on that reopen", pending.isActive)
                 val logout = if (deliberate) compose.runOnUiThread { vm.logout() } else null
                 cacheLock.unlock()
@@ -2587,6 +2714,38 @@ class NativeExperienceUiTest {
         }
     }
 
+    // The launching task owns the result until the composer adopts or cancels it (REVIEW-DELTA21 MUST 2).
+    @Test fun aCameraReservationKeepsItsPendingMarkerUntilAdoptionAndClearsItOnCancel() {
+        val picker = PickerRegistry(app)
+        withFixture(picker) { vm, _ ->
+            val bytes = byteArrayOf(-1, -40, -1, -39)
+            val shot = launchCamera(picker)
+            val marker = cameraPendingMarker(shot)
+            var cancelled: File? = null
+            try {
+                assertTrue("the launching task owns the pending result", marker.isFile)
+                assertEquals(compose.activity.taskId.toString(), marker.readText())
+                shot.writeBytes(bytes)
+                compose.runOnIdle { picker.deliver(Activity.RESULT_OK) }
+                await { vm.attachments.value.isNotEmpty() && vm.attachmentPreparation.value.isEmpty() }
+                val adopted = vm.attachments.value.size
+                compose.waitUntil("the adopted result clears its marker", 10_000) { !marker.exists() }
+                assertFalse("adoption removes the reservation", shot.exists())
+
+                cancelled = launchCamera(picker)
+                val cancelMarker = cameraPendingMarker(cancelled)
+                assertTrue("a new reservation gets its own marker", cancelMarker.isFile)
+                compose.runOnIdle { picker.deliver(Activity.RESULT_CANCELED) }
+                compose.waitUntil("Cancel removes the reservation and its marker", 10_000) { !cancelled.exists() && !cancelMarker.exists() }
+                assertEquals("Cancel adds no chip next to the adopted one", adopted, vm.attachments.value.size)
+            } finally {
+                shot.delete()
+                marker.delete()
+                cancelled?.let { cameraPendingMarker(it).delete(); it.delete() }
+            }
+        }
+    }
+
     @Test fun aCameraPhotoFromAnotherChatIsRefusedAndDeletesItsReservation() {
         val picker = PickerRegistry(app)
         withFixture(picker) { vm, fixture ->
@@ -2601,6 +2760,34 @@ class NativeExperienceUiTest {
                 assertEquals("The chat changed. Attach it again.", vm.ui.value.notice)
                 assertTrue(vm.attachments.value.isEmpty())
                 assertFalse("A stale camera result left its reservation", photo.exists())
+            } finally { photo.delete() }
+        }
+    }
+
+    // fix20b item C: a swept reservation must name the phone's read failure, not a chat or connection change.
+    @Test fun aSucceededCameraShotWhoseReservationIsGoneSaysTheFileCannotBeOpened() {
+        val picker = PickerRegistry(app)
+        withFixture(picker) { vm, _ ->
+            val photo = launchCamera(picker)
+            val words = "Camera result check"
+            compose.runOnIdle { vm.composer(TextFieldValue(words)) }
+            try {
+                assertTrue("the reservation is gone", photo.delete())
+                compose.runOnIdle { picker.deliver(Activity.RESULT_OK) }
+                compose.waitUntil("the missing reservation reports its error row", 10_000) {
+                    vm.attachmentPreparation.value.any { it.string("status") == "error" }
+                }
+                val row = vm.attachmentPreparation.value.single()
+                assertEquals(photo.name, row.string("name"))
+                assertEquals("Can't open this file on this phone.", row.string("error"))
+                val visible = attachmentPreparationLabel(row.string("name"), row.string("status"), row.string("error"))
+                InstrumentationRegistry.getInstrumentation().sendStatus(2, android.os.Bundle().apply {
+                    putString("fix20b_camera", "line='$visible' chips=${vm.attachments.value.size} composer='${vm.composer.value.text}' notice='${vm.ui.value.notice}'")
+                })
+                assertEquals("${photo.name} · Can't open this file on this phone.", visible)
+                assertTrue("no photo chip replaced the reservation", vm.attachments.value.isEmpty())
+                assertEquals(words, vm.composer.value.text)
+                assertEquals("", vm.ui.value.notice)
             } finally { photo.delete() }
         }
     }
@@ -3330,6 +3517,8 @@ class NativeExperienceUiTest {
     @Test fun historyShowsLoadingInsteadOfEmptyWhileTheListIsFetched() = withFixture { vm, fixture ->
         // Live 2026-10-19: over a slow link the drawer said "No conversations here" for seconds before the list arrived.
         compose.runOnIdle { flow<AppState>(vm, "_ui").value = vm.ui.value.copy(sessions = emptyList()) }
+        // History paints this view's saved rows in the tap's frame (8fe28828): this case is the list with nothing saved yet.
+        runBlocking { vm.screens.clear(fixture.scope) }
         fixture.holdNextSessionList.set(true)
         try {
             compose.runOnIdle { vm.refreshSessions(""); vm.toggleSessions(true) }
@@ -3363,10 +3552,14 @@ class NativeExperienceUiTest {
         compose.runOnIdle { vm.toggleSessions(true) }
         // The drawer reads its list after a short debounce; hold the search that follows, not that first read.
         await { fixture.requests.any { it.string("path") == "/api/sessions" } && vm.ui.value.sessions.isNotEmpty() && !vm.ui.value.historyLoading }
-        fixture.holdNextSessionList.set(true)
+        // Hold the typed search itself; a tray read settling behind the open could take a generic hold and leave this search fast.
+        fixture.holdNextSearchList.set(true)
         try {
             compose.onNodeWithTag("history-search-toggle").performClick()
+            // The field is composed by the toggle's own frame; type into it, then wait for the debounce to land the words.
+            compose.waitUntil(5_000) { compose.onAllNodesWithTag("history-search").fetchSemanticsNodes().isNotEmpty() }
             compose.onNodeWithTag("history-search").performTextReplacement("No matching conversation")
+            await { vm.ui.value.query == "No matching conversation" }
             // waitUntil advances the test clock past the search debounce; a blocking latch wait would not.
             compose.waitUntil(5_000) { fixture.sessionListCaptured.count == 0L }
             assertEquals("No matching conversation", vm.ui.value.query)
@@ -3591,6 +3784,8 @@ class NativeExperienceUiTest {
         await { vm.ui.value.profile == "coder" }
         compose.runOnIdle { vm.toggleSessions(true) }
         await { fixture.requests.any { it.string("path") == "/api/sessions" && it.string("profile") == "coder" } && !vm.ui.value.historyLoading }
+        // The drawer's first frame may still be on its way: wait for the empty state itself, then assert it exactly.
+        compose.waitUntil(15_000) { compose.onAllNodesWithText("No chats here").fetchSemanticsNodes().isNotEmpty() }
         compose.onNodeWithText("No chats here").assertExists()
         compose.onNodeWithTag("history-filter").performScrollTo().performClick()
         compose.onNodeWithTag("history-all-profiles").performClick()
@@ -3956,15 +4151,216 @@ class NativeExperienceUiTest {
         }
     }
 
+    @Test fun theBeaconCardKeepsTheSelectedProfilesTranscriptAndHistory() = withFixture { vm, fixture ->
+        val academic = fixture.scope.copy(profile = "coder")
+        val beacon = "academic-beacon"
+        val history = "academic-history"
+        val assistantProfile = stringPreferencesKey("assistant_profile")
+        fixture.profileDisplayNames = mapOf("default" to "Cypher", "coder" to "Academic")
+        fixture.profileSessionIds = mapOf("default" to setOf("chat-a", "chat-b"))
+        fixture.addProfileConversation("coder", beacon, "Academic Beacon")
+        fixture.addProfileConversation("coder", history, "Academic notes")
+        fixture.sessions.getValue(beacon).getJSONObject("info").put("model", "academic-model")
+        runBlocking {
+            app.preferences.edit { it[assistantProfile] = "default" }
+            app.cache.write(fixture.scope, "beacon-session", "chat-a", protected = true)
+            app.cache.write(academic, "beacon-session", beacon, protected = true)
+            app.cache.write(academic, "selected-session", history, protected = true)
+            app.cache.write(academic.session(beacon), "draft", Draft("Academic Beacon draft").encode(), protected = true)
+        }
+        try {
+            compose.runOnIdle { vm.load("navigation-profiles", "/api/profiles", force = true); vm.toggleSessions(true) }
+            await { vm.data.value["navigation-profiles"]?.rows("profiles")?.any { it.string("display_name") == "Academic" } == true }
+            compose.onNodeWithTag("navigation-profile").performClick()
+            compose.onNodeWithTag("navigation-profile-option:coder").performClick()
+            await { vm.ui.value.profile == "coder" && vm.chat.value.sessionId == history && vm.chat.value.projectionReady }
+            compose.runOnIdle { vm.toggleSessions(true) }
+            compose.onNodeWithTag("navigation-profile").assertTextContains("Academic")
+            compose.onNodeWithTag("history-beacon-row").performScrollTo().performClick()
+            await { vm.ui.value.tab == "Beacon" && vm.isBeaconConversation() && vm.chat.value.projectionReady }
+            compose.runOnIdle { vm.toggleSessions(true) }
+            val index = compose.runOnIdle { vm.refreshSessions(force = true) }
+            runBlocking { index.join() }
+            compose.onNodeWithTag("navigation-profile").assertTextContains("Academic")
+            assertEquals(
+                "Drawer says Academic. Beacon transcript and History must also be Academic.",
+                listOf("coder", beacon, "Synthetic conversation for coder.", "coder:$history"),
+                listOf(vm.ui.value.profile, vm.chat.value.sessionId, vm.chat.value.messages.firstOrNull()?.text,
+                    vm.ui.value.sessions.filter { sessionRowId(it) in setOf(history, "chat-b") }
+                        .joinToString { "${it.string("profile")}:${sessionRowId(it)}" }),
+            )
+            assertEquals("Academic model stays in the composer", "academic-model", vm.chat.value.raw.string("model"))
+            assertEquals("Academic keeps its Beacon draft", "Academic Beacon draft", vm.composer.value.text)
+            assertEquals("Tapping Beacon does not select another profile", "coder", app.auth.read(fixture.scope.origin).profile)
+            val historyRow = hasTestTag("history-row:$history")
+            val drawerId = compose.onNode(hasScrollToNodeAction() and hasAnyDescendant(hasTestTag("history-beacon-row"))).fetchSemanticsNode().id
+            val drawer = compose.onNode(SemanticsMatcher("History drawer") { it.id == drawerId })
+            drawer.performScrollToNode(historyRow)
+            compose.onNode(historyRow).assertExists()
+            compose.onNodeWithTag("history-row:chat-b").assertDoesNotExist()
+
+            drawer.performScrollToNode(hasTestTag("navigation-profile"))
+            compose.onNodeWithTag("navigation-profile").performClick()
+            compose.onNodeWithTag("navigation-profile-option:default").performClick()
+            await { vm.ui.value.tab == "Chat" && vm.ui.value.profile == "default" && vm.chat.value.projectionReady }
+            compose.runOnIdle { vm.toggleSessions(true) }
+            compose.onNodeWithTag("history-beacon-row").performScrollTo().performClick()
+            await { vm.ui.value.tab == "Beacon" && vm.isBeaconConversation() && vm.chat.value.projectionReady }
+            assertEquals("Beacon still opens in the Assistant profile when it is selected", "default", vm.ui.value.profile)
+            assertEquals("chat-a", vm.chat.value.sessionId)
+            assertEquals("Compare the two plans.", vm.chat.value.messages.firstOrNull()?.text)
+
+            compose.runOnIdle { vm.toggleSessions(true) }
+            compose.onNodeWithTag("navigation-profile").performClick()
+            compose.onNodeWithTag("navigation-profile-option:coder").performClick()
+            await { vm.ui.value.tab == "Chat" && vm.ui.value.profile == "coder" && vm.chat.value.sessionId == history && vm.chat.value.projectionReady }
+            compose.runOnIdle { vm.toggleSessions(true) }
+            compose.onNodeWithTag("history-beacon-row").performScrollTo().performClick()
+            await { vm.ui.value.tab == "Beacon" && vm.isBeaconConversation() && vm.chat.value.projectionReady }
+            assertEquals(beacon, vm.chat.value.sessionId)
+            assertEquals("Academic Beacon draft", vm.composer.value.text)
+        } finally {
+            runBlocking {
+                app.preferences.edit { it.remove(assistantProfile); it.remove(stringPreferencesKey("assistant_return")) }
+                for (key in listOf("beacon-session", "beacon-opening", "selected-session")) app.cache.delete(academic, key)
+                for (id in listOf(beacon, history)) app.cache.delete(academic.session(id), "session")
+                app.cache.delete(academic.session(beacon), "draft")
+            }
+        }
+    }
+
+    private enum class BeaconTaskRestore { SavedProfile, RemovedProfile, ReplacedAdmission }
+
+    @Test fun aRestoredBeaconTaskKeepsItsProfileWhileAnotherTaskUsesItsOwn() =
+        restoredBeaconTask(BeaconTaskRestore.SavedProfile)
+
+    @Test fun aRemovedBeaconTaskProfileUsesTheAuthorizedFallbackWithoutSigningOutTheOtherTask() =
+        restoredBeaconTask(BeaconTaskRestore.RemovedProfile)
+
+    @Test fun aRemovedBeaconTaskProfileCannotRestoreThroughAReplacedAdmission() =
+        restoredBeaconTask(BeaconTaskRestore.ReplacedAdmission)
+
+    private fun restoredBeaconTask(scenario: BeaconTaskRestore) = withFixture { first, fixture ->
+        val default = fixture.scope
+        val academic = default.copy(profile = "coder")
+        val origin = stringPreferencesKey("origin")
+        val secondStore = ViewModelStore()
+        val restoredStore = ViewModelStore()
+        val clearedAtInstall = CompletableDeferred<Boolean>()
+        fun start(store: ViewModelStore, state: SavedStateHandle, restore: Boolean = false): BeaconViewModel {
+            runBlocking { app.preferences.edit { it[origin] = "" } }
+            val model = compose.runOnUiThread {
+                ViewModelProvider(store, viewModelFactory { initializer { BeaconViewModel(app, state) } })[BeaconViewModel::class.java]
+                    .also { it.profileSwitchClientFactoryForTest = { auth -> fixture.freshClientFor(auth, app.auth) } }
+            }
+            await { !model.ui.value.restoringSession }
+            val changesCatalog = restore && scenario != BeaconTaskRestore.SavedProfile
+            if (changesCatalog) compose.runOnIdle {
+                fixture.notificationProfiles = listOf("default")
+                fixture.holdNextAuthResponse.set(true)
+                model.beforeClientInstallForTest = {
+                    clearedAtInstall.complete(model.chat.value.messages.isEmpty() && model.composer.value.text.isEmpty() &&
+                        model.ui.value.sessions.isEmpty() && model.authenticatedScope() == null)
+                    if (scenario == BeaconTaskRestore.ReplacedAdmission) app.auth.persist(app.auth.read(default.origin))
+                }
+            }
+            val connecting = compose.runOnIdle { model.connect(default.origin) }
+            if (changesCatalog) {
+                await { fixture.heldAuthRequest.get() != null }
+                assertEquals("The task preview is still labeled with the saved profile", "coder", model.ui.value.profile)
+                assertEquals("Academic task draft", model.composer.value.text)
+                fixture.releaseHeldAuthResponse.set(true)
+            }
+            runBlocking { withTimeout(15_000) { connecting.join() } }
+            if (!restore || scenario != BeaconTaskRestore.ReplacedAdmission) await { model.ui.value.connected }
+            return model
+        }
+        fixture.profileSessionIds = mapOf("default" to setOf("chat-a", "chat-b"))
+        fixture.addProfileConversation("coder", "beacon-task-academic", "Academic Beacon task")
+        fixture.addProfileConversation("coder", "history-task-academic", "Academic task history")
+        saveColdReconnectSignIn(first)
+        runBlocking {
+            app.preferences.edit { it[stringPreferencesKey("assistant_profile")] = "default" }
+            app.cache.write(default, "beacon-session", "chat-a", protected = true)
+            app.cache.write(academic, "beacon-session", "beacon-task-academic", protected = true)
+            app.cache.write(academic, "selected-session", "history-task-academic", protected = true)
+            app.cache.write(academic.session("beacon-task-academic"), "draft", Draft("Academic task draft").encode(), protected = true)
+        }
+        try {
+            compose.runOnIdle { first.switchProfile("coder") }
+            await { first.ui.value.profile == "coder" && first.chat.value.projectionReady }
+            compose.runOnIdle { first.tab("Beacon") }
+            await { first.isBeaconConversation() && first.chat.value.projectionReady }
+            val state = compose.runOnIdle {
+                val handle = BeaconViewModel::class.java.getDeclaredField("saved").apply { isAccessible = true }.get(first) as SavedStateHandle
+                SavedStateHandle(handle.keys().associateWith { handle.get<Any?>(it) })
+            }
+            val second = start(secondStore, SavedStateHandle())
+            compose.runOnIdle { second.switchProfile("default") }
+            await { second.ui.value.profile == "default" && second.chat.value.projectionReady }
+            compose.runOnIdle { second.tab("Beacon") }
+            await { second.isBeaconConversation() && second.chat.value.projectionReady }
+            assertEquals("chat-a", second.chat.value.sessionId)
+            assertEquals("coder", first.ui.value.profile)
+            assertEquals("beacon-task-academic", first.chat.value.sessionId)
+            assertEquals("default", app.auth.read(default.origin).profile)
+
+            val admission = app.auth.read(default.origin).signInAdmission
+            val kept = runBlocking { app.cache.read(academic.session("beacon-task-academic"), "draft") }
+            val restored = start(restoredStore, state, restore = true)
+            when (scenario) {
+                BeaconTaskRestore.SavedProfile -> {
+                    await { restored.isBeaconConversation() && restored.chat.value.projectionReady }
+                    assertEquals("A fresh model restores this task's Beacon tab", "Beacon", restored.ui.value.tab)
+                    assertEquals("coder", restored.ui.value.profile)
+                    assertEquals("beacon-task-academic", restored.chat.value.sessionId)
+                    assertEquals("Synthetic conversation for coder.", restored.chat.value.messages.firstOrNull()?.text)
+                }
+                BeaconTaskRestore.RemovedProfile -> {
+                    await { restored.isBeaconConversation() && restored.chat.value.projectionReady }
+                    assertEquals("The previous projection was cleared before the new client was installed", true,
+                        runBlocking { withTimeout(5_000) { clearedAtInstall.await() } })
+                    assertEquals("default", restored.ui.value.profile)
+                    assertEquals("chat-a", restored.chat.value.sessionId)
+                    assertEquals("Compare the two plans.", restored.chat.value.messages.firstOrNull()?.text)
+                    assertNotEquals("The fallback cannot use Academic's draft", "Academic task draft", restored.composer.value.text)
+                    assertSame(admission, app.auth.read(default.origin).signInAdmission)
+                }
+                BeaconTaskRestore.ReplacedAdmission -> {
+                    assertNull("A replaced admission cannot install the fallback client", restored.client)
+                    assertFalse(restored.ui.value.authenticated)
+                    assertTrue(restored.chat.value.messages.isEmpty())
+                    assertTrue(restored.composer.value.text.isEmpty())
+                    assertEquals("Sign-in changed while reconnecting. Reconnect to use the current account.", restored.ui.value.error)
+                    assertNotSame(admission, app.auth.read(default.origin).signInAdmission)
+                    assertNotNull(app.auth.read(default.origin).signInAdmission)
+                }
+            }
+            assertEquals("The saved Academic draft stays in Academic", kept, runBlocking { app.cache.read(academic.session("beacon-task-academic"), "draft") })
+            assertEquals("Restoring one task leaves the other profile selected for new tasks", "default", app.auth.read(default.origin).profile)
+            assertEquals("default", second.ui.value.profile)
+            assertEquals("chat-a", second.chat.value.sessionId)
+        } finally {
+            fixture.releaseHeldAuthResponse.set(true)
+            compose.runOnUiThread { restoredStore.clear(); secondStore.clear() }
+            runBlocking {
+                for (key in listOf("beacon-session", "beacon-opening", "selected-session")) app.cache.delete(academic, key)
+                for (id in listOf("beacon-task-academic", "history-task-academic")) app.cache.delete(academic.session(id), "session")
+                app.cache.delete(academic.session("beacon-task-academic"), "draft")
+            }
+        }
+    }
+
     @Test fun theAssistantTabUsesItsOwnProfileAndGivesTheChatsProfileBack() = withFixture { vm, fixture ->
         val coder = fixture.scope.copy(profile = "coder")
         runBlocking { app.preferences.edit { it[stringPreferencesKey("assistant_profile")] = "coder" } }
         try {
             await { vm.preferences.value.assistantProfile == "coder" && vm.chat.value.sessionId == "chat-a" && vm.chat.value.projectionReady }
-            compose.runOnIdle { vm.tab("Beacon") }
+            compose.runOnIdle { vm.openAssistant() }
             await { vm.ui.value.tab == "Beacon" && vm.ui.value.profile == "coder" && !vm.ui.value.beaconOpening && vm.chat.value.projectionReady && vm.chat.value.sessionId.startsWith("new-") }
             assertTrue("The assistant's conversation is created in its profile", fixture.requests.any { it.string("method") == "session.create" && it.optJSONObject("params")?.string("profile") == "coder" })
-            assertEquals("The drawer keeps the chats' profile", "default", vm.ui.value.chatProfile)
+            compose.runOnIdle { vm.toggleSessions(true) }
+            compose.onNodeWithTag("navigation-profile").assertTextContains("coder")
             assertTrue("The borrowed profile's assistant conversation is usable", vm.isBeaconConversation())
             compose.waitUntil(5_000) { compose.onAllNodesWithTag("composer-attach").fetchSemanticsNodes().isNotEmpty() }
 
@@ -3985,7 +4381,7 @@ class NativeExperienceUiTest {
         val switchesBefore = fixture.requests.count { it.string("path") == "/api/auth/me" }
         try {
             // Same main-thread step: the preferences flow cannot catch up between the write and the tap.
-            compose.runOnUiThread { runBlocking { app.preferences.edit { it[stringPreferencesKey("assistant_profile")] = "coder" } }; vm.tab("Beacon") }
+            compose.runOnUiThread { runBlocking { app.preferences.edit { it[stringPreferencesKey("assistant_profile")] = "coder" } }; vm.openAssistant() }
             await { vm.ui.value.tab == "Beacon" && vm.ui.value.profile == "coder" && !vm.ui.value.beaconOpening && vm.chat.value.projectionReady && vm.chat.value.sessionId.isNotBlank() }
             assertEquals("One switch to the assistant's profile", switchesBefore + 1, fixture.requests.count { it.string("path") == "/api/auth/me" })
             receipts += "The assistant tab opens in the profile just chosen in Settings, through one switch, without waiting for the settings to reload."
@@ -4019,7 +4415,7 @@ class NativeExperienceUiTest {
         runBlocking { app.preferences.edit { it[stringPreferencesKey("assistant_profile")] = "coder" } }
         try {
             await { vm.preferences.value.assistantProfile == "coder" }
-            compose.runOnIdle { vm.tab("Beacon") }
+            compose.runOnIdle { vm.openAssistant() }
             await { vm.ui.value.tab == "Beacon" && vm.ui.value.profile == "coder" && !vm.ui.value.beaconOpening && vm.chat.value.sessionId.isNotBlank() }
             // Switching is client-side (bindProfile); each switch re-verifies the account with exactly one /api/auth/me.
             val switchesBefore = fixture.requests.count { it.string("path") == "/api/auth/me" }
@@ -4294,16 +4690,27 @@ class NativeExperienceUiTest {
     }
 
     @Test fun leavingTheAssistantTabNeverLeavesItsConversationInChat() = withFixture { vm, fixture ->
-        compose.runOnIdle { vm.newChat() }
-        await { vm.chat.value.sessionId.isBlank() || vm.chat.value.sessionId.startsWith("new-") && !vm.ui.value.newChatOpening }
-        val before = vm.chat.value.sessionId
-        compose.runOnIdle { vm.tab("Beacon") }
-        await { vm.ui.value.tab == "Beacon" && !vm.ui.value.beaconOpening && vm.chat.value.projectionReady && vm.chat.value.sessionId.isNotBlank() && vm.chat.value.sessionId != before }
-        val assistant = vm.chat.value.sessionId
-        compose.runOnIdle { vm.tab("Chat") }
-        compose.waitUntil(5_000) { vm.chat.value.sessionId != assistant }
-        assertEquals("Chat returns to the new chat it had", before, vm.chat.value.sessionId)
-        receipts += "Leaving the assistant tab returns Chat to its own chat, even a new one, never the assistant's conversation."
+        // The assistant profile is a saved phone preference another case can change; this case states its own before it opens the tab.
+        val assistantKey = stringPreferencesKey("assistant_profile")
+        val priorAssistantProfile = runBlocking { app.preferences.data.first()[assistantKey] }
+        runBlocking { app.preferences.edit { it[assistantKey] = fixture.scope.profile } }
+        try {
+            await { vm.preferences.value.assistantProfile == fixture.scope.profile }
+            compose.runOnIdle { vm.newChat() }
+            // Wait for the new chat to have its id: a blank session here let the assistant switch race the open, and Chat came back as a different new chat.
+            await { vm.chat.value.sessionId.startsWith("new-") && !vm.ui.value.newChatOpening }
+            val before = vm.chat.value.sessionId
+            compose.runOnIdle { vm.tab("Beacon") }
+            await { vm.ui.value.tab == "Beacon" && !vm.ui.value.beaconOpening && vm.chat.value.projectionReady && vm.chat.value.sessionId.isNotBlank() && vm.chat.value.sessionId != before }
+            val assistant = vm.chat.value.sessionId
+            compose.runOnIdle { vm.tab("Chat") }
+            // The class-wide wait reports the tab, the assistant session and the saved chat if the switch back stalls.
+            await { vm.chat.value.sessionId != assistant }
+            assertEquals("Chat returns to the new chat it had", before, vm.chat.value.sessionId)
+            receipts += "Leaving the assistant tab returns Chat to its own chat, even a new one, never the assistant's conversation."
+        } finally {
+            runBlocking { app.preferences.edit { if (priorAssistantProfile == null) it.remove(assistantKey) else it[assistantKey] = priorAssistantProfile } }
+        }
     }
 
     @Test fun leavingAssistantThroughSettingsReturnsToChatsAndReenteringFromMoreStaysOnBeacon() = withFixture { vm, fixture ->
@@ -4323,7 +4730,7 @@ class NativeExperienceUiTest {
             await { vm.preferences.value.assistantProfile == "coder" }
             compose.runOnIdle { vm.selectSession("chat-b") }
             await { vm.chat.value.sessionId == "chat-b" && vm.chat.value.projectionReady }
-            compose.runOnIdle { vm.tab("Beacon") }
+            compose.runOnIdle { vm.openAssistant() }
             await { vm.ui.value.tab == "Beacon" && vm.ui.value.profile == "coder" && !vm.ui.value.beaconOpening && vm.chat.value.projectionReady && vm.isBeaconConversation() }
             assistantSession = vm.chat.value.sessionId
 
@@ -4332,7 +4739,7 @@ class NativeExperienceUiTest {
             compose.runOnIdle { vm.tab("Chat") }
             await { vm.ui.value.tab == "Chat" && vm.ui.value.profile == fixture.scope.profile && vm.chat.value.sessionId == "chat-b" && vm.chat.value.projectionReady }
 
-            compose.runOnIdle { vm.more("Settings"); vm.tab("Beacon") }
+            compose.runOnIdle { vm.more("Settings"); vm.openAssistant() }
             await { vm.ui.value.tab == "Beacon" && vm.ui.value.profile == "coder" && !vm.ui.value.beaconOpening && vm.chat.value.sessionId == assistantSession && vm.chat.value.projectionReady }
             receipts += "Leaving Beacon through Settings restores the original chat profile and session once; entering Beacon from More keeps its assistant profile."
         } finally {
@@ -5690,9 +6097,244 @@ class NativeExperienceUiTest {
         assertEquals("Send after dashboard deletion", fixture.requests.single { it.string("method") == "prompt.submit" }.getJSONObject("params").string("text"))
     }
 
-    @Test fun aDeletedHistoryChatRefusesTheSendAndOffersAUsableNewChat() = historyChatStorageRefused(deleted = true)
+    @Test fun aDeletedHistoryChatRefusesTheSendAndOffersAUsableNewChat() = historyChatResumeRefused(deleted = true)
 
-    @Test fun aStorageRefusalForAChatStillInHistoryKeepsTheChatAndTheWords() = historyChatStorageRefused(deleted = false)
+    @Test fun aColdKeptCreateOpensByItselfWithTheSameIdentity() = coldKeptCreate(refused = false)
+
+    @Test fun aRefusedColdKeptCreateWaitsForManualRetry() = coldKeptCreate(refused = true)
+
+    @Test fun aLegacyColdKeptCreateWaitsForManualRetry() = coldKeptCreate(refused = false, canonical = false)
+
+    private fun coldKeptCreate(refused: Boolean, canonical: Boolean = true) = withFixture(canonical = canonical) { vm, fixture ->
+        val owner = fixture.scope
+        saveColdReconnectSignIn(vm)
+        fixture.canonicalTicketAdmission = canonical
+        val active = if (canonical) {
+            val auth = runBlocking { app.auth.read(owner.origin) }
+            fixture.freshClientFor(auth, app.auth).also { it.markAuthPersisted(auth.signInAdmission) }
+        } else fixture.client
+        runBlocking { assertNotNull(NativePairing.link(app, active)) }
+        val creating = compose.runOnIdle {
+            if (vm.client !== active) { vm.client?.closeNative(); field(vm, "client", active) }
+            field(vm, "sourceScope", null)
+            flow<ChatState>(vm, "_chat").value = ChatState()
+            flow<AppState>(vm, "_ui").value = vm.ui.value.copy(initialChatReady = true, setupComplete = true)
+            fixture.holdCreateAcknowledgement = true
+            checkNotNull(vm.openInitialChat())
+        }
+        val identity: String
+        val session: String?
+        try {
+            await { fixture.hasHeldAcknowledgement() }
+            identity = checkNotNull(runBlocking { app.cache.read(owner, "new-chat-attempt") })
+            session = if (canonical) checkNotNull(fixture.createdByRequest[identity]) else null
+            assertEquals(canonical, app.auth.canonicalRequired(owner))
+            assertNull(runBlocking { app.cache.read(owner, "new-chat-shell") })
+            assertNull(runBlocking { app.cache.read(owner, "selected-session") })
+        } finally {
+            compose.runOnIdle { vm.viewModelScope.cancel(); active.closeNative() }
+            runBlocking { withTimeout(15_000) { creating.join() } }
+            fixture.releaseCreateAcknowledgement()
+        }
+        val store = ViewModelStore()
+        val cold = compose.runOnIdle {
+            ViewModelProvider(store, viewModelFactory { initializer { BeaconViewModel(app, SavedStateHandle()) } })[BeaconViewModel::class.java].also {
+                it.profileSwitchClientFactoryForTest = { auth -> fixture.freshClientFor(auth, app.auth) }
+            }
+        }
+        diagnosticVm = cold
+        fun ids() = fixture.requests.filter { it.string("method") == "session.create" }
+            .map { it.getJSONObject("params").string("request_id") }
+        try {
+            if (refused) fixture.failNextCreate = 4001 to "invalid_params"
+            else fixture.holdCreateAcknowledgement = true
+            await { !cold.ui.value.restoringSession }
+            val connect = compose.runOnIdle {
+                flow<AppState>(cold, "_ui").value = cold.ui.value.copy(setupWizard = false, setupComplete = true, setupStep = "done")
+                cold.connect(owner.origin)
+            }
+            runBlocking { withTimeout(25_000) { connect.join() } }
+            if (!canonical) {
+                await { cold.ui.value.newChatError.isNotBlank() && !cold.ui.value.newChatOpening }
+                compose.runOnIdle { repeat(4) { assertNull(cold.openInitialChat()) } }
+                assertEquals("A legacy create cannot replay its request ID", listOf(""), ids())
+                assertEquals(identity, runBlocking { app.cache.read(owner, "new-chat-attempt") })
+                return@withFixture
+            }
+            await { if (refused) cold.ui.value.newChatError.isNotBlank() && !cold.ui.value.newChatOpening
+                else fixture.hasHeldAcknowledgement() || cold.ui.value.newChatError.isNotBlank() }
+            val state = cold.ui.value
+            assertEquals("Cold start must resend the kept request once. Card='${state.newChatError}', error='${state.error}'",
+                listOf(identity, identity), ids())
+            if (refused) {
+                assertEquals("Couldn't open the chat.", cold.ui.value.newChatError)
+                assertEquals(identity, runBlocking { app.cache.read(owner, "new-chat-attempt") })
+                compose.runOnIdle { repeat(4) { assertNull(cold.openInitialChat()) } }
+                assertEquals("Repeated triggers wait for the owner after the refusal", listOf(identity, identity), ids())
+                compose.runOnIdle { cold.retryInitialChat() }
+            } else {
+                assertTrue(cold.ui.value.newChatOpening)
+                assertEquals("", cold.ui.value.newChatError)
+                compose.runOnIdle { repeat(4) { assertNull(cold.openInitialChat()) } }
+                assertEquals(listOf(identity, identity), ids())
+                fixture.releaseCreateAcknowledgement()
+            }
+            await { cold.chat.value.sessionId == session && cold.chat.value.projectionReady && !cold.ui.value.newChatOpening }
+            assertEquals(List(if (refused) 3 else 2) { identity }, ids())
+            assertEquals(mapOf(identity to session), fixture.createdByRequest.toMap())
+            assertNull(runBlocking { app.cache.read(owner, "new-chat-attempt") })
+        } finally {
+            fixture.releaseCreateAcknowledgement()
+            compose.runOnIdle { cold.client?.closeNative(); store.clear() }
+        }
+    }
+
+    @Test fun aMissingNativeResumeOffersRetryInANewChat() = historyChatResumeRefused(deleted = true, resumeNotFound = true)
+
+    @Test fun retryAfterColdOpenOfADeletedSavedChat() = deletedSavedChatAction("Retry")
+
+    @Test fun sendAfterColdOpenOfADeletedSavedChat() = deletedSavedChatAction("Send")
+
+    @Test fun drawerNewAfterColdOpenOfADeletedSavedChat() = deletedSavedChatAction("New chat")
+
+    @Test fun retryAfterColdOpenOfADeletedChatWithAnUnconfirmedCreate() = deletedSavedChatAction("Retry", lostCreate = true)
+
+    @Test fun sendAfterColdOpenOfADeletedChatWithAnUnconfirmedCreate() = deletedSavedChatAction("Send", lostCreate = true)
+
+    @Test fun drawerNewAfterColdOpenOfADeletedChatWithAnUnconfirmedCreate() = deletedSavedChatAction("New chat", lostCreate = true)
+
+    @Test fun drawerNewAfterDeletingAChatWithAnAcceptedReceipt() = deletedSavedChatAction("New chat", acceptedReceipt = true)
+
+    @Test fun sendAfterDeletingAChatWithAnAcceptedReceiptOffersAUsableRetry() = deletedSavedChatAction("Send", acceptedReceipt = true)
+
+    private fun deletedSavedChatAction(action: String, lostCreate: Boolean = false, acceptedReceipt: Boolean = false) =
+        withFixture(canonical = true) { vm, fixture ->
+        val owner = fixture.scope
+        if (lostCreate || acceptedReceipt) {
+            saveColdReconnectSignIn(vm)
+            runBlocking { assertNotNull(NativePairing.link(app, checkNotNull(vm.client))) }
+        }
+        val old = if (lostCreate) {
+            compose.runOnIdle {
+                field(vm, "sourceScope", null)
+                flow<ChatState>(vm, "_chat").value = ChatState()
+                flow<AppState>(vm, "_ui").value = vm.ui.value.copy(initialChatReady = true, setupComplete = true)
+                fixture.loseNextCreateAnswer = true
+                vm.newChat()
+            }
+            await { vm.ui.value.newChatError.isNotBlank() && !vm.ui.value.newChatOpening }
+            fixture.createdByRequest.values.single()
+        } else openFixtureFirstChat(vm)
+        if (acceptedReceipt) {
+            fixture.persistCanonicalUserRows = true
+            fixture.persistTerminalMessages = true
+            val subscriptions = fixture.streamSubscriptions.get()
+            compose.runOnIdle { vm.composer(TextFieldValue("Saved first prompt")); vm.send() }
+            await { vm.chat.value.streamId.isNotBlank() && fixture.streamSubscriptions.get() > subscriptions &&
+                fixture.snapshot(old).rows("messages").any { it.string("role") == "user" } }
+            fixture.nativeTurnStatus = "idle"
+            fixture.emitNativeEvent("message.complete", json("text" to "Saved first reply"))
+        } else {
+            fixture.sessions.getValue(old).getJSONArray("messages")
+                .put(json("role" to "user", "text" to "Saved first prompt", "id" to 1))
+                .put(json("role" to "assistant", "text" to "Saved first reply", "id" to 2))
+            compose.runOnIdle { vm.selectSession(old, reopen = true) }
+            runBlocking { withTimeout(20_000) { kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.Main) { vm.awaitSelection() } } }
+        }
+        await { vm.chat.value.streamId.isBlank() && vm.chat.value.messages.any { it.text == "Saved first reply" } }
+        if (acceptedReceipt) {
+            assertTrue("the old chat has a saved reply", fixture.snapshot(old).rows("messages").any { it.string("role") == "assistant" })
+            await { vm.chat.value.queued.any { it.text == "Saved first prompt" && it.state == "accepted" } }
+        }
+        val requestId = fixture.createdByRequest.entries.single { it.value == old }.key
+        val path = "/api/sessions/$old"
+        runBlocking {
+            assertEquals(old, app.cache.read(owner, "selected-session"))
+            if (lostCreate) assertEquals(requestId, app.cache.read(owner, "new-chat-attempt"))
+            val revision = fixture.client.nativeGet("$path/mutation-snapshot").getInt("runtime_revision")
+            val delete = okhttp3.Request.Builder()
+                .url(fixture.client.url(path, mapOf("expected_revision" to revision.toString())))
+                .method("DELETE", null)
+                .build()
+            fixture.client.http.newCall(delete).execute().use { assertEquals(200, it.code) }
+            fixture.client.http.newCall(fixture.client.request(path).build()).execute().use { assertEquals(404, it.code) }
+            assertTrue(requestId in fixture.retiredRequests)
+            assertEquals(old, app.cache.read(owner, "selected-session"))
+        }
+
+        // Drop the connection and visible chat, keeping its saved selection so connect must reopen the deleted id.
+        val oldRequests = fixture.requests.size
+        val oldNotices = noticeLog.size
+        val opening = compose.runOnIdle {
+            vm.client?.closeNative()
+            field(vm, "client", null)
+            field(vm, "sourceScope", null)
+            flow<ChatState>(vm, "_chat").value = ChatState()
+            flow<AppState>(vm, "_ui").value = vm.ui.value.copy(connected = false, initialChatReady = false)
+            vm.connect(owner.origin)
+        }
+        runBlocking { withTimeout(25_000) { opening.join(); kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.Main) { vm.awaitSelection() } } }
+        assertTrue("cold connect reads the deleted selection", fixture.requests.drop(oldRequests).any { it.string("path") == path })
+        fun replacementReady() = vm.chat.value.sessionId.startsWith("new-") && vm.chat.value.sessionId != old &&
+            vm.chat.value.projectionReady && !vm.ui.value.newChatOpening && vm.ui.value.newChatError.isBlank()
+        await { replacementReady() || vm.canComposeInitialChat() && vm.ui.value.newChatError.isNotBlank() && !vm.ui.value.newChatOpening ||
+            acceptedReceipt && vm.chat.value.sessionId == old && vm.chat.value.status.startsWith("Chat unavailable") }
+        val cardBeforeAction = vm.ui.value.newChatError
+        if (cardBeforeAction.isNotBlank()) capture("cold-deleted-saved-before-" + action.lowercase().replace(' ', '-'))
+
+        val words = "Kept words after deletion"
+        if (vm.ui.value.showSessions) compose.runOnIdle { vm.toggleSessions(false) }
+        if (!acceptedReceipt || action == "Send") compose.onNodeWithTag("message-input").performTextReplacement(words)
+        if (action == "Retry" && cardBeforeAction.isNotBlank()) compose.onNodeWithText(shown("Retry")).performClick()
+        if (action == "New chat") {
+            compose.onNodeWithTag("navigation-toggle").performClick()
+            compose.onNodeWithTag("navigation-new-chat").performClick()
+        }
+        fun awaitRecovery(condition: () -> Boolean) {
+            try {
+                await(condition)
+            } catch (error: AssertionError) {
+                capture("cold-deleted-saved-after-" + action.lowercase().replace(' ', '-'))
+                throw AssertionError("Deleted saved chat stranded $action. Card before='$cardBeforeAction', " +
+                    "after='${vm.ui.value.newChatError}', refusal='${vm.sendRefusal()}', draft='${vm.composer.value.text}', notices=$noticeLog", error)
+            }
+        }
+        if (action != "Send") {
+            awaitRecovery { replacementReady() }
+            if (acceptedReceipt) compose.onNodeWithTag("message-input").performTextReplacement(words)
+            else assertEquals(words, vm.composer.value.text)
+        }
+        compose.onNodeWithTag("message-send").assertIsEnabled().performClick()
+        fun sends() = fixture.requests.drop(oldRequests).filter { it.string("method") == "prompt.submit" }
+        if (acceptedReceipt && action == "Send") {
+            awaitRecovery { sends().isNotEmpty() || vm.chat.value.queued.any { it.text == words && it.notSent() } }
+            if (sends().isEmpty()) {
+                val kept = vm.chat.value.queued.single { it.text == words && it.notSent() }
+                assertEquals(CHAT_GONE_OUTCOME, kept.outcome)
+                // Send publishes the row before refreshing History and opening its drawer.
+                awaitRecovery { vm.ui.value.showSessions }
+                compose.runOnIdle { vm.toggleSessions(false) }
+                compose.onNodeWithTag("queue-retry:${kept.id}").assertIsDisplayed().performClick()
+            }
+        }
+        awaitRecovery { replacementReady() && sends().isNotEmpty() }
+        compose.waitForIdle()
+        val sent = sends().single().getJSONObject("params")
+        assertEquals(words, sent.string("text"))
+        assertEquals(vm.chat.value.sessionId, sent.string("session_id"))
+        if (lostCreate) {
+            val attempts = fixture.requests.drop(oldRequests).filter { it.string("method") == "session.create" }
+                .map { it.getJSONObject("params").string("request_id") }
+            assertEquals(2, attempts.size)
+            assertEquals(requestId, attempts.first())
+            assertTrue(attempts.last().isNotBlank() && attempts.last() != requestId)
+        }
+        val notices = noticeLog.drop(oldNotices)
+        assertFalse("deleted chats never show the generic failure: $notices",
+            notices.any { "Hermes couldn't do that" in it })
+    }
+
+    @Test fun aStorageRefusalForAChatStillInHistoryKeepsTheChatAndTheWords() = historyChatResumeRefused(deleted = false)
 
     @Test fun aDeletedHistoryChatSettlesItsWaitingRowsBeforeSendRecovers() = waitingHistoryRows(sendBeforeProof = false)
     @Test fun sendJoinsTheHeldHistoryLookupBeforeRecoveringADeletedChat() = waitingHistoryRows(sendBeforeProof = true)
@@ -5786,9 +6428,25 @@ class NativeExperienceUiTest {
         deletedHistoryRetryAtTheLimit(kept = false, refuse = true)
 
     @Test fun anInlineDeletedHistoryRetryBelowTheRealCapSendsOnce() =
-        deletedHistoryRetryAtTheLimit(kept = false)
+        withIsolatedProjectionCache { deletedHistoryRetryAtTheLimit(kept = false) }
 
-    @Test fun aDeletedHistoryRetryThatWouldOverflowTheSourceBoxCreatesNoChat() = withFixture(canonical = true) { vm, fixture ->
+    @Test fun aDeletedHistoryRetryThatWouldOverflowTheSourceBoxCreatesNoChat() =
+        withIsolatedProjectionCache { checkDeletedHistoryRetrySourceOverflow() }
+
+    private fun withIsolatedProjectionCache(block: () -> Unit) {
+        val cache = BeaconApplication::class.java.getDeclaredField("cache\$delegate").apply { isAccessible = true }
+        val original = cache.get(app)
+        val database = Room.inMemoryDatabaseBuilder(app, ProjectionDb::class.java).build()
+        try {
+            compose.runOnUiThread { cache.set(app, lazyOf(ProjectionCache(database, app.cipher))) }
+            block()
+        } finally {
+            try { compose.runOnUiThread { cache.set(app, original) } }
+            finally { database.close() }
+        }
+    }
+
+    private fun checkDeletedHistoryRetrySourceOverflow() = withFixture(canonical = true) { vm, fixture ->
         val owner = fixture.scope
         val scope = owner.session("chat-b")
         val row = QueuedMessage("Retry this small row")
@@ -5820,6 +6478,136 @@ class NativeExperienceUiTest {
             assertEquals(history, runBlocking { app.cache.read(owner, DELETED_HISTORY_KIND) })
             compose.onNodeWithTag("queue-retry:${row.id}").assertExists()
         } finally {
+            runBlocking { app.cache.delete(scope, "draft") }
+        }
+    }
+
+    @Test fun aHeldCanonicalRetryCreateWhoseSourceBoxFillsKeepsTheSourceAndReusesItsTarget() =
+        withIsolatedProjectionCache { heldRetryCreateWithFullSource(canonical = true) }
+
+    @Test fun aHeldLegacyRetryCreateWhoseSourceBoxFillsKeepsTheSourceAndReusesItsTarget() =
+        withIsolatedProjectionCache { heldRetryCreateWithFullSource(canonical = false) }
+
+    /**
+     * REVIEW-DELTA21 SHOULD 3: Retry's create is held while another window fills the source box's headroom, so staging
+     * refuses for size. The source must stay visible, and the one empty target must serve the next Retry on both sockets.
+     */
+    private fun heldRetryCreateWithFullSource(canonical: Boolean) = withFixture(canonical = canonical) { vm, fixture ->
+        val owner = fixture.scope
+        val scope = owner.session("chat-b")
+        val source = File.createTempFile("retry-headroom-", ".png", app.cacheDir)
+        val bitmap = Bitmap.createBitmap(4, 4, Bitmap.Config.ARGB_8888)
+        try { source.outputStream().use { assertTrue(bitmap.compress(Bitmap.CompressFormat.PNG, 100, it)) } }
+        finally { bitmap.recycle() }
+        val bytes = source.readBytes()
+        val id = java.util.UUID.randomUUID().toString()
+        val kept = ChatAttachmentStore.adopt(source, id, owner = scope)
+        val attachment = json("id" to id, "scope_key" to scope.key, "name" to "retry.png", "mime" to "image/png",
+            "size" to bytes.size, "staged_file" to true)
+        val row = QueuedMessage("Retry while the source box fills", attachments = listOf(attachment))
+        fixture.stagedFileRelay = true
+        var replacement: dev.hermes.android.data.BeaconClient? = null
+        try {
+            openDeletedRetrySource(vm, fixture, scope, row)
+            fun size(draft: Draft) = draft.encode().toByteArray().size + APP_CIPHER_OVERHEAD
+            fun hash(value: String) = java.security.MessageDigest.getInstance("SHA-256")
+                .digest(value.toByteArray()).joinToString("") { "%02x".format(it) }
+            fun box(fillerChars: Int, secondChars: Int? = null): Draft {
+                val filler = QueuedMessage("Saved filler", id = "filler", createdAt = 0, state = "settled", rowId = "filler", outcome = CHAT_GONE_OUTCOME, attachments = listOf(
+                    json("name" to "filler.bin", "scope_key" to scope.key, "staged_base64" to "A".repeat(fillerChars))))
+                val rows = mutableListOf(row, filler)
+                secondChars?.let { rows += QueuedMessage("Second window row " + "y".repeat(it), id = "second", createdAt = 0, state = "settled", rowId = "second", outcome = CHAT_GONE_OUTCOME) }
+                return Draft(queued = rows)
+            }
+            // Leave 4 KiB, enough for the Retry marker and one ordinary row; the second window fills it exactly.
+            var fillerChars = MAX_PROJECTION_BYTES - 4096
+            while (size(box(fillerChars)) > MAX_PROJECTION_BYTES - 4096) fillerChars -= (size(box(fillerChars)) - (MAX_PROJECTION_BYTES - 4096)).coerceAtLeast(1)
+            while (size(box(fillerChars + 1)) <= MAX_PROJECTION_BYTES - 4096) fillerChars++
+            assertTrue("the padded source box leaves room for the marker and the second window", size(box(fillerChars)) in MAX_PROJECTION_BYTES - 4096..MAX_PROJECTION_BYTES - 3000)
+            runBlocking { app.cache.write(scope, "draft", box(fillerChars).encode(), protected = true) }
+            val admission = checkNotNull(app.auth.read(owner.origin).signInAdmission)
+            // The prepare step sizes the source with the 256-byte placeholder target id and passes.
+            assertTrue("the prepare step fits", run {
+                val placeholder = box(fillerChars).copy(queued = box(fillerChars).queued.map {
+                    if (it.id == row.id) it.copy(submissionId = "s".repeat(36),
+                        deletedRetryChat = "0".repeat(dev.hermes.android.data.MAX_NATIVE_SESSION_ID_LENGTH),
+                        deletedRetryAdmission = admission.id) else it
+                })
+                size(placeholder) <= MAX_PROJECTION_BYTES
+            })
+            System.gc()
+            heapStep("before-retry")
+
+            val createsBefore = fixture.requests.count { it.string("method") == "session.create" }
+            val sessionsBefore = fixture.sessions.keys.toSet()
+            fixture.holdCreateAcknowledgement = true
+            val retry = checkNotNull(compose.runOnIdle { vm.retryQueued(row.id) })
+            val holdDeadline = android.os.SystemClock.elapsedRealtime() + 90_000
+            while (!fixture.hasHeldAcknowledgement() && !retry.isCompleted && android.os.SystemClock.elapsedRealtime() < holdDeadline) Thread.sleep(200)
+            InstrumentationRegistry.getInstrumentation().sendStatus(2, android.os.Bundle().apply {
+                putString("retry_headroom_hold", "held=${fixture.hasHeldAcknowledgement()} done=${retry.isCompleted} " +
+                    "notice=${vm.ui.value.notice} error=${vm.ui.value.error} chat=${vm.chat.value.sessionId} " +
+                    "methods=${fixture.requests.takeLast(6).map { it.string("method") }}")
+            })
+            assertTrue("The harness holds the Retry create", fixture.hasHeldAcknowledgement())
+            // The second window's checkpoint uses the remaining headroom while the create is held.
+            var extra = MAX_PROJECTION_BYTES - size(box(fillerChars)) - 128
+            while (extra > 0 && size(box(fillerChars, extra)) > MAX_PROJECTION_BYTES - 4) extra -= 32
+            while (size(box(fillerChars, extra + 1)) <= MAX_PROJECTION_BYTES - 4) extra++
+            val secondRow = QueuedMessage("Second window row " + "y".repeat(extra), id = "second", createdAt = 0, state = "settled", rowId = "second", outcome = CHAT_GONE_OUTCOME)
+            runBlocking { app.cache.changeBox(scope) { it?.copy(queued = it.queued + secondRow) } }
+            heapStep("after-change-box")
+            var fullRaw: String? = checkNotNull(runBlocking { app.cache.read(scope, "draft") })
+            assertEquals("the second window fills the box", MAX_PROJECTION_BYTES - 4, checkNotNull(fullRaw).toByteArray().size + APP_CIPHER_OVERHEAD)
+            val fullHash = hash(checkNotNull(fullRaw))
+            fullRaw = null
+            System.gc()
+            fixture.releaseCreateAcknowledgement()
+            runBlocking { withTimeout(180_000) { retry.join() } }
+            heapStep("after-retry")
+
+            assertEquals("A size refusal uses the existing line", "Too large to send.", vm.ui.value.notice)
+            assertTrue("the source file stays", kept.isFile)
+            assertArrayEquals(bytes, kept.readBytes())
+            assertEquals("the source box and its rows stay", fullHash,
+                hash(checkNotNull(runBlocking { app.cache.read(scope, "draft") })))
+            val firstTarget = vm.chat.value.sessionId
+            val firstConfirmedDeleted = vm.chat.value.confirmedDeleted
+            assertTrue("the source row is still waiting in the box",
+                Draft.decodeStored(checkNotNull(runBlocking { app.cache.read(scope, "draft") })).queued.any { it.id == row.id && it.inBox() })
+            val firstTargets = fixture.sessions.keys - sessionsBefore
+            assertEquals("The first Retry made one target", 1, fixture.requests.count { it.string("method") == "session.create" } - createsBefore)
+            assertEquals("One target chat exists", 1, firstTargets.size)
+
+            // The other window's row goes; Retry again without a saved target.
+            runBlocking { app.cache.write(scope, "draft", box(fillerChars).encode(), protected = true) }
+            val savedAuth = app.auth.read(owner.origin)
+            replacement = fixture.freshClientFor(savedAuth).also { it.markAuthPersisted(checkNotNull(savedAuth.signInAdmission)) }
+            compose.runOnIdle { field(vm, "client", replacement) }
+            System.gc()
+            compose.runOnIdle { vm.selectSession(scope.session, reopen = true, localOnly = true) }
+            runBlocking { withTimeout(120_000) { vm.awaitSelection() } }
+            assertTrue(vm.chat.value.confirmedDeleted)
+            val second = checkNotNull(compose.runOnIdle { vm.retryQueued(row.id) })
+            runBlocking { withTimeout(180_000) { second.join() } }
+
+            val creates = fixture.requests.count { it.string("method") == "session.create" } - createsBefore
+            val newTargets = fixture.sessions.keys - sessionsBefore
+            val prompts = fixture.requests.filter { it.string("method") == "prompt.submit" }
+            InstrumentationRegistry.getInstrumentation().sendStatus(2, android.os.Bundle().apply {
+                putString("retry_headroom", "canonical=$canonical creates=$creates targets=${newTargets.size} prompts=${prompts.size} " +
+                    "chat=${vm.chat.value.sessionId} notice=${vm.ui.value.notice}")
+            })
+            if (!canonical) assertEquals("One Retry gives at most one chat", 1, creates)
+            assertEquals("The source stays visible after the refusal", scope.session, firstTarget)
+            assertTrue("the source is still the confirmed deleted chat", firstConfirmedDeleted)
+            if (canonical) assertEquals("One Retry gives at most one chat", 1, creates)
+            assertEquals("Only one target chat exists", 1, newTargets.size)
+        } finally {
+            fixture.releaseCreateAcknowledgement()
+            replacement?.closeNative()
+            kept.delete()
+            source.delete()
             runBlocking { app.cache.delete(scope, "draft") }
         }
     }
@@ -6137,6 +6925,8 @@ class NativeExperienceUiTest {
                     assertTrue(prompts().isEmpty())
                     assertEquals(originalSource, runBlocking { app.cache.read(scope, "draft") })
                     assertEquals(originalTarget, runBlocking { app.cache.read(target, "draft") })
+                    assertEquals("The replacement identity is on screen", saved.scope().owner, vm.client?.scope?.owner)
+                    assertEquals("The invalidated authority leaves no source on screen", "", vm.chat.value.sessionId)
                 } else if (pending != null) {
                     assertTrue(vm.chat.value.confirmedDeleted)
                     val retry = checkNotNull(compose.runOnIdle { vm.retryQueued(row.id) })
@@ -6185,7 +6975,10 @@ class NativeExperienceUiTest {
             }
         } }
 
-    @Test fun aLegacyInlineAttachmentRetriesOnceFromDeletedHistory() = withFixture(canonical = true) { vm, fixture ->
+    @Test fun aLegacyInlineAttachmentRetriesOnceFromDeletedHistory() =
+        withIsolatedProjectionCache { checkLegacyInlineDeletedHistoryRetry() }
+
+    private fun checkLegacyInlineDeletedHistoryRetry() = withFixture(canonical = true) { vm, fixture ->
         val scope = fixture.scope.session("chat-b")
         val bytes = ByteArray(5 * 1024 * 1024) { (it % 127).toByte() }
         val inline = json("id" to java.util.UUID.randomUUID().toString(), "state" to "ready", "scope_key" to scope.key,
@@ -6196,7 +6989,9 @@ class NativeExperienceUiTest {
         openDeletedRetrySource(vm, fixture, scope, row)
         val retry = checkNotNull(compose.runOnIdle { vm.retryQueued(row.id) })
         runBlocking { withTimeout(90_000) { retry.join() } }
-        val prompt = fixture.requests.single { it.string("method") == "prompt.submit" }.getJSONObject("params")
+        val submissions = fixture.requests.filter { it.string("method") == "prompt.submit" }
+        assertEquals("Inline Retry must submit the kept message once. Notice='${vm.ui.value.notice}', error='${vm.ui.value.error}'", 1, submissions.size)
+        val prompt = submissions.single().getJSONObject("params")
         assertEquals(row.text, prompt.string("text"))
         val attachment = fixture.requests.single { it.string("method") == "image.attach_bytes" }.getJSONObject("params")
         assertArrayEquals(bytes, android.util.Base64.decode(attachment.string("content_base64"), android.util.Base64.DEFAULT))
@@ -6210,7 +7005,7 @@ class NativeExperienceUiTest {
         withStallLink(fixture.client) {
             openDeletedRetrySource(vm, fixture, scope, row)
             compose.onNodeWithTag("navigation-toggle").performClick()
-            runBlocking { withTimeout(15_000) { compose.runOnIdle { vm.refreshSessions(joinActive = true) }.join() } }
+            runBlocking { withTimeout(15_000) { compose.runOnIdle { vm.refreshSessions() }.join() } }
             compose.onNodeWithTag("history-row:${scope.session}").assertIsDisplayed()
             val otherProfile = json("session_id" to "other-profile", "_local_deleted" to true,
                 "_scope_key" to owner.copy(profile = "coder").key)
@@ -6241,7 +7036,7 @@ class NativeExperienceUiTest {
         withStallLink(fixture.client) {
             openDeletedRetrySource(first, fixture, scope, QueuedMessage("Keep while both windows are open"))
             compose.onNodeWithTag("navigation-toggle").performClick()
-            runBlocking { withTimeout(15_000) { compose.runOnIdle { first.refreshSessions(joinActive = true) }.join() } }
+            runBlocking { withTimeout(15_000) { compose.runOnIdle { first.refreshSessions() }.join() } }
             compose.onNodeWithTag("history-row:${scope.session}").assertIsDisplayed()
 
             val auth = app.auth.read(owner.origin)
@@ -6257,7 +7052,7 @@ class NativeExperienceUiTest {
                         it.toggleSessions(show = true)
                     }
                 }
-                runBlocking { withTimeout(15_000) { compose.runOnIdle { second.refreshSessions(joinActive = true) }.join() } }
+                runBlocking { withTimeout(15_000) { compose.runOnIdle { second.refreshSessions() }.join() } }
                 val removed = compose.runOnIdle {
                     listOf(first, second).forEach { model ->
                         val state = model.ui.value
@@ -6296,7 +7091,7 @@ class NativeExperienceUiTest {
         withStallLink(fixture.client) {
             openDeletedRetrySource(vm, fixture, scope, QueuedMessage("Keep a local History row"))
             compose.onNodeWithTag("navigation-toggle").performClick()
-            runBlocking { withTimeout(15_000) { compose.runOnIdle { vm.refreshSessions(joinActive = true) }.join() } }
+            runBlocking { withTimeout(15_000) { compose.runOnIdle { vm.refreshSessions() }.join() } }
             compose.onNodeWithTag("history-row:${scope.session}").assertIsDisplayed()
             val original = NativePairing.capture(owner)
             pairing.registerOnSharedPreferenceChangeListener(listener)
@@ -6531,7 +7326,7 @@ class NativeExperienceUiTest {
         assertNull(runBlocking { app.cache.read(scope, "pending") })
     }
 
-    private fun historyChatStorageRefused(deleted: Boolean) = withFixture(canonical = true) { vm, fixture ->
+    private fun historyChatResumeRefused(deleted: Boolean, resumeNotFound: Boolean = false) = withFixture(canonical = true) { vm, fixture ->
         compose.onNodeWithTag("navigation-toggle").performClick()
         compose.onNodeWithTag("history-row:chat-b").performClick()
         await { vm.chat.value.sessionId == "chat-b" && vm.chat.value.projectionReady }
@@ -6541,10 +7336,22 @@ class NativeExperienceUiTest {
             (watch.get(vm) as? Job)?.cancel()
             fixture.client.closeNative()
             if (deleted) fixture.deleteOnHermes("chat-b")
-            fixture.storageUnavailableOnResume = "chat-b"
+            if (!resumeNotFound) fixture.storageUnavailableOnResume = "chat-b"
         }
         compose.onNodeWithTag("message-input").performTextReplacement("Keep the History draft")
         compose.onNodeWithTag("message-send").assertIsEnabled().performClick()
+        if (resumeNotFound) {
+            await { vm.chat.value.queued.any { it.notSent() && it.text == "Keep the History draft" } }
+            val kept = vm.chat.value.queued.single { it.notSent() && it.text == "Keep the History draft" }
+            if (vm.ui.value.showSessions) compose.runOnIdle { vm.toggleSessions(false) }
+            compose.onNodeWithTag("queue-retry:${kept.id}").assertIsDisplayed().performClick()
+            await { fixture.requests.any { it.string("method") == "prompt.submit" } }
+            val sent = fixture.requests.single { it.string("method") == "prompt.submit" }.getJSONObject("params")
+            assertEquals("Keep the History draft", sent.string("text"))
+            assertNotEquals("chat-b", sent.string("session_id"))
+            assertEquals(vm.chat.value.sessionId, sent.string("session_id"))
+            return@withFixture
+        }
         if (!deleted) {
             await { vm.chat.value.queued.any { it.notSent() && it.text == "Keep the History draft" } }
             assertEquals("chat-b", vm.chat.value.sessionId)
@@ -8453,16 +9260,30 @@ class NativeExperienceUiTest {
     }
 
     /** G3G (#379). The same, with no wait at all between the two switches: the second is asked for before the first has finished. */
-    @Test fun switchingTwiceInARowEndsOnTheLastProfileAskedFor() = withFixture { vm, _ ->
-        compose.runOnIdle { vm.switchProfile("coder") }
-        awaitProfileChat(vm, "coder")
-        val coderChat = vm.chat.value.sessionId
-        compose.runOnIdle { vm.switchProfile("default"); vm.switchProfile("coder") }
-        awaitProfileChat(vm, "coder", "it is the coder's own chat" to { vm.chat.value.sessionId == coderChat })
-        compose.waitForIdle()
-        assertEquals("coder", vm.client?.scope?.profile)
-        assertEquals("coder", vm.ui.value.profile)
-        assertEquals(coderChat, vm.chat.value.sessionId)
+    @Test fun switchingTwiceInARowEndsOnTheLastProfileAskedFor() {
+        var scopes = emptyList<Scope>()
+        fun forgetFixtureProfileChats() = runBlocking {
+            val kinds = listOf("new-chat-attempt", "new-chat-shell", "initial-draft", "selected-session", "conversation-index")
+            for (scope in scopes) for (kind in kinds) app.cache.delete(scope, kind)
+        }
+
+        try {
+            withFixture { vm, fixture ->
+                scopes = listOf(fixture.scope, fixture.scope.copy(profile = "coder"))
+                forgetFixtureProfileChats()
+                compose.runOnIdle { vm.switchProfile("coder") }
+                awaitProfileChat(vm, "coder")
+                val coderChat = vm.chat.value.sessionId
+                compose.runOnIdle { vm.switchProfile("default"); vm.switchProfile("coder") }
+                awaitProfileChat(vm, "coder", "it is the coder's own chat" to { vm.chat.value.sessionId == coderChat })
+                compose.waitForIdle()
+                assertEquals("coder", vm.client?.scope?.profile)
+                assertEquals("coder", vm.ui.value.profile)
+                assertEquals(coderChat, vm.chat.value.sessionId)
+            }
+        } finally {
+            forgetFixtureProfileChats()
+        }
     }
 
     /**
@@ -8627,7 +9448,7 @@ class NativeExperienceUiTest {
 
     @Test fun connectionSummaryAndSignOutRequireTheExplicitConfirmation() = withFixture { vm, fixture ->
         compose.runOnIdle { vm.more("Connection") }
-        compose.onNode(hasText("synthetic-owner") and hasAnyAncestor(hasTestTag("settings-connection-page")), useUnmergedTree = true).assertExists()
+        compose.onNode(hasText(fixture.scope.owner) and hasAnyAncestor(hasTestTag("settings-connection-page")), useUnmergedTree = true).assertExists()
         compose.onNode(hasText(fixture.scope.profile) and hasAnyAncestor(hasTestTag("settings-connection-page")), useUnmergedTree = true).assertExists()
         compose.onNodeWithText("Technical details").assertDoesNotExist()
         compose.onNodeWithText("Account identifier").assertDoesNotExist()
@@ -8863,12 +9684,15 @@ class NativeExperienceUiTest {
         await { compose.onAllNodesWithText("Delete chat").fetchSemanticsNodes().isNotEmpty() }
         compose.onAllNodesWithText("Delete conversation").assertCountEquals(0)
         compose.onNodeWithText("Delete", useUnmergedTree = true).performClick()
-        await { vm.form.value?.error == "Stop the reply before deleting this chat." }
+        await { vm.ui.value.error == "Stop the reply before deleting this chat." }
+        assertNull("The delete dialog closes at the tap", vm.form.value)
         await { vm.submittingForm.value.isBlank() }
         assertTrue(fixture.sessions.containsKey(branch))
         assertFalse(fixture.closedSessions.contains(branch))
         fixture.sessions[branch] = fixture.sessions.getValue(branch).copy().put("running", false)
         fixture.deleteMissingAfterClose = true
+        menu("Delete conversation")
+        await { compose.onAllNodesWithText("Delete chat").fetchSemanticsNodes().isNotEmpty() }
         compose.onNodeWithText("Delete", useUnmergedTree = true).assertIsEnabled()
         compose.onNodeWithText("Delete", useUnmergedTree = true).performClick()
         try { await { !fixture.sessions.containsKey(branch) && vm.chat.value.sessionId != branch && !vm.ui.value.newChatOpening } }
@@ -8933,7 +9757,8 @@ class NativeExperienceUiTest {
         assertEquals("Synthetic owner", fixture.memoryNotes["user"])
         fixture.rejectMemorySave = false
         compose.onNodeWithText("Save notes").performScrollTo().performClick()
-        await { vm.phoneSettings.memory.value.editing.isBlank() }
+        // The editor closes when the app takes the save; the fixture sees it a request later. Wait for the saved note too.
+        await { vm.phoneSettings.memory.value.editing.isBlank() && fixture.memoryNotes["user"] == "Prefers evidence and clear answers." }
         assertEquals("Prefers evidence and clear answers.", fixture.memoryNotes["user"])
         assertEquals("Prefers quiet places", fixture.memoryNotes["memory"])
         compose.onNodeWithText("Agent notes").performScrollTo().performClick()
@@ -9156,6 +9981,14 @@ class NativeExperienceUiTest {
                 dev.hermes.android.ui.TranscriptScrollProbe.state?.let { current ->
                     !current.canScrollForward && current.layoutInfo.visibleItemsInfo.any { it.key == id.toString() }
                 } == true
+            }
+            // The layout reports the row before its semantics node is marked displayed after an instant follow; wait for that frame.
+            try {
+                compose.waitUntil(15_000) { runCatching { compose.onNodeWithTag("message-row:$id").assertIsDisplayed() }.isSuccess }
+            } catch (error: androidx.compose.ui.test.ComposeTimeoutException) {
+                val current = list()
+                val reason = runCatching { compose.onNodeWithTag("message-row:$id").assertIsDisplayed() }.exceptionOrNull()?.message
+                throw AssertionError("Show row $id: $reason; count=${current.layoutInfo.totalItemsCount}, visible=${current.layoutInfo.visibleItemsInfo.map { it.key }}", error)
             }
             compose.onNodeWithTag("message-row:$id").assertIsDisplayed()
         }
@@ -9384,7 +10217,7 @@ class NativeExperienceUiTest {
         assertTrue("Recovery checked the deleted chat before leaving it", readsAtExit > readsBeforeDelete)
         await { oldWatch.isCompleted }
         compose.waitForIdle()
-        assertEquals("Recovery stopped asking for the deleted chat", readsAtExit, recoveryReads())
+        assertEquals("Recovery stopped asking for the deleted chat; asked: ${recoveryAsked(fixture, stored)} shells=${rememberedShells(vm)}", readsAtExit, recoveryReads())
         receipts += "A running turn in a chat deleted elsewhere opens the chat list, clears the deleted selection, and stops asking for it."
     }
 
@@ -9708,7 +10541,8 @@ class NativeExperienceUiTest {
                 fixture.refuseConnection = true
                 vm.newChat()
             }
-            await { !vm.ui.value.newChatOpening && vm.ui.value.error.isNotBlank() }
+            // Root, 9 Dec: the wait reads the field the case asserts. A refused cold start sets newChatError, not the connect's error.
+            await { !vm.ui.value.newChatOpening && vm.ui.value.newChatError.isNotBlank() }
             assertEquals("A definite no-write failure still says why the chat did not open",
                 "Couldn't open the chat.", vm.ui.value.newChatError)
             assertTrue(attempts.isEmpty())
@@ -9855,7 +10689,7 @@ class NativeExperienceUiTest {
         try {
             await { vm.preferences.value.assistantProfile == "coder" }
             assertNull("Only the cache names the Beacon chat", compose.runOnIdle { handle() })
-            compose.runOnIdle { vm.tab("Beacon") }
+            compose.runOnIdle { vm.openAssistant() }
             await { vm.ui.value.tab == "Beacon" && vm.ui.value.profile == "coder" && !vm.ui.value.beaconOpening && vm.chat.value.projectionReady && vm.chat.value.sessionId == "chat-b" }
             assertEquals("The saved handle is restored from the cache", "chat-b", compose.runOnIdle { handle() })
             assertTrue("The Beacon screen trusts only that handle", vm.isBeaconConversation())

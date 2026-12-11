@@ -1,6 +1,7 @@
 """Owner-controlled proactive jobs for a single Hermes profile."""
 import json
 from datetime import datetime, timedelta, timezone
+import importlib.util
 import ipaddress
 import os
 from pathlib import Path
@@ -156,6 +157,17 @@ def _check_file(path):
         raise ValueError(f"Profile file is too large to update safely: {path.name}")
 
 
+def _atomic():
+    """The save helper beside this file (``atomic_write.py``), loaded by path the way the plugin loads its siblings."""
+    key = 'beacon_atomic_write'
+    if key not in sys.modules:
+        spec = importlib.util.spec_from_file_location(key, Path(__file__).resolve().parent / 'atomic_write.py')
+        module = importlib.util.module_from_spec(spec)
+        sys.modules[key] = module
+        spec.loader.exec_module(module)
+    return sys.modules[key]
+
+
 def _atomic_text(path, content):
     prior_mode = stat.S_IMODE(path.stat().st_mode) if path.exists() else 0o600
     fd, temp_name = tempfile.mkstemp(prefix=".beacon-proactive-", dir=str(path.parent))
@@ -166,7 +178,7 @@ def _atomic_text(path, content):
             os.fsync(stream.fileno())
         if os.name != "nt":
             os.chmod(temp_name, prior_mode)
-        os.replace(temp_name, path)
+        _atomic().replace(temp_name, path)
     finally:
         if os.path.exists(temp_name):
             os.unlink(temp_name)

@@ -1,8 +1,10 @@
 package dev.hermes.android.voice
 
 import dev.hermes.android.data.APP_CONNECTION_ERROR
+import dev.hermes.android.data.ApiFailure
 import dev.hermes.android.data.AuthContext
 import dev.hermes.android.data.BeaconClient
+import dev.hermes.android.data.PROFILE_PLUGIN_ENABLE_PATH
 import kotlinx.coroutines.*
 import kotlinx.coroutines.test.currentTime
 import kotlinx.coroutines.test.runTest
@@ -13,6 +15,7 @@ import org.json.JSONObject
 import org.junit.After
 import org.junit.Assert.*
 import org.junit.Test
+import java.net.ConnectException
 import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.TimeUnit
 
@@ -102,6 +105,315 @@ class CallStartReachTest {
         assertEquals(CALL_SIGN_IN_AND_MIC, failed.copy(failureReason = "", error = CALL_SIGN_IN_AND_MIC).watchedCallFailure(17L))
         assertEquals("", failed.watchedCallFailure(16L))
         assertEquals("", failed.copy(active = true).watchedCallFailure(17L))
+    }
+
+    @OptIn(ExperimentalCoroutinesApi::class)
+    @Test fun aTimedOutGrantRetriesTheSameBodyAndReturnsTheSecondReply() = runTest {
+        val requestId = newCallRequestId()
+        val body = phoneKeyCallBody("gemini", "default", "stored-synthetic", clientRequestId = requestId)
+        val sent = mutableListOf<String>()
+        val reported = mutableListOf<Throwable>()
+        val tapElapsedAtEntry = 300L
+        val reply = retryCallGrant(body, { tapElapsedAtEntry + currentTime }, { reported += it }, true) { original, _, written ->
+            sent += original.toString()
+            written()
+            if (sent.size == 1) awaitCancellation()
+            JSONObject().put("call_id", "call-synthetic")
+        }
+        assertEquals("call-synthetic", reply.getString("call_id"))
+        assertEquals(listOf(body.toString(), body.toString()), sent)
+        assertEquals(requestId, JSONObject(sent.last()).getString("client_request_id"))
+        assertEquals(1_000L, tapElapsedAtEntry + currentTime)
+        assertTrue(reported.isEmpty())
+    }
+
+    @OptIn(ExperimentalCoroutinesApi::class)
+    @Test fun aGrantRefusalIsThrownUnchangedOnTheFirstAttempt() = runTest {
+        val body = phoneKeyCallBody("gemini", "default", "stored-synthetic")
+        val refusal = ApiFailure(403, "Refused", plugin = true)
+        val reported = mutableListOf<Throwable>()
+        var attempts = 0
+        val error = runCatching {
+            retryCallGrant(body, { currentTime }, { reported += it }, true) { _, _, _ -> attempts++; throw refusal }
+        }.exceptionOrNull()
+        assertSame(refusal, error)
+        assertEquals(1, attempts)
+        assertTrue(reported.isEmpty())
+    }
+
+    @OptIn(ExperimentalCoroutinesApi::class)
+    @Test fun anUnansweredRetrySequenceStopsAndReportsOnce() = runTest {
+        val body = phoneKeyCallBody("gemini", "default", "stored-synthetic")
+        val starts = mutableListOf<Long>()
+        val replyBudgets = mutableListOf<Long>()
+        val reported = mutableListOf<Throwable>()
+        val error = runCatching {
+            retryCallGrant(body, { currentTime }, { reported += it }, true) { _, replyMs, written ->
+                starts += currentTime
+                replyBudgets += replyMs
+                written()
+                awaitCancellation()
+            }
+        }.exceptionOrNull()
+        assertTrue("$error", error is HermesUnreachable)
+        assertEquals(listOf(0L, 1_000L, 2_500L, 5_000L, 9_000L, 14_000L, 20_500L, 25_500L), starts)
+        assertEquals(listOf(15_000L, 15_000L, 15_000L, 15_000L, 15_000L, 14_500L, 8_000L, 3_000L), replyBudgets)
+        assertEquals(28_500L, currentTime)
+        assertEquals(CALL_HERMES_NO_ANSWER, grantFailureText(error!!))
+        assertEquals(listOf(error), reported)
+    }
+
+    @OptIn(ExperimentalCoroutinesApi::class)
+    @Test fun aGrantThatNeverWritesIsReportedAtTheSharedDeadline() = runTest {
+        val body = phoneKeyCallBody("gemini", "default", "stored-synthetic")
+        val starts = mutableListOf<Long>()
+        val reported = mutableListOf<Throwable>()
+        val error = runCatching {
+            retryCallGrant(body, { currentTime }, { reported += it }, true) { _, _, _ ->
+                starts += currentTime
+                throw ConnectException("Fixture cannot connect")
+            }
+        }.exceptionOrNull()
+        assertTrue(error is HermesUnreachable)
+        assertEquals(APP_CONNECTION_ERROR, grantFailureText(error!!))
+        assertEquals(listOf(0L, 1_000L, 2_500L, 5_000L, 9_000L, 14_000L, 20_500L, 25_500L), starts)
+        assertEquals(28_500L, currentTime)
+        assertEquals(listOf(error), reported)
+    }
+
+    @Test fun aCallRequestIdIsLowercaseHexAndTheBodyCarriesItUnchanged() {
+        val id = newCallRequestId()
+        assertTrue(id.matches(Regex("[0-9a-f]{32}")))
+        val first = phoneKeyCallBody("gemini", "default", "stored-synthetic", clientRequestId = id)
+        val second = phoneKeyCallBody("gemini", "default", "stored-synthetic", clientRequestId = id)
+        assertEquals(id, first.getString("client_request_id"))
+        assertEquals(id, second.getString("client_request_id"))
+        assertFalse(phoneKeyCallBody("gemini", "default", null).has("client_request_id"))
+    }
+
+    @OptIn(ExperimentalCoroutinesApi::class)
+    @Test fun aTransientServerFailureLeavesTheOtherHedgesRunning() = runTest {
+        val body = phoneKeyCallBody("gemini", "default", "stored-synthetic")
+        var posts = 0
+        val reply = retryCallGrant(body, { currentTime }, { fail("The grant answered") }, true) { _, _, written ->
+            posts++
+            written()
+            if (posts == 1) throw ApiFailure(503, "Unavailable", plugin = true)
+            JSONObject().put("call_id", "call-synthetic")
+        }
+        assertEquals(2, posts)
+        assertEquals(1_000L, currentTime)
+        assertEquals("call-synthetic", reply.getString("call_id"))
+    }
+
+    @OptIn(ExperimentalCoroutinesApi::class)
+    @Test fun aMissingHedgeRouteEndsTheStartAndInvalidatesTheCapability() = runTest {
+        val body = phoneKeyCallBody("gemini", "default", "stored-synthetic")
+        val refusal = ApiFailure(404, "Not Found", plugin = true)
+        val reported = mutableListOf<Throwable>()
+        var hedged = 0
+        var invalidated = 0
+        val error = runCatching {
+            retryCallGrant(body, { currentTime }, { reported += it }, true,
+                hedgedRequest = { _, _, _ -> hedged++; throw refusal },
+                onRouteMissing = { invalidated++ },
+                request = { _, _, _ -> fail("The old route was not used"); JSONObject() })
+        }.exceptionOrNull()
+        assertSame(refusal, error)
+        assertEquals(1, hedged)
+        assertEquals(1, invalidated)
+        assertEquals(0L, currentTime)
+        assertTrue(reported.isEmpty())
+    }
+
+    @OptIn(ExperimentalCoroutinesApi::class)
+    @Test fun anOlderPluginTreatsAServerFailureAsFinal() = runTest {
+        val body = phoneKeyCallBody("gemini", "default", "stored-synthetic")
+        val refusal = ApiFailure(503, "Unavailable", plugin = true)
+        val reported = mutableListOf<Throwable>()
+        var attempts = 0
+        val error = runCatching {
+            retryCallGrant(body, { currentTime }, { reported += it }, false) { _, _, _ ->
+                attempts++
+                throw refusal
+            }
+        }.exceptionOrNull()
+        assertSame(refusal, error)
+        assertEquals(1, attempts)
+        assertTrue(reported.isEmpty())
+    }
+
+    @OptIn(ExperimentalCoroutinesApi::class)
+    @Test fun aSlowReplyStillSucceedsAndTheHedgeIsCancelled() = runTest {
+        val body = phoneKeyCallBody("gemini", "default", "stored-synthetic")
+        var posts = 0
+        val reply = retryCallGrant(body, { currentTime }, { fail("The grant answered") }, true) { _, _, written ->
+            posts++
+            written()
+            delay(12_000)
+            JSONObject().put("call_id", "call-synthetic")
+        }
+        assertEquals("call-synthetic", reply.getString("call_id"))
+        assertEquals(5, posts)
+        assertEquals(12_000L, currentTime)
+    }
+
+    @OptIn(ExperimentalCoroutinesApi::class)
+    @Test fun aLostFirstReplyIsRecoveredAtTheFirstHedge() = runTest {
+        val body = phoneKeyCallBody("gemini", "default", "stored-synthetic")
+        var posts = 0
+        val reply = retryCallGrant(body, { currentTime }, { fail("The grant answered") }, true) { _, _, written ->
+            posts++
+            written()
+            if (posts == 1) awaitCancellation()
+            JSONObject().put("call_id", "call-synthetic")
+        }
+        assertEquals("call-synthetic", reply.getString("call_id"))
+        assertEquals(2, posts)
+        assertEquals(1_000L, currentTime)
+    }
+
+    @OptIn(ExperimentalCoroutinesApi::class)
+    @Test fun aSuccessfulFirstGrantPostsAtOnce() = runTest {
+        val body = phoneKeyCallBody("gemini", "default", "stored-synthetic")
+        var attempts = 0
+        val reply = retryCallGrant(body, { currentTime }, { fail("The grant answered") }, true) { _, _, _ ->
+            attempts++
+            JSONObject().put("call_id", "call-synthetic")
+        }
+        assertEquals("call-synthetic", reply.getString("call_id"))
+        assertEquals(1, attempts)
+        assertEquals(0L, currentTime)
+    }
+
+    @OptIn(ExperimentalCoroutinesApi::class)
+    @Test fun aRefusalOnTheHedgeCancelsTheSilentFirstAttempt() = runTest {
+        val body = phoneKeyCallBody("gemini", "default", "stored-synthetic")
+        val refusal = ApiFailure(403, "Refused", plugin = true)
+        var posts = 0
+        val error = runCatching {
+            retryCallGrant(body, { currentTime }, { fail("The refusal reported") }, true) { _, _, written ->
+                posts++
+                written()
+                if (posts == 1) awaitCancellation()
+                throw refusal
+            }
+        }.exceptionOrNull()
+        assertSame(refusal, error)
+        assertEquals(2, posts)
+        assertEquals(1_000L, currentTime)
+    }
+
+    @OptIn(ExperimentalCoroutinesApi::class)
+    @Test fun anOlderPluginIsRetriedOnlyAfterTheFirstAttemptFails() = runTest {
+        val body = phoneKeyCallBody("gemini", "default", "stored-synthetic")
+        val sent = mutableListOf<Long>()
+        val reply = retryCallGrant(body, { currentTime }, { fail("The grant answered") }, false) { _, _, written ->
+            sent += currentTime
+            written()
+            if (sent.size == 1) awaitCancellation()
+            JSONObject().put("call_id", "call-synthetic")
+        }
+        assertEquals("call-synthetic", reply.getString("call_id"))
+        assertEquals(listOf(0L, 15_500L), sent)
+        assertEquals(15_500L, currentTime)
+    }
+
+    @OptIn(ExperimentalCoroutinesApi::class)
+    @Test fun anOlderPluginUnansweredSequenceStopsAtTheTotalBudget() = runTest {
+        val body = phoneKeyCallBody("gemini", "default", "stored-synthetic")
+        val starts = mutableListOf<Long>()
+        val replyBudgets = mutableListOf<Long>()
+        val reported = mutableListOf<Throwable>()
+        val error = runCatching {
+            retryCallGrant(body, { currentTime }, { reported += it }, false) { _, replyMs, written ->
+                starts += currentTime
+                replyBudgets += replyMs
+                written()
+                awaitCancellation()
+            }
+        }.exceptionOrNull()
+        assertTrue(error is HermesUnreachable)
+        assertEquals(listOf(0L, 15_500L, 20_500L, 25_500L), starts)
+        assertEquals(listOf(15_000L, 3_000L, 3_000L, 3_000L), replyBudgets)
+        assertEquals(28_500L, currentTime)
+        assertEquals(listOf(error), reported)
+    }
+
+    @OptIn(ExperimentalCoroutinesApi::class)
+    @Test fun anOlderPluginNeverWritesStopsAfterThreeSequentialTries() = runTest {
+        val body = phoneKeyCallBody("gemini", "default", "stored-synthetic")
+        val starts = mutableListOf<Long>()
+        val reported = mutableListOf<Throwable>()
+        val error = runCatching {
+            retryCallGrant(body, { currentTime }, { reported += it }, false) { _, _, _ ->
+                starts += currentTime
+                throw ConnectException("Fixture cannot connect")
+            }
+        }.exceptionOrNull()
+        assertTrue(error is HermesUnreachable)
+        assertEquals(listOf(0L, 15_500L, 20_500L), starts)
+        assertEquals(APP_CONNECTION_ERROR, grantFailureText(error!!))
+        assertEquals(listOf(error), reported)
+    }
+
+    @OptIn(ExperimentalCoroutinesApi::class)
+    @Test fun anOlderPluginSlowReplySucceedsOnOneAttempt() = runTest {
+        val body = phoneKeyCallBody("gemini", "default", "stored-synthetic")
+        var posts = 0
+        val reply = retryCallGrant(body, { currentTime }, { fail("The grant answered") }, false) { _, _, written ->
+            posts++
+            written()
+            delay(12_000)
+            JSONObject().put("call_id", "call-synthetic")
+        }
+        assertEquals("call-synthetic", reply.getString("call_id"))
+        assertEquals(1, posts)
+        assertEquals(12_000L, currentTime)
+    }
+
+    @Test fun theHedgeNeedsTheProvenIdempotentCapability() {
+        assertTrue(takesIdempotentGrant(JSONObject().put("call_contract", 3)
+            .put("call_capabilities", JSONObject().put("idempotent_grant", true))))
+        assertFalse(takesIdempotentGrant(JSONObject().put("call_contract", 3)
+            .put("call_capabilities", JSONObject())))
+        assertFalse(takesIdempotentGrant(JSONObject().put("call_contract", 2)
+            .put("call_capabilities", JSONObject().put("idempotent_grant", true))))
+    }
+
+    @Test(timeout = 25_000) fun aRetryUsesAFreshHttpConnectionForTheSamePost() = runBlocking {
+        server.enqueue(MockResponse().setResponseCode(429))
+        server.enqueue(MockResponse().setBody("""{"call_id":"call-synthetic"}"""))
+        server.start()
+        val frozen = client().detached().also { clients += it }
+        val body = phoneKeyCallBody("gemini", "default", "stored-synthetic", clientRequestId = newCallRequestId())
+        val started = System.nanoTime()
+        val reply = retryCallGrant(body, { (System.nanoTime() - started) / 1_000_000 }, { fail("The retry answered") }, true, request = frozen::nativeCallGrant)
+        assertEquals("call-synthetic", reply.getString("call_id"))
+        assertEquals(2, server.requestCount)
+        repeat(2) {
+            val post = checkNotNull(server.takeRequest(1, TimeUnit.SECONDS))
+            assertEquals("POST", post.method)
+            assertEquals(0, post.sequenceNumber)
+            assertEquals(body.toString(), post.body.readUtf8())
+        }
+    }
+
+    @Test(timeout = 12_000) fun aGrantCanStillEnableBeaconForItsProfile() = runBlocking {
+        server.enqueue(MockResponse().setResponseCode(403).setBody("""{"detail":"Plugin not authorized"}"""))
+        server.enqueue(MockResponse().setBody("""{"enabled":true}"""))
+        server.enqueue(MockResponse().setBody("""{"call_id":"call-synthetic"}"""))
+        server.start()
+        val frozen = client().detached().also { clients += it }
+        val body = phoneKeyCallBody("gemini", "default", "stored-synthetic", clientRequestId = newCallRequestId())
+        assertEquals("call-synthetic", frozen.nativeCallGrant(body).getString("call_id"))
+        val posts = List(3) { checkNotNull(server.takeRequest(1, TimeUnit.SECONDS)) }
+        assertEquals(listOf("/api/plugins/beacon/mobile/calls", PROFILE_PLUGIN_ENABLE_PATH, "/api/plugins/beacon/mobile/calls"),
+            posts.map { it.requestUrl?.encodedPath })
+        assertEquals(body.toString(), posts[0].body.readUtf8())
+        assertEquals(body.toString(), posts[2].body.readUtf8())
+        assertEquals(0, posts[0].sequenceNumber)
+        assertEquals(0, posts[2].sequenceNumber)
     }
 
     @Test(timeout = 20_000) fun aCallbackAnswerSlowerThanTheReachProbeIsWaitedFor() = runBlocking {

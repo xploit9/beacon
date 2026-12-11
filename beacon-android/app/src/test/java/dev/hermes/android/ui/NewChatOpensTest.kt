@@ -79,6 +79,18 @@ class NewChatOpensTest {
         assertEquals(1, account.creates)
     }
 
+    @Test fun aColdKeptCreateOpensInTheForegroundBeforeAnyFailure() {
+        fun ask(foreground: Boolean = true, failed: Boolean = false, connected: Boolean = true, shellKept: Boolean = false) =
+            initialChatStep(unreachable = false, connected = connected, foreground = foreground, composable = true,
+                setupWizard = false, opening = false, failed = failed, attemptPending = true, shellKept = shellKept)
+
+        assertEquals(InitialChatStep.Create, ask())
+        assertEquals(InitialChatStep.Wait, ask(foreground = false))
+        assertEquals(InitialChatStep.Wait, ask(failed = true))
+        assertEquals(InitialChatStep.Wait, ask(connected = false))
+        assertEquals(InitialChatStep.Wait, ask(shellKept = true))
+    }
+
     @Test fun nothingOpensWhileTheAppIsAwayOrSetupShowsOrHermesCannotBeReached() {
         assertEquals(InitialChatStep.Wait, Account().ask(foreground = false))
         val inputs = { unreachable: Boolean, connected: Boolean, setup: Boolean, composable: Boolean ->

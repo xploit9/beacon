@@ -43,13 +43,14 @@ def _scan(body, aliases, path, found, optional=False):
             for child in node.body:
                 visit(child, local, optional or (guarded and not alternatives))
             for child in [c for h in node.handlers for c in h.body]:
-                fallback[0] = alternatives
+                previous = fallback[0]
+                fallback[0] = previous or alternatives
                 visit(child, local, optional or (guarded and not alternatives))
-                fallback[0] = False
+                fallback[0] = previous
             for child in node.orelse + node.finalbody:
                 visit(child, group, optional)
             if alternatives and local:
-                need(local)
+                group.extend(local) if group is not None else need(local)
             return
         if isinstance(node, (ast.Import, ast.ImportFrom)):
             if isinstance(node, ast.ImportFrom):
@@ -127,8 +128,12 @@ class Source:
             if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
                 names.add(node.name)
             elif isinstance(node, (ast.Assign, ast.AnnAssign, ast.AugAssign)):
-                for target in node.targets if isinstance(node, ast.Assign) else [node.target]:
+                targets = node.targets if isinstance(node, ast.Assign) else [node.target]
+                for target in targets:
                     names.update(n.id for n in ast.walk(target) if isinstance(n, ast.Name))
+                if module == 'tools.mcp' and any(isinstance(target, ast.Name) and target.id == '_EXPORTS' for target in targets):
+                    if isinstance(node.value, ast.Dict):
+                        names.update(key.value for key in node.value.keys if isinstance(key, ast.Constant) and isinstance(key.value, str))
             elif isinstance(node, ast.Import):
                 names.update(a.asname or a.name.split('.')[0] for a in node.names)
             elif isinstance(node, ast.ImportFrom):
@@ -224,11 +229,29 @@ PRIVATE_HERMES = {
     # shortcut: keep the installed SessionDB receipt and epoch read context, remove when the public persistence reader is the minimum supported Hermes.
     'Legacy store read transactions': (
         'checked._read_ctx', 'db._read_ctx',
+        # A storage-interface handle's own connection, for the direct page/token and the saved-slice question: a second
+        # read-only handle beside a live writer waits on it.
+        'holder._read_all',
+    ),
+    # shortcut: keep Hermes' own listing order, preview shaping and lineage predicates, since ``last_activity_at`` lags
+    # a newer message and an unknown projection must fail open; upgrade when the store listing exposes these publicly.
+    'Store listing order and recency': (
+        'persistence.sqlite.conversation._store.sql_common._sql_session_last_active',
+        'persistence.sqlite.conversation._store.sql_common._sql_session_last_active_by_id',
+        'persistence.sqlite.conversation._store.sql_common._sql_preview_raw',
+        'persistence.sqlite.conversation._store.sql_common._LISTABLE_CHILD_SQL',
+        'persistence.sqlite._schema_ddl._RESET_CHILD_SQL',
+        'persistence.sqlite._schema_ddl._sql_json_extract',
+        'persistence.sqlite._state.common._shape_preview',
     ),
     # shortcut: keep native background snapshots and replay, upgrade when gateway RPC offers an owner-scoped nonattaching read.
     'Gateway live state, RPC bridge and replay': (
         'tui_gateway.event_replay', 'tui_gateway.server', 'tui_gateway.server_requests',
         'tui_gateway.session_history._history_to_messages',
+    ),
+    # shortcut: keep Hermes' own review wording and saved to-do plan in the chat, upgrade when Hermes exposes the review summary and plan publicly.
+    'Chat review lines and saved plan': (
+        'agent.i18n.t', 'tui_gateway.tool_progress._todo_state_from_history',
     ),
     # shortcut: keep gateway proof, socket policy and transport limits, upgrade when relay discovery exposes bound credentials and peer limits.
     'Relay capabilities and handshake': (
@@ -322,6 +345,19 @@ PRIVATE_HERMES = {
         'tools.mcp.schema_cache.config_fingerprint', 'tools.mcp.scope._resolve_server_key',
         'tools.tool_search.is_connector_name', 'tools.tool_search.normalize_tool_call_entries',
     ),
+    # Hermes' manager owns discovery, the live store and its loop. The public MCP facade is still private to the plugin validator.
+    # Scoped cache registration, exact approval text and native loop readiness still need the implementation bindings.
+    'MCP manager discovery, trust and live registration': (
+        'tools.mcp.discover_mcp_tools', 'tools.mcp.get_runtime_store', 'tools.mcp.mcp_server_enabled',
+        'tools.mcp.handlers._make_tool_filter', 'tools.mcp.handlers._normalize_server_trust',
+        'tools.mcp.handlers._register_from_cache_sync', 'tools.mcp.handlers._same_server_route',
+        'tools.mcp.manager._ensure_lazy_server_connected', 'tools.mcp.manager._forget_lazy_server',
+        'tools.mcp.models._DEFAULT_CONNECT_TIMEOUT', 'tools.mcp.models._resolve_server_key',
+        'tools.mcp.policy._format_trust_gate_arguments', 'tools.mcp.policy._raw_tool_read_only_hint',
+        'tools.mcp.policy._tool_is_read_only',
+        'tools.mcp.runtime', 'tools.mcp.runtime._ensure_mcp_loop',
+        'tools.mcp.schema._cache_path', 'tools.mcp.schema.config_fingerprint',
+    ),
     # shortcut: keep profile toolset selection and native tool dispatch, upgrade when the registry API resolves scope and applies the same gates.
     'Effective toolset catalogue and dispatch': (
         'agent.skill_utils.parse_config_string_list', 'hermes_cli.tools_config._get_platform_tools',
@@ -380,6 +416,8 @@ MOVED_MODULES = {
 
 def moved(binding):
     """A moved Hermes name at its new spelling first, then the old one that still serves."""
+    if binding == 'tools.mcp.config._load_mcp_config':
+        return 'tools.mcp.transport._load_mcp_config', binding
     for old, new in MOVED_MODULES.items():
         if binding == old or binding.startswith(old + '.'):
             return new + binding[len(old):], binding
@@ -388,6 +426,8 @@ def moved(binding):
 
 def documented(binding):
     """The old spelling a moved Hermes name is documented under (unchanged for a name that did not move)."""
+    if binding == 'tools.mcp.transport._load_mcp_config':
+        return 'tools.mcp.config._load_mcp_config'
     for old, new in MOVED_MODULES.items():
         if binding == new or binding.startswith(new + '.'):
             return old + binding[len(new):]
@@ -411,9 +451,12 @@ def missing_private(source):
     """Check the reviewed private bindings, including names guarded by runtime fallbacks."""
     missing = []
     packaged_mcp = source.file('tools.mcp') is not None
+    manager_mcp = source.file('tools.mcp.manager') is not None
     interrupt_at = next((name for name in INTERRUPT_BINDINGS if source.has(*name.rsplit('.', 1))),
                         INTERRUPT_BINDINGS[0])
     for feature, bindings in PRIVATE_HERMES.items():
+        if feature == 'MCP manager discovery, trust and live registration' and not manager_mcp:
+            continue
         if feature == 'Vault stamped page binding' and not _vault_needs_page_binding(source):
             continue
         if feature == 'Legacy store read transactions':
@@ -430,6 +473,11 @@ def missing_private(source):
         for binding in bindings:
             if (packaged_mcp and binding.startswith('tools.mcp_')) or (not packaged_mcp and binding.startswith('tools.mcp.')):
                 continue
+            if manager_mcp and feature == 'MCP discovery, trust and live registration' and binding.startswith('tools.mcp.'):
+                if binding == 'tools.mcp.config._load_mcp_config':
+                    binding = moved(binding)[0]
+                elif binding != 'tools.mcp.schema.mcp_prefixed_tool_name':
+                    continue
             if binding in INTERRUPT_BINDINGS and binding != interrupt_at:
                 continue
             if _binding_at(source, binding) != binding:

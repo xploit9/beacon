@@ -154,6 +154,7 @@ private fun glyphIcon(glyph: ApprovalGlyph): ImageVector = when (glyph) {
     onAnswer: (approved: Boolean, code: String?) -> Unit,
     onClose: () -> Unit,
     modifier: Modifier = Modifier,
+    onShown: (String) -> Unit = {},
 ) {
     val home = uiText(HOME_SCREEN)
     val face = remember(ui.record, home) { approvalFace(ui.record.copy(app = appWords(ui.record.app) { home })) }
@@ -161,6 +162,7 @@ private fun glyphIcon(glyph: ApprovalGlyph): ImageVector = when (glyph) {
     val scheme = MaterialTheme.colorScheme
     val ink = if (face.money) palette.attention else scheme.primary
     val motion = rememberNativeMotionEnabled()
+    LaunchedEffect(ui.record.id) { onShown(ui.record.id) }
     // In light the glass sits on a solid card, so its grey words and the Deny outline read over the dimmed screen (P3-15).
     val solid = if (scheme.background.luminance() > .5f) Modifier.background(scheme.surfaceContainerLowest, RoundedCornerShape(26.dp)) else Modifier
     Glass(modifier.fillMaxWidth().then(solid).testTag("agent-approval-card")) {

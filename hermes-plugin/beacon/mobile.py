@@ -18,6 +18,12 @@ from urllib.parse import urlsplit
 
 LOCK = threading.RLock()
 PUSH_LOCK = threading.Lock()
+# Only schema set-up takes this: connections themselves are per thread, so a read no longer waits for another request.
+_SCHEMA_LOCK = threading.Lock()
+_LOCAL = threading.local()
+# The owner claim changes rarely (a sign-in, a scheduled chat); a cached copy keeps identity() off SQLite for every request.
+_OWNER_CLAIM = {'path': None, 'value': None, 'expires': 0.0}
+OWNER_CLAIM_SECONDS = 5.0
 _PROTECTED={}
 _OWNER_SID=None
 _CALL_LOCKS=weakref.WeakValueDictionary()
@@ -31,6 +37,8 @@ HISTORY_RETENTION_CALLS_PER_BATCH = 100
 MAX_DEVICES = 32
 DEVICE_SEEN_SECONDS = 60
 DEVICE_ID = re.compile(r"[A-Za-z0-9_-]{1,128}\Z")
+# The phone's stable id for one call start; older apps send none.
+CLIENT_REQUEST = re.compile(r"[0-9a-f]{32}\Z")
 
 
 class DeviceLimitError(ValueError):
@@ -80,10 +88,17 @@ def _valid_owner_identity(owner,provider):
     return all(isinstance(value,str) and value.strip() and len(value)<=256 and not any(ord(c)<32 or ord(c)==127 for c in value)
                for value in (owner,provider))
 
+def _forget_owner_claim():
+    _OWNER_CLAIM['expires'] = 0.0
+
 def _owner_claim():
-    with LOCK,connect() as conn:
+    path=str(_protected_root()/'mobile.sqlite')
+    if _OWNER_CLAIM['path'] == path and _OWNER_CLAIM['expires'] > time.monotonic(): return dict(_OWNER_CLAIM['value'] or {})
+    with connect() as conn:
         row=conn.execute("SELECT value FROM meta WHERE key='owner_claim'").fetchone()
-    if not row: return {}
+    if not row:
+        _OWNER_CLAIM.update(path=path,value={},expires=time.monotonic()+OWNER_CLAIM_SECONDS)
+        return {}
     try:
         raw=row['value']
         if not isinstance(raw,(str,bytes)) or len(raw)>32768: return {}
@@ -98,6 +113,7 @@ def _owner_claim():
             result['scheduled_callback_conversations']={profile:session for profile,session in conversations.items()
                 if isinstance(profile,str) and 1<=len(profile)<=80 and not any(ord(c)<32 or ord(c)==127 for c in profile)
                 and isinstance(session,str) and re.fullmatch(r'[A-Za-z0-9_.:-]{1,256}',session)}
+        _OWNER_CLAIM.update(path=path,value=result,expires=time.monotonic()+OWNER_CLAIM_SECONDS)
         return result
     except Exception:
         return {}
@@ -117,14 +133,29 @@ def settings(profile=None):
             if stored: result['scheduled_callback_conversation_id']=stored
     return result
 
+def profile_settings(cfg,profile):
+    """``settings(profile)`` over a config this request already read: the same answer without a second stat, parse
+    and copy of config.yaml. Only the owner claim's saved chat is added, exactly as ``settings`` adds it."""
+    if not profile or 'scheduled_callback_conversation_id' in cfg: return cfg
+    claim=_owner_claim()
+    if cfg.get('owner_id')!=claim.get('owner_id') or cfg.get('owner_provider')!=claim.get('owner_provider'):
+        return cfg
+    conversations=claim.get('scheduled_callback_conversations')
+    stored=conversations.get(profile) if isinstance(conversations,dict) else None
+    return dict(cfg,scheduled_callback_conversation_id=stored) if stored else cfg
+
 def claim_owner(owner,provider):
     if not _valid_owner_identity(owner,provider): raise ValueError('Invalid dashboard owner')
     settings=_yaml_settings()
     if settings is None or 'owner_id' in settings or 'owner_provider' in settings: return False
     value=json.dumps({'owner_id':owner,'owner_provider':provider,'callback_tool_enabled':True,
                       'scheduled_callbacks_enabled':True},separators=(',',':'))
-    with LOCK,connect() as conn:
-        created=conn.execute('INSERT OR IGNORE INTO meta(key,value) VALUES(?,?)',('owner_claim',value)).rowcount==1
+    try:
+        with LOCK,connect() as conn:
+            created=conn.execute('INSERT OR IGNORE INTO meta(key,value) VALUES(?,?)',('owner_claim',value)).rowcount==1
+    finally:
+        # Even an INSERT that lost the race changed nothing; re-reading once is cheaper than a stale sign-in.
+        _forget_owner_claim()
     return created
 
 def register_assistant_conversation(owner,provider,profile,session_id,native_verify,provisional=False):
@@ -136,57 +167,63 @@ def register_assistant_conversation(owner,provider,profile,session_id,native_ver
     if configured is None or ('owner_id' in configured or 'owner_provider' in configured) and (
             configured.get('owner_id')!=owner or configured.get('owner_provider')!=provider):
         return False
-    with LOCK,connect() as conn:
-        # The cron process saves a delivery chat here too; read and write under one write lock so neither loses the other's.
-        conn.execute('BEGIN IMMEDIATE')
-        row=conn.execute("SELECT value FROM meta WHERE key='owner_claim'").fetchone()
-        try: claim=json.loads(row['value']) if row else {'owner_id':owner,'owner_provider':provider}
-        except (TypeError,ValueError): return False
-        if not isinstance(claim,dict): return False
-        if claim.get('owner_id')!=owner or claim.get('owner_provider')!=provider:
-            if configured.get('owner_id')!=owner or configured.get('owner_provider')!=provider: return False
-            claim={'owner_id':owner,'owner_provider':provider}
-        conversations=claim.get('scheduled_callback_conversations',{})
-        if not isinstance(conversations,dict) or len(conversations)>64: return False
-        if profile not in conversations and len(conversations)>=64: return False
-        stored=conversations.get(profile)
-        drafts=claim.get('provisional_conversations')
-        if not isinstance(drafts,dict): drafts={}
-        # A chat made only to hold scheduled results gives way to the owner's own saved Beacon chat.
-        if isinstance(stored,str) and stored and (provisional or drafts.get(profile)!=stored):
-            if stored==session_id: return stored
-            try: native_verify(owner,provider,profile,stored)
-            except LookupError: pass
-            else: return stored
-        conversations[profile]=session_id
-        claim['scheduled_callback_conversations']=conversations
-        if provisional: drafts[profile]=session_id
-        else: drafts.pop(profile,None)
-        if drafts: claim['provisional_conversations']=drafts
-        else: claim.pop('provisional_conversations',None)
-        value=json.dumps(claim,separators=(',',':'))
-        if len(value)>32768: return False
-        conn.execute("INSERT OR REPLACE INTO meta(key,value) VALUES('owner_claim',?)",(value,))
+    try:
+        with LOCK,connect() as conn:
+            # The cron process saves a delivery chat here too; read and write under one write lock so neither loses the other's.
+            conn.execute('BEGIN IMMEDIATE')
+            row=conn.execute("SELECT value FROM meta WHERE key='owner_claim'").fetchone()
+            try: claim=json.loads(row['value']) if row else {'owner_id':owner,'owner_provider':provider}
+            except (TypeError,ValueError): return False
+            if not isinstance(claim,dict): return False
+            if claim.get('owner_id')!=owner or claim.get('owner_provider')!=provider:
+                if configured.get('owner_id')!=owner or configured.get('owner_provider')!=provider: return False
+                claim={'owner_id':owner,'owner_provider':provider}
+            conversations=claim.get('scheduled_callback_conversations',{})
+            if not isinstance(conversations,dict) or len(conversations)>64: return False
+            if profile not in conversations and len(conversations)>=64: return False
+            stored=conversations.get(profile)
+            drafts=claim.get('provisional_conversations')
+            if not isinstance(drafts,dict): drafts={}
+            # A chat made only to hold scheduled results gives way to the owner's own saved Beacon chat.
+            if isinstance(stored,str) and stored and (provisional or drafts.get(profile)!=stored):
+                if stored==session_id: return stored
+                try: native_verify(owner,provider,profile,stored)
+                except LookupError: pass
+                else: return stored
+            conversations[profile]=session_id
+            claim['scheduled_callback_conversations']=conversations
+            if provisional: drafts[profile]=session_id
+            else: drafts.pop(profile,None)
+            if drafts: claim['provisional_conversations']=drafts
+            else: claim.pop('provisional_conversations',None)
+            value=json.dumps(claim,separators=(',',':'))
+            if len(value)>32768: return False
+            conn.execute("INSERT OR REPLACE INTO meta(key,value) VALUES('owner_claim',?)",(value,))
+    finally:
+        _forget_owner_claim()
     return session_id
 
 def clear_scheduled_callback_conversation(owner,provider,profile,stored):
     # Compare-and-clear: forget the saved check-up chat only while it is still this owner's stored one. The chat itself is kept.
     if not _valid_owner_identity(owner,provider) or not isinstance(profile,str) or not isinstance(stored,str): return False
-    with LOCK,connect() as conn:
-        conn.execute('BEGIN IMMEDIATE')
-        row=conn.execute("SELECT value FROM meta WHERE key='owner_claim'").fetchone()
-        try: claim=json.loads(row['value']) if row else None
-        except (TypeError,ValueError): return False
-        if not isinstance(claim,dict) or claim.get('owner_id')!=owner or claim.get('owner_provider')!=provider: return False
-        conversations=claim.get('scheduled_callback_conversations')
-        if not isinstance(conversations,dict) or conversations.get(profile)!=stored: return False
-        del conversations[profile]
-        drafts=claim.get('provisional_conversations')
-        if isinstance(drafts,dict) and drafts.get(profile)==stored:
-            del drafts[profile]
-            if not drafts: claim.pop('provisional_conversations',None)
-        value=json.dumps(claim,separators=(',',':'))
-        conn.execute("INSERT OR REPLACE INTO meta(key,value) VALUES('owner_claim',?)",(value,))
+    try:
+        with LOCK,connect() as conn:
+            conn.execute('BEGIN IMMEDIATE')
+            row=conn.execute("SELECT value FROM meta WHERE key='owner_claim'").fetchone()
+            try: claim=json.loads(row['value']) if row else None
+            except (TypeError,ValueError): return False
+            if not isinstance(claim,dict) or claim.get('owner_id')!=owner or claim.get('owner_provider')!=provider: return False
+            conversations=claim.get('scheduled_callback_conversations')
+            if not isinstance(conversations,dict) or conversations.get(profile)!=stored: return False
+            del conversations[profile]
+            drafts=claim.get('provisional_conversations')
+            if isinstance(drafts,dict) and drafts.get(profile)==stored:
+                del drafts[profile]
+                if not drafts: claim.pop('provisional_conversations',None)
+            value=json.dumps(claim,separators=(',',':'))
+            conn.execute("INSERT OR REPLACE INTO meta(key,value) VALUES('owner_claim',?)",(value,))
+    finally:
+        _forget_owner_claim()
     return True
 
 _LAUNCH_HOME=None
@@ -262,6 +299,8 @@ def _initialize_schema(conn):
     CREATE INDEX IF NOT EXISTS agent_phone_activity_owner ON agent_phone_activity(owner,seq);
     CREATE TABLE IF NOT EXISTS call_updates(call_id TEXT NOT NULL,seq INTEGER NOT NULL,type TEXT NOT NULL,key TEXT NOT NULL,payload TEXT NOT NULL,at REAL NOT NULL,state TEXT NOT NULL DEFAULT '',PRIMARY KEY(call_id,seq));
     CREATE TABLE IF NOT EXISTS call_diagnostics(owner TEXT NOT NULL,client_event_id TEXT NOT NULL,device TEXT NOT NULL DEFAULT '',received REAL NOT NULL,payload TEXT NOT NULL,PRIMARY KEY(owner,client_event_id));
+    CREATE TABLE IF NOT EXISTS session_notes(owner TEXT NOT NULL,profile TEXT NOT NULL,session TEXT NOT NULL,id TEXT NOT NULL,kind TEXT NOT NULL DEFAULT 'learning',text TEXT NOT NULL,at REAL NOT NULL,PRIMARY KEY(owner,profile,session,id));
+    CREATE INDEX IF NOT EXISTS session_notes_session ON session_notes(owner,profile,session,at);
     CREATE TRIGGER IF NOT EXISTS close_call_tool_allowances AFTER UPDATE OF closed,status ON calls
       WHEN NEW.closed=1 OR NEW.status IN ('saved','partial','failed')
       BEGIN DELETE FROM call_tool_allowances WHERE call_id=NEW.id AND owner=NEW.owner AND profile=NEW.profile; END;
@@ -294,6 +333,11 @@ def _initialize_schema(conn):
         conn.execute("ALTER TABLE remote_admissions ADD COLUMN execution TEXT NOT NULL DEFAULT ''")
     if 'ended' not in call_columns: conn.execute('ALTER TABLE calls ADD COLUMN ended REAL')
     if 'seen' not in call_columns: conn.execute('ALTER TABLE calls ADD COLUMN seen REAL')
+    if 'client_request' not in call_columns: conn.execute("ALTER TABLE calls ADD COLUMN client_request TEXT NOT NULL DEFAULT ''")
+    # The lookup and the per-start lock are owner+profile+id; the index must be the same scope or a second
+    # profile's reuse of an id would pass the lookup and then hit this constraint after creating its chat.
+    conn.execute("DROP INDEX IF EXISTS calls_client_request")
+    conn.execute("CREATE UNIQUE INDEX IF NOT EXISTS calls_client_request_profile ON calls(owner,profile,client_request) WHERE client_request<>''")
     # Only unfinished calls are ever counted or swept, so the index holds just those rows.
     conn.execute('CREATE INDEX IF NOT EXISTS open_calls ON calls(owner,COALESCE(seen,created)) WHERE closed=0')
     columns={r[1] for r in conn.execute('PRAGMA table_info(jobs)')}
@@ -366,11 +410,82 @@ def _initialize_schema(conn):
     if 'reason' not in deferred_columns: conn.execute("ALTER TABLE deferred ADD COLUMN reason TEXT DEFAULT ''")
     if 'principal' not in deferred_columns: conn.execute("ALTER TABLE deferred ADD COLUMN principal TEXT NOT NULL DEFAULT ''")
 
+    # A principal's page depends on Beacon's own provenance as well as the store. This counter moves under any
+    # writer of a binding, an admission, or a prior call, so the saved page can be proved from the token alone.
+    conn.execute("INSERT OR IGNORE INTO meta(key,value) VALUES('bindings_version',0)")
+    # One execute per trigger: initialization stays a single executescript, and each trigger is one statement.
+    for trigger in ('''
+    CREATE TRIGGER IF NOT EXISTS bindings_version_native_insert AFTER INSERT ON native_conversations
+    BEGIN
+        INSERT INTO meta(key,value) VALUES('bindings_version',1)
+        ON CONFLICT(key) DO UPDATE SET value=CAST(COALESCE(value,0) AS INTEGER)+1;
+    END''','''
+    CREATE TRIGGER IF NOT EXISTS bindings_version_native_delete AFTER DELETE ON native_conversations
+    BEGIN
+        INSERT INTO meta(key,value) VALUES('bindings_version',1)
+        ON CONFLICT(key) DO UPDATE SET value=CAST(COALESCE(value,0) AS INTEGER)+1;
+    END''','''
+    CREATE TRIGGER IF NOT EXISTS bindings_version_native_update AFTER UPDATE ON native_conversations
+    BEGIN
+        INSERT INTO meta(key,value) VALUES('bindings_version',1)
+        ON CONFLICT(key) DO UPDATE SET value=CAST(COALESCE(value,0) AS INTEGER)+1;
+    END''','''
+    CREATE TRIGGER IF NOT EXISTS bindings_version_admission_insert AFTER INSERT ON remote_admissions
+    BEGIN
+        INSERT INTO meta(key,value) VALUES('bindings_version',1)
+        ON CONFLICT(key) DO UPDATE SET value=CAST(COALESCE(value,0) AS INTEGER)+1;
+    END''','''
+    CREATE TRIGGER IF NOT EXISTS bindings_version_admission_delete AFTER DELETE ON remote_admissions
+    BEGIN
+        INSERT INTO meta(key,value) VALUES('bindings_version',1)
+        ON CONFLICT(key) DO UPDATE SET value=CAST(COALESCE(value,0) AS INTEGER)+1;
+    END''','''
+    CREATE TRIGGER IF NOT EXISTS bindings_version_admission_update AFTER UPDATE ON remote_admissions
+    BEGIN
+        INSERT INTO meta(key,value) VALUES('bindings_version',1)
+        ON CONFLICT(key) DO UPDATE SET value=CAST(COALESCE(value,0) AS INTEGER)+1;
+    END''','''
+    CREATE TRIGGER IF NOT EXISTS bindings_version_call_insert AFTER INSERT ON calls
+    BEGIN
+        INSERT INTO meta(key,value) VALUES('bindings_version',1)
+        ON CONFLICT(key) DO UPDATE SET value=CAST(COALESCE(value,0) AS INTEGER)+1;
+    END''','''
+    CREATE TRIGGER IF NOT EXISTS bindings_version_call_delete AFTER DELETE ON calls
+    BEGIN
+        INSERT INTO meta(key,value) VALUES('bindings_version',1)
+        ON CONFLICT(key) DO UPDATE SET value=CAST(COALESCE(value,0) AS INTEGER)+1;
+    END''','''
+    CREATE TRIGGER IF NOT EXISTS bindings_version_call_update
+    AFTER UPDATE OF owner,profile,conversation,principal,created,native_home,native_execution ON calls
+    BEGIN
+        INSERT INTO meta(key,value) VALUES('bindings_version',1)
+        ON CONFLICT(key) DO UPDATE SET value=CAST(COALESCE(value,0) AS INTEGER)+1;
+    END'''):
+        conn.execute(trigger)
+
 class _Connection(sqlite3.Connection):
-    """sqlite3's own `with` only commits; closing here as well keeps `with connect() as conn` from leaking the handle."""
+    """sqlite3's own `with` only commits. A connection of one's own closes as well, so `with connect() as conn` never leaks it;
+    a thread's shared connection stays open, and an inner `with` only joins the transaction it is already in."""
+    _pooled = False
+
+    def __enter__(self):
+        self._depth = getattr(self, '_depth', 0) + 1
+        return self
+
     def __exit__(self, *exc):
-        try: return super().__exit__(*exc)
-        finally: self.close()
+        if not self._pooled:
+            try: return super().__exit__(*exc)
+            finally: self.close()
+        self._depth -= 1
+        if self._depth:  # an inner `with` never commits the outer one's work
+            if exc[0] is not None: self.rollback()
+            return False
+        return super().__exit__(*exc)
+
+    def close(self):
+        # A shared connection belongs to its thread; it is closed when that thread's storage goes away.
+        if getattr(self, '_pooled', False): return
+        super().close()
 
 _ROOT_READY={}
 
@@ -398,17 +513,30 @@ def _connect(thread_safe=False):
         info=database.stat()
         schema_key=(str(database.resolve()),info.st_dev,info.st_ino)
         if schema_key not in _SCHEMA_READY:
-            _initialize_schema(conn)
-            conn.commit()
-            _SCHEMA_READY.add(schema_key)
+            with _SCHEMA_LOCK:
+                if schema_key not in _SCHEMA_READY:
+                    _initialize_schema(conn)
+                    conn.commit()
+                    _SCHEMA_READY.add(schema_key)
     except Exception:
         conn.close()
         raise
     return conn
 
 def connect(thread_safe=False):
-    """A new connection; `thread_safe` lets a caller that never overlaps its own calls (a long poll) use it from several worker threads."""
-    with LOCK: return _connect(thread_safe)
+    """This thread's connection, or a new one for `thread_safe` (a long poll that never overlaps its own calls). No lock is taken:
+    reads meet reads, and SQLite's own write lock (and LOCK, where a caller reads then writes) orders the writes."""
+    if thread_safe: return _connect(True)
+    database=str(_protected_root()/'mobile.sqlite')
+    held=getattr(_LOCAL,'connection',None)
+    if held is not None and held[0]==database: return held[1]
+    if held is not None:
+        try: held[1].close()
+        except Exception: pass
+    conn=_connect(False)
+    conn._pooled=True
+    _LOCAL.connection=(database,conn)
+    return conn
 
 
 def read_yaml(path):
@@ -561,7 +689,7 @@ def link_device(owner, provider, name, device_id=None):
 
 def list_devices(owner):
     with LOCK, connect() as conn:
-        rows = conn.execute('SELECT id,name,profile,created,last_seen FROM beacon_devices WHERE owner=? AND removed=0 ORDER BY last_seen DESC,created DESC', (owner,)).fetchall()
+        rows = conn.execute('SELECT id,name,profile,created,last_seen FROM beacon_devices WHERE owner=? AND removed=0 ORDER BY last_seen DESC,created DESC,rowid DESC', (owner,)).fetchall()
     return [{'device_id': row['id'], 'name': row['name'], 'profile': row['profile'],
              'created_at': row['created'], 'last_seen': row['last_seen']} for row in rows]
 
@@ -613,11 +741,45 @@ def touch_device(owner, provider, profile, device_id, update_seen=True, require=
 
 APP_VERSION = re.compile(r'[0-9A-Za-z.+-]{1,32}')
 
+# App log (lane applog): the phone's own short rows, written to Hermes' agent.log under the beacon.phone logger. Only these
+# fields exist, so message text, file names, titles, tokens, URLs and addresses have no field to travel in.
+APP_LOG_EVENTS = ('app_start','app_resume','request_failed','timeout','link','profile_switch','chat_open','send',
+                  'queue','steer','call_start_failed','crash','send_now','fold')
+APP_LOG_DETAIL = re.compile(r'[A-Za-z0-9 _.,:/=+-]{0,160}')
+APP_LOG_KEYS = {'id','event','at','level','detail'}
+APP_LOG_MAX_ROWS = 40
+# A detail is the app's own short words; a host or an address in it means the phone did not redact, so it is refused.
+APP_LOG_HOST = re.compile(r'(?i)(://|@)')
+
+def _app_log_row(item):
+    if not isinstance(item,dict) or set(item)-APP_LOG_KEYS or not {'id','event','at','level'}<=set(item):
+        raise ValueError('Invalid app log row')
+    if not isinstance(item['id'],str) or not CLIENT_REQUEST.fullmatch(item['id']):
+        raise ValueError('Invalid app log row id')
+    if item['event'] not in APP_LOG_EVENTS: raise ValueError('Invalid app log event')
+    if type(item['at']) is not int or not 0<=item['at']<=8_640_000_000_000_000: raise ValueError('Invalid app log time')
+    if item['level'] not in ('info','error'): raise ValueError('Invalid app log level')
+    detail=item.get('detail','')
+    if not isinstance(detail,str) or not APP_LOG_DETAIL.fullmatch(detail) or APP_LOG_HOST.search(detail):
+        raise ValueError('Invalid app log detail')
+    return item
+
+def app_log_rows(body,now_ms=None):
+    """Validated app log rows, newest last, with at most APP_LOG_MAX_ROWS; the caller logs them. A row's detail is one short line
+    of the app's own words, which the phone has already redacted; anything outside the strict shape is refused whole."""
+    rows=body.get('rows') if isinstance(body,dict) and set(body)=={'rows'} else None
+    if not isinstance(rows,list) or not 1<=len(rows)<=APP_LOG_MAX_ROWS: raise ValueError('Send 1 to %d app log rows'%APP_LOG_MAX_ROWS)
+    clean=[_app_log_row(item) for item in rows]
+    now_ms=time.time()*1000 if now_ms is None else now_ms
+    # A row from the far future would sort above later truth in the log; older than 30 days is not live testing any more.
+    if any(not now_ms-30*86400_000<=row['at']<=now_ms+86400_000 for row in clean): raise ValueError('Invalid app log time')
+    return sorted(clean,key=lambda row:row['at'])
+
 def newest_app_version(owner, provider):
     """The app version the owner's most recently seen phone reports; '' when it reports none (an app from before file cards, which never
     sent one) or when the owner has no linked phone."""
     with connect() as conn:
-        row = conn.execute('SELECT app_version FROM beacon_devices WHERE owner=? AND provider=? AND removed=0 ORDER BY last_seen DESC LIMIT 1',
+        row = conn.execute('SELECT app_version FROM beacon_devices WHERE owner=? AND provider=? AND removed=0 ORDER BY last_seen DESC,created DESC,rowid DESC LIMIT 1',
                            (owner, provider)).fetchone()
     return row['app_version'] if row else ''
 
@@ -637,7 +799,7 @@ def held_posts(owner,profile,limit=10):
     with LOCK,connect() as conn:
         # A post that never landed in a day (its thread was deleted, say) leaves the host with its text.
         conn.execute('DELETE FROM held_posts WHERE created<?',(time.time()-HELD_POST_SECONDS,))
-        return [dict(row) for row in conn.execute('SELECT * FROM held_posts WHERE owner=? AND profile=? ORDER BY created LIMIT ?',(owner,profile,limit))]
+        return [dict(row) for row in conn.execute('SELECT * FROM held_posts WHERE owner=? AND profile=? ORDER BY created,rowid LIMIT ?',(owner,profile,limit))]
 
 def drop_held_post(owner,profile,key):
     with LOCK,connect() as conn: conn.execute('DELETE FROM held_posts WHERE owner=? AND profile=? AND key=?',(owner,profile,key))
@@ -703,7 +865,7 @@ def enqueue_task_result(owner,profile,conversation,job_id,reason='',principal=No
     conversation=ident(conversation)
     with LOCK,connect() as conn:
         prune_notices(conn)
-        existing=conn.execute("SELECT id FROM notices WHERE owner=? AND profile=? AND conversation=? AND job_id=? AND kind='task_result' AND expires>? ORDER BY created DESC LIMIT 1",
+        existing=conn.execute("SELECT id FROM notices WHERE owner=? AND profile=? AND conversation=? AND job_id=? AND kind='task_result' AND expires>? ORDER BY created DESC,rowid DESC LIMIT 1",
                               (owner,profile,conversation,job_id,time.time())).fetchone()
         if existing: return existing['id']
         if conn.execute('SELECT COUNT(*) FROM notices').fetchone()[0]>=10000:
@@ -713,6 +875,51 @@ def enqueue_task_result(owner,profile,conversation,job_id,reason='',principal=No
         conn.execute('INSERT INTO notices(id,owner,profile,kind,conversation,created,expires,job_id,reason,principal) VALUES(?,?,?,?,?,?,?,?,?,?)',
                      (event,owner,profile,'task_result',conversation,now,now+86400,job_id,reason,principal or ''))
     return event
+
+
+SESSION_NOTE_ID = re.compile(r'[A-Za-z0-9][A-Za-z0-9_.:-]{0,255}\Z')
+SESSION_NOTE_LIMIT = 80
+SESSION_NOTE_TEXT = 500
+
+
+def record_session_note(owner, profile, session, note_id, kind, text, at=None):
+    """Keep one learning line a chat earned (Hermes' own review wording), bounded per session.
+
+    The gateway's review summary lives only in an in-memory replay ring, so this is the durable
+    copy the phone reads on open. The tool call's own id makes a repeated hook delivery harmless.
+    """
+    if (not isinstance(owner,str) or not owner or len(owner)>256
+            or not isinstance(profile,str) or not profile or len(profile)>80
+            or not isinstance(session,str) or not SESSION_NOTE_ID.fullmatch(session)
+            or not isinstance(note_id,str) or not SESSION_NOTE_ID.fullmatch(note_id)
+            or kind not in ('memory','skill','review','learning')
+            or not isinstance(text,str)):
+        raise ValueError('Invalid learning note')
+    clean=' '.join(text.split())[:SESSION_NOTE_TEXT]
+    if not clean: return False
+    created=float(at) if isinstance(at,(int,float)) and not isinstance(at,bool) else time.time()
+    with connect() as conn:
+        conn.execute('INSERT OR IGNORE INTO session_notes(owner,profile,session,id,kind,text,at) VALUES(?,?,?,?,?,?,?)',
+                     (owner,profile,session,note_id,kind,clean,created))
+        conn.execute('DELETE FROM session_notes WHERE owner=? AND profile=? AND session=? AND id NOT IN '
+                     '(SELECT id FROM session_notes WHERE owner=? AND profile=? AND session=? ORDER BY at DESC,id DESC LIMIT ?)',
+                     (owner,profile,session,owner,profile,session,SESSION_NOTE_LIMIT))
+    return True
+
+
+def session_notes(owner, profile, session, after=0.0, limit=SESSION_NOTE_LIMIT):
+    """One chat's kept learning lines, oldest first, only those newer than *after*."""
+    if (not isinstance(owner,str) or not owner
+            or not isinstance(profile,str) or not profile
+            or not isinstance(session,str) or not SESSION_NOTE_ID.fullmatch(session)):
+        raise ValueError('Invalid learning note read')
+    try: after=float(after)
+    except (TypeError,ValueError): raise ValueError('Invalid learning note cursor') from None
+    limit=max(1,min(SESSION_NOTE_LIMIT,int(limit)))
+    with connect() as conn:
+        rows=conn.execute('SELECT id,kind,text,at FROM session_notes WHERE owner=? AND profile=? AND session=? AND at>? ORDER BY at,id LIMIT ?',
+                          (owner,profile,session,after,limit)).fetchall()
+    return [{'id':r['id'],'kind':r['kind'],'text':r['text'],'at':r['at']} for r in rows]
 
 def _history_key(owner):
     if not isinstance(owner,str) or not owner: raise ValueError('Owner required')
@@ -741,7 +948,7 @@ def _prune_history(conn,owner,days,now):
     cutoff=now-days*86400
     removed_events=removed_calls=compacted=0
     removed_logs=conn.execute("""DELETE FROM call_log WHERE rowid IN
-        (SELECT rowid FROM call_log WHERE owner=? AND created<? ORDER BY created,id LIMIT ?)""",
+        (SELECT rowid FROM call_log WHERE owner=? AND created<? ORDER BY created,rowid LIMIT ?)""",
         (owner,cutoff,HISTORY_RETENTION_CALLS_PER_BATCH)).rowcount
     while removed_events<HISTORY_RETENTION_EVENTS_PER_BATCH and removed_calls+compacted<HISTORY_RETENTION_CALLS_PER_BATCH:
         call=conn.execute("""SELECT c.id,c.profile FROM calls c
@@ -753,7 +960,7 @@ def _prune_history(conn,owner,days,now):
               AND NOT EXISTS (SELECT 1 FROM notices n WHERE n.owner=c.owner AND n.profile=c.profile
                 AND n.kind='incoming_call' AND n.state='pending' AND n.expires>?
                 AND (n.call_id=c.id OR n.job_id IN (SELECT id FROM jobs WHERE call_id=c.id AND owner=c.owner AND profile=c.profile)))
-            ORDER BY c.created,c.id LIMIT 1""",(owner,cutoff,cutoff,now)).fetchone()
+            ORDER BY c.created,c.rowid LIMIT 1""",(owner,cutoff,cutoff,now)).fetchone()
         if not call: break
         call_id,profile=call['id'],call['profile']
         budget=HISTORY_RETENTION_EVENTS_PER_BATCH-removed_events
@@ -879,18 +1086,64 @@ def owned(conn, call_id, owner, profile=None, writable=False):
         raise ValueError('Call is closed')
     return dict(row)
 
-def reserve(owner, profile, conversation, voice=None, principal='',native_home='',execution=''):
+
+def client_request_id(value):
+    """The phone's stable id for one call start, or '' when an older app sends none."""
+    if not isinstance(value,dict) or 'client_request_id' not in value: return ''
+    request=value['client_request_id']
+    if request=='': return ''
+    if not isinstance(request,str) or not CLIENT_REQUEST.fullmatch(request): raise ValueError('Invalid client request id')
+    return request
+
+
+def _checked_client_request(value):
+    if value in (None,''): return ''
+    if not isinstance(value,str) or not CLIENT_REQUEST.fullmatch(value): raise ValueError('Invalid client request id')
+    return value
+
+
+def call_grant(row):
+    """A fresh reserve's answer, rebuilt from the selection stored with the call."""
+    voice={k:v for k,v in json.loads(row['voice_config'] or '{}').items() if k!='client_key'}
+    return {'call_id':row['id'],'conversation_id':row['conversation'],'profile':row['profile'],
+            'transport':'gemini_live_direct','recording_status':'disabled','transcript_status':'pending',**voice}
+
+
+def existing_grant(owner, profile, client_request_id):
+    """The original grant for this call start, or None when no call has it yet."""
+    client_request_id=_checked_client_request(client_request_id)
+    if not client_request_id: return None
+    with connect() as conn:
+        row=conn.execute('SELECT * FROM calls WHERE owner=? AND profile=? AND client_request=? LIMIT 1',
+                         (owner,profile,client_request_id)).fetchone()
+    return call_grant(dict(row)) if row else None
+
+
+def reserve(owner, profile, conversation, voice=None, principal='',native_home='',execution='',client_request_id=''):
     if not isinstance(principal,str) or len(principal)>4096 or '\x00' in principal:
         raise ValueError('Invalid call principal')
     if ((native_home or execution) and (not principal or not re.fullmatch(r'[0-9a-f]{64}',native_home) or
             not isinstance(execution,str) or not 1<=len(execution)<=4096 or '\x00' in execution)):
         raise ValueError('Invalid call execution binding')
+    client_request_id=_checked_client_request(client_request_id)
     call_id = uuid.uuid4().hex
     with LOCK, connect() as conn:
+        if client_request_id:
+            row=conn.execute('SELECT * FROM calls WHERE owner=? AND profile=? AND client_request=?',
+                             (owner,profile,client_request_id)).fetchone()
+            if row: return call_grant(dict(row))
         active=active_calls(conn,owner)
         if active>=MAX_ACTIVE_CALLS: raise ValueError('Active call limit reached')
         config={**(voice or {}),'client_key':True}
-        conn.execute('INSERT INTO calls(id,owner,profile,conversation,created,voice_config,principal,native_home,native_execution) VALUES(?,?,?,?,?,?,?,?,?)', (call_id,owner,profile,ident(conversation),time.time(),json.dumps(config),principal,native_home,execution))
+        try:
+            conn.execute('INSERT INTO calls(id,owner,profile,conversation,created,voice_config,principal,native_home,native_execution,client_request) VALUES(?,?,?,?,?,?,?,?,?,?)',
+                         (call_id,owner,profile,ident(conversation),time.time(),json.dumps(config),principal,native_home,execution,client_request_id))
+        except sqlite3.IntegrityError:
+            # Another process stored this call start first: answer with its call, never a second row.
+            row=conn.execute('SELECT * FROM calls WHERE owner=? AND profile=? AND client_request=?',
+                             (owner,profile,client_request_id)).fetchone()
+            if row is None: raise
+            return call_grant(dict(row))
     return {'call_id':call_id,'conversation_id':conversation,'profile':profile,'transport':'gemini_live_direct','recording_status':'disabled','transcript_status':'pending',**(voice or {})}
 
 
@@ -932,7 +1185,7 @@ def native_conversation(owner,provider,profile,home_key,session,principal,includ
         if row is not None: return dict(row)
         if principal is None: return None
         if 'remote_admissions' in tables:
-            row=conn.execute('SELECT * FROM remote_admissions WHERE home=? AND profile=? AND session=? AND owner=? AND provider=? AND principal=? ORDER BY confirmed DESC LIMIT 1',
+            row=conn.execute('SELECT * FROM remote_admissions WHERE home=? AND profile=? AND session=? AND owner=? AND provider=? AND principal=? ORDER BY confirmed DESC,rowid DESC LIMIT 1',
                              (home_key,profile,session,owner,provider,principal)).fetchone()
             if row is not None:
                 return {**dict(row),'execution':(row['execution'] if 'execution' in row.keys() else '') or row['principal'],
@@ -944,6 +1197,71 @@ def native_conversation(owner,provider,profile,home_key,session,principal,includ
                 return {'home':home_key,'profile':profile,'session':session,'owner':owner,'provider':provider,'principal':principal,
                         'execution':row['native_execution'],'kind':'call','runtime':'','request':row['id']}
     return dict(row) if row else None
+
+
+def native_conversations(owner,provider,profile,home_key,sessions,principal,include_pending=False):
+    """``native_conversation`` for a whole page of chats: same three tables, same precedence, same refusals, one read.
+
+    A listing page asks about up to 200 chats at once, and one read-only connection per chat is what made the page
+    cost follow its size. Only chats this answers with nothing take the per-chat rule, which is where a prior call's
+    provenance is proved.
+    """
+    wanted=[sid for sid in dict.fromkeys(sessions) if isinstance(sid,str) and sid]
+    if not wanted: return {}
+    database=home()/'plugin-data'/'beacon'/'mobile.sqlite'
+    if not database.is_file(): return {}
+    found={}
+    with sqlite3.connect(database.resolve().as_uri()+'?mode=ro',uri=True,factory=_Connection) as conn:
+        conn.row_factory=sqlite3.Row
+        tables={r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+        for start in range(0,len(wanted),200):
+            chunk=wanted[start:start+200]
+            marks=','.join('?'*len(chunk))
+            if 'native_conversations' in tables:
+                for row in conn.execute("SELECT * FROM native_conversations WHERE home=? AND profile=? AND owner=? AND provider=? AND session IN ("+marks+") AND (? IS NULL OR principal=?) AND (kind!='pending' OR ?)",
+                                        (home_key,profile,owner,provider,*chunk,principal,principal,int(include_pending))):
+                    found.setdefault(row['session'],dict(row))
+            if principal is None: continue
+            rest=[sid for sid in chunk if sid not in found]
+            if rest and 'remote_admissions' in tables:
+                marks=','.join('?'*len(rest))
+                for row in conn.execute('SELECT * FROM remote_admissions WHERE home=? AND profile=? AND owner=? AND provider=? AND principal=? AND session IN ('+marks+') ORDER BY confirmed DESC,rowid DESC',
+                                        (home_key,profile,owner,provider,principal,*rest)):
+                    if row['session'] in found: continue
+                    found[row['session']]={**dict(row),'execution':(row['execution'] if 'execution' in row.keys() else '') or row['principal'],
+                                           'kind':'admission','runtime':''}
+            rest=[sid for sid in chunk if sid not in found]
+            if rest and 'calls' in tables and {'native_home','native_execution'}<={r[1] for r in conn.execute('PRAGMA table_info(calls)')}:
+                marks=','.join('?'*len(rest))
+                for row in conn.execute("SELECT * FROM calls WHERE native_home=? AND profile=? AND owner=? AND principal=? AND native_execution!='' AND conversation IN ("+marks+")",
+                                        (home_key,profile,owner,principal,*rest)):
+                    if row['conversation'] in found: continue
+                    found[row['conversation']]={'home':home_key,'profile':profile,'session':row['conversation'],'owner':owner,'provider':provider,
+                                                'principal':principal,'execution':row['native_execution'],'kind':'call','runtime':'','request':row['id']}
+    return found
+
+
+def bindings_version():
+    """A monotonic counter over every plugin row that can change a principal's page.
+
+    The triggers keep it under any writer: a binding, an admission, or a call that supplies prior-call
+    provenance. A database from before the counter answers 0 when it holds no such rows, and None when it
+    holds rows but cannot prove their history; the caller then keeps the long read.
+    """
+    database=home()/'plugin-data'/'beacon'/'mobile.sqlite'
+    if not database.is_file(): return 0
+    try:
+        with sqlite3.connect(database.resolve().as_uri()+'?mode=ro',uri=True,timeout=1,factory=_Connection) as conn:
+            tables={row[0] for row in conn.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+            if 'meta' in tables:
+                row=conn.execute("SELECT value FROM meta WHERE key='bindings_version'").fetchone()
+                if row is not None:
+                    try: return int(row[0])
+                    except (TypeError,ValueError): return None
+            if 'native_conversations' not in tables: return 0
+            return 0 if conn.execute('SELECT COUNT(*) FROM native_conversations').fetchone()[0]==0 else None
+    except (sqlite3.Error,OSError):
+        return None
 
 
 def prior_call(owner,profile,session,principal):
@@ -959,8 +1277,39 @@ def prior_call(owner,profile,session,principal):
         metadata=[name for name in ('native_home','native_execution') if name in columns]
         if metadata and conn.execute('SELECT 1 FROM calls WHERE owner=? AND profile=? AND conversation=? AND principal=? AND ('+
                 ' OR '.join("COALESCE("+name+",'')!=''" for name in metadata)+') LIMIT 1',scope).fetchone(): return None
-        row=conn.execute('SELECT id,owner,profile,conversation,principal,created FROM calls WHERE owner=? AND profile=? AND conversation=? AND principal=? ORDER BY created DESC LIMIT 1',scope).fetchone()
+        row=conn.execute('SELECT id,owner,profile,conversation,principal,created FROM calls WHERE owner=? AND profile=? AND conversation=? AND principal=? ORDER BY created DESC,rowid DESC LIMIT 1',scope).fetchone()
         return dict(row) if row else None
+
+
+def prior_calls(owner,profile,sessions,principal):
+    """``prior_call`` for a whole page: the chats whose old call carried no native home, one read.
+
+    Same two probes as ``prior_call`` (a metadata stamp on any call disqualifies it) and the same newest-row pick, so
+    a page that finds nothing here knows no chat on it can reach the prior-call provenance rule.
+    """
+    wanted=[sid for sid in dict.fromkeys(sessions) if isinstance(sid,str) and sid]
+    if not wanted: return {}
+    database=home()/'plugin-data'/'beacon'/'mobile.sqlite'
+    if not database.is_file() or any(p.is_symlink() or getattr(p,'is_junction',lambda:False)()
+                                     for p in (database,*database.parents)): return {}
+    found={}
+    with sqlite3.connect(database.resolve().as_uri()+'?mode=ro',uri=True,factory=_Connection) as conn:
+        conn.row_factory=sqlite3.Row
+        columns={r[1] for r in conn.execute('PRAGMA table_info(calls)')}
+        if not {'id','owner','profile','conversation','principal','created'}<=columns: return {}
+        metadata=[name for name in ('native_home','native_execution') if name in columns]
+        for start in range(0,len(wanted),200):
+            chunk=wanted[start:start+200]
+            marks=','.join('?'*len(chunk))
+            stamped=set()
+            if metadata:
+                for row in conn.execute('SELECT DISTINCT conversation FROM calls WHERE owner=? AND profile=? AND principal=? AND conversation IN ('+marks+') AND ('+
+                                        ' OR '.join("COALESCE("+name+",'')!=''" for name in metadata)+')',(owner,profile,principal,*chunk)):
+                    stamped.add(row['conversation'])
+            for row in conn.execute('SELECT id,owner,profile,conversation,principal,created FROM calls WHERE owner=? AND profile=? AND principal=? AND conversation IN ('+marks+') ORDER BY created DESC,rowid DESC',
+                                    (owner,profile,principal,*chunk)):
+                if row['conversation'] not in stamped: found.setdefault(row['conversation'],dict(row))
+    return found
 
 
 def confirm_remote_admission(value):
@@ -1186,10 +1535,10 @@ def invitation(owner,profile,conversation,reason=None,*,deduplicate=False,conn=N
         prune_notices(conn)
         if deduplicate:
             # Same chat only: another chat's ringing call carries another reason.
-            existing=conn.execute("SELECT id FROM notices WHERE owner=? AND profile=? AND conversation=? AND principal=? AND kind='incoming_call' AND state='pending' AND expires>? ORDER BY created,id LIMIT 1",
+            existing=conn.execute("SELECT id FROM notices WHERE owner=? AND profile=? AND conversation=? AND principal=? AND kind='incoming_call' AND state='pending' AND expires>? ORDER BY created,rowid LIMIT 1",
                                   (owner,profile,ident(conversation),principal,time.time())).fetchone()
             if existing: return existing['id']
-            existing=conn.execute('SELECT id FROM deferred WHERE owner=? AND profile=? AND conversation=? AND principal=? ORDER BY created,id LIMIT 1',
+            existing=conn.execute('SELECT id FROM deferred WHERE owner=? AND profile=? AND conversation=? AND principal=? ORDER BY created,rowid LIMIT 1',
                                   (owner,profile,ident(conversation),principal)).fetchone()
             if existing: return existing['id']
         active=active_calls(conn,owner)
@@ -1283,7 +1632,7 @@ def phone_requests_open(owner,profile,device):
     with LOCK,connect() as conn:
         _phone_expire(conn,now)
         allowed=_phone_allows(conn,owner,device)
-        rows=conn.execute("SELECT id,tool,args,created,expires FROM phone_requests WHERE owner=? AND profile=? AND status='pending' AND expires>? ORDER BY created LIMIT ?",
+        rows=conn.execute("SELECT id,tool,args,created,expires FROM phone_requests WHERE owner=? AND profile=? AND status='pending' AND expires>? ORDER BY created,rowid LIMIT ?",
                           (owner,profile,now,PHONE_OPEN_LIMIT)).fetchall()
         shown=[]
         for r in rows:
@@ -1379,7 +1728,7 @@ def voice_history(owner,profile,stored,limit=200,text_budget=1024*1024,call_id=N
     with connect() as conn:
         # Keep metadata and rowid payload reads in one WAL snapshot while retention can delete/reuse rows.
         conn.execute('BEGIN')
-        calls=conn.execute("SELECT id,created FROM calls c WHERE owner=? AND profile=? AND conversation=? AND (? IS NULL OR id=?) AND (? IS NULL OR principal=?) AND EXISTS(SELECT 1 FROM timeline t WHERE t.call_id=c.id AND json_extract(t.payload,'$.type')='transcript') ORDER BY created DESC,id DESC LIMIT ?",(owner,profile,stored,call_id,call_id,principal,principal,limit+1)).fetchall()
+        calls=conn.execute("SELECT id,created FROM calls c WHERE owner=? AND profile=? AND conversation=? AND (? IS NULL OR id=?) AND (? IS NULL OR principal=?) AND EXISTS(SELECT 1 FROM timeline t WHERE t.call_id=c.id AND json_extract(t.payload,'$.type')='transcript') ORDER BY created DESC,rowid DESC LIMIT ?",(owner,profile,stored,call_id,call_id,principal,principal,limit+1)).fetchall()
         for call_index,call in enumerate(calls):
             # Item updates retain their original turn/time, even when a late correction arrives in a new turn.
             # Rank metadata only; fetch bounded selected payloads by rowid instead of rescanning every item.

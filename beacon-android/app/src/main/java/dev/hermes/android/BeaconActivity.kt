@@ -360,6 +360,29 @@ internal fun NativeFeedbackEffect(
     }
 }
 
+/**
+ * A catalog sheet opens in the chat's own window, under this feedback host: a plain notice left by the action before it would sit
+ * over the sheet's lower rows and take their taps (the model sheet's confirm row right after a model change, for one). The notice steps
+ * aside when a sheet opens. A notice with its own action (Undo, Retry) keeps it, and feedback raised while the sheet is open still shows.
+ */
+@Composable internal fun DismissFeedbackForOpenSheet(vm: BeaconViewModel, snackbar: SnackbarHostState) {
+    val sheetOpen by vm.catalog.collectAsStateWithLifecycle()
+    val open = sheetOpen.isNotBlank()
+    LaunchedEffect(open) {
+        if (!open) return@LaunchedEffect
+        // The notice for the action that led here can reach the host a frame or two after the sheet, so watch the opening,
+        // not one instant. An error keeps its place, and a notice with its own action (Undo, Retry) keeps it.
+        repeat(20) {
+            val current = snackbar.currentSnackbarData
+            if (current != null && current.visuals.actionLabel == null && vm.ui.value.error.isBlank()) {
+                current.dismiss()
+                return@LaunchedEffect
+            }
+            withFrameNanos { }
+        }
+    }
+}
+
 /** How long a swiped-away call can still be taken back. A decline is sent to Hermes and cannot be undone, so it is sent when this window closes. */
 internal const val INCOMING_UNDO_MILLIS = 8_000L
 private val IncomingAnswerGreen = Color(0xff2e7d4f)
@@ -428,7 +451,7 @@ internal fun incomingReasonFromHistory(history: org.json.JSONObject, event: Stri
             }
         }
     }
-    Box(Modifier.fillMaxSize().navigationBarsPadding(), contentAlignment = androidx.compose.ui.Alignment.BottomCenter) { SnackbarHost(snackbar, Modifier.testTag("beacon-incoming-undo")) { LanternSnackbar(it) } }
+    Box(Modifier.fillMaxSize().navigationBarsPadding(), contentAlignment = androidx.compose.ui.Alignment.BottomCenter) { SnackbarHost(snackbar, Modifier.testTag("beacon-incoming-undo")) { BeaconSnackbar(it) } }
 }
 
 /** The gold portrait inside a thin countdown ring, the name large with "Incoming call" under it, the reason when there is one, and a round Decline (red) next to a round Answer (green). */
@@ -510,6 +533,8 @@ internal fun incomingReasonFromHistory(history: org.json.JSONObject, event: Stri
     }
 }
 private const val INCOMING_HALO_MILLIS = 1600L
+/** How long a "can't reach Hermes" line stays readable after an answer clears it (see the banner's `reachLost`). */
+private const val REACH_LINE_HOLD_MS = 1_500L
 
 @Composable fun BeaconTheme(dark: Boolean = isSystemInDarkTheme(), skin: String = "default", content: @Composable () -> Unit) {
     NativeSkinTheme(dark, skin, content)
@@ -531,19 +556,29 @@ private const val INCOMING_HALO_MILLIS = 1600L
     val latestMotionEnabled by rememberUpdatedState(motionEnabled)
     val form by vm.form.collectAsStateWithLifecycle()
     val snackbar = remember { SnackbarHostState() }
+    DismissFeedbackForOpenSheet(vm, snackbar)
     var composerHeightPx by remember { mutableIntStateOf(0) }
     var feedbackHeightPx by remember { mutableIntStateOf(0) }
     val feedbackHost: @Composable () -> Unit = {
-        SnackbarHost(snackbar, Modifier.testTag("native-feedback").onSizeChanged { feedbackHeightPx = it.height }) { LanternSnackbar(it) }
+        SnackbarHost(snackbar, Modifier.testTag("native-feedback").onSizeChanged { feedbackHeightPx = it.height }) { BeaconSnackbar(it) }
     }
     val call by vm.app.calls.state.collectAsStateWithLifecycle()
     val savedScreens by vm.data.collectAsStateWithLifecycle()
     // A normal cold start reconnects quietly under the saved pages; the banner speaks once Hermes did not answer (or a Reconnect tap is running).
     var failedToConnect by remember { mutableStateOf(false) }
     LaunchedEffect(ui.connected, ui.loading, ui.restoringSession) { if (ui.connected) failedToConnect = false else if (!ui.loading && !ui.restoringSession) failedToConnect = true }
-    // Signed in but Hermes stopped answering (a VPN that dropped): the same banner says so (owner, 4 Nov 2026).
+    // Signed in but Hermes stopped answering (a VPN that dropped): the same banner says so (owner, 4 Nov 2026). A session that was working
+    // and showed the line keeps it for a moment: the app's own reads can answer on a connection that still works within a frame of the mark
+    // (measured 88 ms on the device), and a line that goes that fast is not a message (ne-fix-b, 10 Dec 2026).
     val unreachableOrigins by dev.hermes.android.data.HermesReach.origins.collectAsState()
-    val cantReach = ui.connected && ui.origin in unreachableOrigins
+    val reachLost = ui.connected && ui.origin in unreachableOrigins
+    // Counted, not keyed on [reachLost]: a timer that restarted when the line cleared would cancel its own reset and hold the banner for
+    // good (ne-fix-b, 10 Dec 2026). Only a new mark restarts it.
+    var reachMarks by remember { mutableIntStateOf(0) }
+    LaunchedEffect(reachLost) { if (reachLost) reachMarks++ }
+    var reachLineHeld by remember { mutableStateOf(false) }
+    LaunchedEffect(reachMarks) { if (reachMarks > 0) { reachLineHeld = true; kotlinx.coroutines.delay(REACH_LINE_HOLD_MS); reachLineHeld = false } }
+    val cantReach = reachLost || reachLineHeld
     // Root msg_2a40bebf7c23 (3): a cold connect that got no answer counts too, through the app's own tries to connect again.
     val coldStall = !ui.connected && ui.origin in unreachableOrigins
     val showOffline = coldStall || offlineBannerShown(ui.connected, ui.loading, cantReach, failedToConnect)
@@ -637,10 +672,11 @@ private const val INCOMING_HALO_MILLIS = 1600L
                     else SessionList(vm, navigationModifier.testTag("navigation-menu"), beforeHistory = { SidebarNavigation(vm) })
                 }
         }) {
-            Scaffold(modifier = Modifier.imePadding(), contentWindowInsets = WindowInsets.safeDrawing) { padding ->
+            val glassSkin = dev.hermes.android.ui.LocalGlassEnabled.current
+            Scaffold(modifier = Modifier.imePadding(), contentWindowInsets = WindowInsets.safeDrawing, containerColor = if (glassSkin) Color.Transparent else MaterialTheme.colorScheme.background) { padding ->
                 // The shell owns system/IME space; descendants receive already-consumed insets.
                 CompositionLocalProvider(LocalOpenNavigationMenu provides openMenu) {
-                    Column(Modifier.fillMaxSize().background(androidx.compose.ui.graphics.Brush.linearGradient(nativeAmbientColors(MaterialTheme.colorScheme))).padding(padding).padding(bottom = feedbackReserve).consumeWindowInsets(padding)) {
+                    Column(Modifier.fillMaxSize().then(if (glassSkin) Modifier else Modifier.background(androidx.compose.ui.graphics.Brush.linearGradient(nativeAmbientColors(MaterialTheme.colorScheme)))).padding(padding).padding(bottom = feedbackReserve).consumeWindowInsets(padding)) {
                         val persistentNavigation = LocalPersistentNavigation.current
                         SideEffect { navigationPersistent = persistentNavigation }
                         // tailnet-129: a tailnet Hermes, a VPN up and the phone's own internet working: Tailscale is the likely cause, its app one tap away (Root: replaces Retry).

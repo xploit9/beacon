@@ -218,6 +218,8 @@ class CallAdmissionFailureTest {
                 "auth-private" -> prefs
                 // The owner's "Personal info when locked" choice (voice/CallTrust.kt), read as a call starts: in memory, so it stays off.
                 "beacon_lock_screen" -> lockScreen
+                // The stall log's markers (BeaconApplication.stalls, built with app.auth for its sign-out purge): nothing saved, nothing written.
+                "hermes-stall-purges", "native-pairing" -> lockScreen
                 else -> error("Unexpected persistent storage access: $name")
             }
             override fun checkPermission(permission: String, pid: Int, uid: Int): Int =
@@ -368,7 +370,7 @@ class CallAdmissionFailureTest {
         private fun defaultsOnly(): SharedPreferences =
             Proxy.newProxyInstance(SharedPreferences::class.java.classLoader, arrayOf(SharedPreferences::class.java)) { _, method, args ->
                 when (method.name) {
-                    "getBoolean" -> args!![1]
+                    "getBoolean", "getStringSet" -> args!![1]
                     else -> error("Unexpected preference access: ${method.name}")
                 }
             } as SharedPreferences

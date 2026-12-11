@@ -224,7 +224,7 @@ internal suspend fun ProjectionCache.finishQueued(
     val stored = read(scope, draftKind(scope))?.let(Draft::decodeStored) ?: Draft()
     val rows = if (!send.queued && stored.queued.none { it.id == send.id }) stored.queued +
         QueuedMessage(send.draft.text, send.draft.attachments, send.model, send.provider, id = send.id,
-            createdAt = send.createdAt, submissionId = send.submissionId, afterRowId = send.afterRowId, sentAt = send.sentAt)
+            createdAt = send.createdAt, submissionId = send.submissionId, afterRowId = send.afterRowId, sentAt = send.sentAt, wire = send.draft.wire)
     else stored.queued
     val updated = stored.copy(queued = rows.mapNotNull { item ->
         if (!send.matches(item)) item
@@ -271,7 +271,7 @@ internal suspend fun ProjectionCache.finishReplacement(
     val queued = disposition == ReplacementDisposition.QUEUE
     val row = QueuedMessage(send.draft.text, send.draft.attachments, send.model, send.provider,
         id = send.id, submissionId = send.submissionId, createdAt = send.createdAt,
-        state = if (queued) "queued" else "settled", outcome = if (queued) "" else "cancelled", afterRowId = afterRow, sentAt = send.sentAt)
+        state = if (queued) "queued" else "settled", outcome = if (queued) "" else "cancelled", afterRowId = afterRow, sentAt = send.sentAt, wire = send.draft.wire)
     val next = when {
         disposition == ReplacementDisposition.DISCARD -> saved
         disposition == ReplacementDisposition.RESTORE_EDIT && saved.text.isEmpty() && saved.attachments.isEmpty() ->

@@ -67,7 +67,10 @@ class BusyTurnSendUiTest {
         val store = ViewModelStore()
         val scope = fixture.scope.session("chat-a")
         val cacheScopes = listOf(scope, fixture.scope.session("chat-b"), fixture.scope.session("chat-c"))
-        val cacheKinds = listOf("pending", "draft", "session", "running-turn", "live:runtime-chat-a", "live:chat-a", "live:runtime-chat-b", "live:chat-b")
+        // live-turn: the turn a chat last painted, which a warm switch reads beside its session; a leftover one made a later reopen follow that turn
+        // and skip the receipt proof (the full class failed aSettle, theWaitingRowKeepsItsRunningLine and aReopenedChatSendsItsQueueOnTheSocketItLookedOn).
+        val cacheKinds = listOf("pending", "draft", "session", "running-turn", "live-turn", "live:runtime-chat-a", "live:chat-a",
+            "live:runtime-chat-b", "live:chat-b", "live:runtime-chat-c", "live:chat-c")
         // The account's outbox list too (CHATQA-121 follow-up 5: a lost answer lists its chat), so no test leaves it to the next.
         val cacheEntries = cacheScopes.flatMap { savedScope -> cacheKinds.map { savedScope to it } } +
             listOf(fixture.scope to OFFLINE_OUTBOX_KIND, fixture.scope to QUEUED_OUTBOX_KIND)
@@ -119,21 +122,21 @@ class BusyTurnSendUiTest {
         }
     }
 
-    private fun startTurn(vm: BeaconViewModel, fixture: NativeExperienceFixture, hold: Boolean = false) {
+    private fun startTurn(vm: BeaconViewModel, fixture: NativeExperienceFixture, hold: Boolean = false, runtime: String = "runtime-chat-a") {
         compose.waitUntil(15_000) { vm.preferences.value.busySendLoaded }
         fixture.holdPromptAcknowledgement = hold
         compose.onNodeWithTag("message-input").performTextInput("Begin a synthetic turn")
         compose.onNodeWithTag("message-send").performClick()
         compose.waitUntil(15_000) { fixture.requests.any { it.string("method") == "prompt.submit" } }
         val first = fixture.requests.first { it.string("method") == "prompt.submit" }.getJSONObject("params")
-        assertEquals("runtime-chat-a", first.string("session_id"))
+        assertEquals(runtime, first.string("session_id"))
         assertEquals("default", first.string("profile"))
         assertEquals("Begin a synthetic turn", first.string("text"))
         if (hold) {
             assertTrue("The first acknowledgement is still held", fixture.holdPromptAcknowledgement)
             fixture.releasePromptAcknowledgement()
         }
-        compose.waitUntil(15_000) { vm.chat.value.streamId == "runtime-chat-a" && fixture.liveCollectorSubscriptions.get() > 0 }
+        compose.waitUntil(15_000) { vm.chat.value.streamId == runtime && fixture.liveCollectorSubscriptions.get() > 0 }
     }
 
     private fun awaitCatalogFailure(vm: BeaconViewModel, fixture: NativeExperienceFixture) {
@@ -156,6 +159,94 @@ class BusyTurnSendUiTest {
             rows.put(json("role" to "user", "text" to "Seed question $i", "row_id" to 2_000L + i * 2))
             rows.put(json("role" to "assistant", "text" to "Seed answer $i.\n\nA short paragraph with enough height to make the transcript scroll.", "row_id" to 2_001L + i * 2))
         }
+    }
+
+    @Test fun aSlowSlashPrefillKeepsTheNextDraft() = withFixture { vm, fixture ->
+        fixture.commandDispatchResult = json("type" to "prefill", "message" to "Hermes retry text", "notice" to "Retry command completed")
+        fixture.holdCommandAcknowledgement = true
+        try {
+            compose.runOnIdle {
+                vm.composer(TextFieldValue("/retry"))
+                vm.runSlashCommand("retry")
+            }
+            compose.waitUntil(10_000) { fixture.hasHeldAcknowledgement() }
+            compose.runOnIdle { vm.composer(TextFieldValue("My next draft")) }
+            fixture.releaseHeldOnly()
+            compose.waitUntil(15_000) { vm.ui.value.notice == "Retry command completed" }
+            compose.runOnIdle { assertEquals("the next draft survives the prefill", "My next draft", vm.composer.value.text) }
+        } finally {
+            fixture.holdCommandAcknowledgement = false
+            fixture.releaseHeldOnly()
+        }
+    }
+
+    @Test fun aSlowSlashSendQueuesOnlyTheFilesAtTheTap() = withFixture { vm, fixture ->
+        val typed = "/plan Read this document"
+        val first = json("id" to "00000000-0000-4000-8000-000000000031", "name" to "first.txt")
+        val next = json("id" to "00000000-0000-4000-8000-000000000032", "name" to "next.txt")
+        startTurn(vm, fixture)
+        fixture.commandDispatchResult = json("type" to "send", "message" to "Expanded plan")
+        fixture.holdCommandAcknowledgement = true
+        try {
+            compose.runOnIdle {
+                vm.storeData("slash:catalog", json("commands" to org.json.JSONArray().put(json("name" to "plan"))))
+                vm.composer(TextFieldValue(typed))
+                flow<List<JSONObject>>(vm, "_attachments").value = listOf(first)
+                vm.runSlashCommand("plan", "Read this document")
+            }
+            compose.waitUntil(10_000) { fixture.hasHeldAcknowledgement() }
+            compose.runOnIdle {
+                vm.composer(TextFieldValue("My next draft"))
+                flow<List<JSONObject>>(vm, "_attachments").value = listOf(first, next)
+            }
+            fixture.releaseHeldOnly()
+            compose.waitUntil(15_000) { vm.chat.value.queued.any { it.wire == "Expanded plan" } }
+            compose.runOnIdle {
+                val row = vm.chat.value.queued.single { it.wire == "Expanded plan" }
+                assertEquals("only the tap's file is queued", listOf("first.txt"), row.attachments.map { it.string("name") })
+                assertEquals(typed, row.text)
+                assertEquals("My next draft", vm.composer.value.text)
+                assertEquals(listOf(first, next).map { it.toString() }, vm.attachments.value.map { it.toString() })
+                assertEquals(1, submits(fixture))
+            }
+        } finally {
+            fixture.holdCommandAcknowledgement = false
+            fixture.releaseHeldOnly()
+        }
+    }
+
+    @Test fun aSlashAliasProducesTheFinalCommandsAnswerOnce() = withFixture { vm, fixture ->
+        fixture.commandReply = { name ->
+            when (name) {
+                "summary" -> json("type" to "alias", "target" to "rollup")
+                "rollup" -> json("type" to "alias", "target" to "report")
+                "report" -> json("type" to "exec", "output" to "Final command answer")
+                else -> error("Unexpected command $name")
+            }
+        }
+        compose.runOnIdle {
+            vm.composer(TextFieldValue("/summary today"))
+            vm.runSlashCommand("summary", "today")
+        }
+        runCatching { compose.waitUntil(10_000) { vm.ui.value.notice == "Final command answer" } }
+        val commands = fixture.requests.filter { it.string("method") == "command.dispatch" }.map { it.getJSONObject("params") }
+        assertEquals("the alias runs every command through the final target exactly once", listOf("summary", "rollup", "report"), commands.map { it.string("name") })
+        assertTrue(commands.all { it.string("arg") == "today" })
+        assertEquals("Final command answer", vm.ui.value.notice)
+        assertEquals("", vm.composer.value.text)
+    }
+
+    @Test fun aSlashAliasCycleStopsBeforeRepeatingACommand() = withFixture { vm, fixture ->
+        fixture.commandReply = { name -> json("type" to "alias", "target" to if (name == "report-a") "/report-b" else "report-a") }
+        compose.runOnIdle {
+            vm.composer(TextFieldValue("/report-a"))
+            vm.runSlashCommand("report-a")
+        }
+        compose.waitUntil(15_000) { vm.ui.value.notice.contains("This command shortcut doesn't work.") }
+        val commands = fixture.requests.filter { it.string("method") == "command.dispatch" }
+        assertEquals(listOf("report-a", "report-b"), commands.map { it.getJSONObject("params").string("name") })
+        assertEquals("/report-a", vm.composer.value.text)
+        assertEquals(0, submits(fixture))
     }
 
     private fun enqueueThroughComposer(text: String) {
@@ -299,7 +390,9 @@ class BusyTurnSendUiTest {
         compose.waitUntil(10_000) { fixture.requests.any { it.string("method") == "prompt.submit" } }
         val sent = fixture.requests.single { it.string("method") == "prompt.submit" }.getJSONObject("params")
         assertEquals("runtime-chat-a", sent.string("session_id")); assertEquals("default", sent.string("profile")); assertEquals("Wait for the other client", sent.string("text"))
-        assertTrue(sent.optBoolean("queued")); assertEquals(0, fixture.liveCollectorSubscriptions.get())
+        assertTrue(sent.optBoolean("queued"))
+        // fix24b shows a working answer as the running reply: that look owns the chat's one collector. A failed look adopts nothing; the send adds none.
+        assertEquals(if (failFirstProbe) 0 else 1, fixture.liveCollectorSubscriptions.get())
     }
 
     @Test fun externallyBusyConversationRetriesWhenItBecomesIdleWithoutAStreamCallback() = retryAfterIdleWithoutStream(false)
@@ -764,6 +857,73 @@ class BusyTurnSendUiTest {
     }
 
     /**
+     * Owner, 7 Dec: the reply finished while the phone missed its end, so the chat showed Send (no stream), but a tool row left in the
+     * live copy still said a reply ran. The tap said "Wait for the current reply first." and never asked Hermes. A finished reply must
+     * never block Send: the tap asks at once, clears that stale live copy when Hermes is idle, and sends the queued row on the first tap.
+     */
+    @Test fun aFinishedReplysLeftoverLiveStepsDoNotRefuseTheQueuedRowsSend() = withFixture { vm, fixture ->
+        compose.waitUntil(15_000) { vm.preferences.value.busySendLoaded }
+        startTurn(vm, fixture)
+        compose.runOnIdle { vm.composer(TextFieldValue("Queued behind the finished turn")); vm.queue() }
+        compose.waitUntil(15_000) { vm.chat.value.queued.any { it.text == "Queued behind the finished turn" && it.state == "queued" } }
+        val id = vm.chat.value.queued.single { it.text == "Queued behind the finished turn" }.id
+        loseTheLiveCollector(vm, fixture)
+        // Hermes is idle and the reply is saved; its last tool row stayed in the live copy with no stream bound (the end was never heard).
+        fixture.nativeTurnStatus = "paused"
+        compose.runOnIdle {
+            flow<ChatState>(vm, "_chat").value = vm.chat.value.copy(streamId = "", status = "", liveText = "", liveReasoning = "",
+                liveTools = listOf(json("id" to "call-1", "name" to "Search")), liveSealed = emptyList(), liveSealedAt = emptyList(), liveOrdinal = 0)
+        }
+        compose.waitUntil(10_000) { vm.chat.value.streamId.isBlank() && vm.chat.value.liveTools.isNotEmpty() }
+        val before = fixture.requests.count { it.string("method") == "prompt.submit" }
+        compose.onNodeWithTag("queue-send:$id").performClick()
+        compose.waitUntil(20_000) { fixture.requests.count { it.string("method") == "prompt.submit" } == before + 1 }
+        assertEquals("Queued behind the finished turn", fixture.requests.filter { it.string("method") == "prompt.submit" }.last().getJSONObject("params").string("text"))
+        compose.waitUntil(10_000) { vm.chat.value.liveTools.isEmpty() }
+    }
+
+    /** The same missed end with a message typed into the composer: once Hermes is idle it goes, not into the box with a silent wait. */
+    @Test fun aMessageTypedWhenOnlyALocalLiveCopySaysReplyingGoesOnceHermesIsIdle() = withFixture { vm, fixture ->
+        compose.waitUntil(15_000) { vm.preferences.value.busySendLoaded }
+        startTurn(vm, fixture)
+        compose.runOnIdle { vm.composer(TextFieldValue("Head queued behind the turn")); vm.queue() }
+        compose.waitUntil(15_000) { vm.chat.value.queued.any { it.text == "Head queued behind the turn" && it.state == "queued" } }
+        loseTheLiveCollector(vm, fixture)
+        // The turn ended while the phone missed its end; a live copy stays with no stream bound, and Hermes' answer names no status.
+        fixture.nativeTurnStatus = "paused"
+        compose.runOnIdle {
+            flow<ChatState>(vm, "_chat").value = vm.chat.value.copy(streamId = "", status = "", liveText = "Leftover words", liveReasoning = "",
+                liveTools = listOf(json("id" to "call-2", "name" to "Search")), liveSealed = emptyList(), liveSealedAt = emptyList(), liveOrdinal = 1)
+        }
+        compose.waitUntil(10_000) { vm.chat.value.streamId.isBlank() && vm.chat.value.liveText.isNotBlank() }
+        // A message typed now waits in the box behind the queued row; it must not vanish there.
+        compose.onNodeWithTag("message-input").performTextInput("Typed after the finished turn")
+        compose.onNodeWithTag("message-send").performClick()
+        compose.waitUntil(10_000) { vm.chat.value.queued.any { it.text == "Typed after the finished turn" } }
+        compose.waitUntil(20_000) { fixture.requests.count { it.string("method") == "prompt.submit" } == 2 }
+        assertEquals("Head queued behind the turn", fixture.requests.filter { it.string("method") == "prompt.submit" }.last().getJSONObject("params").string("text"))
+        // The typed words are kept in the box behind the head, never dropped when the box was blocked.
+        assertTrue("the typed message is still in the box", vm.chat.value.queued.any { it.text == "Typed after the finished turn" && it.state == "queued" })
+    }
+
+    /** H2: an idle chat whose look comes back in a shape this build cannot read must not leave a dead Send; Hermes takes the message. */
+    @Test fun aQueuedSendGoesWhenHermesAnswersAnIdleChatWithNoStatus() = withFixture { vm, fixture ->
+        startTurn(vm, fixture)
+        compose.runOnIdle { vm.composer(TextFieldValue("Idle without a status")); vm.queue() }
+        compose.waitUntil(15_000) { vm.chat.value.queued.any { it.text == "Idle without a status" && it.state == "queued" } }
+        val id = vm.chat.value.queued.single { it.text == "Idle without a status" }.id
+        loseTheLiveCollector(vm, fixture)
+        // Hermes is idle, but this gateway's status answer names no status this build knows. There is no leftover live copy.
+        fixture.nativeTurnStatus = "paused"
+        compose.runOnIdle { flow<ChatState>(vm, "_chat").value = vm.chat.value.copy(streamId = "", status = "") }
+        compose.waitUntil(10_000) { vm.chat.value.streamId.isBlank() }
+        val before = fixture.requests.count { it.string("method") == "prompt.submit" }
+        compose.onNodeWithTag("queue-send:$id").performClick()
+        compose.waitUntil(20_000) { fixture.requests.count { it.string("method") == "prompt.submit" } == before + 1 }
+        assertEquals("Idle without a status", fixture.requests.filter { it.string("method") == "prompt.submit" }.last().getJSONObject("params").string("text"))
+    }
+
+    /**
      * Owner, 25 Nov: after Send, the thinking/working row appeared and bumped the transcript up and down. The list must
      * follow its growing tail one way, never reverse while that row is placed; this measures the real LazyColumn scroll.
      */
@@ -1025,13 +1185,19 @@ class BusyTurnSendUiTest {
         compose.runOnIdle { vm.selectSession("chat-b") }
         compose.waitUntil(15_000) { vm.chat.value.sessionId == "chat-b" && vm.chat.value.projectionReady }
         compose.runOnIdle { vm.composer(TextFieldValue("Draft in the other chat")) }
+        val releasedAt = System.nanoTime()
         fixture.releasePromptAcknowledgement()
+        val repliedAt = System.nanoTime()
         compose.waitForIdle()
         assertEquals("chat-b", vm.chat.value.sessionId)
         assertEquals("Draft in the other chat", vm.composer.value.text)
         assertTrue(vm.chat.value.queued.isEmpty())
+        val tappedAt = System.nanoTime()
         compose.runOnIdle { vm.selectSession("chat-a") }
+        reportLine("lateSteer reply at ${repliedAt / 1_000_000} ms (${(repliedAt - releasedAt) / 1_000} us to deliver), re-entry tap at ${tappedAt / 1_000_000} ms; reply before tap=${repliedAt < tappedAt}")
         compose.waitUntil(15_000) { vm.chat.value.sessionId == "chat-a" && vm.chat.value.queued.any { it.text == "Late guidance" } }
+        // The reply arrived before the tap (the timestamps above), so the first frame already says what its saved box says: a steer's 'sending'
+        // claim is unknown on open, as the restore settles it. Waiting for a later settle would hide a stale first frame.
         assertEquals("unknown", vm.chat.value.queued.single { it.text == "Late guidance" }.state)
         assertEquals(1, fixture.requests.count { it.string("method") == "session.steer" })
     }
@@ -1714,6 +1880,78 @@ class BusyTurnSendUiTest {
         compose.waitUntil(10_000) { !unreachable.getBoolean(vm) }
     }
     private fun submitParams(fixture: NativeExperienceFixture) = fixture.requests.filter { it.string("method") == "prompt.submit" }.map { it.getJSONObject("params") }
+
+    /**
+     * Owner, 8 Dec, on the Honor: "/plan Check these documents ..." with a photo staged said "Check the command, then run it" and "Wait for the reply
+     * and attachments first.", and never reached the agent. Hermes answers `/plan` with a `send` whose `message` is the turn (`_prompt_builtin`,
+     * tui_gateway/methods_tools.py:646-656): the phone now takes it as this chat's next message, and its bubble says `/plan Check these documents`,
+     * never the expanded prompt (Hermes desktop: use-prompt-actions/slash.ts:471-520, queue-if-busy.ts).
+     *
+     * 1. Nothing running: the command's message reaches Hermes as the turn. 2. A reply running, a photo staged: it waits in the box with Hermes'
+     * message and the photo, and nothing is sent. (The photo's own staging needs the real relay; the row carries it here, and the end of such a
+     * turn is the class's case above, aMessageQueuedWhileAReplyRuns..., with H5's two known-flaky waits.)
+     */
+    @Test fun aPlanCommandGoesOutAsItsOwnTurnOrWaitsInTheBoxWithItsPhoto() = withFixture { vm, fixture ->
+        val typed = "/plan Check these documents"
+        val built = "Write a markdown implementation plan for: check these documents. Read every attachment first and change nothing."
+        fixture.extraCommands = listOf("/plan" to "Write a markdown implementation plan")
+        fixture.commandDispatchResult = json("type" to "send", "message" to built)
+        try {
+            compose.waitUntil(15_000) { vm.preferences.value.busySendLoaded }
+            runBlocking { vm.loadSlashCatalog(force = true).join() }
+            compose.waitUntil(15_000) { vm.data.value["slash:catalog"]?.rows("commands")?.any { it.string("name") == "plan" } == true }
+
+            // 1. Nothing is running: the command's own message is the turn Hermes receives.
+            compose.waitUntil(15_000) { vm.composer.value.text.isBlank() }
+            compose.onNodeWithTag("message-input").performTextInput(typed)
+            // It reads as the message it is: the box says Send, never "Run command", and no command list sits under it.
+            compose.onNodeWithTag("message-send").assertContentDescriptionEquals("Send")
+            compose.onAllNodesWithText("Run command").assertCountEquals(0)
+            compose.onAllNodesWithTag("slash-suggestions").assertCountEquals(0)
+            compose.onNodeWithTag("message-send").performClick()
+            runCatching { compose.waitUntil(20_000) { submits(fixture) == 1 } }
+            assertEquals("the command's turn reached Hermes: notice='${vm.ui.value.notice}' error='${vm.ui.value.error}' " +
+                "methods=${fixture.requests.map { it.string("method") }} queued=${vm.chat.value.queued.map { it.text }} " +
+                "composer='${vm.composer.value.text}'", 1, submits(fixture))
+            assertTrue("the command ran once", fixture.requests.any {
+                it.string("method") == "command.dispatch" && it.getJSONObject("params").string("name") == "plan"
+            })
+            val first = fixture.requests.single { it.string("method") == "prompt.submit" }.getJSONObject("params")
+            assertEquals("Hermes receives its own message, not the words of the command", built, first.string("text"))
+            // The chat shows the command as the owner typed it, never the expanded prompt.
+            compose.waitUntil(15_000) { compose.onAllNodes(inTranscript(typed), useUnmergedTree = true).fetchSemanticsNodes().isNotEmpty() }
+            compose.onAllNodes(inTranscript(typed), useUnmergedTree = true).assertCountEquals(1)
+            compose.onAllNodes(hasText("Write a markdown implementation plan", substring = true), useUnmergedTree = true).assertCountEquals(0)
+
+            // 2. A reply running with a photo staged: the same command waits, with the same message and the photo, and nothing is sent. The turn
+            // above is the reply that runs; it left the chat busy.
+            compose.waitUntil(15_000) { vm.chat.value.streamId.isNotBlank() && vm.composer.value.text.isBlank() }
+            compose.runOnIdle {
+                flow<List<JSONObject>>(vm, "_attachments").value = listOf(json("id" to "00000000-0000-4000-8000-000000000021", "name" to "documents.pdf",
+                    "mime" to "application/pdf", "scope_key" to fixture.scope.session("chat-a").key, "staged_base64" to "JVBERi0xLjQK"))
+            }
+            compose.onNodeWithTag("message-input").performTextInput(typed)
+            compose.onNodeWithTag("composer-queue-caption").assertTextEquals("Queue")
+            compose.onAllNodesWithText("Run command").assertCountEquals(0)
+            compose.onNodeWithTag("message-send").performClick()
+            compose.waitUntil(15_000) { vm.chat.value.queued.any { it.text == typed && it.state == "queued" } && vm.composer.value.text.isBlank() }
+            val row = vm.chat.value.queued.single { it.text == typed }
+            assertEquals("the waiting turn carries Hermes' message, the bubble the command as typed", built, row.wire)
+            assertEquals("its photo waits with it", "documents.pdf", row.attachments.single().string("name"))
+            assertTrue("the photo left the composer", vm.attachments.value.isEmpty())
+            compose.onNodeWithTag("queue-text:${row.id}").assertTextEquals(typed)
+            compose.onAllNodesWithTag("queued-message:${row.id}").assertCountEquals(0)
+            assertEquals("Hermes has only the turn already running", 1, submits(fixture))
+            runCatching { compose.waitUntil(2_500) { submits(fixture) > 1 } }
+            assertEquals("nothing goes while the reply runs", 1, submits(fixture))
+        } finally {
+            // Leave nothing waiting behind the open turn: a row that survives this test is what a later case's one-row count trips over.
+            compose.runOnIdle { vm.chat.value.queued.filter { it.text == typed }.forEach { vm.removeQueued(it.id) } }
+            runCatching { compose.waitUntil(10_000) { vm.chat.value.queued.none { it.text == typed } } }
+            fixture.extraCommands = emptyList(); fixture.commandDispatchResult = null
+        }
+    }
+
     /** The submit's payload as Hermes digests it (the runtime handle aside). */
     private fun payload(params: JSONObject) = params.copy().apply { remove("session_id") }.toString()
 
@@ -3159,6 +3397,43 @@ class BusyTurnSendUiTest {
     }
 
     /**
+     * H8 sibling: a Send with no connection puts its words in the box as "Not sent", so they leave the composer for the row. The two are separate
+     * writes, and a sample of either flow must never find the words in neither place: the row is drawn first, as a Queue tap's row is.
+     */
+    @Test fun aNotSentSendDrawsItsRowBeforeTheComposerEmpties() = withFixture { vm, fixture ->
+        val words = "Not sent once"
+        val sampling = java.util.concurrent.atomic.AtomicBoolean(false)
+        val sampled = java.util.concurrent.atomic.AtomicInteger()
+        val gaps = java.util.concurrent.CopyOnWriteArrayList<String>()
+        fun sample(flow: String) {
+            if (!sampling.get()) return
+            sampled.incrementAndGet()
+            if (vm.composer.value.text.isBlank() && vm.chat.value.queued.none { it.text == words })
+                gaps += "$flow: composer='${vm.composer.value.text}' box=${vm.chat.value.queued.map { it.text }}"
+        }
+        // Unconfined, so each write of either flow resumes its sampler on the write's own thread, in the order the writes happen.
+        val scout = kotlinx.coroutines.CoroutineScope(kotlinx.coroutines.Dispatchers.Unconfined)
+        val watching = listOf(scout.launch { vm.composer.collect { sample("composer") } }, scout.launch { vm.chat.collect { sample("chat") } })
+        try {
+            compose.runOnIdle {
+                field(vm, "cachedOwnerScope", fixture.scope)
+                field(vm, "client", null)
+                flow<TextFieldValue>(vm, "_composer").value = TextFieldValue(words)
+            }
+            val sent = compose.runOnIdle { sampling.set(true); vm.send() }
+            runBlocking { kotlinx.coroutines.withTimeout(15_000) { sent.join() } }
+            assertEquals("the words left the composer", "", vm.composer.value.text)
+            assertEquals("and wait in the box once", 1, vm.chat.value.queued.count { it.text == words })
+            assertTrue("the sampler watched the writes: ${sampled.get()} samples", sampled.get() >= 2)
+            assertTrue("a not-sent message is never in neither place: $gaps", gaps.isEmpty())
+            assertTrue("nothing reached Hermes", fixture.requests.none { it.string("method") == "prompt.submit" })
+        } finally {
+            sampling.set(false)
+            watching.forEach { it.cancel() }
+        }
+    }
+
+    /**
      * MUST 3: the app leaves and comes back, so the chat's stream attaches again on a fresh cursor that has heard no frame. Meanwhile A ended and B
      * started in the same chat (no frame of either reached this phone), and Hermes refuses A's generation. The steer was for A: nothing goes into B.
      */
@@ -3494,6 +3769,9 @@ class BusyTurnSendUiTest {
         // Both demo runs reopened A with no display ids (trace: disp=false), so nothing named the ended turn: A's saved copy is read without them.
         runBlocking {
             val a = fixture.scope.session("chat-a")
+            // A leftover paint record (the first send's live turn) makes the reopen follow that frame instead of asking about its marked run;
+            // an earlier test in the full class left one, and the reopen then skipped the receipt proof these tests hold.
+            app.cache.delete(a, "live-turn")
             (app.cache.recentSession(a) ?: app.cache.read(a, "session"))?.let { saved ->
                 // steer-129 part 5: and, as live, A opens with no reply shown: its marked run is what is asked about (the run-marker look).
                 app.cache.writeSession(a, JSONObject(saved).apply { remove("_display_submission_id"); remove("_display_admission_id"); remove("active_stream_id") }.toString())
@@ -3535,6 +3813,7 @@ class BusyTurnSendUiTest {
 
     /** P0-2: while the reopened chat asks Hermes whether A's reply ended (the look held), the waiting row shows its running line, then it goes. */
     @Test fun theWaitingRowShowsItsRunningLineWhileTheReopenedChatLooks() = withWaitingRowMotion { vm, fixture ->
+        val drain = holdClosedOutbox(vm, "chat-a")
         val id = queuedBehindAReplyThatEndsWhileAway(vm, fixture, "Waiting in A")
         // steer-129 part 7: since Part 5 the reopen's look is one session.resume of A, the first on its socket, which holdSnapshotReads (later
         // resumes only) never held, so the row's line raced the send. The look itself is held now.
@@ -3545,13 +3824,25 @@ class BusyTurnSendUiTest {
             compose.onNodeWithTag("queue-looking:$id", useUnmergedTree = true).assertIsDisplayed()
             compose.onNodeWithTag("queue-remove:$id").assertIsDisplayed()
             captureShot("p0-2-reopen-look")
-        } finally { fixture.releasePromptAcknowledgement() }
+        } finally { fixture.releasePromptAcknowledgement(); drain.complete(Unit); vm.closedOutboxGateForTest = null }
         compose.waitUntil(10_000) { "Waiting in A" in submittedText(fixture) }
+        assertEquals("sent once", 1, submittedText(fixture).count { it == "Waiting in A" })
     }
 
     // ---- steer-129 part 5: the running line through the end's proof, and one socket from the reopen to the send ----
 
     private fun reportLine(line: String) = androidx.test.platform.app.InstrumentationRegistry.getInstrumentation().sendStatus(2, android.os.Bundle().apply { putString("steer129", line) })
+
+    /**
+     * fix24h: chat-a is not the chat on screen, so its own outbox drain settles the waiting row as soon as its reply ends, before a reopen can look
+     * (736146da: a queued message goes even from a closed chat). Holds that drain for [session] until the returned deferred is completed.
+     */
+    private fun holdClosedOutbox(vm: BeaconViewModel, session: String): kotlinx.coroutines.CompletableDeferred<Unit> {
+        val release = kotlinx.coroutines.CompletableDeferred<Unit>()
+        val armed = java.util.concurrent.atomic.AtomicBoolean(true)
+        vm.closedOutboxGateForTest = { scope -> if (scope.session == session && armed.getAndSet(false)) release.await() }
+        return release
+    }
 
     /** The sockets and methods from [from] in [NativeExperienceFixture.nativeSocketMethods] up to and including the first prompt.submit (Hermes' event pushes left out). */
     private fun upToSubmit(fixture: NativeExperienceFixture, from: Int) = fixture.nativeSocketMethods.drop(from).filter { it.first > 0 }
@@ -3562,6 +3853,7 @@ class BusyTurnSendUiTest {
      * waiting row keeps its running line until the drain decides; it went off when the look ended.
      */
     @Test fun theWaitingRowKeepsItsRunningLineUntilTheEndHasProvenTheTurn() = withWaitingRowMotion { vm, fixture ->
+        val drain = holdClosedOutbox(vm, "chat-a")
         val id = queuedBehindAReplyThatEndsWhileAway(vm, fixture, "Waiting in A")
         val gate = java.util.concurrent.CountDownLatch(1)
         fixture.receiptGateFor = fixture.canonicalAdmissions.keys.first()
@@ -3573,9 +3865,10 @@ class BusyTurnSendUiTest {
             // Wait until the reopen has handed off to the stream before checking the line during its held proof.
             runBlocking { kotlinx.coroutines.withTimeout(10_000) { vm.awaitSelection() } }
             line.assertIsDisplayed()
-        } finally { fixture.receiptGate = null; fixture.receiptGateFor = null; gate.countDown() }
+        } finally { fixture.receiptGate = null; fixture.receiptGateFor = null; gate.countDown(); drain.complete(Unit); vm.closedOutboxGateForTest = null }
         compose.waitUntil(10_000) { "Waiting in A" in submittedText(fixture) }
         line.assertDoesNotExist()
+        assertEquals("sent once", 1, submittedText(fixture).count { it == "Waiting in A" })
     }
 
     /**
@@ -3583,11 +3876,14 @@ class BusyTurnSendUiTest {
      * left the screen, so A opens it once. Live this took five new sockets and four resumes for that path; here it takes one socket and one resume.
      */
     @Test fun aReopenedChatSendsItsQueueOnTheSocketItLookedOn() = withFixture(canonical = true) { vm, fixture ->
+        val drain = holdClosedOutbox(vm, "chat-a")
         queuedBehindAReplyThatEndsWhileAway(vm, fixture, "Waiting in A")
         val sockets = fixture.socketsOpened
         val from = fixture.nativeSocketMethods.size
-        compose.runOnIdle { vm.selectSession("chat-a") }
-        compose.waitUntil(10_000) { "Waiting in A" in submittedText(fixture) }
+        try {
+            compose.runOnIdle { vm.selectSession("chat-a") }
+            compose.waitUntil(10_000) { "Waiting in A" in submittedText(fixture) }
+        } finally { drain.complete(Unit); vm.closedOutboxGateForTest = null }
         val calls = upToSubmit(fixture, from)
         // The queue's own path: the look's resume, the end's proof and the send (other open-time reads keep their own sockets).
         val look = calls.first { it.second == "session.resume" }.first
@@ -3608,6 +3904,7 @@ class BusyTurnSendUiTest {
      * socket is never closed or bound elsewhere, and the queued message goes once on it.
      */
     @Test fun aSettleOnTheChatsOwnSocketSurvivesOtherCallsAndKeepsItsBinding() = withFixture(canonical = true) { vm, fixture ->
+        val drain = holdClosedOutbox(vm, "chat-a")
         queuedBehindAReplyThatEndsWhileAway(vm, fixture, "Waiting in A")
         val sockets = fixture.socketsOpened
         val from = fixture.nativeSocketMethods.size
@@ -3623,7 +3920,7 @@ class BusyTurnSendUiTest {
             assertTrue("the reasoning read finishes: ${reasoning.exceptionOrNull()}", reasoning.isSuccess)
             assertTrue("the history read finishes: ${history.exceptionOrNull()}", history.isSuccess)
             assertTrue("the chat's own socket is still bound to A after them", main.nativeChatBound("chat-a"))
-        } finally { fixture.receiptGate = null; fixture.receiptGateFor = null; gate.countDown() }
+        } finally { fixture.receiptGate = null; fixture.receiptGateFor = null; gate.countDown(); drain.complete(Unit); vm.closedOutboxGateForTest = null }
         compose.waitUntil(10_000) { "Waiting in A" in submittedText(fixture) }
         val calls = upToSubmit(fixture, from)
         val proof = calls.first { it.second == "prompt.receipt" }.first

@@ -12,11 +12,12 @@ that moved one gets one clear line from the tool instead of a half-working fill.
 
 shortcut: the page is the one the browser holds for this task; a checkout inside a cross-origin frame is what Hermes' fill can reach, no more.
 """
+import importlib.util
 import json
 import math
-import os
 import re
 import secrets
+import sys
 import threading
 import time
 from contextlib import nullcontext
@@ -98,6 +99,17 @@ def _drop(folder, prompt_id):
         pass
 
 
+def _atomic():
+    """The save helper beside this file (``atomic_write.py``), loaded by path the way the plugin loads its siblings."""
+    key = 'beacon_atomic_write'
+    if key not in sys.modules:
+        spec = importlib.util.spec_from_file_location(key, Path(__file__).resolve().parent / 'atomic_write.py')
+        module = importlib.util.module_from_spec(spec)
+        sys.modules[key] = module
+        spec.loader.exec_module(module)
+    return sys.modules[key]
+
+
 def _prune(folder, now):
     live = _marked(folder)
     for prompt_id in [prompt_id for prompt_id, (_, _, until) in live.items() if until <= now]:
@@ -158,9 +170,8 @@ def mark_payment_prompt(**announced):
                     continue
                 if prompt_id in taken and taken[prompt_id][2] > now:
                     continue
-                part = folder / f'{prompt_id}.part-{os.getpid()}'
-                part.write_text(json.dumps({'surface': SURFACE, 'key': key, 'until': now + SURFACE_SECONDS}), encoding='utf-8')
-                os.replace(part, folder / f'{prompt_id}.json')
+                _atomic().write(folder / f'{prompt_id}.json',
+                                json.dumps({'surface': SURFACE, 'key': key, 'until': now + SURFACE_SECONDS}))
                 _prune(folder, now)
                 return
     except Exception:

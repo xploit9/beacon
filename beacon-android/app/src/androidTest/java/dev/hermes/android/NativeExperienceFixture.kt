@@ -91,6 +91,8 @@ internal class NativeExperienceFixture(private val ownerName: String = "syntheti
     val memoryReadReturned = java.util.concurrent.CountDownLatch(1)
     @Volatile var reasoningEffort = "medium"
     var reasoningOptions = listOf("low", "medium", "high")
+    /** The levels each model reports (the plugin's model-capabilities); a model absent here uses [reasoningOptions]. */
+    val reasoningOptionsByModel = java.util.concurrent.ConcurrentHashMap<String, List<String>>()
     var persistReasoningInRow = true
     var legacyInventory: JSONArray? = null
     val holdNextReasoningRead = java.util.concurrent.atomic.AtomicBoolean()
@@ -161,6 +163,8 @@ internal class NativeExperienceFixture(private val ownerName: String = "syntheti
     val roomReadCaptured = java.util.concurrent.CountDownLatch(1)
     val releaseRoomRead = java.util.concurrent.CountDownLatch(1)
     val holdNextSessionList = java.util.concurrent.atomic.AtomicBoolean(false)
+    /** The next typed search's list read only: a tray refresh settling behind it must not take the hold. */
+    val holdNextSearchList = java.util.concurrent.atomic.AtomicBoolean(false)
     val sessionListQueries = CopyOnWriteArrayList<JSONObject>()
     val sessionListCaptured = java.util.concurrent.CountDownLatch(1)
     val releaseSessionList = java.util.concurrent.CountDownLatch(1)
@@ -191,6 +195,8 @@ internal class NativeExperienceFixture(private val ownerName: String = "syntheti
     @Volatile var extraCommands: List<Pair<String, String>> = emptyList()
     /** Hermes' answer to command.dispatch (legacy gateway); null refuses it as Hermes does for a name it does not know. */
     @Volatile var commandDispatchResult: JSONObject? = null
+    @Volatile var commandReply: ((String) -> JSONObject)? = null
+    @Volatile var holdCommandAcknowledgement = false
     private val sequence = AtomicInteger(1)
     private val notificationSequence = AtomicInteger()
     @Volatile var notificationProfiles = listOf("default", "coder")
@@ -204,6 +210,14 @@ internal class NativeExperienceFixture(private val ownerName: String = "syntheti
     @Volatile var rejectNotificationAnswer = false
     val notificationWaits = CopyOnWriteArrayList<Long>()
     @Volatile var forceExpiredAccessToken: String? = null
+    /** reconnect-1210: Hermes refuses every access token it replaced or let expire, with its own 401 body (dashboard_auth/middleware.py). */
+    @Volatile var refuseReplacedTokens = false
+    @Volatile var currentAccessToken = "synthetic-access"
+    val replacedAccessTokens = java.util.concurrent.CopyOnWriteArraySet<String>()
+    /** Each request's path and the access token it carried. */
+    val bearersSent = CopyOnWriteArrayList<Pair<String, String>>()
+    /** The 12-hour mark: the current access token is refused from now on; its refresh token still works. */
+    fun expireAccessToken() { replacedAccessTokens += currentAccessToken }
     /** migrate-129 Part 3: Hermes moved to the gateway's Webapp, which refuses every earlier sign-in with these exact bodies (refresh included). */
     @Volatile var webappRefusesSignIn = false
     /** migrate-129 Part 4: Hermes' gateway is down while its dashboard answers: the relay ticket gets the plugin's own 503 (canonical_transport). */
@@ -313,6 +327,8 @@ internal class NativeExperienceFixture(private val ownerName: String = "syntheti
     @Volatile var fileText = "# Travel notes\nCheck the weather."
     @Volatile var fileWrites = 0
     @Volatile var holdCreateAcknowledgement = false
+    @Volatile var failNextCreate: Pair<Int, String>? = null
+    @Volatile var canonicalTicketAdmission = false
     /** The next create is made on the fixture's Hermes but its answer never reaches the phone (the socket fails first). */
     @Volatile var loseNextCreateAnswer = false
     /** Hermes derives a session from a create's request_id, so an exact retry returns it (gateway/session_local.py:333-340). */
@@ -339,6 +355,8 @@ internal class NativeExperienceFixture(private val ownerName: String = "syntheti
     /** steer-129 part 7: holds the answer to the next `session.resume` of this chat on any socket (a reopen's look, one read since Part 5), once. */
     @Volatile var holdNextResumeOf: String? = null
     @Volatile var holdHistoryFor: String? = null
+    /** Like [holdHistoryFor], but a background read of the chat cannot take the one hold first; every match waits until [releaseHeldHistory]. */
+    @Volatile var holdEveryHistoryFor: String? = null
     val historyReadHeld = java.util.concurrent.CountDownLatch(1)
     val releaseHeldHistory = java.util.concurrent.CountDownLatch(1)
     @Volatile var steerStatus = "steered"
@@ -423,6 +441,9 @@ internal class NativeExperienceFixture(private val ownerName: String = "syntheti
     val canonicalSubmits = ConcurrentHashMap<String, AtomicInteger>()
     /** Follow-up 5: like Hermes, the person's row is written when the turn starts and carries the submission id in its display metadata (gateway/session_display.py). */
     @Volatile var persistCanonicalUserRows = false
+    /** attach-chips: where file.attach keeps a document (a synthetic Windows profile, as the owner's Hermes runs), and the names it was given. */
+    @Volatile var fileAttachFolder = "C:\\Users\\someone\\AppData\\Local\\hermes\\profiles\\work\\attachments"
+    val attachedFiles = java.util.concurrent.CopyOnWriteArrayList<String>()
     private val canonicalAdmissionInputs = ConcurrentHashMap<String, Triple<String, String, String>>()
     /** Follow-up 5: the network drops as the next prompt goes out; its socket fails before Hermes reads it, so Hermes never gets it. */
     @Volatile var dropNextPromptUnread = false
@@ -455,6 +476,8 @@ internal class NativeExperienceFixture(private val ownerName: String = "syntheti
     @Volatile var holdConfigAcknowledgement = false
     /** The next model config.set is refused with this RPC error (Hermes' own code and message). */
     @Volatile var failNextModelUpdate: Pair<Int, String>? = null
+    /** fix21c: the next config.set model naming this model is refused (a rollback), after a successful switch elsewhere. */
+    @Volatile var failModelUpdateFor: String? = null
     /** The next reasoning config.set is refused with this RPC error (Hermes' own code and message). */
     @Volatile var failNextReasoningUpdate: Pair<Int, String>? = null
     /** fix-ux P0-1: every reasoning options read (the plugin's model-capabilities) fails, as the demo chat's read did. */
@@ -471,6 +494,9 @@ internal class NativeExperienceFixture(private val ownerName: String = "syntheti
     @Volatile var holdMutationAcknowledgement = false
     /** Hermes applies archive/unarchive (session.set_hidden) and the answer is held until [releaseCreateAcknowledgement]. */
     @Volatile var holdHiddenAcknowledgement = false
+    /** The next config.get of the profile's approval mode waits for [releaseCreateAcknowledgement]. */
+    @Volatile var holdNextApprovalModeRead = false
+    val approvalModeReadHeld = java.util.concurrent.CountDownLatch(1)
     /** Every saved-message read of this stored session waits for [releaseMessages] (a chat whose history takes a while); [messagesHeld] opens when the first one arrives. */
     @Volatile var holdMessagesOf: String? = null
     val messagesHeld = java.util.concurrent.CountDownLatch(1)
@@ -482,6 +508,22 @@ internal class NativeExperienceFixture(private val ownerName: String = "syntheti
     /** Like Hermes when another conversation already holds the requested title: the create-time title is dropped. */
     @Volatile var dropCreateTitle = false
     @Volatile var renameFailure: String? = null
+    /** Hermes applies the next session.title and its answer waits for [releaseCreateAcknowledgement]. */
+    @Volatile var holdTitleAcknowledgement = false
+    /** Hermes applies the next session.set_hidden and its answer waits for [releaseCreateAcknowledgement]. */
+    @Volatile var holdArchiveAcknowledgement = false
+    /** Hermes applies the next session.delete and its answer waits for [releaseCreateAcknowledgement]. */
+    @Volatile var holdDeleteAcknowledgement = false
+    /** The next session.title is refused with this RPC error (code, message). */
+    @Volatile var failNextTitle: Pair<Int, String>? = null
+    /** The next session.set_hidden is refused with this RPC error (code, message). */
+    @Volatile var failNextArchive: Pair<Int, String>? = null
+    /** The next session.delete is refused with this RPC error (code, message), before anything is removed. */
+    @Volatile var failNextDelete: Pair<Int, String>? = null
+    /** The next request of this method is dropped before Hermes reads it. */
+    @Volatile var loseNextRequestOf: String? = null
+    /** The next answer of this method is dropped after Hermes applies it. */
+    @Volatile var loseNextAnswerOf: String? = null
     private val delayedCreates = CopyOnWriteArrayList<() -> Unit>()
     @Volatile private var activeNativeListener: WebSocketListener? = null
     @Volatile private var activeNativeSocket: WebSocket? = null
@@ -520,6 +562,11 @@ internal class NativeExperienceFixture(private val ownerName: String = "syntheti
         socketsById.filterKeys { it !in closedSockets }.forEach { (id, pair) -> closedSockets += id; pair.first.onFailure(pair.second, java.io.IOException("Synthetic network drop"), null) }
     }
     val liveCollectorSubscriptions = AtomicInteger()
+    /** The runtime each collector socket subscribed to (its second session.events.since), by socket id. */
+    private val collectorRuntimes = ConcurrentHashMap<Int, String>()
+    /** The sockets still following [runtime]'s live frames: collectors the app has not closed and no drop has cut. */
+    fun liveFollowersOf(runtime: String): List<Int> =
+        collectorRuntimes.filter { (id, followed) -> followed == runtime && id !in closedSockets && id !in droppedNativeSockets }.keys.sorted()
     @Volatile var liveCollectorSocketId = 0
         private set
     private val runtimeStoredSessionIds = ConcurrentHashMap<String, String>()
@@ -530,8 +577,15 @@ internal class NativeExperienceFixture(private val ownerName: String = "syntheti
     /** steer-129 part 5: the status reads that look at one chat's turn (they name its runtime); an inventory read for another purpose is not one. */
     val nativeTurnLooks = CopyOnWriteArrayList<String>()
     @Volatile var refuseConnection = false
+    /** perf-a: a start's saved screen is sampled while Hermes' handshake is still in the air. */
+    @Volatile var identityReadDelayMs = 0L
+    @Volatile var profileReadDelayMs = 0L
     /** CHATFIX-121 follow-up 4: a slow phone or a busy emulator: every read of a chat's saved rows (`/api/sessions/...`) answers this much later. */
     @Volatile var sessionReadDelayMs = 0L
+    /** drawer-fresh: a long history on a slow link: every page of the chat list (`GET /api/sessions`) answers this much later. */
+    @Volatile var sessionListDelayMs = 0L
+    /** drawer-fresh: list reads that arrived while [sessionListDelayMs] holds them (counted before the wait, so a test sees a read on its way). */
+    val sessionListsWaiting = java.util.concurrent.atomic.AtomicInteger()
     /** CHATFIX-121 follow-up 5: another account signed in on this server; Hermes names it as the signed-in user. Null is the fixture's own account. */
     @Volatile var signedInOwner: String? = null
     val refusedConnections = java.util.concurrent.atomic.AtomicInteger()
@@ -595,7 +649,7 @@ internal class NativeExperienceFixture(private val ownerName: String = "syntheti
             .map { it.opt("row_id").toString() to (it.optJSONObject("display_metadata")?.string("submission_id").orEmpty()) }
     }.orEmpty()
     fun releaseCreateAcknowledgement() {
-        val queued = synchronized(delayedCreates) { heldSockets.clear(); holdCreateAcknowledgement = false; holdPromptAcknowledgement = false; holdSteerAcknowledgement = false; holdReceiptAcknowledgement = false; holdActiveListAcknowledgement = false; holdConfigAcknowledgement = false; holdBranchAcknowledgement = false; holdHiddenAcknowledgement = false; holdVaultListAcknowledgement = false; holdSnapshotReads = false; delayedCreates.toList().also { delayedCreates.clear() } }
+        val queued = synchronized(delayedCreates) { heldSockets.clear(); holdCreateAcknowledgement = false; holdPromptAcknowledgement = false; holdSteerAcknowledgement = false; holdReceiptAcknowledgement = false; holdActiveListAcknowledgement = false; holdConfigAcknowledgement = false; holdBranchAcknowledgement = false; holdHiddenAcknowledgement = false; holdTitleAcknowledgement = false; holdArchiveAcknowledgement = false; holdDeleteAcknowledgement = false; holdNextApprovalModeRead = false; holdVaultListAcknowledgement = false; holdSnapshotReads = false; delayedCreates.toList().also { delayedCreates.clear() } }
         queued.forEach { it() }
     }
     fun setCanonicalAdmission(id: String, status: String, outcome: String = "") {
@@ -1009,6 +1063,9 @@ internal class NativeExperienceFixture(private val ownerName: String = "syntheti
                 else json("path" to request.url.encodedPath, "method" to request.method, "body" to body, "profile" to profile, "query" to request.url.encodedQuery.orEmpty(),
                     "client_profile" to request.header(FIXTURE_CLIENT_PROFILE).orEmpty())
             val expired = forceExpiredAccessToken?.let { request.header("Authorization") == "Bearer $it" } == true
+            val sentToken = request.header("Authorization")?.removePrefix("Bearer ")
+            sentToken?.let { bearersSent += request.url.encodedPath to it }
+            val replaced = refuseReplacedTokens && sentToken in replacedAccessTokens && request.url.encodedPath != "/api/status" && !request.url.encodedPath.startsWith("/auth/")
             val outage = pluginStatus?.takeIf { request.url.encodedPath.startsWith("/api/plugins/beacon/") }
             // The relay ticket keeps its earlier answer: the live app asked for none in the 11 minutes after the move (dashboard-auth log), while this fixture's
             // 404 relay makes the app ask again at once, and that request's own sign-in handling would hide the failure seen live.
@@ -1018,6 +1075,7 @@ internal class NativeExperienceFixture(private val ownerName: String = "syntheti
             val (status, result) = if (webappRefused) 401 to JSONObject(if (request.url.encodedPath == "/auth/native/refresh")
                     """{"error":"session_expired","detail":"Refresh token expired or invalid; start a new sign-in."}"""
                     else """{"error":"session_expired","detail":"Unauthorized","reason":"invalid_or_expired_session","login_url":"/login"}""")
+                else if (replaced) 401 to JSONObject("""{"error":"session_expired","detail":"Unauthorized","reason":"invalid_or_expired_session","login_url":"/login"}""")
                 else if (expired) 401 to json("error" to "session_expired")
                 else if (gatewayDown && request.url.encodedPath == CANONICAL_TICKET_PATH) 503 to json("detail" to "Canonical gateway unavailable")
                 else if (stagedFileRelay && request.url.encodedPath == CANONICAL_TICKET_PATH) 200 to json(
@@ -1073,6 +1131,22 @@ internal class NativeExperienceFixture(private val ownerName: String = "syntheti
     }
     private fun history(id: String, title: String, messages: JSONArray) = json("session_id" to "runtime-$id", "stored_session_id" to id,
         "info" to json("title" to title, "model" to "synthetic-model", "provider" to "fixture", "cwd" to "C:/synthetic-workspace", "yolo" to false), "messages" to messages, "running" to false)
+    /** drawer-fresh: a chat made and answered elsewhere, listed with its own activity time in epoch seconds, as Hermes lists it. */
+    fun addListedChat(id: String, title: String, lastActive: Double) {
+        val row = history(id, title, JSONArray().put(json("role" to "user", "text" to "Synthetic question for $title", "row_id" to sequence.incrementAndGet()))
+            .put(json("role" to "assistant", "text" to "Synthetic answer for $title", "row_id" to sequence.incrementAndGet())))
+        row.getJSONObject("info").put("started_at", lastActive).put("last_active", lastActive)
+        sessions[id] = row
+        runtimeStoredSessionIds[row.string("session_id")] = id
+        currentRuntimeSessionIds[id] = row.string("session_id")
+    }
+    /** drawer-fresh: chat [id] just got a reply: its row and its activity time move, as Hermes' `order=recent` list then shows. */
+    fun answerListedChat(id: String, reply: String, lastActive: Double) = sessions.getValue(id).let { row ->
+        synchronized(row) {
+            row.getJSONArray("messages").put(json("role" to "assistant", "text" to reply, "row_id" to sequence.incrementAndGet()))
+            row.getJSONObject("info").put("last_active", lastActive)
+        }
+    }
     fun addProfileConversation(profile: String, id: String, title: String) {
         val row = history(id, title, JSONArray().put(json("role" to "user", "text" to "Synthetic conversation for $profile."))).put("profile", profile)
         sessions[id] = row
@@ -1169,7 +1243,8 @@ internal class NativeExperienceFixture(private val ownerName: String = "syntheti
     private fun http(path: String, method: String, body: JSONObject, profile: String, directory: String, archived: Boolean = false, url: HttpUrl? = null): Pair<Int, JSONObject> {
         if (path == "/api/plugins/beacon/mobile/assistant-conversation" && method == "GET") assistantLookup?.let { return it }
         if (path == "/api/plugins/beacon/mobile/bot-mode/space/fixture-room" && holdNextRoomRead.getAndSet(false)) { roomReadCaptured.countDown(); check(releaseRoomRead.await(10, java.util.concurrent.TimeUnit.SECONDS)) }
-        if (path in setOf("/api/sessions", "/api/sessions/search") && holdNextSessionList.getAndSet(false)) { sessionListCaptured.countDown(); check(releaseSessionList.await(10, java.util.concurrent.TimeUnit.SECONDS)) }
+        if (path == "/api/sessions" && method == "GET" && sessionListDelayMs > 0) { sessionListsWaiting.incrementAndGet(); Thread.sleep(sessionListDelayMs) }
+        if (path in setOf("/api/sessions", "/api/sessions/search") && (holdNextSessionList.getAndSet(false) || path == "/api/sessions/search" && holdNextSearchList.getAndSet(false))) { sessionListCaptured.countDown(); check(releaseSessionList.await(10, java.util.concurrent.TimeUnit.SECONDS)) }
         return when {
         path == "/api/plugins/beacon/devices/link" && method == "POST" -> {
             deviceLinkCount.incrementAndGet()
@@ -1187,9 +1262,12 @@ internal class NativeExperienceFixture(private val ownerName: String = "syntheti
             pairedDevices.removeAll { it.string("device_id") == id }
             200 to json("ok" to true)
         }
-        path == "/api/profiles" -> if (profileCatalogUnavailable) 404 to json("detail" to "Synthetic catalog unavailable")
+        path == "/api/profiles" -> {
+            profileReadDelayMs.takeIf { it > 0 }?.let(Thread::sleep)
+            if (profileCatalogUnavailable) 404 to json("detail" to "Synthetic catalog unavailable")
             else 200 to json("profiles" to JSONArray(notificationProfiles.map { id -> json("name" to id, "bot_title" to "Personal", "description" to profileDescription, "provider" to "fixture",
                 "model" to if (profileIsolationBots) isolationModels.getValue(id) else profileModel).apply { profileDisplayNames[id]?.let { put("display_name", it) } } }))
+        }
         path == "/api/profiles/active" -> 200 to json("current" to profile, "active" to profile)
         method == "GET" && path.startsWith("/api/profiles/") && path.endsWith("/soul") -> 200 to json("content" to profileSoul, "exists" to true)
         path == "/api/model/info" -> 200 to json("model" to if (profileIsolationBots) isolationModels.getValue(profile) else profileModel, "provider" to "fixture")
@@ -1402,6 +1480,8 @@ internal class NativeExperienceFixture(private val ownerName: String = "syntheti
                     (if (archived) it.getJSONObject("info").optBoolean("archived") else !it.getJSONObject("info").optBoolean("hidden") && !it.getJSONObject("info").optBoolean("archived")) }
                 .filter { search.isBlank() || it.getJSONObject("info").string("title").contains(search, ignoreCase = true) }
                 .filter { row -> val source = row.getJSONObject("info").string("source"); (only == null || source in only) && source !in excluded }
+                // Like Hermes: `order=recent` is newest activity first, `created` newest start first (rows without the stamp keep their order).
+                .sortedByDescending { row -> row.getJSONObject("info").optDouble(if (url?.queryParameter("order") == "recent") "last_active" else "started_at", 0.0) }
                 .map { row -> row.getJSONObject("info").copy().put("id", row.string("stored_session_id")).put("profile", profile).put("message_count", row.getJSONArray("messages").length()) }
                 .drop(offset).take(limit)))
             }
@@ -1418,9 +1498,20 @@ internal class NativeExperienceFixture(private val ownerName: String = "syntheti
             else if (body.getInt("expected_revision") != info.optInt("runtime_revision")) 409 to json("detail" to "revision_conflict")
             else { info.put("pinned", body.getBoolean("pinned")).put("hidden", false).put("runtime_revision", info.optInt("runtime_revision") + 1); 200 to json("ok" to true, "session_id" to id, "pinned" to body.getBoolean("pinned")) }
         }
+        path.startsWith("/api/sessions/") && method == "DELETE" -> path.removePrefix("/api/sessions/").let { id ->
+            val info = sessions[id]?.getJSONObject("info")
+            if (info == null) 404 to json("detail" to "Session not found")
+            else if (url?.queryParameter("expected_revision")?.toIntOrNull() != info.optInt("runtime_revision"))
+                409 to json("detail" to "revision_conflict")
+            else {
+                deleteOnHermes(id)
+                200 to json("ok" to true, "session_id" to id)
+            }
+        }
         path.startsWith("/api/sessions/") -> {
-            if (method == "GET" && path == holdHistoryFor?.let { "/api/sessions/$it" }) {
-                holdHistoryFor = null
+            val heldHistory = holdEveryHistoryFor ?: holdHistoryFor
+            if (method == "GET" && path == heldHistory?.let { "/api/sessions/$it" }) {
+                if (holdEveryHistoryFor == null) holdHistoryFor = null
                 historyReadHeld.countDown()
                 check(releaseHeldHistory.await(10, java.util.concurrent.TimeUnit.SECONDS))
             }
@@ -1438,7 +1529,12 @@ internal class NativeExperienceFixture(private val ownerName: String = "syntheti
                 200 to json("ok" to true, "profile" to target, "enabled" to true, "changed" to changed)
             }
         }
-        path == "/api/plugins/beacon/mobile/gateway-ticket" -> if (profile in pluginOffProfiles || profile in pluginDisabledProfiles) 403 to json("detail" to "Plugin not authorized") else 404 to json("detail" to "Not Found")
+        path == "/api/plugins/beacon/mobile/gateway-ticket" -> when {
+            profile in pluginOffProfiles || profile in pluginDisabledProfiles -> 403 to json("detail" to "Plugin not authorized")
+            canonicalTicketAdmission -> 200 to json("ticket" to "synthetic-once", "path" to dev.hermes.android.data.CANONICAL_SOCKET_PATH,
+                "profile" to profile, "canonical" to true, "expires_in" to 25)
+            else -> 404 to json("detail" to "Not Found")
+        }
         path == "/api/auth/ws-ticket" -> 200 to json("ticket" to "synthetic-once")
         path == "/auth/native/authorize" -> 200 to json("ready" to true)
         path == "/auth/native/token" -> if (body.string("code").isBlank() || body.string("code_verifier").isBlank()) 400 to json("detail" to "Invalid code or verifier") else { currentRefreshToken = "synthetic-refresh"; 200 to json("access_token" to "synthetic-access", "refresh_token" to currentRefreshToken, "expires_at" to 2_000_000_000L, "token_type" to "Bearer", "provider" to "fixture", "user_id" to scope.owner) }
@@ -1451,10 +1547,14 @@ internal class NativeExperienceFixture(private val ownerName: String = "syntheti
             } else {
                 val number = refreshSequence.incrementAndGet()
                 currentRefreshToken = "synthetic-refresh-$number"
+                replacedAccessTokens += currentAccessToken; currentAccessToken = "synthetic-access-$number"
                 200 to json("access_token" to "synthetic-access-$number", "refresh_token" to currentRefreshToken, "expires_at" to (System.currentTimeMillis() / 1000 + 3600), "token_type" to "Bearer", "provider" to "fixture", "user_id" to scope.owner)
             }
         }
-        path == "/api/auth/me" -> 200 to json("user_id" to (signedInOwner ?: scope.owner), "provider" to scope.nativeProvider)
+        path == "/api/auth/me" -> {
+            identityReadDelayMs.takeIf { it > 0 }?.let(Thread::sleep)
+            200 to json("user_id" to (signedInOwner ?: scope.owner), "provider" to scope.nativeProvider)
+        }
         path == "/auth/logout" -> 200 to json("ok" to true)
         // Like Hermes' own route: the profile's current model and provider beside the provider list. /api/profile/defaults reads the model from here (since b8dbad4c).
         path == "/api/model/options" -> 200 to json("model" to profileModel, "provider" to "fixture", "providers" to JSONArray().put(json("slug" to "fixture", "name" to "Configured provider", "models" to JSONArray(listOf("synthetic-model", "other-model", "confirm-model")))))
@@ -1463,7 +1563,8 @@ internal class NativeExperienceFixture(private val ownerName: String = "syntheti
                 reasoningOptionsHeld.countDown()
                 check(releaseReasoningOptions.await(30, java.util.concurrent.TimeUnit.SECONDS))
             }
-            200 to json("reasoning_known" to true, "reasoning_options" to JSONArray(reasoningOptions))
+            val options = reasoningOptionsByModel[url?.queryParameter("model").orEmpty()] ?: reasoningOptions
+            200 to json("reasoning_known" to true, "reasoning_options" to JSONArray(options))
         }
         path == "/api/tools/toolsets" -> 200 to json("items" to JSONArray().put(json("name" to "web", "label" to "Web research", "description" to "Read public pages", "enabled" to toolEnabled, "configured" to true, "tools" to JSONArray().put("web_search"))))
         path == "/api/tools/toolsets/web" && method == "PUT" -> {
@@ -1686,7 +1787,17 @@ internal class NativeExperienceFixture(private val ownerName: String = "syntheti
                         }.apply { isDaemon = true; start() }
                         return true
                     }
+                    if (method == loseNextRequestOf) {
+                        loseNextRequestOf = null
+                        listener.onFailure(this, java.io.IOException("Synthetic network drop before Hermes read $method"), null)
+                        return true
+                    }
                     val result = rpc(method, params)
+                    if (method == loseNextAnswerOf) {
+                        loseNextAnswerOf = null
+                        listener.onFailure(this, java.io.IOException("Synthetic connection lost after $method"), null)
+                        return true
+                    }
                     // A prompt that started a turn (not one Hermes queued behind another) has its start retained for replay. A canonical submit retains its own admission-stamped
                     // start in startCanonicalTurn (Hermes answers it "queued" and then claims it), so only the plain gateway is covered here: one start per turn, not two.
                     if (method == "prompt.submit" && !canonicalAuthority && nativeTurnStatus == "working") retainMessageStart(params.string("session_id"))
@@ -1715,13 +1826,17 @@ internal class NativeExperienceFixture(private val ownerName: String = "syntheti
                     val deferred = synchronized(delayedCreates) {
                         val holdEffort = method == "config.get" && params.string("key") == "reasoning" &&
                             params.string("session_id").isNotBlank() && holdNextReasoningRead.getAndSet(false)
+                        val holdApprovalMode = method == "config.get" && params.string("key") == "approvals.mode" && holdNextApprovalModeRead &&
+                            run { holdNextApprovalModeRead = false; approvalModeReadHeld.countDown(); true }
                         if (holdEffort) reasoningReadHeld.countDown()
                         if (holdCreateAcknowledgement && method == "session.create" || holdPromptAcknowledgement && method == "prompt.submit" || holdStagingAcknowledgement && method in setOf("image.attach_bytes", "image.attach") || method == "prompt.submit" && holdPromptOf != null && params.string("session_id") == holdPromptOf || holdSteerAcknowledgement && method == "session.steer" || holdReceiptAcknowledgement && method == "prompt.receipt" || holdActiveListAcknowledgement && method == "session.active_list" ||
-                            holdEffort || holdConfigAcknowledgement && method == "config.set" || holdBranchAcknowledgement && method == "session.branch" || holdHiddenAcknowledgement && method == "session.set_hidden" ||
+                            holdEffort || holdApprovalMode || holdConfigAcknowledgement && method == "config.set" || holdBranchAcknowledgement && method == "session.branch" || holdHiddenAcknowledgement && method == "session.set_hidden" ||
+                            holdTitleAcknowledgement && method == "session.title" || holdArchiveAcknowledgement && method == "session.set_hidden" || holdDeleteAcknowledgement && method == "session.delete" ||
                             holdVaultListAcknowledgement && method == "vault.list" || holdAnswerAcknowledgement && method in setOf("approval.respond", "clarify.respond") ||
                             holdSnapshotReads && method == "session.resume" && params.optBoolean("omit_messages") && resumeOrdinal > 1 ||
                             method == "session.resume" && holdNextResumeOf != null && params.string("session_id") == holdNextResumeOf && run { holdNextResumeOf = null; true } ||
-                            holdMutationAcknowledgement && method == "session.mutate") {
+                            holdMutationAcknowledgement && method == "session.mutate" ||
+                            holdCommandAcknowledgement && method in setOf("command.dispatch", "slash.exec")) {
                             delayedCreates += { listener.onMessage(this, response) }; heldSockets += listener to this; true
                         } else false
                     }
@@ -1744,6 +1859,7 @@ internal class NativeExperienceFixture(private val ownerName: String = "syntheti
                         }
                         if (reads == 2 && runtimeSessionId == activeNativeSessionId) {
                             liveCollectorSocketId = socketId
+                            collectorRuntimes[socketId] = runtimeSessionId
                             liveCollectorSubscriptions.incrementAndGet()
                         }
                     }
@@ -1751,8 +1867,9 @@ internal class NativeExperienceFixture(private val ownerName: String = "syntheti
                     // In the socket log, so a failure shows which socket (which caller) a refusal went to.
                     nativeSocketMethods.add(socketId to "REFUSED ${frame.optString("method")}")
                     val refusal = json("jsonrpc" to "2.0", "id" to frame.getString("id"), "error" to json("code" to error.code, "message" to error.message).apply {
-                        // Like Hermes' _refusal_data: the reason, plus the field when the refusal names one.
-                        error.field?.let { put("data", json("reason" to error.message, "field" to it)) }
+                        // Hermes' canonical authority includes the reason even when it names no field.
+                        if (canonicalAuthority && error.message == "not_found" || error.field != null)
+                            put("data", json("reason" to error.message).apply { error.field?.let { put("field", it) } })
                         if (error.notAdmitted) put("data", json("admitted" to false))
                     }).toString()
                     if (holdResumeRefusals && frame.optString("method") == "session.resume" ||
@@ -1765,7 +1882,7 @@ internal class NativeExperienceFixture(private val ownerName: String = "syntheti
                     else listener.onMessage(this, refusal)
                 } catch (error: IllegalArgumentException) {
                     val missing = error.message == "Synthetic session missing"
-                    // Like Hermes: the canonical authority refuses a session it does not hold with 4001 not_found (gateway/session_controls.py:372-374, hermes_state_runtime.py:75);
+                    // Hermes' canonical authority refuses a missing resume with 4001 not_found (gateway/session_local_migration.py:48-53, gateway/session_controls.py:452-457).
                     // only the legacy gateway says 4007 session not found (tui_gateway/methods_session.py:815).
                     val canonicalMissing = missing && canonicalAuthority
                     val failure = json("code" to if (canonicalMissing) 4001 else if (missing) 4007 else 404, "message" to if (canonicalMissing) "not_found" else if (missing) "session not found" else error.message)
@@ -1873,6 +1990,7 @@ internal class NativeExperienceFixture(private val ownerName: String = "syntheti
                 }
             }
             "session.create" -> {
+                failNextCreate?.let { failure -> failNextCreate = null; throw FixtureRpcFailure(failure.first, failure.second) }
                 // Like Hermes' canonical create: a key outside its create fields is refused (gateway/session_policy.py:15-19 and :429-431; the plugin consumes `profile`,
                 // the gateway takes `title` and `hidden` first), and an exact retry (the same request_id) returns the session the first create made (gateway/session_local.py:333-340).
                 if (canonicalAuthority) params.keys().asSequence().firstOrNull { it !in HERMES_CREATE_FIELDS }?.let { throw FixtureRpcFailure(4001, "invalid_params") }
@@ -1937,13 +2055,18 @@ internal class NativeExperienceFixture(private val ownerName: String = "syntheti
             "session.title" -> {
                 // Hermes titles are unique per profile (idx_sessions_title_unique).
                 renameFailure?.let { throw FixtureRpcFailure(500, it) }
+                failNextTitle?.let { failure -> failNextTitle = null; throw FixtureRpcFailure(failure.first, failure.second) }
                 if (sessions.any { (key, row) -> key != id && row.getJSONObject("info").string("title") == params.getString("title") }) { refusedTitles++; throw FixtureRpcFailure(4022, "Title already in use") }
                 sessions.getValue(id).getJSONObject("info").put("title", params.getString("title")); json("ok" to true)
             }
-            "session.set_hidden" -> { val hidden = params.getBoolean("hidden"); sessions.getValue(id).getJSONObject("info").put("hidden", hidden); json("hidden" to hidden, "session_key" to id) }
+            "session.set_hidden" -> {
+                failNextArchive?.let { failure -> failNextArchive = null; throw FixtureRpcFailure(failure.first, failure.second) }
+                val hidden = params.getBoolean("hidden"); sessions.getValue(id).getJSONObject("info").put("hidden", hidden); json("hidden" to hidden, "session_key" to id)
+            }
             "session.archive" -> { val archived = params.getBoolean("archived"); sessions.getValue(id).getJSONObject("info").put("archived", archived); json("archived" to archived, "session_key" to id) }
             "session.close" -> { closedSessions.add(id); json("closed" to true) }
             "session.delete" -> {
+                failNextDelete?.let { failure -> failNextDelete = null; throw FixtureRpcFailure(failure.first, failure.second) }
                 require(id in closedSessions) { "cannot delete an active session" }
                 if (deleteMissingAfterClose) { sessions.remove(id); retireRequestsOf(id); throw FixtureRpcFailure(4007, "session not found") }
                 sessions.remove(id); retireRequestsOf(id); json("deleted" to id)
@@ -1977,6 +2100,10 @@ internal class NativeExperienceFixture(private val ownerName: String = "syntheti
                 val value = params.string("value")
                 if (key == "model") {
                     failNextModelUpdate?.let { failure -> failNextModelUpdate = null; throw FixtureRpcFailure(failure.first, failure.second) }
+                    failModelUpdateFor?.takeIf { it == value.substringBefore(" --provider ") }?.let {
+                        failModelUpdateFor = null
+                        throw FixtureRpcFailure(503, "Synthetic model rollback refused")
+                    }
                     val requested = value
                     val model = requested.substringBefore(" --provider ")
                     if (model == "confirm-model" && !params.optBoolean("confirm_expensive_model")) return json("key" to "model", "value" to model, "confirm_required" to true, "confirm_message" to modelConfirmationDetail)
@@ -2007,7 +2134,10 @@ internal class NativeExperienceFixture(private val ownerName: String = "syntheti
                 json("ok" to true, "key" to key, "value" to if (key == "yolo") if (value in setOf("1", "on", "true")) "1" else "0" else value)
             }
             "approval.pending" -> json("approvals" to JSONArray())
-            "command.dispatch" -> commandDispatchResult?.copy() ?: throw FixtureRpcFailure(4018, "not a quick/plugin/bundle/skill command: ${params.string("name")}")
+            "command.dispatch" -> commandReply?.invoke(params.string("name")) ?: commandDispatchResult?.copy()
+                ?: throw FixtureRpcFailure(4018, "not a quick/plugin/bundle/skill command: ${params.string("name")}")
+            // A shared gateway (a canonical authority) answers a typed command from its slash worker instead (gateway/session_controls.py:441-447).
+            "slash.exec" -> commandDispatchResult?.copy() ?: throw FixtureRpcFailure(4018, "unknown command: ${params.string("command")}")
             "commands.catalog" -> {
                 require(!commandCatalogFailure) { "Synthetic command catalog unavailable" }
                 json("pairs" to JSONArray().apply { repeat(commandDistractors) { put(JSONArray().put("/candidate$it").put("The help text describes another command")) } }.put(JSONArray().put("/help").put("Show available commands")).put(JSONArray().put("/model").put("Choose a model")).apply { extraCommands.forEach { (name, description) -> put(JSONArray().put(name).put(description)) } })
@@ -2097,6 +2227,13 @@ internal class NativeExperienceFixture(private val ownerName: String = "syntheti
                 lost.copy().put("status", "terminal").put("outcome", "interrupted")
             }
             "vault.list", "vault.sources", "vault.source.set", "vault.unlock", "vault.lock", "vault.add", "vault.remove" -> vaultRpc(method, params)
+            // attach-chips: like Hermes' file.attach (gateway/session_ancillary.attach_file), a document is kept under the profile's attachments/ and its
+            // @file: reference comes back, quoted with backticks as Hermes quotes a path with spaces.
+            "file.attach" -> {
+                val stored = "$fileAttachFolder\\${params.string("name")}"
+                attachedFiles += params.string("name")
+                json("attached" to true, "name" to params.string("name"), "path" to stored, "ref_path" to stored, "ref_text" to "@file:`$stored`", "uploaded" to true)
+            }
             // CHATQA-121 follow-up 5: like Hermes' image.attach_bytes, the bytes are staged under a path of their own, a new one each call.
             "image.attach_bytes" -> {
                 val filename = params.string("filename")

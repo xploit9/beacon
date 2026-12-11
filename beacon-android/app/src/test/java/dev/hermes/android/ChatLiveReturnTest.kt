@@ -71,4 +71,14 @@ class ChatLiveReturnTest {
         assertTrue("the chat's own live frame stays its writer", body.contains("KEEP_CONNECTED_CHAT_FRAME_FRESH_MILLIS"))
         assertTrue("only a released turn clears its record", body.contains("active_stream_id") && body.contains("isNullOrBlank()) return"))
     }
+
+    @Test fun keepConnectedRefreshesAnEventNamedChatForItsOwnProfile() {
+        val service = source("src/main/java/dev/hermes/android/push/KeepConnectedService.kt")
+        val body = service.substring(service.indexOf("internal suspend fun cacheSettledChat"), service.indexOf("/** How recently"))
+        assertFalse("a chat the app never followed is refreshed too", body.contains("cache.read(chat, LIVE_TURN) ?: return"))
+        assertFalse("the signed-in profile no longer restricts an event's chat", body.contains("scope.profile != client.auth.profile"))
+        assertTrue("the saved copy still belongs to the event's account and profile", body.contains("scope.sameAccount(client.scope)"))
+        assertTrue("Hermes must answer for the event's own profile", body.contains("fresh.string(\"profile\") != chat.profile"))
+        assertTrue("only a followed chat has a live record to release", body.contains("if (record != null)"))
+    }
 }

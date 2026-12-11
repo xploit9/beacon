@@ -78,11 +78,14 @@ data class QueuedMessage(
     val steeredTurn: String = "",
     val deletedRetryChat: String = "",
     val deletedRetryAdmission: String = "",
+    /** What the model is sent when it differs from [text]: a command's turn carries Hermes' expanded body while the bubble shows the command as typed. */
+    val wire: String = "",
 ) {
     fun encode(): JSONObject = json("text" to text, "attachments" to JSONArray(attachments), "model" to model, "provider" to provider,
         "id" to id, "created_at" to createdAt, "state" to state, "kind" to kind, "row_id" to rowId, "admission_id" to admissionId, "outcome" to outcome, "submission_id" to submissionId, "after_row_id" to afterRowId, "admission_status" to admissionStatus, "sent_at" to sentAt).apply {
         if (held.isNotEmpty()) put("held", held)
         if (steeredTurn.isNotBlank()) put("steered_turn", steeredTurn)
+        if (wire.isNotEmpty()) put("wire", wire)
         if (deletedRetryChat.isNotBlank()) put("deleted_retry_chat", deletedRetryChat).put("deleted_retry_admission", deletedRetryAdmission)
     }
     companion object {
@@ -100,13 +103,15 @@ data class QueuedMessage(
                 id, item.optLong("created_at").coerceAtLeast(0), state, item.string("kind").takeIf { it in setOf("queue", "steer") } ?: "queue",
                 item.string("row_id"), item.string("admission_id"), item.string("outcome"), item.string("submission_id").ifBlank { id }, item.opt("after_row_id") as? String,
                 item.string("admission_status").takeIf { it == "queued" || it == "started" }.orEmpty(), item.string("held"), item.optLong("sent_at"), item.string("steered_turn"),
-                item.string("deleted_retry_chat"), item.string("deleted_retry_admission"))
+                item.string("deleted_retry_chat"), item.string("deleted_retry_admission"), item.string("wire"))
         }
     }
 }
-data class Draft(val text: String = "", val selectionStart: Int = 0, val selectionEnd: Int = 0, val attachments: List<JSONObject> = emptyList(), val queued: List<QueuedMessage> = emptyList(), val anchor: Int = 0, val anchorOffset: Int = 0, val anchorId: String = "") {
-    fun encode(): String = json("text" to text, "start" to selectionStart, "end" to selectionEnd, "attachments" to JSONArray(attachments), "queue" to JSONArray(queued.map { it.encode() }), "anchor" to anchor, "anchor_offset" to anchorOffset, "anchor_id" to anchorId).toString()
-    fun afterAccepted(sent: Draft): Draft = if (text == sent.text && attachments.map { it.toString() } == sent.attachments.map { it.toString() }) copy(text = "", selectionStart = 0, selectionEnd = 0, attachments = emptyList()) else this
+data class Draft(val text: String = "", val selectionStart: Int = 0, val selectionEnd: Int = 0, val attachments: List<JSONObject> = emptyList(), val queued: List<QueuedMessage> = emptyList(), val anchor: Int = 0, val anchorOffset: Int = 0, val anchorId: String = "",
+    /** What the model is sent when it differs from [text]: a command's turn carries Hermes' expanded body while the bubble shows the command as typed. */
+    val wire: String = "") {
+    fun encode(): String = json("text" to text, "start" to selectionStart, "end" to selectionEnd, "attachments" to JSONArray(attachments), "queue" to JSONArray(queued.map { it.encode() }), "anchor" to anchor, "anchor_offset" to anchorOffset, "anchor_id" to anchorId).let { if (wire.isEmpty()) it else it.put("wire", wire) }.toString()
+    fun afterAccepted(sent: Draft): Draft = if (text == sent.text && attachments.map { it.toString() } == sent.attachments.map { it.toString() }) copy(text = "", selectionStart = 0, selectionEnd = 0, attachments = emptyList(), wire = "") else this
     companion object {
         fun decode(raw: String): Draft = decode(raw, keepSending = false)
         internal fun decodeStored(raw: String): Draft = decode(raw, keepSending = true)
@@ -117,7 +122,7 @@ data class Draft(val text: String = "", val selectionStart: Int = 0, val selecti
             val queue = o.optJSONArray("queue")
             val queued = (0 until (queue?.length() ?: 0)).map { i -> QueuedMessage.decode(queue?.opt(i), keepSending) }
             return Draft(text, o.optInt("start").coerceIn(0, text.length), o.optInt("end").coerceIn(0, text.length), o.rows("attachments"),
-                queued, o.optInt("anchor").coerceAtLeast(0), o.optInt("anchor_offset").coerceAtLeast(0), o.string("anchor_id"))
+                queued, o.optInt("anchor").coerceAtLeast(0), o.optInt("anchor_offset").coerceAtLeast(0), o.string("anchor_id"), o.string("wire"))
         }
     }
 }

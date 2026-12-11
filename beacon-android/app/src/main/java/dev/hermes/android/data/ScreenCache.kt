@@ -78,8 +78,8 @@ fun screenRequest(path: String, query: Map<String, String>): String =
     else path + query.filterKeys { it != "profile" && !(path == CHAT_APPROVAL_PATH && it == "passive") && !(path == PROFILE_DEFAULTS_PATH && it == "session_id") }
         .toSortedMap().entries.joinToString("") { "&${it.key}=${it.value}" }
 
-internal fun historyFilterRequest(query: String, archived: Boolean, threads: Boolean, hidden: String, order: String): String =
-    "/api/sessions&filter=" + dev.hermes.android.core.sha256(JSONArray(listOf(query, archived, threads, hidden, order)).toString().toByteArray())
+internal fun historyFilterRequest(query: String, archived: Boolean, threads: Boolean, hidden: String, order: String, allProfiles: Boolean = false): String =
+    "/api/sessions&filter=" + dev.hermes.android.core.sha256(JSONArray(listOf(query, archived, threads, hidden, order, allProfiles)).toString().toByteArray())
 
 /** A matching explicit profile and an omitted profile name the same read; JSON prevents path/query collisions. */
 internal fun screenReadIdentity(scope: Scope, path: String, query: Map<String, String>, generation: Int): String =
@@ -88,6 +88,11 @@ internal fun screenReadIdentity(scope: Scope, path: String, query: Map<String, S
 
 internal fun screenDisplayFresh(path: String, at: Long, now: Long, invalidatedAt: Long = 0L): Boolean =
     startupReadFresh(at, now, invalidatedAt) && (path != "/api/approval/mode" || now - at < 10_000L)
+
+/** A saved answer is trusted while it is fresh even when this run has loaded nothing yet (loadedAt 0): a phone restarted a moment ago
+ *  must not re-read Tools, MCP or Commands just to show the copy it saved. A newer in-run answer under another key never lets an older copy pass. */
+internal fun savedCopyFresh(loadedAt: Long, cachedAt: Long, path: String, now: Long, invalidatedAt: Long = 0L): Boolean =
+    (loadedAt == 0L || loadedAt == cachedAt) && screenDisplayFresh(path, cachedAt, now, invalidatedAt)
 
 data class ScreenReadVersion(val account: Int, val family: Long)
 

@@ -88,8 +88,8 @@ fun formBody(form: ActionForm): JSONObject {
     return form.shape?.invoke(result) ?: result
 }
 
-/** The app's snackbar in the Lantern look: the raised tone with the accent action, never Material's lavender default. Every host passes it. */
-@Composable internal fun LanternSnackbar(data: SnackbarData) {
+/** The shared app feedback colors for notices and Undo actions. */
+@Composable internal fun BeaconSnackbar(data: SnackbarData) {
     val scheme = MaterialTheme.colorScheme
     Snackbar(data, shape = MaterialTheme.shapes.large, containerColor = scheme.surfaceContainerHighest, contentColor = scheme.onSurface,
         actionColor = scheme.primary, dismissActionContentColor = scheme.onSurfaceVariant)
@@ -99,9 +99,29 @@ fun formBody(form: ActionForm): JSONObject {
     val scheme = MaterialTheme.colorScheme
     val light = scheme.background.luminance() > .5f
     val surface = nativeGlassFill(scheme)
-    // Lantern: the card's own tone sets it off the page (no rim, no inner hairline); light cards add a soft shadow for depth.
-    Surface(modifier, shape = RoundedCornerShape(26.dp), color = surface, tonalElevation = GlassElevation.dp,
-        shadowElevation = if (light) 1.dp else 0.dp) { content() }
+    val edge = Brush.linearGradient(if (light)
+        listOf(Color.White.copy(alpha = .95f), scheme.onSurface.copy(alpha = .04f), scheme.primary.copy(alpha = .22f))
+        else listOf(Color.White.copy(alpha = .28f), Color.White.copy(alpha = .05f), Color.White.copy(alpha = .14f)))
+    val highlightAlpha = nativeGlassHighlightAlpha(scheme)
+    Surface(modifier, shape = RoundedCornerShape(26.dp), color = surface,
+        border = BorderStroke(1.dp, edge), tonalElevation = GlassElevation.dp,
+        shadowElevation = 0.dp) {
+        Box(Modifier.drawWithCache {
+            val highlight = Brush.linearGradient(
+                listOf(Color.White.copy(alpha = highlightAlpha), Color.Transparent, Color.White.copy(alpha = .018f)),
+                end = Offset(size.width * .7f, size.height),
+            )
+            onDrawBehind {
+                drawRect(highlight)
+                val inset = 2.dp.toPx()
+                if (size.width > inset * 2 && size.height > inset * 2) drawRoundRect(
+                    Color.White.copy(alpha = if (light) .55f else .035f), topLeft = Offset(inset, inset),
+                    size = androidx.compose.ui.geometry.Size(size.width - inset * 2, size.height - inset * 2),
+                    cornerRadius = CornerRadius(24.dp.toPx()), style = Stroke(.5.dp.toPx()),
+                )
+            }
+        }) { content() }
+    }
 }
 /** [icon] adds the Settings icon tile in front of the label. */
 @Composable fun LabeledToggle(label: String, checked: Boolean, onCheckedChange: (Boolean) -> Unit, description: String = "", checkbox: Boolean = false, enabled: Boolean = true, icon: ImageVector? = null) {
@@ -125,9 +145,7 @@ val LocalOpenNavigationMenu = staticCompositionLocalOf<(() -> Unit)?> { null }
 @Composable fun EmptyState(title: String, description: String, icon: ImageVector? = Icons.Rounded.ChatBubbleOutline, action: String = "", onAction: () -> Unit = {}, centered: Boolean = false) {
     val align = if (centered) androidx.compose.ui.text.style.TextAlign.Center else androidx.compose.ui.text.style.TextAlign.Start
     Column(Modifier.fillMaxWidth().padding(32.dp), verticalArrangement = Arrangement.spacedBy(12.dp), horizontalAlignment = if (centered) androidx.compose.ui.Alignment.CenterHorizontally else androidx.compose.ui.Alignment.Start) {
-        if (icon != null) Box(Modifier.size(64.dp).background(MaterialTheme.colorScheme.primaryContainer, RoundedCornerShape(20.dp)), contentAlignment = androidx.compose.ui.Alignment.Center) {
-            Icon(icon, null, modifier = Modifier.size(30.dp), tint = MaterialTheme.colorScheme.primary)
-        }
+        if (icon != null) Icon(icon, null, modifier = Modifier.size(32.dp), tint = MaterialTheme.colorScheme.primary)
         Text(title, Modifier.semantics { heading() }, style = MaterialTheme.typography.headlineSmall, textAlign = align)
         if (description.isNotBlank()) Text(description, style = MaterialTheme.typography.bodyLarge, color = MaterialTheme.colorScheme.onSurfaceVariant, textAlign = align)
         if (action.isNotBlank()) Button(onClick = onAction, modifier = Modifier.padding(top = if (description.isBlank()) 8.dp else 0.dp).heightIn(min = 48.dp)) { Text(action) }
@@ -488,7 +506,8 @@ internal fun bubbleShape(own: Boolean, joinedTop: Boolean, tail: Boolean): Round
     val scheme = MaterialTheme.colorScheme
     val unreadLabel = uiText("Unread reply")
     Row(
-        modifier.fillMaxWidth().background(if (selected) scheme.secondaryContainer else Color.Transparent).heightIn(min = 72.dp).padding(horizontal = 12.dp, vertical = 8.dp)
+        // Over the drawer's glass, a selected row is a tint of the accent: an opaque row would stack a second pane (GLASS-SPEC-1211).
+        modifier.fillMaxWidth().background(if (!selected) Color.Transparent else if (LocalGlassEnabled.current) scheme.primary.copy(alpha = .14f) else scheme.secondaryContainer).heightIn(min = 72.dp).padding(horizontal = 12.dp, vertical = 8.dp)
             .then(if (unread) Modifier.semantics { stateDescription = unreadLabel } else Modifier),
         verticalAlignment = androidx.compose.ui.Alignment.CenterVertically,
     ) {

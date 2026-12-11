@@ -1,6 +1,7 @@
 @file:OptIn(androidx.compose.foundation.layout.ExperimentalLayoutApi::class, androidx.compose.material3.ExperimentalMaterial3Api::class)
 package dev.hermes.android.ui
 
+import android.os.Build
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
@@ -19,6 +20,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.semantics.LiveRegionMode
 import androidx.compose.ui.semantics.Role
@@ -36,6 +38,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
+import androidx.compose.ui.window.DialogWindowProvider
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import dev.hermes.android.BeaconViewModel
 import dev.hermes.android.core.*
@@ -43,6 +46,13 @@ import org.json.JSONObject
 import java.text.NumberFormat
 import java.util.Locale
 import kotlin.math.roundToInt
+
+/** One screen record, collected only while this page shows: an unrelated data update does not recompose it. */
+@Composable internal fun BeaconViewModel.dataValue(key: String): JSONObject? {
+    // The held map starts the state, so a saved copy is on the first frame; only this key's change recomposes the caller.
+    val all = data.collectAsStateWithLifecycle()
+    return remember(all, key) { derivedStateOf(structuralEqualityPolicy()) { all.value[key] } }.value
+}
 
 /** The picker group whose slug, or a name Hermes lists for it (custom providers carry `aliases`), is [name]; blank when none. */
 internal fun pickerGroupNamed(groups: List<JSONObject>, name: String): String =
@@ -73,7 +83,8 @@ internal fun pinSelectedModel(models: List<JSONObject>, selectedId: String, inCu
 @Composable fun NativeCatalog(vm: BeaconViewModel, containedActions: Boolean = false) {
     val kind by vm.catalog.collectAsStateWithLifecycle()
     if (kind.isBlank()) return
-    val data by vm.data.collectAsStateWithLifecycle()
+    // Only the record this sheet draws: an unrelated screen read must not recompose the picker.
+    val reasoningValue = vm.dataValue("picker:reasoning")
     val refreshing by vm.refreshing.collectAsStateWithLifecycle()
     val chat by vm.chat.collectAsStateWithLifecycle()
     val reasoningSaving by vm.reasoningSaving.collectAsStateWithLifecycle()
@@ -87,7 +98,8 @@ internal fun pinSelectedModel(models: List<JSONObject>, selectedId: String, inCu
     // A few reasoning levels take their own height; the long model and tool lists keep the tall sheet.
     val wrapsContent = kind == "Reasoning"
     Dialog(vm::closeCatalog, properties = DialogProperties(usePlatformDefaultWidth = false)) {
-        Surface(Modifier.testTag("catalog-sheet").widthIn(max = if (kind == "Toolsets") 560.dp else 900.dp).fillMaxWidth().then(if (wrapsContent) Modifier else Modifier.fillMaxHeight(if (kind == "Toolsets") .8f else .92f)).padding(12.dp), shape = MaterialTheme.shapes.extraLarge, color = MaterialTheme.colorScheme.surface.copy(alpha = 1f)) {
+        if (LocalGlassEnabled.current) GlassDialogBlur()
+        CatalogSurface(Modifier.testTag("catalog-sheet").widthIn(max = if (kind == "Toolsets") 560.dp else 900.dp).fillMaxWidth().then(if (wrapsContent) Modifier else Modifier.fillMaxHeight(if (kind == "Toolsets") .8f else .92f)).padding(12.dp)) {
             Column(if (wrapsContent) Modifier.fillMaxWidth() else Modifier.fillMaxSize()) {
                 // Toolsets belong to the profile, not to this chat, so the chat's title is not shown under them. The Beacon conversation is named for the assistant, not for its Hermes session title.
                 Header(uiText(if (kind == "Toolsets") "Tools" else kind), if (kind == "Toolsets") "" else if (vm.isBeaconConversation()) assistant else chatTitleText(chat.title), actions = {
@@ -110,7 +122,7 @@ internal fun pinSelectedModel(models: List<JSONObject>, selectedId: String, inCu
                         Box(Modifier.weight(1f).fillMaxWidth()) { NativeToolSettings(vm, mcp = toolsMcp, containedActions = true) }
                     }
                     "Reasoning" -> {
-                        val value = vm.savedReasoning(data["picker:reasoning"])
+                        val value = vm.savedReasoning(reasoningValue)
                         val options = value?.optJSONArray("options")?.strings().orEmpty()
                         // A tap shows at once, so a reopened sheet reads the chat's level before Hermes' answer.
                         val chosen = chat.sessionReasoningEffort.ifBlank { chat.raw.string("reasoning_effort", chat.raw.string("reasoning")) }.ifBlank { value?.string("value").orEmpty() }
@@ -136,10 +148,39 @@ internal fun pinSelectedModel(models: List<JSONObject>, selectedId: String, inCu
     }
 }
 
+/** The catalog's own surface: a thick glass pane in the glass skin, the exact opaque Surface everywhere else. */
+@Composable
+private fun CatalogSurface(modifier: Modifier, content: @Composable () -> Unit) {
+    if (LocalGlassEnabled.current) {
+        // A dialog is its own window: Haze has no source here, so use the thick fallback and the system's window blur.
+        CompositionLocalProvider(LocalGlassHaze provides null) {
+            GlassPanel(modifier, GlassMaterial.Thick, MaterialTheme.shapes.extraLarge) { content() }
+        }
+    } else {
+        Surface(modifier, shape = MaterialTheme.shapes.extraLarge, color = MaterialTheme.colorScheme.surface.copy(alpha = 1f)) { content() }
+    }
+}
+
+/** A dialog is its own window, so Haze cannot sample the chat behind it; ask the system for a blurred backdrop where it exists. */
+@Composable
+private fun GlassDialogBlur() {
+    if (Build.VERSION.SDK_INT < 31) return
+    val view = LocalView.current
+    val density = LocalDensity.current
+    SideEffect {
+        (view.parent as? DialogWindowProvider)?.window?.let { window ->
+            runCatching { window.setBackgroundBlurRadius(with(density) { 24.dp.roundToPx() }) }
+            window.setDimAmount(.28f)
+        }
+    }
+}
+
 /** Model sheet: the chat's model and reasoning level on top, then every provider's models with the chosen one first. */
 @Suppress("UNUSED_PARAMETER")
-@Composable private fun ColumnScope.ModelPickerBody(vm: BeaconViewModel, containedActions: Boolean) {
-    val data by vm.data.collectAsStateWithLifecycle()
+@Composable internal fun ColumnScope.ModelPickerBody(vm: BeaconViewModel, containedActions: Boolean) {
+    val catalog = vm.dataValue("picker:models")
+    val currentModel = vm.dataValue("picker:model-current")
+    val reasoningValue = vm.dataValue("picker:reasoning")
     val refreshing by vm.refreshing.collectAsStateWithLifecycle()
     val chat by vm.chat.collectAsStateWithLifecycle()
     val modelSaving by vm.modelSaving.collectAsStateWithLifecycle()
@@ -147,7 +188,6 @@ internal fun pinSelectedModel(models: List<JSONObject>, selectedId: String, inCu
     val scopeKey = vm.client?.scope?.session(chat.sessionId)?.key
     val modelPending = modelSaving.isNotBlank() || "$scopeKey|/api/session/update" in pending
     var query by rememberSaveable(chat.sessionId) { mutableStateOf("") }
-    val catalog = data["picker:models"]
     val loading = catalog == null // a cached list is shown while the refresh runs
     val catalogGroups = catalog?.rows("groups").orEmpty()
     val chatModel = chat.raw.string("model")
@@ -160,13 +200,13 @@ internal fun pinSelectedModel(models: List<JSONObject>, selectedId: String, inCu
     // The reasoning choices belong to the chat's model; they load beside the models so the level can be changed from the same sheet.
     val loadReasoning = { if (chat.sessionId.isNotBlank()) vm.load("picker:reasoning", if (vm.isBeaconConversation()) "/api/mobile/beacon/reasoning" else "/api/reasoning", mapOf("session_id" to chat.sessionId, "model" to chatModel, "provider" to chatProvider), quiet = true); Unit }
     LaunchedEffect(chat.sessionId, chatModel, chatProvider) { loadReasoning() }
-    val hermesRow = data["picker:model-current"]?.takeIf { it.string("scope_key") == vm.client?.scope?.key && it.string("session_id") == chat.sessionId && it.string("provider") == chatProvider }?.string("provider_id").orEmpty()
+    val hermesRow = currentModel?.takeIf { it.string("scope_key") == vm.client?.scope?.key && it.string("session_id") == chat.sessionId && it.string("provider") == chatProvider }?.string("provider_id").orEmpty()
     val currentProvider = currentPickerProvider(catalogGroups, chatProvider, chatModel, hermesRow)
     val groups = remember(catalog, query, currentProvider, chatModel) { catalog?.rows("groups").orEmpty().map { group ->
         val provider = group.string("provider", group.string("label", group.string("provider_id")))
         group to pinSelectedModel((group.rows("models") + group.rows("extra_models")).distinctBy { it.string("id") }.filter { modelSearchMatches(provider, it.string("id"), it.string("label"), query) }, chatModel, group.string("provider_id") == currentProvider)
     }.filter { it.second.isNotEmpty() }.sortedBy { it.first.string("provider_id") != currentProvider } }
-    val reasoning = vm.savedReasoning(data["picker:reasoning"])
+    val reasoning = vm.savedReasoning(reasoningValue)
     val options = reasoning?.optJSONArray("options")?.strings().orEmpty()
     val effort = chat.sessionReasoningEffort.ifBlank { chat.raw.string("reasoning_effort", chat.raw.string("reasoning")) }.ifBlank { reasoning?.string("value").orEmpty() }
     val currentGroup = catalogGroups.firstOrNull { it.string("provider_id") == currentProvider }
@@ -597,13 +637,13 @@ internal fun formatContextPercent(percent: Int, locale: Locale = Locale.getDefau
 /** Two rows: this chat's model, and the profile defaults it falls back to. */
 @Composable private fun ProvidersModelsPage(vm: BeaconViewModel) {
     val chat by vm.chat.collectAsStateWithLifecycle()
-    val data by vm.data.collectAsStateWithLifecycle()
+    val catalog = vm.dataValue("picker:models")
     val hasChat = chat.sessionId.isNotBlank()
     SettingsList(testTag = "providers-page") {
         item { SettingsSection(title = uiText("This chat")) {
             SettingsNavRow(uiText("Model"), { openModelPicker(vm) }, icon = Icons.Rounded.Memory, enabled = hasChat,
                 // Named as the composer's chip names it, never the raw id.
-                value = if (!hasChat) uiText("Open a chat first") else chatModelTitle(chat.raw.string("model"), data["picker:models"]?.rows("groups").orEmpty()).ifBlank { uiText("Profile default") }, testTag = "providers-this-chat")
+                value = if (!hasChat) uiText("Open a chat first") else chatModelTitle(chat.raw.string("model"), catalog?.rows("groups").orEmpty()).ifBlank { uiText("Profile default") }, testTag = "providers-this-chat")
         } }
         item { SettingsSection(title = uiText("Defaults")) {
             SettingsNavRow(uiText("Profile defaults"), { vm.more("Profiles") }, icon = Icons.Rounded.SmartToy, testTag = "providers-profile-defaults")
@@ -612,9 +652,8 @@ internal fun formatContextPercent(percent: Int, locale: Locale = Locale.getDefau
 }
 
 @Composable private fun CommandsPage(vm: BeaconViewModel, query: String, onQuery: (String) -> Unit) {
-    val data by vm.data.collectAsStateWithLifecycle()
+    val catalog = vm.dataValue("slash:catalog")
     val refreshing by vm.refreshing.collectAsStateWithLifecycle()
-    val catalog = data["slash:catalog"]
     val error = recordError(catalog)
     val commands = remember(catalog, query) { mobileSlashCommands(catalog?.rows("commands").orEmpty()).filter { query.isBlank() || (it.string("name") + it.string("description")).contains(query, true) } }
     SettingsList(refreshing = catalog != null && "slash:catalog" in refreshing, testTag = "commands-page") {
@@ -654,10 +693,10 @@ internal fun isBuiltInCommand(name: String): Boolean = slashCommandText(name, ""
 
 /** The open chat's token use as figures and a context bar; keys it does not know sit behind Details. */
 @Composable private fun SessionUsagePage(vm: BeaconViewModel, usageKey: String) {
-    val data by vm.data.collectAsStateWithLifecycle()
+    val usage = vm.dataValue(usageKey)
+    val catalog = vm.dataValue("picker:models")
     val refreshing by vm.refreshing.collectAsStateWithLifecycle()
     val chat by vm.chat.collectAsStateWithLifecycle()
-    val usage = data[usageKey]
     val error = recordError(usage)
     val locale = uiLocale()
     var details by rememberSaveable(usageKey) { mutableStateOf(false) }
@@ -667,7 +706,7 @@ internal fun isBuiltInCommand(name: String): Boolean = slashCommandText(name, ""
     // REVIEW-FIXCHAT-121 P3: the title follows the chat header's rule, and the model is named as the composer's chip names it (no raw ids).
     val title = chatTitleText(chat.title).ifBlank { uiText("Chat usage") }
     // Hermes' own session.usage model is the live session's; the chat projection is only the fallback before it lands.
-    val modelLine = chatModelTitle(usage?.string("model").orEmpty().ifBlank { chat.raw.string("model") }, data["picker:models"]?.rows("groups").orEmpty())
+    val modelLine = chatModelTitle(usage?.string("model").orEmpty().ifBlank { chat.raw.string("model") }, catalog?.rows("groups").orEmpty())
     SettingsList(refreshing = usage != null && usageKey in refreshing, testTag = "usage-page") {
         when {
             chat.sessionId.isBlank() -> item { SettingsSection { SettingsEmpty(uiText("Open a chat first"), Icons.Rounded.ChatBubbleOutline) } }

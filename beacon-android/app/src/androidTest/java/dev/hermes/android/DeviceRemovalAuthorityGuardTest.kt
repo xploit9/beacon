@@ -7,6 +7,7 @@ import androidx.room.withTransaction
 import androidx.test.core.app.ApplicationProvider
 import dev.hermes.android.core.digest
 import dev.hermes.android.data.*
+import dev.hermes.android.core.Scope
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
@@ -32,12 +33,16 @@ class DeviceRemovalAuthorityGuardTest {
         val base = ApplicationProvider.getApplicationContext<Context>()
         val prefix = "removal-fixture-${UUID.randomUUID()}"
         private val names = mutableSetOf<String>()
+        // fix20b: the next pairing save holds while a test reads the generation, or fails to save.
+        @Volatile var gate: PrefsGate? = null
         val context = object : ContextWrapper(base) {
             override fun getApplicationContext(): Context = this
             override fun getSharedPreferences(name: String, mode: Int): android.content.SharedPreferences {
                 val isolated = "$prefix-$name"
                 synchronized(names) { names += isolated }
-                return base.getSharedPreferences(isolated, mode)
+                val prefs = base.getSharedPreferences(isolated, mode)
+                val held = gate
+                return if (name == "native-pairing" && held != null) GatedPrefs(prefs, held) else prefs
             }
         }
         val cipher = AppCipher()
@@ -55,6 +60,13 @@ class DeviceRemovalAuthorityGuardTest {
         private val previousPairing = pairingField.get(NativePairing)
         init { pairingField.set(NativePairing, pairing); store.write(auth); pair("old-phone") }
         fun pair(id: String) { check(pairing.edit().putString(NativePairing.accountKey(auth.scope()), id).commit()) }
+        /** A transient client with no store, so the link writer commits directly (admission null) and the fixture context owns its prefs. */
+        fun linkClient(deviceId: String = "linked-phone"): BeaconClient = BeaconClient(auth, null, persistContext = false) { builder ->
+            builder.addInterceptor { chain ->
+                Response.Builder().request(chain.request()).protocol(Protocol.HTTP_1_1).code(200).message("OK")
+                    .body("""{"device_id":"$deviceId"}""".toResponseBody("application/json".toMediaType())).build()
+            }
+        }
         fun admit(mode: String) {
             if (mode != "fresh") store.write(auth.copy(owner = "bob", bearer = auth.bearer?.copy(owner = "bob")))
             if (mode != "switch") store.write(auth)
@@ -175,5 +187,176 @@ class DeviceRemovalAuthorityGuardTest {
             assertEquals("keep-draft", fixture.cache.read(fixture.auth.scope().session("synthetic-chat"), "draft"))
             assertEquals(fixture.auth.scope(), fixture.store.read(fixture.auth.origin).scope())
         }
+    }
+
+    // fix20b (REVIEW-DELTA20 SHOULD 4): a projection transaction reads the pairing generation without the monitor, and both writers retire the old link before their prefs save.
+
+    @Test fun aProjectionTransactionReadsTheRetiredLinkWithoutWaitingForTheRemovalSave() = runBlocking<Unit> {
+        Fixture().use { fixture ->
+            val scope = fixture.auth.scope()
+            withIsolatedGeneration(scope) {
+                val account = scope.copy(profile = "", session = "")
+                fixture.cache.write(account, "screens", "fix20b-row")
+                val link = NativePairing.capture(scope)
+                assertTrue(link.isCurrent())
+                val gate = PrefsGate()
+                fixture.gate = gate
+                val removal = async(Dispatchers.IO) { NativePairing.clearDeviceId(fixture.context, scope) }
+                val predicateRan = CountDownLatch(1)
+                var current: Boolean? = null
+                val commit = async(Dispatchers.IO) {
+                    fixture.cache.delete(account, "screens", "fix20b-row", commitIf = {
+                        current = link.isCurrent()
+                        predicateRan.countDown()
+                        current == true
+                    })
+                }
+                var failure: Throwable? = null
+                try {
+                    assertTrue("the removal must reach its prefs save", gate.entered.await(10, TimeUnit.SECONDS))
+                    assertTrue("commitIf waited for the removal monitor instead of reading the generation",
+                        predicateRan.await(5, TimeUnit.SECONDS))
+                    assertEquals("the link is retired before the removal's save begins", false, current)
+                } catch (t: Throwable) { failure = t } finally { gate.release.countDown() }
+                removal.await()
+                assertFalse("a retired link keeps the row", withTimeout(10_000) { commit.await() })
+                assertEquals("fix20b-row", fixture.cache.read(account, "screens"))
+                failure?.let { throw it }
+            }
+        }
+    }
+
+    @Test fun aRelinkRetiresTheOldLinkBeforeItsPrefsSave() = runBlocking<Unit> {
+        Fixture().use { fixture ->
+            val scope = fixture.auth.scope()
+            withIsolatedGeneration(scope) {
+                val old = NativePairing.capture(scope)
+                assertTrue(old.isCurrent())
+                val gate = PrefsGate()
+                fixture.gate = gate
+                val client = fixture.linkClient()
+                val relink = async(Dispatchers.IO) { NativePairing.linkWithAuthority(fixture.context, client, explicit = true) }
+                var failure: Throwable? = null
+                try {
+                    assertTrue("the relink must reach its prefs save", gate.entered.await(10, TimeUnit.SECONDS))
+                    val read = withDeadline(5_000) { old.isCurrent() }
+                    assertTrue("the old link's read waited for the relink save", read.first)
+                    assertEquals("a relink retires the old link before its save", false, read.second)
+                } catch (t: Throwable) { failure = t } finally { gate.release.countDown() }
+                val linked = runCatching { withTimeout(10_000) { relink.await() } }.getOrNull()
+                assertEquals("linked-phone", linked?.deviceId)
+                client.closeNative()
+                failure?.let { throw it }
+            }
+        }
+    }
+
+    @Test fun aFailedRelinkSaveStillRetiresTheOldLinkAndThrowsPairingFailure() = runBlocking<Unit> {
+        Fixture().use { fixture ->
+            val scope = fixture.auth.scope()
+            withIsolatedGeneration(scope) {
+                val old = NativePairing.capture(scope)
+                assertTrue(old.isCurrent())
+                val gate = PrefsGate().apply { succeeds = false }
+                fixture.gate = gate
+                val client = fixture.linkClient()
+                var failure: Throwable? = null
+                try {
+                    val relink = async(Dispatchers.IO) { runCatching { NativePairing.linkWithAuthority(fixture.context, client, explicit = true) } }
+                    assertTrue("the relink must reach its prefs save", gate.entered.await(10, TimeUnit.SECONDS))
+                    gate.release.countDown()
+                    val outcome = withTimeout(10_000) { relink.await() }.exceptionOrNull()
+                    assertTrue("a failed save must still throw PairingFailure: $outcome", outcome is PairingFailure)
+                    assertEquals("This phone linked, but Beacon couldn't save its device ID.", outcome!!.message)
+                    assertFalse("a failed save leaves old links retired", old.isCurrent())
+                    assertEquals("the unsaved id is not kept", "old-phone", NativePairing.deviceId(fixture.context, scope))
+                } catch (t: Throwable) { failure = t } finally { gate.release.countDown() }
+                client.closeNative()
+                failure?.let { throw it }
+            }
+        }
+    }
+
+    @Test fun ifCurrentStillWaitsForARemovalSave() = runBlocking<Unit> {
+        Fixture().use { fixture ->
+            val scope = fixture.auth.scope()
+            withIsolatedGeneration(scope) {
+                val link = NativePairing.capture(scope)
+                val gate = PrefsGate()
+                fixture.gate = gate
+                val removal = async(Dispatchers.IO) { NativePairing.clearDeviceId(fixture.context, scope) }
+                val started = CountDownLatch(1)
+                val done = CountDownLatch(1)
+                var ran = false
+                var returned: Boolean? = null
+                val caller = Thread({
+                    started.countDown()
+                    returned = link.ifCurrent { ran = true }
+                    done.countDown()
+                }, "fix20b-ifcurrent").apply { isDaemon = true; start() }
+                var failure: Throwable? = null
+                try {
+                    assertTrue("the removal must reach its prefs save", gate.entered.await(10, TimeUnit.SECONDS))
+                    assertTrue(started.await(5, TimeUnit.SECONDS))
+                    assertFalse("ifCurrent must wait while the removal holds its save", done.await(500, TimeUnit.MILLISECONDS))
+                } catch (t: Throwable) { failure = t } finally { gate.release.countDown() }
+                assertTrue("ifCurrent returns after the removal's save", done.await(10, TimeUnit.SECONDS))
+                caller.join(5_000)
+                removal.await()
+                assertFalse("a retired link's action never runs", ran)
+                assertEquals(false, returned)
+                failure?.let { throw it }
+            }
+        }
+    }
+
+    @Suppress("UNCHECKED_CAST")
+    private fun linkGenerations(): MutableMap<String, Any> =
+        NativePairing::class.java.getDeclaredField("linkGenerations").apply { isAccessible = true }
+            .get(NativePairing) as MutableMap<String, Any>
+
+    private suspend fun <T> withIsolatedGeneration(scope: Scope, block: suspend () -> T): T {
+        val key = NativePairing.unlinkedKey(scope)
+        val generations = linkGenerations()
+        val previous = generations[key]
+        try { return block() } finally { if (previous == null) generations.remove(key) else generations[key] = previous }
+    }
+
+    /** Reads on a helper thread, so a monitor-blocked read fails its deadline instead of hanging the test. */
+    private fun <T> withDeadline(millis: Long, block: () -> T): Pair<Boolean, T?> {
+        val done = CountDownLatch(1)
+        var value: T? = null
+        Thread({ value = block(); done.countDown() }, "fix20b-generation-read").apply { isDaemon = true; start() }
+        val returned = done.await(millis, TimeUnit.MILLISECONDS)
+        return returned to value
+    }
+}
+
+internal class PrefsGate {
+    val entered = CountDownLatch(1)
+    val release = CountDownLatch(1)
+    @Volatile var succeeds = true
+}
+
+internal class GatedPrefs(private val base: android.content.SharedPreferences, private val gate: PrefsGate) :
+    android.content.SharedPreferences by base {
+    override fun edit(): android.content.SharedPreferences.Editor = GatedEditor(base.edit(), gate)
+}
+
+private class GatedEditor(private val base: android.content.SharedPreferences.Editor, private val gate: PrefsGate) :
+    android.content.SharedPreferences.Editor {
+    override fun putString(key: String?, value: String?): android.content.SharedPreferences.Editor { base.putString(key, value); return this }
+    override fun putStringSet(key: String?, values: MutableSet<String>?): android.content.SharedPreferences.Editor { base.putStringSet(key, values); return this }
+    override fun putInt(key: String?, value: Int): android.content.SharedPreferences.Editor { base.putInt(key, value); return this }
+    override fun putLong(key: String?, value: Long): android.content.SharedPreferences.Editor { base.putLong(key, value); return this }
+    override fun putFloat(key: String?, value: Float): android.content.SharedPreferences.Editor { base.putFloat(key, value); return this }
+    override fun putBoolean(key: String?, value: Boolean): android.content.SharedPreferences.Editor { base.putBoolean(key, value); return this }
+    override fun remove(key: String?): android.content.SharedPreferences.Editor { base.remove(key); return this }
+    override fun clear(): android.content.SharedPreferences.Editor { base.clear(); return this }
+    override fun apply() { base.apply() }
+    override fun commit(): Boolean {
+        gate.entered.countDown()
+        check(gate.release.await(30, TimeUnit.SECONDS)) { "the test did not release the pairing save" }
+        return if (gate.succeeds) base.commit() else false
     }
 }

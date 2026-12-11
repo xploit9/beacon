@@ -82,7 +82,7 @@ class CallToolFlowV3Test {
         }
     }
 
-    private inner class Call(context: JSONObject, clock: () -> Long = { System.nanoTime() / 1_000_000 }) {
+    private inner class Call(context: JSONObject, clock: () -> Long = { System.nanoTime() / 1_000_000 }, noticeAfterMs: Long = CALL_NOTICE_MS) {
         val server = MockWebServer()
         val hermes = Hermes(this@CallToolFlowV3Test)
         val frames = CopyOnWriteArrayList<JSONObject>()
@@ -139,7 +139,7 @@ class CallToolFlowV3Test {
                 socket
             }
             voice = DirectVoice(client, "call", "stored", scope, { audio += it }, { events += it }, { failures += it }, VoiceSessionCredentials("gemini", "fixture-provider-key", defaultVoiceModel("gemini"), defaultVoiceName("gemini"), "balanced"),
-                providerSocketFactory = factory, clock = clock, prefetched = JSONObject(context.toString()).put("profile", "default").put("selected_session_id", "stored"))
+                providerSocketFactory = factory, clock = clock, prefetched = JSONObject(context.toString()).put("profile", "default").put("selected_session_id", "stored"), noticeAfterMs = noticeAfterMs)
         }
         suspend fun start() {
             voice.start()
@@ -692,6 +692,24 @@ class CallToolFlowV3Test {
             call.until { call.told("cb-3").isNotEmpty() }
             assertEquals("owner_has_not_answered", call.told("cb-3").single().getString("detail"))
             assertEquals(1, call.hermes.bodies("/callback").size)
+        } finally { call.close() }
+    }
+
+    // H3: the phone's own decision (the owner has not answered the model's question yet) is not a call going on, so it is never noticed
+    // "still running": one answer for cb-1. The notice is 300 ms here, well inside the 1.5 s the phone waits for the owner's words, so the
+    // two paths race on every run, on any host (before: the notice first, then the refusal, two function responses for one call back).
+    @Test(timeout = 20000) fun aCallBackTheOwnerHasNotAnsweredIsAnsweredOnceAndNeverNoticed() = runBlocking {
+        val call = Call(v3(), noticeAfterMs = 300)
+        try {
+            call.start()
+            call.content(json("turnComplete" to true))
+            call.model("w-1", "hermes_work", json("text" to "Draft the synthetic report."))
+            call.until { call.told("w-1").isNotEmpty() }
+            call.content(json("turnComplete" to true))
+            call.model("cb-1", "hermes_callback", json("enabled" to true))
+            call.until(10_000) { call.told("cb-1").any { it.optString("status") == "failed" } }
+            assertEquals("one answer for cb-1: ${call.told("cb-1")}", 1, call.told("cb-1").size)
+            assertEquals("owner_has_not_answered", call.told("cb-1").single().getString("detail"))
         } finally { call.close() }
     }
 

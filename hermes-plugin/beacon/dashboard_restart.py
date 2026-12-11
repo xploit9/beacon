@@ -98,13 +98,24 @@ def ours(row, spec) -> bool:
 
 # ---- status file -------------------------------------------------------------------------------------------------
 
+def _atomic():
+    """The save helper beside this file (``atomic_write.py``), loaded by path the way the plugin loads its siblings."""
+    key = 'beacon_atomic_write'
+    if key not in sys.modules:
+        spec = importlib.util.spec_from_file_location(key, Path(__file__).resolve().parent / 'atomic_write.py')
+        module = importlib.util.module_from_spec(spec)
+        sys.modules[key] = module
+        spec.loader.exec_module(module)
+    return sys.modules[key]
+
+
 def status_path(home) -> Path:
     return Path(home) / 'plugin-data' / 'beacon' / STATUS_NAME
 
 
 def read_status(path) -> dict:
     try:
-        value = json.loads(Path(path).read_text(encoding='utf-8'))
+        value = json.loads(_atomic().read_text(path))
         return value if isinstance(value, dict) else {}
     except (OSError, ValueError):
         return {}
@@ -114,10 +125,7 @@ def write_status(path, **fields) -> dict:
     """Merge [fields] into the status file, whole or not at all (a reader never sees half of it)."""
     path = Path(path)
     value = {**read_status(path), **fields, 'updated': time.time()}
-    path.parent.mkdir(parents=True, exist_ok=True)
-    temporary = path.with_name(path.name + '.' + uuid.uuid4().hex[:8] + '.tmp')
-    temporary.write_text(json.dumps(value), encoding='utf-8')
-    os.replace(temporary, path)
+    _atomic().write(path, json.dumps(value))
     return value
 
 

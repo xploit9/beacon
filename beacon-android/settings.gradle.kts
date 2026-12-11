@@ -8,4 +8,5 @@ dependencyResolutionManagement {
 }
 rootProject.name = "Beacon"
 include(":app")
+include(":baselineprofile")
 

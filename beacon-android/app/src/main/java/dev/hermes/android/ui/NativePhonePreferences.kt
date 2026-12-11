@@ -90,6 +90,9 @@ import kotlinx.coroutines.delay
 @Composable internal fun NativeServerPage(vm: BeaconViewModel, page: String) {
     val ui by vm.ui.collectAsStateWithLifecycle()
     val state by vm.phoneSettings.server.collectAsStateWithLifecycle()
+    val appPreferences by vm.preferences.collectAsStateWithLifecycle()
+    val sendLogResult by vm.sendLogResult.collectAsStateWithLifecycle()
+    val sendLogBusy by vm.sendLogBusy.collectAsStateWithLifecycle()
     val hostScope = vm.client?.scope ?: vm.restoredScope()
     var confirm by remember { mutableStateOf(false) }
     var reviewUnknown by remember { mutableStateOf(false) }
@@ -97,7 +100,7 @@ import kotlinx.coroutines.delay
     LaunchedEffect(page, ui.origin, ui.owner, ui.profile, ui.connected, vm.client, hostScope) {
         // A cold process opens the saved row first, so bind can seed this page before its refresh starts.
         hostScope?.let { vm.screens.open(it) }
-        vm.phoneSettings.bind(); vm.phoneSettings.loadServer(page)
+        vm.phoneSettings.bind(); vm.phoneSettings.seedSaved(); vm.phoneSettings.loadServer(page)
         while (page == "Server updates" && ui.connected) { delay(15_000); vm.phoneSettings.resumeServerUpdate() }
     }
     Column(Modifier.fillMaxSize()) {
@@ -106,11 +109,16 @@ import kotlinx.coroutines.delay
         Header(if (backups) uiText("File backups") else uiText(settingsLabel(page)), "", back = { vm.backFromSettings() }, menu = LocalOpenNavigationMenu.current, actions = {
             SettingsIconButton(Icons.Rounded.Refresh, uiText(if (page == "Server updates") "Refresh update status" else "Refresh"), { vm.phoneSettings.loadServer(page) }, enabled = !state.loading)
         })
+        // The copy the phone already holds is this page's first frame: a start that has not been answered yet is not an empty answer.
+        val saved = remember(page, hostScope?.key) { hostScope?.let { vm.phoneSettings.savedServerPage(page, it) } }
+        val base = if (!state.asked && saved != null) saved.copy(loading = state.loading, error = state.error, notice = state.notice) else state
         // Until Hermes has been asked, an empty page is not an answer: it says it is checking, never "no backups" or "isn't available".
-        val shown = if (state.asked || serverHasCache(page, state) || state.error.isNotBlank() || vm.client == null && !ui.loading && !ui.restoringSession) state else state.copy(loading = true)
+        val shown = if (base.asked || serverHasCache(page, base) || base.error.isNotBlank() || vm.client == null && !ui.loading && !ui.restoringSession) base else base.copy(loading = true)
         NativeServerSettings(page, shown, { vm.phoneSettings.loadServer(page, force = true) },
             onApplyUpdate = { if (vm.app.calls.state.value.active) vm.notice(callBlocksUpdate) else confirm = true },
-            onLogFile = vm.phoneSettings::logFile, onLogSearch = vm.phoneSettings::logSearch, onReviewUnknown = { reviewUnknown = true })
+            onLogFile = vm.phoneSettings::logFile, onLogSearch = vm.phoneSettings::logSearch, onReviewUnknown = { reviewUnknown = true },
+            sendLogs = appPreferences.sendAppLogs, onSendLogs = vm::setSendAppLogs, onSendLogsNow = vm::sendAppLogNow,
+            sendLogResult = sendLogResult, sendLogBusy = sendLogBusy)
     }
     if (confirm) AlertDialog(onDismissRequest = { confirm = false }, title = { Text(uiText("Update Hermes on your computer?")) },
         text = { Text(uiText("Hermes may reconnect while updating.")) },

@@ -13,6 +13,7 @@ import pytest
 from fastapi import HTTPException
 from starlette.datastructures import Headers, QueryParams
 
+from mcp_fixtures import use_flat_mcp
 from test_callbacks import NOW, ROW, VALUE, env, load
 from test_mobile import harness, load_private
 
@@ -30,12 +31,15 @@ def _guard_native_identity(monkeypatch, identity, profile='default'):
 
 def _mcp_trust(monkeypatch, **servers):
     """The profile's MCP config as the watch guard reads it: {server: trust}, None for no trust key (Hermes: full)."""
+    use_flat_mcp(monkeypatch)
     def normalize(value):
         text = 'full' if value is None else str(value).strip().lower()
         return text if text in ('full', 'untrusted') else 'untrusted'
     config = {name: ({} if trust is None else {'trust': trust}) for name, trust in servers.items()}
     monkeypatch.setitem(sys.modules, 'tools.mcp_tool_config', SimpleNamespace(_load_mcp_config=lambda: config))
-    monkeypatch.setitem(sys.modules, 'tools.mcp_tool_registration', SimpleNamespace(_normalize_server_trust=normalize))
+    monkeypatch.setitem(sys.modules, 'tools.mcp_tool_common', SimpleNamespace(mcp_server_enabled=lambda config: True))
+    monkeypatch.setitem(sys.modules, 'tools.mcp_tool_registration', SimpleNamespace(
+        _normalize_server_trust=normalize, _same_server_route=None, _make_tool_filter=None))
 
 
 @pytest.mark.parametrize('row', [{'source': 'cron'}, {'source': 'cron', 'cron_job_id': 'orphan'}])

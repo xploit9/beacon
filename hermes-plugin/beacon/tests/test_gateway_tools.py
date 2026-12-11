@@ -11,7 +11,7 @@ import time
 from types import ModuleType, SimpleNamespace
 import pytest
 from fastapi import HTTPException
-from mcp_fixtures import native_mcp
+from mcp_fixtures import manager_layout, native_mcp, use_flat_mcp
 
 ROOT=Path(__file__).resolve().parents[1]
 spec=importlib.util.spec_from_file_location('beacon_gateway_test',ROOT/'gateway_tools.py')
@@ -378,6 +378,8 @@ def test_a_read_only_tool_naming_a_write_in_its_action_still_needs_approval(gate
     ('get_transcript','untrusted',True,True),
 ],ids=lambda value:str(value))
 def test_a_servers_read_only_annotation_needs_a_name_that_agrees(gateway,monkeypatch,raw,trust,annotated,expected):
+    from threading import Lock
+    use_flat_mcp(monkeypatch)
     api,backend,_=gateway
     monkeypatch.setattr(g,'native_catalog',lambda:[])
     monkeypatch.setattr(g,'hermes_schema_cache',lambda:None)
@@ -388,7 +390,7 @@ def test_a_servers_read_only_annotation_needs_a_name_that_agrees(gateway,monkeyp
         'type':'object','properties':{'prefix':{'type':'string'}},'required':['prefix'],'additionalProperties':False}})
     cfg={'url':'https://example.invalid','trust':trust}
     modules={
-        'tools':SimpleNamespace(mcp_tool=SimpleNamespace(_servers={},_lazy_server_configs={'files':cfg})),
+        'tools':SimpleNamespace(mcp_tool=SimpleNamespace(_lock=Lock(),_servers={},_lazy_server_configs={'files':cfg})),
         'tools.mcp_tool_config':SimpleNamespace(_load_mcp_config=lambda:{'files':cfg}),
         'tools.mcp_tool_common':SimpleNamespace(mcp_server_enabled=lambda cfg:True),
         'tools.mcp_tool_discovery':SimpleNamespace(discover_mcp_tools=lambda:None),
@@ -396,7 +398,7 @@ def test_a_servers_read_only_annotation_needs_a_name_that_agrees(gateway,monkeyp
             _make_tool_filter=lambda *a:lambda raw:True,_normalize_server_trust=lambda value:value),
         'tools.mcp_tool_scope':SimpleNamespace(_resolve_server_key=lambda server:server),
         'tools.mcp_tool_handlers':SimpleNamespace(_tool_is_read_only=lambda *args:annotated),
-        'tools.registry':SimpleNamespace(registry=SimpleNamespace(current_scope_key=lambda:'scope',get_all_entries=lambda:[entry])),
+            'tools.registry':SimpleNamespace(registry=SimpleNamespace(current_scope_key=lambda:'scope',get_all_entries=lambda:[entry])),
     }
     for name,module in modules.items(): monkeypatch.setitem(sys.modules,name,module)
 
@@ -479,6 +481,8 @@ def test_scope_isolation_and_argument_negative_controls(gateway):
 
 
 def test_method_schema_requiring_post_is_write_capable(gateway,monkeypatch):
+    from threading import Lock
+    use_flat_mcp(monkeypatch)
     api,backend,_=gateway
     monkeypatch.setattr(g,'native_catalog',lambda:[])
     monkeypatch.setattr(g,'hermes_schema_cache',lambda:None)
@@ -497,7 +501,7 @@ def test_method_schema_requiring_post_is_write_capable(gateway,monkeypatch):
         entry('safe_fetch',{'type':'string','enum':['GET','HEAD']}),
     ])
     modules={
-        'tools':SimpleNamespace(mcp_tool=SimpleNamespace(_servers={},_lazy_server_configs={'http':cfg})),
+        'tools':SimpleNamespace(mcp_tool=SimpleNamespace(_lock=Lock(),_servers={},_lazy_server_configs={'http':cfg})),
         'tools.mcp_tool_config':SimpleNamespace(_load_mcp_config=lambda:{'http':cfg}),
         'tools.mcp_tool_common':SimpleNamespace(mcp_server_enabled=lambda cfg:True),
         'tools.mcp_tool_discovery':SimpleNamespace(discover_mcp_tools=lambda:None),
@@ -1472,8 +1476,10 @@ def test_voice_tool_catalogue_is_bounded_live_and_uncached(tmp_path):
 
 
 def test_native_mcp_catalog_can_skip_discovery_for_call_context(monkeypatch):
+    from threading import Lock
+    use_flat_mcp(monkeypatch)
     discoveries=[]
-    core=SimpleNamespace(_servers={},_lazy_server_configs={})
+    core=SimpleNamespace(_lock=Lock(),_servers={},_lazy_server_configs={})
     monkeypatch.setitem(sys.modules,'tools',SimpleNamespace(mcp_tool=core))
     monkeypatch.setitem(sys.modules,'tools.mcp_tool_config',SimpleNamespace(_load_mcp_config=lambda:{}))
     monkeypatch.setitem(sys.modules,'tools.mcp_tool_common',SimpleNamespace(mcp_server_enabled=lambda cfg:True))
@@ -1881,7 +1887,7 @@ def test_router_timeout_logs_worker_locations_and_holds_admission_until_worker_f
 
 
 @pytest.fixture
-def current_future_native(tmp_path, monkeypatch):
+def current_future_native(tmp_path, monkeypatch, request):
     """Real Hermes registration, refresh, dispatch and approvals; only the MCP session is synthetic."""
     import asyncio
     import contextvars
@@ -1892,6 +1898,7 @@ def current_future_native(tmp_path, monkeypatch):
     monkeypatch.syspath_prepend(str(_hermes_agent_source()))
     from hermes_constants import get_hermes_home, set_hermes_home_override, reset_hermes_home_override
     token = set_hermes_home_override(str(tmp_path))
+    request.addfinalizer(lambda: reset_hermes_home_override(token))
     core = native_mcp('client')
     registration = native_mcp('registration')
     discovery = native_mcp('discovery')
@@ -1967,7 +1974,6 @@ def current_future_native(tmp_path, monkeypatch):
         worker.join(5)
         assert not worker.is_alive()
         loop.close()
-        reset_hermes_home_override(token)
 
 
 def test_current_future_native_registry_changes_invalidate_a_settled_cache(current_future_native):
@@ -2010,7 +2016,16 @@ def test_current_future_mcp_shopping_refresh_receipts_and_write_approval(current
     assert api._catalog_key('profile') in g.CATALOG_SETTLED
     def invoke_tool(row, request, arguments):
         return api.invoke(SCOPE, {'request_id': request, 'tool_id': row['tool_id'], 'arguments': arguments}, session_id='native-conversation')
-    invoke_tool(initial, 'products', {'query': 'desk lamp'})
+    def invoke_read(row, request, arguments):
+        calls = len(env.session.calls)
+        first = invoke_tool(row, request, arguments)
+        if manager_layout(_hermes_agent_source()):
+            assert first['status'] == 'needs_approval' and len(env.session.calls) == calls
+            assert first['proposal']['arguments'] == arguments
+            api.decide(SCOPE, request, {'proposal_id': first['proposal']['id'], 'decision': 'approve'})
+        else:
+            assert row['read_only'] is True
+    invoke_read(initial, 'products', {'query': 'desk lamp'})
     result = settled(api, 'products')
     assert result['status'] == 'completed' and result['result'] == {'result': env.session.results['search_products']}
     # Hermes' real list-changed refresh rewrites both registry and schema file while this same call remains warm.
@@ -2021,7 +2036,7 @@ def test_current_future_mcp_shopping_refresh_receipts_and_write_approval(current
     cart = api.discover('profile', 'add_cart_item')['tools'][0]
     assert browser['name'].endswith('get_browser_product') and cart['read_only'] is False
     assert api.discover('profile', 'search_products')['tools'][0]['tool_id'] == initial['tool_id']
-    invoke_tool(browser, 'inspect', {'sku': 'fixture-42'})
+    invoke_read(browser, 'inspect', {'sku': 'fixture-42'})
     assert settled(api, 'inspect')['result'] == {'result': env.session.results['get_browser_product']}
     proposal = invoke_tool(cart, 'cart', {'sku': 'fixture-42', 'quantity': '2'})
     assert proposal['status'] == 'needs_approval' and len(env.session.calls) == 2
@@ -2124,7 +2139,7 @@ def test_native_mcp_consent_binds_the_exact_argument_renderer(tmp_path,monkeypat
         from approval import gate as approval
     except ImportError:
         from tools import approval
-    _format_trust_gate_arguments = native_mcp('handlers')._format_trust_gate_arguments
+    _format_trust_gate_arguments = native_mcp('policy')._format_trust_gate_arguments
     pending={};choices=[]
     monkeypatch.setattr(approval,'register_gateway_notify',lambda key,callback:pending.update(callback=callback))
     monkeypatch.setattr(approval,'unregister_gateway_notify',lambda key:pending.clear())

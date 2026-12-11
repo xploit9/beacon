@@ -47,13 +47,24 @@ class ChatSteerStringsTest {
         val steerQueue = File(app, "src/main/java/dev/hermes/android/ui/SteerQueue.kt").readText()
         assertTrue("the queue box action reads Steer", steerQueue.contains("QueueBoxAction.Steer -> QueueChip(Icons.AutoMirrored.Rounded.AltRoute, uiText(\"Steer\")") && steerQueue.contains("vm.steerQueued(item.id)"))
         assertTrue("a steer bubble's marker reads Steer", steerQueue.contains("Text(uiText(\"Steer\"), style = nativeMetadataStyle()") && chat.contains("if (steer) SteerMark(messageId)"))
-        assertTrue("the composer label reads Steer", chat.contains("else if (chat.streamId.isNotBlank()) \"Steer\" else \"Send\""))
+        assertTrue("the composer label reads Steer", chat.contains("val streaming = chat.replyRunning()") && chat.contains("else if (streaming) \"Steer\" else \"Send\""))
         assertTrue("search still knows the owner's word", File(app, "src/main/java/dev/hermes/android/ui/SettingsSearch.kt").readText().contains("\"Steer\""))
     }
 
     @Test fun noProductionStringStillSaysSendNow() {
         val offenders = File(app, "src/main/java").walkTopDown().filter { it.isFile && it.extension == "kt" }
-            .filter { "\"Send now\"" in it.readText() }.map { it.relativeTo(app).invariantSeparatorsPath }.toList()
+            .flatMap { file ->
+                // The steer rename owns the chat's send word. The owner's phone-log control (lane applog, 8 Dec) is a different action:
+                // it sends the stored log to Hermes, and its label is the one the owner asked for there. The tag follows the label
+                // on the next line of the same call, so both lines are checked before the exception applies.
+                val lines = file.readLines()
+                lines.withIndex().filter { (_, line) -> "\"Send now\"" in line }
+                    .filterNot { (index, _) ->
+                        file.name == "NativeServerSettings.kt" &&
+                            ("app-log-send-now" in lines[index] || "app-log-send-now" in lines.getOrElse(index + 1) { "" })
+                    }
+                    .map { (index, _) -> file.relativeTo(app).invariantSeparatorsPath + ":" + (index + 1) }
+            }.toList()
         assertTrue("owner-facing Send now left in: $offenders", offenders.isEmpty())
     }
 

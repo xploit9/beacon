@@ -2,6 +2,10 @@ package dev.hermes.android.voice
 
 import dev.hermes.android.data.BeaconClient
 import dev.hermes.android.data.ApiFailure
+import dev.hermes.android.data.DeviceRemovedFailure
+import dev.hermes.android.data.LoopbackSessionRefreshFailed
+import dev.hermes.android.data.NativeAuthException
+import dev.hermes.android.data.NativeAuthExpiredException
 import dev.hermes.android.data.NativeSessionBinding
 import dev.hermes.android.data.VoiceSessionCredentials
 import dev.hermes.android.data.voiceProviderSupported
@@ -134,6 +138,8 @@ internal val SILENCE_FRAME: String = java.util.Base64.getEncoder().encodeToStrin
 internal const val FRAME_LOG_LIMIT = 1_000
 /** A reconnect's read of the call's context; past it the call goes on with the context it verified. */
 internal const val RECONNECT_CONTEXT_MS = 4000L
+/** Of a first context read's window, this much stays for the re-read once the grant settles (owner's option B). */
+internal const val CONTEXT_REREAD_RESERVE_MS = 6_000L
 /** How long a call-back request waits for the owner's words to arrive before it is refused. */
 internal const val OWNER_WORDS_GRACE_MS = 1500L
 /** How long the lost link's probe stays after the link's return: a loss within it goes on with the probe's backoff (REVIEW-E7 P3-1). */
@@ -166,6 +172,8 @@ private const val CALL_UPDATES_WAIT_MS = 20_000L
 internal class DirectVoice(private val client:BeaconClient,callId:String,selectedSession:String,private val scope:CoroutineScope,
     private val audio:(ByteArray)->Unit,private val event:(JSONObject)->Unit,private val failure:(String)->Unit,
     private val credentials:VoiceSessionCredentials,private val providerSocketFactory:WebSocket.Factory?=null,private val ownerName:String="",stallAfterMs:Long=20_000,
+    /** How long a call the model waits on goes before the owner hears it is going on; a test shortens it (H3). */
+    noticeAfterMs:Long=CALL_NOTICE_MS,
     private val ownerFence:Any=Any(),private val ownerActive:()->Boolean={true},
     private val clock:()->Long={ System.nanoTime()/1_000_000 },tappedAt:Long=0,
     /** A live session opened before the tap with this conversation's context; the call takes it over. */
@@ -188,11 +196,15 @@ internal class DirectVoice(private val client:BeaconClient,callId:String,selecte
     private val phone:PhoneVoiceBridge?=null,
     /** Whether this conversation may read or do anything private: not until the phone has been unlocked since it started ([CallTrust]). */
     private val trust:CallTrust=CallTrust.open(),
-    private val microphoneMuted:()->Boolean={false}) {
+    private val microphoneMuted:()->Boolean={false},
+    /** When the grant attempt started; the connect deadline counts from here instead of the tap when a slow teardown delayed it. */
+    admissionAt:Long=0) {
     internal var onVerifiedContext:(JSONObject)->Unit = {}
     // One call clock: every diagnostic's elapsed_ms counts from the owner's tap when the service supplies it.
     private val origin=tappedAt.takeIf { it>0 }?:clock()
+    private val deadlineOrigin=admissionAt.takeIf { it>0 }?:origin
     private fun elapsedMs()=clock()-origin
+    private fun deadlineElapsed()=clock()-deadlineOrigin
     @Volatile private var callId=callId
     @Volatile private var selectedSession=selectedSession
     private val admission:Deferred<JSONObject> = admission ?: CompletableDeferred(JSONObject().put("call_id",callId))
@@ -239,7 +251,8 @@ internal class DirectVoice(private val client:BeaconClient,callId:String,selecte
     private val calls=client.forCall()
     // What each function call was told, and the link state that tells it when Hermes cannot be reached.
     private val link=CallLinkState(clock,::sendToolResponse,::toolWindow,::recovered,::linkLost,later={ ms,block -> scope.launch { delay(ms);block() } },
-        settled=::changeSettled,probed=true,verifyOverlap=::verifyCallReach)
+        settled=::changeSettled,probed=true,verifyOverlap=::verifyCallReach,noticeAfterMs=noticeAfterMs,
+        reachable={client.auth.origin !in dev.hermes.android.data.HermesReach.origins.value})
     /** Ends the call when Hermes stays out of reach this long (device round 1); a test may shorten it. */
     @Volatile internal var outageLimitMs=CALL_HERMES_OUTAGE_MS
     @Volatile private var outageWatch:Job?=null
@@ -322,6 +335,8 @@ internal class DirectVoice(private val client:BeaconClient,callId:String,selecte
     private val submissionLock=Mutex()
     @Volatile private var contextReady=false
     private val contextLoaded=CompletableDeferred<Unit>()
+    // The chat existed when the call started: its first context read may be retried once the grant settles (owner, 5 Dec).
+    private val hadConversation=selectedSession.isNotBlank()
     // An older plugin has no conversation context route: the call reads its own context once Hermes admitted it.
     @Volatile private var callContextOnly=callback || selectedSession.isBlank()
     // A setup the provider refused (bad key, unknown model): retrying cannot help, so the call ends with the reason.
@@ -329,7 +344,6 @@ internal class DirectVoice(private val client:BeaconClient,callId:String,selecte
     // The provider refused a setup that declared the profile's own tools: how many the context had. Later setups declare none
     // (once per call; discover_tools still finds them), and their stage log says so.
     @Volatile private var refusedDeclarations=0
-    private val connectingSince=System.nanoTime()
     // Connected = the provider answered setup, the microphone streams into it and Hermes admitted the call. Until then the call shows connecting.
     @Volatile private var admitted=false;@Volatile private var micStreaming=false;@Volatile private var connected=false
     /** True once the call connected: a start that failed before this never became active. */
@@ -361,7 +375,7 @@ internal class DirectVoice(private val client:BeaconClient,callId:String,selecte
     private fun briefTrust():Boolean=trust.trusted().also { briefedTrusted=it }
     private fun admissionBudget(maximum:Long):Long {
         if(greeted) return maximum
-        val left=20000-(System.nanoTime()-connectingSince)/1000000
+        val left=CALL_CONNECT_DEADLINE_MS-deadlineElapsed()
         if(left<=0) throw java.net.SocketTimeoutException("Voice admission deadline")
         return minOf(maximum,left)
     }
@@ -423,6 +437,27 @@ internal class DirectVoice(private val client:BeaconClient,callId:String,selecte
         catch(error:ApiFailure) { if(error.status!=404) throw error;callContextOnly=true }
         return calls.nativeCallContext(admittedCall(),ownerName)
     }
+    /**
+     * Whether a first context read may answer later rather than having been refused: a timeout, a request that got no reply,
+     * or Hermes' own transient answers (the grant path's set: 408, 429 and 5xx mean a restart or load, not a refusal).
+     */
+    private fun contextReadMaySettleLater(error:Throwable):Boolean = when {
+        error is TimeoutCancellationException -> true
+        error is ApiFailure -> error.status in setOf(408,429,502,503,504) || error.status in 500..599
+        error is DeviceRemovedFailure || error is LoopbackSessionRefreshFailed ||
+            error is NativeAuthException || error is NativeAuthExpiredException -> false
+        error is CancellationException -> false
+        error is java.io.IOException -> true
+        else -> false
+    }
+    /**
+     * The second read after a transient first one: the grant may still be settling, so the start waits for it, then reads
+     * the context again in what is left of the connect window. A grant that failed is the call's reason, as before.
+     */
+    private suspend fun rereadContextAfterGrant():JSONObject {
+        admittedCall()
+        return checkedContext(withTimeout(admissionBudget(CALL_CONNECT_DEADLINE_MS)) { readContext() })
+    }
     private suspend fun refreshContext(timeout:Long,first:Boolean) {
         // A read in flight keeps the last verdict; admission waits for this read's own result.
         try {
@@ -438,7 +473,16 @@ internal class DirectVoice(private val client:BeaconClient,callId:String,selecte
                 }
             }
             if(first) stage("context_sent")
-            val fresh=checkedContext(withTimeout(timeout) { readContext() })
+            // Owner, 5 Dec 2026 (option B): an existing chat with no cached context holds its start instead of ending the call when
+            // the first read times out or loses the reply. It waits for the grant, then reads again; a context that stays down fails later.
+            // A read that may be retried gives up by about half its window, so a timeout leaves time to re-read after the grant.
+            val reserve=if(first&&hadConversation&&!admitted) minOf(CONTEXT_REREAD_RESERVE_MS,timeout/2) else 0L
+            val fresh=try { checkedContext(withTimeout(timeout-reserve) { readContext() }) }
+            catch(error:Throwable) {
+                if(!(first&&hadConversation&&contextReadMaySettleLater(error))) throw error
+                currentCoroutineContext().ensureActive()
+                rereadContextAfterGrant()
+            }
             context=fresh;contextReady=true;contextLoaded.complete(Unit)
             if(first) stage("context_ok")
         } catch(error:Throwable) { contextReady=false;throw error }
@@ -837,12 +881,12 @@ internal class DirectVoice(private val client:BeaconClient,callId:String,selecte
         val stalls=client.stallPermit()
         // A call that is not connected within the admission budget ends, naming the stage that did not finish.
         scope.launch {
-            delay((20_000-elapsedMs()).coerceAtLeast(0))
+            delay((CALL_CONNECT_DEADLINE_MS-deadlineElapsed()).coerceAtLeast(0))
             if(!connected&&!stopped&&callOwned()) { run?.cancel();fail(java.net.SocketTimeoutException("Call did not connect"),stalls) }
         }
         running=true
         // tailnet-129: the app found Hermes silent (a frozen tailnet path): the call's link is lost at once, so the model hears it within the link's settle.
-        reachWatch=scope.launch { dev.hermes.android.data.HermesReach.origins.collect { if(client.auth.origin in it&&!stopped) link.connectionFailed(CallRequestTimeout()) } }
+        reachWatch=scope.launch { dev.hermes.android.data.HermesReach.origins.collect { if(client.auth.origin in it&&!stopped) link.unreachable(CallRequestTimeout()) } }
         // A conversation set up locked carries on trusted once the phone is unlocked: its session is replaced by one with the whole brief.
         trust.whenTrusted(::upgrade)
         if(admitted) startPolling()
@@ -851,7 +895,7 @@ internal class DirectVoice(private val client:BeaconClient,callId:String,selecte
             if(!callOwned()) return@launch
             diagnostic("voice_connecting")
             // The provider socket never waits for Hermes; admission (owner audio, greeting, tools) waits for the scope check.
-            var load=loadContext(admissionBudget(20000),reconnect=false)
+            var load=loadContext(admissionBudget(if(admitted) 20_000 else CALL_CONNECT_DEADLINE_MS),reconnect=false)
             while(isActive&&!stopped) {
                 providerRejection?.let { throw VoiceProviderRejected(providerRejectionMessage(provider,it)) }
                 if(stall.stallsInARow()>=3) throw VoiceStalled()
@@ -860,7 +904,7 @@ internal class DirectVoice(private val client:BeaconClient,callId:String,selecte
                     event(JSONObject().put("type","state").put("state","reconnecting"))
                     delay(minOf(GeminiWire.delay(reconnects.failures-1),admissionBudget(20000)))
                     // A read still in flight serves this attempt too; otherwise the scope is checked again.
-                    if(load.result.isCompleted) load=loadContext(admissionBudget(12000),reconnect=true)
+                    if(load.result.isCompleted) load=loadContext(admissionBudget(if(admitted) 12_000 else CALL_CONNECT_DEADLINE_MS),reconnect=true)
                 }
                 val generation=epoch.incrementAndGet();ready=false
                 while(microphone.tryReceive().isSuccess) {}
@@ -1044,7 +1088,7 @@ internal class DirectVoice(private val client:BeaconClient,callId:String,selecte
                     true
                 }
                 try {
-                    val setupBudget = admissionBudget(if (admitted) 12_000 else 20_000)
+                    val setupBudget = admissionBudget(if (admitted) 12_000 else CALL_CONNECT_DEADLINE_MS)
                     if(directAdmissionAttempt(setupBudget,{ it is ContextFailed||it is CallAdmissionFailed }) { awaitSetup(setupSeen,ended,load);true }!=true) { reconnects.failed();continue }
                     if(!contextAdmits(load,load.result.await())||!admit()) { reconnects.failed();continue }
                     checkConnected()
@@ -1108,6 +1152,9 @@ internal class DirectVoice(private val client:BeaconClient,callId:String,selecte
         catch(e:CancellationException) { throw e } catch(e:Exception) { fail(e,stalls) }
     } }
     private fun launchTool(call:JSONObject,generation:Long) {
+        // The reach mark is the phone's finding, already a fact when this call arrived: waiting for the reach watcher's emission let a call
+        // open while the link was still up and go into a silent Hermes (ne-fix-b, 10 Dec 2026).
+        if(!stopped&&client.auth.origin in dev.hermes.android.data.HermesReach.origins.value) link.unreachable(CallRequestTimeout())
         val id=call.optString("id")
         val job=scope.launch(start=CoroutineStart.LAZY) { tool(call,generation) }
         synchronized(toolJobs) { if(stopped) { job.cancel();return };toolJobs[job]=id }
@@ -1418,7 +1465,13 @@ internal class DirectVoice(private val client:BeaconClient,callId:String,selecte
                     require(!args.has("enabled")||args.opt("enabled") is Boolean)
                     val selection=args.optString("scope","latest");require(selection in setOf("latest","all"))
                     val body=JSONObject().put("scope",selection).apply { if(args.has("enabled")) put("enabled",args.getBoolean("enabled")) }
-                    if(args.opt("enabled")!=false&&!ownerAnsweredCallBack(id)) { link.failed(id,"owner_has_not_answered",JSONObject().put("call_back","off"));return }
+                    if(args.opt("enabled")!=false) {
+                        // The phone's own decision waits for the owner's words, so it is not a call going on: no "still running" of its own
+                        // while it does (H3: a starved phone noticed it first, and the model got two answers for one call back).
+                        link.queued(id,true)
+                        if(!ownerAnsweredCallBack(id)) { link.failed(id,"owner_has_not_answered",JSONObject().put("call_back","off"));return }
+                        link.queued(id,false)
+                    }
                     if(claimMutation(id)) finish(id,name,hermes(id,0,true) { calls.nativeRequest("/api/plugins/beacon/mobile/calls/$callId/callback","POST",body) })
                 }
                 name=="hermes_cancel" -> cancel(id,args.getString("job_id"))

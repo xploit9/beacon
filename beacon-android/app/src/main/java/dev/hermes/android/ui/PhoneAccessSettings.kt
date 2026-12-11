@@ -321,7 +321,7 @@ private fun capabilityIcon(capability: PhoneCapability) = when (capability) {
             selected = value != null, onClick = { open = true }, label = { Text(if (value != null) text(value) else label, maxLines = 1) },
             trailingIcon = { Icon(Icons.Rounded.ArrowDropDown, null, Modifier.size(FilterChipDefaults.IconSize)) }, modifier = Modifier.testTag(tag),
         )
-        DropdownMenu(open, { open = false }) {
+        GlassDropdownMenu(open, { open = false }) {
             DropdownMenuItem(text = { Text(uiText("All")) }, onClick = { open = false; onPick(null) }, modifier = Modifier.testTag("$tag:all"))
             options.forEach { option ->
                 DropdownMenuItem(text = { Text(text(option)) }, onClick = { open = false; onPick(option) }, modifier = Modifier.testTag("$tag:${optionTag(option)}"))

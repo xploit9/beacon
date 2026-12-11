@@ -19,6 +19,7 @@ import dev.hermes.android.core.json
 import dev.hermes.android.data.*
 import kotlinx.coroutines.*
 import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.collect
 import kotlinx.coroutines.flow.first
 import okhttp3.Cookie
 import okhttp3.Protocol
@@ -27,6 +28,7 @@ import okhttp3.Response
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.HttpUrl.Companion.toHttpUrl
 import okhttp3.ResponseBody.Companion.toResponseBody
+import org.json.JSONObject
 import org.junit.Assert.*
 import org.junit.Test
 import java.util.UUID
@@ -326,23 +328,39 @@ class NativeAuthLifetimeTest {
 
     @Test fun profileSwitchPersistsAfterAnInterveningSameAccountHistorySnapshot() = runBlocking {
         withTimeout(20_000) { withNativeModel { vm, auth, _ ->
+            val defaultScope = auth.scope()
+            val coderScope = defaultScope.copy(profile = "coder")
+            val defaultIndex = """{"sessions":[{"id":"default-saved-history","title":"Keep this saved default row"}]}"""
+            app.cache.write(defaultScope, "conversation-index", defaultIndex)
+            assertNull(app.cache.read(coderScope, "conversation-index"))
             val queue = HoldOneWrite()
             app.auth.ioDispatcher = queue
-            val switching = withContext(Dispatchers.Main.immediate) {
-                field(vm, "client", requireNotNull(vm.profileSwitchClientFactoryForTest).invoke(auth))
-                vm.switchProfile("coder")
+            try {
+                val switching = withContext(Dispatchers.Main.immediate) {
+                    field(vm, "client", requireNotNull(vm.profileSwitchClientFactoryForTest).invoke(auth))
+                    vm.switchProfile("coder")
+                }
+                queue.queued.await()
+                val history = withContext(Dispatchers.Main.immediate) {
+                    assertEquals(coderScope, vm.client?.scope)
+                    vm.refreshSessions(allProfiles = false)
+                }
+                history.join()
+                assertNotNull("History persisted for coder before the held profile switch", app.cache.read(coderScope, "conversation-index"))
+                assertEquals("History left the previous profile's index intact", defaultIndex, app.cache.read(defaultScope, "conversation-index"))
+                assertEquals("History did not save the provisional profile", auth.profile, app.auth.read(auth.origin).profile)
+                queue.releaseIfHeld()!!
+                switching.join()
+                assertEquals("The profile switch left the previous profile's index intact", defaultIndex, app.cache.read(defaultScope, "conversation-index"))
+                val stored = app.auth.read(auth.origin)
+                assertEquals("coder", stored.profile)
+                assertEquals(auth.bearer!!.copy(profile = "coder"), stored.bearer)
+                assertEquals("coder", vm.ui.value.profile)
+                assertEquals(stored, vm.client?.auth)
+                assertFalse(vm.ui.value.notice.contains("Sign-in changed"))
+            } finally {
+                withContext(NonCancellable) { app.cache.delete(coderScope, "conversation-index") }
             }
-            queue.queued.await()
-            withContext(Dispatchers.Main.immediate) { vm.refreshSessions(allProfiles = false) }.join()
-            assertNotNull("History persisted before the held profile switch", app.cache.read(auth.scope(), "conversation-index"))
-            queue.releaseIfHeld()!!
-            switching.join()
-            val stored = app.auth.read(auth.origin)
-            assertEquals("coder", stored.profile)
-            assertEquals(auth.bearer!!.copy(profile = "coder"), stored.bearer)
-            assertEquals("coder", vm.ui.value.profile)
-            assertEquals(stored, vm.client?.auth)
-            assertFalse(vm.ui.value.notice.contains("Sign-in changed"))
         } }
     }
 
@@ -1094,6 +1112,119 @@ class NativeAuthLifetimeTest {
                 assertSame("A replacement sign-in keeps the client the screen had", active, vm.client)
                 assertTrue(vm.ui.value.notice.contains("Sign-in changed"))
                 assertEquals("replacement-access", app.auth.read(auth.origin).bearer?.accessToken)
+            }
+        }
+    }
+
+    /**
+     * H2 (hardening backlog): a switch paints the destination before Hermes confirms it. When Hermes refuses the profile the screen
+     * returns to the chat the tap left, so the file being read there and its side question come back with it, and the file settles
+     * into the chat it was picked in rather than the profile that was asked for.
+     */
+    @Test fun aRefusedSwitchKeepsTheUploadChipAndTheSideQuestion() = switchKeepsTheUpload(atAdoption = false)
+
+    @Test fun aPaintBetweenTheLastCheckAndAdoptionKeepsTheFileInItsPickedChat() = switchKeepsTheUpload(atAdoption = true)
+
+    @Test fun aConfirmedPaintKeepsAFileAlreadyEnteringAdoptionInItsPickedDraft() =
+        switchKeepsTheUpload(atAdoption = true, confirmSwitch = true)
+
+    private fun switchKeepsTheUpload(atAdoption: Boolean, confirmSwitch: Boolean = false) = runBlocking {
+        withTimeout(40_000) {
+            withNativeModel { vm, auth, fixture ->
+                val chat = auth.scope().session("chat-a")
+                val side = SideQuestion(chat, "Synthetic side question", chat.session, "side-stream-1", "Synthetic answer", "Responding")
+                val active = requireNotNull(vm.profileSwitchClientFactoryForTest).invoke(auth)
+                field(vm, "client", active)
+                field(vm, "sourceScope", chat)
+                flow<ChatState>(vm, "_chat").value = ChatState(sessionId = chat.session, projectionReady = true)
+                flow<SideQuestion?>(vm, "_side").value = side
+                val held = CompletableDeferred<Unit>()
+                val release = CompletableDeferred<Unit>()
+                val file = java.io.File.createTempFile("switch-upload-", ".txt", java.io.File(app.cacheDir, "exports").apply { mkdirs() })
+                    .apply { writeText("Synthetic notes for the refused switch") }
+                val gate: suspend () -> Unit = { if (held.complete(Unit)) release.await() }
+                if (atAdoption) vm.attachmentAdoptionGateForTest = gate else vm.attachmentReadGateForTest = gate
+                try {
+                    val upload = withContext(Dispatchers.Main.immediate) {
+                        vm.upload(androidx.core.content.FileProvider.getUriForFile(app, app.packageName + ".files", file))
+                    }
+                    withTimeout(10_000) { held.await() }
+                    assertEquals("the picked file shows its chip while it is read", 1, vm.attachmentPreparation.value.size)
+                    // Hermes answers the profile list slowly, and no longer lists the profile the tap asks for.
+                    fixture.profileReadDelayMs = 1_500
+                    if (!confirmSwitch) fixture.notificationProfiles = listOf("default")
+                    val switching = withContext(Dispatchers.Main.immediate) { vm.switchProfile("coder") }
+                    withTimeout(10_000) { while (vm.ui.value.profile != "coder") delay(10) }
+                    val paintedAttachments = mutableListOf<JSONObject>()
+                    val observing = launch(Dispatchers.Unconfined, start = CoroutineStart.UNDISPATCHED) {
+                        vm.attachments.collect { files ->
+                            if (vm.ui.value.profile == "coder") paintedAttachments += files
+                        }
+                    }
+                    release.complete(Unit)
+                    switching.join()
+                    observing.cancelAndJoin()
+                    assertTrue("no outgoing attachment is ever published on the painted profile", paintedAttachments.isEmpty())
+                    withTimeout(10_000) { upload.join() }
+                    if (confirmSwitch) {
+                        assertEquals("the switch stays on the confirmed profile", "coder", vm.ui.value.profile)
+                        assertTrue("the new profile has no outgoing file", vm.attachments.value.isEmpty())
+                        assertNull("the new profile has no outgoing side question", vm.side.value)
+                    } else {
+                        assertEquals("a refused switch returns to the chat it left", chat, readField(vm, "sourceScope"))
+                        assertEquals("the kept file settles into the chat it was picked in", 1, vm.attachments.value.size)
+                        assertEquals("the file is stamped with the chat it was picked in", chat.key,
+                            vm.attachments.value.single().optString("scope_key"))
+                        assertEquals("the side question the tap cleared is back", side, vm.side.value)
+                        withContext(Dispatchers.Main.immediate) { vm.checkpointNow() }
+                    }
+                    assertTrue("its chip gives way to the file", vm.attachmentPreparation.value.isEmpty())
+                    val saved = app.cache.read(chat, "draft")?.let(Draft::decode)?.attachments.orEmpty()
+                    assertEquals("the picked chat still has its single file", 1, saved.size)
+                    assertEquals("the persisted file belongs to the picked chat", chat.key, saved.single().optString("scope_key"))
+                    assertEquals("the retained record resolves to the original bytes", file.readText(), ChatAttachmentStore.file(saved.single(), chat)?.readText())
+                    assertFalse("a refused switch is not a chat change: '${vm.ui.value.notice}'", vm.ui.value.notice.contains("The chat changed"))
+                } finally {
+                    release.complete(Unit)
+                    vm.attachmentAdoptionGateForTest = null
+                    vm.attachmentReadGateForTest = null
+                    file.delete()
+                }
+            }
+        }
+    }
+
+    /** The other side of H2: once Hermes confirms the switch, the file and the side question of the profile just left stop with it. */
+    @Test fun aConfirmedSwitchStopsTheUploadAndTheSideQuestionItLeftRunning() = runBlocking {
+        withTimeout(40_000) {
+            withNativeModel { vm, auth, _ ->
+                val chat = auth.scope().session("chat-a")
+                val active = requireNotNull(vm.profileSwitchClientFactoryForTest).invoke(auth)
+                field(vm, "client", active)
+                field(vm, "sourceScope", chat)
+                flow<ChatState>(vm, "_chat").value = ChatState(sessionId = chat.session, projectionReady = true)
+                flow<SideQuestion?>(vm, "_side").value = SideQuestion(chat, "Synthetic side question", chat.session, "side-stream-1", "", "Responding")
+                val held = CompletableDeferred<Unit>()
+                val file = java.io.File.createTempFile("switch-upload-", ".txt", java.io.File(app.cacheDir, "exports").apply { mkdirs() })
+                    .apply { writeText("Synthetic notes for the confirmed switch") }
+                vm.attachmentReadGateForTest = { held.complete(Unit); awaitCancellation() }
+                try {
+                    val upload = withContext(Dispatchers.Main.immediate) {
+                        vm.upload(androidx.core.content.FileProvider.getUriForFile(app, app.packageName + ".files", file))
+                    }
+                    withTimeout(10_000) { held.await() }
+                    // The paint alone must not stop them; the confirmation must. The switch's own finish is Hermes' side here.
+                    val switching = withContext(Dispatchers.Main.immediate) { vm.switchProfile("coder") }
+                    withTimeout(20_000) { vm.side.first { it == null } }
+                    withTimeout(10_000) { upload.join() }
+                    assertNull("the side question stayed with the profile it was asked in", vm.side.value)
+                    assertTrue("the file of the profile just left stops with it", (readField(vm, "uploadJobs") as Map<*, *>).isEmpty())
+                    assertTrue(vm.attachmentPreparation.value.isEmpty())
+                    switching.cancel()
+                } finally {
+                    vm.attachmentReadGateForTest = null
+                    file.delete()
+                }
             }
         }
     }

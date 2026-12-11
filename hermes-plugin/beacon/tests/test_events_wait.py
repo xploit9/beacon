@@ -369,6 +369,7 @@ def test_event_poll_recovers_skipped_callback_in_its_original_profile(harness,mo
 
 def test_event_long_poll_does_not_rescan_native_activity(harness, monkeypatch):
     api, client, _, _, _ = harness
+    api._maintained_until.clear()
     watch_calls, history_prunes, callback_prunes, after_calls, disconnect_calls = [], [], [], [], []
     monkeypatch.setattr(api, 'watch', lambda *args: watch_calls.append(args))
     monkeypatch.setattr(api.mobile, 'prune_history', lambda owner: history_prunes.append(owner))
@@ -457,9 +458,50 @@ def test_outbox_sequence_reset_replays_events_from_zero(harness):
     assert page['next_cursor'] == seq
 
 
-def test_event_wait_is_clamped_to_zero_through_twenty_five_seconds(harness, monkeypatch):
+def test_event_wait_is_clamped_to_zero_through_four_minutes(harness, monkeypatch):
     api, _, _, _, _ = harness
     assert api._bounded_event_wait(-1) == 0
     assert api._bounded_event_wait(0) == 0
-    assert api._bounded_event_wait(30) == 25
+    assert api._bounded_event_wait(30) == 30
+    assert api._bounded_event_wait(240) == 240
+    assert api._bounded_event_wait(241) == 240
     assert api._bounded_event_wait(float('nan')) == 0
+
+
+def test_multi_profile_poll_returns_each_profiles_notices_and_its_cursor(harness, monkeypatch):
+    api, client, cfg, _, _ = harness
+    cfg['profiles'] = ['default', 'work']
+    monkeypatch.setattr(api, 'watch', lambda *args: None)
+    now = time.time()
+    with api.mobile.connect() as conn:
+        for index, profile in enumerate(('default', 'work')):
+            conn.execute(
+                "INSERT INTO notices(id,owner,profile,kind,conversation,created,expires,reason) VALUES(?,?,?,?,?,?,?,?)",
+                (f'multi-{profile}', 'owner', profile, 'task_result', 'native-stored', now + index, now + 300, f'{profile} result'),
+            )
+        seqs = {row['profile']: row['seq'] for row in conn.execute("SELECT profile,seq FROM notices")}
+
+    response = client.get(EVENTS, params={'profiles': 'default,work', 'after': '0,0'})
+
+    assert response.status_code == 200, response.text
+    page = response.json()
+    assert page['multi_profile'] is True
+    assert [row['profile'] for row in page['events']] == ['default', 'work']
+    assert page['cursors'] == {'default': seqs['default'], 'work': seqs['work']}
+    # An old phone still asks per profile, and a profile the owner does not have is refused.
+    assert client.get(EVENTS, params={'profiles': 'default,other', 'after': '0,0'}).status_code == 403
+    assert 'cursors' not in client.get(EVENTS, params={'profile': 'default'}).json()
+
+
+def test_event_upkeep_runs_at_most_once_a_minute(harness, monkeypatch):
+    api, client, _, _, _ = harness
+    api._maintained_until.clear()
+    calls = []
+    monkeypatch.setattr(api, 'watch', lambda *args: calls.append(args))
+    monkeypatch.setattr(api.mobile, 'prune_history', lambda owner: 0)
+    monkeypatch.setattr(api.sys.modules['beacon_callbacks'], 'prune_expired', lambda *args: 0)
+
+    assert client.get(EVENTS, params={'wait': 0.02}).status_code == 200
+    assert client.get(EVENTS, params={'wait': 0.02}).status_code == 200
+
+    assert len(calls) == 1

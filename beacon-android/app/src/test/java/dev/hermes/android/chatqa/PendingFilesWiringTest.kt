@@ -43,7 +43,8 @@ class PendingFilesWiringTest {
     }
 
     @Test fun aRecordOfAnotherSendIsNotShownOnARow() {
-        val render = body("    private suspend fun renderSession(", "if (sourceScope != scope || expectedRevision != null && expectedRevision != chatHistoryRevision) return\n        ++chatHistoryRevision")
+        // The receipt is applied where the projection is prepared now; publishing happens later on Main.
+        val render = body("    private suspend fun prepareSessionRender(", "        return PreparedSessionRender(")
         assertTrue("a row's kept receipt is applied only when it does not name another submission", render.contains("attachmentRecordFitsRow(it, row)"))
     }
 }

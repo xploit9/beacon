@@ -46,7 +46,8 @@ class AskAgainTest {
         // The first request names the same fields, so the payload Hermes digests is the same (gateway/session_controls.py submission()).
         val vm = source("BeaconViewModel.kt")
         val first = body(vm, "            val o = c.post(\"/api/chat/start\", json(", "\n")
-        for (key in listOf("\"session_id\" to scope.session", "\"message\" to d.text", "\"client_request_id\" to send.submissionId", "\"queued_model_snapshot\" to (queued != null)"))
+        // cmdsend: a command's turn goes out as Hermes' message while the bubble keeps the command as typed; a plain send has no wire.
+        for (key in listOf("\"session_id\" to scope.session", "\"message\" to d.wire.ifEmpty { d.text }", "\"client_request_id\" to send.submissionId", "\"queued_model_snapshot\" to (queued != null)"))
             assertTrue(key, first.contains(key))
     }
 
@@ -54,7 +55,7 @@ class AskAgainTest {
         val route = body(source("data/NativeOperations.kt"), "\"/api/chat/start\", \"/api/chat/steer\" -> {", "\"/api/chat/cancel\" -> {")
         // Chat join: the files are read once, for CHAT-121's checks and for staging; a resubmit has none.
         assertTrue("no new staging when asked again", route.contains("val files = if (resubmit) emptyList() else withContext(Dispatchers.IO)") &&
-            route.contains("for ((attachment, kept, data) in files) {"))
+            route.contains("files.map { stage(it.first, it.second, it.third) }"))
         assertTrue("the saved staged attachments go", route.contains("canonicalAttachments.put(part)") && route.contains("refs.add(part.getString(\"ref_text\"))"))
         assertTrue("only a Hermes with session authority is asked again", route.contains("if (!lease.authority) throw NativeTurnNotSent(\"This Hermes is not asked again.\")"))
         assertTrue("a lost answer carries its staged attachments", route.contains("throw NativeSubmitUnknown(stagedPayload, error)"))

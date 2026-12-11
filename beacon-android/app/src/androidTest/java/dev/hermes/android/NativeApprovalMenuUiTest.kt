@@ -28,6 +28,9 @@ import androidx.compose.ui.test.assertCountEquals
 import androidx.compose.ui.test.onAllNodesWithTag
 import androidx.compose.ui.test.onAllNodesWithText
 import androidx.compose.ui.test.performTextReplacement
+import androidx.compose.ui.semantics.SemanticsActions
+import androidx.compose.ui.semantics.getOrNull
+import androidx.compose.ui.text.input.TextFieldValue
 import androidx.compose.ui.unit.dp
 import androidx.datastore.preferences.core.edit
 import androidx.datastore.preferences.core.stringPreferencesKey
@@ -43,6 +46,7 @@ import dev.hermes.android.data.AuthStore
 import dev.hermes.android.data.screenRequest
 import dev.hermes.android.ui.*
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.flow.collect
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
@@ -87,6 +91,7 @@ class NativeApprovalMenuUiTest {
                 vm = ViewModelProvider(store, viewModelFactory { initializer { BeaconViewModel(app, SavedStateHandle()) } })[BeaconViewModel::class.java]
             }
             diagnosticVm = vm; diagnosticFixture = fixture
+            recordSheets(vm)
             compose.runOnIdle {
                 field(vm, "originGeneration", 100)
                 field(vm, "client", fixture.client)
@@ -121,13 +126,24 @@ class NativeApprovalMenuUiTest {
 
     private var diagnosticVm: BeaconViewModel? = null
     private var diagnosticFixture: NativeExperienceFixture? = null
+    private val sheetTrail = java.util.concurrent.ConcurrentLinkedQueue<String>()
+    /** The sheet's own history: an open the screen never drew still leaves its name here, so a red says whether the tap arrived at all. */
+    private fun recordSheets(vm: BeaconViewModel) {
+        sheetTrail.clear()
+        vm.viewModelScope.launch(Dispatchers.Unconfined) { vm.catalog.collect { sheetTrail += if (it.isBlank()) "closed" else it } }
+    }
     private fun await(condition: () -> Boolean) = AwaitDiagnostics.await(compose, { waitState() }, condition)
-    /** What a timed-out wait reports about the case: the chat, the notice and the last calls Hermes (the fixture) received. */
+    /** What a timed-out wait reports about the case: the chat, the sheet, the notice and the last calls Hermes (the fixture) received. */
     private fun waitState(): String {
         val vm = diagnosticVm ?: return "no case running"
         val chat = vm.chat.value; val ui = vm.ui.value
         val calls = diagnosticFixture?.requests?.toList().orEmpty().takeLast(12).joinToString { "${it.string("method")} ${it.string("path")}".trim() }
-        return "chat=${chat.sessionId} streamId='${chat.streamId}' status='${chat.status}' ready=${chat.projectionReady}; notice='${ui.notice}' error='${ui.error}'; last calls: $calls"
+        // A sheet that never opened leaves the wait with nothing to look at, so the picker's own state is part of the report.
+        val picker = vm.data.value["picker:reasoning"]
+        val running = vm.refreshing.value.sorted()
+        val loaded = vm.data.value.keys.sorted()
+        return "chat=${chat.sessionId} streamId='${chat.streamId}' status='${chat.status}' ready=${chat.projectionReady}; notice='${ui.notice}' error='${ui.error}'; " +
+            "catalog='${vm.catalog.value}' sheets=${sheetTrail.toList().takeLast(6)} reasoningSaving=${vm.reasoningSaving.value} refreshing=$running reasoning=$picker data=$loaded; last calls: $calls"
     }
     private fun open(vm: BeaconViewModel) {
         compose.onNodeWithTag("composer-approvals").performClick()
@@ -542,6 +558,123 @@ class NativeApprovalMenuUiTest {
         assertEquals("low", fixture.reasoningEffort)
     }
 
+    @Test fun aNewChatAcceptsOneSendBeforeHermesAnswers() = withFixture(content = { ChatScreen(it) }) { vm, fixture ->
+        fixture.holdCreateAcknowledgement = true
+        compose.runOnIdle { vm.newChat() }
+        await { fixture.requests.any { it.string("method") == "session.create" } }
+        compose.onNodeWithText("Travel planning").assertDoesNotExist()
+        val words = "Send only to the new chat"
+        compose.onNodeWithTag("message-input").assertIsEnabled().performTextReplacement(words)
+        assertEquals(words, vm.composer.value.text)
+        compose.onNodeWithTag("message-send").assertIsEnabled().performClick()
+        compose.runOnIdle { vm.send() }
+        assertTrue(fixture.requests.none { it.string("method") == "prompt.submit" })
+        fixture.releaseCreateAcknowledgement()
+        await { fixture.requests.any { it.string("method") == "prompt.submit" } && vm.composer.value.text.isBlank() }
+        val submitted = fixture.requests.single { it.string("method") == "prompt.submit" }.getJSONObject("params")
+        assertTrue(vm.chat.value.sessionId.startsWith("new-"))
+        assertEquals(fixture.sessions.getValue(vm.chat.value.sessionId).string("session_id"), submitted.string("session_id"))
+        assertEquals(words, submitted.string("text"))
+    }
+
+    /** D4: the tap's empty chat and editable composer are on screen on the very next frame, with the create still held. */
+    @Test fun aNewChatComposerIsReadyOnTheFrameAfterTheTap() = withFixture(content = { ChatScreen(it) }) { vm, fixture ->
+        fixture.holdCreateAcknowledgement = true
+        compose.waitUntil(15_000) { vm.chat.value.sessionId == "chat-a" && vm.chat.value.projectionReady }
+        val priorAuto = compose.mainClock.autoAdvance
+        compose.mainClock.autoAdvance = false
+        try {
+            compose.runOnUiThread { vm.newChat() }
+            assertEquals("the tap publishes the empty chat before a frame", "", vm.chat.value.sessionId)
+            assertTrue("the tap publishes its composer before a frame", vm.canComposeInitialChat())
+            compose.mainClock.advanceTimeByFrame()
+            compose.onNodeWithText("Travel planning").assertDoesNotExist()
+            compose.onNodeWithTag("message-input").assertIsEnabled()
+            // The empty composer offers voice; words turn it into Send on the next frame.
+            compose.runOnUiThread { vm.composer(TextFieldValue("Typed on the tap frame")) }
+            compose.mainClock.advanceTimeByFrame()
+            compose.onNodeWithTag("message-send").assertIsEnabled()
+        } finally { compose.mainClock.autoAdvance = priorAuto }
+        assertTrue("the create was still open across the checked frame", vm.ui.value.newChatOpening)
+        assertEquals("the checked frame did not wait for the create", "", vm.chat.value.sessionId)
+    }
+
+    @Test fun aRefusedNewChatKeepsTheWordsOnItsEmptyScreen() = withFixture(content = { ChatScreen(it) }) { vm, fixture ->
+        fixture.canonicalAuthority = true
+        val request = "fix21b-refused-create"
+        fixture.retiredRequests += request
+        val words = "Keep these words"
+        compose.runOnIdle {
+            vm.newChat(json("request_id" to request))
+            vm.composer(TextFieldValue(words))
+            vm.send()
+        }
+        await { !vm.ui.value.newChatOpening && vm.ui.value.newChatError.isNotBlank() }
+        assertEquals("", vm.chat.value.sessionId)
+        assertEquals(words, vm.composer.value.text)
+        compose.onNodeWithText(vm.ui.value.newChatError).assertIsDisplayed()
+        assertTrue(fixture.requests.none { it.string("method") == "prompt.submit" })
+    }
+
+    @Test fun twoWindowsCreatingChatsSendOnlyIntoTheirOwnChats() = withFixture(content = {}) { first, fixture ->
+        val store = ViewModelStore()
+        val secondClient = fixture.client.detached()
+        lateinit var second: BeaconViewModel
+        try {
+            compose.runOnIdle {
+                second = ViewModelProvider(store, viewModelFactory { initializer { BeaconViewModel(app, SavedStateHandle()) } })[BeaconViewModel::class.java]
+                field(second, "client", secondClient)
+                field(second, "sourceScope", fixture.scope.session("chat-b"))
+                flow<AppState>(second, "_ui").value = first.ui.value
+                flow<ChatState>(second, "_chat").value = ChatState(sessionId = "chat-b", raw = fixture.snapshot("chat-b"))
+                fixture.holdCreateAcknowledgement = true
+                first.newChat()
+                first.composer(TextFieldValue("Words from the first window"))
+                first.send()
+                second.newChat()
+                second.composer(TextFieldValue("Words from the second window"))
+                second.send()
+            }
+            await { fixture.requests.count { it.string("method") == "session.create" } == 2 }
+            assertTrue(fixture.requests.none { it.string("method") == "prompt.submit" })
+            fixture.releaseCreateAcknowledgement()
+            await { fixture.requests.count { it.string("method") == "prompt.submit" } == 2 }
+            assertTrue(first.chat.value.sessionId != second.chat.value.sessionId)
+            val submitted = fixture.requests.filter { it.string("method") == "prompt.submit" }
+                .associate { it.getJSONObject("params").let { params -> params.string("text") to params.string("session_id") } }
+            assertEquals(fixture.sessions.getValue(first.chat.value.sessionId).string("session_id"), submitted["Words from the first window"])
+            assertEquals(fixture.sessions.getValue(second.chat.value.sessionId).string("session_id"), submitted["Words from the second window"])
+        } finally {
+            compose.runOnIdle { store.clear(); secondClient.closeNative() }
+        }
+    }
+
+    @Test fun switchingProfilesWhileNewChatIsHeldDoesNotSendItsWordsElsewhere() = withFixture(content = {}) { vm, fixture ->
+        val auth = runBlocking { app.auth.read(fixture.scope.origin) }
+        val signedIn = fixture.freshClientFor(auth, app.auth)
+        val words = "Only in my original profile"
+        try {
+            compose.runOnIdle {
+                field(vm, "client", signedIn)
+                vm.profileSwitchClientFactoryForTest = { fixture.freshClientFor(it, app.auth) }
+                fixture.holdCreateAcknowledgement = true
+                vm.newChat()
+                vm.composer(TextFieldValue(words))
+                vm.send()
+            }
+            await { fixture.requests.any { it.string("method") == "session.create" } }
+            compose.runOnIdle { vm.switchProfile("coder") }
+            await { vm.client?.scope?.profile == "coder" }
+            fixture.releaseCreateAcknowledgement()
+            await { vm.ui.value.profile == "coder" && vm.chat.value.sessionId.isNotBlank() && vm.chat.value.projectionReady }
+            assertEquals("coder", vm.authenticatedScope()?.profile)
+            assertTrue(fixture.requests.none { it.string("method") == "prompt.submit" })
+            assertTrue(vm.composer.value.text != words)
+        } finally {
+            signedIn.closeNative()
+        }
+    }
+
     @Test fun profileSettingsOfferManualAndAutoWithoutChangingChatYolo() = withFixture(
         content = { ProfileApprovalSettings(it) }, prepare = { _, fixture -> fixture.sessions.getValue("chat-a").getJSONObject("info").put("yolo", true) },
     ) { vm, fixture ->
@@ -695,21 +828,41 @@ class NativeApprovalMenuUiTest {
     ) { vm, fixture ->
         compose.onNodeWithTag("composer-model-effort").performClick()
         await { vm.catalog.value == "Model & provider" && vm.data.value["picker:models"]?.rows("groups")?.isNotEmpty() == true }
+        // Root, 10 Dec: a frame the screen was already drawing when the tap landed is not the tap's cost, so the screen settles first.
+        // The window then runs from the tap to the closed sheet plus the picked model on the chip, in wall-clock time.
+        compose.waitForIdle()
         val tap = android.os.SystemClock.elapsedRealtime()
         compose.onNodeWithTag("model:fixture:other-model").performClick()
         val closed = vm.catalog.value.isBlank()
+        // hard-d round 2 (H7): the window is three parts now — the tap's own work, the dialog leaving the tree, and the chip being drawn — so a red
+        // names the part that cost the budget instead of the whole window. The 2000 ms budget below is unchanged and still bounds the whole window.
+        val pickMs = android.os.SystemClock.elapsedRealtime() - tap
         val shown = vm.chat.value.raw.string("model")
-        val ms = android.os.SystemClock.elapsedRealtime() - tap
-        println("CONTROLS129_TIMING model closed=$closed closed_ms=$ms composer=$shown composer_updated=${shown == "other-model"}")
         assertTrue("the sheet closes at the tap, before Hermes answers", closed)
         compose.waitUntil(1_000) { compose.onAllNodesWithTag("catalog-sheet").fetchSemanticsNodes().isEmpty() }
+        val sheetGoneMs = android.os.SystemClock.elapsedRealtime() - tap
+        // The frame the owner feels: the chip already names the pick. A wait that times out reports through the budget below.
+        val chipOnScreen = runCatching { compose.waitUntil(1_000) { compose.onAllNodes(hasContentDescription("Other Model", substring = true)).fetchSemanticsNodes().isNotEmpty() } }.isSuccess
+        val ms = android.os.SystemClock.elapsedRealtime() - tap
+        println("CONTROLS129_TIMING model closed=$closed pick_ms=$pickMs sheet_gone_ms=$sheetGoneMs window_ms=$ms composer=$shown composer_updated=${shown == "other-model"} chip_on_screen=$chipOnScreen")
+        // The split also leaves through the instrumentation status stream, which the run's own evidence log keeps: a passing run's numbers are then
+        // readable without a device shell, so which part costs the window is named by the run and not by a reproducer's guess.
+        androidx.test.platform.app.InstrumentationRegistry.getInstrumentation().sendStatus(2, android.os.Bundle().apply {
+            putString("h7_split", "pick_ms=$pickMs sheet_gone_ms=$sheetGoneMs window_ms=$ms chip_on_screen=$chipOnScreen")
+        })
         assertEquals("the composer shows the tapped model at once", "other-model", shown)
-        assertTrue("the tap settled in the UI within 2 s, not on the network (${ms} ms)", ms < 2_000)
+        assertTrue("the tap settled in the UI within 2 s, not on the network (${ms} ms, chip_on_screen=$chipOnScreen)", chipOnScreen && ms < 2_000)
         assertTrue("Hermes has not answered the first pick yet", vm.modelSaving.value.isNotBlank())
 
         compose.runOnIdle { vm.openCatalog("Model & provider") }
         await { vm.catalog.value == "Model & provider" && vm.data.value["picker:models"] != null }
+        // What the framework's own synchronisation costs here: the first pick's window includes it, so a red says which part was slow.
+        val idleFrom = android.os.SystemClock.elapsedRealtime()
+        compose.waitForIdle()
+        val idleMs = android.os.SystemClock.elapsedRealtime() - idleFrom
+        val second = android.os.SystemClock.elapsedRealtime()
         compose.onNodeWithTag("model:fixture:synthetic-model").assertIsEnabled().performClick()
+        println("CONTROLS129_TIMING second_pick idle_before_ms=$idleMs closed_ms=${android.os.SystemClock.elapsedRealtime() - second}")
         assertEquals("the newest pick is shown at once", "synthetic-model", vm.chat.value.raw.string("model"))
         assertEquals("it waits for the first answer instead of racing it", 1, fixture.requests.count { it.string("method") == "config.set" })
         fixture.releaseCreateAcknowledgement()
@@ -717,6 +870,42 @@ class NativeApprovalMenuUiTest {
         assertEquals("the final server state is the last pick", "synthetic-model", fixture.sessions.getValue("chat-a").getJSONObject("info").string("model"))
         assertEquals("synthetic-model", vm.chat.value.raw.string("model"))
         assertEquals("both picks reached Hermes, in order", 2, fixture.requests.count { it.string("method") == "config.set" })
+    }
+
+    @Test fun aModelPickSurvivesAnOlderChatReadWhileHermesAnswers() = withFixture(content = { ChatScreen(it) }) { vm, fixture ->
+        val older = runBlocking { fixture.client.get("/api/session", mapOf("session_id" to "chat-a")) }
+        fixture.holdConfigAcknowledgement = true
+        compose.onNodeWithTag("composer-model-effort").performClick()
+        await { vm.data.value["picker:models"]?.rows("groups")?.isNotEmpty() == true }
+        compose.onNodeWithTag("model:fixture:other-model").performClick()
+        assertTrue(vm.catalog.value.isBlank())
+        await { fixture.requests.any { it.string("method") == "config.set" } }
+        runBlocking(Dispatchers.Main) { vm.renderSessionForTest(older, fixture.scope.session("chat-a")) }
+        compose.onNodeWithTag("composer-model-effort").assert(hasContentDescription("Other Model", substring = true))
+        assertTrue(vm.modelSaving.value.isNotBlank())
+        fixture.releaseCreateAcknowledgement()
+        await { vm.modelSaving.value.isBlank() }
+        compose.onNodeWithTag("composer-model-effort").assert(hasContentDescription("Other Model", substring = true))
+    }
+
+    /** D4: the model row's tap closes the picker and puts the new name on the chip on the very next frame. */
+    @Test fun aModelPickShowsItsChipOnTheFrameAfterTheTap() = withFixture(content = { ChatScreen(it) }) { vm, fixture ->
+        fixture.holdConfigAcknowledgement = true
+        compose.onNodeWithTag("composer-model-effort").performClick()
+        await { vm.data.value["picker:models"]?.rows("groups")?.isNotEmpty() == true }
+        val pick = compose.onNodeWithTag("model:fixture:other-model").fetchSemanticsNode()
+            .config.getOrNull(SemanticsActions.OnClick)?.action ?: error("The model row has no click action")
+        val priorAuto = compose.mainClock.autoAdvance
+        compose.mainClock.autoAdvance = false
+        try {
+            compose.runOnUiThread { pick() }
+            assertEquals("the tap publishes the new model before a frame", "other-model", vm.chat.value.raw.string("model"))
+            assertEquals("the tap closes the picker before a frame", "", vm.catalog.value)
+            compose.mainClock.advanceTimeByFrame()
+            compose.onNodeWithTag("composer-model-effort").assert(hasContentDescription("Other Model", substring = true))
+            compose.onAllNodesWithTag("catalog-sheet").assertCountEquals(0)
+        } finally { compose.mainClock.autoAdvance = priorAuto }
+        assertTrue("the model save was still queued across the checked frame", vm.modelSaving.value.isNotBlank())
     }
 
     @Test fun latestModelSupersedesAnEarlierConfirmation() = withFixture(content = {}) { vm, fixture ->
@@ -856,9 +1045,253 @@ class NativeApprovalMenuUiTest {
         assertTrue(vm.catalog.value.isBlank())
     }
 
+    private fun aChatOnMax(vm: BeaconViewModel, fixture: NativeExperienceFixture) {
+        fixture.reasoningOptionsByModel["synthetic-model"] = listOf("high", "xhigh", "max")
+        fixture.reasoningEffort = "max"
+        fixture.sessionReasoning["chat-a"] = "max"
+        fixture.sessions.getValue("chat-a").getJSONObject("info").put("reasoning_effort", "max")
+        flow<ChatState>(vm, "_chat").value = vm.chat.value.copy(sessionReasoningEffort = "max", raw = vm.chat.value.raw.copy().put("reasoning_effort", "max"))
+    }
+
+    /** fix21c: the level the picked model offers stays, and Hermes keeps it. */
+    @Test fun aModelSwitchToAModelThatOffersTheLevelKeepsIt() = withFixture(
+        content = { ChatScreen(it) }, prepare = { vm, fixture ->
+            fixture.reasoningOptionsByModel["other-model"] = listOf("high", "xhigh", "max")
+            aChatOnMax(vm, fixture)
+            vm.openCatalog("Model & provider")
+        },
+    ) { vm, fixture ->
+        await { vm.data.value["picker:models"]?.rows("groups")?.isNotEmpty() == true }
+        compose.onNodeWithTag("model:fixture:other-model").performClick()
+        await { vm.modelSaving.value.isBlank() && vm.conversationPending.value.isEmpty() && vm.chat.value.raw.string("model") == "other-model" }
+        compose.waitForIdle()
+        assertEquals("a level the new model offers is kept", "max", vm.chat.value.sessionReasoningEffort)
+        compose.onNodeWithTag("composer-model-effort").assert(hasText("Max")).assert(!hasText("High"))
+        assertEquals("Hermes keeps the level", "max", fixture.sessionReasoning["chat-a"])
+        assertTrue("a supported level is never rewritten", fixture.requests.none { it.string("method") == "config.set" && it.getJSONObject("params").string("key") == "reasoning" })
+    }
+
+    /** fix21c: a level the picked model does not offer falls to the nearest level Hermes itself sends, and both agree. */
+    @Test fun aModelSwitchFallsToALevelTheNewModelOffers() = withFixture(
+        content = { ChatScreen(it) }, prepare = { vm, fixture ->
+            fixture.reasoningOptionsByModel["other-model"] = listOf("low", "medium", "high")
+            aChatOnMax(vm, fixture)
+            vm.openCatalog("Model & provider")
+        },
+    ) { vm, fixture ->
+        await { vm.data.value["picker:models"]?.rows("groups")?.isNotEmpty() == true }
+        compose.onNodeWithTag("model:fixture:other-model").performClick()
+        await { vm.modelSaving.value.isBlank() && vm.conversationPending.value.isEmpty() && vm.chat.value.raw.string("model") == "other-model" }
+        compose.waitForIdle()
+        compose.onNodeWithTag("composer-model-effort").assert(hasText("High")).assert(!hasText("Max"))
+        assertEquals("the chip shows the level Hermes got", "high", vm.chat.value.sessionReasoningEffort)
+        assertEquals("high", fixture.sessionReasoning["chat-a"])
+        // The next send is accepted with the level the chip shows.
+        compose.runOnIdle { vm.composer(TextFieldValue("After the model switch")) }
+        compose.runOnIdle { vm.send() }
+        await { fixture.requests.any { it.string("method") == "prompt.submit" } }
+        assertEquals("", vm.ui.value.error)
+    }
+
+    /** fix21c: a model with no reasoning control shows no level, whatever the old model's level was. */
+    @Test fun aModelSwitchToAModelWithoutReasoningControlHidesTheLevel() = withFixture(
+        content = { ChatScreen(it) }, prepare = { vm, fixture ->
+            fixture.reasoningOptionsByModel["other-model"] = emptyList()
+            aChatOnMax(vm, fixture)
+            vm.openCatalog("Model & provider")
+        },
+    ) { vm, fixture ->
+        await { vm.data.value["picker:models"]?.rows("groups")?.isNotEmpty() == true }
+        fun reasoningWrites() = fixture.requests.count { it.string("method") == "config.set" && it.getJSONObject("params").string("key") == "reasoning" }
+        val before = reasoningWrites()
+        compose.onNodeWithTag("model:fixture:other-model").performClick()
+        await { vm.modelSaving.value.isBlank() && vm.conversationPending.value.isEmpty() && vm.chat.value.raw.string("model") == "other-model" }
+        compose.waitForIdle()
+        compose.onNodeWithTag("composer-model-effort").assert(!hasText("Max")).assert(hasText("Other Model"))
+        assertEquals("no level is written for a model that has none", before, reasoningWrites())
+    }
+
+    /** fix21c control: re-picking the model the chat already runs keeps its level. */
+    @Test fun pickingTheModelTheChatAlreadyRunsKeepsItsLevel() = withFixture(
+        content = { ChatScreen(it) }, prepare = { vm, fixture ->
+            fixture.reasoningOptionsByModel["synthetic-model"] = listOf("high", "xhigh", "max")
+            aChatOnMax(vm, fixture)
+            vm.openCatalog("Model & provider")
+        },
+    ) { vm, fixture ->
+        await { vm.data.value["picker:models"]?.rows("groups")?.isNotEmpty() == true }
+        compose.onNodeWithTag("model:fixture:synthetic-model").performClick()
+        await { vm.modelSaving.value.isBlank() && vm.conversationPending.value.isEmpty() }
+        compose.waitForIdle()
+        assertEquals("max", vm.chat.value.sessionReasoningEffort)
+        compose.onNodeWithTag("composer-model-effort").assert(hasText("Max"))
+        assertTrue(fixture.requests.none { it.string("method") == "config.set" && it.getJSONObject("params").string("key") == "reasoning" })
+    }
+
+    /** fix21c control: a level chosen before the model switch is still the chat's on the next cold start. */
+    @Test fun aLevelChosenBeforeAModelSwitchShowsAfterAColdStart() {
+        var restarted by mutableStateOf<BeaconViewModel?>(null)
+        val store = ViewModelStore()
+        withFixture(content = { ChatScreen(restarted ?: it) }, prepare = { vm, fixture ->
+            fixture.reasoningOptionsByModel["other-model"] = listOf("low", "medium", "high")
+            fixture.reasoningEffort = "high"
+            fixture.sessionReasoning["chat-a"] = "high"
+            fixture.sessions.getValue("chat-a").getJSONObject("info").put("reasoning_effort", "high")
+            flow<ChatState>(vm, "_chat").value = vm.chat.value.copy(sessionReasoningEffort = "high", raw = vm.chat.value.raw.copy().put("reasoning_effort", "high"))
+            vm.openCatalog("Model & provider")
+        }) { vm, fixture ->
+            try {
+                await { vm.data.value["picker:models"]?.rows("groups")?.isNotEmpty() == true }
+                compose.onNodeWithTag("model:fixture:other-model").performClick()
+                await { vm.modelSaving.value.isBlank() && vm.conversationPending.value.isEmpty() }
+                assertEquals("high", fixture.sessionReasoning["chat-a"])
+                val fresh = compose.runOnIdle {
+                    ViewModelProvider(store, viewModelFactory { initializer { BeaconViewModel(app, SavedStateHandle()) } })[BeaconViewModel::class.java]
+                }
+                runBlocking { fresh.screens.open(fixture.scope) }
+                compose.runOnIdle {
+                    field(fresh, "cachedOwnerScope", fixture.scope)
+                    field(fresh, "client", fixture.client)
+                    field(fresh, "sourceScope", fixture.scope.session("chat-a"))
+                    flow<AppState>(fresh, "_ui").value = vm.ui.value.copy(connected = true, restoringSession = false)
+                    restarted = fresh
+                    fresh.selectSession("chat-a")
+                }
+                runBlocking { fresh.awaitSelection() }
+                compose.waitUntil(15_000) { fresh.chat.value.sessionReasoningEffort == "high" }
+                compose.onNodeWithTag("composer-model-effort").assert(hasText("High"))
+            } finally {
+                compose.runOnUiThread { store.clear() }
+            }
+        }
+    }
+
+    /** fix21c: a failed capability read restores the accepted model and level instead of leaving the old level on the new model. */
+    @Test fun aModelSwitchWhoseReasoningReadFailsRestoresTheAcceptedModelAndStillSends() = withFixture(
+        content = { ChatScreen(it) }, prepare = { vm, fixture ->
+            fixture.reasoningOptionsByModel["other-model"] = listOf("low", "medium", "high")
+            aChatOnMax(vm, fixture)
+            vm.openCatalog("Model & provider")
+        },
+    ) { vm, fixture ->
+        await { vm.data.value["picker:models"]?.rows("groups")?.isNotEmpty() == true }
+        val acceptedModel = vm.chat.value.raw.string("model")
+        forgetSavedReasoningFor(vm, fixture, "other-model", "fixture")
+        fixture.failReasoningOptions = true
+        val rollbacksBefore = modelWritesTo(fixture, acceptedModel)
+        compose.onNodeWithTag("model:fixture:other-model").performClick()
+        await {
+            vm.modelSaving.value.isBlank() && vm.conversationPending.value.isEmpty() &&
+                vm.chat.value.raw.string("model") == acceptedModel &&
+                fixture.sessions.getValue("chat-a").getJSONObject("info").string("model") == acceptedModel
+        }
+        compose.waitForIdle()
+        assertEquals("the rollback reached Hermes", rollbacksBefore + 1, modelWritesTo(fixture, acceptedModel))
+        assertEquals("max", vm.chat.value.sessionReasoningEffort)
+        compose.onNodeWithTag("composer-model-effort").assert(hasText("Max")).assert(!hasText("Other Model"))
+        compose.runOnIdle { vm.composer(TextFieldValue("After a failed reasoning read")) }
+        compose.runOnIdle { vm.send() }
+        await { fixture.requests.any { it.string("method") == "prompt.submit" } }
+        assertEquals("", vm.ui.value.error)
+    }
+
+    /** fix21c: when the live capability read fails, the cached answer still supplies the new model's nearest level. */
+    @Test fun aModelSwitchUsesACachedCapabilityWhenTheReasoningReadFails() = withFixture(
+        content = { ChatScreen(it) }, prepare = { vm, fixture ->
+            fixture.reasoningOptionsByModel["other-model"] = listOf("low", "medium", "high")
+            aChatOnMax(vm, fixture)
+            vm.openCatalog("Model & provider")
+        },
+    ) { vm, fixture ->
+        await { vm.data.value["picker:models"]?.rows("groups")?.isNotEmpty() == true }
+        val targetRequest = screenRequest("/api/reasoning", mapOf("session_id" to vm.chat.value.sessionId, "model" to "other-model", "provider" to "fixture"))
+        runBlocking {
+            vm.screens.open(fixture.scope)
+            vm.screens.set(fixture.scope, "picker:reasoning",
+                json("value" to "max", "options" to JSONArray(listOf("low", "medium", "high")), "known" to true), targetRequest)
+        }
+        fixture.failReasoningOptions = true
+        compose.onNodeWithTag("model:fixture:other-model").performClick()
+        await { vm.modelSaving.value.isBlank() && vm.conversationPending.value.isEmpty() && vm.chat.value.raw.string("model") == "other-model" }
+        compose.waitForIdle()
+        assertEquals("high", vm.chat.value.sessionReasoningEffort)
+        assertEquals("high", fixture.sessionReasoning["chat-a"])
+        compose.onNodeWithTag("composer-model-effort").assert(hasText("High")).assert(!hasText("Max"))
+    }
+
+    /** fix21c: a failed level write restores the accepted model and level instead of leaving the old level on the new model. */
+    @Test fun aModelSwitchWhoseReasoningWriteFailsRestoresTheAcceptedModelAndStillSends() = withFixture(
+        content = { ChatScreen(it) }, prepare = { vm, fixture ->
+            fixture.reasoningOptionsByModel["other-model"] = listOf("low", "medium", "high")
+            aChatOnMax(vm, fixture)
+            vm.openCatalog("Model & provider")
+        },
+    ) { vm, fixture ->
+        await { vm.data.value["picker:models"]?.rows("groups")?.isNotEmpty() == true }
+        val acceptedModel = vm.chat.value.raw.string("model")
+        forgetSavedReasoningFor(vm, fixture, "other-model", "fixture")
+        fixture.failNextReasoningUpdate = 503 to "Synthetic reasoning write refused"
+        val rollbacksBefore = modelWritesTo(fixture, acceptedModel)
+        compose.onNodeWithTag("model:fixture:other-model").performClick()
+        await {
+            vm.modelSaving.value.isBlank() && vm.conversationPending.value.isEmpty() &&
+                vm.chat.value.raw.string("model") == acceptedModel &&
+                fixture.sessions.getValue("chat-a").getJSONObject("info").string("model") == acceptedModel
+        }
+        compose.waitForIdle()
+        assertEquals("the rollback reached Hermes", rollbacksBefore + 1, modelWritesTo(fixture, acceptedModel))
+        assertEquals("max", vm.chat.value.sessionReasoningEffort)
+        assertEquals("max", fixture.sessionReasoning["chat-a"])
+        compose.onNodeWithTag("composer-model-effort").assert(hasText("Max")).assert(!hasText("Other Model"))
+        assertTrue(fixture.requests.any { it.string("method") == "config.set" && it.getJSONObject("params").string("key") == "reasoning" })
+        compose.runOnIdle { vm.composer(TextFieldValue("After a failed reasoning write")) }
+        compose.runOnIdle { vm.send() }
+        await { fixture.requests.any { it.string("method") == "prompt.submit" } }
+        assertEquals("", vm.ui.value.error)
+    }
+
+    /** fix21c: a refused rollback leaves Hermes' accepted model in place and claims no level for it. */
+    @Test fun aModelSwitchWhoseRollbackFailsKeepsTheAcceptedModelAndHidesTheLevel() = withFixture(
+        content = { ChatScreen(it) }, prepare = { vm, fixture ->
+            fixture.reasoningOptionsByModel["other-model"] = listOf("low", "medium", "high")
+            aChatOnMax(vm, fixture)
+            vm.openCatalog("Model & provider")
+        },
+    ) { vm, fixture ->
+        await { vm.data.value["picker:models"]?.rows("groups")?.isNotEmpty() == true }
+        val acceptedModel = vm.chat.value.raw.string("model")
+        forgetSavedReasoningFor(vm, fixture, "other-model", "fixture")
+        fixture.failReasoningOptions = true
+        fixture.failModelUpdateFor = acceptedModel
+        compose.onNodeWithTag("model:fixture:other-model").performClick()
+        await {
+            vm.modelSaving.value.isBlank() && vm.conversationPending.value.isEmpty() &&
+                vm.chat.value.raw.string("model") == "other-model" &&
+                fixture.sessions.getValue("chat-a").getJSONObject("info").string("model") == "other-model"
+        }
+        compose.waitForIdle()
+        assertNull("the rollback was attempted and refused", fixture.failModelUpdateFor)
+        compose.onNodeWithTag("composer-model-effort").assert(hasText("Other Model")).assert(!hasText("Max"))
+        compose.runOnIdle { vm.composer(TextFieldValue("After a refused rollback")) }
+        compose.runOnIdle { vm.send() }
+        await { fixture.requests.any { it.string("method") == "prompt.submit" } }
+        assertEquals("", vm.ui.value.error)
+        assertEquals("the accepted model stays on Hermes", "other-model", fixture.sessions.getValue("chat-a").getJSONObject("info").string("model"))
+    }
+
+    private fun modelWritesTo(fixture: NativeExperienceFixture, model: String) = fixture.requests.count {
+        it.string("method") == "config.set" && it.getJSONObject("params").string("key") == "model" &&
+            it.getJSONObject("params").string("value").substringBefore(" --provider ") == model
+    }
     private fun capabilityReads(fixture: NativeExperienceFixture) = fixture.requests.count { it.string("path") == "/api/plugins/beacon/admin/model-capabilities" }
     private fun forgetSavedReasoning(vm: BeaconViewModel, fixture: NativeExperienceFixture) =
         runBlocking { vm.screens.open(fixture.scope); vm.screens.remove(fixture.scope, "picker:reasoning", effortRequest(vm)) }
+    private fun forgetSavedReasoningFor(vm: BeaconViewModel, fixture: NativeExperienceFixture, model: String, provider: String) =
+        runBlocking {
+            vm.screens.open(fixture.scope)
+            vm.screens.remove(fixture.scope, "picker:reasoning",
+                screenRequest("/api/reasoning", mapOf("session_id" to vm.chat.value.sessionId, "model" to model, "provider" to provider)))
+        }
 
     /** fix-ux P0-1: a reasoning read that fails says so in the sheet with Retry (no skeleton, no banner behind it), and a later level read keeps that. */
     @Test fun aFailedReasoningReadShowsRetryInTheReasoningSheet() = withFixture(content = { NativeCatalog(it) }) { vm, fixture ->
@@ -1226,6 +1659,18 @@ class NativeApprovalMenuUiTest {
                 val resumed = fixture.requests.filter { it.string("method") in setOf("session.resume", "prompt.submit", "config.set") }
                 assertFalse("the effort refresh resumed or wrote: ${resumed.joinToString { it.toString() }}", resumed.isNotEmpty())
             } finally { compose.runOnUiThread { store.clear() } }
+        }
+    }
+
+    /**
+     * H4: the list read leaves with the tap. It used to wait a frame behind a check that the sheet was still the one the tap opened,
+     * so a sheet closed before its first frame loaded nothing at all. The saved list is fresh here, so the read answers from it
+     * rather than from Hermes: what the tap must do is fill the picker's record, whichever way that read answers.
+     */
+    @Test fun aModelTapFillsTheListEvenWhenTheSheetIsClosedBeforeItsFirstFrame() {
+        withFixture(content = { ChatScreen(it) }) { vm, _ ->
+            compose.runOnIdle { vm.openCatalog("Model & provider"); vm.closeCatalog() }
+            await { vm.data.value["picker:models"] != null }
         }
     }
 

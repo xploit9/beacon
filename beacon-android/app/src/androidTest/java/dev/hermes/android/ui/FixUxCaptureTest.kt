@@ -60,8 +60,8 @@ class FixUxCaptureTest {
     private fun channels(c: Color) = listOf(c.red, c.green, c.blue).map { (it * 255).roundToInt() }
     private fun distance(a: Color, b: Color) = channels(a).zip(channels(b)).maxOf { (x, y) -> abs(x - y) }
 
-    /** P1-2: a light card is one even tone from its rounded edge to its centre (no lighter box inside it). */
-    @Test fun aLightCardIsOneEvenTone() {
+    /** The light card has the original bright rim around its translucent pane. */
+    @Test fun aLightCardHasAnOutlinedGlassPane() {
         compose.setContent { page(light) {
             Column(Modifier.padding(24.dp), verticalArrangement = Arrangement.spacedBy(16.dp)) {
                 Glass(Modifier.size(320.dp, 180.dp).testTag("fixux-glass")) { Box(Modifier.fillMaxSize()) }
@@ -72,15 +72,14 @@ class FixUxCaptureTest {
         compose.waitForIdle()
         fixUxShot("p1-2-light-cards")
         val pixels = compose.onNodeWithTag("fixux-glass").captureToImage().toPixelMap()
-        val centre = pixels[pixels.width / 2, pixels.height / 2]
-        val px = compose.activity.resources.displayMetrics.density
-        val band = (3 until (40 * px).toInt()).flatMap { d -> listOf(pixels[d, pixels.height / 2], pixels[pixels.width / 2, d], pixels[pixels.width - 1 - d, pixels.height / 2]) }
-        val worst = band.maxOf { distance(it, centre) }
-        println("FIXUX_GLASS centre=${channels(centre)} worst=$worst")
-        assertTrue("the card's edge band differs from its centre by $worst levels", worst <= 1)
+        val y = pixels.height / 2
+        val rim = pixels[0, y]
+        val pane = pixels[(8 * compose.activity.resources.displayMetrics.density).roundToInt(), y]
+        val separation = distance(rim, pane)
+        println("FIXUX_GLASS rim=${channels(rim)} pane=${channels(pane)} separation=$separation")
+        assertTrue("the rim differs from the pane by $separation levels", separation >= 4)
     }
 
-    /** P1-6: the Kanban Undo snackbar is the app's own (Lantern) snackbar, not Material's lavender. */
     @Test fun theKanbanUndoSnackbarUsesTheAppsOwnColoursInDark() = kanbanUndo(dark)
     @Test fun theKanbanUndoSnackbarUsesTheAppsOwnColoursInLight() = kanbanUndo(light)
 
@@ -129,12 +128,9 @@ class FixUxCaptureTest {
     @Test fun anOwnFormattedBubble() = withClientlessVm(compose) { vm ->
         var look by mutableStateOf(dark)
         compose.setContent { page(look) {
-            val outer = MaterialTheme.colorScheme
             Box(Modifier.padding(16.dp)) {
-                Surface(Modifier.widthIn(max = 320.dp), shape = RoundedCornerShape(20.dp), color = outer.primary) {
-                    MaterialTheme(colorScheme = ownBubbleScheme(outer)) {
-                        CompositionLocalProvider(LocalFileTags provides FileTags.Typed) { Box(Modifier.padding(12.dp)) { Markdown(typed, vm) } }
-                    }
+                Surface(Modifier.widthIn(max = 320.dp), shape = RoundedCornerShape(20.dp), color = MaterialTheme.colorScheme.primaryContainer) {
+                    CompositionLocalProvider(LocalFileTags provides FileTags.Typed) { Box(Modifier.padding(12.dp)) { Markdown(typed, vm) } }
                 }
             }
         } }

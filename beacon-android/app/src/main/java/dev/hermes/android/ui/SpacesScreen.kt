@@ -181,7 +181,7 @@ internal val EditBlockedStrings = listOf("This file isn't plain text. Download i
                 IconButton(onClick = refresh) { Icon(Icons.Rounded.Refresh, uiText("Refresh files")) }
                 Box {
                     IconButton(onClick = { menu = true }, modifier = Modifier.testTag("files-menu")) { Icon(Icons.Rounded.MoreVert, uiText("File actions")) }
-                    DropdownMenu(menu, { menu = false }) {
+                    GlassDropdownMenu(menu, { menu = false }) {
                         DropdownMenuItem({ Text(uiText("New file")) }, { menu = false; createFile() }, Modifier.testTag("files-new-file"), leadingIcon = { Icon(Icons.AutoMirrored.Rounded.NoteAdd, null) }, enabled = actual.isNotBlank())
                         DropdownMenuItem({ Text(uiText("Show hidden files")) }, { menu = false; showHidden = !showHidden },
                             Modifier.testTag("files-show-hidden").semantics { role = Role.Checkbox; toggleableState = ToggleableState(showHidden) },
@@ -217,7 +217,7 @@ internal val EditBlockedStrings = listOf("This file isn't plain text. Download i
                                                 leadingContent = { SettingsIconTile(if (folder) Icons.Rounded.Folder else Icons.Rounded.Description) },
                                                 trailingContent = if (folder) ({ Icon(Icons.AutoMirrored.Rounded.KeyboardArrowRight, null, Modifier.size(20.dp), tint = MaterialTheme.colorScheme.onSurfaceVariant) }) else ({ Box {
                                                     IconButton(onClick = { actions = true }) { Icon(Icons.Rounded.MoreVert, uiText("File actions")) }
-                                                    DropdownMenu(actions, { actions = false }) {
+                                                    GlassDropdownMenu(actions, { actions = false }) {
                                                         DropdownMenuItem({ Text(uiText("Download")) }, onClick = { actions = false; vm.client?.let { downloadRequest = (it to scope) to path; download.launch(file.getString("name")) } })
                                                     }
                                                 } }),
@@ -282,7 +282,7 @@ internal val EditBlockedStrings = listOf("This file isn't plain text. Download i
             Box {
                 // Once Home folds into the menu this chip is the trail's root, so it reads as the home icon; a fold of middle levels only keeps the ellipsis.
                 FilterChip(selected = false, onClick = { fullPath = true }, label = { if (view.homeInMenu) Icon(Icons.Rounded.Home, null, Modifier.size(18.dp)) else Text("…") }, modifier = Modifier.semantics { contentDescription = fullPathLabel }.tagged("files-crumb-more"))
-                DropdownMenu(fullPath, { fullPath = false }) {
+                GlassDropdownMenu(fullPath, { fullPath = false }) {
                     if (view.homeInMenu) DropdownMenuItem({ Text(uiText("Home")) }, { fullPath = false; onOpen("") }, Modifier.testTag("files-crumb-home-menu"), leadingIcon = { Icon(Icons.Rounded.Home, null) })
                     view.menu.forEach { crumb ->
                         DropdownMenuItem({ Text(crumb.label, style = LocalTextStyle.current.contentDirection(), maxLines = 1, overflow = TextOverflow.Ellipsis) }, { fullPath = false; onOpen(crumb.path) })

@@ -6,9 +6,8 @@ import org.junit.Assert.*
 import org.junit.Test
 
 /**
- * The poll schedule that decides how late a Keep connected alert can arrive, in deep idle too (the service holds a partial wake lock and polls in a loop; there is no alarm).
- * The device case that waits for the alert during forced deep idle used to allow 15 s; it now allows 45 s, so these values (and the same-cycle delivery) are pinned here instead:
- * a long poll hold (25 s), a held-alert retry (30 s) or a backoff of 16 s or more would have failed the 15 s wait and would pass a 45 s one.
+ * The poll schedule that decides how late a Keep connected alert can arrive. One long poll is held for four minutes, and the CPU is
+ * held only from an answer until the next request starts, so these values (and the same-cycle delivery) are pinned here.
  */
 class KeepConnectedScheduleTest {
     private fun cursors(): KeepConnectedCursors {
@@ -17,14 +16,14 @@ class KeepConnectedScheduleTest {
     }
 
     @Test fun `the intervals between polls are pinned`() {
-        assertEquals(25, KEEP_CONNECTED_LONG_POLL_SECONDS)
-        assertEquals(35_000L, KEEP_CONNECTED_POLL_TIMEOUT_MILLIS)
+        assertEquals(240, KEEP_CONNECTED_LONG_POLL_SECONDS)
+        assertEquals(260_000L, KEEP_CONNECTED_POLL_TIMEOUT_MILLIS)
         assertTrue(KEEP_CONNECTED_POLL_TIMEOUT_MILLIS > KEEP_CONNECTED_LONG_POLL_SECONDS * 1_000L)
+        assertTrue("the read timeout outlives the hold and stays under the call timeout",
+            KEEP_CONNECTED_READ_TIMEOUT_MILLIS > KEEP_CONNECTED_LONG_POLL_SECONDS * 1_000L && KEEP_CONNECTED_READ_TIMEOUT_MILLIS < KEEP_CONNECTED_POLL_TIMEOUT_MILLIS)
         assertEquals(500L, KEEP_CONNECTED_MIN_CYCLE_MILLIS)
         assertEquals(30_000L, KEEP_CONNECTED_HELD_RETRY_MILLIS)
-        assertEquals(120_000L, KEEP_CONNECTED_CPU_LEASE_MILLIS)
-        assertEquals(30_000L, KEEP_CONNECTED_CPU_RENEW_MILLIS)
-        assertTrue("the wake lock is renewed before its lease ends", KEEP_CONNECTED_CPU_RENEW_MILLIS < KEEP_CONNECTED_CPU_LEASE_MILLIS)
+        assertEquals(60_000L, KEEP_CONNECTED_DELIVERY_LEASE_MILLIS)
         // After failures the wait doubles from one second: 1, 2, 4, 8 s, so four failures in a row still total 15 s, and the fifth step is 16 s.
         assertEquals(listOf(1_000L, 2_000L, 4_000L, 8_000L, 16_000L), (1..5).map { keepConnectedBackoffMs(it) })
     }

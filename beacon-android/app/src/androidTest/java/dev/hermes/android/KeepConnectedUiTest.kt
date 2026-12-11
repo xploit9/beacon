@@ -48,6 +48,7 @@ import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.runBlocking
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotEquals
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
@@ -298,7 +299,7 @@ class KeepConnectedUiTest {
 
         fun gate(target: AtomicReference<LifecycleGate?>): LifecycleGate = LifecycleGate().also { gates += it; target.set(it) }
         fun removed(authority: DeviceRemovalAuthority) {
-            app.push.javaClass.getDeclaredMethod("deviceRemoved", DeviceRemovalAuthority::class.java).apply { isAccessible = true }.invoke(app.push, authority)
+            app.push.deviceRemoved(authority)
         }
         fun client(auth: AuthContext, store: AuthStore): BeaconClient = native.freshClientFor(auth, store).also { clients += it }
         fun fresh(mode: String = "fresh"): AuthContext = oldAuth.copy(
@@ -527,10 +528,11 @@ class KeepConnectedUiTest {
                 val fresh = f.fresh()
                 lateinit var connecting: Job
                 InstrumentationRegistry.getInstrumentation().runOnMainSync {
-                    connecting = BeaconViewModel::class.java.getDeclaredMethod("connect", String::class.java, AuthContext::class.java).apply { isAccessible = true }.invoke(vm, fresh.origin, fresh) as Job
+                    connecting = BeaconViewModel::class.java.getDeclaredMethod("connect", String::class.java, AuthContext::class.java, java.lang.Boolean.TYPE, dev.hermes.android.data.StallPermit::class.java).apply { isAccessible = true }.invoke(vm, fresh.origin, fresh, false, null) as Job
                 }
                 phase("SETUP_LOGOUT_CONNECT") { connecting.join() }
                 assertTrue("fresh fixture sign-in actually completed", vm.ui.value.authenticated)
+                assertEquals("fresh fixture sign-in installed its client", "synthetic-new", vm.client?.auth?.bearer?.accessToken)
                 f.await("SETUP_LOGOUT_NEW_SERVICE") { f.pollAlive() }
                 val receipt = f.receipt(fresh)
                 DeliveryLog.recordArrival(f.app, "test", "new-after-logout", 333)
@@ -626,9 +628,11 @@ class KeepConnectedUiTest {
         try {
             KeepConnectedService.setEnabled(app, null, false)
             compose.waitForIdle()
+            // An earlier test's poll answer is held in memory and outranks the stored time.
+            KeepConnectedService.forgetHeard()
             val now = android.os.SystemClock.elapsedRealtime()
             check(prefs.edit().putBoolean(KeepConnectedService.KEY_ENABLED, true).putString(KeepConnectedService.KEY_STATUS, KeepConnectedService.STATUS_CONNECTED)
-                .putLong("last_response_elapsed", now - 120_000).commit())
+                .putLong("last_response_elapsed", now - dev.hermes.android.push.KEEP_CONNECTED_RESPONSE_FRESH_MILLIS - 30_000).commit())
             assertEquals(KeepConnectedService.STATUS_RECONNECTING, KeepConnectedService.status(app))
             check(prefs.edit().putLong("last_response_elapsed", android.os.SystemClock.elapsedRealtime()).commit())
             assertEquals(KeepConnectedService.STATUS_CONNECTED, KeepConnectedService.status(app))
@@ -790,7 +794,8 @@ class KeepConnectedUiTest {
                     it.contains("PARTIAL_WAKE_LOCK") && it.contains("${app.packageName}:notifications")
                 }
             }
-            assertTrue("Keep connected must protect notification polling while the screen sleeps", deliveryCpuHeld())
+            // Battery 1.2.10: the CPU is held from an answer until its next request, never while Hermes holds the poll.
+            compose.waitUntil(10_000) { !deliveryCpuHeld() }
             fun shell(command: String): String = uiAutomation.executeShellCommand(command).use { descriptor ->
                 java.io.FileInputStream(descriptor.fileDescriptor).bufferedReader().readText().trim()
             }
@@ -810,7 +815,7 @@ class KeepConnectedUiTest {
                 shell("svc wifi ${if (wifiWasOn) "enable" else "disable"}")
                 shell("svc data ${if (mobileWasOn) "enable" else "disable"}")
             }
-            compose.waitUntil(20_000) { connectivity.activeNetwork != null && deliveryCpuHeld() }
+            compose.waitUntil(20_000) { connectivity.activeNetwork != null && !deliveryCpuHeld() }
             val power = app.getSystemService(android.os.PowerManager::class.java)
             val wasInteractive = power.isInteractive
             val wasExempt = power.isIgnoringBatteryOptimizations(app.packageName)
@@ -838,7 +843,8 @@ class KeepConnectedUiTest {
                 // Root ruling (msg_0ccbf1b46ebe): was 15_000. The poll schedule this wait used to bound is pinned by KeepConnectedScheduleTest (JVM). On a loaded emulator the card took longer after forced deep idle (fl6-base-1: idle flag after 3776 ms, no card in 15 s); a card that never comes still fails.
                 compose.waitUntil(45_000) { manager.activeNotifications.count { it.tag == taskResultKey && it.id == 1 } == 1 }
                 assertEquals("An alert must arrive during idle without reopening Beacon", 1, manager.activeNotifications.count { it.tag == taskResultKey && it.id == 1 })
-                assertTrue(deliveryCpuHeld())
+                // Battery 1.2.10: the CPU is held from an answer until its next request, so the card's arrival does not promise the lock is still held here.
+                compose.waitUntil(10_000) { !deliveryCpuHeld() }
                 // The wake in the finally below must come after the sleep is over (see awaitSleepSettled), not while the display is still going dark.
                 awaitSleepSettled()
             } finally {
@@ -859,7 +865,8 @@ class KeepConnectedUiTest {
             // Everything the Answer tap needs that does not depend on the call is done before the call exists: it rings for only RelayCallback.RING_WINDOW_MS from its arrival.
             val autoAdvance = compose.mainClock.autoAdvance
             compose.mainClock.autoAdvance = false
-            compose.runOnUiThread { showIncomingCall.value = true }
+            // This test activity stands in for Beacon, which sets the flag in onStart; the sheet is visibly on screen for the tap.
+            compose.runOnUiThread { showIncomingCall.value = true; app.calls.uiVisible = true; app.calls.update { it.copy(error = "", failureReason = "") } }
             compose.mainClock.advanceTimeByFrame()
             compose.waitForIdle()
             val answerOriginGeneration = BeaconViewModel::class.java.getDeclaredField("originGeneration").apply { isAccessible = true }.getInt(vm)
@@ -885,7 +892,7 @@ class KeepConnectedUiTest {
             timed("invite rings", 15_000) { app.push.ringingInvitation(answerSource, answerEvent.getString("event_id")) != null }
             // The system applies notification cancels asynchronously.
             timed("older card cancelled", 5_000) { manager.activeNotifications.none { it.id == 4083 } }
-            assertTrue(fixture.notificationWaits.contains(25L))
+            assertTrue(fixture.notificationWaits.contains(240L))
             val answerInvite = app.push.ringingInvitation(answerSource, answerEvent.getString("event_id"))!!
             val answerEventId = answerEvent.getString("event_id")
             // The ringing card opens the dialer (the product's own content intent), not Beacon: look that intent up, as the notification posts it.
@@ -932,7 +939,8 @@ class KeepConnectedUiTest {
                 throw failure
             } finally { compose.mainClock.autoAdvance = autoAdvance }
             // The saved Beacon handle starts empty here, as after a cold start; the Beacon screen must still be usable.
-            try { compose.waitUntil(15_000) { vm.ui.value.tab == expectedTab && vm.ui.value.profile == scope.profile && vm.client?.scope?.profile == scope.profile && vm.chat.value.sessionId == "chat-b" && vm.isBeaconConversation() == (assistantProfile == scope.profile) } }
+            // The call's chat is its own profile's Beacon conversation (1d59e662: canonicalConversationReady no longer requires the assistant preference to match).
+            try { compose.waitUntil(15_000) { vm.ui.value.tab == expectedTab && vm.ui.value.profile == scope.profile && vm.client?.scope?.profile == scope.profile && vm.chat.value.sessionId == "chat-b" && vm.isBeaconConversation() } }
             catch (timeout: androidx.compose.ui.test.ComposeTimeoutException) {
                 // Keep the state that shows why answering did not open the chat.
                 throw AssertionError("Answer did not open chat-b: tab=${vm.ui.value.tab} session=${vm.chat.value.sessionId} ready=${vm.isBeaconConversation()} error=${vm.ui.value.error} " +
@@ -941,6 +949,11 @@ class KeepConnectedUiTest {
             }
             steps += "chat opened ${android.os.SystemClock.elapsedRealtime() - emittedAt}ms"
             assertEquals("chat-b", vm.chat.value.sessionId)
+            // The Answer tap is inside a visible Beacon: the service must admit it, never send the stale-card refusal.
+            val openToAnswer = dev.hermes.android.voice.callText(app, dev.hermes.android.voice.CALL_OPEN_TO_ANSWER)
+            try { compose.waitUntil(8_000) { app.calls.state.value.error.isNotBlank() || app.calls.state.value.failureReason.isNotBlank() || app.calls.state.value.active } }
+            catch (_: androidx.compose.ui.test.ComposeTimeoutException) { }
+            assertNotEquals("An Answer tapped in Beacon must not be refused for want of a visible Beacon", openToAnswer, app.calls.state.value.error)
             val answerPath = "/api/plugins/beacon/mobile/callbacks/${answerEvent.getString("event_id")}/answer"
             // This fixture host is hidden; the service posts the explicit receipt before refusing to start a live call.
             try { compose.waitUntil(15_000) { fixture.requests.any { it.string("method") == "POST" && it.string("path") == answerPath } && !app.calls.state.value.active } }

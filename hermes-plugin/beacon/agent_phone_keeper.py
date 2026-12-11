@@ -31,6 +31,19 @@ import time
 import uuid
 from pathlib import Path
 
+
+def _atomic():
+    """The save helper beside this file (``atomic_write.py``; the plugin copies it next to ``keeper.py``, which runs without it)."""
+    key = 'beacon_atomic_write'
+    if key not in sys.modules:
+        import importlib.util
+        spec = importlib.util.spec_from_file_location(key, Path(__file__).resolve().parent / 'atomic_write.py')
+        module = importlib.util.module_from_spec(spec)
+        sys.modules[key] = module
+        spec.loader.exec_module(module)
+    return sys.modules[key]
+
+
 CREATE_BREAKAWAY_FROM_JOB = 0x01000000
 CREATE_NEW_PROCESS_GROUP = 0x00000200
 CREATE_NO_WINDOW = 0x08000000
@@ -72,10 +85,7 @@ def spawn(spec_path):
             log.close()
     if 'pid' in result:
         result['create_time'] = _process_birth(result['pid'])
-    out = Path(spec['out'])
-    tmp = out.with_name(out.name + '.tmp')
-    tmp.write_text(json.dumps(result), encoding='utf-8')
-    os.replace(tmp, out)
+    _atomic().write(Path(spec['out']), json.dumps(result))
     print(json.dumps(result), flush=True)
     return 0 if 'pid' in result else 2
 
@@ -84,7 +94,7 @@ def spawn(spec_path):
 
 def _read_json(path):
     try:
-        return json.loads(Path(path).read_text(encoding='utf-8'))
+        return json.loads(_atomic().read_text(path))
     except (OSError, ValueError):
         return None
 
@@ -349,9 +359,7 @@ def handover(folder, conf, python):
     if not res.get('pid'):
         return False
     conf = dict(conf, pid=res['pid'], create_time=res.get('create_time'), python=str(python), via='keeper')
-    tmp = run / 'keeper.json.tmp'
-    tmp.write_text(json.dumps(conf), encoding='utf-8')
-    os.replace(tmp, run / 'keeper.json')
+    _atomic().write(run / 'keeper.json', json.dumps(conf))
     return True
 
 
@@ -395,7 +403,6 @@ def _watch(folder, tick, clock, sleep, max_ticks, held, python):
 def announce_frame_cleanup(folder):
     """Only the loaded watcher advertises standalone cleanup of the emulator's MMAP directory."""
     path = Path(folder) / 'run' / 'mmap-cleaner-v1.json'
-    tmp = path.with_suffix(f'.{os.getpid()}.tmp')
     try:
         import psutil
 
@@ -405,9 +412,8 @@ def announce_frame_cleanup(folder):
             parent = worker.parent()
             if parent and _same(parent.exe(), sys.executable):
                 launcher = parent
-        tmp.write_text(json.dumps({'folder': str(Path(folder).resolve()), 'worker': [worker.pid, worker.create_time()],
-                                   'launcher': [launcher.pid, launcher.create_time()]}), encoding='utf-8')
-        os.replace(tmp, path)
+        _atomic().write(path, json.dumps({'folder': str(Path(folder).resolve()), 'worker': [worker.pid, worker.create_time()],
+                                         'launcher': [launcher.pid, launcher.create_time()]}))
     except Exception:  # health: allow BLE001 -- without a live capability the dashboard uses file-free capture
         pass
 

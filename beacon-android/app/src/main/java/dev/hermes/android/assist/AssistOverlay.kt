@@ -137,7 +137,6 @@ import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.LayoutDirection
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
-import dev.hermes.android.BeaconTheme
 import dev.hermes.android.BeaconViewModel
 import dev.hermes.android.data.AppPreferences
 import dev.hermes.android.data.currentAssistantName
@@ -147,6 +146,7 @@ import dev.hermes.android.ui.BeaconDust
 import dev.hermes.android.ui.LocalAssistantName
 import dev.hermes.android.ui.Markdown
 import dev.hermes.android.ui.NativeLocalization
+import dev.hermes.android.ui.NativePaletteTheme
 import dev.hermes.android.ui.VoicePresence
 import dev.hermes.android.ui.assistantText
 import dev.hermes.android.ui.beaconGold
@@ -176,7 +176,9 @@ import kotlin.math.sin
     val direction = if (android.text.TextUtils.getLayoutDirectionFromLocale(locale) == android.view.View.LAYOUT_DIRECTION_RTL) LayoutDirection.Rtl else LayoutDirection.Ltr
     CompositionLocalProvider(LocalAssistantName provides prefs.assistantName, LocalLayoutDirection provides direction) {
         NativeLocalization(nativeLanguageFor(locale)) {
-            BeaconTheme(dark, prefs.skin) { ProvideGlass { AssistOverlay(controller, dark) } }
+            // This window is clear and draws its own dim over the app: the glass look would paint an opaque
+            // backdrop over what the user was reading, so the overlay keeps the palette it has always had.
+            NativePaletteTheme(dark, prefs.skin) { ProvideGlass { AssistOverlay(controller, dark) } }
         }
     }
 }

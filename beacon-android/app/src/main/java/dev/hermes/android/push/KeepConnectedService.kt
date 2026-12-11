@@ -30,6 +30,8 @@ import dev.hermes.android.LIVE_TURN
 import dev.hermes.android.R
 import dev.hermes.android.core.Scope
 import dev.hermes.android.core.digest
+import dev.hermes.android.core.json
+import dev.hermes.android.preferences
 import dev.hermes.android.data.AuthContext
 import dev.hermes.android.data.AuthStore
 import dev.hermes.android.data.ApiFailure
@@ -61,37 +63,74 @@ import kotlinx.coroutines.sync.Semaphore
 import kotlinx.coroutines.sync.withPermit
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
+import kotlinx.coroutines.flow.first
+import org.json.JSONArray
 import org.json.JSONObject
 import java.io.IOException
 import java.util.UUID
 
-internal data class KeepConnectedPage(val events: List<JSONObject>, val nextCursor: Long, val reset: Boolean = false)
+internal data class KeepConnectedPage(
+    val events: List<JSONObject>,
+    val nextCursor: Long,
+    val reset: Boolean = false,
+    /** One cursor per profile when Hermes answered one poll for all of them; null on a plugin without that route. */
+    val cursors: Map<String, Long>? = null,
+    val resetProfiles: Set<String> = emptySet(),
+)
 internal class KeepConnectedPageException : IOException()
 private class KeepConnectedProfilesException : IOException()
 
-internal const val KEEP_CONNECTED_LONG_POLL_SECONDS = 25
-internal const val KEEP_CONNECTED_POLL_TIMEOUT_MILLIS = 35_000L
+internal const val KEEP_CONNECTED_LONG_POLL_SECONDS = 240
+internal const val KEEP_CONNECTED_POLL_TIMEOUT_MILLIS = 260_000L
+/** Above the server's hold: the shared client's 60 s read timeout would cut a 240 s poll before Hermes answers. */
+internal const val KEEP_CONNECTED_READ_TIMEOUT_MILLIS = 252_000L
 internal const val KEEP_CONNECTED_MAX_PROFILE_POLLS = 8
-internal const val KEEP_CONNECTED_CPU_LEASE_MILLIS = 120_000L
-internal const val KEEP_CONNECTED_CPU_RENEW_MILLIS = 30_000L
-internal const val KEEP_CONNECTED_RESPONSE_FRESH_MILLIS = 90_000L
+/** A delivery hold is released as soon as its next request starts; the lease bounds a hold whose loop ended meanwhile. */
+internal const val KEEP_CONNECTED_DELIVERY_LEASE_MILLIS = 60_000L
+/** Longer than one held poll plus its timeout, so a healthy 240 s hold never shows "Reconnecting" between answers. */
+internal const val KEEP_CONNECTED_RESPONSE_FRESH_MILLIS = 300_000L
 internal const val KEEP_CONNECTED_HELD_RETRY_MILLIS = 30_000L
 /** Bounds the no-wait poll that is the first try after a start or a failure, and the profile list read; Hermes answers both at once. */
 internal const val KEEP_CONNECTED_PROBE_TIMEOUT_MILLIS = 15_000L
-/** A loop that started no try for this long is stuck: a try ends within 35 s, and a wait between tries within a minute. */
-internal const val KEEP_CONNECTED_STALL_MILLIS = 90_000L
+/** A try that outlived its own timeout by this much ran while Android had paused the process, on the clock that keeps counting. */
+internal const val KEEP_CONNECTED_PAUSE_GRACE_MILLIS = 15_000L
 internal const val KEEP_CONNECTED_PAUSED = "Android paused Beacon"
 internal const val KEEP_CONNECTED_NOT_STARTED = "Android stopped Keep connected"
 
 /**
- * Why the poll loop must start over, or null while it is fine; checked on each 30 s tick of the CPU lease. Both times come from the
- * clock that keeps counting while the phone sleeps, which the poll's own timeouts do not use, so a try stuck on a dead connection while
- * Android paused Beacon cannot hide. A tick that came late means Android paused Beacon (froze it, or let the phone sleep).
+ * Android froze this process (or let it sleep) past the try's own timeout: the answer or failure arrived on elapsedRealtime
+ * [KEEP_CONNECTED_PAUSE_GRACE_MILLIS] after the request could still have ended. The retry starts on a fresh connection and the
+ * notice says why. No permanent wake lock is held to see this; the try measures itself when it returns.
  */
-internal fun keepConnectedRestartReason(loopAlive: Boolean, sinceBeatMillis: Long, sinceTickMillis: Long): String? = when {
-    loopAlive && sinceBeatMillis in 0..KEEP_CONNECTED_STALL_MILLIS -> null
-    sinceTickMillis > KEEP_CONNECTED_CPU_RENEW_MILLIS + KEEP_CONNECTED_PROBE_TIMEOUT_MILLIS -> KEEP_CONNECTED_PAUSED
-    else -> "Lost the connection to Hermes"
+internal fun keepConnectedPauseDetected(elapsedMillis: Long, budgetMillis: Long): Boolean =
+    elapsedMillis > budgetMillis + KEEP_CONNECTED_PAUSE_GRACE_MILLIS
+
+/**
+ * Registering the default-network callback answers at once with the network that is already there; that is the current
+ * network, not a change, so the first connection must not be set back to Reconnecting and started over because of it.
+ */
+internal fun keepConnectedDefaultNetworkChanged(heard: Boolean, previous: Any?, current: Any?): Boolean =
+    heard && previous != current
+
+/** A try that has not written its request by now is stuck before the network; the longest healthy attempt starts at once. */
+internal const val KEEP_CONNECTED_STUCK_BEFORE_REQUEST_MILLIS = 60_000L
+/** How often the no-wake-lock watchdog looks at the tries in flight. */
+internal const val KEEP_CONNECTED_STALL_CHECK_MILLIS = 15_000L
+
+/**
+ * Where one try stands: it began, and its request was written to the network (or not). A try cancelled off a blocked
+ * interceptor never returns, so the timeout cannot report it; the first request-headers event is the proof it left.
+ */
+internal class KeepConnectedTryProgress(private val clock: () -> Long = { SystemClock.elapsedRealtime() }) {
+    private val startedAt = java.util.concurrent.ConcurrentHashMap<String, Long>()
+    private val written = java.util.concurrent.ConcurrentHashMap.newKeySet<String>()
+
+    fun begin(key: String) { written.remove(key); startedAt[key] = clock() }
+    fun requestStarted(key: String) { if (startedAt.containsKey(key)) written.add(key) }
+    fun end(key: String) { startedAt.remove(key); written.remove(key) }
+    fun clear() { startedAt.clear(); written.clear() }
+    fun stuckBeforeRequest(now: Long, budgetMillis: Long): Boolean =
+        startedAt.any { (key, started) -> key !in written && now - started > budgetMillis }
 }
 
 /** The foreground connection also gives due update checks an opportunity while Android defers jobs. */
@@ -123,7 +162,30 @@ internal fun parseKeepConnectedPage(response: JSONObject, after: Long): KeepConn
     }
     if (after < 0 || next < 0 || (!reset && next < after) || rows.length() > 100) throw KeepConnectedPageException()
     val events = (0 until rows.length()).map { rows.optJSONObject(it) ?: throw KeepConnectedPageException() }
-    return KeepConnectedPage(events, next, reset)
+    val cursors = response.optJSONObject("cursors")?.let { values ->
+        buildMap {
+            for (profile in values.keys()) {
+                if (!validNativeProfile(profile)) throw KeepConnectedPageException()
+                put(profile, when (val value = values.opt(profile)) {
+                    is Int -> value.toLong()
+                    is Long -> value
+                    else -> throw KeepConnectedPageException()
+                })
+            }
+        }.takeIf { it.isNotEmpty() } ?: throw KeepConnectedPageException()
+    }
+    val resetProfiles = response.optJSONArray("reset_profiles")?.let { values ->
+        buildSet {
+            for (index in 0 until values.length()) {
+                val profile = values.optString(index)
+                if (!validNativeProfile(profile)) throw KeepConnectedPageException()
+                add(profile)
+            }
+        }
+    }.orEmpty()
+    if (cursors == null && resetProfiles.isNotEmpty()) throw KeepConnectedPageException()
+    if (cursors != null && cursors.values.any { it < 0 || it > next }) throw KeepConnectedPageException()
+    return KeepConnectedPage(events, next, reset, cursors, resetProfiles)
 }
 
 internal const val KEEP_CONNECTED_EVENTS_ROUTE = "/api/plugins/beacon/mobile/notifications/events"
@@ -136,14 +198,26 @@ internal suspend fun keepConnectedEvents(
     after: Long,
     waitSeconds: Int,
     timeoutMillis: Long? = null,
+    readTimeoutMillis: Long? = null,
+    cursors: Map<String, Long>? = null,
+    onRequestStarted: (() -> Unit)? = null,
 ): KeepConnectedPage = parseKeepConnectedPage(
     client.nativeGetForProfile(
         KEEP_CONNECTED_EVENTS_ROUTE,
         profile,
         profiles,
-        query = mapOf("after" to after.toString(), "wait" to waitSeconds.toString(), "package" to BuildConfig.APPLICATION_ID),
+        query = if (cursors == null)
+            mapOf("after" to after.toString(), "wait" to waitSeconds.toString(), "package" to BuildConfig.APPLICATION_ID)
+        else mapOf(
+            "profiles" to cursors.keys.joinToString(","),
+            "after" to cursors.values.joinToString(","),
+            "wait" to waitSeconds.toString(),
+            "package" to BuildConfig.APPLICATION_ID,
+        ),
         maxBytes = 1_048_576,
         timeoutMillis = timeoutMillis,
+        readTimeoutMillis = readTimeoutMillis,
+        onRequestStarted = onRequestStarted,
     ),
     after,
 )
@@ -237,13 +311,19 @@ internal class KeepConnectedCursors(
     fun read(origin: String, owner: String, profile: String): Long = readIfPresent(origin, owner, profile) ?: 0
 
     fun advance(origin: String, owner: String, profile: String, cursor: Long) {
-        require(cursor >= read(origin, owner, profile)) { "Notification cursor moved backwards" }
-        check(write(key(origin, owner, profile), cursor.toString())) { "Could not persist notification cursor" }
+        val key = key(origin, owner, profile)
+        val stored = read(key)
+        require(cursor >= (stored?.toLongOrNull() ?: 0)) { "Notification cursor moved backwards" }
+        // A long poll that returned nothing changes no cursor: writing the same value costs a disk write every few minutes.
+        if (stored == cursor.toString()) return
+        check(write(key, cursor.toString())) { "Could not persist notification cursor" }
     }
 
     fun reset(origin: String, owner: String, profile: String, cursor: Long) {
         require(cursor >= 0) { "Invalid notification cursor" }
-        check(write(key(origin, owner, profile), cursor.toString())) { "Could not persist notification cursor" }
+        val key = key(origin, owner, profile)
+        if (read(key) == cursor.toString()) return
+        check(write(key, cursor.toString())) { "Could not persist notification cursor" }
     }
 
     private fun key(origin: String, owner: String, profile: String) =
@@ -278,9 +358,17 @@ internal class KeepConnectedPoller(
     private val probe: suspend (String, Long) -> KeepConnectedPage = poll,
     /** Runs after a cycle that lost the link, once no poll is in flight, so the next try opens a fresh connection. */
     private val onLinkFailure: () -> Unit = {},
+    /** One held poll for every authorized profile, after [multiProbe] proved the plugin answers it. */
+    private val multiPoll: (suspend (Map<String, Long>) -> KeepConnectedPage)? = null,
+    /** The no-wait first try that detects [multiPoll]; a plugin without the route answers the ordinary page. */
+    private val multiProbe: (suspend (Map<String, Long>) -> KeepConnectedPage)? = null,
+    /** True when the last try outlived its own timeout by the pause grace: Android had frozen this process. */
+    private val pollPaused: () -> Boolean = { false },
+    /** A profile's worker ended (its cycle finished or it failed): no answer of its own waits for the next request. */
+    private val onProfileDone: (String) -> Unit = {},
 ) {
     private data class ProfileFailure(val attempts: Int, val retryAtMillis: Long, val reason: String)
-    private data class ProfilePollResult(val profile: String, val failure: Exception?, val completedAtMillis: Long, val startedAtMillis: Long)
+    private data class ProfilePollResult(val profile: String, val failure: Exception?, val completedAtMillis: Long, val startedAtMillis: Long, val paused: Boolean = false)
 
     private val profileFailures = linkedMapOf<String, ProfileFailure>()
     // A new poller (a start, or a restart after a network change) has not heard from Hermes yet either.
@@ -291,9 +379,15 @@ internal class KeepConnectedPoller(
     private var discoveryFailures = 0
     private var discoveryRetryAtMillis = 0L
     private var discoveryFailureReason = ""
+    private var multiSupported = false
+    private var multiTried = false
+    private var multiFailures = 0
+    private var multiRetryAtMillis = 0L
+    private var multiFailureReason = ""
     private var stopped = false
     val lastFailureReason: String
         get() = if (discoveryFailureReason.isNotBlank()) discoveryFailureReason
+        else if (multiFailureReason.isNotBlank()) multiFailureReason
         else profileFailures[primaryProfile]?.reason ?: profileFailures.values.lastOrNull()?.reason.orEmpty()
 
     suspend fun pollOnce(): KeepConnectedCycle {
@@ -328,6 +422,33 @@ internal class KeepConnectedPoller(
             val retryAt = profileFailures[primaryProfile]?.retryAtMillis ?: cycleNow
             return KeepConnectedCycle.Reconnecting((retryAt - cycleNow).coerceAtLeast(1L))
         }
+        if (multiSupported) {
+            if (multiRetryAtMillis > cycleNow) return KeepConnectedCycle.Reconnecting((multiRetryAtMillis - cycleNow).coerceAtLeast(1L))
+            multiPollOnce(authorized, due)?.let { return it }
+        }
+        // A plugin that answers one poll for every profile makes one request per hold; an older one answers the ordinary page.
+        if (!multiSupported && !multiTried && multiPoll != null && multiProbe != null) {
+            val saved = due.mapNotNull { profile -> cursors.readIfPresent(origin, owner, profile)?.let { profile to it } }.toMap()
+            if (saved.size == due.size) {
+                try {
+                    val page = multiProbe(saved)
+                    multiTried = true
+                    if (page.cursors != null) {
+                        multiSupported = true
+                        return applyMultiPage(page, authorized)
+                    }
+                } catch (error: NativeAuthExpiredException) {
+                    throw error
+                } catch (error: CancellationException) {
+                    throw error
+                } catch (error: ApiFailure) {
+                    // The route is not there (an older plugin): keep the per-profile polls and stop asking.
+                    multiTried = true
+                } catch (_: Exception) {
+                    // A first try that lost the link: the ordinary per-profile polls below report it, and detection waits for the next cycle.
+                }
+            }
+        }
         var anySucceeded = false
         var linkLost = false
         // A profile that failed last time, or any profile on a new poller, asks without waiting first, so the cycle ends as soon as Hermes answers.
@@ -340,16 +461,20 @@ internal class KeepConnectedPoller(
                 val channel = Channel<ProfilePollResult>(KEEP_CONNECTED_MAX_PROFILE_POLLS)
                 val firstPollAcks = due.associateWith { CompletableDeferred<Unit>() }
                 val workers = due.map { profile -> launch {
-                    var firstPoll = true
-                    // Let each fast profile resume as soon as its first result is recorded, without waiting for peers.
-                    while (currentCoroutineContext().isActive) {
-                        val result = pollProfile(profile, permits, quick = firstPoll && profile in recovering)
-                        channel.send(result)
-                        if (result.failure != null) break
-                        if (firstPoll) {
-                            firstPoll = false
-                            firstPollAcks.getValue(profile).await()
+                    try {
+                        var firstPoll = true
+                        // Let each fast profile resume as soon as its first result is recorded, without waiting for peers.
+                        while (currentCoroutineContext().isActive) {
+                            val result = pollProfile(profile, permits, quick = firstPoll && profile in recovering)
+                            channel.send(result)
+                            if (result.failure != null) break
+                            if (firstPoll) {
+                                firstPoll = false
+                                firstPollAcks.getValue(profile).await()
+                            }
                         }
+                    } finally {
+                        onProfileDone(profile)
                     }
                 } }
                 val completedProfiles = mutableSetOf<String>()
@@ -398,6 +523,61 @@ internal class KeepConnectedPoller(
         val now = nowMillis()
         for (entry in profileFailures.entries) entry.setValue(entry.value.copy(retryAtMillis = minOf(entry.value.retryAtMillis, now)))
         discoveryRetryAtMillis = minOf(discoveryRetryAtMillis, now)
+        multiRetryAtMillis = minOf(multiRetryAtMillis, now)
+    }
+
+    /** Null when the plugin stopped answering the multi route, so this cycle falls back to per-profile polls. */
+    private suspend fun multiPollOnce(authorized: List<String>, due: List<String>): KeepConnectedCycle? {
+        val saved = authorized.mapNotNull { profile -> cursors.readIfPresent(origin, owner, profile)?.let { profile to it } }.toMap()
+        if (saved.isEmpty() || due.any { it !in saved }) return null
+        val startedAt = nowMillis()
+        return try {
+            val page = (multiPoll ?: return null)(saved)
+            multiFailures = 0
+            multiRetryAtMillis = 0L
+            multiFailureReason = ""
+            applyMultiPage(page, authorized)
+        } catch (error: NativeAuthExpiredException) {
+            throw error
+        } catch (error: CancellationException) {
+            throw error
+        } catch (error: Exception) {
+            logKeepConnectedFailure(error)
+            // A route the plugin no longer has (an older dashboard came back) is not a link failure: poll per profile again.
+            if (error is ApiFailure && error.status in setOf(400, 403, 404, 405)) {
+                multiSupported = false
+                multiRetryAtMillis = 0L
+                return null
+            }
+            val completedAt = nowMillis()
+            multiFailures += 1
+            multiFailureReason = if (pollPaused()) KEEP_CONNECTED_PAUSED else keepConnectedFailureReason(primaryProfile, error, profileLabel(primaryProfile))
+            multiRetryAtMillis = if (keepConnectedLinkFailure(error)) keepConnectedLinkRetryAt(startedAt, completedAt, multiFailures)
+                else completedAt + keepConnectedBackoffMs(multiFailures)
+            if (keepConnectedLinkFailure(error)) onLinkFailure()
+            KeepConnectedCycle.Reconnecting((multiRetryAtMillis - nowMillis()).coerceAtLeast(1L))
+        }
+    }
+
+    /** Applies one page for all profiles: each event goes to its own profile, and each cursor moves only with its own rows. */
+    private suspend fun applyMultiPage(page: KeepConnectedPage, authorized: List<String>): KeepConnectedCycle {
+        val pageCursors = page.cursors ?: return KeepConnectedCycle.Reconnecting(KEEP_CONNECTED_MIN_CYCLE_MILLIS)
+        if (page.events.isNotEmpty() && !canPresent()) {
+            onBacklog(page.events.size)
+            delay(KEEP_CONNECTED_HELD_RETRY_MILLIS)
+            return KeepConnectedCycle.Connected
+        }
+        page.events.groupBy { it.optString("profile") }.forEach { (profile, events) ->
+            if (profile in authorized) events.forEach { onEvent(profile, it) }
+        }
+        if (page.events.isNotEmpty()) onBacklog(0)
+        for ((profile, cursor) in pageCursors) {
+            if (profile !in authorized) continue
+            if (profile in page.resetProfiles) cursors.reset(origin, owner, profile, cursor)
+            else cursors.advance(origin, owner, profile, cursor)
+        }
+        profileFailures.clear()
+        return KeepConnectedCycle.Connected
     }
 
     private suspend fun pollProfile(profile: String, permits: Semaphore, quick: Boolean): ProfilePollResult {
@@ -455,7 +635,7 @@ internal class KeepConnectedPoller(
             throw error
         } catch (error: Exception) {
             logKeepConnectedFailure(error)
-            ProfilePollResult(profile, error, nowMillis(), startedAt)
+            ProfilePollResult(profile, error, nowMillis(), startedAt, paused = pollPaused())
         }
     }
 
@@ -469,7 +649,8 @@ internal class KeepConnectedPoller(
                 attempts,
                 if (keepConnectedLinkFailure(error)) keepConnectedLinkRetryAt(result.startedAtMillis, result.completedAtMillis, attempts)
                 else result.completedAtMillis + keepConnectedBackoffMs(attempts),
-                keepConnectedFailureReason(result.profile, error, profileLabel(result.profile)),
+                if (result.paused && keepConnectedLinkFailure(error)) KEEP_CONNECTED_PAUSED
+                else keepConnectedFailureReason(result.profile, error, profileLabel(result.profile)),
             )
         }
     }
@@ -500,17 +681,17 @@ internal fun keepConnectedCallData(event: JSONObject, now: Long): Map<String, St
 )
 
 /**
- * chat-live: a turn that ended while the app was not in front saves its chat over the connection Keep connected already holds, so the
- * return paints the reply at once. Only a chat the app followed (its own turn record) is written. A live frame saved in the last
- * [KEEP_CONNECTED_CHAT_FRAME_FRESH_MILLIS] means the chat's own stream is writing the cache itself; a turn Hermes still runs keeps
- * the record for that stream, and only a released turn deletes the record and its saved frame.
+ * chat-live: an event names a chat that changed while the app was away, so its saved transcript is replaced now for its own profile.
+ * A chat the app followed can have its own stream writing the cache; a live frame saved in the last
+ * [KEEP_CONNECTED_CHAT_FRAME_FRESH_MILLIS] means that stream owns it. A turn Hermes still runs keeps the record for that stream, and
+ * only a released turn deletes the record and its saved frame. Saved copies stay under the event's account and profile.
  */
 internal suspend fun cacheSettledChat(cache: dev.hermes.android.data.ProjectionCache, client: BeaconClient, scope: Scope, session: String) {
-    if (session.isBlank() || !validOpaque(session) || !scope.sameAccount(client.scope) || scope.profile != client.auth.profile) return
+    if (session.isBlank() || !validOpaque(session) || !scope.sameAccount(client.scope)) return
     val chat = scope.session(session)
-    val record = cache.read(chat, LIVE_TURN) ?: return
-    val stream = runCatching { JSONObject(record).string("stream_id") }.getOrDefault("")
-    val frameAt = stream.takeIf(::validOpaque)?.let { kind -> runCatching { cache.updatedAt(chat, "live:$kind") }.getOrNull() }
+    val record = cache.read(chat, LIVE_TURN)
+    val stream = record?.let { runCatching { JSONObject(it).string("stream_id") }.getOrDefault("") }.orEmpty()
+    val frameAt = record?.let { stream.takeIf(::validOpaque)?.let { kind -> runCatching { cache.updatedAt(chat, "live:$kind") }.getOrNull() } }
     if (frameAt != null && frameAt > 0 && System.currentTimeMillis() - frameAt < KEEP_CONNECTED_CHAT_FRAME_FRESH_MILLIS) return
     val reader = client.detached()
     try {
@@ -520,8 +701,10 @@ internal suspend fun cacheSettledChat(cache: dev.hermes.android.data.ProjectionC
         cache.writeSession(chat, response.toString())
         // Hermes still runs a newer turn: its own stream owns the record, and only that stream may release it.
         if (!(fresh.opt("active_stream_id") as? String).isNullOrBlank()) return
-        cache.delete(chat, LIVE_TURN)
-        if (stream.isNotBlank() && validOpaque(stream)) cache.delete(chat, "live:$stream")
+        if (record != null) {
+            cache.delete(chat, LIVE_TURN)
+            if (stream.isNotBlank() && validOpaque(stream)) cache.delete(chat, "live:$stream")
+        }
     } finally { reader.closeNative() }
 }
 /** How recently the chat's own stream saved a live frame, when the service leaves the cache to it. */
@@ -618,9 +801,14 @@ class KeepConnectedService : Service() {
     // return the network just lost, and no later callback would correct it, so the CPU lease would outlive the network.
     @Volatile private var callbackNetwork: Network? = null
     @Volatile private var callbackHeard = false
-    private var awakeJob: kotlinx.coroutines.Job? = null
-    // When the poll loop last started a try or ended a wait (elapsedRealtime); the CPU lease's tick restarts a loop that stopped.
-    @Volatile private var loopBeat = 0L
+    // Held only from a poll's answer until its next request starts; a profile's processing is the work that must not be frozen.
+    private var deliveryWake: PowerManager.WakeLock? = null
+    private val deliveryHeld = mutableSetOf<String>()
+    @Volatile private var lastPollPaused = false
+    private val tryProgress = KeepConnectedTryProgress()
+    private var stallJob: kotlinx.coroutines.Job? = null
+    private val chatListRefresh = Channel<String>(Channel.CONFLATED)
+    private var chatListJob: kotlinx.coroutines.Job? = null
     private var updatesJob: kotlinx.coroutines.Job? = null
     // Signs that the path may be back while reconnecting (see KeepConnectedNudge): a network under the VPN, an unlock.
     private val nudge = KeepConnectedNudge({ SystemClock.elapsedRealtime() })
@@ -635,54 +823,92 @@ class KeepConnectedService : Service() {
 
     private fun online(): Boolean = if (callbackHeard) callbackNetwork != null else hasNetwork(this)
 
-    private fun protectBackgroundDelivery() {
-        if (!promoted) return
-        if (!online()) { awakeJob?.cancel(); awakeJob = null; return }
-        if (awakeJob?.isActive == true) return
-        awakeJob = serviceScope.launch {
-            val wake = getSystemService(PowerManager::class.java).newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "$packageName:notifications")
-                .apply { setReferenceCounted(false) }
-            try {
-                var tickedAt = SystemClock.elapsedRealtime()
-                while (currentCoroutineContext().isActive) {
-                    wake.acquire(KEEP_CONNECTED_CPU_LEASE_MILLIS)
-                    val now = SystemClock.elapsedRealtime()
-                    val sinceTick = now - tickedAt
-                    tickedAt = now
-                    android.os.Handler(mainLooper).post { superviseLoop(sinceTick) }
-                    delay(KEEP_CONNECTED_CPU_RENEW_MILLIS)
-                }
-            } catch (error: CancellationException) { throw error }
-            catch (error: Exception) {
-                setStatus(this@KeepConnectedService, STATUS_RECONNECTING, keepConnectedFailureReason("", error))
-                stopSelf()
-            } finally { if (wake.isHeld) wake.release() }
+    private fun deliveryWakeLock(): PowerManager.WakeLock = deliveryWake ?: getSystemService(PowerManager::class.java)
+        .newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "$packageName:notifications").apply { setReferenceCounted(false) }.also { deliveryWake = it }
+
+    /** A poll's answer is here: keep the CPU until its events are handled and the next request has started. */
+    @Synchronized private fun holdDelivery(key: String) {
+        if (!deliveryHeld.add(key)) return
+        if (deliveryHeld.size == 1 && promoted && online()) runCatching { deliveryWakeLock().acquire(KEEP_CONNECTED_DELIVERY_LEASE_MILLIS) }
+    }
+
+    @Synchronized private fun releaseDelivery(key: String) {
+        if (!deliveryHeld.remove(key)) return
+        if (deliveryHeld.isEmpty()) runCatching { deliveryWake?.takeIf { it.isHeld }?.release() }
+    }
+
+    @Synchronized private fun releaseAllDelivery() {
+        deliveryHeld.clear()
+        runCatching { deliveryWake?.takeIf { it.isHeld }?.release() }
+    }
+
+    /** Wait for the answer without a lock, then hold from the answer's return until the next request is sent. */
+    private suspend fun <T> heldDelivery(key: String, block: suspend () -> T): T {
+        releaseDelivery(key)
+        return try {
+            block().also { holdDelivery(key) }
+        } catch (error: Throwable) {
+            releaseDelivery(key)
+            throw error
         }
     }
 
-    /** Main thread: a loop that is gone or stopped trying starts over on a fresh connection, and the notice says why. */
-    private fun superviseLoop(sinceTick: Long) {
-        if (activeInstance !== this || !isEnabled(this)) return
-        val origin = pollOrigin ?: return
-        val owner = pollOwner ?: return
-        val provider = pollProvider ?: return
-        if (preferences(this).getString(KEY_STATUS, STATUS_OFF) in setOf(STATUS_OFF, STATUS_SIGNED_OUT)) return
-        val reason = keepConnectedRestartReason(pollJob?.isActive == true, SystemClock.elapsedRealtime() - loopBeat, sinceTick) ?: return
-        setStatus(this, STATUS_RECONNECTING, reason)
-        restartPoll(origin, owner, provider)
+    /** Times one try on the clock that keeps counting while the phone sleeps, so a frozen process is recognised when it returns. */
+    private suspend fun <T> measuredDelivery(timeoutMillis: Long, block: suspend () -> T): T {
+        val started = SystemClock.elapsedRealtime()
+        lastPollPaused = false
+        return try {
+            block()
+        } finally {
+            if (keepConnectedPauseDetected(SystemClock.elapsedRealtime() - started, timeoutMillis)) lastPollPaused = true
+        }
     }
 
+    /** One try for [key]: its start is visible to the stall watchdog until its answer (or its cancellation) ends it. */
+    private suspend fun <T> measuredTry(key: String, timeoutMillis: Long, block: suspend () -> T): T =
+        measuredDelivery(timeoutMillis) {
+            tryProgress.begin(key)
+            try {
+                block()
+            } finally {
+                tryProgress.end(key)
+            }
+        }.also { noteHeard() }
+
     private fun restartPoll(origin: String, owner: String, nativeProvider: String) {
+        stallJob?.cancel()
+        stallJob = null
         val previous = pollJob
         previous?.cancel()
         pollOrigin = origin
         pollOwner = owner
         pollProvider = nativeProvider
-        loopBeat = SystemClock.elapsedRealtime()
         pollJob = serviceScope.launch {
             // A try stuck where cancelling cannot reach it (a blocked call) must not hold the new loop back.
             withTimeoutOrNull(KEEP_CONNECTED_PROBE_TIMEOUT_MILLIS) { previous?.join() }
             runLoop(origin, owner, nativeProvider)
+        }
+        // The 30 s tick used to restart a loop Android froze; the loop now reports a pause itself. An unexpected death still restarts it.
+        pollJob?.invokeOnCompletion { cause ->
+            if (cause != null && cause !is CancellationException && activeInstance === this && isEnabled(this)) {
+                android.os.Handler(mainLooper).postDelayed({
+                    if (activeInstance === this && isEnabled(this) && pollJob?.isActive != true) restartPoll(origin, owner, nativeProvider)
+                }, 5_000)
+            }
+        }
+        // No wake lock: a try blocked before its request never returns, so its own timeout cannot report it.
+        stallJob = serviceScope.launch {
+            while (isActive) {
+                delay(KEEP_CONNECTED_STALL_CHECK_MILLIS)
+                if (!isEnabled(this@KeepConnectedService)) continue
+                if (status(this@KeepConnectedService) in setOf(STATUS_OFF, STATUS_SIGNED_OUT)) continue
+                if (!tryProgress.stuckBeforeRequest(SystemClock.elapsedRealtime(), KEEP_CONNECTED_STUCK_BEFORE_REQUEST_MILLIS)) continue
+                android.util.Log.d("KeepConnected", "a try did not write its request; restarting the loop")
+                setStatus(this@KeepConnectedService, STATUS_RECONNECTING, "Lost the connection to Hermes")
+                tryProgress.clear()
+                restartPoll(origin, owner, nativeProvider)
+                return@launch
+            }
         }
     }
 
@@ -697,12 +923,16 @@ class KeepConnectedService : Service() {
         }
         val connectivity = getSystemService(ConnectivityManager::class.java) ?: return
         val callback = object : ConnectivityManager.NetworkCallback() {
-            override fun onAvailable(network: Network) { callbackNetwork = network; callbackHeard = true; networkChanged() }
+            override fun onAvailable(network: Network) {
+                val changed = keepConnectedDefaultNetworkChanged(callbackHeard, callbackNetwork, network)
+                callbackNetwork = network
+                callbackHeard = true
+                if (changed) networkChanged()
+            }
             override fun onLost(network: Network) { if (callbackNetwork == network) callbackNetwork = null; callbackHeard = true; networkChanged() }
             private fun networkChanged() {
                 android.os.Handler(mainLooper).post {
                     if (activeInstance === this@KeepConnectedService && isEnabled(this@KeepConnectedService)) {
-                        protectBackgroundDelivery()
                         // The reconnecting line says "back online" only while there is no network, so it follows the network too.
                         updateNotification()
                         val origin = pollOrigin
@@ -775,7 +1005,6 @@ class KeepConnectedService : Service() {
             stopSelfResult(startId)
             return START_NOT_STICKY
         }
-        protectBackgroundDelivery()
         if (updatesJob?.isActive != true && !(BuildConfig.DEBUG && applicationForTest != null)) {
             val app = lifecycleContext(this) as BeaconApplication
             updatesJob = serviceScope.launch { keepConnectedUpdateChecks { app.updates.backgroundCheck() } }
@@ -802,7 +1031,9 @@ class KeepConnectedService : Service() {
     }
 
     override fun onDestroy() {
-        awakeJob?.cancel()
+        stallJob?.cancel()
+        releaseAllDelivery()
+        chatListJob?.cancel()
         updatesJob?.cancel()
         pollJob?.cancel()
         networkCallback?.let { runCatching { getSystemService(ConnectivityManager::class.java)?.unregisterNetworkCallback(it) } }
@@ -890,17 +1121,49 @@ class KeepConnectedService : Service() {
                 authorizedProfiles
             },
                 poll = { profile, after ->
-                    keepConnectedEvents(requireNotNull(client), profile, authorizedProfiles, after, KEEP_CONNECTED_LONG_POLL_SECONDS, KEEP_CONNECTED_POLL_TIMEOUT_MILLIS)
-                        .also { prefs.edit().putLong(KEY_LAST_RESPONSE, SystemClock.elapsedRealtime()).putLong(KEY_HEARD_AT, System.currentTimeMillis()).apply() }
+                    measuredTry(profile, KEEP_CONNECTED_POLL_TIMEOUT_MILLIS) {
+                        heldDelivery(profile) {
+                            keepConnectedEvents(requireNotNull(client), profile, authorizedProfiles, after, KEEP_CONNECTED_LONG_POLL_SECONDS,
+                                KEEP_CONNECTED_POLL_TIMEOUT_MILLIS, KEEP_CONNECTED_READ_TIMEOUT_MILLIS,
+                                onRequestStarted = { tryProgress.requestStarted(profile) })
+                        }
+                    }
                 },
                 initialize = { profile, after ->
-                    keepConnectedEvents(requireNotNull(client), profile, authorizedProfiles, after, 0)
-                        .also { prefs.edit().putLong(KEY_LAST_RESPONSE, SystemClock.elapsedRealtime()).putLong(KEY_HEARD_AT, System.currentTimeMillis()).apply() }
+                    measuredTry(profile, KEEP_CONNECTED_PROBE_TIMEOUT_MILLIS) {
+                        heldDelivery(profile) {
+                            keepConnectedEvents(requireNotNull(client), profile, authorizedProfiles, after, 0,
+                                onRequestStarted = { tryProgress.requestStarted(profile) })
+                        }
+                    }
                 },
                 probe = { profile, after ->
-                    keepConnectedEvents(requireNotNull(client), profile, authorizedProfiles, after, 0, KEEP_CONNECTED_PROBE_TIMEOUT_MILLIS)
-                        .also { prefs.edit().putLong(KEY_LAST_RESPONSE, SystemClock.elapsedRealtime()).putLong(KEY_HEARD_AT, System.currentTimeMillis()).apply() }
+                    measuredTry(profile, KEEP_CONNECTED_PROBE_TIMEOUT_MILLIS) {
+                        heldDelivery(profile) {
+                            keepConnectedEvents(requireNotNull(client), profile, authorizedProfiles, after, 0, KEEP_CONNECTED_PROBE_TIMEOUT_MILLIS,
+                                onRequestStarted = { tryProgress.requestStarted(profile) })
+                        }
+                    }
                 },
+                multiPoll = { cursors ->
+                    measuredTry(MULTI_DELIVERY_KEY, KEEP_CONNECTED_POLL_TIMEOUT_MILLIS) {
+                        heldDelivery(MULTI_DELIVERY_KEY) {
+                            val active = requireNotNull(client)
+                            keepConnectedEvents(active, active.auth.profile, authorizedProfiles, 0, KEEP_CONNECTED_LONG_POLL_SECONDS,
+                                KEEP_CONNECTED_POLL_TIMEOUT_MILLIS, KEEP_CONNECTED_READ_TIMEOUT_MILLIS, cursors = cursors,
+                                onRequestStarted = { tryProgress.requestStarted(MULTI_DELIVERY_KEY) })
+                        }
+                    }
+                },
+                multiProbe = { cursors ->
+                    measuredTry(MULTI_DELIVERY_KEY, KEEP_CONNECTED_PROBE_TIMEOUT_MILLIS) {
+                        val active = requireNotNull(client)
+                        keepConnectedEvents(active, active.auth.profile, authorizedProfiles, 0, 0, KEEP_CONNECTED_PROBE_TIMEOUT_MILLIS,
+                            cursors = cursors, onRequestStarted = { tryProgress.requestStarted(MULTI_DELIVERY_KEY) })
+                    }
+                },
+                pollPaused = { lastPollPaused },
+                onProfileDone = { profile -> releaseDelivery(profile) },
                 onLinkFailure = { client?.let(::keepConnectedDropConnections) },
                 signedInProfile = { client?.auth?.profile.orEmpty() },
                 onEvent = { profile, event ->
@@ -917,10 +1180,13 @@ class KeepConnectedService : Service() {
                         // deferred preview job, which strict phones may hold back for a long time, is only the fallback.
                         serviceScope.launch { runCatching { refreshNotificationPreview(this@KeepConnectedService, data.getValue("source_ref"), data.getValue("event_id"), data.getValue("conversation_ref"), data.getValue("kind")) } }
                     }
-                    // chat-live: the reply of a turn that ended while the app was away is saved on the chat's own cache now.
-                    if (event.optString("kind") in setOf("completion", "failure")) serviceScope.launch {
+                    // chat-live: the reply of a turn that ended while the app was away is saved on the chat's own cache now. A chat changed
+                    // on another Hermes surface (CLI, Telegram, another dashboard) carries the same refresh as chat_changed.
+                    if (event.optString("kind") in setOf("completion", "failure", "chat_changed")) serviceScope.launch {
                         val session = event.string("session_id").ifBlank { event.string("conversation_id") }
-                        runCatching { cacheSettledChat(app.cache, requireNotNull(client), Scope(origin, owner, profile, nativeProvider = nativeProvider), session) }
+                        val scope = Scope(origin, owner, profile, nativeProvider = nativeProvider)
+                        runCatching { cacheSettledChat(app.cache, requireNotNull(client), scope, session) }
+                        chatListRefresh.trySend(profile)
                     }
                 },
                 profileLabel = { profile -> profileDisplayNames[profile] ?: profile },
@@ -928,9 +1194,9 @@ class KeepConnectedService : Service() {
                 onBacklog = { held -> DeliveryLog.setHeld(this, held) },
             )
         retrySignal.tryReceive()
+        startChatListRefresh(app, origin, owner, nativeProvider) { client }
         try {
             while (currentCoroutineContext().isActive && isEnabledFor(this, Scope(origin, owner, "default", nativeProvider = nativeProvider))) {
-                loopBeat = SystemClock.elapsedRealtime()
                 val current = app.auth.read(origin)
                 val cached = current.cachedScopeFor(origin, replacingAccount = false)
                 if (cached == null || cached.owner != owner || cached.nativeProvider != nativeProvider) {
@@ -955,7 +1221,6 @@ class KeepConnectedService : Service() {
                             client?.let(::keepConnectedDropConnections)
                             poller.retryNow()
                         }
-                        loopBeat = SystemClock.elapsedRealtime()
                     }
                     KeepConnectedCycle.SignedOut -> {
                         setStatus(this, STATUS_SIGNED_OUT, poller.lastFailureReason)
@@ -967,8 +1232,57 @@ class KeepConnectedService : Service() {
                 }
             }
         } finally {
+            chatListJob?.cancel()
+            releaseAllDelivery()
             client?.closeNative()
             if (!isEnabled(this)) setStatus(this, STATUS_OFF)
+        }
+    }
+
+    /** One list read per burst of chat events, after the burst settles, so a busy turn does not fetch the list per notice. */
+    private fun startChatListRefresh(
+        app: BeaconApplication,
+        origin: String,
+        owner: String,
+        nativeProvider: String,
+        client: () -> BeaconClient?,
+    ) {
+        chatListJob?.cancel()
+        chatListJob = serviceScope.launch {
+            for (profile in chatListRefresh) {
+                delay(2_000)
+                var target = profile
+                while (true) {
+                    target = chatListRefresh.tryReceive().getOrNull() ?: break
+                }
+                val active = client() ?: continue
+                runCatching { refreshChatList(app, active, Scope(origin, owner, target, nativeProvider = nativeProvider)) }
+            }
+        }
+    }
+
+    /**
+     * Re-reads the plain chat list for a profile whose chat an event named. The open path paints this saved copy on a cold start; a
+     * list already filtered, archived or showing every profile is left to the screen, so a background read never swaps it.
+     */
+    private suspend fun refreshChatList(app: BeaconApplication, client: BeaconClient, scope: Scope) {
+        val cached = app.cache.read(scope, "conversation-index") ?: return
+        val old = runCatching { JSONObject(cached) }.getOrNull() ?: return
+        if (old.optBoolean("all_profiles") || old.optBoolean("archived") || old.optBoolean("threads") || old.optString("query").isNotBlank()) return
+        val preferences = dev.hermes.android.data.AppPreferences.read(app.preferences.data.first())
+        val source = if (scope.profile == client.auth.profile) client else client.forAuthorizedProfile(scope.profile)
+        try {
+            val rows = source.get("/api/sessions", mapOf(
+                "profile" to scope.profile,
+                "include_archived" to "0",
+                "hidden_sources" to preferences.historyHiddenSources.sorted().joinToString(","),
+                "order" to preferences.historyOrder,
+            )).rows("sessions")
+            // An empty answer can be a profile whose store has not opened yet; the previous list is better than an empty one.
+            if (rows.isEmpty()) return
+            app.cache.write(scope, "conversation-index", json("sessions" to JSONArray(rows.map { it.put("profile", scope.profile) })).toString())
+        } finally {
+            if (source !== client) source.closeNative()
         }
     }
 
@@ -1045,6 +1359,7 @@ class KeepConnectedService : Service() {
         const val STATUS_CONNECTED = "connected"
         const val STATUS_RECONNECTING = "reconnecting"
         const val STATUS_SIGNED_OUT = "signed_out"
+        internal const val MULTI_DELIVERY_KEY = "*"
         private const val CHANNEL_ID = "beacon_keep_connected"
         private const val NOTIFICATION_ID = 4082
         private const val SIGN_IN_NOTIFICATION_ID = 4083
@@ -1062,13 +1377,26 @@ class KeepConnectedService : Service() {
         @Volatile internal var clientFactoryForTest: ((AuthContext, AuthStore) -> BeaconClient)? = null
         @Volatile internal var applicationForTest: BeaconApplication? = null
         @Volatile private var activeInstance: KeepConnectedService? = null
+        // Kept in memory: a poll answer every few minutes must not rewrite preferences each time. The stored values below are
+        // the last process's checkpoint, and a restarted service reads them only until its first answer.
+        @Volatile private var lastResponseElapsed = 0L
+        @Volatile private var lastHeardWall = 0L
+
+        internal fun noteHeard() {
+            lastResponseElapsed = SystemClock.elapsedRealtime()
+            lastHeardWall = System.currentTimeMillis()
+        }
+        internal fun lastResponseAt(): Long = lastResponseElapsed
+        internal fun lastHeardAt(): Long = lastHeardWall
+        internal fun forgetHeard() { lastResponseElapsed = 0L; lastHeardWall = 0L }
 
         internal fun lifecycleContext(context: Context): Context = if (BuildConfig.DEBUG) applicationForTest ?: context.applicationContext else context.applicationContext
         private fun preferences(context: Context) = lifecycleContext(context).getSharedPreferences(PREFS, Context.MODE_PRIVATE)
         fun isEnabled(context: Context): Boolean = preferences(context).getBoolean(KEY_ENABLED, false)
         fun status(context: Context): String {
             val prefs = preferences(context)
-            return freshKeepConnectedStatus(prefs.getString(KEY_STATUS, STATUS_OFF) ?: STATUS_OFF, prefs.getLong(KEY_LAST_RESPONSE, 0), SystemClock.elapsedRealtime())
+            val answered = maxOf(lastResponseElapsed, prefs.getLong(KEY_LAST_RESPONSE, 0))
+            return freshKeepConnectedStatus(prefs.getString(KEY_STATUS, STATUS_OFF) ?: STATUS_OFF, answered, SystemClock.elapsedRealtime())
         }
         fun failureReason(context: Context): String = preferences(context).getString(KEY_REASON, "").orEmpty()
         fun isEnabledFor(context: Context, scope: Scope): Boolean {
@@ -1351,7 +1679,8 @@ internal object DeliveryLog {
     fun markHeard(context: Context, now: Long = System.currentTimeMillis()) { prefs(context).edit().putLong(KEY_HEARD, now).apply() }
     /** The newest sign of life from Hermes: a poll answer, a status read or an alert. */
     fun heardAt(context: Context): Long = maxOf(
-        prefs(context).getLong(KEY_HEARD, 0), KeepConnectedService.lifecycleContext(context).getSharedPreferences(KeepConnectedService.PREFS, Context.MODE_PRIVATE).getLong(KeepConnectedService.KEY_HEARD_AT, 0), lastAlertAt(context))
+        prefs(context).getLong(KEY_HEARD, 0), KeepConnectedService.lifecycleContext(context).getSharedPreferences(KeepConnectedService.PREFS, Context.MODE_PRIVATE).getLong(KeepConnectedService.KEY_HEARD_AT, 0),
+        KeepConnectedService.lastHeardAt(), lastAlertAt(context))
     fun setHeld(context: Context, count: Int) { prefs(context).edit().putInt(KEY_HELD, count.coerceAtLeast(0)).apply() }
     fun held(context: Context): Int = prefs(context).getInt(KEY_HELD, 0)
     fun recordDropped(context: Context, now: Long = System.currentTimeMillis()) { prefs(context).edit().putLong(KEY_DROPPED, now).apply() }
@@ -1367,6 +1696,7 @@ internal object DeliveryLog {
     internal fun clearAccountTimes(delivery: android.content.SharedPreferences, keep: android.content.SharedPreferences) {
         delivery.edit().remove(KEY_LAST_ALERT).remove(KEY_HEARD).remove(KEY_TEST_EVENT).remove(KEY_TEST_AT).remove(KEY_HELD).remove(KEY_DROPPED).apply()
         keep.edit().remove(KeepConnectedService.KEY_HEARD_AT).apply()
+        KeepConnectedService.forgetHeard()
     }
 
     /** Remembers why the previous process ended; Android keeps only a few, so this runs at every start. */

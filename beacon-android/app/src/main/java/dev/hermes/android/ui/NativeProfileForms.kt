@@ -50,7 +50,7 @@ private val noCapitals = KeyboardOptions(capitalization = KeyboardCapitalization
                     Text("${uiText("Start from")}: ${if (from.isBlank()) uiText("Empty") else profiles.firstOrNull { it.first == from }?.second ?: from}", Modifier.weight(1f))
                     Icon(Icons.Rounded.ArrowDropDown, null)
                 }
-                DropdownMenu(choosing, { choosing = false }) {
+                GlassDropdownMenu(choosing, { choosing = false }) {
                     DropdownMenuItem({ Text(uiText("Empty")) }, onClick = { from = ""; choosing = false })
                     profiles.forEach { (id, label) -> DropdownMenuItem({ Text(label) }, onClick = { from = id; choosing = false }, modifier = Modifier.testTag("new-profile-from:$id")) }
                 }

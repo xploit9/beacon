@@ -5,16 +5,41 @@ import json
 import math
 import re
 import unicodedata
+from contextlib import asynccontextmanager
 from fastapi import APIRouter, HTTPException, Request
 
 CANONICAL_TITLE = 'Bot Chat'
-CHAT_LOCK = asyncio.Lock()
 SPACE_PAGE_SIZE = 100
 SPACE_SCAN_PAGES = 10
 SPACE_SCAN_LIMIT = SPACE_PAGE_SIZE * SPACE_SCAN_PAGES
 
 
 RESERVED_HANDLES = frozenset({'all', 'everyone', 'user'})
+
+
+class _KeyedLocks:
+    """One lock per key; a key's lock goes away once nobody holds or waits for it."""
+
+    def __init__(self):
+        self._entries = {}
+
+    @asynccontextmanager
+    async def hold(self, key):
+        entry = self._entries.get(key)
+        if entry is None:
+            entry = self._entries[key] = [asyncio.Lock(), 0]
+        entry[1] += 1
+        try:
+            async with entry[0]:
+                yield
+        finally:
+            entry[1] -= 1
+            if entry[1] == 0:
+                self._entries.pop(key, None)
+
+
+# A room's rename and delete serialize with each other, never with another room's (CHAT-121 P5).
+CHAT_LOCKS = _KeyedLocks()
 PLAIN_LETTERS = str.maketrans({'đ': 'd', 'ł': 'l', 'ø': 'o', 'ı': 'i', 'æ': 'ae', 'œ': 'oe', 'ð': 'd', 'þ': 'th'})
 
 
@@ -195,7 +220,7 @@ def build_router(identity, body, native, principal_for):
                 or not isinstance(event, str) or not 1 <= len(event) <= 100
                 or any(c not in 'abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-_' for c in event)):
             raise HTTPException(400, 'Enter a shared-space name of up to 120 characters')
-        async with CHAT_LOCK:
+        async with CHAT_LOCKS.hold(('space', rid)):
             owner, provider, profile, rid, state = await room(request, rid)
             current = state['room'].get('name')
             if current not in (expected, name.strip()):
@@ -223,7 +248,7 @@ def build_router(identity, body, native, principal_for):
             raise HTTPException(400, 'A confirmed shared-space name and stable deletion identity are required')
         if not isinstance(rid, str) or not rid or len(rid) > 128:
             raise HTTPException(400, 'Choose a native shared space')
-        async with CHAT_LOCK:
+        async with CHAT_LOCKS.hold(('space', rid)):
             state = await rpc(owner, provider, profile, 'groups.state', room_id=rid, include_disbanded=True)
             current = state.get('room') or {}
             if not isinstance(current, dict) or current.get('room_id') != rid:
@@ -353,7 +378,7 @@ def build_router(identity, body, native, principal_for):
                     return winner
                 raise
         try:
-            async with CHAT_LOCK:
+            async with CHAT_LOCKS.hold(('chat', owner, provider, bot)):
                 stored = await asyncio.to_thread(canonical)
         except LookupError:
             raise HTTPException(409, "This Bot Chat can't be opened right now.") from None

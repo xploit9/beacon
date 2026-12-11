@@ -34,7 +34,7 @@ class ProfileBeaconDeviceTest {
         check(beacon.isNotBlank()) { "The demo has no assistant chat" }
         compose.runOnIdle { vm.switchProfile("work") }
         compose.waitUntil(60_000) { vm.ui.value.profile == "work" && vm.client?.scope?.profile == "work" }
-        compose.runOnIdle { vm.tab("Beacon") }
+        compose.runOnIdle { vm.openAssistant() }
         val seen = mutableListOf<String>()
         withTimeout(60_000) {
             while (true) {

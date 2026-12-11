@@ -205,7 +205,7 @@ internal fun suggestedRolesOffered(catalog: List<SuggestedRole>, taken: Collecti
 internal class RowAction(val label: String, val tag: String, val danger: Boolean = false, val divider: Boolean = false, val enabled: Boolean = true, val onClick: () -> Unit)
 
 @Composable private fun RowMenu(expanded: Boolean, onDismiss: () -> Unit, actions: List<RowAction>, tag: String) {
-    DropdownMenu(expanded, onDismiss, modifier = Modifier.testTag(tag)) {
+    GlassDropdownMenu(expanded, onDismiss, modifier = Modifier.testTag(tag)) {
         actions.forEach { action ->
             if (action.divider) HorizontalDivider()
             DropdownMenuItem({ Text(action.label, color = if (action.danger) MaterialTheme.colorScheme.error else Color.Unspecified) }, onClick = { onDismiss(); action.onClick() }, enabled = action.enabled, modifier = Modifier.testTag(action.tag))

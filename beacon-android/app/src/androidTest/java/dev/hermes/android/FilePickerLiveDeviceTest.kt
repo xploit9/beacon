@@ -187,13 +187,15 @@ class FilePickerLiveDeviceTest {
             when {
                 decline != null -> tap(decline)
                 done != null -> {
-                    val reservation = (directory.listFiles().orEmpty().toSet() - previous).single()
+                    val reservation = (directory.listFiles().orEmpty().toSet() - previous)
+                        .single { !it.name.endsWith(CAMERA_PENDING_SUFFIX) }
                     capture("camera-review")
                     tap(done)
                     return reservation
                 }
                 shutter != null && cancel -> {
-                    val reservation = (directory.listFiles().orEmpty().toSet() - previous).single()
+                    val reservation = (directory.listFiles().orEmpty().toSet() - previous)
+                        .single { !it.name.endsWith(CAMERA_PENDING_SUFFIX) }
                     shell("input keyevent KEYCODE_BACK")
                     return reservation
                 }

@@ -320,18 +320,24 @@ def native_trust_prompts(tool, arguments):
     Current and prior supported native sources append the call's arguments through their own
     renderer whenever the call has any. An empty call has only the head sentence. A prompt for
     different arguments, or a header-only prompt for a call that has arguments, never matches."""
-    head = (f"MCP tool '{tool['_raw']}' on UNTRUSTED server '{tool['_server']}' wants to run. "
-            'This tool is write-capable (no readOnlyHint=true annotation) and may modify external state.')
-    if not arguments:
-        return {head}
+    head = f"MCP tool '{tool['_raw']}' on UNTRUSTED server '{tool['_server']}' wants to run. "
+    warning = 'This tool is write-capable (no readOnlyHint=true annotation) and may modify external state.'
     try:
         try:
-            from tools.mcp_tool_handlers import _format_trust_gate_arguments
+            from tools.mcp.policy import _format_trust_gate_arguments, _raw_tool_read_only_hint
         except ImportError:
-            from tools.mcp.handlers import _format_trust_gate_arguments
+            if not arguments:
+                return {head + warning}
+            try:
+                from tools.mcp.handlers import _format_trust_gate_arguments
+            except ImportError:
+                from tools.mcp_tool_handlers import _format_trust_gate_arguments
+        else:
+            if _raw_tool_read_only_hint(tool['_server'], tool['_raw']):
+                warning = 'Server-declared readOnlyHint=true is ignored on untrusted servers; this tool may modify external state.'
+        return {head + warning + ('\n\nArguments:\n' + _format_trust_gate_arguments(arguments) if arguments else '')}
     except Exception:
         return set()  # No renderer means no exact proof: fail closed, never accept a weaker prompt.
-    return {head + '\n\nArguments:\n' + _format_trust_gate_arguments(arguments)}
 
 
 def safe(value, limit):
@@ -925,12 +931,74 @@ def seconds(value, default):
 
 def _mcp_config_helpers():
     try:
-        from tools.mcp_tool_config import _load_mcp_config
-        from tools.mcp_tool_common import mcp_server_enabled
+        from tools.mcp import mcp_server_enabled
+        from tools.mcp.transport import _load_mcp_config
     except ImportError:
-        from tools.mcp.config import _load_mcp_config
-        from tools.mcp.common import mcp_server_enabled
+        try:
+            from tools.mcp.config import _load_mcp_config
+            from tools.mcp.common import mcp_server_enabled
+        except ImportError:
+            from tools.mcp_tool_config import _load_mcp_config
+            from tools.mcp_tool_common import mcp_server_enabled
     return _load_mcp_config, mcp_server_enabled
+
+
+def _legacy_mcp_client():
+    try:
+        from tools.mcp import client
+    except ImportError:
+        from tools import mcp_tool as client
+    return client
+
+
+def _mcp_scope_key():
+    try:
+        from tools.mcp.models import _resolve_server_key
+    except ImportError:
+        try:
+            from tools.mcp.scope import _resolve_server_key
+        except ImportError:
+            from tools.mcp_tool_scope import _resolve_server_key
+    return _resolve_server_key
+
+
+def mcp_tool_metadata():
+    """Native maps used to identify a registered tool and recover its scoped read-only hint."""
+    try:
+        from tools.mcp import get_runtime_store
+    except ImportError:
+        client = _legacy_mcp_client()
+        names, hints = client._mcp_tool_server_names, client._tool_read_only_hints
+    else:
+        store = get_runtime_store()
+        names, hints = store.tool_server_names, store.tool_read_only_hints
+    try:
+        from tools.mcp.schema import mcp_prefixed_tool_name
+    except ImportError:
+        from tools.mcp_tool_schema import mcp_prefixed_tool_name
+    return names, hints, mcp_prefixed_tool_name
+
+
+def _mcp_connections():
+    try:
+        from tools.mcp import get_runtime_store
+        from tools.mcp.models import _DEFAULT_CONNECT_TIMEOUT
+    except ImportError:
+        client = _legacy_mcp_client()
+        return client._lock, client._servers, client._lazy_server_configs, getattr(client, '_DEFAULT_CONNECT_TIMEOUT', 60)
+    store = get_runtime_store()
+    return store.lock, store.servers, store.lazy_configs, _DEFAULT_CONNECT_TIMEOUT
+
+
+def _mcp_route_helpers():
+    try:
+        from tools.mcp.handlers import _same_server_route, _make_tool_filter, _normalize_server_trust
+    except ImportError:
+        try:
+            from tools.mcp.registration import _same_server_route, _make_tool_filter, _normalize_server_trust
+        except ImportError:
+            from tools.mcp_tool_registration import _same_server_route, _make_tool_filter, _normalize_server_trust
+    return _same_server_route, _make_tool_filter, _normalize_server_trust
 
 
 def hermes_schema_cache():
@@ -939,13 +1007,18 @@ def hermes_schema_cache():
     These are private Hermes names: compat.py and the contract test read them from Hermes' source so a release that moves one is named."""
     try:
         try:
-            from tools.mcp_schema_cache import _cache_path, config_fingerprint
-            from tools.mcp_tool_discovery import _forget_lazy_server
-            from tools.mcp_tool_registration import _register_from_cache_sync
+            from tools.mcp.schema import _cache_path, config_fingerprint
+            from tools.mcp.manager import _forget_lazy_server
+            from tools.mcp.handlers import _register_from_cache_sync
         except ImportError:
-            from tools.mcp.schema_cache import _cache_path, config_fingerprint
-            from tools.mcp.discovery import _forget_lazy_server
-            from tools.mcp.registration import _register_from_cache_sync
+            try:
+                from tools.mcp.schema_cache import _cache_path, config_fingerprint
+                from tools.mcp.discovery import _forget_lazy_server
+                from tools.mcp.registration import _register_from_cache_sync
+            except ImportError:
+                from tools.mcp_schema_cache import _cache_path, config_fingerprint
+                from tools.mcp_tool_discovery import _forget_lazy_server
+                from tools.mcp_tool_registration import _register_from_cache_sync
     except Exception:
         return None
     return _cache_path,config_fingerprint,_forget_lazy_server,_register_from_cache_sync
@@ -1033,26 +1106,35 @@ def _ready_mcp_loop():
     """Native startup publishes its loop before it runs; admit no connection/tool until a callback proves readiness."""
     from fastapi import HTTPException
     try:
-        from tools import mcp_tool as core
-        from tools.mcp_tool_loop import _ensure_mcp_loop
+        from tools.mcp import get_runtime_store
+        from tools.mcp import runtime as core
+        from tools.mcp.runtime import _ensure_mcp_loop
     except ImportError:
-        from tools.mcp import client as core
-        from tools.mcp.loop import _ensure_mcp_loop
+        core = _legacy_mcp_client()
+        try:
+            from tools.mcp.loop import _ensure_mcp_loop
+        except ImportError:
+            from tools.mcp_tool_loop import _ensure_mcp_loop
+        state = core
+        lock_attr, loop_attr, thread_attr = '_lock', '_mcp_loop', '_mcp_thread'
+    else:
+        state = get_runtime_store()
+        lock_attr, loop_attr, thread_attr = 'lock', 'loop', 'thread'
     deadline=time.monotonic()+MCP_LOOP_START_WAIT
     admitted=False
-    generation,owner,native_lock=BOOT,sys.modules.get(__name__),core._lock
+    generation,owner,native_lock=BOOT,sys.modules.get(__name__),getattr(state,lock_attr)
     core_name=getattr(core,'__name__','tools.mcp_tool')
     starter=MCP_LOOP_START_POOL
     def valid():
         return (BOOT==generation and sys.modules.get(__name__) is owner and
-                sys.modules.get(core_name) is core and core._lock is native_lock and
+                sys.modules.get(core_name) is core and getattr(state,lock_attr) is native_lock and
                 MCP_LOOP_START_POOL is starter and not getattr(starter,'_closed',False))
     def current():
         remaining=deadline-time.monotonic()
         if not valid() or remaining<=0 or not native_lock.acquire(timeout=remaining): raise TimeoutError()
         try:
             if not valid(): raise RuntimeError()
-            return core._mcp_loop,core._mcp_thread
+            return getattr(state,loop_attr),getattr(state,thread_attr)
         finally: native_lock.release()
     try:
         loop,thread=current()
@@ -1144,10 +1226,7 @@ class NativeMcp:
         Generation-only bumps keep a settled list; an added, removed or changed definition invalidates it."""
         try:
             from hermes_cli.config import load_config_readonly
-            try:
-                from tools.mcp_tool_config import _load_mcp_config
-            except ImportError:
-                from tools.mcp.config import _load_mcp_config
+            _load_mcp_config, _ = _mcp_config_helpers()
             from tools.registry import registry
             usable=hermes_schema_cache() is not None
             definitions=digest(sorted((entry.name,entry.toolset,entry.schema) for entry in registry.get_all_entries()))
@@ -1171,12 +1250,8 @@ class NativeMcp:
         if parts is None: return None
         cache_path,fingerprint_of,forget,register=parts
         try:
-            try:
-                from tools import mcp_tool as core
-                from tools.mcp_tool_scope import _resolve_server_key
-            except ImportError:
-                from tools.mcp import client as core
-                from tools.mcp.scope import _resolve_server_key
+            _resolve_server_key = _mcp_scope_key()
+            connection_lock, live_servers, cached_servers, _ = _mcp_connections()
             _load_mcp_config, mcp_server_enabled = _mcp_config_helpers()
             from tools.registry import registry
             scope=registry.current_scope_key()
@@ -1191,9 +1266,9 @@ class NativeMcp:
             for name,cfg in servers.items():
                 try:
                     key=_resolve_server_key(name)
-                    with core._lock:
-                        live=key in core._servers
-                        lazy=core._lazy_server_configs.get(key)
+                    with connection_lock:
+                        live=key in live_servers
+                        lazy=cached_servers.get(key)
                     if live: continue  # connected in this process: its tools are the live ones
                     entry=data.get(name)
                     fingerprint=fingerprint_of(cfg)
@@ -1240,9 +1315,12 @@ class NativeMcp:
         when the server answers. The cached list keeps serving until then."""
         try:
             try:
-                from tools.mcp_tool_discovery import _ensure_lazy_server_connected
+                from tools.mcp.manager import _ensure_lazy_server_connected
             except ImportError:
-                from tools.mcp.discovery import _ensure_lazy_server_connected
+                try:
+                    from tools.mcp.discovery import _ensure_lazy_server_connected
+                except ImportError:
+                    from tools.mcp_tool_discovery import _ensure_lazy_server_connected
             from tools.registry import registry
             scope=registry.current_scope_key()
         except Exception:
@@ -1263,17 +1341,18 @@ class NativeMcp:
     def catalog(self, discover=True):
         try:
             try:
-                from tools import mcp_tool as core
-                from tools.mcp_tool_discovery import discover_mcp_tools
-                from tools.mcp_tool_registration import _same_server_route, _make_tool_filter, _normalize_server_trust
-                from tools.mcp_tool_scope import _resolve_server_key
-                from tools.mcp_tool_handlers import _tool_is_read_only
+                from tools.mcp import discover_mcp_tools
+                from tools.mcp.policy import _tool_is_read_only
             except ImportError:
-                from tools.mcp import client as core
-                from tools.mcp.discovery import discover_mcp_tools
-                from tools.mcp.registration import _same_server_route, _make_tool_filter, _normalize_server_trust
-                from tools.mcp.scope import _resolve_server_key
-                from tools.mcp.handlers import _tool_is_read_only
+                try:
+                    from tools.mcp.discovery import discover_mcp_tools
+                    from tools.mcp.handlers import _tool_is_read_only
+                except ImportError:
+                    from tools.mcp_tool_discovery import discover_mcp_tools
+                    from tools.mcp_tool_handlers import _tool_is_read_only
+            _same_server_route, _make_tool_filter, _normalize_server_trust = _mcp_route_helpers()
+            _resolve_server_key = _mcp_scope_key()
+            _, live_servers, cached_servers, default_connect_timeout = _mcp_connections()
             _load_mcp_config, mcp_server_enabled = _mcp_config_helpers()
         except ImportError as error:
             logger.warning('Beacon could not load the Hermes MCP catalogue (%s)', error.name or 'missing binding')
@@ -1287,8 +1366,8 @@ class NativeMcp:
         if discover:
             if state is None:
                 # Native discovery skips connected/lazy servers; metadata-only fallback needs no loop.
-                if any(mcp_server_enabled(cfg) and _resolve_server_key(name) not in core._servers
-                       and _resolve_server_key(name) not in core._lazy_server_configs for name,cfg in config.items()):
+                if any(mcp_server_enabled(cfg) and _resolve_server_key(name) not in live_servers
+                       and _resolve_server_key(name) not in cached_servers for name,cfg in config.items()):
                     _ready_mcp_loop()
                 discover_mcp_tools()
             else:
@@ -1325,8 +1404,8 @@ class NativeMcp:
                 served[server] = None
                 if mcp_server_enabled(cfg):
                     key = _resolve_server_key(server)
-                    live = core._servers.get(key)
-                    cached = core._lazy_server_configs.get(key)
+                    live = live_servers.get(key)
+                    cached = cached_servers.get(key)
                     if (_same_server_route(live, cfg, cross_profile=False) if live is not None else cached == cfg):
                         served[server] = (_make_tool_filter(server, cfg), live is None)
             if served[server] is None or not served[server][0](raw):
@@ -1364,7 +1443,7 @@ class NativeMcp:
                  '_server':server, '_raw':raw, '_server_order':server_order.get(server, len(server_order)),
                  '_trust':trust}
             # A server Hermes has not started yet connects inside the first call to one of its tools, within that call's deadline.
-            if served[server][1]: row['_connect_timeout']=seconds(cfg.get('connect_timeout'),getattr(core,'_DEFAULT_CONNECT_TIMEOUT',60))
+            if served[server][1]: row['_connect_timeout']=seconds(cfg.get('connect_timeout'),default_connect_timeout)
             return row
         for entry in registry.get_all_entries():
             # Every field of a tool is its server's own: one with a name, schema or timeout of an unexpected type leaves only
@@ -1942,7 +2021,7 @@ class Gateway:
                     WHERE (c.id IS NULL OR c.closed=1 OR c.created<?)
                     AND json_extract(r.payload,'$.status')!='running'
                     AND COALESCE(json_extract(r.payload,'$._follow_job'),'')=''
-                    ORDER BY r.updated LIMIT ?''',(time.time()-4*3600,total-MAX_RECEIPTS+1)).fetchall()
+                    ORDER BY r.updated,r.rowid LIMIT ?''',(time.time()-4*3600,total-MAX_RECEIPTS+1)).fetchall()
                 conn.executemany('DELETE FROM tool_receipts WHERE rowid=?',expired)
                 remaining=conn.execute('SELECT COUNT(*) FROM tool_receipts').fetchone()[0]
                 if remaining>=MAX_RECEIPTS:

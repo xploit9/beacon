@@ -112,7 +112,7 @@ class AgentApprovalActivity : ComponentActivity() {
             CompositionLocalProvider(LocalAssistantName provides preferences.assistantName) {
                 NativeLocalization(nativeLanguageFor(LocalConfiguration.current.locales[0])) {
                     BeaconTheme(dark, preferences.skin) {
-                        ApprovalDialogScreen(ui, onAnswer = model::answer, onClose = model::close)
+                        ApprovalDialogScreen(ui, onAnswer = model::answer, onClose = model::close, onShown = model::cardShown)
                     }
                 }
             }
@@ -171,6 +171,8 @@ internal class ApprovalDialogModel(application: Application) : AndroidViewModel(
     private var current: AgentApproval? = null
     private var phase: CardPhase = CardPhase.Asking
     private var shownAt = 0L
+    /** When the card on screen was first composed, so the guard starts at the frame the owner can see, never before it. */
+    private var shownFrameAt = 0L
     private var answeredAt = 0L
     private var watcher: Job? = null
     private var opened = false
@@ -180,6 +182,9 @@ internal class ApprovalDialogModel(application: Application) : AndroidViewModel(
     private var closing = false
 
     private fun now() = SystemClock.elapsedRealtime()
+    private fun guardFrom() = maxOf(shownAt, shownFrameAt)
+    /** The card the owner can see just composed: its guard window starts now, not when the state picked it. */
+    fun cardShown(id: String) { if (current?.id == id && shownFrameAt == 0L) shownFrameAt = now() }
 
     fun open(source: String?, focus: String?) {
         if (source != null) this.source = source
@@ -263,7 +268,7 @@ internal class ApprovalDialogModel(application: Application) : AndroidViewModel(
                 return
             }
             // Every new card waits a moment before it takes an answer: the owner's tap in Beacon, or on the card before, never lands on it.
-            current = next; shown = next; phase = CardPhase.Asking; shownAt = now; everShown = true
+            current = next; shown = next; phase = CardPhase.Asking; shownAt = now; shownFrameAt = 0L; everShown = true
         }
         if (read) readOnce = true
         val record = shown ?: return
@@ -273,7 +278,7 @@ internal class ApprovalDialogModel(application: Application) : AndroidViewModel(
         _ui.value = DialogUi(
             card = ApprovalCardUi(record, phase, position = 1, count = 1 + others,
                 leftFraction = window?.let { (left.toFloat() / it).coerceIn(0f, 1f) }, leftSeconds = window?.let { left },
-                answerable = approvalAnswerable(shownAt, now)),
+                answerable = approvalAnswerable(guardFrom(), now)),
             loading = false,
         )
     }
@@ -282,7 +287,7 @@ internal class ApprovalDialogModel(application: Application) : AndroidViewModel(
         val link = link ?: return
         val record = current ?: return
         if (phase != CardPhase.Asking && (phase as? CardPhase.Problem)?.retry != true) return
-        if (!approvalAnswerable(shownAt, now())) return
+        if (!approvalAnswerable(guardFrom(), now())) return
         phase = CardPhase.Sending(approved)
         render()
         viewModelScope.launch {
@@ -338,7 +343,7 @@ internal class ApprovalDialogModel(application: Application) : AndroidViewModel(
  * The scrim and the card: at the bottom on a phone, where the thumb is, and centred at a readable width on an unfolded phone or a
  * tablet. A tap on the scrim does nothing (an answer is never given or dropped by a stray touch); Back closes it.
  */
-@Composable internal fun ApprovalDialogScreen(ui: DialogUi, onAnswer: (Boolean, String?) -> Unit, onClose: () -> Unit) {
+@Composable internal fun ApprovalDialogScreen(ui: DialogUi, onAnswer: (Boolean, String?) -> Unit, onClose: () -> Unit, onShown: (String) -> Unit = {}) {
     val scheme = MaterialTheme.colorScheme
     val scrim = Color.Black.copy(alpha = if (scheme.background.luminance() < .5f) .62f else .42f)
     val motion = rememberNativeMotionEnabled()
@@ -351,7 +356,7 @@ internal class ApprovalDialogModel(application: Application) : AndroidViewModel(
             when {
                 ui.card != null -> AnimatedContent(ui.card.record.id, label = "agent-approval-next",
                     transitionSpec = { if (motion) (fadeIn(tween(220)) + slideInVertically(tween(260)) { it / 6 }) togetherWith fadeOut(tween(120)) else fadeIn(tween(0)) togetherWith fadeOut(tween(0)) }) { id ->
-                    if (id == ui.card.record.id) AgentApprovalCard(ui.card, onAnswer, onClose, cardModifier)
+                    if (id == ui.card.record.id) AgentApprovalCard(ui.card, onAnswer, onClose, cardModifier, onShown)
                 }
                 ui.line != null -> Glass(cardModifier.testTag("agent-approval-gone")) {
                     Column(Modifier.padding(20.dp), verticalArrangement = Arrangement.spacedBy(16.dp)) {

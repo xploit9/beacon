@@ -270,10 +270,11 @@ class LostReplyChoiceUiTest {
         fixture.emitNativeEvent("message.start", JSONObject())
         compose.waitUntil(15_000) { vm.chat.value.messages.any { it.role == "user" && it.text == follower } }
         compose.waitForIdle()
-        // The read answered before the claim lands now (as an unguarded saved-chat read does).
-        val render = BeaconViewModel::class.java.declaredMethods.first { it.name == "renderSession" && it.parameterTypes.size == 6 }.apply { isAccessible = true }
+        // The read answered before the claim lands now (as an unguarded saved-chat read does). renderSession's last four parameters keep their defaults
+        // (no recovery check, no admission, mark ready, any selection); the Continuation is the tenth.
+        val render = BeaconViewModel::class.java.declaredMethods.first { it.name == "renderSession" && it.parameterTypes.size == 10 }.apply { isAccessible = true }
         runBlocking(kotlinx.coroutines.Dispatchers.Main) {
-            kotlin.coroutines.intrinsics.suspendCoroutineUninterceptedOrReturn<Any?> { cont -> render.invoke(vm, beforeClaim, chat, null, false, "", cont) }
+            kotlin.coroutines.intrinsics.suspendCoroutineUninterceptedOrReturn<Any?> { cont -> render.invoke(vm, beforeClaim, chat, null, false, "", null, null, true, null, cont) }
         }
         compose.waitForIdle()
         val followedDuring = vm.chat.value.streamId
@@ -312,9 +313,9 @@ class LostReplyChoiceUiTest {
         val session = response.optJSONObject("session") ?: response
         session.put("messages", JSONArray().put(json("role" to "assistant", "text" to text)))
         val revision = BeaconViewModel::class.java.getDeclaredField("chatHistoryRevision").apply { isAccessible = true }.getLong(vm)
-        val render = BeaconViewModel::class.java.declaredMethods.first { it.name == "renderSession" && it.parameterTypes.size == 6 }.apply { isAccessible = true }
+        val render = BeaconViewModel::class.java.declaredMethods.first { it.name == "renderSession" && it.parameterTypes.size == 10 }.apply { isAccessible = true }
         runBlocking(kotlinx.coroutines.Dispatchers.Main) {
-            kotlin.coroutines.intrinsics.suspendCoroutineUninterceptedOrReturn<Any?> { cont -> render.invoke(vm, response, scope, revision, false, "", cont) }
+            kotlin.coroutines.intrinsics.suspendCoroutineUninterceptedOrReturn<Any?> { cont -> render.invoke(vm, response, scope, revision, false, "", null, null, true, null, cont) }
         }
         assertEquals("an explicit-revision render shows the decoded messages", 1, vm.chat.value.messages.count { it.text == text })
     }
@@ -331,10 +332,10 @@ class LostReplyChoiceUiTest {
         }
         val older = response("Older projection", "o".repeat(8_000_000))
         val newer = response("Newer projection", "")
-        val render = BeaconViewModel::class.java.declaredMethods.first { it.name == "renderSession" && it.parameterTypes.size == 6 }.apply { isAccessible = true }
+        val render = BeaconViewModel::class.java.declaredMethods.first { it.name == "renderSession" && it.parameterTypes.size == 10 }.apply { isAccessible = true }
         suspend fun renderNow(value: JSONObject) {
             kotlin.coroutines.intrinsics.suspendCoroutineUninterceptedOrReturn<Unit> { cont ->
-                render.invoke(vm, value, scope, null, false, "", cont)
+                render.invoke(vm, value, scope, null, false, "", null, null, true, null, cont)
             }
         }
         val jobs = kotlinx.coroutines.CoroutineScope(kotlinx.coroutines.Dispatchers.Main)
@@ -477,6 +478,8 @@ class LostReplyChoiceUiTest {
     @Test fun removingTheWaitingMessageLetsTheLoneLostReplyClose() = withFixture { vm, fixture, scope ->
         fixture.lostPending = lost()
         val waiting = QueuedMessage("Never mind this one")
+        // Remove takes the row from the saved box (outbox 736146da), so the displayed queue has its saved copy, as a queued message always does.
+        runBlocking { app.cache.write(scope, "draft", Draft(queued = listOf(waiting)).encode(), protected = true) }
         compose.runOnIdle { flow<ChatState>(vm, "_chat").value = vm.chat.value.copy(queued = listOf(waiting)) }
         compose.runOnIdle { look(vm, scope) }
         compose.waitUntil(15_000) { vm.chat.value.lostWaiting }
@@ -968,7 +971,12 @@ class LostReplyChoiceUiTest {
         // the stream's quiet watcher ask Hermes first and take the one failed answer; the stream's own look then heard "working", and the line was rightly the
         // turn's own. The window is longer than any recovery here, so only the drop's own look can take the failure; the watcher still asks after it.
         compose.runOnIdle { field(vm, "streamSilenceMs", 30_000L); field(vm, "streamWatchMs", 500L) }
+        // join-reds: like Hermes, the turn saves the person's row when it starts, so the phone's reads for that row (readAdmittedRow) stop at the first.
+        // Without it they ran on through the drop, and one landing during the drop's own read made that read stale: the stream then subscribed again
+        // without its look and the one failure went to that subscription, which rightly says "Reconnecting…".
+        fixture.persistCanonicalUserRows = true
         followedTurn(vm, fixture)
+        compose.waitUntil(15_000) { vm.chat.value.queued.none { it.state == "accepted" && it.rowId.isBlank() } }
         fixture.sessionReadDelayMs = slowReadsMs
         val subscribed = fixture.eventSubscriptions.get()
         val before = fixture.nativeSocketMethods.toList()

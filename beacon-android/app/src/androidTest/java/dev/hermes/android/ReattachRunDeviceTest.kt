@@ -148,7 +148,7 @@ class ReattachRunDeviceTest {
 
     /** What the restarted app is: a new view model and a new client on the same fixture, with only the saved marker and history left from the first. */
     private fun restart(fixture: NativeExperienceFixture, showing: String? = null, then: (BeaconViewModel) -> Unit): BeaconViewModel {
-        val client = fixture.clientFor(fixture.client.auth, app.auth).also(clients::add)
+        val client = fixture.clientFor(app.auth.read(fixture.scope.origin), app.auth).also(clients::add)
         val vm = newViewModel(ViewModelStore(), fixture, client, showing)
         compose.runOnIdle { shown.value = vm; then(vm) }
         return vm
@@ -1013,9 +1013,9 @@ class ReattachRunDeviceTest {
     /**
      * R22 check 1, as the owner's Hermes does it (R23 Should 1). A reply runs a long tool and Hermes has saved the tool call before the tool runs, so the history holds the call and no result.
      * The person opens chat-b and then chat-a again, inside the old stream job's quiet window (the timer is 600 s here, the watch's period 5 s, so neither can be what answers). The old job is
-     * still registered but was started by an earlier open, so it follows nothing; the open must still ask Hermes at once: exactly two resumes (the ask, and the stream's own bind), Stop, one
-     * stream attach, and the stored row of the call reads Running (not "No result recorded"), as the only row for the tool. Stop interrupts chat-a's runtime and the turn settles once; the call that
-     * never got a result reads "No result recorded" again.
+     * still registered but was started by an earlier open, so it follows nothing; the open must still ask Hermes at once: two resumes, Stop, exactly one live follower for the reply (Root, 11 Dec:
+     * the one e6163149 carried while chat-a was away, or a new one, never two, nothing replayed), the words said after the reopen, and the stored row of the call reads Running (not
+     * "No result recorded"), as the only row for the tool. Stop interrupts chat-a's runtime and the turn settles once; the call that never got a result reads "No result recorded" again.
      */
     private fun reopenInsideTheQuietWindow(fixture: NativeExperienceFixture) {
         val vm = openChatA(fixture, watchMs = 5_000L)
@@ -1033,13 +1033,17 @@ class ReattachRunDeviceTest {
         val askedAfter = SystemClock.elapsedRealtime() - started
         within(vm, fixture, mark, deadline, "Stop did not come back") { vm.chat.value.streamId == runtime && stopShown() }
         val stopAfter = SystemClock.elapsedRealtime() - started
-        within(vm, fixture, mark, deadline, "The reply's stream was not followed again") { fixture.liveCollectorSubscriptions.get() > attached }
+        within(vm, fixture, mark, deadline, "No live follower serves the reopened chat") { fixture.liveFollowersOf(runtime).isNotEmpty() }
         within(vm, fixture, mark, deadline, "The stored row of the call does not read Running") { descriptions("tool-card-status") == listOf("Running") }
         val rowAfter = SystemClock.elapsedRealtime() - started
         assertEquals("The tool has one row, not a stored one and a live one", 1, descriptions("tool-card").size)
         val resumes = framesSince(fixture, mark, "session.resume").count { it.getJSONObject("params").string("session_id") == "chat-a" }
-        assertEquals("Reopening asks Hermes once and the stream binds once (measured on this deterministic fixture): ${seen(vm, fixture, mark)}", 2, resumes)
-        record("d_reopen_reopen", "asked after $askedAfter ms, Stop after $stopAfter ms, stored row Running after $rowAfter ms, $resumes session.resume, ${fixture.liveCollectorSubscriptions.get() - attached} stream attach")
+        assertEquals("Reopening resumes chat-a twice (measured on this deterministic fixture), never once per watch tick or replay: ${seen(vm, fixture, mark)}", 2, resumes)
+        val added = oneFollowerServes(vm, fixture, mark, attached)
+        val said = "Back on the long check."
+        fixture.emitNativeEvent("message.delta", json("text" to said))
+        within(vm, fixture, mark, SystemClock.elapsedRealtime() + reopenBudgetMs, "The words said after the reopen did not show") { vm.chat.value.liveText.contains(said) }
+        record("d_reopen_reopen", "asked after $askedAfter ms, Stop after $stopAfter ms, stored row Running after $rowAfter ms, $resumes session.resume, $added new stream attach, one live follower")
 
         compose.onNodeWithTag("message-stop").performClick()
         await(vm, fixture, "Stop did not interrupt chat-a's runtime") { framesSince(fixture, mark, "session.interrupt").any { it.getJSONObject("params").string("session_id") == runtime } }
@@ -1048,15 +1052,14 @@ class ReattachRunDeviceTest {
         within(vm, fixture, mark, SystemClock.elapsedRealtime() + 5_000L, "The reply does not show exactly once") { repliesShown() == 1 }
         within(vm, fixture, mark, SystemClock.elapsedRealtime() + 5_000L, "The call that never got a result does not read No result recorded once the turn ended") { descriptions("tool-card-status") == listOf("No result recorded") }
         assertEquals("Stop interrupted the turn once", 1, framesSince(fixture, mark, "session.interrupt").size)
-        assertEquals("One stream followed the reopened chat, and no second one replaced it", attached + 1, fixture.liveCollectorSubscriptions.get())
+        assertEquals("No second stream replaced the one serving the reopened chat", attached + added, fixture.liveCollectorSubscriptions.get())
         compose.onAllNodesWithTag("message-stop").assertCountEquals(0)
     }
 
     /**
-     * R22 check 2. The same chat is selected again mid-turn (a reconnect or a refresh) and Hermes has saved the tool call by then. The old job was started by an earlier open, so the watch (500 ms
-     * here) must replace it with a current one: Stop, the words said after the re-select, and exactly one new stream attach, which stays one over the next two watch periods (R23 Nice 1: the
-     * watch does not re-attach on every tick). The view model's own request.current() compares the chat only, so on F7 too the old job still delivers the words here (the RED run showed it);
-     * the new attach is what tells the two builds apart.
+     * R22 check 2. The same chat is selected again mid-turn (a reconnect or a refresh) and Hermes has saved the tool call by then: Stop, the words said after the re-select, and exactly one
+     * live follower (Root, 11 Dec: the carried one or a new one, never two, nothing replayed), still one with no further attach over the next two watch periods of 500 ms (R23 Nice 1: the
+     * watch does not re-attach on every tick).
      */
     private fun sameChatSelectedMidTurn(fixture: NativeExperienceFixture) {
         val vm = openChatA(fixture, watchMs = 500L)
@@ -1072,13 +1075,57 @@ class ReattachRunDeviceTest {
         within(vm, fixture, mark, deadline, "Stop did not come back") { vm.chat.value.streamId == runtime && stopShown() }
         val stopAfter = SystemClock.elapsedRealtime() - started
         within(vm, fixture, mark, deadline, "The words said after the re-select did not show") { vm.chat.value.liveText.contains(said) }
-        within(vm, fixture, mark, deadline, "The reply's stream was not followed again") { fixture.liveCollectorSubscriptions.get() > attached }
-        // Two more watch periods (500 ms each), read from the clock: the one attach must stay the one attach.
+        within(vm, fixture, mark, deadline, "No live follower serves the re-selected chat") { fixture.liveFollowersOf(runtime).isNotEmpty() }
+        val added = oneFollowerServes(vm, fixture, mark, attached)
+        // Two more watch periods (500 ms each), read from the clock: still the one follower, and no attach on any tick.
         val replaced = SystemClock.elapsedRealtime()
         compose.waitUntil(5_000L) { SystemClock.elapsedRealtime() - replaced >= 1_000L }
-        assertEquals("The re-select re-attached exactly once, not on every watch tick: ${seen(vm, fixture, mark)}", attached + 1, fixture.liveCollectorSubscriptions.get())
-        record("d_reopen_reselect", "Stop and the new words after $stopAfter ms, ${framesSince(fixture, mark, "session.resume").size} session.resume, ${fixture.liveCollectorSubscriptions.get() - attached} stream attach (still one after 2 watch periods)")
+        assertEquals("No watch tick attached again: ${seen(vm, fixture, mark)}", added, oneFollowerServes(vm, fixture, mark, attached))
+        record("d_reopen_reselect", "Stop and the new words after $stopAfter ms, ${framesSince(fixture, mark, "session.resume").size} session.resume, $added new stream attach, one live follower after 2 watch periods")
         finishTheTurn(vm, fixture)
+    }
+
+    /** Root, 11 Dec: exactly one live follower serves chat-a's reply (the carried one or a new one), never two, and a carried one replays nothing. Returns the new attaches since [attached]. */
+    private fun oneFollowerServes(vm: BeaconViewModel, fixture: NativeExperienceFixture, mark: Int, attached: Int): Int {
+        val followers = fixture.liveFollowersOf(runtime)
+        val added = fixture.liveCollectorSubscriptions.get() - attached
+        assertEquals("Exactly one live follower serves the chat, never two: sockets $followers; ${seen(vm, fixture, mark)}", 1, followers.size)
+        assertTrue("At most one new attach, not $added: ${seen(vm, fixture, mark)}", added <= 1)
+        if (added == 0) assertTrue("The carried follower replays nothing: ${seen(vm, fixture, mark)}", framesSince(fixture, mark, "session.events.since").isEmpty())
+        return added
+    }
+
+    /**
+     * Root, 11 Dec: the carry must not hide a dead stream. chat-a's reply loses its stream while chat-b is open ([lose]: the socket drops, or the stream job ends); opening chat-a again
+     * attaches exactly once, one live follower serves it, and the words said after the reopen show. The watch's period is 5 s, so only the reopen can be what attaches in time.
+     */
+    private fun aStreamLostWhileAwayIsFollowedOnceOnReturn(fixture: NativeExperienceFixture, lose: (BeaconViewModel) -> Unit) {
+        val vm = openChatA(fixture, watchMs = 5_000L)
+        sendAndRunALongTool(vm, fixture)
+        compose.runOnIdle { vm.selectSession("chat-b") }
+        await(vm, fixture, "chat-b not opened") { vm.chat.value.sessionId == "chat-b" && vm.chat.value.projectionReady && vm.chat.value.messages.isNotEmpty() }
+        runBlocking { withTimeout(15_000) { selectionJob(vm)?.join() } }
+        val attached = fixture.liveCollectorSubscriptions.get()
+        lose(vm)
+        val mark = fixture.requests.size
+        val started = SystemClock.elapsedRealtime()
+        compose.runOnIdle { vm.selectSession("chat-a") }
+        within(vm, fixture, mark, started + reopenBudgetMs, "Stop did not come back") { vm.chat.value.streamId == runtime && stopShown() }
+        within(vm, fixture, mark, started + reopenBudgetMs, "The lost stream was not followed again") { fixture.liveCollectorSubscriptions.get() > attached && fixture.liveFollowersOf(runtime).size == 1 }
+        val followedAfter = SystemClock.elapsedRealtime() - started
+        val said = "Back on the long check."
+        fixture.emitNativeEvent("message.delta", json("text" to said))
+        within(vm, fixture, mark, SystemClock.elapsedRealtime() + reopenBudgetMs, "The words said after the reopen did not show") { vm.chat.value.liveText.contains(said) }
+        assertEquals("The lost stream was attached again exactly once: ${seen(vm, fixture, mark)}", attached + 1, fixture.liveCollectorSubscriptions.get())
+        assertEquals("One live follower serves the chat: ${fixture.liveFollowersOf(runtime)}", 1, fixture.liveFollowersOf(runtime).size)
+        record("d_reopen_lost", "followed again after $followedAfter ms, ${fixture.liveCollectorSubscriptions.get() - attached} stream attach, one live follower")
+        finishTheTurn(vm, fixture)
+    }
+    /** The reply's stream job ends on its own while the chat is away (as its quiet timer would end it), its socket closed with it. */
+    private fun endTheStreamJob(vm: BeaconViewModel, fixture: NativeExperienceFixture) = compose.runOnIdle {
+        @Suppress("UNCHECKED_CAST")
+        val streams = BeaconViewModel::class.java.getDeclaredField("streams").apply { isAccessible = true }.get(vm) as Map<String, Job>
+        checkNotNull(streams[fixture.scope.session("chat-a").key]) { "No stream job for chat-a" }.cancel()
     }
 
     /**
@@ -1112,16 +1159,34 @@ class ReattachRunDeviceTest {
     @Test fun aRunningChatOpenedAgainIsFollowedAtOnceAndANormalTurnIsNeverReattached() = withFixture { fixture ->
         val savedRows = fixture.sessions.getValue("chat-a").getJSONArray("messages").length()
         val failures = mutableListOf<String>()
-        // Each check runs on its own view model and reports on its own, so one device run shows which of the three a change breaks.
-        listOf<Pair<String, () -> Unit>>(
+        // Each check runs on its own view model and reports on its own, so one device run shows which of them a change breaks.
+        val checks = listOf<Pair<String, () -> Unit>>(
             "Opened again inside the quiet window" to { reopenInsideTheQuietWindow(fixture) },
             "The same chat selected again mid-turn" to { sameChatSelectedMidTurn(fixture) },
             "A normal turn is never re-attached" to { aNormalTurnIsNeverReattached(fixture) },
-        ).forEach { (name, check) ->
+            "A stream whose socket dropped while away is followed once on return" to { aStreamLostWhileAwayIsFollowedOnceOnReturn(fixture) { fixture.dropActiveNativeStream() } },
+            "A stream that ended while away is followed once on return" to { aStreamLostWhileAwayIsFollowedOnceOnReturn(fixture) { endTheStreamJob(it, fixture) } },
+        )
+        checks.forEach { (name, check) ->
             try { check() } catch (error: Throwable) { failures += "$name -> ${error.message}" }
             finally { cleanForTheNextCheck(fixture, savedRows) }
         }
-        assertTrue("${failures.size} of 3 checks failed:\n" + failures.joinToString("\n"), failures.isEmpty())
+        assertTrue("${failures.size} of ${checks.size} checks failed:\n" + failures.joinToString("\n"), failures.isEmpty())
+    }
+
+    /**
+     * The same running chat selected again (a reconnect or a refresh): the words Hermes says right after, before the selection has carried the stream's claim over, show. On 62448d13
+     * they were lost: the bumped selection left the stream's frames neither a followed chat nor an away copy, so they were dropped with the cursor already past them.
+     */
+    @Test fun theSameRunningChatSelectedAgainShowsTheWordsSaidRightAfter() = withFixture { fixture ->
+        val vm = openChatA(fixture, watchMs = 5_000L)
+        sendAndRunALongTool(vm, fixture)
+        val mark = fixture.requests.size
+        val said = "Still running the check."
+        compose.runOnIdle { vm.selectSession("chat-a") }
+        fixture.emitNativeEvent("message.delta", json("text" to said))
+        within(vm, fixture, mark, SystemClock.elapsedRealtime() + reopenBudgetMs, "The words said after the re-select did not show") { vm.chat.value.liveText.contains(said) }
+        finishTheTurn(vm, fixture)
     }
 
     // Beacon 1.1.15 (ffdce12) moved replies to hermes-messages-v2 and deleted hermes-messages. The "working" notification still named the deleted channel, so Android dropped it.

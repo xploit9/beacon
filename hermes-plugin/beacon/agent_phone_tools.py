@@ -964,11 +964,22 @@ def _notify_with_session(owner, profile, kind, payload):
 
 # -- the folder, the lease, starting -------------------------------------------------------------------------------------
 
+def _atomic():
+    """The file helpers beside this one (``atomic_write.py``), loaded by path the way the plugin loads its siblings."""
+    key = 'beacon_atomic_write'
+    if key not in sys.modules:
+        spec = importlib.util.spec_from_file_location(key, Path(__file__).resolve().parent / 'atomic_write.py')
+        module = importlib.util.module_from_spec(spec)
+        sys.modules[key] = module
+        spec.loader.exec_module(module)
+    return sys.modules[key]
+
+
 def pointer():
     """L1a's pointer: {'folder': the phone folder, 'profile': the owning profile}, or None when the phone isn't set up."""
     try:
         path = Path(_mobile().home()) / 'plugin-data' / 'beacon' / 'agent-phone.json'
-        value = json.loads(path.read_text(encoding='utf-8'))
+        value = json.loads(_atomic().read_text(path))
     except (OSError, ValueError, KeyError):
         return None
     if not isinstance(value, dict) or not isinstance(value.get('folder'), str) or not isinstance(value.get('profile'), str):
