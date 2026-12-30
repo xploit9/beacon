@@ -27,10 +27,11 @@ class AgentPhonePushTest {
 
     @Test fun receivePushHandsThemOverBeforeTheChatKindsListDropsThem() {
         val text = source("push/BeaconMessagingService.kt")
-        val body = text.substring(text.indexOf("internal fun receivePush(context: Context, data: Map<String, String>, localActionToken: String?, deferPreview: Boolean)"))
+        val body = text.substring(text.indexOf("internal fun receivePush(context: Context, data: Map<String, String>, localActionToken: String?, deferPreview: Boolean = false)"))
         val routed = body.indexOf("dev.hermes.android.agentphone.isAgentPhoneNotice(nativeKind)")
-        val handed = body.indexOf("dev.hermes.android.agentphone.AgentApprovals.onPush(context, source, data[\"event_id\"].orEmpty(), data[\"conversation_ref\"].orEmpty(), nativeKind); return null")
-        val allowList = body.indexOf("if (data[\"kind\"] !in setOf(")
+        val handed = body.indexOf("dev.hermes.android.agentphone.AgentApprovals.onPush(context, source, event, route.conversation, nativeKind); return null")
+        // 310: the kind the routing already decoded is the one the chat kinds list drops.
+        val allowList = body.indexOf("if (nativeKind !in setOf(")
         val checked = body.indexOf("app.push.permitsIncoming(source)) return null")
         assertTrue(routed in 1 until allowList && handed in routed until allowList)
         // Only after the push's own refs and binding are checked.
@@ -64,16 +65,18 @@ class AgentPhonePushTest {
         assertTrue(code.contains("setRecentsScreenshotEnabled(false)"))
     }
 
-    @Test fun aDoneNoticeNamesItsRowAndItsTitleIsThePluginsOrTheApps() {
+    @Test fun aDoneNoticeNamesItsRow() {
         assertEquals(42L, activitySeq("agent_phone_activity:42"))
         assertNull(activitySeq("agent_phone_activity:"))
         assertNull(activitySeq("agent_phone_activity:-3"))
         assertNull(activitySeq("other:42"))
         assertNull(activitySeq(null))
-        assertEquals("Payment done", doneTitle("Payment done"))
-        assertEquals("Sent", doneTitle("Sent"))
-        assertEquals("Done on {name}'s phone", doneTitle("Done on the assistant's phone"))
-        assertEquals("Done on {name}'s phone", doneTitle(""))
+    }
+
+    @Test fun aDoneNoticeCountsAsSeenOnlyOnceItStands() {
+        val done = source("agentphone/AgentApprovals.kt").substringAfter("private suspend fun postDone(").substringBefore("private fun doneBody(")
+        assertTrue(done.contains("postArrival(source, event) { manager.postBeaconNotice("))
+        assertFalse(done.contains("manager.notify("))
     }
 
     @Test fun aNotificationCarriesNoAmountShopOrCode() {

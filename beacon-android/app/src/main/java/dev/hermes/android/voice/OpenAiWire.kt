@@ -1,5 +1,7 @@
 package dev.hermes.android.voice
 
+import dev.hermes.android.data.validVoiceOption
+
 import okhttp3.Request
 import org.json.JSONArray
 import org.json.JSONObject
@@ -15,19 +17,16 @@ internal class OpenAiWire {
     private val bridge = GrokWire("OpenAI")
 
     companion object {
-        const val DEFAULT_VOICE = "marin"
+        val DEFAULT_VOICE = dev.hermes.android.data.defaultVoiceName("openai")
         private const val REALTIME_URL = "wss://api.openai.com/v1/realtime"
-        val VOICES = listOf("alloy", "ash", "ballad", "coral", "echo", "sage", "shimmer", "verse", "marin", "cedar")
 
         private fun validProviderKey(value: String) =
             value.isNotBlank() && value.length <= 8192 && value.none { it.isWhitespace() || it.isISOControl() }
 
-        private fun safeModel(value: String) = value.matches(Regex("[A-Za-z0-9][A-Za-z0-9._-]{0,199}"))
-        private fun safeCatalogValue(value: String) = value.length in 1..200 && value.all { it.isLetterOrDigit() || it in "._/-" }
 
         fun request(apiKey: String, model: String): VoiceProviderRequest {
             require(validProviderKey(apiKey)) { "Invalid provider key" }
-            require(safeModel(model)) { "Invalid voice model" }
+            require(validVoiceOption(model)) { "Invalid voice model" }
             val url = Request.Builder().url(REALTIME_URL).build().url.newBuilder().addQueryParameter("model", model).build()
             return VoiceProviderRequest(Request.Builder().url(url).header("Authorization", "Bearer $apiKey").build(),"openai")
         }
@@ -40,7 +39,7 @@ internal class OpenAiWire {
         fun models(value: JSONObject): List<String> {
             val rows = value.optJSONArray("data") ?: return emptyList()
             return (0 until rows.length()).mapNotNull { index ->
-                rows.optJSONObject(index)?.optString("id")?.takeIf { it.startsWith("gpt-realtime") && safeCatalogValue(it) }
+                rows.optJSONObject(index)?.optString("id")?.takeIf(::validVoiceOption)
             }.distinct()
         }
 
@@ -49,7 +48,7 @@ internal class OpenAiWire {
             val model = source.getString("model").removePrefix("models/")
             val voice = source.optJSONObject("generationConfig")?.optJSONObject("speechConfig")
                 ?.optJSONObject("voiceConfig")?.optJSONObject("prebuiltVoiceConfig")?.optString("voiceName")
-                ?.takeIf(VOICES::contains) ?: DEFAULT_VOICE
+                ?.takeIf(::validVoiceOption) ?: DEFAULT_VOICE
             val instructions = source.getJSONObject("systemInstruction").getJSONArray("parts").getJSONObject(0).getString("text")
             val tools = GrokWire.functionTools(source)
             return JSONObject().put("type", "session.update").put("session", JSONObject()
@@ -80,3 +79,5 @@ internal class OpenAiWire {
 
     fun continueResponse(): JSONObject? = bridge.continueResponse()
 }
+
+internal fun realtimeModelId(id: String): Boolean = "voice" in id.lowercase() || "realtime" in id.lowercase()

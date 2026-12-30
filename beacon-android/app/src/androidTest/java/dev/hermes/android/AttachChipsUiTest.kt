@@ -18,9 +18,13 @@ import dev.hermes.android.core.*
 import dev.hermes.android.data.ChatAttachmentStore
 import dev.hermes.android.ui.ChatScreen
 import dev.hermes.android.ui.NativeLocalization
+import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.flow.map
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withTimeout
 import org.json.JSONArray
@@ -120,6 +124,84 @@ class AttachChipsUiTest {
     private val wrong = mutableListOf<String>()
     private fun expect(what: String, expected: Int, actual: Int) { if (actual != expected) wrong += "$what: $actual, expected $expected" }
 
+    /** Hermes takes ten pictures in one message: of twelve picked at once the first ten stay in his order, one line says it, and the message goes out with a file beside them. */
+    @Test fun ofTwelvePicturesTheFirstTenStayAndGoOut() = withFixture { vm, fixture ->
+        compose.runOnIdle { vm.selectSession("chat-a") }
+        compose.waitUntil(15_000) { vm.chat.value.sessionId == "chat-a" && vm.chat.value.projectionReady }
+        runBlocking(Dispatchers.Main) { vm.awaitSelection() }
+        val png = android.util.Base64.decode("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNkYPhfDwAChwGA60e6kgAAAABJRU5ErkJggg==", android.util.Base64.DEFAULT)
+        fun source(name: String) = File(app.cacheDir, "exports/$name").apply { parentFile?.mkdirs(); writeBytes(png) }
+        val sources = List(12) { source("synthetic-${it + 1}.png") } + source("synthetic.pdf")
+        val said = mutableListOf<String>()
+        val listening = CoroutineScope(Dispatchers.Main.immediate).launch { vm.ui.map { it.notice }.distinctUntilChanged().collect { said += it } }
+        try {
+            // As the photo picker hands them over: all in one go.
+            val picks = compose.runOnIdle {
+                val request = vm.attachmentPickerRequest()
+                sources.map { requireNotNull(vm.uploadPickedAttachment(androidx.core.content.FileProvider.getUriForFile(app, "${app.packageName}.files", it), request)) }
+            }
+            runBlocking { withTimeout(60_000) { picks.forEach { it.join() } } }
+            compose.waitForIdle()
+            assertEquals("the first ten and the file, in his order", List(10) { "synthetic-${it + 1}.png" } + "synthetic.pdf", vm.attachments.value.map { it.string("name") })
+            assertEquals("said once: $said", 1, said.count { it == "Only 10 pictures fit in one message." })
+            assertTrue("no row of the others stays: ${vm.attachmentPreparation.value}", vm.attachmentPreparation.value.isEmpty())
+            capture("ten-pictures")
+            // A photo the camera brings after the box filled up exists nowhere else: it stays too, until he takes one away.
+            val photo = source("synthetic-camera.png")
+            val taken = compose.runOnIdle { requireNotNull(vm.uploadPickedAttachment(androidx.core.content.FileProvider.getUriForFile(app, "${app.packageName}.files", photo), vm.attachmentPickerRequest(), fromCamera = true)) }
+            runBlocking { withTimeout(60_000) { taken.join() } }
+            compose.waitForIdle()
+            photo.delete()
+            val kept = vm.attachments.value.lastOrNull { it.string("name") == "synthetic-camera.png" }
+            assertNotNull("the camera's photo stays: ${vm.attachments.value.map { it.string("name") }}", kept)
+            compose.runOnIdle { vm.removeAttachment(vm.attachments.value.indexOfFirst { it.string("id") == kept!!.string("id") }) }
+            compose.waitUntil(15_000) { vm.attachments.value.none { it.string("id") == kept!!.string("id") } }
+            compose.onNodeWithTag("message-input").performTextInput("Look at these")
+            compose.onNodeWithTag("message-send").performClick()
+            compose.waitUntil(60_000) { fixture.requests.any { it.string("method") == "prompt.submit" } }
+            assertEquals("ten went as pictures", 10, fixture.requests.count { it.string("method") == "image.attach_bytes" })
+        } finally {
+            listening.cancel()
+            ChatAttachmentStore.deleteAll(vm.attachments.value)
+            sources.forEach { it.delete() }
+        }
+    }
+
+    /** With ten pictures in the box the camera stays closed and the line says why: the photo would be taken and then lost. */
+    @Test fun theCameraStaysClosedWhileTenPicturesStand() = withFixture { vm, fixture ->
+        compose.runOnIdle { vm.selectSession("chat-a") }
+        compose.waitUntil(15_000) { vm.chat.value.sessionId == "chat-a" && vm.chat.value.projectionReady }
+        runBlocking(Dispatchers.Main) { vm.awaitSelection() }
+        val opened = java.util.concurrent.CopyOnWriteArrayList<String>()
+        // Neither the camera nor Android's question for it really opens.
+        val monitor = object : android.app.Instrumentation.ActivityMonitor() {
+            override fun onStartActivity(intent: android.content.Intent): android.app.Instrumentation.ActivityResult {
+                opened += intent.action.orEmpty()
+                return android.app.Instrumentation.ActivityResult(android.app.Activity.RESULT_CANCELED, null)
+            }
+        }
+        val instrumentation = InstrumentationRegistry.getInstrumentation()
+        fun tapCamera(pictures: Int) {
+            compose.runOnIdle {
+                flow<List<JSONObject>>(vm, "_attachments").value = List(pictures) { json("id" to "photo-$it", "name" to "photo-$it.png", "mime" to "image/png",
+                    "staged_base64" to "c2FtcGxl", "scope_key" to fixture.scope.session("chat-a").key) }
+            }
+            compose.onNodeWithTag("composer-attach").performClick()
+            compose.waitUntil(15_000) { compose.onAllNodesWithTag("attach-camera").fetchSemanticsNodes().isNotEmpty() }
+            compose.onNodeWithTag("attach-camera").performClick()
+            compose.waitUntil(15_000) { compose.onAllNodesWithTag("attach-camera").fetchSemanticsNodes().isEmpty() }
+            compose.waitForIdle()
+        }
+        instrumentation.addMonitor(monitor)
+        try {
+            tapCamera(10)
+            assertEquals("nothing opens over a full box", emptyList<String>(), opened.toList())
+            assertEquals("Only 10 pictures fit in one message.", vm.ui.value.notice)
+            tapCamera(9)
+            compose.waitUntil(15_000) { opened.isNotEmpty() }
+        } finally { instrumentation.removeMonitor(monitor) }
+    }
+
     @Test fun oneSentDocxIsOneChipWhileItsTurnRunsAfterTheReplyAndAfterReopening() = withFixture { vm, fixture ->
         val scope = fixture.scope.session("chat-a")
         compose.runOnIdle { field(vm, "streamWatchMs", 150L); vm.selectSession("chat-a") }
@@ -183,8 +265,8 @@ class AttachChipsUiTest {
             expect("chips after the chat is drawn again", 1, chips())
             expect("Hermes' Attached Context block", 0, onScreen("Attached Context"))
             expect("Hermes' note about the file", 0, onScreen("available on disk"))
-            // The chip names the file and its size; a Word file has no preview here, so a tap shows no red error.
-            expect("the file's size", 1, shown("70 KB"))
+            // The card names the file, its type and its size; a Word file has no preview here, so a tap shows no red error.
+            expect("the file's type and size", 1, shown("DOCX · 70 KB"))
             compose.onAllNodes(hasText(name, substring = true) and hasAnyAncestor(hasTestTag("conversation-transcript")), useUnmergedTree = true)[0].performClick()
             compose.waitForIdle()
             Thread.sleep(1_000)

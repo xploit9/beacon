@@ -21,6 +21,25 @@ class ComposerSnapshotTest {
         status = "Responding", streamId = "stream-1", uncertain = "", projectionReady = true, sessionReasoningEffort = "low",
     )
 
+    @Test fun liveWordsDoNotScanEverySubmissionWhenNothingHasLeftTheBox() {
+        var reads = 0
+        val history = object : AbstractList<Message>() {
+            override val size = 200
+            override fun get(index: Int): Message {
+                reads++
+                return Message(index.toString(), if (index % 2 == 0) "user" else "assistant", "Saved words")
+            }
+        }
+        for (box in listOf(emptyList(), base().queued)) {
+            val state = base().copy(messages = history, queued = box)
+            repeat(10) { frame ->
+                val composer = composerChat(state.copy(liveText = "Word $frame"))
+                assertTrue(composer.hasReplies && composer.ownCopies.isEmpty())
+            }
+        }
+        assertEquals("only the first question, the first reply and the newest row per frame", 60, reads)
+    }
+
     @Test fun streamingTokensDoNotChangeTheComposerSnapshot() {
         val state = base()
         val before = composerChat(state)
@@ -56,6 +75,16 @@ class ComposerSnapshotTest {
             liveSealed = listOf("earlier words"), liveSealedAt = listOf(2), liveBase = 1, liveBasePrompt = "p", liveOrdinal = 3))
         assertEquals(before, after)
         assertTrue(after.hasReplies)
+    }
+
+    @Test fun aFirstMessageTakesThePlaceOfThePrivateSwitchUntilItIsTakenBack() {
+        val first = ChatState(uncertain = "tap", status = "Sending")
+        assertTrue(composerChat(first).hasMessages)
+        val accepted = QueuedMessage("hello", id = "tap", state = "accepted", admissionStatus = "queued")
+        for (state in listOf("queued", "sending", "accepted")) {
+            assertTrue(composerChat(ChatState(queued = listOf(accepted.copy(state = state)))).hasMessages)
+        }
+        assertEquals(false, composerChat(ChatState()).hasMessages)
     }
 
     @Test fun theTwoDerivedFlagsFollowTheChat() {

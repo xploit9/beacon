@@ -59,7 +59,7 @@ class AssistLiveModelTest {
 
     @Test fun aReshowKeepsWhatWasOnScreenAndDoesNotStartAnything() {
         assertFalse(talksOnShow(reshow = true))
-        val answered = reduce(reduce(open(), OverlayEvent.Asked("Hi", false, "s1")), OverlayEvent.Progress("Hello.", streaming = false))
+        val answered = reduce(reduce(open(), OverlayEvent.Asked("Hi", false)), OverlayEvent.Progress("Hello.", streaming = false))
         val back = reduce(reduce(answered, OverlayEvent.Hidden), OverlayEvent.Show(fresh = false, callActive = false))
         assertEquals(OverlaySurface.Answer, back.surface)
         assertEquals("Hello.", back.ask?.answer)
@@ -84,7 +84,7 @@ class AssistLiveModelTest {
         // Whatever closes it (the system hiding it, an unlock, another app) ends the conversation too: it is the one hook.
         assertEquals(OverlaySurface.Pill, reduce(live, OverlayEvent.Hidden).surface)
         // A written answer that was under the conversation is back, not lost.
-        val withCard = reduce(reduce(reduce(open(), OverlayEvent.Asked("Hi", false, "s1")), OverlayEvent.Progress("Hello.", streaming = false)), OverlayEvent.LiveStarted)
+        val withCard = reduce(reduce(reduce(open(), OverlayEvent.Asked("Hi", false)), OverlayEvent.Progress("Hello.", streaming = false)), OverlayEvent.LiveStarted)
         assertEquals(OverlaySurface.Answer, reduce(withCard, OverlayEvent.Hidden).surface)
     }
 
@@ -111,16 +111,15 @@ class AssistLiveModelTest {
         assertTrue(OverlayAction.entries.none { it.name == "OpenCall" })
         // The window the app would float or open for a call is held away the whole time the overlay shows, and let go when it hides.
         val controller = source("AssistOverlayController.kt")
-        assertTrue(controller.contains("holdCallWindow()"))
-        assertTrue(controller.contains("app.calls.uiVisible = true"))
-        assertTrue(controller.contains("releaseCallWindow()"))
+        assertTrue(controller.substringAfter("fun shown(").substringBefore("fun drawn()").contains("showing(true)"))
+        assertTrue(controller.contains("lit = on; app.calls.overlayVisible = on"))
         assertFalse("The overlay never opens the app's call screen", controller.contains("ShowCall"))
         // The first frame is drawn before anything of the conversation starts, and the hang-up comes before the window is let go.
         val drawn = controller.substringAfter("fun drawn()").substringBefore("fun summoned()")
         assertTrue(drawn.indexOf("firstFrames +=") < drawn.indexOf("startLive()"))
         assertTrue(drawn.contains("Handler(android.os.Looper.getMainLooper()).post"))
         val hidden = controller.substringAfter("fun hidden()").substringBefore("fun destroyed()")
-        assertTrue(hidden.indexOf("closeLive()") in 0 until hidden.indexOf("releaseCallWindow()"))
+        assertTrue(hidden.indexOf("closeLive()") in 0 until hidden.indexOf("app.calls.overlayVisible = false"))
         assertTrue(controller.substringAfter("fun dismiss()").substringBefore("fun closeCard()").contains("closeLive()"))
     }
 
@@ -129,16 +128,44 @@ class AssistLiveModelTest {
     @Test fun theCaptionsAreTheLastTwoLinesTheOwnersThenTheAssistants() {
         fun line(id: String, role: String, text: String) = CallTranscript(id, role, text)
         val lines = listOf(line("1", "user", "What is on today?"), line("2", "assistant", "Two meetings."), line("3", "user", "Move the second."), line("4", "assistant", "  Done. It is at 4.  "))
-        assertEquals(listOf(Caption(true, "Move the second."), Caption(false, "Done. It is at 4.")), liveCaptions(lines, emptyList()))
+        assertEquals(listOf(Caption(true, "Move the second.", id = "3"), Caption(false, "Done. It is at 4.", id = "4")), liveCaptions(lines))
         // Blank lines (a turn that has only just begun) never take a place; typed turns are the owner's own words.
-        assertEquals(listOf(Caption(false, "Two meetings."), Caption(true, "Thanks")), liveCaptions(lines.take(2) + line("5", "user", "   "), listOf("Thanks")))
-        assertEquals(emptyList<Caption>(), liveCaptions(emptyList(), emptyList()))
+        assertEquals(listOf(Caption(false, "Two meetings.", id = "2"), Caption(true, "Thanks", id = "typed:1")),
+            liveCaptions(lines.take(2) + listOf(line("5", "user", "   "), line("typed:1", "user", "Thanks"))))
+        val partial = line("6", "user", "Still talking").copy(final = false)
+        assertEquals(listOf(Caption(true, "Still talking", isFinal = false, id = "6")), liveCaptions(listOf(partial)))
+        assertEquals(emptyList<Caption>(), liveCaptions(emptyList()))
+    }
+
+    @Test fun aCaptionKeepsItsIdentityWhenAnOlderRowLeaves() {
+        fun line(id: String, role: String, text: String) = CallTranscript(id, role, text)
+        val assistant = line("a", "assistant", "One.")
+        val owner = line("b", "user", "Old words.")
+        val earlier = liveCaptions(listOf(assistant, owner))
+        val later = liveCaptions(listOf(assistant, owner, line("c", "user", "New words.")))
+        assertEquals(listOf("b", "c"), later.map { it.id })
+        assertEquals("the owner's row keeps its identity as it moves up", earlier.last(), later.first())
+        val typed = listOf(line("typed:1", "user", "First"), line("typed:2", "user", "Second"), line("reply", "assistant", "Answer."))
+        assertEquals(listOf("typed:2", "reply"), liveCaptions(typed).map { it.id })
+    }
+
+    @Test fun theOverlayReadsTheCallsOwnWordsWithoutAnExtraTypedHistory() {
+        val overlay = source("AssistOverlay.kt")
+        assertTrue("The overlay shows the last two rows of the call", overlay.contains("liveCaptions(call.transcripts)"))
+        assertFalse(source("AssistOverlayController.kt").contains("typedTurns"))
+    }
+
+    @Test fun onlyTheOwnersFinalCaptionAnnounces() {
+        assertTrue(captionAnnounces(Caption(true, "Call Sam")))
+        assertFalse(captionAnnounces(Caption(false, "Calling Sam")))
+        assertFalse(captionAnnounces(Caption(true, "Call", isFinal = false)))
     }
 
     @Test fun theOrbShowsListeningSpeakingWorkingOrConnecting() {
         fun face(call: CallState) = orbFace(live = true, call = call)
         assertEquals(OrbFace.Connecting, face(CallState()))
         assertEquals(OrbFace.Connecting, face(CallState(active = true, state = "connecting")))
+        assertEquals(OrbFace.Connecting, face(CallState(active = true, state = "reconnecting")))
         assertEquals(OrbFace.Listening, face(CallState(active = true, state = "listening")))
         assertEquals(OrbFace.Speaking, face(CallState(active = true, state = "speaking")))
         assertEquals(OrbFace.Speaking, face(CallState(active = true, state = "listening", remoteSpeaking = true)))
@@ -158,7 +185,7 @@ class AssistLiveModelTest {
         // The pill stays whatever the surface: it is drawn once, after what sits above it, live or not.
         val overlay = source("AssistOverlay.kt")
         assertEquals(1, Regex("""Pill\(PillInput\(""").findAll(overlay).count())
-        assertTrue(overlay.contains("onOrb = { if (live) c.endCall() else c.startLive() }"))
+        assertTrue(overlay.contains("onOrb = { if (live) c.end() else c.startLive() }"))
         assertTrue(overlay.indexOf("LiveAbovePill(") < overlay.indexOf("Pill(PillInput("))
         // The orb is "End call" for TalkBack while live, and its words are the conversation's state.
         assertTrue(overlay.contains("uiText(\"End call\")"))
@@ -197,22 +224,26 @@ class AssistLiveModelTest {
         listOf("summary", "phone", "target", "countdown", "arguments", "toolName").forEach { assertFalse("The locked row never reads $it", locked.contains(it)) }
         // The controller refuses a yes while locked, whatever asks for it, reading the lock screen live at that moment; a no is always allowed.
         val decide = source("AssistOverlayController.kt").substringAfter("fun decide(").substringBefore("private fun typeIntoCall")
-        assertTrue(decide.contains("if (decision != \"deny\" && overlayLocked(locked, keyguardLocked()) && !dev.hermes.android.voice.LockScreenAccess.allowed(session.context)) return"))
+        assertTrue(decide.contains("if (decision != \"deny\" && heldBack()) return"))
         // The lock state follows the screen turning off and on and the unlock while the overlay shows, not only the moment it was shown.
         val controller = source("AssistOverlayController.kt")
         assertTrue(controller.contains("ACTION_SCREEN_OFF") && controller.contains("ACTION_SCREEN_ON") && controller.contains("ACTION_USER_PRESENT"))
-        assertTrue(controller.contains("locked = intent.action == Intent.ACTION_SCREEN_OFF || keyguardLocked()"))
+        val told = controller.substringAfter("override fun onReceive").substringBefore("private var listening")
+        assertTrue(told.contains("locked = keyguardLocked()") && told.contains("showing(screenOn())"))
     }
 
     @Test fun theApprovalCardIsAnswerableWithoutTheApp() {
         // Both cards answer through the call's own decision path; the overlay holds the call window so that path is open to it.
         val live = source("AssistLive.kt")
-        assertTrue(live.contains("rememberCountdownRun(approval, onDecision, now, locked)"))
+        assertTrue(live.contains("rememberCountdownRun(approval, onDecision, now, locked, onStop)"))
         assertTrue(live.contains("PhoneCountdownButtons(approval, run)"))
-        assertTrue(live.contains("onDecision(\"deny\")") && live.contains("onDecision(\"approve\")") && live.contains("onDecision(\"approve_call\")"))
+        assertTrue(source("AssistOverlay.kt").contains("unreachable = call.hermesUnreachable"))
+        assertTrue(live.contains("CallApprovalCardContent(approval, unreachable,"))
+        val card = source("../voice/CallApprovalCard.kt")
+        assertTrue(card.contains("onDecision(\"deny\")") && card.contains("onDecision(\"approve\")") && card.contains("onDecision(\"approve_call\")"))
         assertTrue(source("AssistOverlayController.kt").contains("app.calls.decideTool(app.calls.state.value.callId, approval.requestId, approval.proposalId, decision)"))
         // The conversation's tool activity is one short line, from the same receipts the call status reads.
-        assertTrue(source("AssistOverlay.kt").contains("tool?.statusTemplate()"))
+        assertTrue(source("AssistOverlay.kt").contains("tool?.statusLabel(uiTextLookup())"))
     }
 
     private val appRoot = requireNotNull(listOf(".", "app", "beacon-android/app").map { File(it) }.firstOrNull { File(it, "src/main/assets/native-locales.json").isFile }) {

@@ -122,7 +122,8 @@ def test_a_scheduled_post_reaches_a_marked_thread(poster, monkeypatch):  # noqa:
     sent = asyncio.run(poster.phone.standalone_send({}, MARKED, envelope()))
 
     assert sent['success'] is True
-    (owner, provider, profile, stored, key, text, name), = poster.posts
+    (owner, provider, profile, stored, key, text, name, native_job_id), = poster.posts
     assert (owner, provider, profile, stored, text, name) == ('owner', 'basic', 'default', MARKED, 'Three new advisories.', 'Cybersecurity news')
+    assert native_job_id == 'news'
     assert [row['conversation'] for row in notices(poster.api)] == [MARKED]
     assert GONE not in str(sent)

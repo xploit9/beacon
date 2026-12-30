@@ -12,10 +12,13 @@ import androidx.compose.animation.core.withInfiniteAnimationFrameNanos
 import androidx.compose.foundation.Canvas
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.State
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberUpdatedState
+import androidx.compose.runtime.withFrameNanos
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clipToBounds
 import androidx.compose.ui.geometry.Offset
@@ -65,8 +68,8 @@ internal fun presenceState(call: CallState): SphereState = when {
     call.held -> SphereState.Idle
     // The cached greeting plays from the tap while the call still connects: the dust talks with it.
     call.state == "connecting" && call.remoteSpeaking -> SphereState.Speaking
-    call.state == "connecting" || call.state == "reconnecting" -> SphereState.Idle
-    call.toolReceipts.any { it.statusLabel() != null } || call.state == "thinking" -> SphereState.Thinking
+    call.linkPending -> SphereState.Idle
+    call.toolReceipts.any { it.running } || call.state == "thinking" -> SphereState.Thinking
     call.remoteSpeaking || call.state == "speaking" -> SphereState.Speaking
     call.muted -> SphereState.Idle
     call.userSpeaking || call.state == "listening" -> SphereState.Listening
@@ -80,6 +83,9 @@ internal fun presenceTalk(call: CallState): Float = when (presenceState(call)) {
     SphereState.Listening -> if (call.userSpeaking) .5f else 0f
     else -> 0f
 }
+/** How tightly the dust holds its resting ball while the call starts: loose before Hermes answers, the resting pull once live (idea 398). */
+internal fun presenceGather(call: CallState): Float =
+    if (!call.isStarting()) 1f else .35f + .65f * (call.startStage.coerceIn(0, CALL_STAGE_LIVE) / CALL_STAGE_LIVE.toFloat())
 /**
  * How hard each speck is drawn back to its strand, per second: steady in silence; while someone talks it loosens and
  * tightens every few seconds, so the flow scatters the dust into new filaments and the pull gathers it again.
@@ -90,9 +96,53 @@ internal fun presenceStir(talk: Float): Float = 1f + 1.6f * talk
 internal fun presenceSpread(talk: Float): Float = 1f + .1f * talk
 internal fun presenceGain(energy: Float): Float = .62f + .38f * energy
 
+/** 0 is the compact chat dust, 1 is the full call presence; the curve stays smooth and monotonic. */
+internal fun presenceMorphScale(progress: Float): Float {
+    val p = if (progress.isFinite()) progress.coerceIn(0f, 1f) else 1f
+    return .82f + .18f * p
+}
+
+internal const val BeaconPresenceKey = "beacon-presence"
+
+/** Shared by the empty chat and the live call so one presence grows from the smaller chat dust into the call cloud. */
+internal class PresenceMorphState(inCall: Boolean = false) {
+    private val value = mutableFloatStateOf(if (inCall) 1f else 0f)
+    val progress: State<Float> = value
+    /** One particle field and clock, shared by the conversation and call stages through the morph. */
+    val field = PresenceField(PRESENCE_SEED)
+    val time = mutableFloatStateOf(0f)
+    private var lastStepNanos: Long? = null
+
+    /** Both stages may be composed during the transition; the first one to reach a frame advances the shared field once. */
+    fun stepFrame(now: Long, talk: Float, gather: Float) {
+        val previous = lastStepNanos
+        if (previous == now) return
+        lastStepNanos = now
+        if (previous != null) time.floatValue += frameSeconds(now - previous) * presenceStir(talk)
+        field.step(time.floatValue, talk, gather)
+    }
+
+    suspend fun animateTo(inCall: Boolean, motionEnabled: Boolean) {
+        val target = if (inCall) 1f else 0f
+        val from = value.floatValue
+        if (from == target) return
+        if (!motionEnabled) { value.floatValue = target; return }
+        val start = withFrameNanos { it }
+        val duration = 180_000_000L
+        while (true) {
+            val now = withFrameNanos { it }
+            val t = ((now - start).coerceAtLeast(0L) / duration.toFloat()).coerceIn(0f, 1f)
+            value.floatValue = from + (target - from) * t
+            if (t >= 1f) break
+        }
+    }
+}
+
 /** About one speck per 8 dp², in steps of 500 so a small resize does not refit the cloud. */
-internal fun presenceParticleCount(widthDp: Float, heightDp: Float): Int =
-    (widthDp * heightDp / 8f).toInt().coerceIn(600, PRESENCE_MAX_SPECKS) / 500 * 500
+internal fun presenceParticleCount(widthDp: Float, heightDp: Float, tier: MotionTier = MotionTier.Full): Int {
+    val count = (widthDp * heightDp / 8f).toInt().coerceIn(600, PRESENCE_MAX_SPECKS) / 500 * 500
+    return if (tier == MotionTier.Calm) count / 2 else count
+}
 
 internal const val PRESENCE_MAX_SPECKS = 16000
 
@@ -162,7 +212,7 @@ internal class PresenceField(private val seed: Long) {
      * into new filaments, while a pull ([presencePull]) draws each speck back toward its rest, which turns slowly. The first
      * call, or a clock that went back, only places the specks.
      */
-    fun step(time: Float, talk: Float) {
+    fun step(time: Float, talk: Float, gather: Float = 1f) {
         val dt = if (last.isNaN() || time < last) 0f else (time - last).coerceAtMost(.1f)
         last = time
         val speed = .05f + .05f * talk
@@ -175,7 +225,7 @@ internal class PresenceField(private val seed: Long) {
             grid[k] = (fbm(u, v + FLOW_STEP, 2) - n) / FLOW_STEP * speed
             grid[k + 1] = (n - fbm(u + FLOW_STEP, v, 2)) / FLOW_STEP * speed
         }
-        val hold = 1f - exp(-presencePull(time, talk) * dt)
+        val hold = 1f - exp(-presencePull(time, talk) * gather * dt)
         val turn = time * .05f
         val cos = cos(turn)
         val sin = sin(turn)
@@ -217,10 +267,13 @@ private val BucketSize = floatArrayOf(1f, 1.1f, 1.3f, 1.8f)
 private fun poleChannel(rgb: Int, shift: Int) = ((rgb shr shift) and 255) / 255f
 
 /** A drifting dust cloud that takes its colour from the call state, swirls and scatters while someone talks, and brightens with voice. */
-@Composable internal fun VoicePresence(call: CallState, modifier: Modifier, motionEnabled: Boolean) {
+@Composable internal fun VoicePresence(call: CallState, modifier: Modifier, motionEnabled: Boolean,
+                                      morph: PresenceMorphState? = null, ambient: Boolean = false) {
     val lifecycle = LocalLifecycleOwner.current.lifecycle
     val lifecycleState by lifecycle.currentStateFlow.collectAsState()
-    val motionAllowed = motionEnabled && call.active && lifecycleState.isAtLeast(Lifecycle.State.STARTED)
+    val activeTier = rememberMotionTier()
+    val motionAllowed = motionEnabled && (call.active || ambient) && lifecycleState.isAtLeast(Lifecycle.State.STARTED)
+    val looping = motionAllowed && activeTier.loops()
     val poles = presencePoles(presenceState(call))
     val ease: FiniteAnimationSpec<Float> = if (motionAllowed) tween(800, easing = FastOutSlowInEasing) else snap()
     val r1 = animateFloatAsState(poleChannel(poles.a, 16), ease, label = "Presence colour")
@@ -230,12 +283,15 @@ private fun poleChannel(rgb: Int, shift: Int) = ((rgb shr shift) and 255) / 255f
     val g2 = animateFloatAsState(poleChannel(poles.b, 8), ease, label = "Presence colour")
     val b2 = animateFloatAsState(poleChannel(poles.b, 0), ease, label = "Presence colour")
     // Reduced motion, a hidden screen or an ended call settle the cloud: no stirring, only the state colour.
-    val energy = animateFloatAsState(if (motionAllowed) presenceEnergy(call.voiceAmplitude()) else 0f,
-        if (motionAllowed) tween(110, easing = FastOutSlowInEasing) else snap(), label = "Presence voice")
+    // Calm keeps the one-time colour and height moments but stops the looping voice and drift clock.
+    val energy = animateFloatAsState(if (looping) presenceEnergy(call.voiceAmplitude()) else 0f,
+        if (looping) tween(BeaconMotion.Quick, easing = FastOutSlowInEasing) else snap(), label = "Presence voice")
     // Who is talking changes slowly, so the motion eases in and out instead of twitching with each syllable.
-    val talk = animateFloatAsState(if (motionAllowed) presenceTalk(call) else 0f,
-        if (motionAllowed) tween(1600, easing = FastOutSlowInEasing) else snap(), label = "Presence talk")
-    val field = remember { PresenceField(PRESENCE_SEED) }
+    val talk = animateFloatAsState(if (looping) presenceTalk(call) else 0f,
+        if (looping) tween(1600, easing = FastOutSlowInEasing) else snap(), label = "Presence talk")
+    val gather by rememberUpdatedState(presenceGather(call))
+    val localField = remember { PresenceField(PRESENCE_SEED) }
+    val field = morph?.field ?: localField
     // The drawn height changes as captions grow: the first height lands at once, later ones ease instead of jumping.
     val halfHeight = remember { mutableFloatStateOf(0f) }
     val easedHalfHeight = remember { Animatable(0f) }
@@ -245,7 +301,8 @@ private fun poleChannel(rgb: Int, shift: Int) = ((rgb shr shift) and 255) / 255f
         if (easedHalfHeight.value <= 0f || !motionAllowed) easedHalfHeight.snapTo(target)
         else easedHalfHeight.animateTo(target, tween(450, easing = FastOutSlowInEasing))
     }
-    val time = remember { mutableFloatStateOf(0f) }
+    val localTime = remember { mutableFloatStateOf(0f) }
+    val time = morph?.time ?: localTime
     val paint = remember {
         android.graphics.Paint(android.graphics.Paint.ANTI_ALIAS_FLAG).apply {
             strokeCap = android.graphics.Paint.Cap.ROUND
@@ -259,22 +316,26 @@ private fun poleChannel(rgb: Int, shift: Int) = ((rgb shr shift) and 255) / 255f
             blendMode = android.graphics.BlendMode.PLUS
         }
     }
-    LaunchedEffect(motionAllowed) {
-        if (!motionAllowed) return@LaunchedEffect
+    val covered = LocalCovered.current
+    LaunchedEffect(looping, morph, covered) {
+        if (!looping || covered) return@LaunchedEffect
         // An infinite animation, like rememberInfiniteTransition: UI tests can idle while the clock runs itself.
         var last = withInfiniteAnimationFrameNanos { it }
         while (true) {
             val now = withInfiniteAnimationFrameNanos { it }
             val v = talk.value
-            // Every frame, silent drift too, so the strands glide; talking runs the clock faster, so they stir while someone speaks.
-            time.floatValue += frameSeconds(now - last) * presenceStir(v)
+            if (morph != null) morph.stepFrame(now, v, gather)
+            else {
+                // Every frame, silent drift too, so the strands glide; talking runs the clock faster, so they stir while someone speaks.
+                time.floatValue += frameSeconds(now - last) * presenceStir(v)
+                field.step(time.floatValue, v, gather)
+            }
             last = now
-            field.step(time.floatValue, v)
         }
     }
 
     val description = uiText("{0} voice activity").replace("{0}", LocalAssistantName.current)
-    val status = callStatusText(call)
+    val status = callStatusText(call, withTool = false)
     Canvas(modifier.clipToBounds().testTag("beacon-voice-presence").semantics {
         contentDescription = description
         stateDescription = status
@@ -283,14 +344,15 @@ private fun poleChannel(rgb: Int, shift: Int) = ((rgb shr shift) and 255) / 255f
         val h = size.height
         if (w <= 0f || h <= 0f) return@Canvas
         // Reduced motion draws the current state directly, without easing, so nothing changes between frames.
+        // Calm keeps its one-time colour and height easing; only the voice and drift clock are held.
         val still = !motionAllowed
         val t = time.floatValue
         val e = if (still) 0f else energy.value
         val v = if (still) 0f else talk.value
-        val wanted = presenceParticleCount(w / density, h / density)
+        val wanted = presenceParticleCount(w / density, h / density, activeTier)
         if (field.count != wanted) {
             field.fit(wanted)
-            field.step(t, v)
+            field.step(t, v, gather)
         }
         val pole = field.pole
         if (still) {
@@ -305,9 +367,10 @@ private fun poleChannel(rgb: Int, shift: Int) = ((rgb shr shift) and 255) / 255f
         val cy = h / 2f
         if (halfHeight.floatValue != cy) halfHeight.floatValue = cy
         val spread = presenceSpread(v)
+        val morphScale = presenceMorphScale(morph?.progress?.value ?: 1f)
         // A ball of dust, a little taller than wide at most, so a tall screen does not stretch it into an oval.
-        val sx = cx * .92f * spread
-        val sy = minOf(easedHalfHeight.value.takeIf { it > 0f && !still } ?: cy, cx * 1.2f) * .92f * spread
+        val sx = cx * .92f * spread * morphScale
+        val sy = minOf(easedHalfHeight.value.takeIf { it > 0f && !still } ?: cy, cx * 1.2f) * .92f * spread * morphScale
         val gain = presenceGain(e)
         val phase = t * .6f
 

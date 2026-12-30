@@ -39,7 +39,7 @@ internal class DirectGatewayReceipts {
         require(value.optString("request_id") == requestId)
         val toolId = if (value.isNull("tool_id")) "" else value.optString("tool_id")
         if (toolId.isNotEmpty()) { require(owned.toolId == null || owned.toolId == toolId); owned.toolId = toolId }
-        require(value.optString("status") in setOf("ready","running","needs_approval","transferred","completed","failed","denied","expired","cancelled","uncertain"))
+        require(value.optString("status") in setOf("ready","running","needs_approval","transferred","completed","failed","denied","expired","cancelled","uncertain","unavailable","not_sent","submission_unconfirmed"))
         if (value.optString("status") == "needs_approval") {
             val proposal = value.getJSONObject("proposal")
             require(proposal.getString("id").matches(Regex("[A-Za-z0-9_-]{32,80}")))
@@ -86,7 +86,7 @@ internal class DirectGatewayReceipts {
 }
 
 /** Receipt statuses after which nothing about that request changes (contract v3, section 2). */
-private val FINAL_RECEIPTS = setOf("completed","failed","denied","expired","cancelled","uncertain")
+private val FINAL_RECEIPTS = setOf("completed","failed","denied","expired","cancelled","uncertain","not_sent")
 
 /** A closed channel means the call ended while the writer waited, so the writer ends like a cancellation, not a crash. */
 internal suspend fun <T> nextDirectFrame(controls: kotlinx.coroutines.channels.Channel<T>, microphone: kotlinx.coroutines.channels.Channel<T>, visual: kotlinx.coroutines.channels.Channel<T>): T =

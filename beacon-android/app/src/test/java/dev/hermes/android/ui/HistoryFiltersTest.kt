@@ -8,6 +8,13 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class HistoryFiltersTest {
+    @Test fun aQueuedGlanceWriteCannotEraseANotificationReadMark() {
+        val old = ChatGlances().viewed("work", "chat", "Previous line", "assistant", 10L, 10L)
+        val stored = ChatGlances().viewed("work", "chat", "", "", 0L, 20L)
+        val merged = old.withStoredReadMarks("work", stored)
+        assertEquals(20L, merged.rows["work:chat"]?.seen)
+        assertEquals("Previous line", merged.rows["work:chat"]?.preview)
+    }
     private val rows = listOf(
         json("id" to "a", "title" to "beta", "source" to "android"),
         json("id" to "b", "title" to "Alpha", "source" to "telegram", "pinned" to true),
@@ -27,6 +34,15 @@ class HistoryFiltersTest {
         assertEquals(listOf("b"), historySearchRows(rows, "ALP").map { it.getString("id") })
         assertTrue(historySearchRows(rows, "no such title", emptyList()).isEmpty())
         assertEquals(rows, historySearchRows(rows, ""))
+    }
+
+    @Test fun addingASnippetNeverSerializesOrEditsTheLocalRow() {
+        val local = object : org.json.JSONObject() {
+            override fun toString(): String = error("The title match is already parsed")
+        }.put("id", "chat").put("title", "Trip")
+        val found = historySearchRows(listOf(local), " trip ", listOf(json("id" to "chat", "snippet" to "Trip plans")))
+        assertEquals("Trip plans", found.single().getString("snippet"))
+        assertFalse(local.has("snippet"))
     }
 
     @Test fun matchingServerRowsSupplementLocalTitlesWithoutDuplicatingProfileIdentity() {
@@ -86,7 +102,22 @@ class HistoryFiltersTest {
         assertEquals("Beacon threads", historySourceLabel(BEACON_THREAD_SOURCE))
         assertEquals("Web", historySourceLabel("webui"))
         assertEquals("Api server", historySourceLabel("api server"))
+        assertEquals("API", historySourceLabel("api_server"))
+        assertEquals("SMS", historySourceLabel("SMS"))
+        assertEquals("WhatsApp", historySourceLabel(" WhatsApp "))
         assertEquals("Matrix", historySourceLabel("matrix"))
+    }
+
+    @Test fun messengersAreHermesOwnAndNothingElse() {
+        val messengers = listOf("telegram", "discord", "slack", "mattermost", "matrix", "signal", "whatsapp", "bluebubbles", "photon",
+            "homeassistant", "email", "sms", "webhook", "weixin", "wecom", "qqbot", "yuanbao", "dingtalk", "feishu",
+            "whatsapp_cloud", "teams", "google_chat", "line", "irc", "simplex", "ntfy", "buzz", "raft", "a2a")
+        assertEquals(messengers.toSet(), MESSENGER_SOURCES)
+        messengers.forEach { assertTrue(it, isMessengerSource(" ${it.uppercase()} ")) }
+        listOf("android", BEACON_THREAD_SOURCE, "phone", "webui", "desktop", "tui", "cli", "api_server", "bot_room", "subagent", "oneshot",
+            "cron", "kanban", "local", "codex", "gateway", "tool", "msgraph_webhook", "relay", "").forEach { assertFalse(it, isMessengerSource(it)) }
+        assertEquals(listOf("WhatsApp Cloud", "Google Chat", "LINE", "IRC", "SimpleX", "ntfy", "A2A", "Teams"),
+            listOf("whatsapp_cloud", "google_chat", "line", "irc", "simplex", "ntfy", "a2a", "teams").map(::historySourceLabel))
     }
 
     @Test fun repeatedThreadNamesGetANumberBecauseHermesRejectsDuplicateTitles() {
@@ -95,6 +126,17 @@ class HistoryFiltersTest {
         assertEquals("Trip planning 3", uniqueThreadTitle("Trip planning", listOf("Trip planning", "Trip planning 2")))
         assertEquals(100, uniqueThreadTitle("x".repeat(300), emptyList()).length)
         assertEquals("", uniqueThreadTitle("   ", emptyList()))
+    }
+
+    @Test fun aTaskFindsTheFirstListedChatEvenUnderAnEarlierId() {
+        val rows = listOf(
+            json("session_id" to "new", "id" to "ignored", "_lineage_root_id" to "root", "_lineage_ids" to org.json.JSONArray(listOf("middle", "", "new"))),
+            json("id" to "middle", "profile" to "coder"), json("id" to "other"), json("id" to " "),
+        )
+        val byId = listedChatsById(rows)
+        for (id in listOf("root", "middle", "new", "ignored", "other", "missing", "", " ")) {
+            assertEquals(id, rows.firstOrNull { rowIsChat(it, id) }, byId[id])
+        }
     }
 
     // Hermes lists a chat it compressed under its newest session's id; the Beacon chat is saved under its first, so it must still be recognised.

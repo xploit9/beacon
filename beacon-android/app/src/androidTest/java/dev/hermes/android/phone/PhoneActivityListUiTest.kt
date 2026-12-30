@@ -10,7 +10,9 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.test.getBoundsInRoot
 import androidx.compose.ui.test.performScrollTo
+import androidx.compose.ui.test.assertHasClickAction
 import androidx.compose.ui.test.assertCountEquals
+import androidx.compose.ui.test.assertIsEnabled
 import androidx.compose.ui.test.assertTextContains
 import androidx.compose.ui.test.hasTestTag
 import androidx.compose.ui.test.junit4.createAndroidComposeRule
@@ -21,11 +23,19 @@ import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.performScrollToIndex
 import androidx.compose.ui.test.performScrollToNode
 import androidx.compose.ui.test.performTextInput
+import androidx.compose.ui.test.performTextReplacement
 import androidx.test.platform.app.InstrumentationRegistry
+import dev.hermes.android.agentphone.AgentApprovals
+import dev.hermes.android.agentphone.ApprovalLink
+import dev.hermes.android.data.AgentPhoneAnswer
+import dev.hermes.android.data.AgentPhoneEndpoint
 import dev.hermes.android.ui.PhoneAccessBody
+import org.json.JSONArray
+import org.json.JSONObject
 import org.junit.Assert.assertTrue
 import org.junit.After
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Before
 import org.junit.Rule
 import org.junit.Test
@@ -43,9 +53,15 @@ class PhoneActivityListUiTest {
     private val midnight = LocalDate.now(zone).atStartOfDay(zone).toInstant().toEpochMilli()
     private fun day(daysAgo: Int, minute: Int) = midnight - daysAgo * 86_400_000L + minute * 60_000L + 60_000L
 
-    @Before fun setUp() { log.clear() }
+    @Before fun setUp() {
+        AgentApprovals.testLink = ApprovalLink("phone-activity-ui-${System.nanoTime()}", object : AgentPhoneEndpoint {
+            override suspend fun call(method: String, route: String, body: JSONObject?, timeoutMillis: Long) = AgentPhoneAnswer(404, JSONObject())
+        })
+        log.clear()
+    }
 
     @After fun tearDown() {
+        AgentApprovals.testLink = null
         log.clear()
         logBefore.forEach(log::add)
     }
@@ -65,7 +81,11 @@ class PhoneActivityListUiTest {
     }
 
     private fun show() = compose.setContent {
-        MaterialTheme(colorScheme = darkColorScheme()) { Column(Modifier.fillMaxSize()) { PhoneAccessBody(Modifier.weight(1f), notificationsOn = { true }) } }
+        MaterialTheme(colorScheme = darkColorScheme()) {
+            Column(Modifier.fillMaxSize()) {
+                PhoneAccessBody(Modifier.weight(1f), notificationsOn = { true })
+            }
+        }
     }
 
     // The page is a lazy list: the Activity controls are its third item, and what follows them is composed only while it is near the screen.
@@ -234,5 +254,103 @@ class PhoneActivityListUiTest {
         compose.onAllNodesWithTag("phone-access-filter-type").assertCountEquals(0)
         rows().assertCountEquals(0)
         assertEquals(0, log.recent().size)
+    }
+
+    private fun todayRow(now: Long, eventId: Long, name: String = "Dentist"): PhoneActivityEntry {
+        val target = PhoneActivityTarget(PhoneTargetKind.CalendarEvent, eventId.toString())
+        val undo = PhoneUndo(PhoneUndoKind.CalendarCreate, eventId = eventId)
+        return PhoneActivityEntry(now - 30_000, PhoneOrigin.Hermes, "phone_calendar_create", PhoneLine("Add '{0}'", listOf(name)), "done", target, undo)
+    }
+
+    @Test fun theMergedListShowsOneClickablePhoneRowWithItsUndoAction() {
+        val now = System.currentTimeMillis()
+        val item = todayRow(now, 77)
+        log.add(item)
+        show()
+        fromTop()
+        scrollTo("phone-access-activity-list")
+        rows().assertCountEquals(1)
+        compose.onNodeWithTag("phone-access-entry").assertHasClickAction()
+        scrollTo("phone-access-undo")
+        compose.onNodeWithTag("phone-access-undo").assertIsEnabled()
+    }
+
+    @Test fun aFailedUndoShowsAShortLineAndLeavesTheButtonReadyToRetry() {
+        val now = System.currentTimeMillis()
+        val item = todayRow(now, 9_876_543_210L, "Doctor")
+        log.add(item)
+        show()
+        scrollTo("phone-access-undo")
+        compose.onNodeWithTag("phone-access-undo").performClick()
+        compose.waitUntil(5_000) { compose.onAllNodesWithTag("phone-access-undo-error").fetchSemanticsNodes().isNotEmpty() }
+        compose.onNodeWithTag("phone-access-undo-error").assertTextContains("Couldn't undo that. Try again.")
+        compose.onNodeWithTag("phone-access-undo").assertIsEnabled()
+        assertFalse("a thrown provider error leaves the entry undoable", log.recent().single().undone)
+    }
+
+    @Test fun todayOnPhoneSearchMatchesBothSourcesAndPhoneOnlyFiltersHideAgentRows() {
+        val now = System.currentTimeMillis()
+        entry(now - 120_000, PhoneOrigin.Hermes, "phone_call", PhoneLine("Call {0}", listOf("Mona")), "denied")
+        entry(now - 60_000, PhoneOrigin.Hermes, "phone_calendar_create", PhoneLine("Add '{0}'", listOf("Dentist")), "done")
+        val agentRows = JSONArray()
+            .put(JSONObject().put("seq", 2).put("at", now / 1_000).put("app", "Shop").put("action", "tap").put("label", "Buy").put("approved", true).put("outcome", "done"))
+            .put(JSONObject().put("seq", 1).put("at", now / 1_000 + 1).put("app", "Kanto").put("action", "tap").put("label", "Dentist").put("approved", true).put("outcome", "done"))
+        AgentApprovals.testLink = ApprovalLink("phone-activity-ui-${System.nanoTime()}", object : AgentPhoneEndpoint {
+            override suspend fun call(method: String, route: String, body: JSONObject?, timeoutMillis: Long) = AgentPhoneAnswer(200, JSONObject().put("activity", agentRows))
+        })
+        show()
+        fromTop()
+        compose.waitUntil(5_000) { compose.onAllNodesWithTag("today-on-phone-agent:1").fetchSemanticsNodes().isNotEmpty() }
+        scrollTo("phone-access-activity-list")
+        rows().assertCountEquals(2)
+        compose.onAllNodesWithTag("today-on-phone-agent:1").assertCountEquals(1)
+        compose.onAllNodesWithTag("today-on-phone-agent:2").assertCountEquals(1)
+
+        fromTop()
+        compose.onNodeWithTag("phone-access-search").performTextInput("dentist")
+        compose.waitForIdle()
+        scrollTo("phone-access-activity-list")
+        rows().assertCountEquals(1)
+        rows()[0].assertTextContains("Dentist", substring = true)
+        compose.onAllNodesWithTag("today-on-phone-agent:1").assertCountEquals(1)
+        compose.onAllNodesWithTag("today-on-phone-agent:2").assertCountEquals(0)
+        compose.onAllNodesWithTag("phone-access-no-matches").assertCountEquals(0)
+
+        fromTop()
+        compose.onNodeWithTag("phone-access-search").performTextReplacement("kanto")
+        compose.waitForIdle()
+        scrollTo("today-on-phone-agent:1")
+        compose.onAllNodesWithTag("phone-access-entry").assertCountEquals(0)
+        compose.onAllNodesWithTag("today-on-phone-agent:1").assertCountEquals(1)
+        compose.onAllNodesWithTag("today-on-phone-agent:2").assertCountEquals(0)
+        compose.onAllNodesWithTag("phone-access-no-matches").assertCountEquals(0)
+
+        fromTop()
+        compose.onNodeWithTag("phone-access-search").performTextReplacement("")
+        compose.waitForIdle()
+        pick("phone-access-filter-type", "calendar")
+        fromTop()
+        scrollTo("phone-access-activity-list")
+        rows().assertCountEquals(1)
+        rows()[0].assertTextContains("Dentist", substring = true)
+        compose.onAllNodesWithTag("today-on-phone-agent:1").assertCountEquals(0)
+        compose.onAllNodesWithTag("today-on-phone-agent:2").assertCountEquals(0)
+
+        pick("phone-access-filter-type", "all")
+        pick("phone-access-filter-result", "didntrun")
+        fromTop()
+        scrollTo("phone-access-clear-filters")
+        compose.onNodeWithTag("phone-access-no-matches").assertExists()
+        compose.onAllNodesWithTag("phone-access-entry").assertCountEquals(0)
+        compose.onAllNodesWithTag("today-on-phone-agent:1").assertCountEquals(0)
+        compose.onAllNodesWithTag("today-on-phone-agent:2").assertCountEquals(0)
+        compose.onNodeWithTag("phone-access-clear-filters").performClick()
+        compose.waitForIdle()
+        fromTop()
+        scrollTo("phone-access-activity-list")
+        rows().assertCountEquals(2)
+        compose.onAllNodesWithTag("today-on-phone-agent:1").assertCountEquals(1)
+        compose.onAllNodesWithTag("today-on-phone-agent:2").assertCountEquals(1)
+        compose.onAllNodesWithTag("phone-access-no-matches").assertCountEquals(0)
     }
 }

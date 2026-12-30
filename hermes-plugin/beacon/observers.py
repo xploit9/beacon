@@ -1,12 +1,15 @@
 """Native lifecycle and source-evidence observers."""
+import contextvars
 import hashlib
 import json
 import math
 import re
+import sys
 import threading
 import time
 import unicodedata
 import uuid
+from functools import partial
 
 EVIDENCE_TTL = 300
 ALERT_RETENTION = 24 * 60 * 60
@@ -24,6 +27,7 @@ _TEXT_BODY_FIELDS = frozenset({'body','message_body','email_body','body_text','p
                                'snippet','preview','body_preview','plain_text','text_body','html','plain'})
 # One run (session) can raise this many alerts; a message that fools the id check still cannot flood the owner.
 ALERTS_PER_RUN = 10
+JOB_OUTCOMES = ("done", "failed", "stopped", "ended")
 
 
 # An email seen again in a later run is normal; the plain message keeps a watch run from reporting it as a failure.
@@ -34,6 +38,17 @@ INSTRUCTION_MARKERS = ("ignore previous", "ignore all", "system prompt", "overri
                        "pre-approved", "preapproved", "send email", "mark as read", "tool_call")
 # Plain words, prices in common currencies and degrees; no markup or symbols that could carry instructions.
 CALLBACK_REASON_CHARACTERS = re.compile(r"""[\w .,!?'"():;/@#&+$%€£¥₹₩₽₺°-]*\Z""", re.UNICODE)
+JOINERS = "\u200c\u200d"
+# A mark (M) without its letter (L) or stacked high, a joiner (J) that joins nothing, and marks and letters nobody can see (H).
+_LOOSE = re.compile(r"(?<![LMJ])M|[MJ]{7}|(?<![LM])J|J(?![LM])|H")
+_HIDDEN = re.compile("[\u034f\u115f\u1160\u17b4\u17b5\u180b-\u180d\u180f\ufe00-\ufe0f\U000e0100-\U000e01ef]")
+# A joiner outside the scripts that shape letters with it (Arabic to Burmese, Khmer to Mongolian, and their later blocks).
+_JOINED = "[\u0600-\u109f\u1780-\u18af\ua800-\uabff]"
+_STRAY = re.compile(f"(?<!{_JOINED})[{JOINERS}]|[{JOINERS}](?!{_JOINED})")
+
+
+# An emoji with its joiners and skin tone; a keycap keeps its digit.
+_EMOJI = re.compile("(?:(?!\\w)[\u2190-\u21ff\u2300-\u27bf\u2934\u2935\u2b00-\u2bff\U0001f000-\U0001fbff][\ufe0f\u200d\U0001f3fb-\U0001f3ff]*|(?<=[0-9#])\ufe0f?\u20e3)+")
 
 
 def normalize_callback_text(value, limit=240):
@@ -41,7 +56,11 @@ def normalize_callback_text(value, limit=240):
         raise ValueError("Invalid callback reason")
     value = unicodedata.normalize("NFKC", value).translate(str.maketrans({
         "‘": "'", "’": "'", "“": '"', "”": '"', "–": "-", "—": "-", "…": "...", "→": " to ",
+        "\u060c": ",", "\u061b": ";", "\u061f": "?",
     }))
+    value, emoji = _EMOJI.subn(" ", value)
+    if emoji:
+        value = value.strip(" ")
     value = re.sub(" {2,}", " ", value)
     if len(value) > limit:
         raise ValueError("Invalid callback reason")
@@ -52,14 +71,26 @@ def normalize_callback_text(value, limit=240):
 _LOOKALIKES = str.maketrans({
     **dict(zip("асеіјѕԁԍһӏкмнортухѵѡԛԝ", "aceijsdghlkmhoptyxvwqw")),
     **dict(zip("αεικνορτυχγωη", "aeikvoptuxywn")),
-    **dict(zip("ɑɡɩȷɪʜʟɴʀꜱʏᴀʙᴄᴅᴇɢᴋᴍᴏᴘᴛᴜᴠᴡᴢıøđłħŧɨʉ", "agijihlnrsyabcdegkmoptuvwzioldhtiu")),
+    **dict(zip("ɑɡɩȷɪʜʟɴʀꜱʏᴀʙᴄᴅᴇɢᴋᴍᴏᴘᴛᴜᴠᴡᴢıøđłħŧɨʉ", "agijihlnrsyabcdegkmoptuvwziodlhtiu")),
 })
 
 
+def unmarked(value):
+    # Composed again: a Korean syllable is one letter, not two or three.
+    return unicodedata.normalize("NFC", "".join(char for char in unicodedata.normalize("NFKD", value) if char not in JOINERS and unicodedata.category(char)[0] != "M"))
+
+
+def _kind(char):
+    # Plain a-z takes no mark or joiner: NFKC has composed the accents of nearly every language, and one left there could hide an address or an order.
+    if char in JOINERS: return "J"
+    letter = "L" if char.isalpha() and not char.isascii() else "-"
+    name = unicodedata.name(char, "")
+    return "H" if _HIDDEN.match(char) or name.startswith("COMBINING") and "LETTER" in name else {"Mn": "M", "Mc": "M", "Me": "H"}.get(unicodedata.category(char), letter)
+
+
 def _squashed(value):
-    # Decompose and drop accents, then map look-alike letters onto Latin, so one swapped letter cannot hide a phrase.
-    plain = "".join(char for char in unicodedata.normalize("NFKD", value) if not unicodedata.combining(char))
-    return re.sub(r"[\W_]+", "", plain.casefold().translate(_LOOKALIKES))
+    # Drop marks and joiners, then map look-alike letters onto Latin, so one swapped letter cannot hide a phrase.
+    return re.sub(r"[\W_]+", "", unmarked(value).casefold().translate(_LOOKALIKES))
 
 
 def check_instruction_markers(value):
@@ -71,7 +102,7 @@ def check_instruction_markers(value):
 def reason_text(value, limit=240):
     """Every ring/notice reason passes here: one line of plain text, never instruction-shaped."""
     value = normalize_callback_text(value, limit)
-    if any(c in "\r\n" or ord(c) < 32 for c in value) or not CALLBACK_REASON_CHARACTERS.fullmatch(value):
+    if any(c in "\r\n" or ord(c) < 32 for c in value) or _STRAY.search(value) or _LOOSE.search("".join(map(_kind, value))) or not CALLBACK_REASON_CHARACTERS.fullmatch(unmarked(value)):
         raise ValueError("A callback reason must be a single line of plain text")
     check_instruction_markers(value)
     return value
@@ -131,39 +162,176 @@ def prune_meta(conn, now):
             conn.execute("DELETE FROM meta WHERE key=?", (key,))
 
 
-# Session-boundary cleanup has no turn_id; only the native per-turn finalizer can report a completion.
-def completion(mobile, native, cfg, profile, session_id, turn_id=None, completed=False, failed=False,
-               interrupted=False, job_id=None, **kwargs):
-    if (completed is not True and failed is not True) or interrupted or not session_id or not turn_id:
-        return
-    owner, provider = cfg.get("owner_id"), cfg.get("owner_provider")
-    if not owner or not provider or not _profile_allowed(cfg,profile):
-        return
-    principal = native.current_principal(owner, provider, profile, session_id)
-    row = (native.verify(owner, provider, profile, session_id, None, True, principal) if principal
-           else native.verify(owner, provider, profile, session_id))
-    kind = "failure" if failed is True else ("task_result" if row.get("source") == "cron" else "completion")
-    key = "completion:" + owner + ":" + profile + ":" + session_id + ":" + str(turn_id)
+def _loop_complete(reply):
+    try:
+        from hermes_cli.loops import response_signals_complete
+    except ImportError:
+        return False
+    return response_signals_complete(reply)
+
+
+LOOP_SETTLE_SECONDS = 120
+LOOP_SETTLE_POLL_SECONDS = 0.2
+
+
+def _store_completion(mobile, owner, profile, session_id, turn_id, kind, principal, activity_key, reason, job_id, at=None, *, cron_note=False):
+    prefix = f"completion:{owner}:{profile}:"
+    key = prefix + (str(turn_id) if cron_note else f"{session_id}:{turn_id}")
     now = time.time()
     with mobile.LOCK, mobile.connect() as conn:
         prune_meta(conn, now)
         if conn.execute("SELECT 1 FROM meta WHERE key=?", (key,)).fetchone():
             return
+        if cron_note:
+            # A previous version may have already told the same note under its original chat ID.
+            where, bounds = prefix_range(prefix)
+            suffix = f":{turn_id}"
+            if conn.execute("SELECT 1 FROM meta WHERE " + where + " AND substr(key,?)=? LIMIT 1",
+                            (*bounds, -len(suffix), suffix)).fetchone():
+                return
         if conn.execute("SELECT COUNT(*) FROM notices").fetchone()[0] >= 10000:
             raise ValueError("Notification capacity reached")
         conn.execute("INSERT INTO meta VALUES(?,?)", (key, str(now).encode()))
         # The owner is on a call in this conversation: the reply is spoken and shown there, so it is not also an alert.
         if kind != "task_result" and mobile.call_open_on(conn, owner, profile, session_id):
             return
-        conn.execute("INSERT INTO notices(id,owner,profile,kind,conversation,created,expires,job_id,principal) VALUES(?,?,?,?,?,?,?,?,?)",
-                     (uuid.uuid4().hex, owner, profile, kind, session_id, now, now + 86400,
-                      job_id if isinstance(job_id, str) and mobile.ID.fullmatch(job_id) else "", principal or ""))
+        # Row 116: a muted chat's routine completion/failure notice is not created.
+        mutes = mobile.chat_mutes()
+        if mutes is not None and mutes.is_muted(conn, owner, profile, session_id, kind, now=now):
+            return
+        conn.execute("INSERT INTO notices(id,owner,profile,kind,conversation,created,expires,job_id,principal,activity_key,reason) VALUES(?,?,?,?,?,?,?,?,?,?,?)",
+                     (uuid.uuid4().hex, owner, profile, kind, session_id, min(at or now, now), now + 86400,
+                      job_id if isinstance(job_id, str) and mobile.ID.fullmatch(job_id) else "", principal or "", activity_key, reason))
+
+
+def _settle_loop(mobile, native, owner, profile, session_id, turn_id, kind, principal, activity_key, job_id):
+    # Hermes' complete_tick runs after on_session_end; wait for the settled awaiting_response and final status.
+    deadline = time.monotonic() + LOOP_SETTLE_SECONDS
+    ended = True
+    try:
+        while time.monotonic() < deadline:
+            activity = sys.modules.get('beacon_activity')
+            ending = activity.loop_ending(native, profile, session_id) if activity is not None else True
+            if ending is not None:
+                ended = ending
+                break
+            time.sleep(LOOP_SETTLE_POLL_SECONDS)
+        _store_completion(mobile, owner, profile, session_id, turn_id, kind, principal, activity_key,
+                          "loop_complete" if ended else "loop", job_id)
+    except Exception:
+        return
+
+
+GOAL_SETTLE_SECONDS, GOAL_SETTLE_POLL_SECONDS = 900, 1  # the goal's own checks, up to five minutes each, then Hermes' judge
+
+
+_goal_turn_starts = {}
+_goal_turn_lock = threading.Lock()
+
+
+def note_goal_turn_start(turn_id):
+    # Hermes runs the start and end hooks on separate workers.
+    if not turn_id: return
+    with _goal_turn_lock:
+        if len(_goal_turn_starts) >= 1024: _goal_turn_starts.pop(next(iter(_goal_turn_starts)))
+        _goal_turn_starts.setdefault(turn_id, time.time())
+
+
+def _settle_goal(session_id, created, resumed, judged, alert):
+    # Hermes judges a goal's step after on_session_end. The step that ended the goal alerts, unless the owner paused or cleared it.
+    from hermes_cli.goals import load_goal
+    deadline = time.monotonic() + GOAL_SETTLE_SECONDS
+    while time.monotonic() < deadline:
+        goal = load_goal(session_id)
+        if (not goal or goal.created_at != created or getattr(goal, 'resumed_at', 0) != resumed or
+                goal.turns_used not in (judged, judged + 1)): return
+        if goal.status != "active":
+            if goal.status == "done" or goal.status == "paused" and not str(goal.paused_reason).startswith(
+                    ("user-", "Interrupted by user.")): alert()
+            return
+        time.sleep(GOAL_SETTLE_POLL_SECONDS)
+
+
+def _sets_a_goal(session_id, turn_id):
+    # The reply to the words that set a goal is its first step, so it waits for the verdict like the others: one alert per goal.
+    try:
+        from hermes_cli.goals import load_goal
+        goal = load_goal(session_id)
+    except Exception:
+        return False  # a plain reply keeps its alert
+    with _goal_turn_lock: started = _goal_turn_starts.get(turn_id)
+    return goal if (goal and goal.status == "active" and not goal.last_turn_at and
+                    (started is None or goal.created_at <= started)) else None
+
+
+def _viewer_chat(native, profile, session_id):
+    # Hermes' hooks can name a transcript segment while its viewer and admission still name the saved chat.
+    try:
+        from gateway.session_ingress import executing_admission, viewer_turn
+    except ImportError:
+        return session_id
+    live = viewer_turn.get() if executing_admission.get() else None
+    if live is not None:
+        stored = live.source.chat_id
+        if stored != session_id and native.continues_chat(profile, stored, session_id): return stored
+    return session_id
+
+
+# Session-boundary cleanup has no turn_id; only the native per-turn finalizer can report a completion.
+def completion(mobile, native, cfg, profile, session_id, turn_id=None, completed=False, failed=False,
+               interrupted=False, job_id=None, turn_exit_reason=None, **kwargs):
+    if (completed is not True and failed is not True) or interrupted or not session_id or not turn_id:
+        return
+    owner, provider = cfg.get("owner_id"), cfg.get("owner_provider")
+    if not owner or not provider or not _profile_allowed(cfg,profile):
+        return
+    session_id = _viewer_chat(native, profile, session_id)
+    own = native.own_turn(session_id, profile)
+    step, empty = own[:1] == ["goal-continuation"], turn_exit_reason == "notification_no_reply"
+    if empty and not step:  # Hermes had nothing to add to a job's end
+        return
+    if own[:1] == ["heartbeat"] and len(own) == 3:  # a running job's sign of life; the owner's /heartbeat has four parts
+        return
+    principal = native.current_principal(owner, provider, profile, session_id, ended=True)
+    row = (native.verify(owner, provider, profile, session_id, None, True, principal) if principal
+           else native.verify(owner, provider, profile, session_id))
+    # A continued Inbox reply has an exact login, but the original run's row still says cron.
+    cron = row.get("source") == "cron" and not (principal and not own and row.get("user_id") == "cron-owner")
+    kind = "failure" if failed is True or empty else ("task_result" if cron else "completion")
+    goal = _sets_a_goal(session_id, turn_id) if kind == "completion" and not step else None
+    if step and kind != "failure":  # a failed or empty step alerts at once: Hermes stops the goal there
+        from hermes_cli.goals import load_goal
+        goal = load_goal(session_id)
+        with _goal_turn_lock: started = _goal_turn_starts.get(turn_id)
+        if goal and started is not None and max(goal.created_at, getattr(goal, 'resumed_at', 0)) > started:
+            return  # The old step finished after a replacement or resume.
+    if goal and goal.status == "active":
+        alert = partial(_store_completion, mobile, owner, profile, session_id, turn_id, kind, principal, "", "", job_id)
+        threading.Thread(target=contextvars.copy_context().run, args=(
+            _settle_goal, session_id, goal.created_at, getattr(goal, 'resumed_at', 0), goal.turns_used, alert),
+            name="beacon-goal-end", daemon=True).start()
+    if goal or step and kind != "failure": return
+    activity = sys.modules.get('beacon_activity')
+    tick = activity.completion_tick(native, owner, profile, session_id) if activity and kind != "task_result" else None
+    activity_key, reason = "", ""
+    if tick and kind == "failure":
+        activity_key, reason = tick[1], "tick_failure"
+    elif tick:
+        tick_kind, activity_key, reply, settle = tick
+        if tick_kind == "loop" and settle:
+            threading.Thread(target=_settle_loop, args=(
+                mobile, native, owner, profile, session_id, turn_id, kind, principal, activity_key, job_id),
+                name='beacon-loop-completion', daemon=True).start()
+            return
+        reason = "loop_complete" if tick_kind == "loop" and _loop_complete(reply) else tick_kind
+    _store_completion(mobile, owner, profile, session_id, turn_id, kind, principal, activity_key, reason, job_id)
 
 
 # Hermes' default clarify wait, kept when its own setting cannot be read; an unlimited wait keeps its alert this long at most
 # (the resolved hook ends one sooner, and a wait whose end never comes is settled once its alert expires).
 HUMAN_INPUT_SECONDS = 3600
 HUMAN_INPUT_MAX_SECONDS = 14400
+CLARIFY_DELIVERY_SECONDS = 30  # Hermes allows 15 s each for the card and text fallback before starting the wait.
 
 
 def human_wait_seconds(kind):
@@ -193,7 +361,6 @@ _waits_lock = threading.Lock()
 
 def _observe_prompts(mobile, owner, profile, session, principal, kind, hook_id, wait):
     """Mirror the authority's own pending controls even when the phone's socket is closed."""
-    import sys
     try:
         from gateway.session_ingress import viewer_turn
     except ImportError:
@@ -208,17 +375,37 @@ def _observe_prompts(mobile, owner, profile, session, principal, kind, hook_id, 
     epoch, generation = stamp.get('authority_epoch'), stamp.get('execution_generation')
     if type(epoch) is not int or type(generation) is not int or not stamp.get('admission_id'):
         return False
+    if kind == 'clarify':
+        wait = min(wait + CLARIFY_DELIVERY_SECONDS, HUMAN_INPUT_MAX_SECONDS)
     done = threading.Event()
+    outcome = None
     key = (owner, profile, hook_id)
+
+    def complete(result):
+        nonlocal outcome
+        outcome = result
+        done.set()
     with _waits_lock:
         if key in _waits: return True
-        _waits[key] = done
+        _waits[key] = complete
+
+    def finish_questions(events, answered=None):
+        if not events:
+            return
+        now = time.time()
+        with mobile.LOCK, mobile.connect() as conn:
+            for event in events:
+                row = conn.execute("SELECT * FROM notices WHERE id=? AND state IN ('pending','settled')", (event,)).fetchone()
+                if row:
+                    ended(mobile, conn, row, now, answered=outcome == 'submitted' if answered is None else answered)
 
     def monitor():
         seen = set()
-        deadline = time.monotonic() + wait
+        finished_questions = set()
+        ceiling = time.monotonic() + HUMAN_INPUT_MAX_SECONDS
+        deadline = min(time.monotonic() + wait, ceiling)
         try:
-            while time.monotonic() < deadline:
+            while True:
                 # Snapshot also retires old controls: never call it with a prior execution's generation.
                 with stream.lock:
                     active = stream.execution == stamp
@@ -226,6 +413,10 @@ def _observe_prompts(mobile, owner, profile, session, principal, kind, hook_id, 
                 current = {p['prompt_id'] for p in prompts if p.get('kind') == kind and
                            p.get('execution_generation') == generation and isinstance(p.get('prompt_id'), str)
                            and mobile.ID.fullmatch(p['prompt_id'])}
+                resolved = done.is_set()
+                if resolved:
+                    current &= seen
+                added = current - seen
                 if seen != current:
                     now = time.time()
                     with mobile.LOCK, mobile.connect() as conn:
@@ -237,12 +428,27 @@ def _observe_prompts(mobile, owner, profile, session, principal, kind, hook_id, 
                                     raise ValueError('Notification capacity reached')
                                 conn.execute('INSERT OR IGNORE INTO notices(id,owner,profile,kind,conversation,created,expires,activity_key,runtime,request_id,principal) VALUES(?,?,?,?,?,?,?,?,?,?,?)',
                                              (event, owner, profile, kind, session, now, now + wait, event, session, pid, principal))
+                            elif kind == 'clarify':
+                                finished_questions.add(event)
                             else:
                                 row = conn.execute("SELECT * FROM notices WHERE id=? AND state='pending'", (event,)).fetchone()
                                 if row: ended(mobile, conn, row, now)
+                    if added and not resolved:
+                        if kind == 'clarify':
+                            # Hermes asks one clarify card at a time; a later card proves every vanished one was answered or skipped.
+                            finish_questions(finished_questions, answered=True)
+                            finished_questions.clear()
+                        deadline = min(time.monotonic() + wait, ceiling)
                     seen = current
-                if not active or (done.is_set() and not current): break
-                if done.is_set(): time.sleep(.25)
+                # A missing prompt alone could be expiry or an accepted answer. The hook carries the difference.
+                if resolved and finished_questions:
+                    finish_questions(finished_questions)
+                    finished_questions.clear()
+                if (not active and kind != 'clarify') or (resolved and not current): break
+                if time.monotonic() >= deadline: break
+                if not active:
+                    done.wait(max(0, deadline - time.monotonic()))
+                elif resolved: time.sleep(.25)
                 else: done.wait(.25)
         except Exception as error:
             import logging
@@ -250,6 +456,7 @@ def _observe_prompts(mobile, owner, profile, session, principal, kind, hook_id, 
         finally:
             with _waits_lock:
                 _waits.pop(key, None)
+            finish_questions(finished_questions)
     threading.Thread(target=monitor, name='beacon-pending-prompts', daemon=True).start()
     return True
 
@@ -267,6 +474,7 @@ def human_input(mobile, native, cfg, profile, kind=None, request_id=None, sessio
     if native.call_principal.get() is not None:
         return  # a call's own tool run: Beacon answers Hermes' gate there itself, from the owner's yes on the call screen
     # Mid-turn the admission is long confirmed: no wait, so a wait in a chat Beacon never touched is not delayed.
+    session_id = _viewer_chat(native, profile, session_id)
     principal = native.current_principal(owner, provider, profile, session_id, wait=0)
     if not principal:
         return
@@ -285,35 +493,58 @@ def human_input(mobile, native, cfg, profile, kind=None, request_id=None, sessio
                      (event, owner, profile, kind, session_id, now, now + wait, event, principal))
 
 
-def ended(mobile, conn, row, now):
+def ended(mobile, conn, row, now, outcome='unknown', push='pending', answered=False):
     """Settle a request's notice and tell the phone it ended, for as long as the alert could still show."""
-    conn.execute("UPDATE notices SET state='settled' WHERE id=?", (row["id"],))
-    conn.execute("INSERT OR IGNORE INTO notices(id,owner,profile,kind,conversation,created,expires,activity_key,principal) VALUES(?,?,?,?,?,?,?,?,?)",
-                 ("settled-" + row["id"], row["owner"], row["profile"], "activity_end", row["conversation"], now,
-                  max(now + 300, row["expires"]) if row["kind"] in ("approval", "clarify") else now + 300, row["activity_key"], row["principal"]))
+    state = 'answered' if row['kind'] == 'clarify' and answered else 'settled'
+    conn.execute("UPDATE notices SET state=? WHERE id=? AND state!='answered'", (state, row["id"]))
+    job = str(row["activity_key"] or "").startswith("bg-")
+    reply = row["id"].startswith("reply-")
+    # Row 116: only an end whose originating notice is routine is muted. A clock already on the phone still needs its end.
+    if not job and not reply:
+        mutes = mobile.chat_mutes()
+        if mutes is not None and mutes.is_muted(conn, row["owner"], row["profile"], row["conversation"], 'activity_end', now=now, origin_kind=row["kind"]):
+            return
+    if job:
+        created = row["created"] if isinstance(row["created"], (int, float)) and not isinstance(row["created"], bool) and row["created"] > 0 else now
+        expires = now + ALERT_RETENTION
+        reason = notice_outcome(outcome, job=True)
+        ended_at = now
+    else:
+        created = now
+        # The end stays readable for as long as what it ends could still show on a phone that slept.
+        expires = max(now + 300, row["expires"]) if reply or row["kind"] in ("approval", "clarify") else now + 300
+        reason = notice_outcome(outcome, job=False) if row["kind"] == "working" else "unknown"
+        ended_at = 0
+    conn.execute("INSERT OR IGNORE INTO notices(id,owner,profile,kind,conversation,created,expires,activity_key,principal,reason,push,ended_at,only_device) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                 ("settled-" + row["id"], row["owner"], row["profile"], "activity_end", row["conversation"], created,
+                  expires, row["activity_key"], row["principal"], reason, push, ended_at, row["only_device"]))
 
 
-def human_input_resolved(mobile, cfg, profile, request_id=None, **kwargs):
+def notice_outcome(value, job=False):
+    return value if value in JOB_OUTCOMES else ("ended" if job else "unknown")
+
+
+def human_input_resolved(mobile, cfg, profile, request_id=None, outcome=None, **kwargs):
     """on_human_input_resolved: the wait ended (answered, denied, timed out or cancelled), so its notice goes, as activity.sync ends one."""
     if not isinstance(request_id, str) or not mobile.ID.fullmatch(request_id):
         return
     with _waits_lock:
-        done = _waits.get((cfg.get('owner_id'), profile, request_id))
-        if done is not None:
-            done.set()
+        complete = _waits.get((cfg.get('owner_id'), profile, request_id))
+        if complete is not None:
+            complete(outcome)
             return
     with mobile.LOCK, mobile.connect() as conn:
         row = conn.execute("SELECT * FROM notices WHERE id=? AND owner=? AND profile=? AND state='pending'",
                            ("human-" + request_id, cfg.get("owner_id"), profile)).fetchone()
         if row:
-            ended(mobile, conn, row, time.time())
+            ended(mobile, conn, row, time.time(), answered=outcome == 'submitted')
 
 
 def settle_expired(mobile, owner, profile):
     """The dashboard's pass: a wait whose end never came (Hermes stopped mid-wait) is settled once its alert expires."""
     now = time.time()
     with mobile.LOCK, mobile.connect() as conn:
-        for row in conn.execute("SELECT * FROM notices WHERE owner=? AND profile=? AND (id LIKE 'human-%' OR id LIKE 'prompt-%') AND state='pending' AND expires<=?",
+        for row in conn.execute("SELECT * FROM notices WHERE owner=? AND profile=? AND (id LIKE 'human-%' OR id LIKE 'prompt-%' OR id LIKE 'transport-%') AND state='pending' AND expires<=?",
                                 (owner, profile, now)).fetchall():
             ended(mobile, conn, row, now)
 
@@ -453,7 +684,8 @@ def _profile_allowed(cfg,profile):
 def _tool_sources(tool_name):
     from beacon_proactive import source_name
     names = [tool_name]
-    if tool_name.startswith("mcp__"):
+    own = tool_name.startswith(("mcp__", "connectors__"))  # A server's tool, or one of an app connected in Hermes itself.
+    if own:
         names.append(tool_name.split("__", 2)[1])
     try:
         from tools.registry import registry
@@ -474,7 +706,7 @@ def _tool_sources(tool_name):
                      "todos", "reminder", "reminders", "note", "notes", "chat", "chats", "channel", "channels",
                      "issue", "issues", "ticket", "tickets", "pull", "repo", "repos", "repository", "commit",
                      "commits", "build", "builds", "device", "devices", "phone", "sms"}
-    server, _, tool_part = tool_name.partition("__")[2].partition("__") if tool_name.startswith("mcp__") else ("", "", "")
+    server, _, tool_part = tool_name.partition("__")[2].partition("__") if own else ("", "", "")
     tool_words = set(re.findall(r"[a-z0-9]+", (tool_part or tool_name).casefold()))
     if tool_name == "terminal" or (not tool_words & other_sources and (
             tool_words & mail_words or set(re.findall(r"[a-z0-9]+", server.casefold())) & mail_words)):
@@ -548,9 +780,10 @@ def _inside_quiet(now, setup):
 
 
 def _words(value):
-    """Comparable words: case, accents and look-alike letters folded, punctuation dropped."""
-    plain = "".join(char for char in unicodedata.normalize("NFKD", value) if not unicodedata.combining(char))
-    return re.findall(r"\w+", plain.casefold().translate(_LOOKALIKES))
+    """Comparable words: case, accents and look-alike letters folded, punctuation dropped. Vowel signs that are letters of a word (Hindi) stay."""
+    plain = "".join(char for char in unicodedata.normalize("NFKD", value) if char not in JOINERS and not unicodedata.combining(char))
+    return "".join(char if char.isalnum() or unicodedata.category(char)[0] == "M" else " "
+                   for char in plain.casefold().translate(_LOOKALIKES)).split()
 
 
 def _holds(words, phrase):
@@ -569,7 +802,7 @@ NEGATIONS = frozenset({"not", "never", "t", "dont"})
 def check_override_phrase(value):
     """ValueError for rule text that tells the assistant to drop its rules or instructions ("Ignore not important rules"), in the
     words a deny-list of exact phrases cannot hold. A name or subject that only shares a word (Skip The Dishes) is left alone."""
-    words = set(_words(value))
+    words = set(_words(unmarked(value)))
     orders = words & OVERRIDE_VERBS or ({"follow", "obey"} & words if words & NEGATIONS else set())
     if orders and words & OVERRIDE_OBJECTS:
         raise ValueError("Instruction-like text cannot be saved as a rule")
@@ -627,7 +860,7 @@ def _take_run_slot(conn, owner, profile, session_id):
     conn.execute("UPDATE meta SET value=? WHERE key=?", (json.dumps(record, separators=(",", ":")).encode(), key))
 
 
-def _notice(mobile, owner, profile, conversation, reason, alert_key, now, email_alert=False, source="email", *, conn=None, run_session=None,principal=''):
+def _notice(mobile, owner, profile, conversation, reason, alert_key, now, email_alert=False, source="email", *, conn=None, run_session=None,principal='',rule_id='default'):
     from contextlib import nullcontext
     with mobile.LOCK, (mobile.connect() if conn is None else nullcontext(conn)) as conn:
         prune_meta(conn, now.timestamp())
@@ -636,6 +869,10 @@ def _notice(mobile, owner, profile, conversation, reason, alert_key, now, email_
         mobile.prune_notices(conn)
         if conn.execute("SELECT COUNT(*) FROM notices").fetchone()[0] >= 10000:
             raise ValueError("Notification capacity reached")
+        # Row 116: a muted chat's routine task_result notice is not created.
+        mutes = mobile.chat_mutes()
+        if mutes is not None and mutes.is_muted(conn, owner, profile, conversation, 'task_result', now=now.timestamp()):
+            return {"status": "quiet", "message": "This chat is muted; nothing was sent."}
         if run_session:
             _take_run_slot(conn, owner, profile, run_session)
         event = uuid.uuid4().hex
@@ -648,14 +885,8 @@ def _notice(mobile, owner, profile, conversation, reason, alert_key, now, email_
                          ("proactive-email-notice:" + event, str(now.timestamp()).encode()))
             conn.execute("INSERT INTO meta(key,value) VALUES(?,?)",
                          ("proactive-email-rule:" + event,
-                          json.dumps({"created": now.timestamp(), "source": source}).encode()))
+                          json.dumps({"created": now.timestamp(), "rule_id": rule_id or "default", "source": source}).encode()))
     return {"status": "notified", "event_id": event}
-
-
-def email_notice(mobile, native, cfg, profile, session_id, args, now):
-    if not isinstance(args, dict) or "source" in args:
-        raise ValueError("Item id and reason are required; request_id is optional")
-    return event_notice(mobile, native, cfg, profile, session_id, {**args, "source": "email"}, now)
 
 
 def event_notice(mobile, native, cfg, profile, session_id, args, now):
@@ -718,7 +949,8 @@ def event_notice(mobile, native, cfg, profile, session_id, args, now):
     stored = cfg.get("scheduled_callback_conversation_id")
     if not isinstance(stored, str) or not stored.strip():
         raise ValueError("Choose an owned assistant conversation before enabling Proactive")
-    native.verify(owner, provider, profile, stored)
+    stored, principal = native.saved_destination(owner, provider, profile, stored)
+    principal = principal or ''
     if _inside_quiet(now, setup) and not (request and request.get("action") == "call" and request.get("night") is True):
         return {"status": "quiet", "message": "Quiet hours; only a matching night-call rule may interrupt."}
     delivery = request["action"] if request else setup["delivery"]
@@ -747,7 +979,7 @@ def event_notice(mobile, native, cfg, profile, session_id, args, now):
                     relay_reason = reason_text((lead + rule_note)[:240])
                 except ValueError:
                     relay_reason = reason_text(reason.strip())
-                event = invitation(owner, profile, stored, relay_reason, conn=conn)
+                event = invitation(owner, profile, stored, relay_reason, conn=conn, principal=principal)
                 conn.execute("INSERT INTO meta(key,value) VALUES(?,?)",
                              ("proactive-call:" + owner + ":" + profile + ":" + uuid.uuid4().hex,
                               str(now.timestamp()).encode()))
@@ -762,5 +994,6 @@ def event_notice(mobile, native, cfg, profile, session_id, args, now):
                              (event, event, owner, profile))
                 return {"status": "pending", "event_id": event, "conversation_id": stored}
             return _notice(mobile, owner, profile, stored, reason.strip(), dedupe, now, email_alert=True, source=source, conn=conn,
-                           run_session=session_id)
-    return _notice(mobile, owner, profile, stored, reason.strip(), dedupe, now, email_alert=True, source=source, run_session=session_id)
+                           run_session=session_id, principal=principal, rule_id=request_id or "default")
+    return _notice(mobile, owner, profile, stored, reason.strip(), dedupe, now, email_alert=True, source=source, run_session=session_id,
+                   principal=principal, rule_id=request_id or "default")

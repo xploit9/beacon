@@ -190,15 +190,32 @@ def test_rules_list_edits_and_deletes_importance_rules_in_one_place(harness, sta
     assert client.patch(PATH + "/requests/" + importance["id"], json={"enabled": False}).json()["enabled"] is False
     for bad in ({"action": "notify"}, {"action": "important"}, {"night": True}, {"text": ""}, {"text": "x" * 301}):
         assert client.patch(PATH + "/requests/" + importance["id"], json=bad).status_code == 400, bad
-    # A delivery rule keeps its own controls and cannot be turned into an importance rule or have its words changed.
+    # A delivery rule keeps its own controls and cannot be turned into an importance rule; its words edit in place.
     assert client.patch(PATH + "/requests/" + watch["id"], json={"action": "call"}).status_code == 200
-    for bad in ({"action": "important"}, {"action": "not_important"}, {"text": "Something else"}):
+    for bad in ({"action": "important"}, {"action": "not_important"}):
         assert client.patch(PATH + "/requests/" + watch["id"], json=bad).status_code == 400, bad
+    edited_watch = client.patch(PATH + "/requests/" + watch["id"], json={"text": "A release is blocked now"})
+    assert edited_watch.status_code == 200 and edited_watch.json()["text"] == "A release is blocked now"
     # The rules endpoint creates delivery rules only; importance rules come from an alert.
     assert client.post(PATH + "/requests", json={"text": "Sent by Promotions", "action": "important"}).status_code == 400
     assert client.get(PATH).json()["rules"] and {row["action"] for row in client.get(PATH).json()["rules"]} == {"call", "not_important"}
     assert client.delete(PATH + "/requests/" + importance["id"]).status_code == 200
     assert [row["action"] for row in client.get(PATH).json()["rules"]] == ["call"]
+
+
+def test_a_matched_notify_rule_text_edit_saves_and_reads_back_through_the_routes(harness):
+    api, client, _, _, _ = harness
+    rule = client.post(PATH + "/requests", json={"text": "Client moved a review", "action": "notify", "signal": "email"}).json()
+    other = client.post(PATH + "/requests", json={"text": "Client moved a call", "action": "notify", "signal": "email"}).json()
+
+    edited = client.patch(PATH + "/requests/" + rule["id"], json={"text": "Client moved the launch"})
+    assert edited.status_code == 200, edited.text
+    assert edited.json()["action"] == "notify" and edited.json()["text"] == "Client moved the launch"
+    rules = client.get(PATH).json()["rules"]
+    assert next(row for row in rules if row["id"] == rule["id"])["text"] == "Client moved the launch"
+    # A second delivery rule cannot take the same words and source.
+    duplicate = client.patch(PATH + "/requests/" + other["id"], json={"text": "Client moved the launch"})
+    assert duplicate.status_code == 400 and "already saved" in duplicate.json()["detail"]
 
 
 # --- the watch uses the rules -----------------------------------------------------------------------------------

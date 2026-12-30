@@ -6,11 +6,33 @@ import java.util.Locale
 import java.util.TimeZone
 
 class ConversationPositionTest {
+    @Test fun findStaysAtItsMatchWhenAReplyWithTheWordIsSaved() {
+        val matches = listOf("a", "b", "c", "d")
+        assertEquals("Find opens at the newest", 0, findPosition(matches, "" to 0))
+        assertEquals("a step to an older one", 2, findPosition(matches, "" to 2))
+        assertEquals("the reply is one more match after it", 3, findPosition(matches + "reply", "b" to 2))
+        assertEquals("also from the newest", 1, findPosition(matches + "reply", "d" to 0))
+        assertEquals("a match that went leaves its place", 2, findPosition(listOf("a", "b", "c", "d2"), "gone" to 2))
+        assertEquals("fewer matches", 0, findPosition(listOf("a"), "gone" to 2))
+        assertEquals(0, findPosition(emptyList(), "gone" to 2))
+    }
+
     private val utc = TimeZone.getTimeZone("UTC")
 
     @Test fun newHistoryMeasuresAtTailInsteadOfFlashingTheFirstMessage() {
         // P2-11: the bottom of the last row, not its top: a last message taller than the screen opens at its end, as the follow would leave it.
         assertEquals(1 to END_OF_LAST_ROW, initialConversationPosition(listOf("a", "b"), "", 0, 0))
+    }
+    @Test fun aColdReadingPlaceFollowsTheUidAndAnOldDraftStillUsesItsIndex() {
+        val wire = """{"anchor":1,"anchor_offset":42,"anchor_id":"22","anchor_uid":"protected-uid"}"""
+        val draft = dev.hermes.android.core.Draft.decode(wire)
+        val persisted = org.json.JSONObject(draft.encode())
+        assertEquals("protected-uid", persisted.optString("anchor_uid"))
+        val key = readingAnchorId(draft.anchorId, draft.anchorUid) { if (it == "protected-uid") "122" else null }
+        assertEquals(2 to 42, initialConversationPosition(listOf("10", "summary", "122"), key, draft.anchor, draft.anchorOffset))
+        assertEquals("after:122", readingAnchorId("after:22", draft.anchorUid) { "122" })
+        val old = dev.hermes.android.core.Draft.decode(wire.substringBefore(",\"anchor_uid\"") + "}")
+        assertEquals(1 to 42, initialConversationPosition(listOf("10", "summary", "122"), old.anchorId, old.anchor, old.anchorOffset))
     }
     @Test fun savedDurableAnchorSurvivesInsertedMessages() {
         assertEquals(2 to 42, initialConversationPosition(listOf("new", "a", "b"), "b", 1, 42))
@@ -24,6 +46,22 @@ class ConversationPositionTest {
         assertEquals(2, anchoredIndex(listOf("a", "b", "c"), "gone", 9))
         assertEquals(0, anchoredIndex(listOf("a", "b", "c"), "gone", -4))
         assertNull(anchoredIndex(emptyList(), "a", 0))
+    }
+    @Test fun aPlaceInTheReplyBeingWrittenIsNamedByTheRowBeforeIt() {
+        val ids = listOf("a", "b", "c")
+        assertEquals("b", placeId(ids, 1))
+        assertEquals("nothing saved names no place", "", placeId(emptyList(), 0))
+        val place = placeId(ids, 3)
+        assertEquals("the reply stands after the last saved row", 3, anchoredIndex(ids, place, 3))
+        assertEquals("another card stands above the rows", 4, anchoredIndex(ids, place, 4))
+        assertEquals("saved, it opens at its first row, also when older rows left the page", 1, anchoredIndex(listOf("c", "tool", "answer"), place, 3))
+        assertEquals("the row before it is gone", 3, anchoredIndex(listOf("x", "y"), place, 3))
+        assertEquals("a place without a name still opens", 2, anchoredIndex(ids, "", 9))
+        assertTrue(holdsPlace(ids, place, replyRuns = true))
+        assertFalse("nothing runs", holdsPlace(ids, place, replyRuns = false))
+        assertFalse("the next reply, with as many rows as before", holdsPlace(listOf("c", "answer", "asked"), place, replyRuns = true))
+        assertTrue("a saved row is always held", holdsPlace(ids, "b", replyRuns = false))
+        assertFalse(holdsPlace(ids, "", replyRuns = true))
     }
     @Test fun appendedMessagesDoNotMoveAReaderOfOlderMessages() {
         val before = listOf("m1", "m2", "m3")
@@ -114,6 +152,15 @@ class ConversationPositionTest {
         assertEquals("10:30 AM", messageTimeLabel(1_776_421_800L, utc, Locale.US))
         assertEquals("10:30 AM", messageTimeLabel(1_776_421_800_000L, utc, Locale.US))
     }
+    @Test fun cachedTimeLabelFollowsClockModeAndMutableTimeZone() {
+        val zone = java.util.SimpleTimeZone(0, "synthetic")
+        val instant = 1_776_421_800L
+        assertEquals("10:30 AM", messageTimeLabel(instant, zone, Locale.US))
+        assertEquals("10:30", messageTimeLabel(instant, zone, Locale.US, is24Hour = true))
+        zone.rawOffset = 3_600_000
+        assertEquals("11:30 AM", messageTimeLabel(instant, zone, Locale.US))
+        assertEquals("10:30 AM", messageTimeLabel(instant, utc, Locale.US))
+    }
     @Test fun missingTimesShowNothingRatherThanTheCurrentTime() {
         assertNull(messageTimeLabel(0, utc, Locale.US))
         // Same instant in another zone is a different wall-clock time, in the afternoon.
@@ -162,6 +209,17 @@ class ConversationPositionTest {
         assertEquals("> said this\n\nmy reply", quotedDraft("said this", "my reply"))
     }
 
+    @Test fun dayDividersFollowLocalMidnightAcrossAShortDayAndAnOutOfOrderPage() {
+        val zone = TimeZone.getTimeZone("America/New_York")
+        fun at(value: String) = java.time.Instant.parse(value).toEpochMilli()
+        val now = at("2025-03-10T04:15:00Z")
+        val yesterday = at("2025-03-09T05:01:00Z")
+        val dates = listOf("before" to (yesterday - 120_000), "start" to yesterday, "end" to (now - 1_000_000),
+            "today" to now, "earlier" to yesterday, "again" to now)
+        assertEquals(mapOf("before" to "Sat, Mar 8", "start" to "Yesterday", "today" to "Today",
+            "earlier" to "Yesterday", "again" to "Today"), messageDayStarts(dates, now, zone, Locale.US))
+    }
+
     @Test fun dayDividersMarkTheFirstMessageOfEachDay() {
         val now = 1_760_000_000_000L // 2025-10-09 08:53 UTC
         val day = 86_400L
@@ -174,5 +232,10 @@ class ConversationPositionTest {
     @Test fun aSharedConversationNamesBothSidesAndSkipsToolRows() {
         val text = conversationShareText(listOf("user" to "Hi", "tool" to "{}", "assistant" to " Hello ", "assistant" to " ", "system" to "x"), "Nova")
         assertEquals("You: Hi\n\nNova: Hello", text)
+    }
+
+    @Test fun aSharedConversationUsesTheLocalizedUserLabel() {
+        val messages = listOf("user" to "Hola", "assistant" to "Buenos días")
+        assertEquals("Tú: Hola\n\nAcademic: Buenos días", conversationShareText(messages, "Academic", "Tú"))
     }
 }

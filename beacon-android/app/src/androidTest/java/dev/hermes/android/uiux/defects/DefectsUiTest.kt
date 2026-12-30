@@ -19,7 +19,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.platform.LocalLayoutDirection
 import dev.hermes.android.data.NativeMemoryDocument
 import dev.hermes.android.data.NativeMemoryState
-import dev.hermes.android.ui.CallTranscriptCard
+import dev.hermes.android.ui.CallTranscriptRow
 import dev.hermes.android.ui.CommandRow
 import dev.hermes.android.ui.NativeMemoryScreen
 import dev.hermes.android.ui.SettingsOption
@@ -52,18 +52,39 @@ class DefectsUiTest {
     )
 
     @Test fun aLongMemoryNoteEndsInAnEllipsisNotInAHalfLine() {
-        compose.showPage(largeText { NativeMemoryScreen(memory(), {}, {}, {}, {}) })
+        compose.showPage(largeText { NativeMemoryScreen(memory("Fixture title\n$longNote"), {}, {}, {}, {}) })
         val note = compose.onNode(hasText(longNote, substring = true), useUnmergedTree = true)
         val folded = layout(note)
-        assertEquals("Three lines at most", 3, folded.lineCount)
+        assertEquals("Two lines at most", 2, folded.lineCount)
         assertTrue("The cut ends in an ellipsis", folded.hasVisualOverflow)
         // A note that folds opens on tap, and then shows every line.
         compose.onNodeWithTag("memory-note-0").assertHasClickAction().performClick()
         val opened = layout(compose.onNode(hasText(longNote, substring = true), useUnmergedTree = true))
-        assertTrue(opened.lineCount > 3)
+        assertTrue(opened.lineCount > 2)
         assertFalse(opened.hasVisualOverflow)
         compose.onNodeWithTag("memory-note-0").performClick()
-        assertEquals(3, layout(compose.onNode(hasText(longNote, substring = true), useUnmergedTree = true)).lineCount)
+        assertEquals(2, layout(compose.onNode(hasText(longNote, substring = true), useUnmergedTree = true)).lineCount)
+    }
+
+    @Test fun aLongSingleLineNoteCanExpandItsWholeTitle() {
+        val longTitle = longNote.repeat(2)
+        compose.showPage(largeText { NativeMemoryScreen(memory(longTitle), {}, {}, {}, {}) })
+        val title = compose.onNode(hasText(longTitle), useUnmergedTree = true)
+        assertTrue(layout(title).hasVisualOverflow)
+        compose.onNodeWithTag("memory-note-0").assertHasClickAction().performClick()
+        assertFalse("the expanded title is fully readable", layout(title).hasVisualOverflow)
+    }
+
+    @Test fun anEmptyVisitMakesALaterNoteNew() {
+        var note by mutableStateOf("")
+        var seen by mutableStateOf<Map<String, Set<String>>>(emptyMap())
+        compose.showPage {
+            NativeMemoryScreen(memory(note).copy(seen = seen), {}, {}, {}, {}, onSeen = { target, digests -> seen = seen + (target to digests) })
+        }
+        compose.waitForIdle()
+        assertEquals(emptySet<String>(), seen["memory"])
+        compose.runOnIdle { note = "A new note" }
+        compose.onNodeWithTag("memory-new", useUnmergedTree = true).assertExists()
     }
 
     @Test fun aShortMemoryNoteIsWholeAndHasNothingToOpen() {
@@ -91,7 +112,7 @@ class DefectsUiTest {
 
     @Test fun englishContentInTheArabicInterfaceKeepsItsPunctuationOnTheRight() {
         val line = CallTranscript("call-1:1", "assistant", "Call me now about Daniel's email.")
-        compose.showPage(rtl { CallTranscriptCard("call-1", listOf(line), assistantName = "Beacon") })
+        compose.showPage(rtl { CallTranscriptRow("call-1", listOf(line), assistantName = "Beacon", searchExpanded = true) })
         val shown = layout(compose.onNode(hasText("Call me now about Daniel's email."), useUnmergedTree = true))
         assertEquals("English reads left to right, so its full stop ends the sentence", ResolvedTextDirection.Ltr, shown.getParagraphDirection(0))
     }
@@ -104,7 +125,7 @@ class DefectsUiTest {
 
     @Test fun anArabicLineInTheArabicInterfaceStaysRightToLeft() {
         val line = CallTranscript("call-2:1", "user", "اتصل بي الآن.")
-        compose.showPage(rtl { CallTranscriptCard("call-2", listOf(line), assistantName = "Beacon") })
+        compose.showPage(rtl { CallTranscriptRow("call-2", listOf(line), assistantName = "Beacon", searchExpanded = true) })
         assertEquals(ResolvedTextDirection.Rtl, layout(compose.onNode(hasText("اتصل بي الآن."), useUnmergedTree = true)).getParagraphDirection(0))
     }
 }

@@ -25,7 +25,7 @@ class VoicePresenceTest {
             Triple(call.copy(userSpeaking = true), SphereState.Listening, "Listening"),
             Triple(call.copy(toolReceipts = listOf(finished)), SphereState.Listening, "Listening"),
             Triple(call.copy(state = "thinking"), SphereState.Thinking, "Thinking"),
-            Triple(call.copy(toolReceipts = listOf(running)), SphereState.Thinking, "Using Gmail…"),
+            Triple(call.copy(toolReceipts = listOf(running)), SphereState.Thinking, "Search messages · Gmail"),
             Triple(call.copy(remoteSpeaking = true), SphereState.Speaking, "Speaking"),
             Triple(call.copy(state = "speaking"), SphereState.Speaking, "Speaking"),
             Triple(call.copy(remoteSpeaking = true, muted = true), SphereState.Speaking, "Speaking"),

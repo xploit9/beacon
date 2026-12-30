@@ -8,6 +8,7 @@ import androidx.compose.material3.Surface
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.SemanticsActions
 import androidx.compose.ui.semantics.SemanticsProperties
 import androidx.compose.ui.test.SemanticsMatcher
 import androidx.compose.ui.test.assert
@@ -21,6 +22,7 @@ import androidx.compose.ui.test.onAllNodesWithText
 import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
+import androidx.compose.ui.test.performSemanticsAction
 import androidx.compose.ui.test.performScrollTo
 import androidx.compose.ui.test.performScrollToNode
 import androidx.compose.ui.test.performScrollToIndex
@@ -42,6 +44,7 @@ import dev.hermes.android.ui.MoreScreen
 import dev.hermes.android.ui.NativeSkins
 import dev.hermes.android.ui.SettingsOverview
 import dev.hermes.android.ui.SettingsSnapshot
+import dev.hermes.android.ui.settingsHubSections
 import dev.hermes.android.ui.localizedSettingsSummaries
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.runBlocking
@@ -72,6 +75,8 @@ class SettingsHubUiTest {
                 }
             }
         }
+        compose.onNodeWithTag("settings-overview").performScrollToNode(hasTestTag("settings-server-toggle"))
+        compose.onNodeWithTag("settings-server-toggle").performClick()
         return state
     }
     private fun row(tag: String) = compose.onNodeWithTag(tag).performScrollTo().assertIsDisplayed()
@@ -82,7 +87,7 @@ class SettingsHubUiTest {
         row("settings-row:Beacon").assertTextContains("Gemini Live").assertTextContains("Key saved")
         row("settings-row:Notifications").assertTextContains("Keep connected is on")
         row("settings-row:App updates").assertTextContains("1.1.22")
-        for (section in listOf("Assistant", "Hermes", "App")) compose.onNodeWithTag("settings-group:$section").assertExists()
+        for (section in settingsHubSections.keys) compose.onNodeWithTag("settings-group:$section").assertExists()
     }
 
     @Test fun theConnectionPillNamesWhyThePhoneIsNotConnected() {
@@ -132,7 +137,7 @@ class SettingsHubUiTest {
         val prior = runBlocking { app.preferences.data.first() }
         val store = ViewModelStore()
         try {
-            runBlocking { app.preferences.edit { it[stringPreferencesKey("origin")] = "" } }
+            runBlocking { app.preferences.edit { it[stringPreferencesKey("origin")] = ""; it.remove(stringPreferencesKey("busy_send_action")) } }
             val vm = ViewModelProvider(store, viewModelFactory { initializer { BeaconViewModel(app, SavedStateHandle()) } })[BeaconViewModel::class.java]
             compose.setContent {
                 val configuration = android.content.res.Configuration(androidx.compose.ui.platform.LocalConfiguration.current).apply { this.keyboard = keyboard }
@@ -184,9 +189,16 @@ class SettingsHubUiTest {
 
     @Test fun appearancePageShowsThreeThemeSegmentsAndEverySwatch() = withPage("Appearance") {
         for (theme in listOf("system", "dark", "light")) compose.onNodeWithTag("choice-option:Theme:$theme").assertIsDisplayed()
-        assertEquals(21, NativeSkins.size)
+        assertEquals(22, NativeSkins.size)
         for (skin in NativeSkins) reach("appearance-settings", "skin-option:$skin").assert(role(Role.RadioButton))
         compose.onAllNodesWithTag("skin-option:default").assertCountEquals(1)
+    }
+
+    @Test fun messageTextSizeIsSavedOnThisPhone() = withPage("Appearance") {
+        reach("appearance-settings", "message-text-size")
+        compose.onNodeWithTag("message-text-size").performSemanticsAction(SemanticsActions.SetProgress) { it(3f) }
+        val app = ApplicationProvider.getApplicationContext<BeaconApplication>()
+        compose.waitUntil(5_000) { runBlocking { app.preferences.data.first()[stringPreferencesKey("message_text_size")] == "large" } }
     }
 
     @Test fun connectionPageLeadsWithAStatusHeroAndEndsWithSignOut() = withPage("Connection") {

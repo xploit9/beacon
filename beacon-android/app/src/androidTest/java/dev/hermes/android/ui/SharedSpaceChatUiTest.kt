@@ -11,12 +11,18 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.test.assertCountEquals
 import androidx.compose.ui.test.assertIsDisplayed
+import androidx.compose.ui.test.assertTextContains
+import androidx.compose.ui.test.hasSetTextAction
 import androidx.compose.ui.test.junit4.createAndroidComposeRule
 import androidx.compose.ui.test.onAllNodesWithTag
+import androidx.compose.ui.test.onAllNodesWithText
+import androidx.compose.ui.test.onFirst
 import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.performTextInput
+import dev.hermes.android.PromptSettleWindow
+import dev.hermes.android.data.BotModeAction
 import dev.hermes.android.data.BotModeEvent
 import dev.hermes.android.data.BotModeMember
 import dev.hermes.android.data.NativeBotModeState
@@ -32,11 +38,11 @@ class SharedSpaceChatUiTest {
     private val day = 1_800_000_000L
     private var state by mutableStateOf(NativeBotModeState(selectedSpace = "room", roster = roster, members = listOf("coder", "academic")))
 
-    private fun show() = compose.setContent {
+    private fun show(onAction: (BotModeAction, String) -> Unit = { _, _ -> }) = compose.setContent {
         MaterialTheme {
             Column(Modifier.fillMaxSize()) {
                 SharedSpaceHeader("Review room", state, emptyList(), null) { }
-                SharedSpaceChat(state, emptyList(), onDraft = { state = state.copy(draft = it) }, onSend = { }, onAction = { _, _ -> }, onReviewProfiles = { }) { text, _ -> Text(text) }
+                SharedSpaceChat(state, emptyList(), onDraft = { state = state.copy(draft = it) }, draftNow = { state.draft }, onSend = { }, onAction = onAction, onReviewProfiles = { }) { text, _ -> Text(text) }
             }
         }
     }
@@ -76,6 +82,23 @@ class SharedSpaceChatUiTest {
         compose.runOnIdle { assertEquals("@academic ", state.draft) }
     }
 
+    @Test fun aLetterThatComesBackLateNeverTakesTheNextOneAway() {
+        var draft = ""
+        compose.setContent {
+            MaterialTheme { Column(Modifier.fillMaxSize()) {
+                SharedSpaceChat(state, emptyList(), onDraft = { draft = it }, draftNow = { draft }, onSend = { }, onAction = { _, _ -> }, onReviewProfiles = { }) { text, _ -> Text(text) }
+            } }
+        }
+        val box = compose.onNode(hasSetTextAction())
+        box.performTextInput("a")
+        box.performTextInput("b")
+        compose.runOnIdle { state = state.copy(draft = "a") }
+        compose.waitForIdle()
+        box.assertTextContains("ab")
+        compose.runOnIdle { draft = ""; state = state.copy(draft = "") }
+        compose.onNodeWithText("ab").assertDoesNotExist()
+    }
+
     @Test fun consecutiveMessagesShowOneAvatarAndTheSenderNameOnce() {
         state = state.copy(events = listOf(message("1", "coder"), message("2", "coder"), message("3", "coder"), message("4", "academic"), message("5", "You"), message("6", "You")))
         show()
@@ -85,6 +108,26 @@ class SharedSpaceChatUiTest {
         compose.onAllNodesWithTag("space-sender", useUnmergedTree = true).assertCountEquals(2)
         compose.onAllNodesWithTag("date-chip").assertCountEquals(1)
         compose.onNodeWithText("Message 6").assertIsDisplayed()
+    }
+
+    @Test fun theNextRequestTakesNoTapWhileItMovesIntoThePlaceOfTheAnsweredOne() {
+        val answers = mutableListOf<String>()
+        fun ask(member: String) = BotModeAction("approval", "task-$member", member, "ask-$member", 1, "Synthetic step of $member", listOf("once", "deny"))
+        state = state.copy(actions = listOf(ask("coder"), ask("academic")))
+        val wait = PromptSettleWindow.ms
+        try {
+            PromptSettleWindow.ms = 0
+            show { action, choice -> answers += "${action.request}:$choice"; state = state.copy(actions = state.actions - action) }
+            compose.onAllNodesWithText("Allow once").onFirst().performClick()
+            PromptSettleWindow.ms = 20_000
+            compose.waitForIdle()
+            compose.onNodeWithText("Allow once").performClick()
+            compose.onNodeWithText("Deny").performClick()
+            compose.runOnIdle { assertEquals("a tap on a card that has just moved", listOf("ask-coder:once"), answers) }
+            PromptSettleWindow.ms = 0
+            compose.onNodeWithText("Allow once").performClick()
+            compose.runOnIdle { assertEquals(listOf("ask-coder:once", "ask-academic:once"), answers) }
+        } finally { PromptSettleWindow.ms = wait }
     }
 
     @Test fun anEmptySpaceKeepsItsPromptAndAFailureIsACompactNotice() {

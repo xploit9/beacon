@@ -7,6 +7,9 @@ import dev.hermes.android.BeaconApplication
 
 class UpdateInstallReceiver : BroadcastReceiver() {
     override fun onReceive(context: Context, intent: Intent) {
-        (context.applicationContext as? BeaconApplication)?.updates?.handleInstallResult(intent)
+        val app = context.applicationContext as? BeaconApplication ?: return
+        // 414: the download's own Cancel button stops the update this phone started; nothing else is touched.
+        if (intent.action == UpdateManager.ACTION_CANCEL) { app.updates.cancel(); return }
+        app.updates.handleInstallResult(intent)
     }
 }

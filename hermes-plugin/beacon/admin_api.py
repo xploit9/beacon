@@ -1,6 +1,8 @@
 """Authorized bot list and model capabilities, plus the restart routes Hermes has no route for."""
 import asyncio
+import functools
 import importlib.util
+import inspect
 import json
 import logging
 import os
@@ -27,6 +29,25 @@ def reasoning_options(row):
     return [level for level in vocabulary if level in values]
 
 
+def _capability_bool(row, key):
+    capabilities = row.get('capabilities')
+    capabilities = capabilities if isinstance(capabilities, dict) else {}
+    for source in (row, capabilities):
+        value = source.get(key)
+        if isinstance(value, bool):
+            return value
+    return None
+
+
+def _declared_reasoning_efforts(row):
+    capabilities = row.get('capabilities')
+    capabilities = capabilities if isinstance(capabilities, dict) else {}
+    if row.get('supports_reasoning_effort') is False or capabilities.get('supports_reasoning') is False:
+        return False
+    levels = row.get('reasoning_efforts', capabilities.get('reasoning_effort'))
+    return isinstance(levels, (list, tuple))
+
+
 def model_capabilities(profile, provider, model):
     from hermes_cli.web_server_profiles import _config_profile_scope
     from hermes_cli.runtime_provider import resolve_runtime_provider
@@ -36,6 +57,8 @@ def model_capabilities(profile, provider, model):
         runtime = resolve_runtime_provider(requested=provider or None, target_model=model)
         provider = provider or str(runtime.get('provider') or '')
         options = None
+        declared = False
+        can_disable = None
         base = str(runtime.get('base_url') or '').rstrip('/')
         if base:
             try:
@@ -52,24 +75,46 @@ def model_capabilities(profile, provider, model):
                 row = next((item for item in rows if item.get('id') == model), None)
                 if row is not None:
                     options = reasoning_options(row)
+                    declared = options is not None and _declared_reasoning_efforts(row)
+                    can_disable = _capability_bool(row, 'can_disable_reasoning')
             except (httpx.HTTPError, ValueError, TypeError, AttributeError):
                 pass
+        if options != []:
+            try:
+                from agent.reasoning_effort import OPENAI_COMPAT_WIRE_EFFORTS, offered_effort_levels, route_supported_efforts
+                route, mode = runtime.get('provider') or provider, runtime.get('api_mode')
+                accepted = set(route_supported_efforts(route, model, mode, base))
+                if accepted and accepted != set(OPENAI_COMPAT_WIRE_EFFORTS):
+                    # App-server Ultra uses Max's reasoning effort.
+                    if mode == 'codex_app_server' and 'max' in accepted:
+                        accepted.discard('ultra')
+                    mode_arg = {'api_mode': mode} if 'api_mode' in inspect.signature(offered_effort_levels).parameters else {}
+                    options = [level for level in offered_effort_levels(route, model, base, **mode_arg)
+                               if (level == 'none' or level in accepted) and (options is None or level in options)]
+                    declared = True
+            except Exception:
+                pass
         if options is None:
-            definition = get_provider_profile(provider)
-            declared = definition.supported_reasoning_efforts(model) if definition else None
-            if declared is not None:
-                options = reasoning_options({'reasoning_efforts': declared})
-        return {'model': model, 'provider': provider, 'reasoning_options': options or [], 'reasoning_known': options is not None}
+            try:
+                definition = get_provider_profile(provider)
+                supported = getattr(definition, 'supported_reasoning_efforts', None)
+                efforts = supported(model) if callable(supported) else None
+            except Exception:
+                efforts = None
+            if efforts is not None:
+                options = reasoning_options({'reasoning_efforts': efforts})
+                declared = True
+        return {'model': model, 'provider': provider, 'reasoning_options': options or [], 'reasoning_known': options is not None,
+                'reasoning_efforts_declared': bool(declared), 'can_disable_reasoning': can_disable}
 
 
 def summaries(allowed):
-    from hermes_cli import profiles
     wanted = set(allowed)
     return {'bots': [
         {'profile': info.name,
          'title': getattr(info, 'bot_title', '') or getattr(info, 'display_name', '') or info.name,
          'purpose': getattr(info, 'description', '') or ''}
-        for info in profiles.list_profiles(lazy_skill_count=True) if info.name in wanted
+        for info in sys.modules['beacon_mobile'].profile_rows() if info.name in wanted
     ]}
 
 
@@ -162,9 +207,9 @@ def gateway_restart_outcome(home, pid, instance, now=None):
     past [GATEWAY_RESTART_WINDOW], else None. In a gateway-hosted dashboard the restart's own process is the one it replaces, so Hermes'
     record of the action (kept in that process's memory) is gone with it and only a new gateway proves the restart."""
     record = _restart_record(home)
-    if record is None or record['pid'] != pid or instance is None:
+    if record is None or record['pid'] != pid:
         return None
-    if record['instance'] != instance:
+    if instance and record['instance'] != instance:  # '' was noted where no gateway ran: any ready one is new
         return 'completed'
     return 'failed' if _past_window(record, now) else None
 
@@ -178,7 +223,6 @@ def restart_in_flight(home, instance):
 
 # The restart a gateway-hosted dashboard starts: a fixed argv, nothing from the request. It restarts the gateway serving this process's
 # own HERMES_HOME (inherited), forced as the phone's update always is (owner, 3 Nov).
-RESTART_ARGV = ('-m', 'hermes_cli.main', 'gateway', 'restart', '--interrupt')
 WINDOWS_BREAKAWAY = 0x01000000  # CREATE_BREAKAWAY_FROM_JOB
 # A launcher that starts the restart outside its own tree and exits at once: the restart is then an orphan that no tree or group kill
 # of the gateway reaches.
@@ -202,8 +246,23 @@ def detach_flags(breakaway=True):
     return 0x00000008 | 0x00000200 | (WINDOWS_BREAKAWAY if breakaway else 0)
 
 
-def restart_outside_gateway(profile=None, popen=None, windows=None):
-    """Start ``hermes gateway restart --interrupt`` outside the gateway's process tree and job (Root, 29 Nov).
+def restart_command(interrupt=True):
+    """The restart's arguments and environment, made as Hermes' own dashboard makes them: without a selector the child follows the
+    sticky active_profile and restarts another profile's gateway (web_server_gateway.py:622-644)."""
+    env, verb = dict(os.environ), ['gateway', 'restart']
+    try:
+        from hermes_cli.web_server_gateway import _gateway_subcommand, _profile_action_environment
+    except ImportError:  # an older Hermes: the command as before
+        pass
+    else:
+        verb = _gateway_subcommand(None, 'restart')
+        env = _profile_action_environment(verb)  # no dashboard profile's credentials for another gateway
+    env.pop('_HERMES_GATEWAY', None)  # not the gateway itself, as Hermes' own action env says
+    return ['-m', 'hermes_cli.main', *verb, *(['--interrupt'] if interrupt else [])], env
+
+
+def restart_outside_gateway(profile=None, popen=None, windows=None, interrupt=True):
+    """Start ``hermes gateway restart --interrupt`` (without the flag when not [interrupt]) outside the gateway's process tree and job (Root, 29 Nov).
 
     From inside the gateway, Hermes' own spawn (hermes_cli/web_server.py:703 -> hermes_cli/web_server_gateway.py:505) makes the restart
     the gateway's descendant. On Windows a stop that overruns its drain ends in ``taskkill /T /F`` on the gateway (gateway/status.py:408),
@@ -217,8 +276,8 @@ def restart_outside_gateway(profile=None, popen=None, windows=None):
     log_path.parent.mkdir(parents=True, exist_ok=True)
     with open(log_path, 'ab') as out:
         out.write(('\n=== gateway-restart started ' + time.strftime('%Y-%m-%d %H:%M:%S') + ' (Beacon, outside the gateway) ===\n').encode())
-    env = {k: v for k, v in os.environ.items() if k != '_HERMES_GATEWAY'}  # not the gateway itself, as Hermes' own action env says
-    argv = [sys.executable, '-c', LAUNCHER, json.dumps([[sys.executable, *RESTART_ARGV], str(log_path), detach_flags()])]
+    restart, env = restart_command(interrupt)
+    argv = [sys.executable, '-c', LAUNCHER, json.dumps([[sys.executable, *restart], str(log_path), detach_flags()])]
     common = {'stdin': subprocess.DEVNULL, 'stdout': subprocess.PIPE, 'stderr': subprocess.DEVNULL, 'env': env,
               'cwd': str(Path(sys.modules['hermes_cli'].__file__).resolve().parents[1])}
     if not windows:
@@ -278,6 +337,13 @@ PROFILES_REFUSED = {}
 # that profile's config every minute) is parked like a refusal after PROFILE_RACES_BEFORE_PARK in a row, since each try holds PM's install lock ~18 s.
 PROFILE_RACES_BEFORE_PARK = 3
 PROFILES_RACED = {}
+# A folder whose first gateway reload was not taken: one gateway-only retry per pass, five at most, until the
+# forwarding folder changes, a new version is installed, or the dashboard restarts. profile -> (folder marker, tries).
+PROFILE_RELOAD_TRIES = 5
+PROFILES_RELOADS = {}
+# Profiles already asked to reload for the current root version in this dashboard start, so a failing or skipped
+# pass neither resets the five tries nor asks a profile that already loaded again.
+_PROFILES_VERSION = [None, '', set()]  # (the PROFILES_RELOADS dict seen, installed version, profiles asked)
 # Two processes can serve Beacon on one Hermes home: the dashboard and the desktop GUI backend each mount its API and start its watcher, each with its
 # own PROFILE_PLUGIN_LOCK (REVIEW-E3 finding 7: both passes ran, 15 s apart). Only the process that holds this file lock, next to the plugin's
 # database, runs the background pass, so the second does not repeat PM's sync either. It is Hermes' own PM byte lock (pm.filesystem.lock_path,
@@ -351,6 +417,120 @@ class ProfilePluginMissing(Exception):
     """Hermes found no `beacon` plugin in the dashboard's profile. Private on purpose: a KeyError or IndexError from inside Hermes is a failure, not this."""
 
 
+def _ensure_profile_folder(profile_home):
+    """The forwarding folder helper, isolated so a folder failure never stops Hermes' selection write."""
+    try:
+        return sys.modules['beacon_mobile'].ensure_profile_plugin(profile_home)
+    except Exception as error:
+        log.debug('Beacon could not prepare a profile folder: %s', type(error).__name__)
+        return False
+
+
+def _profile_folder_marker(profile_home):
+    """The manifest's own stamp, written last; a change resets the five gateway retries."""
+    if not profile_home:
+        return None
+    try:
+        info = (Path(profile_home) / 'plugins' / 'beacon' / 'plugin.yaml').stat()
+        return (info.st_mtime_ns, info.st_size)
+    except OSError:
+        return None
+
+
+def _activation_loaded(activation):
+    """True only when Hermes' gateway summary says Beacon loaded with no load error and no restart needed."""
+    return (isinstance(activation, dict) and not activation.get('load_error')
+            and not activation.get('missing_dependencies') and not activation.get('missing_in')
+            and not activation.get('restart_required'))
+
+
+def _gateway_answer_loaded(answer, find=None):
+    """True only when Hermes' gateway answer reports reloaded and its own Beacon summary loaded."""
+    if not isinstance(answer, dict) or not answer.get('reloaded'):
+        return False
+    activations = answer.get('activations')
+    if not isinstance(activations, list):
+        return False
+    if callable(find):
+        try:
+            summary = find(activations, PROFILE_PLUGIN_KEY)
+        except Exception:
+            summary = None
+    else:
+        summary = next((entry for entry in activations if isinstance(entry, dict) and (
+            entry.get('name') == PROFILE_PLUGIN_KEY or entry.get('key') == PROFILE_PLUGIN_KEY)), None)
+    return _activation_loaded(summary)
+
+
+def _gateway_listening():
+    """True when Hermes' checked identify probe reaches this profile's gateway or the root multiplexer serving it."""
+    try:
+        from gateway.control_socket import query_gateway_control_checked
+        from hermes_constants import get_default_hermes_root, get_hermes_home
+        home = Path(get_hermes_home())
+        root = Path(get_default_hermes_root())
+        homes = [home] if root.resolve() == home.resolve() else [home, root]
+        return any(query_gateway_control_checked(place, 'identify', timeout=2.0)[1] for place in homes)
+    except Exception as error:
+        log.debug('Beacon gateway listener probe unavailable: %s', type(error).__name__)
+        return False
+
+
+def _reload_gateway():
+    """Ask Hermes' activation module for a gateway-only reload; True loaded, False answered without loading or unconfirmed, None when no gateway runs or no helper exists."""
+    try:
+        from hermes_cli.plugins_activation import reload_running_gateway
+    except (ImportError, AttributeError):
+        return None
+    try:
+        answer = reload_running_gateway()
+    except Exception as error:
+        log.debug('Beacon gateway reload ask failed: %s', type(error).__name__)
+        return False
+    if answer is None:
+        return False if _gateway_listening() else None
+    module = sys.modules.get('hermes_cli.plugins_activation')
+    return _gateway_answer_loaded(answer, getattr(module, 'find_activation', None))
+
+
+def _activate_profile_plugin(profile, key, profile_home):
+    """Load the changed folder in this process and the running gateway; remember a gateway reload it did not take."""
+    try:
+        from hermes_cli.plugins_activation import load_and_go_live
+    except (ImportError, AttributeError):
+        return
+    try:
+        load_and_go_live(key)
+    except Exception as error:
+        log.debug('Beacon could not load its plugin in this process for profile %r: %s', profile, type(error).__name__)
+    reloaded = _reload_gateway()
+    if reloaded is None or reloaded:
+        PROFILES_RELOADS.pop(profile, None)
+    else:
+        PROFILES_RELOADS[profile] = (_profile_folder_marker(profile_home), 0)
+
+
+def _retry_profile_gateway(profile, profile_home):
+    """One gateway-only retry for a folder whose reload the gateway did not take; five at most per folder."""
+    try:
+        pending = PROFILES_RELOADS.get(profile)
+        if pending is None:
+            return
+        marker, tries = pending
+        current = _profile_folder_marker(profile_home)
+        if current != marker:
+            marker, tries = current, 0
+        if tries >= PROFILE_RELOAD_TRIES:
+            PROFILES_RELOADS[profile] = (marker, tries)
+            return
+        PROFILES_RELOADS[profile] = (marker, tries + 1)
+        reloaded = _reload_gateway()
+        if reloaded is None or reloaded:
+            PROFILES_RELOADS.pop(profile, None)
+    except Exception as error:
+        log.debug('Beacon could not retry the gateway reload for profile %r: %s', profile, type(error).__name__)
+
+
 def enable_plugin_for_profile(profile, auto=False, wait=0):
     """Beacon on for `profile` only; True when this call changed the selection, False when it was already on. With `auto` (the phone or the
     background pass, nobody asked) a profile whose own config turned Beacon off (plugins.disabled, which Hermes' loader obeys over plugins.enabled)
@@ -369,12 +549,15 @@ def enable_plugin_for_profile(profile, auto=False, wait=0):
         key = resolve(PROFILE_PLUGIN_KEY)
         if key is None:
             raise ProfilePluginMissing()
-        with _config_profile_scope(profile):
+        with _config_profile_scope(profile) as profile_home:
             if auto and {key, PROFILE_PLUGIN_KEY} & disabled_set():
                 return None
+            changed_folder = _ensure_profile_folder(profile_home)
             changed = bool(activate(key, enable=True))
             if key not in enabled_set():
                 raise RuntimeError('Hermes did not record the selection')
+            if changed or changed_folder:
+                _activate_profile_plugin(profile, key, profile_home)
         return changed
     finally:
         PROFILE_PLUGIN_LOCK.release()
@@ -388,7 +571,8 @@ def turn_on_for_profiles(profiles):
     A profile whose own config turned Beacon off stays off. Never raises: one profile's failure is logged once and the next one runs, and that profile is
     parked for PROFILE_RETRY_SECONDS (PROFILES_REFUSED), then tried once more; a busy lock or a profile Hermes no longer has is not a refusal. After a
     failure the profile is looked at again: Beacon on there now (another turn-on won the race) is done, and a selection that changed while PM worked
-    ([_changed_meanwhile]) is asked again by the next pass, neither logged as a failure nor parked. Returns the profiles this pass turned on."""
+    ([_changed_meanwhile]) is asked again by the next pass, neither logged as a failure nor parked. A changed root Beacon version queues one gateway-only
+    retry for each enabled forwarding profile and records that version once none is owed and none was skipped. Returns the profiles this pass turned on."""
     if update_in_progress() or not _runs_profile_pass():  # another process on this Hermes home runs the pass
         return []
     try:
@@ -398,24 +582,50 @@ def turn_on_for_profiles(profiles):
     except (ImportError, AttributeError):
         return []
     on_now = _beacon_on
+    mobile = sys.modules['beacon_mobile']
+    installed = mobile.read_plugin_version(Path(__file__).resolve().parent / 'plugin.yaml')
+    reload_for_version = bool(installed) and installed != mobile.forwarded_profiles_version()
+    if not reload_for_version or _PROFILES_VERSION[0] is not PROFILES_RELOADS or _PROFILES_VERSION[1] != installed:
+        _PROFILES_VERSION[:] = [PROFILES_RELOADS, installed if reload_for_version else '', set()]
+    version_asked = _PROFILES_VERSION[2]
+    version_skipped = False
     turned_on = []
     for profile in profiles:
         parked = PROFILES_REFUSED.get(profile)
         if parked is not None and time.monotonic() - parked < PROFILE_RETRY_SECONDS:
+            version_skipped = True
             continue
         try:
-            with _config_profile_scope(profile):
-                if PROFILE_PLUGIN_KEY in enabled_set() or PROFILE_PLUGIN_KEY in disabled_set():
+            with _config_profile_scope(profile) as profile_home:
+                if PROFILE_PLUGIN_KEY in disabled_set():
+                    PROFILES_RELOADS.pop(profile, None)
+                    version_asked.discard(profile)
+                    continue
+                if PROFILE_PLUGIN_KEY in enabled_set():
+                    if _ensure_profile_folder(profile_home):
+                        _activate_profile_plugin(profile, PROFILE_PLUGIN_KEY, profile_home)
+                        if reload_for_version:
+                            version_asked.add(profile)
+                    else:
+                        if reload_for_version and profile not in version_asked and mobile.profile_forwards(profile_home):
+                            PROFILES_RELOADS[profile] = (_profile_folder_marker(profile_home), 0)
+                            version_asked.add(profile)
+                        _retry_profile_gateway(profile, profile_home)
                     continue
             if enable_plugin_for_profile(profile, auto=True, wait=PROFILE_PLUGIN_SECONDS):
                 turned_on.append(profile)
+                if reload_for_version:
+                    version_asked.add(profile)
             PROFILES_REFUSED.pop(profile, None)
             PROFILES_RACED.pop(profile, None)
         except HTTPException as error:  # Hermes no longer has a profile the owner's list still names: nothing to do, and no warning every pass
+            version_skipped = True
             log.debug('Beacon skipped profile %r: Hermes answered HTTP %s', profile, error.status_code)
         except ProfilePluginBusy:  # another turn-on held the lock past the wait: the next pass tries again
+            version_skipped = True
             log.debug('Beacon skipped profile %r: another turn-on is running', profile)
         except Exception as error:
+            version_skipped = True
             if on_now(profile):  # Beacon is on there now: nothing failed that matters, so no warning and nothing parked
                 PROFILES_REFUSED.pop(profile, None)
                 PROFILES_RACED.pop(profile, None)
@@ -433,6 +643,8 @@ def turn_on_for_profiles(profiles):
                 PROFILES_RACED.pop(profile, None)
                 PROFILES_REFUSED[profile] = time.monotonic()
                 log.warning('Turning Beacon on for profile %r failed: %s; tried again in an hour', profile, type(error).__name__)
+    if reload_for_version and not version_skipped and not PROFILES_RELOADS:
+        mobile.record_forwarded_profiles_version(installed)
     if turned_on:
         log.info('Beacon turned on for profiles %r', turned_on)
     return turned_on
@@ -464,37 +676,285 @@ def _refuse_during_call(mobile, owner):
             raise HTTPException(409, 'End your call before restarting Hermes')
 
 
+def release_profile_files(home):
+    """Closes what this process holds open in one profile's folder, the way Hermes' delete does (hermes_cli/profiles.py). Its rename does not, and
+    Windows moves no folder with an open file in it. Answers how many were closed: 0 as well when this Hermes lacks the functions or one failed."""
+    try: from persistence_assembly import close_stores_under
+    except ImportError: close_stores_under = None
+    try: from hermes_logging import release_profile_log_handlers
+    except ImportError: release_profile_log_handlers = None
+    released = 0
+    for release in (close_stores_under, release_profile_log_handlers):
+        try: released += release(home) if release else 0
+        except Exception as error: log.warning('Files of a profile could not be released: %s', type(error).__name__)
+    return released
+
+
+def idle_restart(request):
+    """What "When Hermes is free" asks (idea 303): the gateway serving this dashboard and its loop. None for a dashboard alone, and for a
+    Hermes without restart-when-idle (its request_restart drains at once, so the module is the test)."""
+    runner = getattr(request.app.state, 'gateway_runner', None)
+    loop = getattr(runner, '_gateway_loop', None)
+    return (runner, loop) if loop is not None and importlib.util.find_spec('gateway.restart_when_idle') else None
+
+
+def cancel_idle_restart(request):
+    """"Update now" ends a restart Hermes itself still holds for an idle moment (a /restart, or one asked just as work arrived): its detached
+    plan would restart once more after the forced one (run_shutdown.py:1852; cancel_update_pause, restart_when_idle.py:378)."""
+    if found := idle_restart(request):
+        runner, loop = found
+        try:
+            from gateway.restart_when_idle import cancel_update_pause
+        except ImportError:  # a Hermes without it holds no such wait; optional to compat.missing_private
+            return
+        loop.call_soon_threadsafe(functools.partial(cancel_update_pause, runner))
+
+
+def restart_when_free(runner, loop):
+    """Hermes' own /restart (gateway/slash_commands.py): it serves normally until the first idle moment, then restarts, and a second ask
+    while one waits is ignored. Who starts it again is decided as /restart decides it."""
+    from gateway.restart import is_container_restart_context, is_gateway_supervisor_process
+    via_service = is_gateway_supervisor_process() or is_container_restart_context()
+    loop.call_soon_threadsafe(functools.partial(runner.request_restart, detached=not via_service, via_service=via_service))
+
+
+# Root, 303: a dashboard of its own has no gateway to ask, so it waits itself and then runs Hermes' own restart without --interrupt, which
+# refuses live work too. The wait is in memory only: a dashboard restart drops it and the page offers Update again.
+IDLE_SECONDS = 5
+REFUSED_SECONDS = 30  # every start is a new process and a new log section
+_waiting = None
+
+
+def waiting_spawn(request):
+    """Hermes' restart for a dashboard with no gateway of its own; None inside the gateway, and for a Hermes without the forced flag."""
+    if getattr(request.app.state, 'gateway_runner', None) is not None:
+        return None
+    import inspect
+    spawn = getattr(sys.modules.get('hermes_cli.web_server'), '_spawn_gateway_restart', None)  # the server this dashboard runs on
+    return spawn if spawn and 'interrupt' in inspect.signature(spawn).parameters else None
+
+
+def gateway_idle(mobile, owner):
+    """No update, no call, and the gateway itself answers that nothing runs (turns, scheduled jobs, background work it will answer).
+    Read right before the start: Hermes refuses for neither of the first two, and goes ahead when its gateway gives it no answer."""
+    from gateway.control_socket import query_gateway_control
+    if update_in_progress():
+        return False
+    with mobile.LOCK, mobile.connect() as conn:
+        if mobile.active_calls(conn, owner):
+            return False
+    work = query_gateway_control(Path(mobile.home()), 'active-work')
+    return isinstance(work, dict) and work.get('active_work') == [] and not work.get('active_agents')
+
+
+def note_restart(home, pid, instance):
+    """Record restart [pid] as asked of gateway [instance], for [restart_in_flight] and [gateway_restart_outcome]."""
+    path = plugin_restart_path(home)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps({'pid': pid, 'instance': instance, 'requested': time.time()}), encoding='utf-8')
+
+
+def gateway_identity(home):
+    """The identify answer of the gateway serving [home], {} when none answers."""
+    from gateway.control_socket import query_gateway_control
+    answer = query_gateway_control(Path(home), 'identify')
+    return answer if isinstance(answer, dict) else {}
+
+
+def answering_gateway(home):
+    """[gateway_identity] when that gateway answers as ready, else {}."""
+    answer = gateway_identity(home)
+    return answer if answer.get('state') == 'ready' else {}
+
+
+def answering_instance(home, record):
+    """The instance id that may prove restart [record]. Where no gateway answered when it was asked (none ran, or one too busy to say),
+    only a process started since then counts; the margin is for the child that is the new gateway before the note is written."""
+    answer = answering_gateway(home)
+    if not record['instance']:
+        try:
+            import psutil
+            if psutil.Process(answer['pid']).create_time() < record['requested'] - 30:
+                return None
+        except Exception:
+            return None
+    return answer.get('instance_id')
+
+
+def restart_target(home):
+    """509: the profile whose gateway a restart asked here restarts and can then prove by another instance id: this process's own.
+    Else '' (also where the multiplexer serves this profile: its gateway does not answer at this home)."""
+    try:
+        from hermes_cli.web_server_gateway import _gateway_subcommand
+    except ImportError:  # an older Hermes cannot say
+        return ''
+    try:
+        command, own = _gateway_subcommand(None, 'restart'), _gateway_subcommand(None, 'start')  # start is never redirected
+        answer = answering_gateway(home)
+        provable = own[:-1] == command[:-1] and (not answer or answer.get('instance_id'))
+        return command[command.index('-p') + 1] if provable else ''
+    except Exception:
+        return ''
+
+
+async def gateway_from_restart(request, home):
+    """On Windows without a service the `gateway restart` this dashboard spawned IS the gateway from then on, and Hermes' one-restart guard
+    takes it for a restart still under way. The gateway's instance id when that living child is it (or its venv launcher) and it answers as
+    ready; else, and on any doubt, None: Hermes' own call, as ever."""
+    try:
+        action = await native_plugin_restart_status(request)
+        if not action.get('running') or not action.get('pid'):
+            return None
+        answer = await asyncio.to_thread(answering_gateway, home)
+        gateway, instance = answer.get('pid'), answer.get('instance_id')
+        if not (gateway and isinstance(instance, str) and instance):
+            return None
+        import psutil
+        return instance if action['pid'] in (gateway, psutil.Process(gateway).ppid()) else None
+    except Exception:
+        return None
+
+
+async def ask_when_idle(runner, loop, idle, sleep=asyncio.sleep):
+    """Inside the gateway: Hermes' own wait counts no Beacon call (restart_when_idle.py:109 reads turns and background work, with no way to
+    add one), so Beacon waits for an idle moment without a call and asks Hermes only then."""
+    while True:
+        await sleep(IDLE_SECONDS)
+        try:
+            if await asyncio.to_thread(idle):
+                return restart_when_free(runner, loop)
+        except Exception:  # a failed reading is not idle
+            pass
+
+
+def restarted_elsewhere(mobile):
+    """The gateway already runs the installed plugin: something else restarted Hermes, and nothing is left to wait for."""
+    installed = mobile.read_plugin_version(Path(__file__).resolve().parent / 'plugin.yaml')
+    return bool(installed) and mobile.gateway_plugin_version() == installed
+
+
+GAVE_UP = 'Beacon gave up waiting: Hermes did not start the gateway restart (%s)'
+
+
+async def restart_when_idle(spawn, profile, idle, held, sleep=asyncio.sleep, current=lambda: False):
+    pause, asked = IDLE_SECONDS, None
+    while True:
+        await sleep(pause)
+        pause = IDLE_SECONDS
+        try:
+            if await asyncio.to_thread(current):
+                return
+            if not await asyncio.to_thread(idle):
+                continue
+        except Exception:  # a failed reading is not idle
+            continue
+        try:
+            if old := await held():  # past Hermes' guard
+                if asked and old != asked:  # the restart started below came up after its wait
+                    return
+                home = sys.modules['beacon_mobile'].home()
+                if restart_in_flight(home, old):
+                    continue
+                result = await asyncio.to_thread(restart_outside_gateway, profile, interrupt=False)
+                note_restart(home, result['restart_pid'], old)
+                asked = old
+                await sleep(REFUSED_SECONDS)
+                instance = (await asyncio.to_thread(answering_gateway, home)).get('instance_id')
+                if instance and instance != old:  # no answer proves nothing
+                    return
+                import psutil
+                if not await asyncio.to_thread(psutil.pid_exists, result['restart_pid']):
+                    plugin_restart_path(home).unlink(missing_ok=True)  # the start is gone, so refused: Update now may start one
+                continue
+            proc, reused = await asyncio.to_thread(spawn, profile, interrupt=False)
+            if reused:  # Hermes handed back a start already there: nothing was asked for this wait
+                continue
+        except Exception as error:  # Hermes' own refusal to start
+            if 'already in progress' in str(error):  # another start under way: wait it out like a refusal for live work
+                pause = REFUSED_SECONDS
+                continue
+            return log.warning(GAVE_UP, type(error).__name__)
+        for _second in range(60):  # a refused child exits; the one that restarts stays on as the new gateway
+            if proc.poll() is not None:
+                break
+            await sleep(1)
+        if not proc.poll():
+            return
+        try:
+            from hermes_cli.web_server_gateway import gateway_restart_failure
+        except ImportError as error:
+            return log.warning(GAVE_UP, type(error).__name__)
+        reason = (await asyncio.to_thread(gateway_restart_failure, profile) or {}).get('reason', '')
+        if restart_error_code({'restart_error': reason}) != 'live_sessions':
+            return log.warning('Beacon gave up waiting: Hermes did not restart the gateway')
+        pause = REFUSED_SECONDS
+
+
+def start_waiting(run, *args):
+    global _waiting
+    if not waiting():
+        _waiting = asyncio.get_running_loop().create_task(run(*args))
+
+
+def waiting():
+    return _waiting is not None and not _waiting.done()
+
+
 def build_router(identity):
     router = APIRouter()
 
     @router.post('/admin/plugin/restart')
     async def restart_plugin(request: Request):
-        import sys
         mobile = sys.modules['beacon_mobile']
         await asyncio.to_thread(identity, request, owner_only=True)
         owner, _, profile, _ = await asyncio.to_thread(identity, request)
         await asyncio.to_thread(_refuse_during_call, mobile, owner)
         value = await read_object(request, 256)
-        if not set(value) <= {'force'} or type(value.get('force', False)) is not bool:
-            raise HTTPException(400, 'Expected {"force": true} or nothing')
+        # Idea 303: "When Hermes is free" never cuts a live reply, so "force" beside it is refused rather than silently picking one.
+        if not set(value) <= {'force', 'when_free'} or type(value.get('force', False)) is not bool \
+                or type(value.get('when_free', False)) is not bool or (value.get('force') is True and value.get('when_free') is True):
+            raise HTTPException(400, 'Expected {"force": true}, {"when_free": true} or nothing')
+        if value.get('when_free') is True:
+            # Nothing is recorded on disk, so "Update now" goes through as before.
+            idle = functools.partial(gateway_idle, mobile, owner)
+            if gateway := idle_restart(request):
+                start_waiting(ask_when_idle, *gateway, idle)
+            elif spawn := waiting_spawn(request):
+                start_waiting(functools.partial(restart_when_idle, current=functools.partial(restarted_elsewhere, mobile)),
+                              spawn, profile, idle, functools.partial(gateway_from_restart, request, mobile.home()))
+            else:
+                return {'restart_started': False, 'restart_error_code': 'unsupported'}
+            return {'restart_waiting': True}
+        # A new gateway would start from half-replaced files while Hermes updates itself, forced or not; nothing is cancelled or noted.
+        if await asyncio.to_thread(update_in_progress):
+            return {'restart_started': False, 'restart_error_code': 'updating'}  # an older app reads an unknown code as refused
         # Root, 29 Nov: a running scheduled job holds a phone-started restart until it ends; chats never do, and the owner can force past it.
         if value.get('force') is not True and (job := await asyncio.to_thread(running_cron_job, mobile.home())):
             return {'restart_started': False, 'restart_error_code': 'cron_running', 'job_id': job}
+        if waiting():  # "Update now": one forced restart, never a second one after it
+            _waiting.cancel()
+        cancel_idle_restart(request)
         try:
             before = await native_plugin_restart_status(request)
             instance = gateway_instance(request)
-            if instance and (pending := restart_in_flight(mobile.home(), instance)):
+            outside = instance or await gateway_from_restart(request, mobile.home())
+            # 509: a restart of this process's own gateway is noted with the gateway it replaces ('' where none answers): only another
+            # one proves it, and a second ask joins it. Another profile's gateway stays Hermes' own action to report.
+            noted = bool(outside) or profile == await asyncio.to_thread(restart_target, mobile.home())
+            old = instance or (noted and (await asyncio.to_thread(gateway_identity, mobile.home())).get('instance_id')) or ''
+            if noted and (pending := restart_in_flight(mobile.home(), old)):
                 return {'restart_started': False, 'restart_error_code': 'stale', 'restart_pid': pending}
-            result = await asyncio.to_thread(restart_outside_gateway if instance else native_plugin_restart, profile)
+            result = await asyncio.to_thread(restart_outside_gateway if outside else native_plugin_restart, profile)
             # Hermes coalesces recent restarts; an action predating this update cannot certify it.
             if before.get('pid') and result.get('restart_pid') == before['pid']:
                 return {**result, 'restart_started': False, 'restart_error_code': 'stale'}
             if result.get('restart_started') is False:
+                # Hermes starts none beside one with another command, such as the waiting start (web_server.py:733): follow that one.
+                if before.get('running') and before.get('pid'):
+                    return {**result, 'restart_error_code': 'stale', 'restart_pid': before['pid']}
                 return {**result, 'restart_error_code': restart_error_code(result)}
-            if instance and type(result.get('restart_pid')) is int:
-                path = plugin_restart_path(mobile.home())
-                path.parent.mkdir(parents=True, exist_ok=True)
-                path.write_text(json.dumps({'pid': result['restart_pid'], 'instance': instance, 'requested': time.time()}), encoding='utf-8')
+            if noted and type(result.get('restart_pid')) is int:
+                note_restart(mobile.home(), result['restart_pid'], old)
             return result
         except Exception:
             raise HTTPException(503, 'Hermes could not start the gateway restart') from None
@@ -506,9 +966,19 @@ def build_router(identity):
             raise HTTPException(400, 'Invalid restart identity')
         action = await native_plugin_restart_status(request)
         matched = action.get('pid') == pid
-        outcome = None if matched else gateway_restart_outcome(sys.modules['beacon_mobile'].home(), pid, gateway_instance(request))
-        if outcome:
-            return {'pid': pid, 'running': False, 'completed': outcome == 'completed', 'failed': outcome == 'failed'}
+        home = sys.modules['beacon_mobile'].home()
+        record = _restart_record(home)
+        if record and record['pid'] == pid:  # 509: a noted restart is done when another gateway answers, whatever its process says
+            current = gateway_instance(request) or await asyncio.to_thread(answering_instance, home, record)
+            exited = matched and action.get('running') is False and action.get('exit_code') not in (0, None)
+            outcome = gateway_restart_outcome(home, pid, current) or ('failed' if exited else None)
+            if outcome == 'failed':
+                plugin_restart_path(home).unlink(missing_ok=True)  # the next ask starts one
+            return {'pid': pid, 'running': outcome is None, 'completed': outcome == 'completed', 'failed': outcome == 'failed'}
+        # No restart known and none noted: the gateway restarted this dashboard under a phone whose plugin noted none (1.2.10's update).
+        if not record and not action.get('pid'):
+            done = await asyncio.to_thread(restarted_elsewhere, sys.modules['beacon_mobile'])
+            return {'pid': pid, 'running': False, 'completed': done, 'failed': False}
         ended = matched and action.get('running') is False
         return {'pid': pid, 'running': matched and action.get('running') is True,
                 'completed': ended and action.get('exit_code') == 0,
@@ -525,7 +995,9 @@ def build_router(identity):
             return {'restart_started': False, 'restart_error_code': 'live_sessions'}
         restarter = dashboard_restarter()
         server = request.scope.get('server')
-        payload, start = await asyncio.to_thread(restarter.begin, mobile.home(), server[1] if server else None, cfg['profiles'][0])
+        wanted = request.query_params.get('beacon_profile') or request.query_params.get('profile')
+        profile = wanted if wanted in cfg['profiles'] else None
+        payload, start = await asyncio.to_thread(restarter.begin, mobile.home(), server[1] if server else None, profile)
         return JSONResponse(payload, background=BackgroundTask(start) if start else None)
 
     @router.get('/admin/dashboard/restart/status')
@@ -590,6 +1062,30 @@ def build_router(identity):
             return {'ok': True, 'profile': profile, 'enabled': False, 'changed': False}
         log.info('Beacon turned on for profile %r (changed=%s)', profile, changed)
         return {'ok': True, 'profile': profile, 'enabled': True, 'changed': changed}
+
+    @router.post('/admin/profile/release')
+    async def release_profile(request: Request):
+        """The app asks this right before it renames a profile, and once more after Hermes answered that rename with a 500. It renames nothing.
+
+        400 not exactly one profile, or the default one; 403 not in the owner's list; 422 Hermes does not know the profile. As above, a 404 can only mean
+        this plugin has no such route."""
+        _, _, _, cfg = await asyncio.to_thread(identity, request, owner_only=True)
+        value = await read_object(request, 512)
+        profile = value.get('profile')
+        if set(value) != {'profile'} or not isinstance(profile, str) or not 0 < len(profile) <= 80:
+            raise HTTPException(400, 'Choose one profile')
+        if profile == 'default':
+            raise HTTPException(400, 'The default profile keeps its folder')
+        if profile not in cfg['profiles']:
+            raise HTTPException(403, 'Profile not authorized')
+
+        def release():
+            home = next((info.path for info in sys.modules['beacon_mobile'].profile_rows() if info.name == profile), None)
+            return None if home is None else release_profile_files(home)
+        released = await asyncio.to_thread(release)
+        if released is None:
+            raise HTTPException(422, 'Unknown profile')
+        return {'ok': True, 'profile': profile, 'released': released}
 
     @router.get('/admin/model-capabilities')
     async def capabilities(request: Request, model: str, provider: str = ''):

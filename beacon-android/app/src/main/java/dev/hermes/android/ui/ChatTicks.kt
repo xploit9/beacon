@@ -3,19 +3,20 @@ package dev.hermes.android.ui
 import dev.hermes.android.Message
 import dev.hermes.android.NOT_SENT_OUTCOMES
 import dev.hermes.android.UNCONFIRMED_OUTCOME
+import dev.hermes.android.isNoteCompletion
 import dev.hermes.android.core.QueuedMessage
 import dev.hermes.android.queuedBehindAnotherTurn
 
-/** Where an own message stands: still on the phone (one grey tick), with Hermes (two grey), answered or being answered (two blue). */
+/** Where an own message stands: still on the phone (a clock), with Hermes (two grey), answered or being answered (two blue). */
 internal enum class SendTick { Pending, Delivered, Answered }
 
 internal fun sendTickLabel(tick: SendTick): String = when (tick) {
-    // One grey tick also covers a send whose outcome is not known, when Hermes may already have the message: never say "not sent".
+    // A clock also covers a send whose outcome is not known, when Hermes may already have the message: never say "not sent".
     SendTick.Pending -> "Not confirmed yet"
     SendTick.Delivered -> "Delivered"
     SendTick.Answered -> "Answered"
 }
-internal fun sendTickCount(tick: SendTick): Int = if (tick == SendTick.Pending) 1 else 2
+internal fun sendTickCount(tick: SendTick): Int = if (tick == SendTick.Pending) 0 else 2
 internal fun sendTickBlue(tick: SendTick): Boolean = tick == SendTick.Answered
 
 private const val BLUE_FOR_DARK_BUBBLES = 0xFF2196F3L
@@ -36,9 +37,15 @@ internal fun contrastRatio(a: Long, b: Long): Double {
     return (maxOf(la, lb) + 0.05) / (minOf(la, lb) + 0.05)
 }
 
+private val tickBlueByBubble = ByteBudgetLru<Long, Long>(4096)
+
 /** The blue of the two ticks of an answered message: the one of two blues that reads better on this bubble colour (a light bubble needs the darker blue). */
-internal fun answeredTickBlueArgb(bubbleArgb: Long): Long =
-    if (contrastRatio(BLUE_FOR_LIGHT_BUBBLES, bubbleArgb) > contrastRatio(BLUE_FOR_DARK_BUBBLES, bubbleArgb)) BLUE_FOR_LIGHT_BUBBLES else BLUE_FOR_DARK_BUBBLES
+internal fun answeredTickBlueArgb(bubbleArgb: Long): Long {
+    tickBlueByBubble.get(bubbleArgb)?.let { return it }
+    val blue = if (contrastRatio(BLUE_FOR_LIGHT_BUBBLES, bubbleArgb) > contrastRatio(BLUE_FOR_DARK_BUBBLES, bubbleArgb)) BLUE_FOR_LIGHT_BUBBLES else BLUE_FOR_DARK_BUBBLES
+    tickBlueByBubble.put(bubbleArgb, blue, 32)
+    return blue
+}
 
 /** The tick of a message Hermes has saved. */
 internal fun historySendTick(answered: Boolean): SendTick = if (answered) SendTick.Answered else SendTick.Delivered
@@ -69,7 +76,7 @@ private val NOT_A_REPLY = setOf("async_delegation_complete", "process_complete",
 private fun closesAFailedTurn(message: Message): Boolean = message.role == "assistant" && message.displayKind == "failed_turn"
 
 private fun isBeaconReply(message: Message): Boolean =
-    message.role == "assistant" && !message.id.startsWith("alert:") && !message.id.startsWith("call:") && message.displayKind !in NOT_A_REPLY &&
+    message.role == "assistant" && message.completion == null && !message.automatic && !message.id.startsWith("alert:") && !message.id.startsWith("call:") && message.displayKind !in NOT_A_REPLY &&
         // Only answer words, or a file or media sent back, answer a message: a row that only calls a tool (or only reasons) does not (chat join, live 17 Nov).
         (message.text.isNotBlank() || message.attachments.isNotEmpty() || message.media.isNotEmpty())
 
@@ -84,19 +91,25 @@ internal fun answeredOwnMessageIds(messages: List<Message>, replying: Boolean): 
     val answered = HashSet<String>()
     var replyFollows = replying
     for (message in messages.asReversed()) {
-        if (isBeaconReply(message)) replyFollows = true
-        // Hermes closed that turn as failed: a later reply answers what came after it, never what Hermes did not answer (Root's rule, TURN-121).
-        else if (closesAFailedTurn(message)) replyFollows = false
+        val said = answersBefore(message)
+        if (said != null) replyFollows = said
         else if (replyFollows && isOwnMessage(message)) answered += message.id
     }
     return answered
 }
 
-/**
- * Whether the live reply answers the messages before it (the `replying` of [answeredOwnMessageIds]): only once its first answer words arrive (the live bubble,
- * or words said before a tool step). An open stream, Thinking, a wait line or tool progress alone leave the ticks grey.
- */
-internal fun replyWordsShown(chat: dev.hermes.android.ChatState): Boolean = chat.liveText.isNotBlank() || chat.liveSealed.isNotEmpty()
+/** Whether [message] answers the own message before it; null where it says nothing about that. */
+private fun answersBefore(message: Message): Boolean? = when {
+    // A note begins its own turn: the reply after it answers that turn, never an owner message before it.
+    message.isNoteCompletion -> false
+    isBeaconReply(message) -> true
+    // Hermes closed that turn as failed: a later reply answers what came after it, never what Hermes did not answer (Root's rule, TURN-121).
+    closesAFailedTurn(message) -> false
+    else -> null
+}
+
+/** Whether [rows], the ones after a page of older messages, answer that page's last own message. */
+internal fun replyComesNext(rows: Sequence<Message>): Boolean = rows.firstNotNullOfOrNull(::answersBefore) ?: false
 
 /** A steer is marked in its bubble; Hermes' saved row names it, and so does the phone's own copy. */
 internal fun isSteerMessage(message: Message): Boolean = message.displayKind == "steer"
@@ -105,11 +118,3 @@ internal fun isSteerMessage(message: QueuedMessage): Boolean = message.kind == "
 /** The empty composer's hint while a reply runs: what Send will do, in the same words as the pill. */
 internal fun busyComposerPlaceholder(hasFiles: Boolean, busyAction: String): String =
     if (hasFiles || busyAction == "queue") "Queue a message…" else "Steer the reply…"
-
-/** The small pill above the composer while a reply runs: what Send will do. */
-internal fun busyComposerCaption(slash: Boolean, hasFiles: Boolean, busyAction: String, explicitQueue: Boolean): String = when {
-    explicitQueue -> "Queue"
-    slash -> "Run command"
-    hasFiles || busyAction == "queue" -> "Queue"
-    else -> "Steer"
-}

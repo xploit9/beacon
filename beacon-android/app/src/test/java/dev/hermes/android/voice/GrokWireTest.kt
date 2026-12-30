@@ -42,8 +42,8 @@ class GrokWireTest {
     }
 
     @Test fun endpointPinsProviderAndNeverAcceptsEmbeddedCredentials() {
-        assertEquals("wss://api.x.ai/v1/realtime",GrokWire.endpoint("wss://api.x.ai/v1/realtime"))
-        for(url in listOf("ws://api.x.ai/v1/realtime","wss://api.x.ai.evil/v1/realtime","wss://secret@api.x.ai/v1/realtime","wss://api.x.ai/v1/realtime?token=secret","wss://api.x.ai/v1/realtime#secret","wss://api.x.ai:444/v1/realtime","wss://api.x.ai/v1/other")) assertTrue(url,runCatching { GrokWire.endpoint(url) }.isFailure)
+        assertEquals("wss://api.grok.com/v1/realtime",GrokWire.endpoint("wss://api.grok.com/v1/realtime"))
+        for(url in listOf("wss://api.x.ai/v1/realtime","ws://api.grok.com/v1/realtime","wss://api.grok.com.evil/v1/realtime","wss://secret@api.grok.com/v1/realtime","wss://api.grok.com/v1/realtime?token=secret","wss://api.grok.com/v1/realtime#secret","wss://api.grok.com:444/v1/realtime","wss://api.grok.com/v1/other")) assertTrue(url,runCatching { GrokWire.endpoint(url) }.isFailure)
         val key="xai-fixture-secret"
         val request=GrokWire.request(key,"grok-voice-think-fast-2.0")
         assertEquals("Bearer $key",request.rawRequest().header("Authorization"));assertNull(request.rawRequest().header("Cookie"))
@@ -315,10 +315,12 @@ class GrokWireTest {
         assertEquals("response.create",rows.last().getString("type"))
     }
 
-    @Test fun transcriptionModelsAreNeverOfferedAsVoices() {
+    @Test fun transcriptionModelsAreListedButAreNeverAutomatic() {
         val listed=JSONObject().put("data",org.json.JSONArray()
             .put(JSONObject().put("id","grok-voice-3.0").put("aliases",org.json.JSONArray().put("grok-voice-latest")))
             .put(JSONObject().put("id","grok-voice-transcribe-2.0")))
-        assertEquals(listOf("grok-voice-3.0","grok-voice-latest"),GrokWire.models(listed))
+        val (models, _) = GrokWire.modelInventory(listed)
+        assertEquals(listOf("grok-voice-3.0", "grok-voice-latest", "grok-voice-transcribe-2.0"), models)
+        assertEquals(listOf("grok-voice-3.0", "grok-voice-latest"), dev.hermes.android.ui.automaticVoiceModels(models, emptySet()))
     }
 }

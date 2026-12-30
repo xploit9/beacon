@@ -32,7 +32,6 @@ AWAY_SECONDS = 5 * 60  # §4.3: the lease ends 5 min after the socket dies; a ba
 IDLE_SECONDS = 15 * 60  # §4.3: or 15 min without input
 INPUT_NOTE_SECONDS = 10.0  # a viewer's input is written at most this often
 LOCK_SECONDS = 10.0
-OWNER_HOLDS = 'The owner is setting up your phone. Actions and captures wait until they hand it back.'
 
 
 def _atomic():
@@ -44,10 +43,6 @@ def _atomic():
         sys.modules[key] = module
         spec.loader.exec_module(module)
     return sys.modules[key]
-
-
-class OwnerHasPhone(RuntimeError):
-    """The agent may not act or capture: the owner holds the phone (§4.3)."""
 
 
 @dataclass
@@ -132,7 +127,7 @@ def _corrupt(why):
 
 class PhoneLease:
     """The lease of one phone folder: ``run/lease.json`` under ``run/lease.lock``. Every read happens under the lock and applies
-    the timeouts first; ``listeners`` (in this process) hear every transition this process makes."""
+    the timeouts first."""
 
     def __init__(self, folder, clock=time.time, away_seconds=AWAY_SECONDS, idle_seconds=IDLE_SECONDS):
         run = Path(folder) / 'run'
@@ -140,7 +135,6 @@ class PhoneLease:
         self.clock = clock
         self.away_seconds, self.idle_seconds = away_seconds, idle_seconds
         self._local = threading.Lock()
-        self._listeners = []
 
     # -- disk --
     def _read(self):
@@ -189,10 +183,6 @@ class PhoneLease:
                 changed.append(outcome)
             if changed:
                 self._write(lease)
-        if any(c != 'quiet' for c in changed):
-            for listener in list(self._listeners):
-                with contextlib.suppress(Exception):  # health: allow BLE001 -- a broken listener must not wedge the hand-over
-                    listener(lease)
         return lease
 
     # -- what callers use --
@@ -203,10 +193,6 @@ class PhoneLease:
     def interrupt(self):
         """Fence in-flight input immediately when the owner requests a stop, even with an agent-held lease."""
         return self._transition(lambda lease, now: 'stopping')
-
-    def on_change(self, listener):
-        self._listeners.append(listener)
-        return lambda: self._listeners.remove(listener) if listener in self._listeners else None
 
     def acquire(self, viewer, reason='', *, new_view=False):
         """A newly opened control socket gets its own epoch, even on the same linked phone."""
@@ -266,18 +252,6 @@ class PhoneLease:
     def holds(self, viewer):
         lease = self.get()
         return lease.holder == HUMAN and lease.viewer_id == viewer
-
-    def assert_agent_may_act(self):
-        """The lease as of now, or ``OwnerHasPhone``. Keep the returned ``epoch``; ``still(epoch)`` after the action tells
-        whether control changed under it (§4.3: an action admitted under an old epoch is void)."""
-        lease = self.get()
-        if lease.holder == HUMAN:
-            raise OwnerHasPhone(OWNER_HOLDS)
-        return lease
-
-    def still(self, epoch):
-        lease = self.get()
-        return lease.holder == AGENT and lease.epoch == epoch
 
     def view_open(self):
         """For L1b's ``PhoneHost(view_open=…)``: a setup view may be using the live-view frame file while a human holds."""

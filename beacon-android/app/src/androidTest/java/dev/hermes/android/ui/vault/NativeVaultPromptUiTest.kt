@@ -2,6 +2,7 @@ package dev.hermes.android.ui.vault
 
 import android.app.NotificationManager
 import androidx.activity.ComponentActivity
+import androidx.compose.ui.autofill.ContentType
 import androidx.compose.ui.semantics.SemanticsProperties
 import androidx.compose.ui.test.*
 import androidx.compose.ui.test.junit4.createAndroidComposeRule
@@ -28,8 +29,9 @@ class NativeVaultPromptUiTest {
     private fun await(condition: () -> Boolean) = compose.waitUntil(15_000, condition)
     private fun shown(tag: String) = compose.onAllNodesWithTag(tag).fetchSemanticsNodes().isNotEmpty()
     private fun noticeShown() = ApplicationProvider.getApplicationContext<android.content.Context>().getSystemService(NotificationManager::class.java)
-        .activeNotifications.any { it.tag == "secure-input" }
+        .activeNotifications.any { it.tag?.startsWith("secure-input") == true }
     private fun masked(tag: String) = compose.onNodeWithTag(tag).assert(SemanticsMatcher.keyIsDefined(SemanticsProperties.Password))
+    private fun contentType(tag: String) = compose.onNodeWithTag(tag).fetchSemanticsNode().config[SemanticsProperties.ContentType]
 
     /** A chat with a running reply, so Hermes has a viewer attached on the stream (as when the agent is mid-task). */
     private fun startRun(vm: BeaconViewModel, fixture: NativeExperienceFixture) {
@@ -43,6 +45,8 @@ class NativeVaultPromptUiTest {
         startRun(vm, fixture)
         fixture.emitVaultPrompt("vault.save_login", "wire-login", json("origin" to "https://github.com", "site" to "github.com"))
         await { shown("vault-field:identifier") }
+        assertEquals(ContentType.Username, contentType("vault-field:identifier"))
+        assertEquals(ContentType.Password, contentType("vault-field:password"))
         assertTrue(compose.onAllNodesWithText("Save login").fetchSemanticsNodes().isNotEmpty())
         compose.onNodeWithText("https://github.com", substring = true).assertExists()
         masked("vault-field:password")
@@ -66,6 +70,7 @@ class NativeVaultPromptUiTest {
         startRun(vm, fixture)
         fixture.emitVaultPrompt("vault.code", "wire-code", json("site" to "github.com", "hint" to "Authenticator app"))
         await { shown("vault-field:value") }
+        assertEquals(ContentType.SmsOtpCode, contentType("vault-field:value"))
         assertTrue("The sheet is titled for the question", compose.onAllNodesWithText("Verification code").fetchSemanticsNodes().isNotEmpty())
         compose.onNodeWithTag("vault-field:value").performTextInput("123456")
         compose.onNodeWithTag("vault-submit").performClick()
@@ -74,6 +79,7 @@ class NativeVaultPromptUiTest {
         await { !shown("vault-field:value") }
         fixture.emitVaultPrompt("vault.unlock_prompt", "wire-unlock", json("backend" to "onepassword", "display_name" to "1Password"))
         await { shown("vault-field:value") }
+        assertEquals(ContentType.Password, contentType("vault-field:value"))
         assertTrue(compose.onAllNodesWithText("Unlock Vault").fetchSemanticsNodes().isNotEmpty())
         masked("vault-field:value")
         compose.onNodeWithTag("vault-field:value").performTextInput(fixture.vaultMasterPassword)
@@ -103,11 +109,23 @@ class NativeVaultPromptUiTest {
         compose.runOnIdle { vm.foreground(true) }
         await { shown("vault-field:value") }
         assertEquals("The half-typed code is not kept", "", compose.onNodeWithTag("vault-field:value").fetchSemanticsNode().config[SemanticsProperties.EditableText].text)
-        assertTrue("Back in the app the notice is withdrawn", run { await { !noticeShown() }; true })
+        assertTrue("Returning is not an answer", noticeShown())
         compose.onNodeWithTag("vault-field:value").performTextInput("654321")
         compose.onNodeWithTag("vault-submit").performClick()
         await { answered(fixture, "wire-held") != null }
         assertEquals("654321", answered(fixture, "wire-held")!!.getJSONObject("result").getString("value"))
+        await { !noticeShown() }
+    }
+
+    @Test fun signingOutRemovesAHeldVaultNoticeWhenNoSheetIsOpen() = harness.run(chat = true) { vm, fixture ->
+        startRun(vm, fixture)
+        fixture.emitVaultPrompt("vault.code", "wire-signout", json("site" to "example.test", "hint" to "Authenticator app"))
+        await { shown("vault-field:value") }
+        compose.runOnIdle { vm.foreground(false) }
+        await { !shown("vault-field:value") && noticeShown() }
+        val logout = compose.runOnIdle { vm.logout() }
+        await { logout.isCompleted && !vm.ui.value.authenticated }
+        assertFalse("A notice for the login that left cannot be answered", noticeShown())
     }
 
     @Test fun aCardFillApprovalAsksOneShortQuestionNamingTheCardAndSiteAndAnswersOnce() = harness.run(chat = true) { vm, fixture ->
@@ -152,6 +170,50 @@ class NativeVaultPromptUiTest {
             dev.hermes.android.CardMoveProbe.waitToSettle(compose, "Allow once")
             dev.hermes.android.CardMoveProbe.answerWhenSettled(compose, "Allow once") { answered(fixture, "wire-card-moved") != null }
             assertEquals("once", answered(fixture, "wire-card-moved")!!.getJSONObject("result").getString("choice"))
+        }
+    }
+
+    /**
+     * 272 S5: with the switch on, a yes to the card asks this phone's own unlock first. Nothing is sent before it answers, a cancel sends
+     * nothing, and deny never asks; the harness replaces the platform prompt, never the app.
+     */
+    @Test fun aPaymentYesSendsNothingUntilThePhonesOwnUnlockSucceeds() = harness.run(chat = true) { vm, fixture ->
+        val context = ApplicationProvider.getApplicationContext<android.content.Context>()
+        val asked = java.util.concurrent.atomic.AtomicInteger()
+        var unlock: ((Boolean) -> Unit)? = null
+        dev.hermes.android.agentphone.PaymentConfirmStore.setEnabled(context, true)
+        dev.hermes.android.agentphone.PaymentUnlock.testSecure = true
+        dev.hermes.android.agentphone.PaymentUnlock.testPrompt = { _, done -> asked.incrementAndGet(); unlock = done }
+        try {
+            startRun(vm, fixture)
+            fixture.emitCardFillApproval("wire-pay", "Visa", "https://shop.example", amount = "12.50 USD")
+            await { shown("approval-line") }
+            dev.hermes.android.CardMoveProbe.waitToSettle(compose, "Allow once")
+            compose.onNodeWithText("Allow once").performClick()
+            compose.waitForIdle()
+            assertEquals("the yes asks the phone's unlock first", 1, asked.get())
+            assertEquals("nothing is sent before the unlock answers", null, answered(fixture, "wire-pay"))
+            compose.runOnIdle { unlock?.invoke(false) }
+            compose.waitForIdle(); Thread.sleep(500)
+            assertEquals("a cancelled unlock sends nothing", null, answered(fixture, "wire-pay"))
+            compose.onNodeWithText("Allow once").performClick()
+            compose.waitForIdle()
+            assertEquals("the card is still answerable", 2, asked.get())
+            compose.runOnIdle { unlock?.invoke(true) }
+            await { answered(fixture, "wire-pay") != null }
+            assertEquals("once", answered(fixture, "wire-pay")!!.getJSONObject("result").getString("choice"))
+            // Deny is the one no: it asks for nothing and goes as it always did.
+            fixture.emitCardFillApproval("wire-pay-deny", "Visa", "https://shop.example", amount = "12.50 USD")
+            await { shown("approval-line") }
+            dev.hermes.android.CardMoveProbe.waitToSettle(compose, "Deny")
+            compose.onNodeWithText("Deny").performClick()
+            await { answered(fixture, "wire-pay-deny") != null }
+            assertEquals("deny", answered(fixture, "wire-pay-deny")!!.getJSONObject("result").getString("choice"))
+            assertEquals("deny asks no unlock", 2, asked.get())
+        } finally {
+            dev.hermes.android.agentphone.PaymentUnlock.testPrompt = null
+            dev.hermes.android.agentphone.PaymentUnlock.testSecure = null
+            dev.hermes.android.agentphone.PaymentConfirmStore.setEnabled(context, false)
         }
     }
 }

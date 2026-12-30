@@ -6,6 +6,47 @@ import org.junit.Assert.*
 import org.junit.Test
 
 class AuditR8aDraftTest {
+    @Test fun aMissingBoardsDraftStaysInItsOriginalProtectedRow() = kotlinx.coroutines.runBlocking {
+        val scope = dev.hermes.android.core.Scope("https://example.com", "owner", "work")
+        val first = dev.hermes.android.data.InMemoryProjectionCache()
+        val edited = draft().put("title", "Keep the original words")
+        first.write(scope, "kanban-draft:gone", edited.toString(), protected = true)
+        first.write(scope, "kanban-draft:default", edited.toString(), protected = true)
+        first.write(scope.copy(profile = "default"), "kanban-draft:gone", edited.toString(), protected = true)
+        first.write(scope, "other-kind", json("name" to "Not a task").toString(), protected = true)
+        first.write(scope, "phone-editors", json("name" to "Not a task").toString(), protected = true)
+        val reopened = dev.hermes.android.data.InMemoryProjectionCache(initialSaved = first.savedSnapshot)
+        var candidates = 0
+        val kept = reopened.cache.missingBoardDrafts(scope, listOf("default")) { candidates++; recoverableBoardDraft(it) }
+        assertEquals("only the unknown kinds reach the draft parser", 2, candidates)
+        val (id, raw) = kept.entries.single()
+        val slot = kanbanDraftKey(edited.getString("id"))
+        assertEquals("Keep the original words", kanbanDraftRecords(raw).getJSONObject(slot).getString("title"))
+        reopened.cache.edit { updateProtectedRow(scope, id) { "" } }
+        assertNull(reopened.read(scope, "kanban-draft:gone"))
+        assertNotNull(reopened.read(scope, "kanban-draft:default"))
+        assertNotNull(reopened.read(scope.copy(profile = "default"), "kanban-draft:gone"))
+    }
+
+    @Test fun listedBoardSelectionKeepsTheSameRecoveryInputs() {
+        val listed = setOf("default", "work")
+        assertEquals(kanbanDraftExclusions(listed, "default"), kanbanDraftExclusions(listed, "work"))
+        assertEquals(setOf("default", "work", "opening"), kanbanDraftExclusions(listed, "opening"))
+    }
+
+    @Test fun twoTaskEditsUseTheLiveRecordBeforeEitherHasDrawn() {
+        var raw = draft().toString()
+        val slot = kanbanDraftKey("task-a")
+        fun change(field: String, value: String) { raw = updateKanbanDraft(raw, slot) { it?.put(field, value) } }
+        change("title", "New title")
+        change("assignee", "another")
+        val kept = kanbanDraftRecords(raw).getJSONObject(slot)
+        assertEquals("New title", kept.getString("title"))
+        assertEquals("another", kept.getString("assignee"))
+        assertEquals("Notes", kept.getString("body"))
+        assertEquals("", updateKanbanDraft(raw, slot) { null })
+    }
+
     private fun draft(id: String = "task-a") = json("id" to id, "key" to "draft-key", "title" to "First", "body" to "Notes", "assignee" to "default",
         "base" to json("title" to "First", "body" to "Notes", "assignee" to "default"))
 

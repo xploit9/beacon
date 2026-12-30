@@ -29,14 +29,21 @@ internal class PhoneEngine(
     private val limiter: PhoneRateLimiter,
     private val clock: () -> Long = System::currentTimeMillis,
     private val zone: () -> ZoneId = { ZoneId.systemDefault() },
-    private val locale: () -> Locale = { Locale.getDefault() },
+    private val locale: () -> Locale,
     private val io: CoroutineDispatcher = Dispatchers.IO,
     /**
      * True while the phone is locked: a tap that approves something counts only on an unlocked phone. Whether a live call or the assistant
      * overlay may use phone tools at all is the conversation's own trust (voice/CallTrust.kt), checked before a request gets here.
      */
     private val locked: () -> Boolean = { false },
+    /** The system contact picker a Contacts-off Hermes lookup opens (row 259); null keeps today's refusal for that lookup. */
+    private val picker: ContactPicker? = null,
 ) {
+    /** This engine for a private chat: the activity list keeps the tool and the answer, no word of the chat and nothing to open or undo. */
+    fun forPrivateChat() = PhoneEngine(settings, calendar, contacts, actions, object : PhoneLog by log {
+        override fun add(entry: PhoneActivityEntry) = log.add(PhoneActivityEntry(entry.at, entry.origin, entry.tool, PhoneLine(fallbackLine(entry.tool)), entry.outcome))
+    }, limiter, clock, zone, locale, io, locked, picker)
+
     fun enabledTools(origin: PhoneOrigin? = null): Set<String> {
         if (origin == PhoneOrigin.Hermes && !settings.hermesAllowed()) return emptySet()
         return PhoneSpecs.all.filter { usable(it.capability) }.map { it.name }.toSet()
@@ -66,26 +73,16 @@ internal class PhoneEngine(
     fun unavailable(name: String, origin: PhoneOrigin): PhoneFailure? {
         val spec = PhoneSpecs.get(name) ?: return PhoneFailure("invalid", "Unknown phone tool.")
         if (origin == PhoneOrigin.Hermes && !settings.hermesAllowed()) return PhoneFailure("off", "Phone access isn't turned on for Hermes.")
+        // A Contacts-off Hermes lookup opens the system picker instead of reading the address book; every other origin keeps the refusal.
+        if (origin == PhoneOrigin.Hermes && picksContact(name)) return null
         return capabilityFailure(spec.capability)
     }
 
     private fun capabilityFailure(capability: PhoneCapability): PhoneFailure? = when {
-        !settings.enabled(capability) -> PhoneFailure("off", "${label(capability)} is turned off in Phone access.")
-        !settings.granted(capability) -> { settings.switchOff(capability); PhoneFailure("permission", "Allow ${label(capability)} for Beacon in Android settings.") }
+        !settings.enabled(capability) -> PhoneFailure("off", "${capabilityLabel(capability)} is turned off in Phone access.")
+        !settings.granted(capability) -> { settings.switchOff(capability); PhoneFailure("permission", "Allow ${capabilityLabel(capability)} for Beacon in Android settings.") }
         else -> null
     }
-
-    private fun label(capability: PhoneCapability) = when (capability) {
-        PhoneCapability.Calendar -> "Calendar & reminders"
-        PhoneCapability.Alarms -> "Alarms & timers"
-        PhoneCapability.Contacts -> "Contacts"
-        PhoneCapability.Calls -> "Phone calls"
-        PhoneCapability.Messages -> "Messages"
-    }
-
-    /** One short line for notifications and cards, from the arguments alone (no provider is read). */
-    fun describeQuick(name: String, args: JSONObject): String = runCatching { build(name, args, live = false).card.describe() }
-        .getOrElse { PhoneLine(fallbackLine(name)).text() }
 
     fun fallbackLine(name: String): String = when (name) {
         "phone_calendar_create" -> "Add an event"
@@ -100,10 +97,6 @@ internal class PhoneEngine(
         "phone_contacts_search" -> "Search your contacts"
         else -> "Phone request"
     }
-
-    /** The one-line card with the names looked up, for a notification; no switch or origin is checked, and a failure reads as the quick line. */
-    suspend fun describeLive(name: String, args: JSONObject): String = runCatching { withContext(io) { build(name, args, live = true) }.card.describe() }
-        .getOrElse { if (it is CancellationException) throw it else describeQuick(name, args) }
 
     /**
      * Validates [args], looks up the names the card needs, and returns what will run with the card that shows it. This is the one card
@@ -125,7 +118,7 @@ internal class PhoneEngine(
 
     suspend fun run(name: String, args: JSONObject, origin: PhoneOrigin, decision: PhoneDecision?): JSONObject {
         var line = PhoneLine(fallbackLine(name))
-        return try {
+        return answered(name, origin, { line }) {
             unavailable(name, origin)?.let { throw it }
             val spec = PhoneSpecs.get(name)!!
             if (!limiter.wouldAllow(origin, spec.write)) throw busy()
@@ -147,35 +140,31 @@ internal class PhoneEngine(
             }
             line = prepared.card.lines.first()
             execute(prepared, origin, decision)
-        } catch (failure: PhoneFailure) {
-            record(name, line, origin, failure.logged)
-            failure.toJson()
-        } catch (cancelled: CancellationException) { throw cancelled
-        } catch (denied: SecurityException) {
-            record(name, line, origin, "permission")
-            PhoneFailure("permission", "Android didn't allow that.").toJson()
-        } catch (other: Exception) {
-            record(name, line, origin, "unavailable")
-            PhoneFailure("unavailable", "The phone couldn't do that.").toJson()
         }
+    }
+
+    /** Runs [act]; a failure is noted in Activity under [line] and answered in Hermes' words for it. */
+    private suspend fun answered(name: String, origin: PhoneOrigin, line: () -> PhoneLine, act: suspend () -> JSONObject): JSONObject = try { act()
+    } catch (failure: PhoneFailure) {
+        record(name, line(), origin, failure.logged)
+        failure.toJson()
+    } catch (cancelled: CancellationException) { throw cancelled
+    } catch (denied: SecurityException) {
+        record(name, line(), origin, "permission")
+        PhoneFailure("permission", "Android didn't allow that.").toJson()
+    } catch (other: Exception) {
+        record(name, line(), origin, "unavailable")
+        PhoneFailure("unavailable", "The phone couldn't do that.").toJson()
     }
 
     /** Runs exactly [prepared], the arguments its card showed. */
     suspend fun runPrepared(prepared: PhonePrepared, origin: PhoneOrigin, decision: PhoneDecision?): JSONObject {
         val line = prepared.card.lines.first()
-        return try {
+        return answered(prepared.name, origin, { line }) {
             unavailable(prepared.name, origin)?.let { throw it }
+            // A card built while Contacts was on cannot turn into a whole-address-book picker after the owner switches Contacts off.
+            if (!prepared.usesPicker && picksContact(prepared.name)) capabilityFailure(PhoneCapability.Contacts)?.let { throw it }
             execute(prepared, origin, decision)
-        } catch (failure: PhoneFailure) {
-            record(prepared.name, line, origin, failure.logged)
-            failure.toJson()
-        } catch (cancelled: CancellationException) { throw cancelled
-        } catch (denied: SecurityException) {
-            record(prepared.name, line, origin, "permission")
-            PhoneFailure("permission", "Android didn't allow that.").toJson()
-        } catch (other: Exception) {
-            record(prepared.name, line, origin, "unavailable")
-            PhoneFailure("unavailable", "The phone couldn't do that.").toJson()
         }
     }
 
@@ -190,9 +179,16 @@ internal class PhoneEngine(
             throw PhoneFailure("unavailable", "The phone is locked. Unlock it, then ask again.", logged = "locked")
         }
         if (!limiter.tryAcquire(origin, PhoneSpecs.isWrite(name))) throw busy()
+        val usePicker = picksContact(name) && prepared.usesPicker
         // Once the action starts it finishes and is logged as done, even if the conversation that asked is cancelled meanwhile.
-        val result = withContext(NonCancellable + io) { perform(prepared).also { prepared.performed = true; record(name, line, origin, "done") } }
-        return bounded(result)
+        // A picker wait is different: nothing on the phone has started, and the request's own deadline must be able to end it (row 259).
+        val result = withContext(if (usePicker) io else NonCancellable + io) {
+            val result = perform(prepared, usePicker)
+            prepared.performed = true
+            record(name, line, origin, "done", result.target, result.undo)
+            result.value
+        }
+        return bounded(result, PhoneLimits.RESULT_CHARS) ?: result
     }
 
     private fun busy() = PhoneFailure("busy", "Too many phone requests. Try again in a minute.")
@@ -208,8 +204,8 @@ internal class PhoneEngine(
     }
 
     /** Logs a result the engine did not produce itself, such as a card the owner denied or let expire. */
-    fun record(name: String, line: PhoneLine, origin: PhoneOrigin, outcome: String) {
-        runCatching { log.add(PhoneActivityEntry(clock(), origin, name.take(40), line, outcome)) }
+    fun record(name: String, line: PhoneLine, origin: PhoneOrigin, outcome: String, target: PhoneActivityTarget? = null, undo: PhoneUndo? = null) {
+        runCatching { log.add(PhoneActivityEntry(clock(), origin, name.take(40), line, outcome, target, undo)) }
     }
 
     /** Logs a card whose conversation ended before it was answered. An action that already started is logged done and nothing more. */
@@ -220,6 +216,8 @@ internal class PhoneEngine(
     // ---- building: validation, lookups, the card ----
 
     private class Built(val args: JSONObject, val card: PhoneCard)
+
+    private class Performed(val value: JSONObject, val target: PhoneActivityTarget? = null, val undo: PhoneUndo? = null)
 
     private fun build(name: String, raw: JSONObject, live: Boolean): PhonePrepared {
         if (PhoneSpecs.get(name) == null) throw PhoneFailure("invalid", "Unknown phone tool.")
@@ -236,7 +234,7 @@ internal class PhoneEngine(
             "phone_call" -> buildCall(raw, live)
             else -> buildMessage(raw, live)
         }
-        return PhonePrepared(name, built.args, built.card)
+        return PhonePrepared(name, built.args, built.card, usesPicker = picksContact(name))
     }
 
     private fun time(millis: Long) = PhoneTime.dayTime(millis, zone(), locale())
@@ -332,7 +330,7 @@ internal class PhoneEngine(
         args.optString("location").takeIf { it.isNotBlank() }?.let { lines += PhoneLine("Place: {0}", listOf(shown(it, PhoneLimits.LOCATION))) }
         // An event with no alerts says nothing about them; a reminder always names its alert.
         if (reminder || alerts.isNotEmpty()) alertLine(alerts)?.let { lines += it }
-        return Built(args, PhoneCard(lines, preview = notes.orEmpty()))
+        return Built(args, PhoneCard(lines, preview = notes.orEmpty(), eventStartMillis = span.startMillis, eventAllDay = span.allDay))
     }
 
     private data class TimeSpan(val startMillis: Long, val endMillis: Long, val allDay: Boolean) {
@@ -361,7 +359,7 @@ internal class PhoneEngine(
         val event = calendar.event(id) ?: throw PhoneFailure("not_found", "That event isn't on this phone.")
         val owner = calendar.calendars().firstOrNull { it.id == event.calendarId }
         if (owner != null && !owner.writable) throw invalid("That event is in a calendar that can't be changed.")
-        return event.copy(calendarName = owner?.name.orEmpty())
+        return event
     }
 
     private fun buildUpdate(raw: JSONObject, live: Boolean): Built {
@@ -411,7 +409,8 @@ internal class PhoneEngine(
         // New notes are shown whole under the lines, like the notes of a new event; an empty one clears them.
         if (notes != null && notes.isEmpty()) lines += PhoneLine("No notes")
         alertLine(alerts)?.let { lines += it }
-        return Built(args, PhoneCard(lines, preview = notes.orEmpty()))
+        return Built(args, PhoneCard(lines, preview = notes.orEmpty(), eventStartMillis = span?.startMillis ?: old?.startMillis,
+            eventAllDay = span?.allDay ?: old?.allDay ?: false))
     }
 
     private fun buildDelete(raw: JSONObject, live: Boolean): Built {
@@ -423,7 +422,7 @@ internal class PhoneEngine(
         } else PhoneLine("Delete an event")
         val lines = mutableListOf(line)
         if (event?.repeating == true) lines += PhoneLine("Every repeat is deleted")
-        return Built(JSONObject().put("id", id.toString()), PhoneCard(lines))
+        return Built(JSONObject().put("id", id.toString()), PhoneCard(lines, eventStartMillis = event?.startMillis, eventAllDay = event?.allDay == true))
     }
 
     private fun buildAlarm(raw: JSONObject): Built {
@@ -470,6 +469,12 @@ internal class PhoneEngine(
     private fun isolated(number: String): String = "\u2066$number\u2069"
 
     private fun contactsActive() = settings.enabled(PhoneCapability.Contacts) && settings.granted(PhoneCapability.Contacts)
+
+    /** True when [name] is a Contacts-off lookup that opens the system picker instead of reading the address book (row 259). */
+    internal fun picksContact(name: String): Boolean = name == "phone_contacts_search" && picker != null && !contactsActive()
+
+    /** The tools a Contacts-off Hermes flow may still ask for because they open the system picker (row 259). */
+    internal fun pickTools(): Set<String> = if (picksContact("phone_contacts_search")) setOf("phone_contacts_search") else emptySet()
 
     /**
      * The name of the contact who has exactly [number] saved, or null. The phone's lookup also offers look-alike numbers (one saved
@@ -524,26 +529,32 @@ internal class PhoneEngine(
 
     // ---- performing ----
 
-    private fun perform(prepared: PhonePrepared): JSONObject {
+    private suspend fun perform(prepared: PhonePrepared, usePicker: Boolean): Performed {
         val a = prepared.args
         return when (prepared.name) {
-            "phone_calendars" -> JSONObject().put("calendars", JSONArray().also { rows ->
+            "phone_calendars" -> Performed(JSONObject().put("calendars", JSONArray().also { rows ->
                 calendar.calendars().forEach { rows.put(JSONObject().put("id", it.id.toString()).put("name", it.name.take(100)).put("account", it.account.take(100)).put("writable", it.writable).put("primary", it.primary)) }
-            })
+            }))
             "phone_calendar_list" -> {
                 val page = calendar.events(PhoneTime.instant(a.getString("from"), zone()).toEpochMilli(), PhoneTime.instant(a.getString("to"), zone()).toEpochMilli(),
                     a.optString("query").takeIf { it.isNotBlank() }, a.getInt("limit"))
-                JSONObject().put("events", JSONArray().also { rows -> page.events.forEach { rows.put(eventJson(it)) } }).put("truncated", page.truncated)
+                Performed(JSONObject().put("events", JSONArray().also { rows -> page.events.forEach { rows.put(eventJson(it)) } }).put("truncated", page.truncated))
             }
             "phone_contacts_search" -> {
-                val found = contacts.search(a.getString("query"), a.getInt("limit"))
-                JSONObject().put("contacts", JSONArray().also { rows ->
-                    found.forEach { c ->
-                        rows.put(JSONObject().put("id", c.id).put("name", c.name.take(100)).put("phones", JSONArray().also { phones ->
-                            c.phones.take(PhoneLimits.PHONES_PER_CONTACT).forEach { phones.put(JSONObject().put("label", it.label.take(30)).put("number", it.number.take(40))) }
-                        }))
-                    }
-                })
+                if (usePicker) {
+                    // Row 259: Contacts is off, so the owner picks one contact in the system picker; exactly its name and number come back.
+                    val picked = picker!!.pick() ?: throw PhoneFailure("off", "Contacts is turned off in Phone access.")
+                    Performed(JSONObject().put("name", picked.name.take(100)).put("number", picked.number.take(40)))
+                } else {
+                    val found = contacts.search(a.getString("query"), a.getInt("limit"))
+                    Performed(JSONObject().put("contacts", JSONArray().also { rows ->
+                        found.forEach { c ->
+                            rows.put(JSONObject().put("id", c.id).put("name", c.name.take(100)).put("phones", JSONArray().also { phones ->
+                                c.phones.take(PhoneLimits.PHONES_PER_CONTACT).forEach { phones.put(JSONObject().put("label", it.label.take(30)).put("number", it.number.take(40))) }
+                            }))
+                        }
+                    }))
+                }
             }
             "phone_calendar_create", "phone_reminder_create" -> {
                 val calendarId = a.optString("calendar_id").toLongOrNull() ?: writableCalendar(null, true)!!.id
@@ -553,7 +564,8 @@ internal class PhoneEngine(
                 val alerts = a.optJSONArray("alert_minutes")?.let { rows -> (0 until rows.length()).map { rows.getInt(it) } }.orEmpty()
                 val id = calendar.insert(NewEvent(calendarId, a.getString("title"), span.startMillis, span.endMillis, span.allDay, if (span.allDay) "UTC" else zone().id,
                     a.optString("location").takeIf { it.isNotBlank() }, a.optString("notes").takeIf { it.isNotBlank() }, alerts))
-                JSONObject().put("id", id.toString())
+                Performed(JSONObject().put("id", id.toString()),
+                    target = PhoneActivityTarget(PhoneTargetKind.CalendarEvent, id.toString()), undo = PhoneUndo(PhoneUndoKind.CalendarCreate, eventId = id))
             }
             "phone_calendar_update" -> {
                 val id = a.getString("id").toLong()
@@ -569,31 +581,37 @@ internal class PhoneEngine(
                     notes = a.optString("notes").takeIf { a.has("notes") },
                     alertMinutes = a.optJSONArray("alert_minutes")?.let { rows -> (0 until rows.length()).map { rows.getInt(it) } },
                 ))
-                JSONObject().put("id", id.toString())
+                Performed(JSONObject().put("id", id.toString()),
+                    target = PhoneActivityTarget(PhoneTargetKind.CalendarEvent, id.toString()), undo = PhoneUndo(PhoneUndoKind.CalendarUpdate, eventId = id, event = old))
             }
             "phone_calendar_delete" -> {
-                if (!calendar.delete(a.getString("id").toLong())) throw PhoneFailure("not_found", "That event isn't on this phone.")
-                JSONObject().put("deleted", true)
+                val id = a.getString("id").toLong()
+                val old = calendar.event(id) ?: throw PhoneFailure("not_found", "That event isn't on this phone.")
+                if (!calendar.delete(id)) throw PhoneFailure("not_found", "That event isn't on this phone.")
+                Performed(JSONObject().put("deleted", true), target = PhoneActivityTarget(PhoneTargetKind.CalendarEvent, id.toString()),
+                    // Every repeat of a repeating event went at once; a single re-inserted event would not put the series back, so no undo is offered.
+                    undo = if (old.repeating) null else PhoneUndo(PhoneUndoKind.CalendarDelete, eventId = id, event = old))
             }
             "phone_alarm_set" -> {
                 val days = a.optJSONArray("days")?.let { rows -> (0 until rows.length()).map { rows.getString(it) } }.orEmpty()
                 if (!actions.setAlarm(a.getInt("hour"), a.getInt("minute"), a.optString("label").takeIf { it.isNotBlank() }, days)) throw noApp()
-                JSONObject().put("set", true)
+                Performed(JSONObject().put("set", true))
             }
             "phone_timer_set" -> {
                 if (!actions.setTimer(a.getInt("seconds"), a.optString("label").takeIf { it.isNotBlank() })) throw noApp()
-                JSONObject().put("set", true)
+                Performed(JSONObject().put("set", true))
             }
             "phone_call" -> {
                 val number = a.getString("number")
                 val dialer = PhoneNumbers.needsDialer(number, emergency(number))
                 if (!actions.dial(number, direct = !dialer)) throw noApp()
-                if (dialer) JSONObject().put("placed", false).put("opened_dialer", true).put("message", "Opened the dialer; the owner presses call.")
+                val value = if (dialer) JSONObject().put("placed", false).put("opened_dialer", true).put("message", "Opened the dialer; the owner presses call.")
                 else JSONObject().put("placed", true)
+                Performed(value, target = PhoneActivityTarget(PhoneTargetKind.Call, number))
             }
             else -> {
                 if (!actions.draftMessage(a.getString("to"), a.getString("body"))) throw noApp()
-                JSONObject().put("opened", true)
+                Performed(JSONObject().put("opened", true), target = PhoneActivityTarget(PhoneTargetKind.Message, a.getString("to")))
             }
         }
     }
@@ -608,20 +626,13 @@ internal class PhoneEngine(
             .put("start", start).put("end", end).put("all_day", e.allDay).put("location", e.location.take(PhoneLimits.LOCATION))
             .put("notes", e.notes.take(PhoneLimits.NOTES)).put("alert_minutes", JSONArray(e.alertMinutes.take(PhoneLimits.ALERTS)))
     }
+}
 
-    /** A result that fits [PhoneLimits.RESULT_CHARS]; a long list loses its last rows and says so. */
-    private fun bounded(result: JSONObject): JSONObject {
-        for (key in listOf("events", "contacts")) {
-            val rows = result.optJSONArray(key) ?: continue
-            var kept = rows.length()
-            while (kept > 0 && result.toString().length > PhoneLimits.RESULT_CHARS) {
-                kept--
-                val trimmed = JSONArray()
-                for (i in 0 until kept) trimmed.put(rows.get(i))
-                result.put(key, trimmed)
-                result.put("truncated", true)
-            }
-        }
-        return result
-    }
+/** [result] within [limit], as [size] counts it: a long list loses its last rows and says so. Null when not even one row fits. */
+internal fun bounded(result: JSONObject, limit: Int, size: (String) -> Int = String::length): JSONObject? {
+    if (size(result.toString()) <= limit) return result
+    val rows = result.optJSONArray("events") ?: result.optJSONArray("contacts") ?: return null
+    var over = size(result.put("truncated", true).toString()) - limit
+    while (over > 0 && rows.length() > 1) over -= size(rows.remove(rows.length() - 1).toString()) + 1
+    return result.takeIf { over <= 0 }
 }

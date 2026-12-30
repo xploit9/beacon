@@ -110,9 +110,8 @@ import dev.hermes.android.voice.CallToolApproval
 import dev.hermes.android.voice.CallToolReceipt
 import dev.hermes.android.voice.CallTranscript
 import dev.hermes.android.voice.PhoneApprovalText
-import dev.hermes.android.voice.activitySubject
+import dev.hermes.android.ui.uiTextLookup
 import dev.hermes.android.voice.statusLabel
-import dev.hermes.android.voice.statusTemplate
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.runBlocking
@@ -175,7 +174,7 @@ class ComponentsTourDeviceTest {
         val app = compose.activity.application as BeaconApplication
         dir = File(compose.activity.filesDir, "components-tour/${args.getString("tourCase", "default")}").apply { deleteRecursively(); mkdirs() }
         // The first frame is already in the chosen language and nothing moves while the pictures are taken.
-        if (language != "en") app.readTranslations()
+        if (language != "en") app.readTranslations(language)
         compose.runOnUiThread {
             compose.activity.enableEdgeToEdge(
                 statusBarStyle = SystemBarStyle.auto(android.graphics.Color.TRANSPARENT, android.graphics.Color.TRANSPARENT) { dark },
@@ -312,11 +311,11 @@ class ComponentsTourDeviceTest {
         var draft by remember { mutableStateOf(TextFieldValue()) }
         val clock = remember { mutableFloatStateOf(0f) }
         val field = remember { FocusRequester() }
-        val tool = call.toolReceipts.lastOrNull { it.statusLabel() != null }
-        val activity = tool?.statusTemplate()?.let { uiText(it).replace("{0}", tool.activitySubject()) }
+        val tool = call.toolReceipts.lastOrNull { it.running }
+        val activity = tool?.statusLabel(uiTextLookup())
         val status = uiText(liveStatusLabel(call, locked))
         OverlayFrame {
-            LiveAbovePill(liveCaptions(call.transcripts, emptyList()), activity, approval, show, {}, now = { ASKED }, locked = { false }, phoneLocked = locked)
+            LiveAbovePill(liveCaptions(call.transcripts), activity, approval, show, {}, now = { ASKED }, locked = { false }, phoneLocked = locked)
             Pill(PillInput(
                 state = AssistOverlayState(surface = OverlaySurface.Live, phase = OverlayPhase.Open),
                 draft = { draft }, onDraft = { draft = it }, screen = false, screenAttached = false, onAttach = {}, heardLevel = { 0f },
@@ -380,7 +379,6 @@ class ComponentsTourDeviceTest {
             CallTranscript("tour-busy:assistant:1", "assistant", "Yes. Two messages need a reply and the three o'clock can move to the afternoon. I will check the calendar first, then tell you what I found in each place."),
         ),
         transcriptStatus = "unavailable",
-        contextNotice = "Earlier parts of this conversation were shortened to keep the call going.",
     )
 
     private fun quietCall() = CallState(active = true, state = "listening", callId = "tour-quiet", startedAt = System.currentTimeMillis() - 84_000)

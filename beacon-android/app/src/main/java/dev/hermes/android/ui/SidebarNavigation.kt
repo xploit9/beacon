@@ -8,7 +8,6 @@ import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.selection.selectable
-import androidx.compose.foundation.selection.toggleable
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
@@ -31,73 +30,57 @@ import androidx.compose.ui.semantics.role
 import androidx.compose.ui.semantics.selected
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.semantics.stateDescription
+import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.intl.LocaleList
+import androidx.compose.ui.text.rememberTextMeasurer
+import androidx.compose.ui.text.style.Hyphens
+import androidx.compose.ui.text.style.LineBreak
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import dev.hermes.android.BeaconViewModel
+import dev.hermes.android.restoringHome
 import dev.hermes.android.core.*
+import dev.hermes.android.data.KANBAN_BOARDS_KEY
+import dev.hermes.android.data.nativeBoardChoices
 import dev.hermes.android.updates.AppUpdateUi
 import dev.hermes.android.updates.PluginStatus
 import dev.hermes.android.updates.UpdatePhase
+import kotlinx.coroutines.launch
 import org.json.JSONObject
 
-internal data class NavigationRoute(val tab: String, val page: String = "")
-internal val navigationTiles = listOf("Skills", "Vault", "Cron", "Files", "Projects", "Bots", "Kanban", "Settings")
+internal data class NavigationRoute(val tab: String, val page: String = "", val tasksTab: String = "")
+internal val navigationTiles = listOf("Vault", "Schedules", "Bots", "Kanban", "Settings")
 internal fun navigationRoute(destination: String): NavigationRoute = when (destination) {
     "Skills", "Memory", "Vault", "Bots" -> NavigationRoute("More", destination)
-    "Cron" -> NavigationRoute("Tasks")
+    "Cron", "Schedules", "Tasks" -> NavigationRoute("Tasks", tasksTab = "Schedules")
+    "Kanban" -> NavigationRoute("Tasks", tasksTab = "Board")
     "Files" -> NavigationRoute("Spaces")
-    "Projects", "Kanban" -> NavigationRoute(destination)
+    "Projects" -> NavigationRoute("Projects")
     "Settings" -> NavigationRoute("More")
     "Beacon" -> NavigationRoute("Beacon")
     "Chat" -> NavigationRoute("Chat")
     else -> error("Unknown navigation destination: $destination")
 }
-
-/** Above this font scale the drawer keeps four tiles and puts the rest behind More. */
-internal const val NavigationLargeTextScale = 1.1f
-/** The four tiles used most, kept in view at a large font; the others open from More. */
-internal val navigationMainTiles = listOf("Cron", "Files", "Projects", "Settings")
-internal fun navigationCompact(fontScale: Float): Boolean = fontScale > NavigationLargeTextScale
-internal fun navigationColumns(width: Float, fontScale: Float): Int = if (width >= 240 && !navigationCompact(fontScale)) 4 else 2
-/**
- * Bot Mode keeps the eight slots, their order and their size. Where Beacon's Bot Mode has a tile that serves the bots better, it takes the
- * slot: Projects (which groups normal chats) shows Memory, the bot's own notes. Every other slot keeps its tile.
- */
-internal fun navigationBotTile(name: String): String = if (name == "Projects") "Memory" else name
-/** The eight tiles, slot by slot, in normal chats or in Bot Mode. */
+/** Bot Mode gives Kanban's slot to the bot's own Memory; Kanban stays in the Tasks Board tab. */
+internal fun navigationBotTile(name: String): String = if (name == "Kanban") "Memory" else name
+/** The five tiles, slot by slot, in normal chats or in Bot Mode. */
 internal fun navigationTilesFor(botMode: Boolean): List<String> = if (botMode) navigationTiles.map(::navigationBotTile) else navigationTiles
-/** The tiles in the grid at [fontScale]: all eight, or the four main ones at a large font. */
-internal fun navigationShown(fontScale: Float, botMode: Boolean = false): List<String> =
-    (if (navigationCompact(fontScale)) navigationMainTiles else navigationTiles).let { if (botMode) it.map(::navigationBotTile) else it }
-/** The tiles the More sheet lists at [fontScale]; none while the grid shows them all. */
-internal fun navigationMore(fontScale: Float, botMode: Boolean = false): List<String> = navigationTilesFor(botMode) - navigationShown(fontScale, botMode).toSet()
-// The tiles are in pairs, so two columns give full rows and no tile stretches alone.
-internal fun navigationRows(columns: Int, fontScale: Float = 1f, botMode: Boolean = false): List<List<String>> = navigationShown(fontScale, botMode).chunked(columns)
-/** What a tile says; its name and test tag stay "Cron". */
-internal fun navigationLabel(name: String): String = if (name == "Cron") "Schedules" else name
-/** What a tile says in Bot Mode, where the schedules are the bots' routines. */
-internal fun navigationBotLabel(name: String): String = if (name == "Cron") "Schedules" else navigationLabel(name)
-/** Every word the Bot Mode tiles say, for the translation check. */
-internal val BotModeNavigationStrings = navigationTilesFor(true).map(::navigationBotLabel)
+/** Whether a tile names the page and Tasks tab that are showing. */
+internal fun navigationSelected(tab: String, morePage: String, tasksTab: String, destination: String): Boolean {
+    val route = navigationRoute(destination)
+    return tab == route.tab && if (route.tab == "Tasks") tasksTab == route.tasksTab else morePage == route.page
+}
 /** The bot the drawer is on in Bot Mode: the bot whose chat is open, else the bot Bot Mode runs as (the profile it was opened with). */
 internal fun botModeCurrentBot(openBot: String?, using: String): String = openBot?.takeIf { it.isNotBlank() } ?: using
-private fun navigationIcon(name: String): ImageVector = when (name) {
-    "Skills" -> Icons.Rounded.AutoAwesome
-    "Memory" -> Icons.Rounded.Psychology
-    "Vault" -> Icons.Rounded.Lock
-    "Cron" -> Icons.Rounded.Schedule
-    "Files" -> Icons.Rounded.FolderOpen
-    "Projects" -> Icons.Rounded.Workspaces
-    "Bots" -> Icons.Rounded.SmartToy
-    "Kanban" -> Icons.Rounded.ViewKanban
-    else -> Icons.Rounded.Tune
-}
 
-/** The tile names the drawer shows through uiText ("Cron" reads Schedules). */
-internal val NavigationStrings = navigationTiles.map { navigationLabel(it) }
+/** Every word the drawer's tiles say, for the translation check. */
+internal val NavigationStrings = navigationTiles
+internal val BotModeNavigationStrings = navigationTilesFor(true)
 
 /**
  * Bot Mode's Memory tile: the notes of the bot the drawer is on ([profile]), whatever page or earlier choice the app was on. The page names
@@ -122,17 +105,32 @@ internal fun drawerUpdateReady(state: AppUpdateUi): Boolean = state.supported &&
     val update by vm.app.updates.state.collectAsStateWithLifecycle()
     val updateReady = drawerUpdateReady(update)
     val profileCatalog = data["navigation-profiles"]
-    val profileRows = profileCatalog?.rows("profiles").orEmpty()
+    val profileRows = remember(profileCatalog) { profileCatalog?.rows("profiles").orEmpty() }
     val currentProfile = ui.chatProfile.ifBlank { ui.profile }
-    val currentProfileLabel = profileDisplayLabel(currentProfile, profileRows, ui.connected && (profileCatalog == null || profileCatalog.optBoolean("_loading")))
-    LaunchedEffect(ui.origin, ui.owner, ui.connected) { if (ui.connected) vm.ensureLoaded("navigation-profiles", "/api/profiles") }
+    val profileName = profileNamer(vm, profileRows)
+    val profilesLoading = ui.connected && (profileCatalog == null || profileCatalog.optBoolean("_loading"))
+    val currentProfileLabel = if (profilesLoading) uiText("Loading…") else profileName(currentProfile)
+    // The two live marks (round 3, row 359): the drain toward the soonest schedule and the count of unfinished board work. Both
+    // read the cached lists the screens already load; the ring steps a minute at a time while the drawer is open, so it drains.
+    val crons = data["crons"]
+    val scheduleJobs = remember(crons) { crons?.rows("jobs").orEmpty() }
+    val now = rememberNowEvery()
+    val scheduleMark = remember(scheduleJobs, now) { drawerScheduleMark(scheduleJobs, now) }
+    val boards = data[KANBAN_BOARDS_KEY]
+    val kanbanCount = remember(boards) {
+        boards?.let { runCatching { nativeBoardChoices(it).first }.getOrNull() }?.let(::kanbanDrawerCount) ?: 0
+    }
+    val inboxCount = inboxUnreadCount(data[INBOX_DATA_KEY])
+    val live = ui.connected && !ui.restoringHome
+    LaunchedEffect(ui.origin, ui.owner, live) { if (live) vm.ensureLoaded("navigation-profiles", "/api/profiles") }
+    // One shared inbox page feeds both the badge and Schedules; the drawer asks for it when nothing is stored and when a schedule filed a result since.
+    val inboxRuns = remember(crons) { inboxRuns(crons) }
+    LaunchedEffect(ui.origin, ui.owner, ui.profile, live, inboxRuns) { if (live) vm.viewModelScope.launch { refreshInbox(vm, force = false) } }
     var profilesOpen by remember(ui.origin, ui.owner, ui.profile) { mutableStateOf(false) }
-    var moreOpen by rememberSaveable { mutableStateOf(false) }
     if (NewThreadDraft.from == "sidebar") NewThreadDialog(vm, onDismiss = NewThreadDraft::close)
-    // Bots is the one switch for Bot Mode: a tap turns it on, and off again (navigate("Bots") toggles).
     val openTile: (String) -> Unit = { name ->
         val bot = if (ui.botModeEnabled && name == "Memory") botModeCurrentBot(vm.botMode.state.value.activeBot?.profile, vm.botMode.usingBot()) else ""
-        if (bot.isNotBlank()) openBotMemory(vm, bot) else vm.navigate(name)
+        if (bot.isNotBlank()) openBotMemory(vm, bot) else vm.afterHomeRestore { vm.navigate(name) }
     }
     val botMode = ui.botModeEnabled
     // The pill is not shown in Bot Mode: an open profile list must not come back when the mode switches off again.
@@ -143,91 +141,130 @@ internal fun drawerUpdateReady(state: AppUpdateUi): Boolean = state.supported &&
     val botDialog = hostedDialog ?: ownDialog
     if (botMode && hostedDialog == null) BotModeDialogs(vm, ownDialog)
     Column(Modifier.fillMaxWidth().padding(12.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
-        // The drawer keeps one layout in both modes, so switching Bot Mode never moves the tiles: the Bot Mode header takes the pill's
-        // place at exactly its height (a profile does not switch on this page; the roster below is the way between bots).
-        if (botMode) BotModeHeader()
-        else {
-            Box(Modifier.fillMaxWidth()) {
-                var pillWidth by remember { mutableStateOf(0.dp) }
-                val density = LocalDensity.current
-                OutlinedButton(onClick = { profilesOpen = true; vm.load("navigation-profiles", "/api/profiles", force = false) }, modifier = Modifier.fillMaxWidth().height(drawerHeaderHeight()).onSizeChanged { pillWidth = with(density) { it.width.toDp() } }.testTag("navigation-profile")) {
-                    // The chats' profile, even while the assistant tab uses its own; the avatar is the one Bot Mode shows for it.
-                    ChatAvatar(profileDisplayName(currentProfile, profileRows), currentProfile, size = 32.dp)
-                    Spacer(Modifier.width(10.dp))
-                    Column(Modifier.weight(1f), horizontalAlignment = Alignment.Start) {
-                        Text(currentProfileLabel, style = MaterialTheme.typography.titleMedium.contentDirection(), maxLines = 1, overflow = TextOverflow.Ellipsis)
-                        Text(uiText("Switch profile"), style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant, maxLines = 1, overflow = TextOverflow.Ellipsis)
+        // The drawer keeps the same header slot, buttons and tile row in both modes.
+        Box(Modifier.fillMaxWidth().height(drawerHeaderHeight()).testTag("drawer-header-slot")) {
+            Box(Modifier.fillMaxSize().testTag("drawer-mode-header")) {
+                if (botMode) {
+                    val botState by vm.botMode.state.collectAsStateWithLifecycle()
+                    val openSession by vm.openSessionId.collectAsStateWithLifecycle()
+                    val chatReplying by vm.openChatStreaming.collectAsStateWithLifecycle()
+                    BotModeHeader(working = botModeReplying(botState, openSession, chatReplying))
+                } else {
+                    var pillWidth by remember { mutableStateOf(0.dp) }
+                    val density = LocalDensity.current
+                    OutlinedButton(onClick = { profilesOpen = true; vm.load("navigation-profiles", "/api/profiles", force = false) }, modifier = Modifier.fillMaxWidth().height(drawerHeaderHeight()).onSizeChanged { pillWidth = with(density) { it.width.toDp() } }.testTag("navigation-profile")) {
+                        // The chats' profile, even while the assistant tab uses its own; the avatar is the one Bot Mode shows for it.
+                        ChatAvatar(profileName(currentProfile), currentProfile, size = 32.dp)
+                        Spacer(Modifier.width(10.dp))
+                        Column(Modifier.weight(1f), horizontalAlignment = Alignment.Start) {
+                            Text(currentProfileLabel, style = MaterialTheme.typography.titleMedium.contentDirection(), maxLines = 1, overflow = TextOverflow.Ellipsis)
+                            Text(uiText("Switch profile"), style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                        }
+                        Icon(Icons.Rounded.ExpandMore, null)
                     }
-                    Icon(Icons.Rounded.ExpandMore, null)
+                    ProfileSwitcherMenu(
+                        expanded = profilesOpen, width = pillWidth, catalog = profileCatalog, profileRows = profileRows, currentProfile = currentProfile,
+                        onDismiss = { profilesOpen = false },
+                        onChoose = { id -> profilesOpen = false; if (id != currentProfile) vm.afterHomeRestore { vm.chooseProfile(id) } },
+                        onRetry = { vm.load("navigation-profiles", "/api/profiles") },
+                        onManage = { profilesOpen = false; vm.afterHomeRestore { vm.more("Profiles") } },
+                        title = profileName,
+                    )
                 }
-                ProfileSwitcherMenu(
-                    expanded = profilesOpen, width = pillWidth, catalog = profileCatalog, profileRows = profileRows, currentProfile = currentProfile,
-                    onDismiss = { profilesOpen = false },
-                    onChoose = { id -> profilesOpen = false; if (id != currentProfile) vm.chooseProfile(id) },
-                    onRetry = { vm.load("navigation-profiles", "/api/profiles") },
-                    onManage = { profilesOpen = false; vm.more("Profiles") },
-                )
             }
         }
-        // The two buttons at the top: New chat and New thread, or New bot and New space in Bot Mode. At large text they stack
-        // full width, so the second never wraps beside the first.
-        val stacked = isLargeText(LocalDensity.current.fontScale)
         val primary: @Composable (Modifier) -> Unit = { modifier ->
             if (botMode) DrawerAction(uiText("New bot"), Icons.Rounded.Add, "bot-mode-sidebar-new-bot", modifier, primary = true, enabled = !ui.botModeSwitching) { botDialog.value = "newBot:" }
-            else DrawerAction(uiText(if (ui.newChatOpening) "Opening chat…" else "New chat"), Icons.Rounded.Add, "navigation-new-chat", modifier, primary = true, enabled = !ui.newChatOpening) { vm.tab("Chat"); vm.newChat() }
+            else DrawerAction(uiText("New chat"), Icons.Rounded.Add, "navigation-new-chat", modifier, primary = true) { vm.afterHomeRestore { vm.openNewChat() } }
         }
         val secondary: @Composable (Modifier) -> Unit = { modifier ->
             if (botMode) DrawerAction(uiText("New space"), Icons.Rounded.Groups, "bot-mode-sidebar-new-chat", modifier, primary = false, enabled = !ui.botModeSwitching) { vm.botMode.startNewChat(); botDialog.value = "newChat:" }
-            else DrawerAction(uiText("New thread"), Icons.Rounded.Forum, "navigation-new-thread", modifier, primary = false, enabled = !ui.newChatOpening) { NewThreadDraft.from = "sidebar" }
+            else DrawerAction(uiText("New thread"), Icons.Rounded.Forum, "navigation-new-thread", modifier, primary = false) { vm.afterHomeRestore { NewThreadDraft.from = "sidebar" } }
         }
-        if (stacked) Column(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(8.dp)) { primary(Modifier.fillMaxWidth()); secondary(Modifier.fillMaxWidth()) }
-        else Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) { primary(Modifier.weight(1f)); secondary(Modifier.weight(1f)) }
-        if (updateReady) UpdateReadyChip(onClick = vm::openAppUpdates)
-        // The same eight slots in both modes, so nothing moves; in Bot Mode the Bots tile shows on (a tap on it leaves Bot Mode), and Routines and Memory take the Schedules and Projects slots.
+        // Side by side only where every word either button can show stands whole, in both modes, so nothing below them moves.
         BoxWithConstraints(Modifier.fillMaxWidth()) {
-            val fontScale = LocalDensity.current.fontScale
-            val columns = navigationColumns(maxWidth.value, fontScale)
-            val overflow = navigationMore(fontScale, botMode)
-            Column(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                navigationRows(columns, fontScale, botMode).forEach { row ->
-                    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                        row.forEach { name ->
-                            val route = navigationRoute(name)
-                            NavigationTile(name, botMode, active = if (name == "Bots") ui.botModeEnabled else ui.tab == route.tab && ui.morePage == route.page, enabled = name != "Bots" || !ui.botModeSwitching,
-                                updateReady = name == "Settings" && updateReady, onClick = { openTile(name) }, modifier = Modifier.weight(1f))
-                        }
-                    }
-                }
-                if (overflow.isNotEmpty()) NavigationMoreTile(onClick = { moreOpen = true })
+            val words = listOf("New chat", "New thread", "New bot", "New space").map { uiText(it) }
+            val style = MaterialTheme.typography.labelLarge
+            val density = LocalDensity.current
+            val measurer = rememberTextMeasurer()
+            val room = with(density) { ((maxWidth - 8.dp) / 2 - DrawerActionPadding * 2 - 32.dp).toPx() }
+            val beside = remember(words, style, density, measurer, room) { words.all { measurer.measure(it, style, maxLines = 1, density = density).size.width <= room } }
+            if (beside) Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) { primary(Modifier.weight(1f)); secondary(Modifier.weight(1f)) }
+            else Column(verticalArrangement = Arrangement.spacedBy(8.dp)) { primary(Modifier.fillMaxWidth()); secondary(Modifier.fillMaxWidth()) }
+        }
+        if (updateReady) UpdateReadyChip(onClick = { vm.afterHomeRestore { vm.openAppUpdates() } })
+        // One row in both modes, so Memory takes Kanban's slot without moving it.
+        BoxWithConstraints(Modifier.fillMaxWidth()) {
+            val names = navigationTilesFor(botMode)
+            val labels = names.map { uiText(it) }
+            val base = MaterialTheme.typography.labelMedium
+            val density = LocalDensity.current
+            val measurer = rememberTextMeasurer()
+            val locale = LocaleList(uiLocale().toLanguageTag())
+            val tileGap = 4.dp
+            val tilePadding = 4.dp
+            val slotWidth = (maxWidth - tileGap * 4f) / 5
+            val labelWidth = with(density) { (slotWidth - tilePadding * 2f).toPx() }.coerceAtLeast(1f)
+            val preferred = base.fontSize.value.takeIf(Float::isFinite) ?: 12f
+            val floor = with(density) { 10.dp.toSp().value }.coerceAtMost(preferred)
+            val oneLine = base.copy(lineBreak = LineBreak.Heading, hyphens = Hyphens.Auto, localeList = locale)
+            val labelSp = remember(labels, base, density, measurer, labelWidth, floor, locale) {
+                var size = preferred
+                while (size > floor && labels.any {
+                    measurer.measure(it, oneLine.copy(fontSize = size.sp), maxLines = 1, density = density).size.width > labelWidth
+                }) size = (size - 0.5f).coerceAtLeast(floor)
+                size
             }
-            if (moreOpen && overflow.isNotEmpty()) NavigationMoreSheet(
-                names = overflow, botMode = botMode, isActive = { name -> if (name == "Bots") ui.botModeEnabled else navigationRoute(name).let { ui.tab == it.tab && ui.morePage == it.page } }, updateReady = updateReady,
-                onPick = { name -> moreOpen = false; openTile(name) }, onDismiss = { moreOpen = false },
-            )
+            val labelStyle = remember(base, labelSp, locale) {
+                val ratio = labelSp / preferred
+                base.copy(fontSize = labelSp.sp,
+                    lineHeight = if (base.lineHeight.value.isFinite()) (base.lineHeight.value * ratio).sp else base.lineHeight,
+                    letterSpacing = if (base.letterSpacing.value.isFinite()) (base.letterSpacing.value * ratio).sp else base.letterSpacing,
+                    textAlign = TextAlign.Center, lineBreak = LineBreak.Heading, hyphens = Hyphens.Auto, localeList = locale)
+            }
+            val iconSize = minOf(28.dp, 20.dp * density.fontScale)
+            Row(Modifier.fillMaxWidth().height(IntrinsicSize.Min).testTag("navigation-tiles"), horizontalArrangement = Arrangement.spacedBy(tileGap)) {
+                // The drawer stays composed while it is shut: behind it the running mark would draw a frame for ever.
+                val drawn = ui.showSessions || LocalPersistentNavigation.current
+                names.forEachIndexed { index, name ->
+                    NavigationTile(name, labels[index], labelStyle, iconSize,
+                        active = navigationSelected(ui.tab, ui.morePage, ui.tasksTab, name),
+                        updateReady = name == "Settings" && updateReady, onClick = { openTile(name) },
+                        modifier = Modifier.weight(1f).fillMaxHeight(),
+                        scheduleMark = scheduleMark.takeIf { name == "Schedules" && !botMode }?.copy(running = scheduleMark.running && drawn),
+                        kanbanCount = kanbanCount.takeIf { name == if (botMode) "Schedules" else "Kanban" } ?: 0,
+                        inboxCount = inboxCount.takeIf { name == "Schedules" } ?: 0)
+                }
+            }
         }
     }
 }
 
+private val DrawerActionPadding = 12.dp
+
 /** One of the two buttons at the top of the drawer: the filled [primary] one, or the tonal one beside it. Both keep one size and shape in every mode. */
-@Composable private fun DrawerAction(label: String, icon: ImageVector, tag: String, modifier: Modifier, primary: Boolean, enabled: Boolean, onClick: () -> Unit) {
+@Composable private fun DrawerAction(label: String, icon: ImageVector, tag: String, modifier: Modifier, primary: Boolean, enabled: Boolean = true, onClick: () -> Unit) {
     val content: @Composable RowScope.() -> Unit = {
         Icon(icon, null); Spacer(Modifier.width(8.dp)); Text(label, maxLines = 1, overflow = TextOverflow.Ellipsis)
     }
     val at = modifier.heightIn(min = 48.dp).testTag(tag)
-    if (primary) Button(onClick = onClick, modifier = at, shape = RoundedCornerShape(14.dp), enabled = enabled, content = content)
-    else FilledTonalButton(onClick = onClick, modifier = at, shape = RoundedCornerShape(14.dp), enabled = enabled, content = content)
+    val padding = PaddingValues(horizontal = DrawerActionPadding, vertical = 8.dp)
+    if (primary) Button(onClick = onClick, modifier = at, shape = RoundedCornerShape(BeaconCorners.Card), enabled = enabled, contentPadding = padding, content = content)
+    else FilledTonalButton(onClick = onClick, modifier = at, shape = RoundedCornerShape(BeaconCorners.Card), enabled = enabled, contentPadding = padding, content = content)
 }
 
 /** One line under the drawer's top controls: an update waits, and a tap opens App updates, where the install is one more tap. */
 @Composable internal fun UpdateReadyChip(onClick: () -> Unit, modifier: Modifier = Modifier) {
     val ink = rememberSettingsStatusPalette().ink(SettingsStatus.Attention)
+    // The glyph is a graphic (3:1); the chip's word is text, so it draws at 4.5:1.
+    val word = rememberSettingsStatusWords().word(SettingsStatus.Attention)
     Row(
-        modifier.fillMaxWidth().heightIn(min = 48.dp).clip(RoundedCornerShape(14.dp)).background(ink.copy(alpha = SettingsStatusTint))
+        modifier.fillMaxWidth().heightIn(min = 48.dp).clip(RoundedCornerShape(BeaconCorners.Card)).background(ink.copy(alpha = SettingsStatusTint))
             .clickable(role = Role.Button, onClick = onClick).padding(horizontal = 14.dp).testTag("navigation-update-ready"),
         verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp),
     ) {
         Icon(Icons.Rounded.SystemUpdateAlt, null, Modifier.size(20.dp), tint = ink)
-        Text(uiText("Update ready"), Modifier.weight(1f), style = MaterialTheme.typography.labelLarge.copy(fontWeight = FontWeight.Medium), color = ink, maxLines = 1, overflow = TextOverflow.Ellipsis)
+        Text(uiText("Update ready"), Modifier.weight(1f), style = MaterialTheme.typography.labelLarge.copy(fontWeight = FontWeight.Medium), color = word, maxLines = 1, overflow = TextOverflow.Ellipsis)
         Icon(Icons.AutoMirrored.Rounded.KeyboardArrowRight, null, Modifier.size(20.dp), tint = ink)
     }
 }
@@ -238,57 +275,49 @@ internal fun drawerUpdateReady(state: AppUpdateUi): Boolean = state.supported &&
     Box(modifier.size(11.dp).clip(CircleShape).background(ink).border(2.dp, ring, CircleShape).testTag("navigation-settings-update-dot"))
 }
 
-@Composable private fun NavigationTile(name: String, botMode: Boolean, active: Boolean, enabled: Boolean, updateReady: Boolean, onClick: () -> Unit, modifier: Modifier = Modifier) {
+@Composable private fun NavigationTile(name: String, labelText: String, labelStyle: TextStyle, iconSize: Dp, active: Boolean, updateReady: Boolean, onClick: () -> Unit, modifier: Modifier = Modifier, scheduleMark: DrawerScheduleMark? = null, kanbanCount: Int = 0, inboxCount: Int = 0) {
     val fill = if (active) MaterialTheme.colorScheme.secondaryContainer else MaterialTheme.colorScheme.surfaceContainerHigh
-    val waiting = if (updateReady) uiText("Update ready") else ""
+    val waiting = uiText("Update ready")
+    val running = uiText("Running")
+    val failed = uiText("Failed")
+    // TalkBack hears what the tile's marks show: the update, a live or failed run, the count (row 359).
+    val said = listOfNotNull(waiting.takeIf { updateReady }, running.takeIf { scheduleMark?.running == true },
+        failed.takeIf { scheduleMark?.failed == true }, "$kanbanCount".takeIf { kanbanCount > 0 }).joinToString(", ")
     Surface(
-        onClick = onClick, enabled = enabled,
-        modifier = modifier.semantics { role = Role.Button; selected = active; if (updateReady) stateDescription = waiting }.testTag("navigation-${name.lowercase()}"),
-        shape = RoundedCornerShape(12.dp), color = fill, border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
+        onClick = onClick,
+        modifier = modifier.semantics { role = Role.Button; if (active) selected = true; if (said.isNotEmpty()) stateDescription = said }.testTag("navigation-${name.lowercase()}"),
+        shape = RoundedCornerShape(BeaconCorners.Field), color = fill, border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
     ) {
-        Column(Modifier.fillMaxWidth().heightIn(min = 64.dp).padding(horizontal = 4.dp, vertical = 10.dp), horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.spacedBy(5.dp)) {
-            Box {
-                Icon(navigationIcon(name), null, Modifier.size(20.dp), tint = if (LocalGlassEnabled.current) MaterialTheme.colorScheme.primary else LocalContentColor.current)
+        Column(Modifier.fillMaxWidth().heightIn(min = 64.dp).fillMaxHeight().padding(horizontal = 4.dp, vertical = 10.dp),
+            horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.spacedBy(5.dp, Alignment.CenterVertically)) {
+            Box(Modifier.size(iconSize).testTag("navigation-icon-${name.lowercase()}"), contentAlignment = Alignment.Center) {
+                val tint = if (LocalGlassEnabled.current) MaterialTheme.colorScheme.primary else LocalContentColor.current
+                val glyphModifier = Modifier.size(iconSize).sharedGlyph(name, SharedGlyphEnd.Tile)
+                Spacer(Modifier.sharedGlyphPlace(name))
+                if (scheduleMark != null) Box(glyphModifier, contentAlignment = Alignment.Center) {
+                    NavigationScheduleMark(scheduleMark, sharedGlyphIcon(name), tint, iconSize = iconSize)
+                } else Icon(sharedGlyphIcon(name), null, glyphModifier, tint = tint)
+                if (inboxCount > 0) Box(Modifier.align(Alignment.TopStart).offset(x = (-9).dp, y = (-6).dp)) { InboxCountMark(inboxCount, fill) }
+                if (kanbanCount > 0) Box(Modifier.align(Alignment.TopEnd).offset(x = 6.dp, y = (-6).dp)) { NavigationCountMark(kanbanCount) }
                 if (updateReady) UpdateDot(fill, Modifier.align(Alignment.TopEnd).offset(x = 5.dp, y = (-4).dp))
             }
-            Text(uiText(if (botMode) navigationBotLabel(name) else navigationLabel(name)), style = MaterialTheme.typography.labelMedium, maxLines = 1, overflow = TextOverflow.Ellipsis)
+            Text(text = labelText, Modifier.fillMaxWidth(), style = labelStyle, maxLines = 2, softWrap = true, overflow = TextOverflow.Clip)
         }
     }
 }
 
-/** At a large font the grid is four tiles; this full-width row opens the rest. */
-@Composable private fun NavigationMoreTile(onClick: () -> Unit, modifier: Modifier = Modifier) {
-    Surface(
-        onClick = onClick, modifier = modifier.fillMaxWidth().semantics { role = Role.Button }.testTag("navigation-more"),
-        shape = RoundedCornerShape(12.dp), color = MaterialTheme.colorScheme.surfaceContainerHigh, border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
-    ) {
-        Row(Modifier.fillMaxWidth().heightIn(min = 56.dp).padding(horizontal = 16.dp), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(12.dp)) {
-            Icon(Icons.Rounded.MoreHoriz, null, Modifier.size(20.dp), tint = if (LocalGlassEnabled.current) MaterialTheme.colorScheme.primary else LocalContentColor.current)
-            Text(uiText("More"), Modifier.weight(1f), style = MaterialTheme.typography.labelLarge)
-            Icon(Icons.AutoMirrored.Rounded.KeyboardArrowRight, null, Modifier.size(20.dp))
-        }
-    }
+/** The name every screen gives a profile (row 108): the History chips' own, told apart when two would read the same. */
+@Composable internal fun profileNamer(vm: BeaconViewModel, profiles: List<JSONObject>): (String) -> String {
+    val preferences by vm.preferences.collectAsStateWithLifecycle()
+    // Not LocalAssistantName: inside a chat that is the chat's own profile, and two profiles would read the same.
+    return { distinctProfileTitle(it, profiles, preferences.assistantName, preferences.assistantProfile) }
 }
 
-/** The tiles that do not fit the large-font grid, one row each; they keep their tags. */
-@Composable private fun NavigationMoreSheet(names: List<String>, botMode: Boolean, isActive: (String) -> Boolean, updateReady: Boolean, onPick: (String) -> Unit, onDismiss: () -> Unit) {
-    ModalBottomSheet(onDismissRequest = onDismiss, modifier = Modifier.testTag("navigation-more-sheet")) {
-        Column(Modifier.fillMaxWidth().padding(bottom = 24.dp)) {
-            names.forEach { name ->
-                val active = isActive(name)
-                Row(
-                    Modifier.fillMaxWidth().heightIn(min = 56.dp)
-                        .selectable(selected = active, role = Role.Button, onClick = { onPick(name) })
-                        .padding(horizontal = 24.dp).testTag("navigation-${name.lowercase()}"),
-                    verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(16.dp),
-                ) {
-                    Icon(navigationIcon(name), null, Modifier.size(24.dp), tint = if (active) MaterialTheme.colorScheme.primary else LocalContentColor.current)
-                    Text(uiText(if (botMode) navigationBotLabel(name) else navigationLabel(name)), Modifier.weight(1f), style = MaterialTheme.typography.bodyLarge)
-                    if (name == "Settings" && updateReady) UpdateDot(MaterialTheme.colorScheme.surfaceContainerLow)
-                }
-            }
-        }
-    }
+/** The profile rows carrying that one name as their display name, so whatever reads a row or [profileDisplayName] says it. */
+@Composable internal fun namedProfiles(vm: BeaconViewModel, profiles: List<JSONObject>): List<JSONObject> {
+    val name = profileNamer(vm, profiles)
+    val names = profiles.map { name(it.string("name")) }
+    return remember(profiles, names) { profiles.zip(names) { row, title -> row.shallowCopy().put("display_name", title) } }
 }
 
 /**
@@ -298,23 +327,28 @@ internal fun drawerUpdateReady(state: AppUpdateUi): Boolean = state.supported &&
 @Composable internal fun ProfileSwitcherMenu(
     expanded: Boolean, width: Dp, catalog: JSONObject?, profileRows: List<JSONObject>, currentProfile: String,
     onDismiss: () -> Unit, onChoose: (String) -> Unit, onRetry: () -> Unit, onManage: () -> Unit,
+    title: (String) -> String,
 ) {
+    val loading = catalog == null || catalog.optBoolean("_loading")
     GlassDropdownMenu(expanded = expanded, onDismissRequest = onDismiss, modifier = (if (width > 0.dp) Modifier.width(width) else Modifier).testTag("navigation-profile-menu")) {
+        // Opened before the phone knows any profile: Manage profiles stands first until the menu is gone, so the list cannot move it.
+        val manageFirst = remember { loading }
+        if (manageFirst) { ManageProfilesRow(onManage); MenuDivider() }
         when {
-            catalog == null || catalog.optBoolean("_loading") -> {
-                val loading = uiText("Loading profiles…")
+            loading -> {
+                val label = uiText("Loading profiles…")
                 // Skeleton rows the shape of the profile rows, so the menu does not resize when the list arrives.
-                Box(Modifier.fillMaxWidth().widthIn(min = 200.dp).testTag("navigation-profile-loading").semantics { contentDescription = loading }) { SettingsSkeletonRows(2) }
+                Box(Modifier.fillMaxWidth().widthIn(min = 200.dp).testTag("navigation-profile-loading").semantics { contentDescription = label }) { SettingsSkeletonRows(2) }
             }
-            catalog.string("_error").isNotBlank() -> MenuRow(Modifier.clickable(role = Role.Button, onClick = onRetry).testTag("navigation-profile-retry")) {
+            failedAndEmpty(catalog?.string("_error").orEmpty(), catalog?.rows("profiles").orEmpty()) -> MenuRow(Modifier.clickable(role = Role.Button, onClick = onRetry).testTag("navigation-profile-retry")) {
                 Icon(Icons.Rounded.Refresh, null, Modifier.size(24.dp))
                 Text(uiText("Retry profiles"), Modifier.weight(1f), style = MaterialTheme.typography.bodyLarge)
             }
-            else -> catalog.rows("profiles").forEach { profile ->
+            else -> catalog?.rows("profiles").orEmpty().forEach { profile ->
                 val id = profile.string("name")
                 if (id.isNotBlank()) {
                     val current = id == currentProfile
-                    val name = profileDisplayName(id, profileRows)
+                    val name = title(id)
                     MenuRow(Modifier.selectable(selected = current, role = Role.RadioButton, onClick = { onChoose(id) }).testTag("navigation-profile-option:$id")) {
                         ChatAvatar(name, id, size = 32.dp)
                         Text(name, Modifier.weight(1f), style = MaterialTheme.typography.bodyLarge.contentDirection(), fontWeight = if (current) FontWeight.SemiBold else FontWeight.Normal, maxLines = 1, overflow = TextOverflow.Ellipsis)
@@ -323,14 +357,17 @@ internal fun drawerUpdateReady(state: AppUpdateUi): Boolean = state.supported &&
                 }
             }
         }
-        HorizontalDivider(Modifier.padding(vertical = 4.dp), color = MaterialTheme.colorScheme.outlineVariant)
-        MenuRow(Modifier.clickable(role = Role.Button, onClick = onManage).testTag("navigation-profile-manage")) {
-            Box(Modifier.size(32.dp).clip(CircleShape).background(MaterialTheme.colorScheme.surfaceContainerHighest), contentAlignment = Alignment.Center) {
-                Icon(Icons.Rounded.Settings, null, Modifier.size(18.dp))
-            }
-            Text(uiText("Manage profiles"), Modifier.weight(1f), style = MaterialTheme.typography.bodyLarge)
-        }
+        if (!manageFirst) { MenuDivider(); ManageProfilesRow(onManage) }
     }
+}
+
+@Composable private fun MenuDivider() = HorizontalDivider(Modifier.padding(vertical = 4.dp), color = MaterialTheme.colorScheme.outlineVariant)
+
+@Composable private fun ManageProfilesRow(onManage: () -> Unit) = MenuRow(Modifier.clickable(role = Role.Button, onClick = onManage).testTag("navigation-profile-manage")) {
+    Box(Modifier.size(32.dp).clip(CircleShape).background(MaterialTheme.colorScheme.surfaceContainerHighest), contentAlignment = Alignment.Center) {
+        Icon(Icons.Rounded.Settings, null, Modifier.size(18.dp))
+    }
+    Text(uiText("Manage profiles"), Modifier.weight(1f), style = MaterialTheme.typography.bodyLarge)
 }
 
 @Composable private fun MenuRow(modifier: Modifier, content: @Composable RowScope.() -> Unit) {

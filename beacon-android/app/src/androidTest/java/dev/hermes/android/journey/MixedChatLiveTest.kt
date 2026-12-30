@@ -109,7 +109,7 @@ class MixedChatLiveTest {
                 evidence.put(key, value)
             }
             val voice = VoiceKeyStore(app)
-            val previousVoice = voice.settings()
+            val previousVoice = voice.settings(owner.profile)
             val keptOn = compose.activity.window.attributes.flags and WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON != 0
             val local = AtomicReference<QueuedMessage?>()
             val active = AtomicBoolean(false)
@@ -167,7 +167,7 @@ class MixedChatLiveTest {
                     val binding = read.nativeSession(session)
                     check(binding.scope == owner && binding.storedSessionId == session && binding.runtimeSessionId == session)
                     check(read.nativeTurnLease(session, session).authority)
-                    return read.nativeSessionSnapshot().also {
+                    return read.nativeSessionSnapshot().put("messages", read.get("/api/session", mapOf("session_id" to session)).getJSONArray("messages")).also {
                         val info = it.getJSONObject("info")
                         check(info.string("profile_name") == owner.profile && info.string("profile_id").isNotBlank())
                         check(info.string("model").substringAfterLast('/').substringBefore('[') == "gpt-6-luna")
@@ -225,8 +225,6 @@ class MixedChatLiveTest {
                     // Delivered copies retire by the chat's own receipt sweep; whatever is still shown is removed.
                     runCatching { await(45_000) { vm.chat.value.queued.isEmpty() } }
                     vm.chat.value.queued.map { it.id }.forEach { id ->
-                        withContext(Dispatchers.Main.immediate) { vm.removeUnresolvedLocalMessage(id) }.join()
-                        withContext(Dispatchers.Main.immediate) { vm.removeConfirmedLocalCopy(id) }.join()
                         withContext(Dispatchers.Main.immediate) { vm.removeQueued(id) }.join()
                     }
                 }
@@ -239,7 +237,7 @@ class MixedChatLiveTest {
             }
             try {
                 check(voice.hasKey("grok"))
-                voice.setSelection(voice.settings("grok"))
+                voice.setSelection(owner.profile, voice.settings(owner.profile, "grok"))
                 withContext(Dispatchers.Main.immediate) { compose.activity.window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON); vm.tab("Chat") }
                 val previousSession = vm.chat.value.sessionId
                 val body = liveTestChatBody(client, "Mixed chat live $runId")
@@ -443,15 +441,15 @@ class MixedChatLiveTest {
                 }
                 if (complete) check(evidence.opt("conversation_deleted") == true)
                 } finally {
-                    try { voice.setSelection(previousVoice); check(voice.settings() == previousVoice) }
+                    try { voice.setSelection(owner.profile, previousVoice); check(voice.settings(owner.profile) == previousVoice) }
                     finally {
                         withContext(Dispatchers.Main.immediate) {
                             if (keptOn) compose.activity.window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
                             else compose.activity.window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
                         }
-                        evidence.put("voice_restored", voice.settings() == previousVoice).put("screen_flag_restored", true)
+                        evidence.put("voice_restored", voice.settings(owner.profile) == previousVoice).put("screen_flag_restored", true)
                             .put("elapsed_ms", (System.nanoTime() - began) / 1_000_000)
-                            .put("passed", complete && evidence.opt("conversation_deleted") == true && voice.settings() == previousVoice)
+                            .put("passed", complete && evidence.opt("conversation_deleted") == true && voice.settings(owner.profile) == previousVoice)
                         save(if (evidence.optBoolean("passed")) "finished" else "failed_no_replay")
                     }
                 }

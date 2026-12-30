@@ -30,6 +30,13 @@ class ServerPagesGapsUiTest {
         NativeServerSettings(page(), state(), { calls.check++ }, { calls.apply++ }, { calls.files += it }, onSearch, { calls.review++ })
     }
 
+    @Test fun systemContainsHealthAndUpdateContentTogether() {
+        show({ "System" }, { NativeServerState(overall = "ok", version = "synthetic", update = json("current_version" to "synthetic", "update_available" to false)) }, Calls())
+        compose.onNodeWithTag("server-health-hero").assertExists()
+        compose.onNodeWithTag("server-settings").performScrollToNode(hasTestTag("server-update-hero"))
+        compose.onNodeWithTag("server-update-hero").assertIsDisplayed()
+    }
+
     @Test fun everyPageShowsAFailedReadWithRetryThatReadsAgain() {
         val calls = Calls()
         var page by mutableStateOf("Health")
@@ -38,6 +45,9 @@ class ServerPagesGapsUiTest {
             compose.runOnIdle { page = name }
             compose.onNodeWithTag("server-error").assertIsDisplayed()
             compose.onNodeWithText("Synthetic server failure").assertIsDisplayed()
+            // Row 295: the failure is said once, with one Retry, and an unread list is not called empty.
+            compose.onNodeWithTag("server-update-hero").assertDoesNotExist()
+            compose.onNodeWithText("Nothing saved").assertDoesNotExist()
             compose.onNodeWithTag("server-retry").assertIsDisplayed().performClick()
             compose.runOnIdle { assertEquals("Retry on $name asks the page to read again", index + 1, calls.check) }
         }
@@ -60,7 +70,7 @@ class ServerPagesGapsUiTest {
     @Test fun healthThatCouldNotBeReadSaysSoAndShowsNoMetrics() {
         show({ "Health" }, { NativeServerState(error = "Synthetic server failure") }, Calls())
         compose.onNodeWithTag("server-health-hero").assertIsDisplayed()
-        compose.onNodeWithText("Health isn't available right now.").assertIsDisplayed()
+        compose.onNodeWithText("Health unavailable").assertIsDisplayed()
         compose.onNodeWithTag("server-health-metrics").assertDoesNotExist()
         compose.onNodeWithTag("server-components").assertDoesNotExist()
     }
@@ -73,7 +83,9 @@ class ServerPagesGapsUiTest {
 
     @Test fun aHealthyHermesSaysItsGatewayOnceAndKeepsOnlyThePlatformsRow() {
         show({ "Health" }, { hermes.copy(components = parts(NativeComponent("gateway", "ok", "running"))) }, Calls())
-        compose.onAllNodesWithText("Running").assertCountEquals(1)
+        // 324: the running Gateway is a dot; TalkBack still hears the word.
+        compose.onAllNodesWithText("Running").assertCountEquals(0)
+        compose.onAllNodes(androidx.compose.ui.test.hasContentDescription("Running")).assertCountEquals(1)
         for (internal in listOf("gateway", "dashboard", "storage")) compose.onNodeWithTag("server-component-$internal").assertDoesNotExist()
         compose.onNodeWithTag("server-component-platforms").assertIsDisplayed()
     }
@@ -113,10 +125,11 @@ class ServerPagesGapsUiTest {
         // The caller keeps the typed term, as the app's own state does; a page that is told nothing shows the field empty again.
         show({ "Logs" }, { state }, calls) { term -> calls.searches += term; state = state.copy(logSearch = term) }
         compose.onNodeWithText("Errors").assertIsSelected()
+        compose.runOnIdle { assertEquals("Opening the page must not read the lines again", 0, calls.check) }
         compose.onNodeWithText("Gateway").assertIsNotSelected().performClick()
         compose.runOnIdle { assertEquals(listOf("gateway"), calls.files) }
         compose.onNode(hasSetTextAction() and hasTestTag("server-log-search")).performTextInput("timeout")
-        compose.runOnIdle { assertEquals("timeout", calls.searches.last()); assertEquals("Opening the page read the lines already", 0, calls.check) }
+        compose.runOnIdle { assertEquals("timeout", calls.searches.last()) }
         // Typing narrows the lines: once it pauses, the page asks to read them again, once.
         compose.waitUntil(5_000) { calls.check == 1 }
         compose.runOnIdle { state = state.copy(logFile = "gateway", loading = true) }
@@ -125,17 +138,22 @@ class ServerPagesGapsUiTest {
     }
 
     @Test fun logLinesShowAnEmptyAnswerAndPlaceholdersWhileTheyLoad() {
-        var state by mutableStateOf(NativeServerState(logs = listOf("first synthetic line", "second synthetic line")))
+        var state by mutableStateOf(NativeServerState(logs = listOf(
+            "2026-10-30 20:30:15,523 WARNING gateway: first synthetic line",
+            "2026-10-31 20:31:02,114 ERROR agent: second synthetic line",
+        )))
         show({ "Logs" }, { state }, Calls())
-        compose.onNodeWithText("first synthetic line").assertIsDisplayed()
-        compose.onNodeWithText("second synthetic line").assertIsDisplayed()
+        compose.onNodeWithTag("server-settings").performScrollToNode(hasText("first synthetic line"))
+        compose.onNodeWithText("first synthetic line").performScrollTo().assertIsDisplayed()
+        compose.onNodeWithTag("server-settings").performScrollToNode(hasText("second synthetic line"))
+        compose.onNodeWithText("second synthetic line").performScrollTo().assertIsDisplayed()
         compose.runOnIdle { state = NativeServerState(logSearch = "nothing like it") }
         compose.onNodeWithText("No matching log entries.").assertIsDisplayed()
         compose.onNodeWithTag("settings-skeleton").assertDoesNotExist()
         compose.runOnIdle { state = NativeServerState(loading = true) }
         compose.onNodeWithTag("settings-skeleton").assertIsDisplayed()
         compose.onNodeWithText("No matching log entries.").assertDoesNotExist()
-        compose.runOnIdle { state = NativeServerState(loading = true, logs = listOf("kept line")) }
+        compose.runOnIdle { state = NativeServerState(loading = true, logs = listOf("2026-10-31 20:32:00,001 INFO gateway: kept line")) }
         compose.onNodeWithText("kept line").assertIsDisplayed()
         compose.onNodeWithTag("settings-refreshing").assertExists()
     }
@@ -218,9 +236,9 @@ class ServerPagesGapsUiTest {
         var state by mutableStateOf(NativeServerState(checkpointBytes = 2048, checkpoints = listOf(NativeCheckpoint("synthetic-session", 3, 2048))))
         show({ "Session checkpoints" }, { state }, Calls())
         compose.onNodeWithTag("server-checkpoint-metrics").assertIsDisplayed()
-        compose.onNodeWithTag("server-checkpoint-synthetic-session").assertIsDisplayed().assertTextContains("synthetic-session")
+        compose.onNodeWithTag("server-checkpoint-synthetic-session").assertIsDisplayed().assertTextContains("Older versions")
         compose.runOnIdle { state = NativeServerState() }
-        compose.onNodeWithText("No backups yet.").assertIsDisplayed()
+        compose.onNodeWithText("Nothing saved").assertIsDisplayed()
         compose.runOnIdle { state = NativeServerState(loading = true) }
         compose.onNodeWithTag("settings-skeleton").assertIsDisplayed()
         compose.onNodeWithTag("server-checkpoint-metrics").assertDoesNotExist()

@@ -1,6 +1,7 @@
 package dev.hermes.android
 
 import dev.hermes.android.core.QueuedMessage
+import dev.hermes.android.core.copy
 import dev.hermes.android.core.json
 import dev.hermes.android.core.rows
 import dev.hermes.android.core.string
@@ -59,6 +60,19 @@ class FinishedTurnTest {
         assertEquals("", ended.status)
         assertTrue("a reply the history holds is not kept as a second copy", ended.raw.rows("_unconfirmed_replies").isEmpty())
         assertEquals("", ended.liveText)
+    }
+
+    @Test fun idleHistoryCanSettleOnlyTheExactSingleAcceptedInputWithAFinalAnswer() {
+        val send = item()
+        val prompt = rows().first().put("display_metadata", json("submission_id" to submission)).put("platform_message_id", admission)
+        val answer = rows().last()
+        fun proof(vararg history: JSONObject) = idleAcceptedTurn(send, identity, history.toList(), "runtime-1", listOf(send))
+        assertTrue(replyShownInHistory(proof(prompt, answer), listOf(prompt, answer)))
+        assertNull(proof(rows().first(), answer))
+        assertNull(proof(prompt, answer.copy().put("tool_calls", JSONArray().put(json("id" to "tool-1")))))
+        assertNull(proof(prompt, answer.copy().put("finish_reason", "cancelled")))
+        assertNull(proof(prompt, answer, json("row_id" to reply + 1, "role" to "user", "content" to "Later question")))
+        assertNull(proof(prompt.copy().put("display_metadata", json("submission_ids" to JSONArray(listOf(submission, "joined")))), answer))
     }
 
     @Test fun withoutALinkedLookupTheMessageStaysTwiceOnTheOldPath() {

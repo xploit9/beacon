@@ -1,15 +1,54 @@
 package dev.hermes.android.ui
 
 import dev.hermes.android.core.json
+import dev.hermes.android.migratedTab
+import org.json.JSONArray
 import org.json.JSONObject
 import org.junit.Assert.*
 import org.junit.Test
 
 class SettingsSearchTest {
-    @Test fun commonNamesFindTheirSettingsPagesWithoutChangingVisibleDescriptions() {
-        fun matches(route: String, query: String) = settingsSearchMatches(
-            settingsLabel(route), settingsDescriptions.getValue(route), query,
+    @Test fun delegationReasoningSearchOpensTheSheetThatAlreadyEditsTheSetting() {
+        val hits = settingsMatchingEntries(profileSettingSearchEntries(), "delegation reasoning")
+        assertEquals(listOf("Reasoning by task"), hits.filter { it.detail == "Helper models" }.map { it.label })
+        assertEquals("delegation.reasoning_effort", profileHelperTasks().first().effortKey)
+    }
+
+    @Test fun settingsCommandSearchKeepsPlainProseAndOnlyOffersMobileCommands() {
+        val prose = listOf("Post the report -- then email it", "Show usage: this week and last week", "/send records your draft")
+        val commands = prose.mapIndexed { index, value -> json("name" to "command-$index", "description" to value, "own" to true) } +
+            json("name" to "unsupported", "description" to "Unsupported", "runs" to false)
+        val rows = settingsSearchEntries(emptyList(), emptyList(), commands)
+        assertEquals(prose, rows.map { it.detail })
+    }
+
+    @Test fun commandResultsUseSlashNamesAndOfferOnlyPlainDescriptions() {
+        val rows = listOf(
+            json("name" to "model", "description" to "Switch model (session-scoped; --global to persist) (usage: /model …)"),
+            json("name" to "/fixture", "description" to "Post the report --format"),
+            json("name" to "empty", "description" to "(usage: /empty --all)"),
         )
+        val hits = settingsSearchEntries(emptyList(), emptyList(), rows)
+        assertEquals(listOf("/model" to "Change model", "/fixture" to "Post the report", "/empty" to ""), hits.map { it.label to it.detail })
+    }
+
+    @Test fun searchPageRowsHaveAtMostOneSharedHeaderPerDestination() {
+        for (query in listOf("connection", "notifications", "phones")) {
+            val rows = settingsSearchRoutes.filter { matches(it, query) }
+            val shared = rows.filter { it == settingsRoute(it) }.map(::settingsRoute)
+            assertEquals(query, shared.size, shared.distinct().size)
+        }
+        assertTrue(matches("Connection", "phones"))
+        assertTrue(matches("Devices", "phones"))
+        assertEquals(settingsRoute("Connection"), settingsRoute("Devices"))
+    }
+    private fun matches(route: String, query: String) = settingsRowMatches(
+        route, settingsLabel(route), settingsDescriptions[route].orEmpty(), settingsKeywordsOf(route), query,
+    )
+    private fun matches(label: String, description: String, query: String, route: String = label) =
+        settingsRowMatches(route, label, description, settingsKeywordsOf(route), query)
+
+    @Test fun commonNamesFindTheirSettingsPagesWithoutChangingVisibleDescriptions() {
         for (query in listOf("proactive", "alerts", "watch", "What needs you")) assertTrue(matches("Assistant", query))
         assertTrue(matches("Voice & calls", "API key"))
         for (query in listOf("steer", "queue", "replying")) assertTrue(matches("Chat", query))
@@ -19,81 +58,106 @@ class SettingsSearchTest {
         assertEquals("Connection", settingsRoute("Devices"))
     }
 
+    @Test fun eachModelIdAppearsOnceInSearchEntries() {
+        val group = json(
+            "provider_id" to "fixture",
+            "provider" to "Fixture",
+            "models" to JSONArray().put(json("id" to "m1", "label" to "Example model")),
+            "extra_models" to JSONArray().put(json("id" to "m1", "label" to "Example model")),
+        )
+        assertEquals(listOf("m1"), settingsSearchEntries(emptyList(), listOf(group), emptyList()).map { it.detail })
+    }
+
     @Test fun checkupSearchOpensAssistantSettings() {
         for (query in listOf("check-up calls", "checkup", "scheduled calls")) {
-            assertTrue("Assistant should match $query", settingsSearchMatches(settingsLabel("Assistant"), settingsDescriptions.getValue("Assistant"), query))
+            assertTrue("Assistant should match $query", matches("Assistant", query))
         }
     }
     @Test fun searchesVisibleLabelAndDescriptionWithoutChangingRoute() {
         assertEquals("Chat", settingsLabel("Settings"))
         assertEquals("Voice & calls", settingsLabel("Beacon"))
         val chatDescription = settingsDescriptions.getValue("Chat")
-        assertTrue(settingsSearchMatches(settingsLabel("Chat"), chatDescription, "chat display"))
-        assertTrue(settingsSearchMatches(settingsLabel("Chat"), chatDescription, "SEND"))
-        assertTrue(settingsSearchMatches(settingsLabel("Chat"), chatDescription, "sending  display"))
-        assertTrue(settingsSearchMatches("Tools & MCP", "Tools and MCP servers", "tools & mcp"))
-        assertFalse(settingsSearchMatches(settingsLabel("Chat"), chatDescription, "camera"))
-        assertFalse(settingsSearchMatches(settingsLabel("Chat"), chatDescription, "sending camera"))
-        assertTrue(settingsSearchMatches("Appearance", "Theme and colors", " "))
-        assertTrue(settingsSearchMatches("Appearance", "Theme and colors", " appearance "))
+        assertTrue(matches(settingsLabel("Chat"), chatDescription, "chat display", route = "Chat"))
+        assertTrue(matches(settingsLabel("Chat"), chatDescription, "SEND", route = "Chat"))
+        assertTrue(matches(settingsLabel("Chat"), chatDescription, "sending  display", route = "Chat"))
+        assertTrue(matches("Tools & MCP", "Tools and MCP servers", "tools & mcp"))
+        assertFalse(matches(settingsLabel("Chat"), chatDescription, "camera", route = "Chat"))
+        assertFalse(matches(settingsLabel("Chat"), chatDescription, "sending camera", route = "Chat"))
+        assertTrue(matches("Appearance", "Theme and colors", " "))
+        assertTrue(matches("Appearance", "Theme and colors", " appearance "))
         assertTrue(modelSearchMatches("provider", "model", "Configured model", " model "))
     }
     @Test fun connectionSearchFindsPairedDevices() {
-        assertTrue(settingsSearchMatches(settingsLabel("Connection"), settingsDescriptions.getValue("Connection"), "phones"))
+        assertTrue(matches("Connection", "phones"))
     }
     @Test fun unicodeWhitespaceSeparatesSearchTerms() {
         val label = settingsLabel("Chat"); val description = settingsDescriptions.getValue("Chat")
         for (space in listOf(" ", "　", " ", " ", " ", "\t ")) {
-            assertTrue("U+%04X must split terms".format(space.last().code), settingsSearchMatches(label, description, "send${space}display"))
-            assertTrue(settingsSearchMatches(label, description, "${space}chat$space"))
-            assertFalse(settingsSearchMatches(label, description, "send${space}camera"))
+            assertTrue("U+%04X must split terms".format(space.last().code), matches(label, description, "send${space}display", route = "Chat"))
+            assertTrue(matches(label, description, "${space}chat$space", route = "Chat"))
+            assertFalse(matches(label, description, "send${space}camera", route = "Chat"))
         }
         assertTrue(modelSearchMatches("provider", "model", "Configured model", "configured provider"))
     }
     @Test fun everyDestinationAndSearchAliasStaysSearchableInOrder() {
-        assertEquals(
-            listOf("Connection", "Assistant", "Voice & calls", "Phone access", "Agent phone", "Notifications & Keep connected", "Chat", "Profiles & model", "Skills", "Tools & MCP", "Server", "Appearance", "App updates", "About & licenses",
-                "Profiles", "Providers & models", "Tools & commands", "MCP servers", "Health", "Logs", "Server updates", "Session checkpoints", "Devices", "Memory"),
-            settingsSearchRoutes,
-        )
+        assertEquals(settingsHubRoutes + "Devices", settingsSearchRoutes)
         for (route in settingsSearchRoutes) {
             val description = settingsDescriptions[route]
             assertNotNull("$route lost its search description", description)
-            assertTrue("$route is not found by its visible label", settingsSearchMatches(settingsLabel(route), description!!, settingsLabel(route)))
-            assertTrue("$route is not found by its description", settingsSearchMatches(settingsLabel(route), description, description))
+            assertTrue("$route is not found by its visible label", matches(settingsLabel(route), description!!, settingsLabel(route), route = route))
+            assertTrue("$route is not found by its description", matches(settingsLabel(route), description, description, route = route))
         }
         assertEquals("Each destination appears once", settingsSearchRoutes.size, settingsSearchRoutes.toSet().size)
         assertEquals("Devices is a search shortcut to Connection", "Connection", settingsRoute("Devices"))
-        assertEquals("Memory opens the profile settings", "Profiles", settingsRoute("Memory"))
-        assertEquals(settingsSearchRoutes.size - 2, settingsSearchRoutes.map(::settingsRoute).toSet().size)
+        assertEquals("Memory opens the memory page", "Memory", settingsRoute("Memory"))
+        assertEquals(settingsSearchRoutes.size - 1, settingsSearchRoutes.map(::settingsRoute).toSet().size)
         // Description-only words still find the row whose label does not contain them.
-        assertTrue(settingsSearchMatches(settingsLabel("Session checkpoints"), settingsDescriptions.getValue("Session checkpoints"), "versions"))
-        assertTrue(settingsSearchMatches(settingsLabel("Chat"), settingsDescriptions.getValue("Chat"), "sending"))
+        assertTrue(matches("Session checkpoints", "versions"))
+        assertTrue(matches("Chat", "sending"))
     }
     @Test fun rowsOpenTheIncumbentRouteArguments() {
-        assertEquals(
-            listOf("Connection", "Assistant", "Beacon", "Phone access", "Agent phone", "Notifications", "Settings", "category:Profiles & model", "Skills", "category:Tools & MCP", "category:Server", "Appearance", "App updates", "Licenses"),
-            settingsHubRoutes.map(::settingsRoute),
-        )
-        assertEquals("Sections in Relay's order with the assistant up front", listOf("", "Assistant", "Hermes", "App"), settingsHubSections.keys.toList())
-        assertEquals(listOf("Profiles", "Providers & models"), settingsCategories.getValue("Profiles & model"))
-        assertEquals(listOf("Tools & commands", "MCP servers"), settingsCategories.getValue("Tools & MCP"))
-        assertEquals(listOf("Health", "Logs", "Server updates", "Session checkpoints"), settingsCategories.getValue("Server"))
-        assertTrue("A page name must never collide with a category name", settingsCategories.values.flatten().none { it in settingsCategories })
+        assertEquals(27, settingsHubRoutes.size)
+        assertEquals(listOf("Assistant", "Knowledge", "Abilities", "Work", "This phone", "Server"), settingsHubSections.keys.toList())
+        assertTrue(settingsHubRoutes.all { !settingsRoute(it).startsWith("category:") })
+    }
+    @Test fun approvalsAndWhoCanMessageAreHubRowsThatOpenTheirControls() {
+        assertTrue("Approvals", "Approvals" in settingsHubSections.getValue("Abilities"))
+        assertEquals(listOf("Connection", "Who can message"), settingsHubSections.getValue("Server").take(2))
+        assertEquals(profileSettingRoute("approvals"), settingsRoute("Approvals"))
+        assertEquals("Pairing", settingsRoute("Who can message"))
+        for (query in listOf("approvals", "trust", "ask before")) assertTrue("Approvals should match $query", matches("Approvals", query))
+        for (query in listOf("pairing", "someone new wants to talk", "approve new people")) assertTrue("Who can message should match $query", matches("Who can message", query))
+        assertFalse("Profiles no longer claims trust", matches("Profiles", "trust"))
+        val shown = settingsSearchRoutes.map { route ->
+            Triple(settingsLabel(route), settingsDescriptions[route].orEmpty(), settingsKeywordsOf(route))
+        }
+        assertEquals("Approvals", settingsSearchResults(settingsSearchRoutes, shown, "ask before").first())
+    }
+    @Test fun whoCanMessageCountsOnlyPendingPairingRequests() {
+        assertTrue("zero pending keeps the row description", settingsSummary("Who can message", SettingsSnapshot(pairingPending = 0)).isEmpty())
+        assertTrue("an unread count claims nothing", settingsSummary("Who can message", SettingsSnapshot()).isEmpty())
+        val parts = settingsSummary("Who can message", SettingsSnapshot(pairingPending = 3))
+        assertEquals("{0} waiting", parts.single().text)
+        assertEquals(listOf("3"), parts.single().args)
+        assertEquals(SettingsStatus.Attention, parts.single().status)
     }
     @Test fun aBlankOrBrokenAssistantNameFallsBackToBeacon() {
         assertEquals("Nova", dev.hermes.android.data.assistantNameOf("  Nova "))
         for (bad in listOf(null, "", "   ", "No\u0000va")) assertEquals("Beacon", dev.hermes.android.data.assistantNameOf(bad))
         assertEquals(dev.hermes.android.data.ASSISTANT_NAME_MAX, dev.hermes.android.data.assistantNameOf("x".repeat(80)).length)
     }
-    @Test fun retiredModelsAndToolsRoutesResolveToTheCurrentCategory() {
-        assertEquals("category:Profiles & model", settingsRoute("Models & tools"))
-        assertEquals("category:Profiles & model", normalizeSettingsPage("Models & tools"))
-        assertEquals("category:Profiles & model", normalizeSettingsPage("category:Models & tools"))
-        assertEquals("category:Server", normalizeSettingsPage("category:Server & support"))
-        assertEquals("category:Server", normalizeSettingsPage("category:Health, logs & updates"))
-        assertTrue(normalizeSettingsPage("category:Server & support").removePrefix("category:") in settingsCategories.keys)
-        assertEquals("category:Tools & MCP", settingsRoute("Tools & MCP"))
+    @Test fun retiredModelsAndToolsRoutesResolveToThePageTheyHeld() {
+        // A saved route from an older build opens the page it held; no route brings a category back.
+        assertEquals("Models & tools", settingsRoute("Models & tools"))
+        assertEquals("Profiles", normalizeSettingsPage("Models & tools"))
+        assertEquals("Profiles", normalizeSettingsPage("category:Models & tools"))
+        assertEquals("System", normalizeSettingsPage("category:Server & support"))
+        assertEquals("System", normalizeSettingsPage("category:Health, logs & updates"))
+        assertEquals("Profiles", normalizeSettingsPage("category:Profiles & model"))
+        assertEquals("Tools & commands", normalizeSettingsPage("category:Tools & MCP"))
+        assertEquals("System", normalizeSettingsPage("category:Server"))
+        assertEquals("", normalizeSettingsPage("category:NoSuchPage"))
+        for (page in settingsHubRoutes.map(::settingsRoute)) assertFalse("$page is a page, not a category", normalizeSettingsPage(page).startsWith("category:"))
     }
     @Test fun onlyPluginBackedPagesShowTheMissingPluginState() {
         assertFalse(settingsNeedsBeaconPlugin("Skills", "absent"))
@@ -106,16 +170,44 @@ class SettingsSearchTest {
         assertFalse(settingsNeedsBeaconPlugin("Skills", "error"))
         assertFalse(settingsNeedsBeaconPlugin("Skills", "not_probed"))
     }
-    @Test fun backParentsStayCategoryAware() {
-        assertEquals("category:Server", settingsParent("Health"))
-        assertEquals("category:Tools & MCP", settingsParent("MCP servers"))
-        assertEquals("category:Profiles & model", settingsParent("Providers & models"))
-        assertEquals("Tools & commands", settingsParent("Commands"))
-        assertEquals("", settingsParent("category:Profiles & model"))
-        for (route in settingsHubRoutes.map(::settingsRoute)) assertEquals("$route backs out to the Settings overview", "", settingsParent(route))
-        for ((category, pages) in settingsCategories) pages.forEach { assertEquals("category:$category", settingsParent(it)) }
+    @Test fun everyPageBacksOutToTheHubAndNeverToAMiddlePage() {
+        // Idea 76: with no history, Back lands on the hub itself (BeaconViewModel.backFromSettings reads this rule).
+        for (route in settingsHubRoutes.map(::settingsRoute))
+            assertEquals("$route backs out to the Settings overview", SettingsBackTarget("More", ""), settingsBackTarget(route, null, null, ::migratedTab))
+        assertEquals("The hub itself backs out to the chat", SettingsBackTarget("Chat", ""), settingsBackTarget("", null, null, ::migratedTab))
+        assertEquals("A route in the history wins", SettingsBackTarget("More", "Profiles"), settingsBackTarget("Health", "More", "Profiles", ::migratedTab))
+        assertEquals("An old saved tab name still lands on the tab it became", "Beacon",
+            settingsBackTarget("Health", "Xara", "Profiles", ::migratedTab).tab)
+        assertEquals("Tools & commands", settingsRoute("Tools & commands"))
     }
-    private fun summary(route: String, state: SettingsSnapshot) = settingsSummary(route, state).map { it.text }.joinSummary()
+
+    // Must 2 of the S3 review: only Hermes' own pages ask for a connection; this phone's pages open offline.
+
+    @Test fun phoneOnlyPagesOpenOfflineAndHermesPagesAskForAConnection() {
+        for (page in listOf("Connection", "Appearance", "Privacy", "Phone access", "Assistant", "Beacon", "App updates", "Licenses", "Settings"))
+            assertFalse("$page is this phone's own page and must open offline", page in settingsRemoteRoutes)
+        for (page in listOf("System", "Skills", "Memory", "Projects", "Files", "Usage", "Learning", "Tools & commands", "MCP servers", "Notifications", "Logs", "Profiles", AGENT_PHONE_ROUTE))
+            assertTrue("$page is answered by Hermes alone", page in settingsRemoteRoutes)
+        assertFalse("Connection doctor is a phone-side diagnostic", "Connection doctor" in settingsRemoteRoutes)
+
+    }
+    @Test fun terminalSitsUnderAdvancedIsSearchableAndTakesTheWholeWindow() {
+        assertEquals("Terminal", settingsRoute("Terminal"))
+        assertEquals("Terminal", settingsLabel("Terminal"))
+        assertEquals("Commands on your computer", settingsDescriptions.getValue("Terminal"))
+        assertTrue("Terminal" in settingsHubSections.getValue("Server"))
+        for (query in listOf("terminal", "shell", "powershell", "cmd", "command")) assertTrue("Terminal should match $query", matches("Terminal", query))
+        assertFalse(settingsNeedsBeaconPlugin("Terminal", "absent"))
+        assertFalse("Terminal is a phone page and stays reachable offline", "Terminal" in settingsRemoteRoutes)
+        assertTrue(settingsFullWidthPage("Terminal"))
+        assertTrue("Bots keep the full-width page they had", settingsFullWidthPage("Bots"))
+        assertFalse(settingsFullWidthPage("Connection"))
+        assertFalse("Unfolded upright gives Terminal the full width", settingsUsesWideSplit(724f, "Terminal"))
+        assertFalse("Unfolded sideways gives Terminal the full width", settingsUsesWideSplit(784f, "Terminal"))
+        assertTrue("Other settings keep the split at unfolded width", settingsUsesWideSplit(724f, "Connection"))
+        assertFalse(settingsUsesWideSplit(360f, "Connection"))
+    }
+    private fun summary(route: String, state: SettingsSnapshot) = settingsSummary(route, state).map { it.text }.joinToString(" · ")
     @Test fun summariesReflectOnlyKnownState() {
         val unknown = SettingsSnapshot()
         for (route in settingsSearchRoutes - "Connection") assertEquals("$route must not invent a value", "", summary(route, unknown))
@@ -128,7 +220,7 @@ class SettingsSearchTest {
         )
         assertEquals("Connected · work", summary("Connection", known))
         assertEquals("Connection needs attention · work", summary("Connection", known.copy(connected = false)))
-        assertEquals("work", summary("Profiles & model", known))
+        assertEquals("work", summary("Profiles", known))
         // Two facts at most, so a hub row stays on one line.
         assertEquals("Enter adds a line · Thinking shown", summary("Chat", known))
         assertEquals("Dark · Graphite", summary("Appearance", known))
@@ -147,10 +239,10 @@ class SettingsSearchTest {
         assertEquals("", summary("Chat", SettingsSnapshot(sendKey = "shift_enter", hardwareKeyboard = true)))
         for ((stored, label) in mapOf("enter" to "Enter sends", "ctrl_enter" to "Enter adds a line", "ctrl+enter" to "Enter adds a line", "shift+enter" to "Enter adds a line")) assertEquals(label, summary("Chat", SettingsSnapshot(sendKey = stored, hardwareKeyboard = true)))
         for (stored in listOf("", "shift_enter", "alt+enter", "Enter ")) assertNull("$stored is not a composer shortcut", settingsSendKeyLabel(stored))
-        for (route in settingsSearchRoutes - setOf("Connection", "Profiles", "Profiles & model", "Chat", "Appearance", "App updates", "Voice & calls", "Notifications & Keep connected", "Assistant", "About & licenses")) assertTrue("$route has no observable state to summarize", settingsSummary(route, known).isEmpty())
+        for (route in settingsSearchRoutes - setOf("Connection", "Profiles", "Chat", "Appearance", "App updates", "Voice & calls", "Notifications & Keep connected", "Assistant", "About & licenses")) assertTrue("$route has no observable state to summarize", settingsSummary(route, known).isEmpty())
     }
     @Test fun userDataStaysVerbatimWhileFixedWordsTranslate() {
-        val parts = settingsSummary("Profiles & model", SettingsSnapshot(profile = "Settings"))
+        val parts = settingsSummary("Profiles", SettingsSnapshot(profile = "Settings"))
         assertEquals(listOf(SettingsSummaryPart("Settings", false)), parts)
         assertTrue(settingsSummary("App updates", SettingsSnapshot(installedVersion = "0.4.14")).last().let { !it.translate && it.text == "0.4.14" })
     }
@@ -222,5 +314,29 @@ class SettingsSearchTest {
             assertEquals("Body", skillInstructionBody(source))
         }
         assertEquals("---\nUnclosed", skillInstructionBody("---\nUnclosed"))
+    }
+    @Test fun ownCommandDescriptionsKeepFlagsAndArgumentsThatArePartOfProse() {
+        val prose = listOf("Use --dry-run to preview the draft", "Save [draft] (optional note), then use --force only if the draft is stale",
+            "Show usage: <budget> remains optional")
+        val descriptions = prose + listOf("Save the draft [name] | <file>, --force", "Save the draft (usage: /plugin:draft [name])")
+        val commands = descriptions.mapIndexed { index, text -> json("name" to "draft-$index", "description" to text, "own" to true) }
+        assertEquals(prose + listOf("Save the draft", "Save the draft"), settingsSearchEntries(emptyList(), emptyList(), commands).map { it.detail })
+    }
+
+    @Test fun cachedSkillsModelsAndCommandsBecomeSearchResults() {
+        val skills = listOf(dev.hermes.android.data.NativeSkill("sample-skill", "Useful skill", "test", true, "synthetic"))
+        val models = listOf(org.json.JSONObject().put("models", org.json.JSONArray().put(org.json.JSONObject().put("id", "sample-model").put("label", "Sample model"))))
+        val commands = listOf(org.json.JSONObject().put("name", "/sample-command").put("description", "Sample command"))
+        val entries = settingsSearchEntries(skills, models, commands)
+        assertEquals(listOf("skill:sample-skill", "Providers & models", "Commands"), entries.map { it.route })
+        assertTrue(settingsValueMatches(entries[1].label, entries[1].detail, "", "sample model"))
+        assertFalse(settingsValueMatches(entries[0].label, entries[0].detail, "", "missing"))
+    }
+
+    @Test fun chatTogglesUseTheChatPageDefaultsWhenKeysAreMissing() {
+        val toggles = settingsToggles(json("render_user_markdown" to false, "send_key" to "enter"))
+        assertEquals(listOf("render_user_markdown", "show_thinking", "auto_scroll_follow", "animate_background"), toggles.map { it.key })
+        assertEquals(listOf(false, true, true, false), toggles.map { it.checked })
+        assertTrue(toggles.last().inverted)
     }
 }

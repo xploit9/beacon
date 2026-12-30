@@ -54,9 +54,8 @@ class WaitingForYouLocalesTest {
     @Test fun theHeldLineAndTheBoxLabelBothReadThroughUiText() {
         // The two places the line is drawn, pinned: the held row's own line and the box's label, both uiText, both one of these keys.
         val source = File(app, "src/main/java/dev/hermes/android/ui/SteerQueue.kt").readText().replace("\r\n", "\n")
-        assertTrue("the box's label for a held row", source.contains("val label = if (forYou) uiText(\"Waiting for you\") else uiText(\"Queued\")"))
+        assertTrue("the box translates the waiting and queued labels", source.contains("uiText(if (paused) \"Paused\" else if (forYou) \"Waiting for you\" else \"Queued\")"))
         assertTrue("the held row's own line", source.contains("Text(if (heldForYou(item.held)) uiText(\"Waiting for you\") else turnLineText(item.held)"))
-        assertTrue("a row not held for the owner says Queued", source.contains("uiText(\"Queued\")"))
         // And the test's own catalog has every locale it names, so a renamed locale fails here rather than silently passing.
         val catalog = catalog()
         assertEquals("every listed locale is in the shipped catalog", locales.toSet(), catalog.keys().asSequence().filter { it in locales }.toSet())

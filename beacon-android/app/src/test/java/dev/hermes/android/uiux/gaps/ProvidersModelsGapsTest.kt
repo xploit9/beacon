@@ -6,13 +6,10 @@ import dev.hermes.android.ui.modelSearchMatches
 import dev.hermes.android.ui.modelSubtitle
 import dev.hermes.android.ui.pickerGroupNamed
 import dev.hermes.android.ui.pinSelectedModel
-import dev.hermes.android.ui.reasoningLevelDescription
 import dev.hermes.android.ui.reasoningLevelLabel
 import dev.hermes.android.ui.shortProviderLabel
 import org.json.JSONArray
-import org.json.JSONObject
 import org.junit.Assert.*
-import org.junit.Ignore
 import org.junit.Test
 
 /** Providers & models: which provider group is current, the model sheet's row text and the reasoning level words. */
@@ -86,32 +83,21 @@ class ProvidersModelsGapsTest {
         assertTrue("A blank search matches all", modelSearchMatches("p", "id", "label", "   "))
     }
 
-    @Test fun everyReasoningLevelHasAShortWordAndASentence() {
-        assertEquals("Extra high", reasoningLevelLabel("xhigh"))
+    @Test fun everyReasoningLevelHasItsHermesName() {
+        assertEquals("XHigh", reasoningLevelLabel("xhigh"))
         assertEquals("Low", reasoningLevelLabel("low"))
         assertEquals("", reasoningLevelLabel(""))
         for (level in levels) {
             assertTrue("$level label \"${reasoningLevelLabel(level)}\" must fit a segment", reasoningLevelLabel(level).length in 1..12)
-            assertTrue("$level has its own sentence", reasoningLevelDescription(level) != reasoningLevelDescription("unknown-level"))
-            assertTrue("$level sentence is short", reasoningLevelDescription(level).length <= 60)
         }
-        assertEquals("Use the model's default reasoning", reasoningLevelDescription("unknown-level"))
-        assertEquals("A level reads the same in any case", reasoningLevelDescription("high"), reasoningLevelDescription("HIGH"))
     }
 
     @Test fun theSheetsOwnTextIsTranslatedInEveryLanguage() {
         val shown = listOf(
             "Open a chat first", "Profile default", "Couldn't load models", "No matching models", "Couldn't load reasoning", "This model manages reasoning automatically.",
-            "No reasoning choices are available.", "Applying model...", "Refresh models", "Close picker", "Enter a configured model ID", "Search model or provider", "Clear search",
+            "No reasoning choices are available.", "Refresh models", "Close picker", "Use \"{0}\"", "Provider ID", "Search model or provider", "Clear search",
         )
         val missing = shown.flatMap { text -> GapsAssets.languages.filter { it != "en" && GapsAssets.translated(it, text).isBlank() }.map { "$it: $text" } }
         assertTrue("Providers & models text without a translation:\n" + missing.joinToString("\n"), missing.isEmpty())
-    }
-
-    /** The level words and sentences reach `uiText` through variables, so the literal scan never sees them and no language has an entry. */
-    @Test fun everyReasoningWordAndSentenceIsTranslated() {
-        val texts = levels.map(::reasoningLevelLabel) + levels.map(::reasoningLevelDescription) + reasoningLevelDescription("unknown-level")
-        val missing = texts.distinct().flatMap { text -> GapsAssets.languages.filter { it != "en" && GapsAssets.translated(it, text).isBlank() }.map { "$it: $text" } }
-        assertTrue("Reasoning text without a translation:\n" + missing.take(20).joinToString("\n"), missing.isEmpty())
     }
 }

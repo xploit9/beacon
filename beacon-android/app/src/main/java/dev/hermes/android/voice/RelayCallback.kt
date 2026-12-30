@@ -52,12 +52,13 @@ enum class RelayCallbackPhase { Ringing, Finished }
 
 data class RelayCallback(
     val callId: String, val binding: RelayCallbackBinding, val title: String, val reason: String,
-    val expiresAt: Long, val arrivedAt: Long, val arrivedElapsed: Long,
+    val expiresAt: Long, val arrivedElapsed: Long,
     val ringDeadlineElapsed: Long, val actionToken: String = UUID.randomUUID().toString(),
     val phase: RelayCallbackPhase = RelayCallbackPhase.Ringing,
 ) {
     fun remainingRingMillis(now: Long, elapsed: Long): Long {
-        if (now < arrivedAt || elapsed < arrivedElapsed) return 0
+        // Arrival's own instant is not a bound: the answer that keeps the ring alive may teach a wall clock a second or two lower.
+        if (elapsed < arrivedElapsed) return 0
         return minOf(expiresAt - now, ringDeadlineElapsed - elapsed, ringWindowMs()).coerceAtLeast(0)
     }
 
@@ -109,7 +110,7 @@ data class RelayCallback(
                 created > Long.MAX_VALUE - window || created - now > MAX_CLOCK_SKEW_MS ||
                 expires != created + window || expires <= now || string("status") != "ringing") return null
             return RelayCallback(id, binding, string("title")?.take(120)?.ifBlank { "Hermes" } ?: "Hermes",
-                string("reason")?.take(1000).orEmpty(), expires, now, elapsed,
+                string("reason")?.take(1000).orEmpty(), expires, elapsed,
                 elapsed + (expires - now).coerceAtMost(window))
         }
     }

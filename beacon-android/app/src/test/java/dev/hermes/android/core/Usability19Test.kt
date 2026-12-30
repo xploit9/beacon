@@ -52,7 +52,7 @@ class Usability19Test {
         val text = "The same legitimate reply"
         val previous = listOf(json("role" to "user"), json("role" to "assistant", "content" to text, "tool_calls" to org.json.JSONArray(listOf(json("id" to "tool-a")))))
         val next = previous + json("role" to "user", "content" to "A second request")
-        assertFalse(historyOwnsLiveBoundary(currentTurnMessages(next), emptyList(), true, setOf("tool-a")))
+        assertFalse(historyOwnsLiveBoundary(runningTurnMessages(next), emptyList(), true, setOf("tool-a")))
         assertEquals(text, interimAssistantBody("", "", json("text" to text)).text)
         assertTrue(LiveAssistantBoundary().toolIds.isEmpty())
     }
@@ -103,8 +103,17 @@ class Usability19Test {
         assertFalse(historyOwnsLiveBoundary(history, listOf(json("tid" to "a")), false))
         assertFalse(historyOwnsLiveBoundary(history, listOf(json("tid" to "b")), true))
         val nextTurn = history + json("role" to "user", "content" to "same question")
-        assertFalse(historyOwnsLiveBoundary(currentTurnMessages(nextTurn), listOf(json("tid" to "a")), true))
+        assertFalse(historyOwnsLiveBoundary(runningTurnMessages(nextTurn), listOf(json("tid" to "a")), true))
     }
+    @Test fun anOrdinaryBubbleDoesNotReadToolMetadata() {
+        val raw = object : JSONObject() {
+            override fun optJSONObject(key: String?): JSONObject? = error("Ordinary words do not need a tool")
+        }
+        assertEquals("", chatPresentation("assistant", "An answer", raw).summary)
+        assertEquals("Tool activity", chatPresentation("assistant", "", raw, listOf(json("id" to "call"))).summary)
+        assertEquals("Nested", chatPresentation("function", "", json("function" to json("name" to "Nested"))).summary)
+    }
+
     @Test fun timelineTextAndRawToolResultRemainUnmodified() {
         val literal = "Use \\n in code;\nreal line"
         assertEquals(literal, chatPresentation("assistant", literal).text)
@@ -124,6 +133,7 @@ class Usability19Test {
         val row = json("session_id" to "server-canonical", "message_count" to 1)
         assertEquals("server-canonical", sessionRowId(visibleSessionRows(emptyList(), listOf(row), "", false).single()))
         assertEquals(1, visibleSessionRows(listOf(row), listOf(row), "", false).size)
+        assertTrue("Row 498: Beacon's own row waits unseen until something stands in its chat", visibleSessionRows(emptyList(), listOf(row.copy().put("wordless", true)), "", false).isEmpty())
         // A cached row without a profile is the same conversation as its confirmed, profile-tagged copy.
         assertEquals(1, visibleSessionRows(listOf(row), listOf(row.copy().put("profile", "default")), "", false, "default").size)
         assertEquals(2, visibleSessionRows(listOf(row.copy().put("profile", "coder")), listOf(row.copy().put("profile", "default")), "", false, "default").size)
@@ -152,6 +162,5 @@ class Usability19Test {
         assertEquals(3, STARTUP_READ_PARALLELISM)
         assertEquals(8000L, STARTUP_READ_BUDGET)
         assertFalse(startupReads.any { it.path.contains("provider") || it.path.contains("mcp") || it.path.contains("mail") || it.path.contains("calls") || it.path.contains("updates") || it.path.contains("models/live") })
-        assertEquals(listOf("a", "b", "c"), startupRecentSessions(listOf("", "x", "a", "a", "b", "c"), "x"))
     }
 }

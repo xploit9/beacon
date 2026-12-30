@@ -27,6 +27,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import dev.hermes.android.data.NativeBotModeState
 
 // The top of the drawer in Bot Mode: where the profile pill is in the normal drawer, a Bot Mode header takes its place. Profiles do not
 // switch here (a bot is a profile, and the roster below is the way between them), so the pill has nothing to do on this page.
@@ -54,11 +55,22 @@ private val HeaderMarkSize = 32.dp
 }
 
 /**
+ * Whether a bot is replying now, so the Bot Mode header's core turns only for real work: the open shared space while its bots
+ * are typing or its driver is working, or the open Bot Chat whose reply stream is running. Bot Mode's home and an unopened Bot
+ * Chat hold the still mark, and another chat's reply never turns the core.
+ */
+internal fun botModeReplying(state: NativeBotModeState, openSessionId: String, openChatStreaming: Boolean): Boolean = when {
+    state.activeBot != null -> openSessionId == state.sessionId && openChatStreaming
+    state.openingBot != null -> false
+    else -> state.selectedSpace.isNotBlank() && state.working
+}
+
+/**
  * Bot Mode's header: Beacon's dust mark beside the words "Bot Mode", as tall and as wide as the profile pill it replaces
  * ([drawerHeaderHeight]). It is a title, not a button: nothing here switches or opens anything. The words stay centred (a spacer the
  * size of the mark balances it), so the header reads the same in a right-to-left layout, where the row mirrors.
  */
-@Composable internal fun BotModeHeader(modifier: Modifier = Modifier) {
+@Composable internal fun BotModeHeader(modifier: Modifier = Modifier, working: Boolean = false) {
     val scheme = MaterialTheme.colorScheme
     val shape = CircleShape
     Row(
@@ -70,7 +82,11 @@ private val HeaderMarkSize = 32.dp
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.spacedBy(10.dp, Alignment.CenterHorizontally),
     ) {
-        BeaconDustCore(HeaderMarkSize, Modifier.testTag("bot-mode-header-mark"))
+        Box(Modifier.size(HeaderMarkSize).testTag("bot-mode-header-mark"), contentAlignment = Alignment.Center) {
+            // The mark is a title, not a sign of work (idea 322): it holds still unless a bot is actually replying.
+            if (working) BeaconDustCore(HeaderMarkSize)
+            else BeaconDustMark(HeaderMarkSize)
+        }
         Text(uiText("Bot Mode"), style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.SemiBold, letterSpacing = 1.sp).contentDirection(), maxLines = 1, overflow = TextOverflow.Ellipsis)
         Box(Modifier.size(HeaderMarkSize))
     }

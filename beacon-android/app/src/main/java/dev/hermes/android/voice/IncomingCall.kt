@@ -4,10 +4,12 @@ import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
 import dev.hermes.android.BeaconApplication
+import dev.hermes.android.preferences
 import dev.hermes.android.core.*
 import dev.hermes.android.data.*
 import dev.hermes.android.push.validOpaque
 import kotlinx.coroutines.*
+import kotlinx.coroutines.flow.first
 import org.json.JSONObject
 
 internal const val INCOMING_RING_SECONDS = 45L
@@ -15,21 +17,23 @@ private const val INCOMING_INVITATION_SECONDS = 120L
 private const val INCOMING_CLOCK_SKEW_SECONDS = 30L
 
 data class IncomingCall(val source: String, val event: String, val expiresAt: Long, val actionToken: String = java.util.UUID.randomUUID().toString(),
-    val arrivedAt: Long = 0, val arrivedElapsed: Long = 0, val boot: Int = -1, val state: String = "ringing", val conversation: String = "", val callerName: String = "") {
+    val arrivedElapsed: Long = 0, val boot: Int = -1, val state: String = "ringing", val conversation: String = "", val callerName: String = "",
+    /** The Hermes that stamped this invitation: it is read on that Hermes' clock, never on whichever one answered last. */
+    val origin: String = "") {
     val key get() = "$source\u0000$event".digest()
     val answerAction get() = "hermes.call.ANSWER.$actionToken"
     val declineAction get() = "hermes.call.DECLINE.$actionToken"
     val callbackAction get() = "hermes.call.CALLBACK.$actionToken"
     val deadlineAction get() = "hermes.call.DEADLINE.$actionToken"
-    fun valid(now: Long = System.currentTimeMillis() / 1000): Boolean = validIncoming(source, event, expiresAt, now)
-    fun ringDurationMillis(nowMillis: Long = System.currentTimeMillis(), elapsed: Long = android.os.SystemClock.elapsedRealtime(), currentBoot: Int = boot): Long =
+    fun valid(now: Long = ServerClock.nowSeconds(origin)): Boolean = validIncoming(source, event, expiresAt, now)
+    fun ringDurationMillis(nowMillis: Long = ServerClock.nowMillis(origin), elapsed: Long = android.os.SystemClock.elapsedRealtime(), currentBoot: Int = boot): Long =
         if (state == "ringing") actionDurationMillis(nowMillis, elapsed, currentBoot) else 0
-    fun actionDurationMillis(nowMillis: Long = System.currentTimeMillis(), elapsed: Long = android.os.SystemClock.elapsedRealtime(), currentBoot: Int = boot): Long {
-        if (state !in setOf("ringing", "claimed", "retryable") || arrivedAt <= 0 || nowMillis < arrivedAt || elapsed < arrivedElapsed || currentBoot != boot) return 0
-        val wallRemaining = INCOMING_RING_SECONDS * 1000 - (nowMillis - arrivedAt)
-        val monotonicRemaining = INCOMING_RING_SECONDS * 1000 - (elapsed - arrivedElapsed)
+    fun actionDurationMillis(nowMillis: Long = ServerClock.nowMillis(origin), elapsed: Long = android.os.SystemClock.elapsedRealtime(), currentBoot: Int = boot): Long {
+        if (state !in setOf("ringing", "claimed", "retryable") || arrivedElapsed <= 0 || elapsed < arrivedElapsed || currentBoot != boot) return 0
+        // The ring counts on the elapsed clock only: the answer that keeps it alive may teach a wall clock a second or two lower.
+        val remaining = INCOMING_RING_SECONDS * 1000 - (elapsed - arrivedElapsed)
         val serverRemaining = if (expiresAt <= nowMillis / 1000) 0 else (expiresAt - nowMillis / 1000).coerceAtMost(INCOMING_INVITATION_SECONDS + 1) * 1000 - nowMillis % 1000
-        return minOf(wallRemaining, monotonicRemaining, serverRemaining).coerceAtLeast(0)
+        return minOf(remaining, serverRemaining).coerceAtLeast(0)
     }
 }
 
@@ -55,12 +59,14 @@ suspend fun resolveIncoming(app: BeaconApplication, source: String, event: Strin
     require(authorized()) { "Sign in to the invitation's owner account" }
     val c = app.push.clientFor(binding)
     try {
-        c.bootstrap()
-        if (c.scope != scope || !authorized()) app.push.discardInvitation(source, event)
-        require(c.scope == scope && authorized()) { "Invitation authorization no longer matches this account" }
-        val route = c.nativeRequest("/api/plugins/beacon/mobile/notifications/events/$event")
+        c.bootstrap(held = { listOf(it.profile) })
+        // Row 467: the profile may have got another name while the phone rang.
+        val present = scope.copy(profile = c.renamedProfiles[scope.profile] ?: scope.profile)
+        if (c.scope != present || !authorized()) app.push.discardInvitation(source, event)
+        require(c.scope == present && authorized()) { "Invitation authorization no longer matches this account" }
+        val route = c.nativeRequest("/api/plugins/beacon/mobile/notifications/events/$event").knownAs(source)
         if (incomingRouteEnded(route, source, c.auth.profile)) app.push.discardInvitation(source, event)
-        requireIncomingRoute(route, source, c.auth.profile)
+        requireIncomingRoute(route, source, c.auth.profile, c.scope.origin)
         require(authorized() && app.push.invitation(source, event) == invite && invite.valid()) { "This ${dev.hermes.android.data.currentAssistantName} invitation has ended" }
         return c to route
     } catch (e: Throwable) {
@@ -69,6 +75,27 @@ suspend fun resolveIncoming(app: BeaconApplication, source: String, event: Strin
     }
 }
 
+/**
+ * 165: a call that reads as over, or as further ahead than Hermes stamps one, may only be read on a wrong clock, so its Hermes is asked
+ * once; any answer, a refusal too, teaches the clock. True when Hermes says the call is over or gone, or when it still reads wrong.
+ */
+internal suspend fun incomingIsOver(source: String, event: String, hermes: () -> BeaconClient?, readsWrong: () -> Boolean): Boolean {
+    if (!readsWrong()) return false
+    val ended = try {
+        withTimeoutOrNull(5_000) {
+            hermes()?.let { client ->
+                try { incomingRouteEnded(client.nativeRequest("/api/plugins/beacon/mobile/notifications/events/$event"), source, client.auth.profile) }
+                finally { client.closeNative() }
+            }
+        } ?: false
+    } catch (cancelled: CancellationException) { throw cancelled } catch (error: Exception) { incomingFailureTerminal(error) }
+    return ended || readsWrong()
+}
+
+/** Row 467: Hermes names an event by its profile's present name. One from before a rename is known by the former names it gives as well. */
+internal fun JSONObject.knownAs(source: String): JSONObject = apply {
+    optJSONArray("former_refs")?.objects()?.firstOrNull { it.string("source_ref") == source }?.let { had -> had.keys().forEach { put(it, had.get(it)) } }
+}
 fun incomingRouteEnded(route: JSONObject, source: String, profile: String): Boolean =
     route.string("source_ref") == source && route.string("profile") == profile && route.string("kind") == "incoming_call" && route.string("state") in setOf("answered", "declined", "expired", "missed")
 
@@ -80,14 +107,14 @@ suspend fun reconcileIncomingFailure(app: BeaconApplication, client: BeaconClien
     } else if (error is ApiFailure && error.status in setOf(400, 409)) {
         // A lease conflict can be retryable; only the authenticated event state confirms replay/settlement.
         withTimeoutOrNull(3000) {
-            try { if(incomingRouteEnded(client.nativeRequest("/api/plugins/beacon/mobile/notifications/events/$event"),source,client.auth.profile)) app.push.discardInvitation(source,event) }
+            try { if(incomingRouteEnded(client.nativeRequest("/api/plugins/beacon/mobile/notifications/events/$event").knownAs(source),source,client.auth.profile)) app.push.discardInvitation(source,event) }
             catch(error:CancellationException) { throw error }
             catch(error:Exception) { /* No authenticated terminal receipt; keep the invitation. */ }
         }
     }
 }
 
-fun requireIncomingRoute(route: JSONObject, source: String, profile: String, now: Long = System.currentTimeMillis() / 1000) {
+fun requireIncomingRoute(route: JSONObject, source: String, profile: String, origin: String, now: Long = ServerClock.nowSeconds(origin)) {
     require(route.string("source_ref") == source && route.string("profile") == profile && route.string("kind") == "incoming_call" && route.string("state") == "pending" && validOpaque(route.string("callback_id")) && validIncoming(source, route.string("callback_id"), route.optLong("expires_at"), now)) { "This ${dev.hermes.android.data.currentAssistantName} invitation is no longer available" }
 }
 
@@ -135,6 +162,16 @@ suspend fun reportMissedIncoming(app: BeaconApplication, source: String, event: 
     catch (_: Exception) { /* Best effort: the server also settles an unanswered ring by itself. */ }
 }
 
+/**
+ * Why the ring that just ended unanswered called, from the plugin's own call list: its `call_log.reason` for this call, which the
+ * history route returns as `reason` (checkups write "Owner-requested check-up", a callback "Missed scheduled callback: …"). Null
+ * when Hermes named no reason or could not be asked, message text is off, or Lock Beacon is due; a missed-call notice then says only that the call was missed.
+ */
+internal suspend fun missedCallReason(app: BeaconApplication, source: String, event: String): String? = try {
+    if (!app.preferences.data.first().let(dev.hermes.android.data.AppPreferences::read).alertMessageText) null
+    else withTimeoutOrNull(8000) { ringingReason(app, source, event).takeIf { it.isNotBlank() && dev.hermes.android.push.promptTextAllowed != false && !dev.hermes.android.ui.LockLeaveStore.dueNow(app) } }
+} catch (cancelled: CancellationException) { throw cancelled } catch (_: Exception) { null }
+
 class IncomingCallReceiver : BroadcastReceiver() {
     override fun onReceive(context: Context, intent: Intent) {
         val source = intent.getStringExtra("push_source").orEmpty()
@@ -143,7 +180,7 @@ class IncomingCallReceiver : BroadcastReceiver() {
         val app=context.applicationContext as? BeaconApplication?:return
         val invite=app.push.deadlineInvitation(source,event)
         if (invite == null) return
-        if (intent.action == invite.deadlineAction) { app.push.expireInvitation(source, event); return }
+        if (intent.action == invite.deadlineAction) { dev.hermes.android.push.notificationStorage { app.push.expireInvitation(source, event) }; return }
         if (intent.action != invite.declineAction) return
         val pending=goAsync()
         val workScope=CoroutineScope(SupervisorJob()+Dispatchers.IO)

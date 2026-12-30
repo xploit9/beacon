@@ -22,6 +22,8 @@ def test_the_admin_router_keeps_only_what_hermes_has_no_route_for(harness):
         # Hermes has no profile-scoped plugin-enable route (its dashboard enable acts on the dashboard's own profile and ignores ?profile=): the owner's one-tap
         # "Turn on Beacon for this profile" is the plugin's own route, which runs Hermes' own activation inside that profile's scope (test_profile_plugin_enable.py).
         ('POST', '/admin/profile-plugin/enable'),
+        # 467: Hermes has no route that closes what its dashboard holds open in a profile's folder, and on Windows that stops a rename.
+        ('POST', '/admin/profile/release'),
     }
     for name in ('native_update', 'native_update_status', 'current_receipt', 'save_model', '_update_gate', 'snapshot', '_snapshot_locked', 'revision'):
         assert not hasattr(admin, name), name

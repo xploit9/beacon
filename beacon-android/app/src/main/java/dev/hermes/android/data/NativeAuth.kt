@@ -38,6 +38,7 @@ import kotlinx.coroutines.withTimeout
 import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.coroutines.runInterruptible
 import okhttp3.CookieJar
+import okhttp3.Dns
 import okhttp3.HttpUrl.Companion.toHttpUrl
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
@@ -61,21 +62,32 @@ import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicReference
 
-internal class NativeAuthException(message: String, val sessionExpired: Boolean = false, cause: Throwable? = null) : IOException(message, cause)
+internal class NativeAuthException(message: String, val sessionExpired: Boolean = false, cause: Throwable? = null, val retryable: Boolean = false) : IOException(message, cause)
 internal class NativeAuthExpiredException(@Transient internal val retirementAuthority: DeviceRemovalAuthority? = null) : IOException("Sign-in expired or couldn't be refreshed. Sign in again; your drafts and chats are safe.")
+
+/**
+ * The client that carries a sign-in's code exchange and its refresh. 267: it asks Hermes' tailnet-only DNS ([HERMES_DNS]), so a
+ * `*.ts.net` name that answers off the tailnet can never hand a bearer and refresh token back over a public relay; every other
+ * origin keeps the answers the system gave.
+ */
+internal fun nativeSignInHttp(dns: Dns = HERMES_DNS): OkHttpClient = OkHttpClient.Builder()
+    .cookieJar(CookieJar.NO_COOKIES)
+    .followRedirects(false)
+    .followSslRedirects(false)
+    .retryOnConnectionFailure(false)
+    .dns(dns)
+    .connectTimeout(10, TimeUnit.SECONDS)
+    .readTimeout(15, TimeUnit.SECONDS)
+    .callTimeout(30, TimeUnit.SECONDS)
+    .build()
 
 class NativeAuth internal constructor(
     baseUrl: String,
-    private val client: OkHttpClient = OkHttpClient.Builder()
-        .cookieJar(CookieJar.NO_COOKIES)
-        .followRedirects(false)
-        .followSslRedirects(false)
-        .retryOnConnectionFailure(false)
-        .connectTimeout(10, TimeUnit.SECONDS)
-        .readTimeout(15, TimeUnit.SECONDS)
-        .callTimeout(30, TimeUnit.SECONDS)
-        .build(),
+    private val client: OkHttpClient = nativeSignInHttp(),
     private val random: SecureRandom = SecureRandom(),
+    // 267: a fresh resolver, not the client's shared one, because that one answers a tailnet name from a memory up to a minute old
+    // and the browser asks Android itself: the memory could pass this check while the page opens over the public route.
+    private val tailnet: Dns = HermesDns(),
 ) {
     private val baseUrl = trustedOrigin(baseUrl)
 
@@ -87,6 +99,16 @@ class NativeAuth internal constructor(
         val challenge = pkceChallenge(verifier)
         var pending: PendingNativeAuthorization? = null
         try {
+            // 267: a `*.ts.net` name answers only on the owner's tailnet, so the sign-in resolves it here, off the main thread, before
+            // any browser opens and with a resolver that holds no old answer. Off the tailnet the sign-in fails with a message the
+            // setup screen translates rather than opening a tab whose page the phone cannot reach.
+            val host = baseUrl.toHttpUrl().host
+            if (tailnetHost(host)) try {
+                tailnet.lookup(host)
+            } catch (error: java.net.UnknownHostException) {
+                HermesReach.failed(baseUrl, error)
+                throw error
+            }
             ServerSocket().use { server ->
                 server.reuseAddress = false
                 server.bind(InetSocketAddress(InetAddress.getByName("127.0.0.1"), 0))
@@ -104,7 +126,7 @@ class NativeAuth internal constructor(
                     initiallyForeground = context is Activity,
                 )
                 if (!pendingAuthorization.compareAndSet(null, flow)) {
-                    throw NativeAuthException("Hermes sign-in is already in progress. Try again.")
+                    throw NativeAuthException(NOT_FINISHED_MESSAGE)
                 }
                 pending = flow
                 try {
@@ -156,26 +178,7 @@ class NativeAuth internal constructor(
         } else {
             (context.resources.configuration.uiMode and Configuration.UI_MODE_NIGHT_MASK) == Configuration.UI_MODE_NIGHT_YES
         }
-        val colorScheme = if (dark) CustomTabsIntent.COLOR_SCHEME_DARK else CustomTabsIntent.COLOR_SCHEME_LIGHT
-        val colors = CustomTabColorSchemeParams.Builder()
-            .setToolbarColor(if (dark) DARK_TAB_TOOLBAR else LIGHT_TAB_TOOLBAR)
-            .setNavigationBarColor(if (dark) DARK_TAB_NAVIGATION else LIGHT_TAB_NAVIGATION)
-            .build()
-        val customTab = CustomTabsIntent.Builder()
-            .setShowTitle(true)
-            .setShareState(CustomTabsIntent.SHARE_STATE_OFF)
-            .setUrlBarHidingEnabled(false)
-            .setColorScheme(colorScheme)
-            .setColorSchemeParams(colorScheme, colors)
-            .build()
-        if (context !is Activity) customTab.intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-        try {
-            customTab.launchUrl(context, uri)
-        } catch (_: ActivityNotFoundException) {
-            context.startActivity(Intent(Intent.ACTION_VIEW, uri).apply {
-                if (context !is Activity) addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-            })
-        }
+        openInBeaconTab(context, uri, dark)
     }
 
     internal suspend fun refresh(
@@ -185,18 +188,34 @@ class NativeAuth internal constructor(
     ): NativeBearerRecord = withContext(Dispatchers.IO) {
         if (current.origin != baseUrl || current.refreshToken.isBlank()) throw NativeAuthException("No Hermes refresh credential is available")
         // Retained calls and the selected UI profile share the account's single-use refresh token.
-        val lock = refreshLocks.computeIfAbsent(Scope(current.origin, current.owner, "", nativeProvider = current.provider).key) { Mutex() }
-        lock.withLock {
-            val winner = latest()?.takeIf { it.origin == current.origin && it.owner == current.owner && it.provider == current.provider }?.copy(profile = current.profile)
-                ?: throw NativeAuthException("Sign-in changed while refreshing. Sign in again.")
-            if (winner != current) return@withLock winner
-            val refreshed = tokenResponse(
-                "/auth/native/refresh",
-                JSONObject().put("refresh_token", current.refreshToken).put("provider", current.provider),
-                current,
-            )
-            if (!persist(current, refreshed)) throw NativeAuthException("Sign-in changed while refreshing. Sign in again.")
-            refreshed
+        val key = Scope(current.origin, current.owner, "", nativeProvider = current.provider).key
+        val lock = refreshLocks.computeIfAbsent(key) { Mutex() }
+        val claim = refreshClaims.computeIfAbsent(key) { RefreshClaim() }
+        synchronized(claim) { claim.active++ }
+        val record = current.copy(profile = "")
+        try {
+            lock.withLock {
+                val winner = latest()?.takeIf { it.origin == current.origin && it.owner == current.owner && it.provider == current.provider }?.copy(profile = current.profile)
+                val sharedFailure = synchronized(claim) { claim.failure?.takeIf { it.first == record }?.second }
+                if (winner != null && winner != current) return@withLock winner
+                if (sharedFailure != null) throw sharedFailure
+                if (winner == null) throw NativeAuthException("Sign-in changed while refreshing. Sign in again.")
+                try {
+                    val refreshed = tokenResponse(
+                        "/auth/native/refresh",
+                        JSONObject().put("refresh_token", current.refreshToken).put("provider", current.provider),
+                        current,
+                    )
+                    if (!persist(current, refreshed)) throw NativeAuthException("Sign-in changed while refreshing. Sign in again.")
+                    refreshed
+                } catch (error: Throwable) {
+                    // Only a refused renewal is shared. Every other failure is tried again.
+                    if (error is NativeAuthException && error.sessionExpired) synchronized(claim) { claim.failure = record to error }
+                    throw error
+                }
+            }
+        } finally {
+            synchronized(claim) { if (--claim.active == 0) claim.failure = null }
         }
     }
 
@@ -225,25 +244,31 @@ class NativeAuth internal constructor(
 
     private suspend fun awaitForeground(pending: PendingNativeAuthorization, timeoutMs: Long) {
         if (withTimeoutOrNull(timeoutMs) { pending.awaitForeground(); true } != true) {
-            throw NativeAuthException(TIMEOUT_MESSAGE)
+            throw NativeAuthException(TIMEOUT_MESSAGE, retryable = true)
         }
     }
 
     private fun tokenResponse(path: String, payload: JSONObject, previous: NativeBearerRecord?): NativeBearerRecord {
         val request = Request.Builder().url("$baseUrl$path".toHttpUrl())
             .post(payload.toString().toRequestBody(JSON_MEDIA)).build()
+        val issuedAt = System.nanoTime()
         return try {
             client.newCall(request).execute().use { response ->
+                if (previous == null) {
+                    if (HermesReach.answeredForHermes(baseUrl, response.code, response.header("Content-Type"))) HermesReach.notRunning(baseUrl, null)
+                    else HermesReach.answered(baseUrl, null, issuedAt)
+                }
                 if (response.code == 401 && previous != null) throw NativeAuthException("Hermes sign-in expired. Sign in again.", sessionExpired = true)
                 val body = response.body?.source()?.let { source -> source.request(MAX_RESPONSE_BYTES + 1L); source.buffer.readByteArray(minOf(source.buffer.size, MAX_RESPONSE_BYTES + 1L)) } ?: ByteArray(0)
-                if (body.size > MAX_RESPONSE_BYTES) throw NativeAuthException(GENERIC_ERROR_MESSAGE)
+                if (body.size > MAX_RESPONSE_BYTES) throw NativeAuthException(NOT_FINISHED_MESSAGE, retryable = true)
                 val json = runCatching { JSONObject(String(body, StandardCharsets.UTF_8)) }
-                    .getOrElse { throw NativeAuthException(GENERIC_ERROR_MESSAGE, cause = it) }
+                    .getOrElse { throw NativeAuthException(NOT_FINISHED_MESSAGE, cause = it, retryable = true) }
                 if (!response.isSuccessful) {
                     val expired = response.code == 401 && json.optString("error") == "session_expired"
                     throw NativeAuthException(
-                        if (expired) "Hermes sign-in expired. Sign in again." else GENERIC_ERROR_MESSAGE,
+                        if (expired) "Hermes sign-in expired. Sign in again." else NOT_FINISHED_MESSAGE,
                         sessionExpired = expired,
+                        retryable = !expired && (response.code == 408 || response.code == 429 || response.code in 500..599),
                     )
                 }
                 val access = json.optString("access_token")
@@ -254,7 +279,7 @@ class NativeAuth internal constructor(
                     throw NativeAuthException("Sign-in changed while refreshing. Sign in again.")
                 }
                 if (!json.optString("token_type").equals("Bearer", ignoreCase = true) || !validNativeBearerToken(access) || refresh.isBlank() || owner.isBlank()) {
-                    throw NativeAuthException(GENERIC_ERROR_MESSAGE)
+                    throw NativeAuthException(NOT_FINISHED_MESSAGE, retryable = true)
                 }
                 NativeBearerRecord(
                     accessToken = access,
@@ -270,6 +295,7 @@ class NativeAuth internal constructor(
         } catch (error: NativeAuthException) {
             throw error
         } catch (error: IOException) {
+            if (previous == null) HermesReach.failed(baseUrl, error)
             throw mapSignInFailure(error)
         }
     }
@@ -371,17 +397,15 @@ class NativeAuth internal constructor(
         private const val AUTH_RETURN_URI = "${dev.hermes.android.BuildConfig.APPLICATION_ID}://auth/complete"
         private const val TIMEOUT_MESSAGE = "Hermes sign-in timed out. Try again."
         private const val NETWORK_ERROR_MESSAGE = "Couldn't reach Hermes. Check your network or VPN, then try again."
-        private const val GENERIC_ERROR_MESSAGE = "Sign-in didn't finish. Try again."
-        private const val RESUME_CANCEL_MESSAGE = "Sign-in wasn't finished. Tap Sign in with Hermes to try again."
+        private const val NOT_FINISHED_MESSAGE = "Sign-in wasn't finished. Tap Sign in with Hermes to try again."
         private const val DECLINED_MESSAGE = "Hermes sign-in was declined. Try again."
         private const val INVALID_CALLBACK_MESSAGE = "This sign-in didn't work. Return to Beacon and try again."
+        /** What a person can read of a sign-in that did not work, for the translation test. */
+        internal val strings = listOf(TIMEOUT_MESSAGE, NETWORK_ERROR_MESSAGE, NOT_FINISHED_MESSAGE, DECLINED_MESSAGE, INVALID_CALLBACK_MESSAGE)
         private const val CALLBACK_HTML = """<!doctype html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><meta name="color-scheme" content="light dark"><title>Sign-in complete</title><style>:root{color-scheme:light dark;font:16px system-ui,sans-serif;background:#0C1014;color:#F4EEE5}body{margin:0;min-height:100vh;display:grid;place-items:center}main{max-width:26rem;padding:2rem}a{display:inline-block;margin-top:1rem;padding:.8rem 1rem;border-radius:.8rem;background:#E7B579;color:#0C1014;text-decoration:none;font-weight:600}@media(prefers-color-scheme:light){:root{background:#F4EEE5;color:#20272D}a{background:#80511D;color:#F4EEE5}}</style></head><body><main><h1>Sign-in complete</h1><p>Return to Beacon to finish signing in.</p><a href="$AUTH_RETURN_URI">Return to Beacon</a></main></body></html>"""
-        private val DARK_TAB_TOOLBAR = Color.rgb(21, 28, 34)
-        private val LIGHT_TAB_TOOLBAR = Color.rgb(236, 231, 222)
-        private val DARK_TAB_NAVIGATION = Color.rgb(12, 16, 20)
-        private val LIGHT_TAB_NAVIGATION = Color.rgb(244, 238, 229)
         private val JSON_MEDIA = "application/json; charset=utf-8".toMediaType()
         private val refreshLocks = ConcurrentHashMap<String, Mutex>()
+        private val refreshClaims = ConcurrentHashMap<String, RefreshClaim>()
         private val pendingAuthorization = AtomicReference<PendingNativeAuthorization?>()
 
         @Volatile internal var customTabLauncher: ((Context, Uri) -> Unit)? = null
@@ -395,10 +419,10 @@ class NativeAuth internal constructor(
 
         internal fun mapSignInFailure(error: Exception, cancelledOnResume: Boolean = false): NativeAuthException = when {
             error is NativeAuthException -> error
-            cancelledOnResume -> NativeAuthException(RESUME_CANCEL_MESSAGE, cause = error)
-            error is TimeoutCancellationException || error is SocketTimeoutException -> NativeAuthException(TIMEOUT_MESSAGE, cause = error)
-            error is IOException -> NativeAuthException(NETWORK_ERROR_MESSAGE, cause = error)
-            else -> NativeAuthException(GENERIC_ERROR_MESSAGE, cause = error)
+            cancelledOnResume -> NativeAuthException(NOT_FINISHED_MESSAGE, cause = error)
+            error is TimeoutCancellationException || error is SocketTimeoutException -> NativeAuthException(TIMEOUT_MESSAGE, cause = error, retryable = true)
+            error is IOException -> NativeAuthException(NETWORK_ERROR_MESSAGE, cause = error, retryable = true)
+            else -> NativeAuthException(NOT_FINISHED_MESSAGE, cause = error)
         }
 
         internal fun pkceChallenge(verifier: String): String = Base64.getUrlEncoder().withoutPadding().encodeToString(
@@ -417,7 +441,48 @@ class NativeAuth internal constructor(
                 ?: throw IllegalArgumentException("Native sign-in callback did not include a code")
         }
     }
+
+    private class RefreshClaim {
+        var active = 0
+        var failure: Pair<NativeBearerRecord, Throwable>? = null
+    }
 }
+
+/**
+ * Idea 83: every web link opens inside Beacon, in Beacon's own colours, the way sign-in already did, so Back returns to the same
+ * place in the chat instead of to a browser. A phone with no Custom Tab app gets Android's plain handler.
+ */
+internal fun openInBeaconTab(context: Context, uri: Uri, dark: Boolean? = null) {
+    // Should 7: a tab, a link and the sign-in all leave through BeaconActivity.startActivityForResult, which is what makes the
+    // one return from them free; a context that is not the screen is covered by the wide rule on the way in.
+    val night = dark ?: (context.resources.configuration.uiMode and Configuration.UI_MODE_NIGHT_MASK) == Configuration.UI_MODE_NIGHT_YES
+    val colorScheme = if (night) CustomTabsIntent.COLOR_SCHEME_DARK else CustomTabsIntent.COLOR_SCHEME_LIGHT
+    val colors = CustomTabColorSchemeParams.Builder()
+        .setToolbarColor(if (night) BEACON_TAB_TOOLBAR_DARK else BEACON_TAB_TOOLBAR_LIGHT)
+        .setNavigationBarColor(if (night) BEACON_TAB_NAVIGATION_DARK else BEACON_TAB_NAVIGATION_LIGHT)
+        .build()
+    val customTab = CustomTabsIntent.Builder()
+        .setShowTitle(true)
+        .setShareState(CustomTabsIntent.SHARE_STATE_OFF)
+        .setUrlBarHidingEnabled(false)
+        .setColorScheme(colorScheme)
+        .setColorSchemeParams(colorScheme, colors)
+        .build()
+    if (context !is Activity) customTab.intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+    try {
+        customTab.launchUrl(context, uri)
+    } catch (_: ActivityNotFoundException) {
+        context.startActivity(Intent(Intent.ACTION_VIEW, uri).apply {
+            if (context !is Activity) addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        })
+    }
+}
+
+// Beacon's two inks for the tab's own chrome, the pair the sign-in page has always worn.
+private val BEACON_TAB_TOOLBAR_DARK = Color.rgb(21, 28, 34)
+private val BEACON_TAB_TOOLBAR_LIGHT = Color.rgb(236, 231, 222)
+private val BEACON_TAB_NAVIGATION_DARK = Color.rgb(12, 16, 20)
+private val BEACON_TAB_NAVIGATION_LIGHT = Color.rgb(244, 238, 229)
 
 internal class PendingNativeAuthorization(
     private val closeListener: () -> Unit,

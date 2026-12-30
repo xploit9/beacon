@@ -60,8 +60,8 @@ internal fun openAssistantSettings(context: Context): Boolean {
  * Settings › Assistant: one row that says whether Beacon answers the phone's assist gesture and what that gives; [onOpen] goes to
  * Android's picker. The gesture itself differs between phones, so the row never names one. Android's picker lists the app as
  * Beacon whatever the assistant is called, so that is the name the row asks the owner to choose.
+ * [more] adds rows under the side button's own, in the same card (Settings › Assistant puts the lock-screen choice there).
  */
-/** [more] adds rows under the side button's own, in the same card (Settings › Assistant puts the lock-screen choice there). */
 @Composable internal fun PhoneAssistantSection(state: PhoneAssistantState, more: @Composable ColumnScope.() -> Unit = {}, onOpen: () -> Unit) {
     val active = state == PhoneAssistantState.Active
     SettingsSection(testTag = "phone-assistant-section") {
@@ -82,6 +82,9 @@ internal fun openAssistantSettings(context: Context): Boolean {
     val ui by vm.ui.collectAsStateWithLifecycle()
     val call by vm.app.calls.state.collectAsStateWithLifecycle()
     val context = androidx.compose.ui.platform.LocalContext.current
+    val activity = androidx.activity.compose.LocalActivity.current
+    // The widget, tile and headset routes open the app's own call entry with an explicit Call purpose; a system gesture still needs the chosen role.
+    val directCall = activity?.intent?.getStringExtra(EXTRA_ASSIST_PURPOSE) == AssistPurpose.Call.name
     // Read per gesture: the owner may have picked or dropped Beacon as the assistant since the last one.
     val assistantRole = androidx.compose.runtime.remember(issuedAt) { phoneAssistantState(context) == PhoneAssistantState.Active }
     val readiness = AssistReadiness(
@@ -90,14 +93,14 @@ internal fun openAssistantSettings(context: Context): Boolean {
         assistantRole = assistantRole,
     )
     val handled by androidx.compose.runtime.rememberUpdatedState(onHandled)
-    val activity = androidx.activity.compose.LocalActivity.current
     // The overlay's buttons name what they open; the gesture itself starts the call. A restarted process reads it from the intent.
     val target = androidx.compose.runtime.remember(issuedAt) {
         issuedAt?.let { at -> AssistGestures.target(at) ?: activity?.intent?.let { assistTargetOf(it.getStringExtra(EXTRA_ASSIST_PURPOSE), it.getStringExtra(EXTRA_ASSIST_SESSION), it.getStringExtra(EXTRA_ASSIST_PROFILE)) } } ?: AssistTarget()
     }
-    LaunchedEffect(issuedAt, readiness) {
+    LaunchedEffect(issuedAt, readiness, directCall) {
         val at = issuedAt ?: return@LaunchedEffect
-        var step = assistStep(readiness, at, System.currentTimeMillis())
+        val direct = if (directCall && target.purpose == AssistPurpose.Call) readiness.copy(assistantRole = true) else readiness
+        var step = assistStep(direct, at, System.currentTimeMillis())
         if (step == AssistStep.Wait) {
             // Nothing changes for the whole window: the app did not become ready in time.
             delay((at + ASSIST_WINDOW_MILLIS + 1 - System.currentTimeMillis()).coerceAtLeast(0))
@@ -105,14 +108,16 @@ internal fun openAssistantSettings(context: Context): Boolean {
         }
         handled()
         when (assistAction(step, target.purpose)) {
-            // A phone that locked while the app got ready asks for the unlock first; the call starts only unlocked.
-            AssistAction.StartCall -> if (dev.hermes.android.phone.deviceLockedNow(context)) AssistUnlockActivity.open(context, target) else vm.callBeacon()
+            // Locked or not the call starts at once; the call service reads the lock as it starts and a locked conversation is
+            // untrusted (voice/CallTrust.kt): it talks, and what is private asks for the unlock first.
+            AssistAction.StartCall -> vm.callBeacon()
             AssistAction.ShowCall -> vm.openCurrentCall()
+            AssistAction.ReadyToCall -> vm.toggleSessions(true)
             AssistAction.OpenAssistant -> vm.openAssistant()
-            AssistAction.OpenChat -> {
-                vm.tab("Chat")
+            // The overlay said why the call failed; cleared here, or the app would leave this page for the failed call's chat.
+            AssistAction.VoiceSettings -> { vm.app.calls.dismissFailure(call.callId); vm.openAssistantVoice() }
+            AssistAction.OpenChat ->
                 vm.openConversation(org.json.JSONObject().put("session_id", target.session).put("profile", target.profile))
-            }
             AssistAction.Expired -> vm.notice("$currentAssistantName didn't open in time. Try again.")
             AssistAction.None -> Unit
         }

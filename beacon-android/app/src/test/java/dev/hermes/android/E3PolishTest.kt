@@ -1,5 +1,6 @@
 package dev.hermes.android
 
+import dev.hermes.android.core.LiveAssistantBoundary
 import dev.hermes.android.core.json
 import dev.hermes.android.data.liveUsageIsEmpty
 import dev.hermes.android.data.usageWithStoredTotals
@@ -21,13 +22,45 @@ class E3PolishTest {
         assertEquals("new provider", "", reloadedEffort(open, "chat-a", json("model" to "model-a", "model_provider" to "provider-b")))
     }
 
+    /** Row 489: a chat drawn from a copy that names no model keeps its level when Hermes' row names it for the first time. */
+    @Test fun namingTheModelForTheFirstTimeKeepsTheLevel() {
+        val row = json("model" to "model-a", "model_provider" to "provider-a")
+        val unread = ChatState(sessionId = "chat-a", sessionReasoningEffort = "high")
+        assertEquals("high", reloadedEffort(unread, "chat-a", row))
+        assertEquals("another chat", "", reloadedEffort(unread, "chat-b", row))
+        // A level picked on that copy is not Hermes' word: the row that says no level clears it, and Hermes is read.
+        assertEquals("a pick", "", reloadedEffort(chatWithReasoningSelection(unread, "high"), "chat-a", row))
+        assertEquals("a pick on a named model", "", reloadedEffort(chatWithReasoningSelection(unread.copy(raw = json("model" to "model-a")), "high"), "chat-a", row))
+        // Kept for the next reply: the raw its frames write. renderSession shows the kept pick itself, ahead of this.
+        assertEquals("a kept pick", "", reloadedEffort(unread.copy(raw = checkNotNull(deferredPickFields(unread.raw, "", "", "high"))), "chat-a", row))
+        // A named model that lacks only its provider is judged as before: nothing was drawn from an unread copy.
+        assertEquals("only the provider unread", "", reloadedEffort(unread.copy(raw = json("model" to "model-a")), "chat-a", row))
+    }
+
+    /** Row 489: a stored row without a provider is the same model, so the level read for it stays. */
+    @Test fun aRowWithoutAProviderKeepsTheOneAlreadyReadForItsModel() {
+        val read = json("session_id" to "chat-a", "model" to "model-a", "model_provider" to "provider-a")
+        fun provider(session: String, model: String) = mergeChatProjection(read, json("session_id" to session, "model" to model)).optString("model_provider")
+        assertEquals("provider-a", provider("chat-a", "model-a"))
+        assertEquals("another model", "", provider("chat-a", "model-b"))
+        assertEquals("another chat", "", provider("chat-b", "model-a"))
+    }
+
+    @Test fun aReconciledSaveWithAnotherModelDropsTheLastModelsProvider() {
+        val shown = ChatState(sessionId = "chat-a", raw = json("session_id" to "chat-a", "model" to "model-a", "model_provider" to "provider-a"))
+        fun provider(model: String) = liveAfterEvent(shown, "state_saved", json("session" to json("session_id" to "chat-a", "model" to model)),
+            false, LiveAssistantBoundary(), { 0L })!!.raw.optString("model_provider")
+        assertEquals("provider-a", provider("model-a"))
+        assertEquals("another model", "", provider("model-b"))
+    }
+
     @Test fun providerOnlyRowUsesTheCachedRuntimeEffortOnReopenAndColdStart() {
         val row = json("session_id" to "chat-a", "model_config" to """{"provider":"fixture"}""")
         val defaults = "max"
         val runtime = json("value" to "xhigh")
         for (previous in listOf(ChatState(), ChatState(sessionId = "chat-b", sessionReasoningEffort = "low"))) {
             val effort = reloadedEffort(previous, "chat-a", row, runtime)
-            assertEquals("Extra high", reasoningLevelLabel(chatReasoningLabel(effort, "", defaults)))
+            assertEquals("XHigh", reasoningLevelLabel(chatReasoningLabel(effort, "", defaults)))
         }
         assertEquals("", reloadedEffort(ChatState(), "chat-b", row, null))
     }

@@ -2,6 +2,7 @@ package dev.hermes.android
 
 import java.io.File
 import java.nio.file.Files
+import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
@@ -16,6 +17,29 @@ class CameraReservationSweepTest {
 
     private fun pending(reservation: File, owner: String): File =
         cameraPendingMarker(reservation).apply { writeText(owner) }
+
+    @Test fun purgingAChatAndItsAccountLeavesOtherOriginalsAlone() {
+        val root = folder()
+        val camera = File(root, "camera").apply { mkdirs() }
+        val account = dev.hermes.android.core.Scope("https://hermes.example.com", "first", "work")
+        val other = account.copy(owner = "second")
+        fun shot(index: Int, chat: dev.hermes.android.core.Scope): File =
+            File(camera, "IMG_20200101_00000$index.jpg").aged(System.currentTimeMillis(), 1).also {
+                pending(it, "7\nadmission:${chat.key}\n${java.util.UUID.randomUUID()}\n${chat.copy(profile = "", session = "").key}")
+            }
+        val first = shot(1, account.session("first"))
+        val second = shot(2, account.session("second"))
+        val unrelated = shot(3, other.session("first"))
+        assertEquals(3, cameraReservations(root).size)
+        purgeCameraReservations(root, account.session("first"))
+        assertFalse(first.exists())
+        assertTrue(second.exists())
+        purgeCameraReservations(root, account)
+        assertFalse(second.exists())
+        assertTrue(unrelated.exists())
+        deleteCameraReservation(unrelated)
+        assertTrue(cameraReservations(root).isEmpty())
+    }
 
     @Test fun aCapturedReservationStaysWhileItsTaskCanStillDeliverTheResult() {
         val now = System.currentTimeMillis()
@@ -35,6 +59,17 @@ class CameraReservationSweepTest {
         sweepTemporaryCache(camera.parentFile, now) { false }
         assertFalse(shot.exists())
         assertFalse(marker.exists())
+    }
+
+    @Test fun aShareCutShortLeavesNoCopyAfterEitherSweep() {
+        val now = System.currentTimeMillis()
+        val cache = folder()
+        val first = File(cache, "share123.data").aged(now, 1)
+        sweepTemporaryCache(cache, now) { false }
+        assertFalse(first.exists())
+        val second = File(cache, "share456.data").aged(now, 1)
+        forgetUnfinishedInput(cache, now)
+        assertFalse(second.exists())
     }
 
     @Test fun anAgedEmptyReservationIsSweptEvenWithALiveMarker() {
@@ -87,9 +122,11 @@ class CameraReservationSweepTest {
         val now = System.currentTimeMillis()
         val cache = folder()
         val temporary = File(cache, "upload-1.data").aged(now, 1)
+        val voice = File(cache, "voice-note-1.m4a").aged(now, 1)
         val kept = File(cache, "keep-1.data").aged(now, 1)
         sweepTemporaryCache(cache, now) { true }
         assertFalse(temporary.exists())
+        assertFalse("a voice note left in the cache is swept", voice.exists())
         assertTrue(kept.isFile)
     }
 }

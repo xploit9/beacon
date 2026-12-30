@@ -4,8 +4,11 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.SharedFlow
 import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.launch
 
@@ -13,6 +16,8 @@ import kotlinx.coroutines.launch
 internal const val REACH_SUSPECT_MS = 2_000L
 /** tailnet-129: how long that probe (Hermes' status, on a connection of its own) may take; no answer by then means out of reach. */
 internal const val REACH_PROBE_MS = 3_000L
+/** How long the line the app shares may still say nothing once a new line has answered; then it is dead. */
+internal const val SHARED_LINE_GRACE_MS = 2_000L
 internal typealias SignInPermit = (() -> Unit) -> Boolean
 private val unrestricted: SignInPermit = { it(); true }
 
@@ -27,6 +32,17 @@ private val unrestricted: SignInPermit = { it(); true }
 object HermesReach {
     private val unreachable = MutableStateFlow<Set<String>>(emptySet())
     val origins: StateFlow<Set<String>> = unreachable.asStateFlow()
+    private val refused = MutableStateFlow<Set<String>>(emptySet())
+    internal val refusedOrigins: StateFlow<Set<String>> = refused.asStateFlow()
+    /**
+     * S1: doors that refused a socket, by scope key (origin, owner and profile — never the session, so one profile's refusal cannot speak for
+     * another), each with when it refused and what it answered. A shut door is asked once, not four times, until a socket for that scope is
+     * taken again — or the mark is older than [NATIVE_DOOR_QUICK_REPEAT_AGE_MS], when the quick repeats come back ([admissionPauses]). L2: a
+     * gateway that is down answers the ticket instead, and that mark answers the reads and the opening, never the ask count.
+     */
+    private val shutDoors = mutableMapOf<String, Pair<Long, Throwable>>()
+    private val openedDoors = MutableSharedFlow<String>(extraBufferCapacity = 8)
+    internal val doorsTaken: SharedFlow<String> = openedDoors.asSharedFlow()
     private val lock = Any()
     private class Answer(val at: Long)
     private val lastAnswer = mutableMapOf<String, Answer>()
@@ -34,7 +50,7 @@ object HermesReach {
     private val markedAt = mutableMapOf<String, Long>()
     private val probing = mutableSetOf<String>()
     private val openStalls = mutableSetOf<String>()
-    private val probes = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    private val probes = CoroutineScope(SupervisorJob() + Dispatchers.IO + dev.hermes.android.storageFailures)
     /** The clock answers are timed on. */
     internal fun nowMs(): Long = System.nanoTime() / 1_000_000
     @Volatile internal var recordStall: ((StallPermit, out: Boolean) -> Boolean)? = null
@@ -42,7 +58,23 @@ object HermesReach {
     fun failed(origin: String, error: Throwable) = failed(origin, error, null)
 
     internal fun failed(origin: String, error: Throwable, stalls: StallPermit?) {
-        if (requestNeverSent(error)) synchronized(lock) { mark(origin, stalls) }
+        if (requestNeverSent(error)) synchronized(lock) {
+            val refusedCause = generateSequence(error) { it.cause }.take(8).any {
+                it is java.net.ConnectException && it.message.orEmpty().contains("refused", ignoreCase = true)
+            }
+            if (refusedCause) refused.value += origin else refused.value -= origin
+            mark(origin, stalls)
+        }
+    }
+
+    /** 219: Tailscale itself answers for a computer whose Hermes does not run. Hermes' own 502 (a provider failed) is JSON. */
+    internal fun answeredForHermes(origin: String, status: Int, contentType: String?): Boolean =
+        status in 502..504 && contentType?.contains("json", ignoreCase = true) != true && tailnetOrigin(origin)
+
+    /** 219: that answer is a refusal, until Hermes answers. */
+    internal fun notRunning(origin: String, stalls: StallPermit?) = synchronized(lock) {
+        refused.value += origin
+        mark(origin, stalls)
     }
 
     fun answered(origin: String) { answered(origin, null) }
@@ -59,6 +91,7 @@ object HermesReach {
         lastAnswer[origin] = Answer(nowMs())
         if (origin in openStalls && record(stalls, false)) openStalls -= origin
         markedAt -= origin
+        refused.value -= origin
         if (origin in unreachable.value) unreachable.value -= origin
     }
 
@@ -87,13 +120,13 @@ object HermesReach {
         var job: Job? = null
         permit {
             synchronized(lock) {
-                if (origin.isNotBlank() && origin !in unreachable.value &&
+                if (origin.isNotBlank() &&
                     (freshSince == null || !answeredLocked(origin, freshSince)) && probing.add(origin)) {
                     val observed = lastAnswer[origin]
                     job = probes.launch {
                         try {
                             if (permit {} && !probe()) permit {
-                                synchronized(lock) { if (lastAnswer[origin] === observed) mark(origin, stalls) }
+                                synchronized(lock) { if (lastAnswer[origin] === observed && origin !in unreachable.value) mark(origin, stalls) }
                             }
                         } finally { synchronized(lock) { probing.remove(origin) } }
                     }
@@ -111,5 +144,39 @@ object HermesReach {
         markedAt[origin] = System.nanoTime()
         if (record(stalls, true)) openStalls += origin
         if (origin !in unreachable.value) unreachable.value += origin
+    }
+
+    /**
+     * K2: how long ago the door for [key] refused the socket itself ([socketRefusedAtTheDoor], a 5xx from what stands in front of Hermes
+     * included), or null while it is open or only answered the ticket. A connect asks its four quick ways until a socket's own refusal shuts the door: L2's
+     * ticket answer comes in the same words from a 1.2.0 plugin that is only busy at a start (CHAT-121), and that busy moment is what the four are for.
+     */
+    internal fun doorRefusedFor(key: String, now: Long = nowMs()): Long? = synchronized(lock) {
+        shutDoors[key]?.takeIf { socketRefusedAtTheDoor(it.second) }?.let { now - it.first }
+    }
+
+    internal fun shutDoor(key: String, refusal: Throwable, at: Long = nowMs()) = synchronized(lock) {
+        if (key.isNotBlank()) shutDoors[key] = at to refusal
+    }
+    /** G2b: the refusal this door gave [withinMs] ago while it is still shut; a read that refreshes by itself takes it as its answer. */
+    internal fun doorJustRefused(key: String, withinMs: Long, now: Long = nowMs()): Throwable? = synchronized(lock) {
+        shutDoors[key]?.takeIf { now - it.first <= withinMs }?.second
+    }
+
+    /** A socket for [key] opened: the door is taken again, said once, so a later refusal marks it afresh. */
+    internal fun doorTaken(key: String) = synchronized(lock) {
+        if (shutDoors.remove(key) != null) openedDoors.tryEmit(key)
+    }
+
+    /** A sign-out: what the old one refused says nothing about the new one. */
+    internal fun forgetDoors() = synchronized(lock) { shutDoors.clear() }
+
+    /**
+     * L3: a new line keeps its doors, made a minute old: the next connect asks its four quick ways again, a read that refreshes asks, and the
+     * first socket still says the door is open ([doorTaken]).
+     */
+    internal fun ageDoors(now: Long = nowMs()) = synchronized(lock) {
+        val old = now - NATIVE_DOOR_QUICK_REPEAT_AGE_MS
+        for ((key, door) in shutDoors.entries.toList()) shutDoors[key] = old to door.second
     }
 }

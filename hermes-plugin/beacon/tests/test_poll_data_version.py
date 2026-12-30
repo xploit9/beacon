@@ -36,7 +36,9 @@ def test_long_poll_skips_the_query_when_data_version_is_unchanged(harness, monke
     started = time.monotonic()
     response = client.get(EVENTS, params={'wait': 1.0})
 
-    assert response.status_code == 200 and response.json() == {'events': [], 'next_cursor': 0}
+    body = response.json()
+    assert isinstance(body.pop('profiles_revision'), str)  # 193: every answer carries the profile-list revision
+    assert response.status_code == 200 and body == {'events': [], 'next_cursor': 0}
     assert time.monotonic() - started >= 0.9  # it really waited about twenty ticks
     # One query for the snapshot and one right after the version was first read; the quiet ticks ran no query.
     assert len(queries) == 2
@@ -67,8 +69,8 @@ def test_long_poll_sees_a_notice_committed_between_its_snapshot_and_its_first_wa
     original = api._notices_after
     state = {'first': True, 'event': None}
 
-    def commit_after_the_snapshot(owner, provider, profile, after, principal):
-        result = original(owner, provider, profile, after, principal)
+    def commit_after_the_snapshot(owner, provider, profile, after, principal, device=''):
+        result = original(owner, provider, profile, after, principal, device)
         if state['first']:
             state['first'] = False
             state['event'] = api.mobile.invitation('owner', 'default', 'native-stored', 'Raced')
@@ -123,9 +125,20 @@ def test_long_poll_upkeep_runs_again_after_the_shared_window(harness, monkeypatc
     assert seen['watch'] == 2
 
 
-def test_immediate_polls_always_run_the_upkeep(harness, monkeypatch):
+def test_immediate_polls_share_one_upkeep_pass_like_long_polls(harness, monkeypatch):
     api, client, _, _, _ = harness
     seen = quiet_upkeep(api, monkeypatch)
     for _ in range(3):
         assert client.get(EVENTS).status_code == 200
-    assert seen == {'watch': 3, 'history': 3, 'callbacks': 3}
+    # 473: the probe after a failure and its long poll share the pass, so three immediate polls cost the same as one.
+    assert seen == {'watch': 1, 'history': 1, 'callbacks': 1}
+
+
+def test_a_probe_leaves_the_next_polls_upkeep_after_the_window(harness, monkeypatch):
+    api, client, _, _, _ = harness
+    seen = quiet_upkeep(api, monkeypatch)
+    monkeypatch.setattr(api, 'POLL_MAINTENANCE_SECONDS', 0.05)
+    assert client.get(EVENTS).status_code == 200
+    time.sleep(0.1)
+    assert client.get(EVENTS).status_code == 200
+    assert seen == {'watch': 2, 'history': 2, 'callbacks': 2}

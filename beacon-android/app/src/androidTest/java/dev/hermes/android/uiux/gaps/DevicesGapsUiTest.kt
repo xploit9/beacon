@@ -1,11 +1,24 @@
 package dev.hermes.android.uiux.gaps
 
 import androidx.activity.ComponentActivity
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.ui.Modifier
 import androidx.compose.ui.test.*
 import androidx.compose.ui.test.junit4.createAndroidComposeRule
+import androidx.test.core.app.ApplicationProvider
+import dev.hermes.android.AppState
+import dev.hermes.android.BeaconApplication
+import dev.hermes.android.BeaconViewModel
+import dev.hermes.android.NativeExperienceFixture
+import dev.hermes.android.core.json
+import dev.hermes.android.core.string
+import dev.hermes.android.data.NativePairing
 import dev.hermes.android.data.PairedDevice
 import dev.hermes.android.ui.DevicesList
 import dev.hermes.android.ui.DevicesSettingsSection
+import kotlinx.coroutines.runBlocking
 import org.junit.Assert.*
 import org.junit.Rule
 import org.junit.Test
@@ -92,6 +105,32 @@ class DevicesGapsUiTest {
         compose.onNodeWithTag("settings-section:Devices").assertIsDisplayed()
         compose.onNodeWithText("Reconnect to see devices").assertDoesNotExist()
         compose.onNodeWithTag("settings-devices-refresh").assertDoesNotExist()
+    }
+
+    /** From the tap to Hermes and back: the app's own gate once refused this request, and the page said "Couldn't remove" every time. */
+    @Test fun removeAllOtherPhonesTakesThemOffTheList() = withClientlessVm(compose) { vm ->
+        val app = ApplicationProvider.getApplicationContext<BeaconApplication>()
+        val fixture = NativeExperienceFixture()
+        try {
+            assertEquals("device-123", runBlocking { NativePairing.link(app, fixture.client) })
+            fixture.pairedDevices += json("device_id" to "old-1", "name" to "Old phone", "last_seen" to "2026-10-21T00:00:00Z")
+            compose.runOnIdle {
+                BeaconViewModel::class.java.getDeclaredField("client").apply { isAccessible = true }.set(vm, fixture.client)
+                vm.stateFlowNamed<AppState>("_ui").value = AppState(origin = fixture.scope.origin, owner = fixture.scope.owner, profile = fixture.scope.profile,
+                    authenticated = true, connected = true, restoringSession = false)
+            }
+            compose.showPage { Column(Modifier.verticalScroll(rememberScrollState())) { DevicesSettingsSection(vm, pluginAbsent = false) } }
+            compose.waitUntil(15_000) { compose.onAllNodesWithText("Old phone").fetchSemanticsNodes().isNotEmpty() }
+            compose.onNodeWithTag("devices-remove-others").performScrollTo().performClick()
+            compose.onNodeWithTag("settings-devices-remove-others-confirm").performClick()
+            compose.waitUntil(15_000) { compose.onAllNodesWithText("Old phone").fetchSemanticsNodes().isEmpty() }
+            compose.onNodeWithTag("settings-device-device-123").assertExists()
+            compose.onNodeWithText("Couldn't remove the other phones. Try again.").assertDoesNotExist()
+            assertEquals(listOf("device-123"), fixture.pairedDevices.map { it.string("device_id") })
+        } finally {
+            NativePairing.takeDeviceId(app, fixture.scope)
+            compose.runOnUiThread { fixture.client.closeNative() }
+        }
     }
 
     @Test fun withoutAConnectionTheSectionOffersReconnectAndNoList() = withClientlessVm(compose) { vm ->

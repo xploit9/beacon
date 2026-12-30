@@ -1,5 +1,7 @@
 package dev.hermes.android.voice
 
+import dev.hermes.android.data.validVoiceOption
+
 import okhttp3.Request
 import org.json.JSONArray
 import org.json.JSONObject
@@ -17,44 +19,52 @@ internal object GeminiWire {
         return VoiceProviderRequest(Request.Builder().url(LIVE_URL).header("x-goog-api-key", apiKey).build(),"gemini")
     }
 
-    fun modelRequest(apiKey: String): VoiceProviderRequest {
+    /** A call-scoped Hermes token authenticates as the API key would, through Authorization: Token. */
+    fun tokenRequest(token: String): VoiceProviderRequest {
+        require(validProviderKey(token)) { "Invalid voice token" }
+        return VoiceProviderRequest(Request.Builder().url(LIVE_URL).header("Authorization", "Token $token").build(),"gemini")
+    }
+
+    fun modelRequest(apiKey: String, next: String? = null): VoiceProviderRequest {
         require(validProviderKey(apiKey)) { "Invalid provider key" }
-        return VoiceProviderRequest(Request.Builder().url("$API_BASE/models?pageSize=1000").header("x-goog-api-key", apiKey).build(),"gemini")
+        return catalogRequest("$API_BASE/models?pageSize=1000", apiKey, "pageToken", next)
     }
 
-    fun voiceRequest(apiKey: String): VoiceProviderRequest {
+    fun voiceRequest(apiKey: String, next: String? = null, all: Boolean = false): VoiceProviderRequest {
         require(validProviderKey(apiKey)) { "Invalid provider key" }
-        return VoiceProviderRequest(Request.Builder().url("$API_BASE/voices?type=prebuilt&page_size=1000").header("x-goog-api-key", apiKey).build(),"gemini")
+        val language = if (all) "" else "&language_code=en-US"
+        return catalogRequest("$API_BASE/voices?type=prebuilt&page_size=1000$language", apiKey, "page_token", next)
     }
 
-    // shortcut: Google gives no capability flag for conversational live, so these names are matched; revisit if one appears.
-    private val NOT_CONVERSATIONAL = Regex("transcribe|translate|robotics", RegexOption.IGNORE_CASE)
-    fun models(value: JSONObject): List<String> {
-        val rows = value.optJSONArray("models") ?: return emptyList()
-        return (0 until rows.length()).mapNotNull { index ->
-            val row = rows.optJSONObject(index) ?: return@mapNotNull null
-            val methods = row.optJSONArray("supportedGenerationMethods") ?: return@mapNotNull null
-            val supportsLive = (0 until methods.length()).any { methods.optString(it) == "bidiGenerateContent" }
-            row.optString("name").takeIf { supportsLive && safeCatalogValue(it) && it.startsWith("models/") && !NOT_CONVERSATIONAL.containsMatchIn(it + " " + row.optString("displayName")) }
-        }.distinct()
+    private fun catalogRequest(url: String, apiKey: String, token: String, next: String?): VoiceProviderRequest {
+        val builder = Request.Builder().url(url).header("x-goog-api-key", apiKey)
+        if (next != null) builder.url(builder.build().url.newBuilder().addQueryParameter(token, next).build())
+        return VoiceProviderRequest(builder.build(), "gemini")
     }
 
-    private val LIVE_VOICE = Regex("[A-Za-z]{2,40}")
-    fun voices(value: JSONObject): List<String> {
-        val rows = value.optJSONArray("voices") ?: return emptyList()
-        return (0 until rows.length()).mapNotNull { index ->
-            val row = rows.optJSONObject(index) ?: return@mapNotNull null
-            // Live voices are single names (Puck, Aoede); locale variants such as ar-001-advisor-1 and lowercase copies are not.
-            row.optString("id").takeIf { row.optString("type") == "prebuilt" && it.matches(LIVE_VOICE) }?.replaceFirstChar(Char::titlecase)
-        }.distinctBy { it.lowercase() }
+    private fun catalogRows(value: JSONObject, rows: String, id: String) = value.optJSONArray(rows)?.let { list ->
+        (0 until list.length()).mapNotNull(list::optJSONObject).mapNotNull { row ->
+            row.optString(id).takeIf(::validVoiceOption)?.let { it to row }
+        }
+    }.orEmpty()
+
+    private fun catalogModels(value: JSONObject, method: String) = catalogRows(value, "models", "name").filter { (_, row) ->
+        row.optJSONArray("supportedGenerationMethods")?.let { methods -> (0 until methods.length()).any { methods.optString(it) == method } } == true
     }
+
+    fun models(value: JSONObject): List<String> = catalogModels(value, "bidiGenerateContent").map { it.first }.distinct()
+    fun speechModels(value: JSONObject): List<String> = catalogModels(value, "generateContent").map { it.first }
+        .filter { "tts" in it.lowercase() }.distinct()
+    fun modelNames(value: JSONObject) = catalogModels(value, "bidiGenerateContent").associate { (id, row) -> id to row.optString("displayName") }
+    fun voices(value: JSONObject): List<String> = catalogRows(value, "voices", "id").map { it.first }.distinct()
+    fun voiceNames(value: JSONObject) = catalogRows(value, "voices", "id").associate { (id, row) -> id to row.optString("display_name") }
+    fun voiceStyles(value: JSONObject) = catalogRows(value, "voices", "id").associate { (id, row) -> id to providerVoiceStyle(row.optString("description")) }
 
     fun pickToolId(tools: JSONArray, name: String): String? =
         (0 until tools.length()).mapNotNull(tools::optJSONObject).singleOrNull { it.optString("name") == name }
             ?.optString("tool_id")?.takeIf { it.matches(Regex("[a-f0-9]{64}")) }
 
     private fun validProviderKey(value: String) = value.isNotBlank() && value.length <= 8192 && value.none { it.isWhitespace() || it.isISOControl() }
-    private fun safeCatalogValue(value: String) = value.length in 1..200 && value.all { it.isLetterOrDigit() || it in "._/-" }
     internal fun ownerFirstName(context:JSONObject):String {
         if(context.has("owner_first_name")) return context.optString("owner_first_name").trim().take(40)
         val token=context.optString("owner_display_name").trim().split(Regex("\\s+")).firstOrNull().orEmpty()
@@ -100,7 +110,7 @@ internal object GeminiWire {
             }
             else -> {
                 require(name in setOf("hermes_search","hermes_memory")&&keys==setOf("query")) { "$name takes exactly one argument, query" }
-                val query=args.getString("query");require(args.opt("query") is String&&query.isNotBlank()&&query.length<=2000) { "query must be text of 1 to 2000 characters" }
+                val query=args.getString("query");require(args.opt("query") is String&&query.isNotBlank()&&query.codePointCount(0,query.length)<=1024) { "query must be text of 1 to 1024 characters" }
                 NativeVoiceRead(if(name=="hermes_search") "web_search" else "memory_recall",if(name=="hermes_search") "search" else "memory",JSONObject().put("query",query))
             }
         }
@@ -113,7 +123,7 @@ internal object GeminiWire {
         val name=ownerFirstName(context)
         val language=CallInstruction.language(context)
         return buildString {
-            append("The app's call-start note is not the owner's speech. Answer that note once, out loud, as ").append(dev.hermes.android.data.currentAssistantName)
+            append("The app's call-start note is not the owner's speech. Answer that note once, out loud, as ").append(CallInstruction.assistant(context))
             append(", with one short, warm greeting in the language Hermes' memory of the owner or the persona says they prefer, otherwise ").append(language)
             append(if(name.isNotEmpty()) ", addressing the owner as ${JSONObject.quote(name)}" else ", without using any name")
             append(", suited to the owner's time of day in the note, and end with a brief offer to help. Use no tool for the greeting.")
@@ -152,8 +162,8 @@ internal object GeminiWire {
             fields("tool_id" to text(),"arguments" to text("The tool's arguments as a JSON object string")), names("tool_id","arguments")))
         add(function("tool_status", "Read the current state of an earlier tool request by its request_id. It never runs anything again.", fields("request_id" to text()), names("request_id")))
         add(function("get_visual_state", "Read whether the camera or screen is being shared and how fresh the last frame sent to you is.", JSONObject(), JSONArray()))
-        if(capable(context,"web_search")) add(function("hermes_search", "Quick web search through the owner's Hermes; returns sources.", fields("query" to text()), names("query")))
-        if(capable(context,"memory_recall")) add(function("hermes_memory", "Search what Hermes remembers about the owner.", fields("query" to text()), names("query")))
+        if(capable(context,"web_search")) add(function("hermes_search", "Quick web search through the owner's Hermes; returns sources.", fields("query" to text("At most 1024 characters")), names("query")))
+        if(capable(context,"memory_recall")) add(function("hermes_memory", "Search what Hermes remembers about the owner.", fields("query" to text("At most 1024 characters")), names("query")))
         if(capable(context,"skills")) add(function("hermes_skills", "List the owner's enabled Hermes skills by an optional query, or read one skill by its exact name before following it.",
             fields("query" to text(),"name" to text()), null))
         if(capable(context,"profile_context")) add(function("hermes_context", "Read this call's profile as Hermes has it now: personality, preferences and memory status.", JSONObject(), null))
@@ -196,18 +206,28 @@ internal object GeminiWire {
         val rows=JSONArray()
         replies.forEachIndexed { i,reply ->
             // A lost link's cause is for the call's own diagnostics, not the model.
-            val copied=JSONObject(reply.result.toString()).apply { remove("scheduling");remove("willContinue");remove(QUIET_STATE);remove("cause_class") }
+            // The chats an answer names are told by their titles: an id is never read out.
+            val copied=(named(JSONObject(reply.result.toString())) as JSONObject).apply { remove("scheduling");remove("willContinue");remove(QUIET_STATE);remove("cause_class") }
             rows.put(JSONObject().put("id",reply.id).put("name",reply.name).put("scheduling",if(prompt&&i==replies.lastIndex) "WHEN_IDLE" else "SILENT")
                 .put("willContinue",resultTurn(reply.result)!=ResultTurn.Final).put("response",copied))
         }
         return JSONObject().put("toolResponse",JSONObject().put("functionResponses",rows))
     }
+    private fun named(value:Any?):Any? = value.also {
+        when(value) {
+            is JSONObject -> value.keys().asSequence().toList().forEach { value.put(it,named(value.get(it))) }
+            is JSONArray -> (0 until value.length()).forEach { value.put(it,named(value.get(it))) }
+        }
+    }.let { if(it is String) dev.hermes.android.ui.withSessionNames(it,inCode=true) else it }
     fun delay(attempt: Int): Long = (500L shl attempt.coerceIn(0,4)).coerceAtMost(8000)
     fun validAudio(mime: String, size: Int):Boolean {
         val parts=mime.split(';').map(String::trim)
         return parts.firstOrNull()=="audio/pcm"&&parts.drop(1).toSet()==setOf("rate=$OUTPUT_RATE")&&size in 2..192000&&size%2==0
     }
 }
+
+internal fun providerVoiceStyle(description: String): String =
+    description.trim().takeWhile { it.isLetter() || it == '-' }.let { if (it == "Clear") "Clear voice" else it }
 
 
 /** The call's own mark on a state the model should only learn (never sent to it): one spoken link state per outage (device round 2). */

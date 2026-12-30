@@ -4,7 +4,6 @@ import dev.hermes.android.core.json
 import dev.hermes.android.tasks.ScheduleFormat
 import dev.hermes.android.ui.ScheduleCardClock
 import dev.hermes.android.ui.scheduleCardClock
-import dev.hermes.android.ui.scheduleNextIsRelative
 import dev.hermes.android.ui.scheduleReference
 import dev.hermes.android.ui.scheduleZoneCity
 import dev.hermes.android.ui.scheduleZoneNamed
@@ -32,7 +31,6 @@ class ScheduleClockTest {
         val card = cron("0 8 * * *", lisbon, "Asia/Dubai", winter)
         assertEquals("Every day at 12:00 PM", card.description)
         assertEquals("8:00 AM", card.inHermesClock)
-        assertEquals(ZoneId.of("Asia/Dubai"), card.zone)
         assertFalse(card.zoneNamed)
         assertEquals("Lisbon", card.zoneLabel)
     }
@@ -70,7 +68,6 @@ class ScheduleClockTest {
         val card = cron("*/15 7-21 * * *", lisbon, "Asia/Dubai", winter)
         assertEquals("Every 15 minutes, 7:00 AM–10:00 PM", card.description)
         assertTrue(card.zoneNamed)
-        assertEquals(ZoneId.of(lisbon), card.zone)
         assertNull(card.inHermesClock)
         assertEquals("Lisbon", card.zoneLabel)
     }
@@ -80,7 +77,6 @@ class ScheduleClockTest {
         val monday = cron("0 23 * * 1", lisbon, "Asia/Dubai", winter)
         assertTrue(monday.zoneNamed)
         assertEquals("Every Monday at 11:00 PM", monday.description)
-        assertEquals(ZoneId.of(lisbon), monday.zone)
         // The same rule is converted when the day does not change.
         val noon = cron("0 9 * * 1-5", lisbon, "Asia/Dubai", winter)
         assertFalse(noon.zoneNamed)
@@ -149,7 +145,6 @@ class ScheduleClockTest {
             assertEquals("Every day at 8:00 AM", card.description)
             assertNull(card.inHermesClock)
             assertFalse(card.zoneNamed)
-            assertEquals(ZoneId.of("Asia/Dubai"), card.zone)
         }
     }
 
@@ -161,14 +156,10 @@ class ScheduleClockTest {
         assertEquals("8:00 AM in Lisbon", scheduleZoneNamed("8:00 AM", "Lisbon", "{0} in {1}"))
     }
 
-    @Test fun theRuleIsReadAtTheNextRunAndAnUnnamedRelativeNextRunNeedsNoZone() {
+    @Test fun theRuleIsReadAtTheNextRun() {
         val now = Instant.parse("2026-01-15T10:00:00Z")
         assertEquals(Instant.parse("2026-01-16T08:00:00Z"), scheduleReference("2026-01-16T08:00:00+00:00", now))
         assertEquals(now, scheduleReference("", now))
         assertEquals(now, scheduleReference("soon", now))
-        assertTrue(scheduleNextIsRelative("2026-01-15T10:30:00+00:00", now))
-        assertTrue(scheduleNextIsRelative("2026-01-15T09:00:00+00:00", now))
-        assertTrue(scheduleNextIsRelative("", now))
-        assertFalse(scheduleNextIsRelative("2026-01-15T12:00:00+00:00", now))
     }
 }

@@ -16,6 +16,6 @@ class QueuedUxTest {
     @Test fun profilesAndBotsHaveDistinctRoutes() {
         assertEquals(NavigationRoute("More", "Bots"), navigationRoute("Bots"))
         assertEquals(NavigationRoute("More"), navigationRoute("Settings"))
-        assertEquals("category:Profiles & model", settingsParent("Profiles"))
+        assertEquals("Profiles", settingsRoute("Profiles"))
     }
 }

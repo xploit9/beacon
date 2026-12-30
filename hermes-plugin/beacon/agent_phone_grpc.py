@@ -116,7 +116,7 @@ def _one(d, num, default=None):
 PNG, RGBA8888, RGB888 = 0, 1, 2
 KEYDOWN, KEYUP, KEYPRESS = 0, 1, 2
 USB, EVDEV, XKB, WIN, MAC = 0, 1, 2, 3, 4
-SHUTDOWN, TERMINATE = 5, 7
+RUNNING, PAUSED, SHUTDOWN, TERMINATE = 1, 3, 5, 7
 
 # (message, field, number) used by this module; check_proto() compares them with a shipped proto.
 FIELDS = (
@@ -130,7 +130,7 @@ FIELDS = (
     ('TouchEvent', 'touches', 1), ('TouchEvent', 'display', 2),
     ('KeyboardEvent', 'codeType', 1), ('KeyboardEvent', 'eventType', 2), ('KeyboardEvent', 'keyCode', 3),
     ('KeyboardEvent', 'key', 4), ('KeyboardEvent', 'text', 5), ('KeyboardEvent', 'Evdev', 1), ('KeyboardEvent', 'keypress', 2),
-    ('VmRunState', 'state', 1), ('VmRunState', 'SHUTDOWN', 5),
+    ('VmRunState', 'state', 1), ('VmRunState', 'RUNNING', 1), ('VmRunState', 'PAUSED', 3), ('VmRunState', 'SHUTDOWN', 5),
     ('ImageFormat', 'PNG', 0), ('ImageFormat', 'RGB888', 2),
 )
 RPCS = ('getStatus', 'setVmState', 'getScreenshot', 'streamScreenshot', 'sendTouch', 'sendKey')
@@ -404,6 +404,12 @@ class EmulatorGrpc:
 
     def key(self, key=None, text=None, keycode=None, code_type=EVDEV, event_type=KEYPRESS):
         self.unary('sendKey', keyboard_event(key, text, keycode, code_type, event_type))
+
+    def pause(self):
+        self.unary('setVmState', vm_run_state(PAUSED))
+
+    def resume(self):
+        self.unary('setVmState', vm_run_state(RUNNING))
 
     def shutdown(self):
         """``setVmState(SHUTDOWN)``: a clean stop that saves Quick Boot (S7). The call may never answer (the proto says so)."""

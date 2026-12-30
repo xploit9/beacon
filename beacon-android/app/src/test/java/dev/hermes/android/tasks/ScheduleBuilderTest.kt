@@ -1,9 +1,11 @@
 package dev.hermes.android.tasks
 import dev.hermes.android.core.json
+import dev.hermes.android.ui.scheduleCardClock
 import org.json.JSONObject
 import org.junit.Assert.*
 import org.junit.Test
 import java.time.LocalDateTime
+import java.time.Instant
 import java.time.ZoneId
 import java.util.Locale
 
@@ -84,6 +86,9 @@ class ScheduleBuilderTest {
         expressions.forEach { assertFalse(it, describeSchedule(json("kind" to "cron", "expr" to it), "", "Asia/Dubai", f).contains('*')) }
         listOf(1, 60, 120, 1440, 2880, 90).forEach { describeSchedule(json("kind" to "interval", "minutes" to it), "", "Asia/Dubai", f) }
         describeSchedule(json("kind" to "once", "run_at" to "2026-10-28T19:01:00+04:00"), "", "Asia/Dubai", f)
+        fun title(name: String, kind: String) = scheduleTitle(json("name" to name, "prompt" to "<!-- BEACON_PROACTIVE_JOB:$kind -->"), "", "", f.text)
+        assertEquals("What needs you", title("Beacon: what needs you", "watch_email"))
+        assertEquals("Memory tidy-up", title("Beacon proactive: Nightly memory upkeep", "nightly_memory"))
         assertTrue("These are not in ScheduleBuilderStrings: ${seen - ScheduleBuilderStrings.toSet()}", ScheduleBuilderStrings.containsAll(seen))
         // The weekday and month names come from the phone's language, not the catalog.
         assertEquals("Jeden Montag um 09:00", describeSchedule(json("kind" to "cron", "expr" to "0 9 * * 1"), "", "Europe/Berlin",
@@ -135,10 +140,41 @@ class ScheduleBuilderTest {
     @Test fun onceBuildsATimestampAndReadsBackWhateverOffsetItCarries() {
         val once = ScheduleBuilderState(ScheduleMode.Once, hour = 19, minute = 1, onceDate = "2026-10-28")
         assertEquals("2026-10-28T19:01:00", buildScheduleString(once)); assertEquals(once, roundTrip(once))
-        assertEquals(once, parseScheduleString("2026-10-28T19:01:00+04:00"))
-        assertEquals(once, parseScheduleString("2026-10-28T19:01:00.123456+04:00"))
+        val zone = ZoneId.of("Asia/Dubai")
+        assertEquals(once, parseScheduleString("2026-10-28T15:01:00+00:00", zone))
+        assertEquals(once, parseScheduleString("2026-10-28T15:01:00.123456Z", zone))
+        assertEquals(ScheduleMode.Custom, parseScheduleString("2026-10-28T15:01:00Z").mode)
         assertEquals(once, parseScheduleString("2026-10-28T19:01"))
         assertEquals("", buildScheduleString(once.copy(onceDate = "")))
+    }
+
+    @Test fun anOffsetInACustomTimeReachesTheSummaryAndCard() {
+        val wire = "2027-01-12T23:00:00Z"
+        val rule = scheduleObject(wire)
+        assertEquals(wire, rule?.getString("run_at"))
+        assertEquals("Once · 13 Jan, 03:00", describeSchedule(rule, wire, "Asia/Dubai", format()))
+        val card = scheduleCardClock(null, wire, "Asia/Dubai", ZoneId.of("Asia/Dubai"), Instant.parse(wire), format())
+        assertEquals("Once · 13 Jan, 03:00", card.description)
+    }
+
+    @Test fun aOneOffCardConvertsAtTheRunNotAtTheDateItIsOpened() {
+        val card = scheduleCardClock(json("kind" to "once", "run_at" to "2027-03-29T13:00:00+00:00"), "", "Europe/London",
+            ZoneId.of("UTC"), Instant.parse("2027-01-12T13:00:00Z"), format())
+        assertEquals("Once · 29 Mar, 13:00", card.description)
+        assertEquals("14:00", card.inHermesClock)
+    }
+
+    @Test fun changingMinutesInARepeatedHourKeepsTheOccurrenceHermesHad() {
+        val zone = ZoneId.of("Europe/London")
+        val wire = "2027-10-31T01:30:00Z"
+        val now = LocalDateTime.of(2027, 10, 31, 0, 30)
+        val picker = parseScheduleString(wire, zone)
+        assertEquals(1, picker.hour)
+        assertEquals(30, picker.minute)
+        assertEquals(wire, scheduleToSave(picker, wire, zone, now))
+        assertEquals(Instant.parse("2027-10-31T01:35:00Z"), Instant.parse(scheduleToSave(picker.copy(minute = 35), wire, zone, now)))
+        val skipped = parseScheduleString("2027-03-28T00:30:00", zone).copy(hour = 1)
+        assertEquals(Instant.parse("2027-03-28T01:30:00Z"), Instant.parse(scheduleToSave(skipped, "", zone, LocalDateTime.of(2027, 3, 27, 0, 0))))
     }
 
     @Test fun aFixedWindowKeepsItsBuildAndOpensAsAWindow() {
@@ -250,5 +286,28 @@ class ScheduleBuilderTest {
         assertEquals(listOf(false, true, false, true, false, true, false), (0..6).map { seed["_wd_$it"] })
         assertEquals("2026-10-29", seed["_once_date"])
         assertEquals(scheduleStateFrom { key -> seed[key]?.toString().orEmpty() }.copy(onceDate = "", custom = ""), parseScheduleString("30 14 * * 1,3,5"))
+    }
+
+    @Test fun aPinnedJobUsesItsOwnZoneOnTheCardAndInTheForm() {
+        val job = json(
+            "name" to "Morning",
+            "timezone" to "America/New_York",
+            "schedule" to json("kind" to "cron", "expr" to "0 10 * * *", "display" to "0 10 * * *"),
+        )
+        val zone = scheduleZone(job, "Asia/Dubai")
+        assertEquals("America/New_York", zone.id)
+        assertTrue(zone.pinned)
+        val card = scheduleCardClock(job.optJSONObject("schedule"), "", zone.id, ZoneId.of("Asia/Dubai"), Instant.parse("2026-12-25T15:00:00Z"), format(false))
+        assertEquals("Every day at 7:00 PM", card.description)
+        assertEquals("10:00 AM", card.inHermesClock)
+        assertEquals("New York", card.zoneLabel)
+
+        val seed = schedulePayload(job).put("_schedule_mode", "Daily").put("_hour", 10).put("_minute", 0)
+            .put("_timezone", zone.id).put("_timezone_pinned", zone.pinned)
+        seed.put("_original", JSONObject(seed.toString()))
+        seed.put("_hour", 11)
+        assertEquals("0 11 * * *", formSchedule(seed, Instant.parse("2026-12-25T15:30:00Z").atZone(ZoneId.of(zone.id)).toLocalDateTime()))
+        assertEquals("America/New_York", seed.getString("_timezone"))
+        assertFalse(scheduleUpdates(seed).has("timezone"))
     }
 }

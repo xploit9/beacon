@@ -40,6 +40,16 @@ class NativeSkillsTest {
         assertTrue(runCatching { parseNativeSkills(JSONObject("""{"items":[{"name":"mail","enabled":"true"}]}""")) }.isFailure)
     }
 
+    @Test fun aMissingSecretComesInPartsAndAnOlderPluginKeepsItsSentence() {
+        val sentence = "Set MAIL_KEY in this profile’s host secrets for work mail"
+        fun skill(parts: String) = parseNativeSkills(JSONObject("""{"items":[{"name":"mail","enabled":false,"essential":false,"requirements":["$sentence"]$parts}]}""")).single()
+        val new = skill(""","missing_secrets":{"$sentence":{"name":"MAIL_KEY","note":"work mail"}}""")
+        assertEquals(MissingSecret("MAIL_KEY", "work mail"), new.secrets[new.requirements.single()])
+        val old = skill("")
+        assertEquals(listOf(sentence), old.requirements)
+        assertTrue(old.secrets.isEmpty())
+    }
+
     @Test fun nativeReadAndWritesUseBoundProfileAndRealBodyShapes() = runBlocking<Unit> {
         val requests = mutableListOf<Request>()
         var enabled = false
@@ -50,7 +60,7 @@ class NativeSkillsTest {
                     request.url.encodedPath == "/api/plugins/beacon/mobile/skills" -> """{"items":[{"name":"mail","description":"Read mail","category":"work","enabled":$enabled,"essential":false,"requirements":[]}],"warnings":[]}"""
                     request.method == "GET" -> """{"name":"mail","content":"# Setup\nSign in first.","revision":"${"a".repeat(64)}"}"""
                     request.url.encodedPath.endsWith("toggle") -> { enabled = true; """{"ok":true,"name":"mail","enabled":true}""" }
-                    else -> """{"success":true}"""
+                    else -> """{"success":true,"document":{"name":"mail","content":"# Setup\nUse the work inbox.","revision":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}}"""
                 }
                 Response.Builder().request(request).protocol(Protocol.HTTP_1_1).code(200).message("OK").body(payload.toResponseBody("application/json".toMediaType())).build()
             }

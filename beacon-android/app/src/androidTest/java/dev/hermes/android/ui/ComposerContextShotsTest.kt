@@ -16,8 +16,8 @@ import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.test.junit4.createAndroidComposeRule
 import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.performClick
-import androidx.compose.ui.test.performScrollTo
 import androidx.compose.ui.test.performTouchInput
+import androidx.compose.ui.test.swipeDown
 import androidx.compose.ui.test.swipeUp
 import androidx.compose.ui.unit.Density
 import androidx.compose.ui.unit.LayoutDirection
@@ -65,7 +65,7 @@ class ComposerContextShotsTest {
         shell("settings put global animator_duration_scale 0")
     }
 
-    private fun runBlockingRead() = kotlinx.coroutines.runBlocking { app.readTranslations() }
+    private fun runBlockingRead() = kotlinx.coroutines.runBlocking { app.readTranslations("ar") }
 
     @After fun restoreAnimations() {
         shell(if (priorAnimatorScale == "null" || priorAnimatorScale.isBlank()) "settings delete global animator_duration_scale" else "settings put global animator_duration_scale $priorAnimatorScale")
@@ -132,31 +132,12 @@ class ComposerContextShotsTest {
         compose.onNodeWithTag("composer-context").performClick()
         compose.waitUntil(5_000) { vm.ui.value.morePage == "Session usage" }
         compose.waitForIdle()
-        capture("usage-en-light")
-        compose.onNodeWithTag("usage-details-toggle").performClick()
-        compose.waitForIdle()
-        capture("usage-details-en-light")
-        compose.onNodeWithTag("usage-breakdown-conversation").performScrollTo()
-        compose.onNodeWithTag("usage-page").performTouchInput { swipeUp() }
-        compose.waitForIdle()
-        capture("usage-details-bottom-en-light")
-        look.value = Look.ArabicDark
-        compose.waitForIdle()
-        compose.onNodeWithTag("usage-details-toggle").performScrollTo()
-        compose.waitForIdle()
-        capture("usage-details-ar-dark")
-        compose.onNodeWithTag("usage-breakdown-conversation").performScrollTo()
-        compose.onNodeWithTag("usage-page").performTouchInput { swipeUp() }
-        compose.waitForIdle()
-        capture("usage-details-bottom-ar-dark")
-        look.value = Look.LargeLight
-        compose.waitForIdle()
-        compose.onNodeWithTag("usage-details-toggle").performScrollTo()
-        compose.waitForIdle()
-        capture("usage-details-large-light")
-        compose.onNodeWithTag("usage-breakdown-conversation").performScrollTo()
-        compose.onNodeWithTag("usage-page").performTouchInput { swipeUp() }
-        compose.waitForIdle()
-        capture("usage-details-bottom-large-light")
+        for ((next, key) in listOf(Look.Light to "en-light", Look.ArabicDark to "ar-dark", Look.LargeLight to "large-light")) {
+            look.value = next
+            capture("usage-$key")
+            compose.onNodeWithTag("usage-page").performTouchInput { swipeUp() }
+            capture("usage-bottom-$key")
+            compose.onNodeWithTag("usage-page").performTouchInput { swipeDown() }
+        }
     }
 }

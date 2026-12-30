@@ -3,7 +3,6 @@ package dev.hermes.android.uiux.modules
 import dev.hermes.android.tasks.ScheduleChip
 import dev.hermes.android.tasks.ScheduleWhenWords
 import dev.hermes.android.tasks.scheduleNextRun
-import dev.hermes.android.tasks.scheduleZoneDiffers
 import org.json.JSONObject
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -64,17 +63,6 @@ class ModulesSchedulesTest {
     @Test fun noNextRunShowsTheEmptyWord() {
         assertEquals("Not scheduled", next(""))
         assertEquals("Time unavailable", next("tomorrow"))
-    }
-
-    @Test fun theServersZoneIsNamedOnlyWhenItsClockDiffersFromThePhones() {
-        assertTrue(scheduleZoneDiffers("Asia/Dubai", utc, now))
-        assertFalse(scheduleZoneDiffers("UTC", utc, now))
-        assertFalse(scheduleZoneDiffers("", utc, now))
-        // Lisbon is on UTC in late October, so a UTC phone needs no note, but one in summer time would.
-        assertFalse(scheduleZoneDiffers("Europe/Lisbon", utc, now))
-        assertTrue(scheduleZoneDiffers("Europe/Lisbon", utc, Instant.parse("2026-07-15T12:00:00Z")))
-        // A zone Beacon cannot read is better named than hidden.
-        assertTrue(scheduleZoneDiffers("Not/AZone", utc, now))
     }
 
     private fun chip(vararg fields: Pair<String, Any>) = ScheduleChip.of(JSONObject().apply { fields.forEach { (key, value) -> put(key, value) } })

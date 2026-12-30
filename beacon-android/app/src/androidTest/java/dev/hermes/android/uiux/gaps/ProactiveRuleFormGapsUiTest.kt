@@ -15,7 +15,7 @@ class ProactiveRuleFormGapsUiTest {
     @get:Rule val compose = createAndroidComposeRule<ComponentActivity>()
 
     private val tooLong = "Add a rule of 300 characters or fewer."
-    private val noConnection = "Reconnect before adding a rule."
+    private val noConnection = "Reconnect before saving changes."
 
     private fun failure(onResult: suspend (JSONObject) -> Unit, text: String): String? =
         runCatching { runBlocking { onResult(json("text" to text, "signal" to "anything", "action" to "notify", "night" to false)) } }.exceptionOrNull()?.message

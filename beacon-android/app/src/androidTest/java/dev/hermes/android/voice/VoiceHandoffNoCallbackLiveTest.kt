@@ -16,6 +16,7 @@ import dev.hermes.android.core.string
 import dev.hermes.android.data.BeaconClient
 import dev.hermes.android.data.VoiceKeyStore
 import dev.hermes.android.liveTestChatBody
+import dev.hermes.android.liveTestProfile
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.delay
@@ -47,7 +48,7 @@ class VoiceHandoffNoCallbackLiveTest {
         require(app.packageName.endsWith(".debug") && !app.calls.state.value.active)
         val voices = VoiceKeyStore(app)
         require(voices.hasKey("grok")) { "A saved Grok key on the test phone is required" }
-        val previousVoice = voices.settings()
+        val previousVoice = voices.settings(liveTestProfile)
         lateinit var vm: BeaconViewModel
         rule.runOnIdle { vm = ViewModelProvider(rule.activity)[BeaconViewModel::class.java] }
         suspend fun await(ms: Long, what: String, condition: suspend () -> Boolean) {
@@ -62,7 +63,7 @@ class VoiceHandoffNoCallbackLiveTest {
         var session = ""
         val marker = "LIVEHANDOFF" + java.util.UUID.randomUUID().toString().replace("-", "").take(10)
         try {
-            voices.setSelection(voices.settings("grok"))
+            voices.setSelection(liveTestProfile, voices.settings(liveTestProfile, "grok"))
             await(90_000, "connected session") { vm.ui.value.connected && vm.client != null && !vm.ui.value.restoringSession }
             val api: BeaconClient = requireNotNull(vm.client).detached()
             client = api
@@ -123,8 +124,7 @@ class VoiceHandoffNoCallbackLiveTest {
             await(60_000, "result in the same chat") {
                 val read = api.detached()
                 try {
-                    read.nativeSession(session)
-                    read.nativeSessionSnapshot().rows("messages").any { it.string("role") == "assistant" && it.string("content").contains(marker) }
+                    read.get("/api/session", mapOf("session_id" to session)).rows("messages").any { it.string("role") == "assistant" && it.string("content").contains(marker) }
                 } finally { read.closeNative() }
             }
             evidence.put("done_to_chat_ms", SystemClock.elapsedRealtime() - done).put("result_in_same_chat", true)
@@ -134,7 +134,7 @@ class VoiceHandoffNoCallbackLiveTest {
             evidence.put("failure", (error.javaClass.simpleName + ": " + (error.message ?: "")).take(300)); save("failed"); throw error
         } finally {
             withContext(NonCancellable + Dispatchers.Main.immediate) { if (app.calls.state.value.active) app.calls.hangup() }
-            voices.setSelection(previousVoice)
+            voices.setSelection(liveTestProfile, previousVoice)
             // Delete the chat this test made, with the hand-off job's work in it. The plugin has no per-job purge route (finished jobs age out with their call); the ids stay in the evidence file.
             if (session.isNotBlank() && client != null) withContext(NonCancellable) {
                 val removal = runCatching { client.detached().let { gone -> try { gone.post("/api/session/delete", json("session_id" to session)).string("deleted") == session } finally { gone.closeNative() } } }

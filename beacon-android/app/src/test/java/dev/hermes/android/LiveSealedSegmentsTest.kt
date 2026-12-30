@@ -56,6 +56,22 @@ class LiveSealedSegmentsTest {
         run.event("tool", json("tid" to tool, "name" to "terminal"))
     }
 
+    @Test fun aRestampedChunkAddsOnlyItsUnseenUtf16Tail() {
+        val run = Run()
+        fun token(segment: Int, offset: Int, text: String) =
+            run.event("token", json("turn_id" to "turn-a", "segment" to segment, "offset" to offset, "text" to text))
+        token(0, 0, "🔔Hi")
+        token(0, 0, "🔔Hi")
+        token(0, 2, "Hi there")
+        assertEquals("🔔Hi there", run.chat.liveText)
+        run.event("interim_assistant", json("turn_id" to "turn-a", "segment" to 0, "text" to "🔔Hi there", "already_streamed" to true))
+        token(1, 0, "Next")
+        token(0, 0, "🔔Hi")
+        assertEquals(listOf("🔔Hi there", "Next"), shown(run.chat))
+        run.event("token", json("text" to "!"))
+        assertEquals("Next!", run.chat.liveText)
+    }
+
     @Test fun theWordsBeforeAToolStayOnScreenWhileTheToolRuns() {
         val run = Run()
         wordsThenTool(run, first, "vision-1")

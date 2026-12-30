@@ -1,6 +1,7 @@
 """Locate real Hermes MCP modules and source on either supported layout."""
 from importlib import import_module
 import sys
+from types import ModuleType
 
 
 MANAGER_MODULES = {
@@ -40,15 +41,17 @@ def manager_layout(root):
     return (root / 'tools/mcp/manager.py').is_file()
 
 
-def use_flat_mcp(monkeypatch):
-    """Explicitly select a legacy fake even when the suite already imported the real MCP package."""
+def use_package_mcp(monkeypatch):
+    """Isolate middle-layout fakes from any real Hermes MCP package already imported."""
     for name in tuple(sys.modules):
-        if name.startswith('tools.mcp.'):
+        if name == 'tools.mcp' or name.startswith('tools.mcp.'):
             monkeypatch.setitem(sys.modules, name, None)
-    monkeypatch.setitem(sys.modules, 'tools.mcp', None)
+    package = ModuleType('tools.mcp')
+    package.__path__ = []
+    monkeypatch.setitem(sys.modules, 'tools.mcp', package)
     tools = sys.modules.get('tools')
     if tools is not None:
-        monkeypatch.delattr(tools, 'mcp', raising=False)
+        monkeypatch.setattr(tools, 'mcp', package, raising=False)
 
 
 def legacy_name(component):

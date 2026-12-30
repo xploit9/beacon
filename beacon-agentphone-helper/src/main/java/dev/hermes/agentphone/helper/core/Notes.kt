@@ -13,13 +13,13 @@ class Senders(val packages: List<String>, val hosts: List<String>, val mailPacka
 }
 
 /**
- * Codes, temporary passwords and sign-in links from notifications (docs/agent-phone/channel-v1.md §6.4-6.6), read exactly
+ * Codes and sign-in links from notifications (docs/agent-phone/channel-v1.md §6.4 and §6.6), read exactly
  * as the plugin's reference reading does (tests/test_agent_phone_channel.py): a note counts only from the site's own app,
  * or from a named mail app whose first e-mail address in title and text is on one of the site's hosts. That address is
  * written by the mail's author (Android documents no sender field for mail notifications: EXTRA_PEOPLE_LIST is "the
  * people that this notification relates to"), so what bounds a spoofed sender is the binding: a code only ever goes into
- * the site's own bound app or page, and a link only ever points at the site's own host. Whitespace is Python's, and only
- * explicit ASCII classes go through a regex, so the JVM and Android's ICU agree.
+ * the site's own bound app or page, and a link only ever points at the site's own host. Whitespace is Python's, and a
+ * regex holds only written-out characters, \p{L} and \p{Nd}, so the JVM and Android's ICU agree.
  */
 class Notes(private val clock: () -> Long) {
     private val notes = ArrayList<Note>()
@@ -43,7 +43,6 @@ class Notes(private val clock: () -> Long) {
     }
 
     fun code(senders: Senders, maxAgeMs: Long): String? = code(snapshot(), senders, clock(), maxAgeMs)
-    fun password(senders: Senders, maxAgeMs: Long): String? = password(snapshot(), senders, clock(), maxAgeMs)
     fun link(senders: Senders, maxAgeMs: Long): String? = link(snapshot(), senders, clock(), maxAgeMs)
 
     companion object {
@@ -51,7 +50,11 @@ class Notes(private val clock: () -> Long) {
         const val MAX_AGE_MS = 600_000L
         private val ADDRESS = Regex("[A-Za-z0-9._%+-]+@([A-Za-z0-9-]+(?:\\.[A-Za-z0-9-]+)+\\.?)")
         private val CODE_WORDS = listOf("code", "otp", "verification", "verify", "passcode", "رمز")
-        private val PASSWORD_WORDS = listOf("temporary password", "password", "كلمة المرور", "كلمة السر")
+        /** The invisible direction marks of right-to-left messages, which also stand between the code word and the digits. */
+        private val MARKS = Regex("[\\u061C\\u200E\\u200F\\u202A-\\u202E\\u2066-\\u2069]")
+        private const val SPACES = "[ \\t\u00A0\u202F'\"`‘’“”«»‹›]*+"
+        /** (a), grouped digits only: from the code word over up to five words of letters and ":", "is" or "هو" to the digits. */
+        private val TO_GROUP = Regex("(?:$SPACES\\p{L}++){0,5}$SPACES(?::|[Ii][Ss]|هو)$SPACES(?=\\p{Nd}{3}[ -]\\p{Nd}{3})")
         private val HOST = Regex("[a-z0-9-]+(?:\\.[a-z0-9-]+)+")
 
         /** Python's whitespace for str: Unicode whitespace (categories Zs/Zl/Zp and the bidi whitespace controls). */
@@ -77,14 +80,86 @@ class Notes(private val clock: () -> Long) {
             return null
         }
 
-        /** The first run of 4-8 ASCII digits with no ASCII digit right before or after it. */
-        fun firstCode(text: String): String? {
+        private fun digitRuns(text: String): List<IntRange> {
+            val runs = ArrayList<IntRange>()
             var i = 0
             while (i < text.length) {
-                if (text[i] !in '0'..'9') { i++; continue }
+                if (!text[i].isDigit()) { i++; continue }
                 val start = i
-                while (i < text.length && text[i] in '0'..'9') i++
-                if (i - start in 4..8) return text.substring(start, i)
+                while (i < text.length && text[i].isDigit()) i++
+                if (i - start in 4..8) runs.add(start until i)
+            }
+            return runs
+        }
+
+        private fun codeValue(text: String, run: IntRange) = buildString {
+            for (i in run) if (text[i].isDigit()) append(text[i].digitToInt())
+        }
+
+        /** (a)-(c) only: two groups of three digits joined by one space or hyphen, with no digit or longer group at either end. */
+        private fun groupedCode(text: String, at: Int): String? {
+            if (at < 0 || at + 7 > text.length || (text[at + 3] != ' ' && text[at + 3] != '-')) return null
+            for (i in at until at + 7) if (i != at + 3 && !text[i].isDigit()) return null
+            val before = at > 0 && (text[at - 1].isDigit() ||
+                (at >= 2 && (text[at - 1] == ' ' || text[at - 1] == '-') && text[at - 2].isDigit()))
+            val after = at + 7 < text.length && (text[at + 7].isDigit() ||
+                (at + 8 < text.length && (text[at + 7] == ' ' || text[at + 7] == '-') && text[at + 8].isDigit()))
+            return if (before || after) null else codeValue(text, at until at + 7)
+        }
+
+        private fun codeAt(text: String, runs: List<IntRange>, at: Int): String? =
+            runs.firstOrNull { it.first == at }?.let { codeValue(text, it) } ?: groupedCode(text, at)
+
+        private fun codeEndingAt(text: String, runs: List<IntRange>, end: Int): String? =
+            runs.lastOrNull { it.last + 1 == end }?.let { codeValue(text, it) } ?: groupedCode(text, end - 7)
+
+        private fun wordChar(c: Char) = c.isLetterOrDigit() || c == '_'
+
+        private fun wordAt(text: String, at: Int, word: String): Boolean {
+            val end = at + word.length
+            return at >= 0 && end <= text.length && text.regionMatches(at, word, 0, word.length, ignoreCase = true) &&
+                (at == 0 || !wordChar(text[at - 1])) && (end == text.length || !wordChar(text[end]))
+        }
+
+        private fun isGap(c: Char) = isSpace(c) || c == ':' || c == '-' || c == '\'' || c == '"' || c == '`' ||
+            c == '‘' || c == '’' || c == '“' || c == '”' || c == '«' || c == '»' || c == '‹' || c == '›'
+
+        private fun skipGaps(text: String, from: Int): Int {
+            var i = from
+            while (i < text.length && isGap(text[i])) i++
+            return i
+        }
+
+        /** The code chosen by contract 6.4, step 3. */
+        fun firstCode(raw: String): String? {
+            val text = raw.replace(MARKS, "")
+            val runs = digitRuns(text)
+            // (a) right after a code word, through wording or punctuation that says only "the code is".
+            for (i in text.indices) for (word in CODE_WORDS) if (text.regionMatches(i, word, 0, word.length, ignoreCase = true)) {
+                var at = skipGaps(text, i + word.length)
+                while (wordAt(text, at, "is") || wordAt(text, at, "هو")) at = skipGaps(text, at + 2)
+                codeAt(text, runs, at)?.let { return it }
+                TO_GROUP.matchAt(text, i + word.length)?.let { groupedCode(text, it.range.last + 1) }?.let { return it }
+            }
+            // (b) right after "is" anywhere.
+            for (i in text.indices) if (wordAt(text, i, "is")) {
+                val at = skipGaps(text, i + 2)
+                codeAt(text, runs, at)?.let { return it }
+            }
+            // (c) right before "is your".
+            for (i in text.indices) if (wordAt(text, i, "is")) {
+                var your = i + 2
+                while (your < text.length && isSpace(text[your])) your++
+                if (!wordAt(text, your, "your")) continue
+                var end = i
+                while (end > 0 && isSpace(text[end - 1])) end--
+                codeEndingAt(text, runs, end)?.let { return it }
+            }
+            // (d) the first run not joined through date, time or amount punctuation to another digit.
+            for (run in runs) {
+                val before = run.first >= 2 && text[run.first - 1] in ".,/:-" && text[run.first - 2].isDigit()
+                val after = run.last + 2 < text.length && text[run.last + 1] in ".,/:-" && text[run.last + 2].isDigit()
+                if (!before && !after) return codeValue(text, run)
             }
             return null
         }
@@ -96,23 +171,6 @@ class Notes(private val clock: () -> Long) {
                 if (code != null && find(text, CODE_WORDS) != null) return code
             }
             return null
-        }
-
-        fun password(notes: List<Note>, senders: Senders, now: Long, maxAgeMs: Long): String? {
-            val note = matching(notes, senders, now, maxAgeMs).firstOrNull() ?: return null
-            val text = note.all
-            val word = find(text, PASSWORD_WORDS) ?: return null
-            val rest = text.substring(word.second)
-            var i = 0
-            while (i < rest.length && isSpace(rest[i])) i++
-            if (i < rest.length && rest[i] == ':') i++
-            else if (rest.startsWith("is", i) && i + 2 < rest.length && isSpace(rest[i + 2])) i += 2
-            while (i < rest.length && isSpace(rest[i])) i++
-            val start = i
-            while (i < rest.length && !isSpace(rest[i])) i++
-            var value = rest.substring(start, i)
-            if (value.endsWith(".") || value.endsWith(",") || value.endsWith(";")) value = value.dropLast(1)
-            return if (Messages.points(value) in 6..64) value else null
         }
 
         /** Every `https://` address, ended by whitespace or one of < > " ' ) (the reference's LINK pattern). */

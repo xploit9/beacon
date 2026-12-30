@@ -8,6 +8,7 @@ import sys
 import threading
 import time
 import uuid
+from contextlib import nullcontext
 from types import SimpleNamespace
 from datetime import datetime,timezone
 
@@ -16,6 +17,9 @@ from fastapi import FastAPI,Request
 from fastapi.testclient import TestClient
 
 ROOT=Path(__file__).resolve().parents[1]
+
+LOOP_PROMPT = '[/loop wakeup #1]\nRecurring task: check the fixture\n\nThis is an automatic wakeup from the /loop the user set.'
+HEARTBEAT_PROMPT = '[Heartbeat \u2014 recurring instruction, fires every 5m]\ncheck the fixture'
 
 _EXTENDED=chr(92)*2+'?'+chr(92)
 
@@ -61,8 +65,13 @@ def harness(tmp_path,monkeypatch):
     monkeypatch.setattr(api.mobile,'protect',protect_fixture)
     monkeypatch.setattr(api.native,'verify',lambda *args:{'messages':[]})
     monkeypatch.setattr(api.native,'create',lambda *args:'native-stored')
+    api._beacon_original_private_chat=api.activity.private_chat
+    monkeypatch.setattr(api.activity,'private_chat',lambda *args:False)  # the fake stores hold no creation receipts
+    api._beacon_original_private_chats=api.activity.private_chats
+    monkeypatch.setattr(api.activity,'private_chats',lambda *args:[])
     monkeypatch.setitem(sys.modules,'tui_gateway',SimpleNamespace(
-        server=SimpleNamespace(_sessions_lock=threading.RLock(),_sessions={},_profile_home=lambda profile:tmp_path),
+        server=SimpleNamespace(_sessions_lock=threading.RLock(),_sessions={},_profile_home=lambda profile:tmp_path,
+                               _profile_db=lambda params: nullcontext()),
         server_requests=SimpleNamespace(open_requests=lambda sid:[])))
     app=FastAPI();app.state.auth_required=True
     @app.middleware('http')
@@ -173,6 +182,18 @@ def test_task_capabilities_use_hermes_clock_timezone_fallback(harness,monkeypatc
     assert response.status_code==200,response.text
     assert response.json()['timezone']==fallback.tzname()
     assert response.json()['checkups_ready'] is True
+
+def test_a_private_chats_toolsets_are_the_open_profiles(harness,monkeypatch):
+    api,client,_,tmp,_=harness
+    asked=[]
+    monkeypatch.setattr(api.voice_context,'scoped',lambda profile,fn:asked.append(profile) or fn(tmp))
+    monkeypatch.setattr(sys.modules['beacon_gateway_tools'],'private_toolsets',lambda:['file','weather'])
+    path='/api/plugins/beacon/mobile/private-toolsets'
+    assert client.get(path,params={'beacon_profile':'default'}).json()=={'toolsets':['file','weather']}
+    assert asked==['default']
+    def unread(): raise RuntimeError('Synthetic unreadable config')
+    monkeypatch.setattr(sys.modules['beacon_gateway_tools'],'private_toolsets',unread)
+    assert client.get(path).status_code==503
 
 def test_history_retention_setting_is_owner_and_profile_scoped(harness):
     api,client,cfg,tmp,_=harness
@@ -359,7 +380,10 @@ def test_history_retention_notice_poll_prunes_bounded_batches_at_most_hourly(har
     assert client.get('/api/plugins/beacon/mobile/notifications/events').status_code==200
     with api.mobile.connect() as conn:
         assert conn.execute('SELECT COUNT(*) FROM timeline WHERE call_id=?',(call_id,)).fetchone()[0]==1
-    monkeypatch.setattr(api.mobile,'time',SimpleNamespace(time=lambda:now+3601))
+    # 473: the clean-up runs at most once a minute per served profiles, read on the real clock, so the hour is measured from now.
+    api._maintained_until.clear()
+    # 209: the poll now also marks the profiles it serves hot, which reads the monotonic clock.
+    monkeypatch.setattr(api.mobile,'time',SimpleNamespace(time=lambda:now+3601,monotonic=time.monotonic))
     assert client.get('/api/plugins/beacon/mobile/notifications/events').status_code==200
     with api.mobile.connect() as conn:
         assert conn.execute('SELECT COUNT(*) FROM timeline WHERE call_id=?',(call_id,)).fetchone()[0]==0
@@ -403,8 +427,8 @@ def test_call_authorization_is_offloaded_from_event_loop(harness,monkeypatch):
     loop_thread=threading.get_ident();observed=[]
     def record(step): observed.append((step,threading.get_ident()))
     def identity(request,profile=None,owner_only=False):
-        record('identity-owner' if owner_only else 'identity-profile')
-        return ('owner','basic',None,{'owner_id':'owner'}) if owner_only else ('owner','basic',profile,{'owner_id':'owner'})
+        record('identity')
+        assert owner_only;return 'owner','basic',None,{'profiles':['default'],'scheduled_callback_conversation_id':'chat'}
     @contextmanager
     def connect():
         record('connect')
@@ -424,24 +448,25 @@ def test_call_authorization_is_offloaded_from_event_loop(harness,monkeypatch):
 
     assert result[2]=={'profile':'default','conversation':'native','closed':0}
     # The first connect/write is the call-contract count (CALLS-CONTRACT.md section 8), then the call row and its last-seen time.
-    assert [step for step,_ in observed]==['identity-owner','connect','seen','connect','owned','seen','identity-profile','conversation-owner','verified-conversation']
+    assert [step for step,_ in observed]==['identity','connect','seen','connect','owned','seen','conversation-owner','verified-conversation']
     assert all(thread_id!=loop_thread for _,thread_id in observed)
 
 def test_visual_tool_and_aggregated_clock_evidence_is_scoped_and_validated(harness):
     api,c,_,_,_=harness;cid=reserve(c);url=f'/api/plugins/beacon/mobile/calls/{cid}/events'
     rows=[
         {'event_id':'vision','turn_id':'visual','type':'visual_state','at_ms':10,'source':'camera','state':'sharing','frames_sent':1},
-        {'event_id':'tool','turn_id':'tools','type':'tool_receipt','at_ms':20,'request_id':'owned-request','tool_name':'scrapling_fetch','status':'completed','result':'not duplicated into timeline'},
+        {'event_id':'tool','turn_id':'tools','type':'tool_receipt','at_ms':20,'request_id':'owned-request','tool_name':'scrapling_fetch','status':'completed','result_present':True,'result':'not duplicated into timeline'},
         {'event_id':'clock','turn_id':'archive','type':'media_diagnostic','at_ms':300000,'stream':'user','stage':'timestamp_overlap_corrected','elapsed_ms':39,'count':7272,'total_corrected_ms':120000},
     ]
     assert c.post(url,json={'events':rows}).status_code==200
     with api.mobile.connect() as conn:
         stored={r[0]:json.loads(r[1]) for r in conn.execute('SELECT event_id,payload FROM timeline WHERE call_id=?',(cid,))}
     assert stored['clock']['count']==7272 and stored['clock']['total_corrected_ms']==120000
-    assert stored['vision']['frames_sent']==1 and stored['tool']['status']=='completed'
+    assert stored['vision']['frames_sent']==1 and stored['tool']['status']=='completed' and stored['tool']['result_present'] is True
     assert 'result' not in stored['tool']
     for bad in ({**rows[0],'frames_sent':True},{**rows[0],'state':'pretend_seen'},
-                {**rows[1],'status':'invented'},{**rows[2],'count':-1},{**rows[2],'total_corrected_ms':float('inf')}):
+                {**rows[1],'status':'invented'},{**rows[1],'result_present':'true'},
+                {**rows[2],'count':-1},{**rows[2],'total_corrected_ms':float('inf')}):
         assert c.post(url,content=json.dumps({'events':[{**bad,'event_id':'bad'}]}),headers={'content-type':'application/json'}).status_code in (400,409)
     c.headers['x-fixture-owner']='foreign'
     assert c.post(url,json={'events':rows}).status_code==403
@@ -652,8 +677,10 @@ def test_job_receipt_rejects_old_completion_and_reports_done(harness,monkeypatch
     jid=job.json()['job_id'];assert job.json()['status']=='working'
     assert c.post(url+'/jobs',json=body).json()['job_id']==jid
     events.append({'type':'message.complete','payload':{'status':'complete','persisted_turn':{'user_row_id':8,'complete':True,'final_assistant_row_id':9}}})
+    c.get(url)  # each read starts the pass whose result the next one shows
     assert c.get(url).json()['jobs'][0]['status']=='working'
     events.append({'type':'message.complete','payload':{'status':'complete','persisted_turn':{'user_row_id':10,'complete':True,'final_assistant_row_id':11}}})
+    c.get(url)
     row=c.get(url).json()['jobs'][0]
     assert row['status']=='done' and row['result']=='fixture result'
     assert c.get('/api/plugins/beacon/mobile/notifications/events').json()['events']==[]
@@ -663,6 +690,18 @@ def test_job_receipt_rejects_old_completion_and_reports_done(harness,monkeypatch
     duplicate=dict(body,request_id='another-request')
     # Closed call and already-linked user row cannot manufacture another completion.
     assert c.post(url+'/jobs',json=duplicate).status_code==409
+
+def test_the_watch_pass_of_a_linked_job_starts_after_the_job_is_stored(harness,monkeypatch):
+    api,c,cfg,tmp,app=harness;cid=reserve(c)
+    monkeypatch.setattr(api.native,'verify',lambda *args:{'messages':[{'role':'user','row_id':10,'text':'fixture prompt'}]})
+    monkeypatch.setitem(sys.modules,'tui_gateway',SimpleNamespace(event_replay=SimpleNamespace(replay_epoch=lambda:'epoch-one')))
+    stored=[]
+    def pass_sees(*args):
+        with api.mobile.connect() as conn: stored.append(conn.execute('SELECT COUNT(*) FROM jobs').fetchone()[0])
+    monkeypatch.setattr(api,'start_watch',pass_sees)
+    body={'stored_session_id':'native-stored','runtime_session_id':'runtime','request_id':'request','user_row_id':10}
+    assert c.post(f'/api/plugins/beacon/mobile/calls/{cid}/jobs',json=body).status_code==200
+    assert stored==[1]
 
 def test_native_verifier_rejects_foreign_and_unowned_history(harness,monkeypatch):
     api,c,cfg,tmp,app=harness
@@ -714,6 +753,46 @@ def test_notification_detail_refs_and_legacy_registration(harness):
     assert detail['preview']['title']=='Beacon calling'
     assert detail['owner_id']=='owner' and detail['kind']=='incoming_call' and detail['state']=='pending'
     assert c.post('/api/plugins/beacon/mobile/callbacks/'+nid+'/decline',json={}).json()['source_ref']==detail['source_ref']
+
+def test_compressed_assistant_continuations_keep_one_reference_on_poll_and_push(harness,monkeypatch):
+    from contextlib import nullcontext
+    api,c,cfg,tmp,_=harness;cfg['firebase_credentials']='fixture-private-file'
+    assert c.post('/api/plugins/beacon/mobile/notifications/targets',json={'id':'device','token':'fixture-fcm-token-'+30*'x'},headers=phone(c)).status_code==200
+    chain=['assistant-chat','continued-one','continued-two']
+    db=SimpleNamespace(get_compression_chain=lambda stored: chain if stored=='assistant-chat' else [])
+    monkeypatch.setattr(api.native,'profile_db',lambda params,writer=False:nullcontext(db))
+    monkeypatch.setattr(api,'verify_voice_stored',lambda *args: None)
+    now=time.time()
+    with api.mobile.connect() as conn:
+        for index,chat in enumerate(('continued-one','continued-two','other-chat')):
+            conn.execute('INSERT INTO notices(id,owner,profile,kind,conversation,created,expires) VALUES(?,?,?,?,?,?,?)',
+                         (f'continuation-{index}','owner','default','completion',chat,now+index,now+300))
+    sent=[]
+    messaging=SimpleNamespace(Message=lambda **kw:kw,AndroidConfig=lambda **kw:kw,send=lambda msg,app=None:sent.append(msg))
+    monkeypatch.setitem(sys.modules,'firebase_admin',SimpleNamespace(get_app=lambda name:object(),credentials=SimpleNamespace(),messaging=messaging))
+    api.push('owner','default')
+    pushed={item['data']['event_id']:item['data']['conversation_ref'] for item in sent}
+    expected=api.mobile.refs('owner','default','assistant-chat')['conversation_ref']
+    assert pushed['continuation-0']==pushed['continuation-1']==expected
+    assert pushed['continuation-2']==api.mobile.refs('owner','default','other-chat')['conversation_ref']
+    events={event['event_id']:event for event in c.get('/api/plugins/beacon/mobile/notifications/events').json()['events']}
+    assert events['continuation-0']['conversation_ref']==events['continuation-1']['conversation_ref']==expected
+    assert events['continuation-0']['session_id']==events['continuation-1']['session_id']=='assistant-chat'
+    assert events['continuation-2']['conversation_ref']==pushed['continuation-2']
+
+def test_a_push_leaves_the_batch_only_when_hermes_says_its_chat_is_gone(harness,monkeypatch):
+    api,c,cfg,tmp,_=harness;cfg['firebase_credentials']='fixture-private-file'
+    assert c.post('/api/plugins/beacon/mobile/notifications/targets',json={'id':'device','token':'fixture-fcm-token-'+30*'x'},headers=phone(c)).status_code==200
+    nid=api.mobile.invitation('owner','default','native-stored');sent=[]
+    def unproven(*args): raise LookupError('synthetic')
+    monkeypatch.setattr(api,'verify_voice_stored',unproven)
+    messaging=SimpleNamespace(Message=lambda **kw:kw,AndroidConfig=lambda **kw:kw,send=lambda msg,app=None:sent.append(msg))
+    monkeypatch.setitem(sys.modules,'firebase_admin',SimpleNamespace(get_app=lambda name:object(),credentials=SimpleNamespace(),messaging=messaging))
+    for gone,state in ((None,'pending'),(set(),'pending'),({'native-stored'},'none')):  # cannot tell, not deleted, deleted
+        monkeypatch.setattr(api.native,'gone_chats',lambda profile,ids: gone)
+        api.push('owner','default',False)
+        with api.mobile.connect() as conn: assert conn.execute('SELECT push FROM notices WHERE id=?',(nid,)).fetchone()[0]==state,gone
+    assert not sent
 
 def test_fcm_failure_retries_private_opaque_payload(harness,monkeypatch):
     api,c,cfg,tmp,app=harness;cfg['firebase_credentials']='fixture-private-file'
@@ -788,6 +867,25 @@ def test_push_skips_settled_expired_and_foreign_devices(harness,monkeypatch):
     assert len(sent)==1 and sent[0]['data']['event_id']==pending and sent[0]['token']=='owned-synthetic-token-12345'
     assert sent[0]['android']['priority']=='high'
 
+def test_invisible_pushes_go_at_normal_priority(harness,monkeypatch):
+    """175: every notice went out priority='high', so a turn start and a card's end woke the phone as an alert does."""
+    api,c,cfg,tmp,app=harness;cfg['firebase_credentials']='fixture-private-file'
+    assert c.post('/api/plugins/beacon/mobile/notifications/targets',json={'id':'owned','token':'owned-synthetic-token-12345'},headers=phone(c)).status_code==200
+    kinds=('working','activity_end','incoming_call')
+    with api.mobile.connect() as conn:
+        for kind in kinds:
+            conn.execute('INSERT INTO notices(id,owner,profile,kind,conversation,created,expires) VALUES(?,?,?,?,?,?,?)',
+                         (kind+'-notice','owner','default',kind,'native-stored',api.time.time(),api.time.time()+300))
+    sent=[]
+    messaging=SimpleNamespace(Message=lambda **kwargs:kwargs,AndroidConfig=lambda **kwargs:kwargs,send=lambda message,app=None:sent.append(message))
+    monkeypatch.setitem(sys.modules,'firebase_admin',SimpleNamespace(get_app=lambda name:object(),credentials=SimpleNamespace(),messaging=messaging))
+
+    api.push('owner','default')
+
+    # Android may hold a normal-priority push until the phone next wakes: that is what a row that draws nothing should wait for.
+    assert [(message['data']['kind'],message['android']['priority']) for message in sent]==[
+        ('working','normal'),('activity_end','normal'),('incoming_call','high')]
+
 def test_push_reaches_only_targets_bound_to_an_active_phone(harness,monkeypatch):
     # Strix 1c4f37e vuln-0009: a target that names no live phone of the owner must not keep receiving notifications.
     api,c,cfg,tmp,app=harness;cfg['firebase_credentials']='fixture-private-file'
@@ -822,6 +920,20 @@ def test_plugin_lifespan_starts_and_stops_watcher(harness):
     with TestClient(app) as live:
         assert api._watch_task is not None
     assert api._watch_task is None
+
+def test_plugin_lifespan_skips_watcher_inside_gateway(harness,monkeypatch):
+    api,c,cfg,tmp,app=harness;calls=[]
+    async def start(): calls.append('start')
+    async def stop(): calls.append('stop')
+    monkeypatch.setattr(api,'start_watcher',start);monkeypatch.setattr(api,'stop_watcher',stop)
+    app.state.gateway_runner=object()
+    with TestClient(app):
+        assert calls==[]
+    assert calls==[]
+    app.state.gateway_runner=None
+    with TestClient(app):
+        assert calls==['start']
+    assert calls==['start','stop']
 
 def test_context_query_routes_are_owned_bounded_and_explicit(harness,monkeypatch):
     api,c,cfg,tmp,app=harness;cid=reserve(c);path='/api/plugins/beacon/mobile/calls/'+cid
@@ -1236,6 +1348,32 @@ def test_distinct_item_history_keeps_latest_bounded_groups_and_utf8_partial_mark
     assert len(bounded['events'][0]['text'].encode())<=budget
 
 
+def test_older_voice_window_reads_caption_times_before_applying_the_opening_cap(harness):
+    api, client, *_ = harness
+    call_id = reserve(client)
+    start = 1_800_000_000
+    with api.mobile.connect() as conn:
+        conn.execute('UPDATE calls SET created=?,ended=? WHERE id=?', (start, start + 185, call_id))
+    for offset in range(0, 205, 64):
+        events = [transcript_item_delivery(call_id, 'item-' + str(i), str(i), i, i+1)
+                  for i in range(offset, min(offset+64, 205))]
+        events[0]['caption_at_ms'] = start * 1000 + offset
+        api.mobile.events(call_id, 'owner', {'events': events})
+    path = '/api/plugins/beacon/mobile/sessions/native-stored/voice-history?profile=default'
+    latest = client.get(path)
+    assert latest.status_code == 200 and latest.json()['events'][0]['text'] == '5'
+    window = f'{start * 1000 + 1}:{start * 1000 + 5}'
+    older = client.get(path + '&caption_window=' + window)
+    assert older.status_code == 200
+    assert [row['text'] for row in older.json()['events']] == ['1', '2', '3', '4']
+    assert {row['duration_s'] for row in older.json()['events']} == {185}
+    whole = client.get(path + f'&caption_window={start * 1000}:{start * 1000 + 205}')
+    assert [row['text'] for row in whole.json()['events']] == [str(i) for i in range(205)]
+    assert older.headers['X-Beacon-Caption-Window'] == window
+    assert older.json().keys() == latest.json().keys()
+    assert client.get(path + '&caption_window=5:1').status_code == 400
+
+
 def test_voice_history_orders_late_user_transcription_by_provider_turn(harness):
     api,c,cfg,tmp,app=harness;cid=reserve(c)
     # The provider's final user transcription arrives after the reply starts; both belong to turn 3.
@@ -1244,6 +1382,28 @@ def test_voice_history_orders_late_user_transcription_by_provider_turn(harness):
         {'event_id':'question','turn_id':'3','type':'transcript','role':'user','text':'What is on my calendar?','final':True,'at_ms':3000}]})
     rows=api.mobile.voice_history('owner','default','native-stored')['events']
     assert [r['text'] for r in rows]==['What is on my calendar?','Checking your calendar.']
+
+
+def test_voice_history_keeps_first_caption_order_when_delivery_is_reversed(harness):
+    api,c,_,_,_=harness;cid=reserve(c)
+    def caption(role,suffix,text,turn,seq,clock):
+        return {'event_id':f'caption-{seq}','display_event_id':f'{cid}:{role}:{suffix}',
+                'turn_id':str(turn),'type':'transcript','role':role,'text':text,'final':True,
+                'at_ms':seq,'caption_at_ms':1_800_000_000_000+clock,'caption_sequence':seq}
+
+    # The partial reply is held for its final, so the tied typed row reaches Hermes first.
+    spoken=caption('user','7','Late spoken question',7,4,4)
+    reply=caption('assistant','7','Reply started',7,2,2)
+    typed=caption('user','typed-one','Typed during reply',7,3,2)
+    older=caption('user','provider-old','Said on an older phone',7,5,5)
+    provider_reply=caption('assistant','8','Reply to a provider item',8,6,6)
+    provider_speech=caption('user','provider-speech','Provider audio words',8,7,7)
+    newer=caption('user','typed-new','Next turn',9,8,1)
+    api.mobile.events(cid,'owner',{'events':[typed,spoken,older,provider_reply,provider_speech,newer,reply]})
+    rows=api.mobile.voice_history('owner','default','native-stored')['events']
+    expected=[spoken,older,reply,typed,provider_speech,provider_reply,newer]
+    assert [row['event_id'] for row in rows]==[row['display_event_id'] for row in expected]
+    assert [row['caption_at_ms'] for row in rows]==[row['caption_at_ms'] for row in expected]
 
 
 def test_voice_history_truncates_latest_groups_and_text(harness):
@@ -1342,7 +1502,7 @@ def test_checkup_slots_are_daily_bounded_persistent_and_no_catchup(harness,monke
     api,c,cfg,tmp,app=harness
     check=load_private('checkups')
     cfg.update(scheduled_callbacks_enabled=True,scheduled_callback_conversation_id='owned-chat')
-    monkeypatch.setattr(check,'_profile_now',lambda profile:datetime(2026,10,14,12,tzinfo=ZoneInfo('America/Los_Angeles')))
+    monkeypatch.setattr(sys.modules['beacon_proactive'],'profile_now',lambda profile:datetime(2026,10,14,12,tzinfo=ZoneInfo('America/Los_Angeles')))
     for day in ('2026-10-13','2026-10-14','2026-10-15'):
         times=check.slots('owner','default',day)
         assert len(times) in (3,4) and len(set(times))==len(times)
@@ -1398,6 +1558,85 @@ def test_a_stale_open_call_does_not_silence_alerts(harness):
                      ('stuck-call',cfg['owner_id'],'default','owned-chat',time.time()-api.mobile.STALE_CALL_SECONDS-60))
     observer.completion(api.mobile,api.native,cfg,'default','owned-chat','turn',completed=True)
     with api.mobile.connect() as conn: assert conn.execute('SELECT COUNT(*) FROM notices').fetchone()[0]==1
+
+def test_a_reply_while_the_owner_is_at_the_computer_stays_off_the_phone(harness, monkeypatch):
+    """197: Hermes' viewers say another client can alert and was used a moment ago, so the phone kept ringing for the same reply."""
+    api, _, cfg, _, _ = harness
+    spec = importlib.util.spec_from_file_location('battery_s4_hook', ROOT / '__init__.py')
+    entry = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(entry)
+    monkeypatch.setattr(entry, 'current_profile', lambda settings: 'default')
+    viewers = [{'name': 'Hermes', 'kind': 'gui', 'can_alert': True, 'idle_seconds': 8}]
+    monkeypatch.setattr(entry, '_ctx', SimpleNamespace(session_viewers=lambda: viewers), raising=False)
+
+    # The owner is at the computer and that client can alert by itself: the reply stays there.
+    entry.native_completion(session_id='owned-chat', turn_id='turn-at-desk', completed=True)
+    with api.mobile.connect() as conn:
+        assert conn.execute('SELECT COUNT(*) FROM notices').fetchone()[0] == 0
+
+    # Past the window, or a client that cannot alert by itself: the phone gets it as before.
+    viewers[0]['idle_seconds'] = entry.DESK_ALERT_IDLE_SECONDS + 1
+    entry.native_completion(session_id='owned-chat', turn_id='turn-idle', completed=True)
+    with api.mobile.connect() as conn:
+        assert conn.execute('SELECT COUNT(*) FROM notices').fetchone()[0] == 1
+    viewers[0].update(idle_seconds=5, can_alert=False)
+    entry.native_completion(session_id='owned-chat', turn_id='turn-cannot-alert', completed=True)
+    with api.mobile.connect() as conn:
+        assert conn.execute('SELECT COUNT(*) FROM notices').fetchone()[0] == 2
+
+    # An approval or a question is not a completion: that path never asks the desk and still alerts.
+    steps = []
+    monkeypatch.setattr(entry, '_human_input_step', lambda step, *args, **kwargs: steps.append(step.__name__))
+    entry.native_human_input(request_id='synthetic-request')
+    assert steps == ['human_input'], steps
+
+
+def test_gateway_entry_point_alone_loads_activity_for_completion(tmp_path, monkeypatch):
+    """Root Must 1: Hermes runs cron and gateway turns without importing the dashboard module."""
+    from contextlib import contextmanager
+    saved = {name: module for name, module in sys.modules.items() if name.startswith('beacon_')}
+    for name in list(saved): del sys.modules[name]
+    try:
+        monkeypatch.setenv('HERMES_HOME', str(tmp_path))
+        spec = importlib.util.spec_from_file_location('test_gateway_entry_only', ROOT / '__init__.py')
+        entry = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(entry)
+        assert 'beacon_activity' in sys.modules and 'beacon_observers' in sys.modules
+        cfg = {'owner_id': 'owner', 'owner_provider': 'basic', 'profiles': ['default']}
+        monkeypatch.setattr(entry.mobile, 'settings', lambda profile=None: cfg)
+        monkeypatch.setattr(entry.mobile, 'home', lambda: tmp_path)
+        monkeypatch.setattr(entry.mobile, 'protect', lambda path: Path(path).mkdir(parents=True, exist_ok=True))
+        monkeypatch.setattr(entry, 'current_profile', lambda config: 'default')
+        monkeypatch.setattr(entry.native, 'current_principal', lambda *args, **kwargs: None)
+        verified = {'source': 'android'}
+        monkeypatch.setattr(entry.native, 'verify', lambda *args: dict(verified))
+        class DB:
+            def __init__(self): self.messages, self.meta = [], {}
+            def get_messages(self, session, **kwargs): return list(self.messages)
+            def get_meta(self, key): return self.meta.get(key)
+        db = DB()
+        @contextmanager
+        def profile_db(params, writer=False): yield db
+        monkeypatch.setattr(entry.native, 'profile_db', profile_db)
+
+        entry.native_completion(session_id='owned-chat', turn_id='turn-1', completed=True)
+        verified['source'] = 'cron'
+        entry.native_completion(session_id='cron-run', turn_id='cron-failed', failed=True, completed=False)
+        verified['source'] = 'android'
+        db.messages = [{'id': 1, 'role': 'user', 'content': LOOP_PROMPT},
+                       {'id': 2, 'role': 'assistant', 'content': 'Gateway checked.', 'finish_reason': 'stop'}]
+        entry.native_completion(session_id='tick-chat', turn_id='turn-tick', completed=True)
+
+        with entry.mobile.connect() as conn:
+            rows = [dict(row) for row in conn.execute('SELECT kind,reason,activity_key FROM notices ORDER BY seq')]
+        assert rows[0] == {'kind': 'completion', 'reason': '', 'activity_key': ''}
+        assert rows[1] == {'kind': 'failure', 'reason': '', 'activity_key': ''}
+        assert rows[2]['kind'] == 'completion' and rows[2]['reason'] == 'loop' and rows[2]['activity_key']
+    finally:
+        for name in [name for name in sys.modules if name.startswith('beacon_')]:
+            del sys.modules[name]
+        sys.modules.update(saved)
+
 
 def test_session_end_completion_without_turn_id_is_quiet(harness):
     api,c,cfg,tmp,app=harness
@@ -1477,10 +1716,10 @@ def test_registered_native_completion_and_callback_tools_are_real(harness):
     # The saved-card tool also listens for Hermes' pre_approval_request / post_approval_response (test_any_site_card covers them).
     # Hermes' waits on the owner (on_human_input_*) become phone alerts (test_canonical_notices covers them).
     assert {name for name,handler in hooks}=={'on_session_end','pre_llm_call','post_tool_call','pre_tool_call','pre_approval_request','post_approval_response',
-                                             'on_human_input_request','on_human_input_resolved'}
+                                             'on_human_input_request','on_human_input_resolved','subagent_start','subagent_stop'}
     # The phone-access tools are registered here too, each in the beacon-phone toolset (test_phone_requests covers them), and the saved-card tool in the browser toolset (test_any_site_card covers it).
     assert {tool['name'] for tool in tools}=={'beacon_call_user','beacon_continue_call_work','beacon_create_proactive_request',
-                                            'beacon_event_notice','beacon_events_checked','beacon_email_notice','beacon_email_checked','beacon_pay_with_card','agent_phone',
+                                            'beacon_event_notice','beacon_events_checked','beacon_pay_with_card','agent_phone',
                                             *plugin.phone_tools.NAMES,*plugin.email_drafts.NAMES}
     assert all(callable(handler) for name,handler in hooks)
 
@@ -1491,7 +1730,7 @@ def test_registered_native_tools_do_not_require_jsonschema(harness, monkeypatch)
 
 
 def test_registered_native_tools_do_not_require_mcp_paths(harness, monkeypatch):
-    for name in ('tools.mcp', 'tools.mcp.config', 'tools.mcp_tool_config'):
+    for name in ('tools.mcp', 'tools.mcp.config'):
         monkeypatch.setitem(sys.modules, name, None)
     test_registered_native_completion_and_callback_tools_are_real(harness)
 
@@ -1666,7 +1905,15 @@ def test_phone_delivery_uses_owned_assistant_chat_for_cron_owner_rows(harness, m
                 row = db.execute('SELECT * FROM sessions WHERE id=?', (session_id,)).fetchone()
             return dict(row) if row else None
 
-    server = SimpleNamespace(_profile_db=lambda scope: nullcontext(ProfileDb()), _profile_home=lambda profile: tmp)
+        def resolve_resume_session_id(self, session_id):
+            return session_id
+
+        def append_completion_note(self, session_id, key, *note):
+            posted[key] = session_id
+            return 1
+
+    posted = {}
+    server = SimpleNamespace(_profile_db=lambda scope, writer=False: nullcontext(ProfileDb()), _profile_home=lambda profile: tmp)
     monkeypatch.setitem(sys.modules, 'tui_gateway', SimpleNamespace(server=server))
     monkeypatch.setattr(api.proactive, 'current_profile', lambda cfg: 'default')
     monkeypatch.syspath_prepend(str(Path(os.environ.get('HERMES_AGENT_SOURCE') or Path.home()/'AppData'/'Local'/'hermes'/'hermes-agent')))
@@ -1746,9 +1993,14 @@ def test_phone_delivery_uses_owned_assistant_chat_for_cron_owner_rows(harness, m
     monkeypatch.setattr(scheduler_delivery._sched, '_interpreter_shutting_down', lambda *args: False)
     standalone_calls = []
 
-    async def send_plugin(pconfig, chat_id, message, **kwargs):
-        standalone_calls.append((message, kwargs))
-        return await phone['standalone_sender_fn'](pconfig, chat_id, message, **kwargs)
+    async def send_plugin(pconfig, chat_id, message, *, thread_id=None, media_files=None, force_document=False):
+        """The seam as this plugin's sender declares it: Hermes hands a sender only the optional
+        names it takes (gateway/outbound/senders.py `_optional_sender_kwargs`), so a `**kwargs`
+        wrapper would pass the plugin names its own sender never sees."""
+        standalone_calls.append((message, {'thread_id': thread_id, 'media_files': media_files,
+                                           'force_document': force_document}))
+        return await phone['standalone_sender_fn'](pconfig, chat_id, message, thread_id=thread_id,
+                                                   media_files=media_files, force_document=force_document)
 
     monkeypatch.setattr(platform_registry.get('phone'), 'standalone_sender_fn', send_plugin)
 
@@ -1785,6 +2037,7 @@ def test_phone_delivery_uses_owned_assistant_chat_for_cron_owner_rows(harness, m
         row = conn.execute('SELECT * FROM notices').fetchone()
         assert row['conversation'] == 'assistant-chat' and row['kind'] == 'task_result'
         assert row['reason'] == result[:4000]
+        assert posted == {row['job_id']: 'assistant-chat'}
         assert conn.execute('SELECT COUNT(*) FROM notices').fetchone()[0] == 1
     assert standalone_calls[0][0] == cron_message
     if len(cron_message) > native_delivery.MAX_PLATFORM_OUTPUT:
@@ -1815,8 +2068,9 @@ def test_phone_delivery_uses_owned_assistant_chat_for_cron_owner_rows(harness, m
         assert 'error' in rejected and not rejected.get('success') and 'message_id' not in rejected
         assert 'scheduled job results only' in rejected['error']
         assert fallback == rejected
-        # A retry can never pass, so Hermes is told not to repeat it.
-        sent = asyncio.run(adapter.send('phone', result))
+        # A retry can never pass, so Hermes is told not to repeat it. The job id rides in metadata on every cron send;
+        # a send without one is one of Hermes' own notices, which 316 skips quietly instead of refusing (see test_gateway_mode).
+        sent = asyncio.run(adapter.send('phone', result, metadata={'job_id': job_id}))
         assert sent.success is False and sent.retryable is False
         assert sent.error == 'Beacon phone delivery accepts scheduled job results only (Hermes needs cron.wrap_response: true)'
     for invalid in (None, True, 'invalid:job', 'x' * 161):
@@ -1836,12 +2090,12 @@ def test_phone_delivery_uses_owned_assistant_chat_for_cron_owner_rows(harness, m
     with api.mobile.connect() as conn:
         assert conn.execute('SELECT COUNT(*) FROM notices').fetchone()[0] == 2 + int(oversized_result)
 
-    # A lost live receipt after a real enqueue falls back to the same wrapped job identity.
+    # If the outbox commits before returning an error, the held retry finds the same receipt.
     enqueue = api.mobile.enqueue_task_result
     lost = []
 
-    def enqueue_then_lose_receipt(*args):
-        event = enqueue(*args)
+    def enqueue_then_lose_receipt(*args, **kwargs):
+        event = enqueue(*args, **kwargs)
         if not lost:
             lost.append(event)
             raise OSError('Live receipt lost after enqueue')
@@ -1849,13 +2103,16 @@ def test_phone_delivery_uses_owned_assistant_chat_for_cron_owner_rows(harness, m
 
     monkeypatch.setattr(api.mobile, 'enqueue_task_result', enqueue_then_lose_receipt)
     lost_message = cron_envelope('lost-receipt-job', result)
-    with pytest.raises(RuntimeError, match='Live receipt lost after enqueue'):
-        native_live('lost-receipt-job', lost_message)
+    pending = native_live('lost-receipt-job', lost_message)
+    assert pending.success and pending.message_id.startswith('held-')
     assert len(lost) == 1
+    monkeypatch.setattr(api.mobile, 'enqueue_task_result', enqueue)
+    monkeypatch.setattr(api, '_posts_until', {})
+    api.flush_held_posts('owner', 'basic', 'default')
+    assert not api.mobile.held_posts('owner', 'default')
     recovered = native_standalone('lost-receipt-job', lost_message)
     assert recovered['success'] and recovered['message_id'] == lost[0]
     assert lost[0] not in (first.message_id, another['message_id'])
-    monkeypatch.setattr(api.mobile, 'enqueue_task_result', enqueue)
     delivery_time+=300
     repeated=native_standalone('cron-job',cron_message)
     assert repeated['success'] and repeated['message_id']!=first.message_id

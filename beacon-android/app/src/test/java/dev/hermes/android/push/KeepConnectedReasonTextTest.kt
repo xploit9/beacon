@@ -3,8 +3,6 @@ package dev.hermes.android.push
 import dev.hermes.android.data.ApiFailure
 import dev.hermes.android.data.NativeAuthExpiredException
 import org.junit.Assert.assertEquals
-import org.junit.Assert.assertFalse
-import org.junit.Assert.assertTrue
 import org.junit.Test
 import java.io.IOException
 import java.io.InterruptedIOException
@@ -47,10 +45,6 @@ class KeepConnectedReasonTextTest {
         assertEquals("Network changed. Retrying…", keepConnectedReasonText("Network changed"))
         assertEquals("Android paused Beacon. Retrying…", keepConnectedReasonText(KEEP_CONNECTED_PAUSED))
         assertEquals("Open Beacon to reconnect.", keepConnectedReasonText(KEEP_CONNECTED_NOT_STARTED))
-        for (reason in listOf("", "Network changed", KEEP_CONNECTED_PAUSED, KEEP_CONNECTED_NOT_STARTED)) {
-            val (_, body) = keepConnectedNotificationText(KeepConnectedService.STATUS_RECONNECTING, "Cypher", reason, online = true)
-            assertTrue("'$reason' -> '$body'", body != "Retrying…" && body.substringBefore(". ").length > 3)
-        }
     }
 
     @Test fun aProfileNameCannotPassForAStatusOrASentence() {
@@ -58,22 +52,4 @@ class KeepConnectedReasonTextTest {
         assertEquals("Hermes refused the connection. Retrying…", keepConnectedReasonText(reason))
     }
 
-    @Test fun reconnectingWithANetworkSaysWhyAndWithoutOneKeepsTheGenericLine() {
-        val reason = keepConnectedFailureReason("default", ConnectException("Failed to connect"))
-        assertEquals("Reconnecting…" to "Can't reach Hermes. Retrying…",
-            keepConnectedNotificationText(KeepConnectedService.STATUS_RECONNECTING, "Cypher", reason, online = true))
-        assertEquals("Reconnecting…" to "Cypher can call you again once you're back online.",
-            keepConnectedNotificationText(KeepConnectedService.STATUS_RECONNECTING, "Cypher", reason, online = false))
-    }
-
-    @Test fun otherStatusesIgnoreTheReasonAndTheNetworkAndKeepNamingTheAssistant() {
-        for (status in listOf("off", "starting", "connected", "signed_out")) {
-            for (online in listOf(true, false)) {
-                val text = keepConnectedNotificationText(status, "Cypher", "Could not reach Hermes", online)
-                assertEquals(status, keepConnectedText(status, "Cypher"), text)
-                assertFalse(status, "Hermes" in text.first || "Hermes" in text.second)
-            }
-        }
-        assertTrue("Cypher" in keepConnectedNotificationText(KeepConnectedService.STATUS_CONNECTED, "Cypher", "", true).second)
-    }
 }

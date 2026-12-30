@@ -1,5 +1,5 @@
 <?xml version="1.0" encoding="utf-8"?>
-<manifest xmlns:android="http://schemas.android.com/apk/res/android">
+<manifest xmlns:android="http://schemas.android.com/apk/res/android" xmlns:tools="http://schemas.android.com/tools">
     <uses-permission android:name="android.permission.INTERNET" />
     <uses-permission android:name="android.permission.VIBRATE" />
     <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
@@ -8,6 +8,9 @@
     <uses-permission android:name="android.permission.RECORD_AUDIO" />
     <uses-permission android:name="android.permission.CAMERA" />
     <uses-permission android:name="android.permission.SYSTEM_ALERT_WINDOW" />
+    <!-- 269: an approval, a payment or a secure form refuses every other app's overlay over its own window. -->
+    <uses-permission android:name="android.permission.HIDE_OVERLAY_WINDOWS" />
+    <uses-permission android:name="android.permission.USE_BIOMETRIC" />
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_CAMERA" />
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MEDIA_PROJECTION" />
     <uses-feature android:name="android.hardware.camera.any" android:required="false" />
@@ -30,10 +33,17 @@
     <uses-permission android:name="android.permission.CALL_PHONE" />
     <uses-feature android:name="android.hardware.telephony" android:required="false" />
     <uses-permission android:name="com.android.alarm.permission.SET_ALARM" />
+    <!-- 262: Android 17 asks before an app reaches a computer on the same Wi-Fi. Declared now so the target can be raised without a
+         silent timeout; it is requested only when the saved Hermes address is on the local network, and never for a tailnet one. -->
+    <uses-permission android:name="android.permission.ACCESS_LOCAL_NETWORK" />
+    <!-- 263: read only, so Beacon can say that Android's Advanced Protection is what refuses an update from GitHub. -->
+    <uses-permission android:name="android.permission.QUERY_ADVANCED_PROTECTION_MODE" />
     <queries>
         <intent><action android:name="android.speech.action.RECOGNIZE_SPEECH" /></intent>
         <!-- The phone's own speech recognizers: the assistant overlay's mic and Beacon's pass-through recognizer use them. -->
         <intent><action android:name="android.speech.RecognitionService" /></intent>
+        <!-- Row 258: the platform's embedded recent-photo picker service on Android 14+ / SDK extension 15. -->
+        <intent><action android:name="com.android.photopicker.core.embedded.EmbeddedService.BIND" /></intent>
         <intent><action android:name="android.intent.action.TTS_SERVICE" /></intent>
         <!-- The apps that handle phone tools, so Beacon can tell the owner when none is installed. -->
         <intent><action android:name="android.intent.action.DIAL" /><data android:scheme="tel" /></intent>
@@ -51,17 +61,24 @@
         <package android:name="com.iqoo.secure" />
         <package android:name="com.vivo.permissionmanager" />
         <package android:name="com.samsung.android.lool" />
-        <!-- The Tailscale app, so "Can't reach Hermes. Tailscale may be stuck." can offer to open it (tailnet-129). -->
+        <!-- The Tailscale app, so "Your computer may be asleep, or Tailscale is stuck." can offer to open it (tailnet-129). -->
         <package android:name="com.tailscale.ipn" />
     </queries>
     <application android:localeConfig="@xml/locales_config" android:name=".BeaconApplication" android:label="Beacon" android:icon="@mipmap/ic_launcher" android:roundIcon="@mipmap/ic_launcher" android:theme="@style/Theme.Beacon" android:allowBackup="false" android:fullBackupContent="@xml/backup_rules" android:dataExtractionRules="@xml/data_extraction_rules" android:usesCleartextTraffic="false" android:supportsRtl="true" android:enableOnBackInvokedCallback="true">
-        <activity android:name=".BeaconActivity" android:exported="true" android:launchMode="singleTop" android:resizeableActivity="true" android:windowSoftInputMode="adjustResize">
+        <!-- Android Auto messaging: replies and mark-read actions reach the car head unit through the row 115 notification. -->
+        <meta-data android:name="com.google.android.gms.car.application" android:resource="@xml/automotive_app_desc" />
+        <activity android:name=".BeaconActivity" android:exported="true" android:launchMode="singleTop" android:resizeableActivity="true" android:supportsPictureInPicture="true" android:windowSoftInputMode="adjustResize|stateUnchanged">
             <intent-filter>
                 <action android:name="android.intent.action.VIEW" />
                 <category android:name="android.intent.category.DEFAULT" />
                 <category android:name="android.intent.category.BROWSABLE" />
                 <data android:scheme="beacon" android:host="connect" />
             </intent-filter>
+        </activity>
+        <activity android:name=".ui.ChatVideoActivity" android:exported="false" android:resizeableActivity="true"
+            android:supportsPictureInPicture="true" android:theme="@style/Theme.Beacon.Video"
+            android:configChanges="orientation|screenSize|screenLayout|smallestScreenSize|keyboardHidden">
+            <property android:name="android.window.PROPERTY_COMPAT_ALLOW_RESTRICTED_RESIZABILITY" android:value="true" />
         </activity>
         <activity android:name=".AuthReturnActivity" android:excludeFromRecents="true" android:exported="true" android:noHistory="true" android:theme="@android:style/Theme.Translucent.NoTitleBar">
             <intent-filter>
@@ -90,10 +107,12 @@
                 <data android:mimeType="application/*" />
             </intent-filter>
         </activity>
-        <!-- The phone's assist gesture. An exported ASSIST activity is what lists Beacon under Settings > Default digital assistant app; it draws nothing and hands off to BeaconActivity. -->
+        <!-- The phone's assist gesture and the headset voice buttons the owner chose Beacon for (the earbud voice key and a wired long press). An exported entry is what lists Beacon under Settings > Default digital assistant app and in Android's picker for those buttons; it draws nothing and hands off to BeaconActivity, which starts a call. -->
         <activity android:name=".assist.AssistEntryActivity" android:exported="true" android:excludeFromRecents="true" android:noHistory="true" android:taskAffinity="" android:theme="@android:style/Theme.Translucent.NoTitleBar">
             <intent-filter>
                 <action android:name="android.intent.action.ASSIST" />
+                <action android:name="android.intent.action.VOICE_COMMAND" />
+                <action android:name="android.speech.action.VOICE_SEARCH_HANDS_FREE" />
                 <category android:name="android.intent.category.DEFAULT" />
             </intent-filter>
         </activity>
@@ -113,23 +132,40 @@
             <meta-data android:name="android.speech" android:resource="@xml/beacon_recognition" />
         </service>
         <!-- Asks the lock screen to unlock before the overlay opens anything private; draws nothing; only the overlay starts it. -->
-        <activity android:name=".assist.AssistUnlockActivity" android:exported="false" android:excludeFromRecents="true" android:taskAffinity="" android:showWhenLocked="true" android:theme="@android:style/Theme.Translucent.NoTitleBar" />
+        <activity android:name=".assist.AssistUnlockActivity" android:exported="false" android:excludeFromRecents="true" android:taskAffinity="" android:configChanges="orientation|screenSize|screenLayout|smallestScreenSize|keyboardHidden|navigation|uiMode" android:showWhenLocked="true" android:theme="@android:style/Theme.Translucent.NoTitleBar" />
+        <!-- 259: the system contact picker a Contacts-off Hermes lookup waits on; draws nothing, starts ACTION_PICK and returns the one picked name and number. Only Beacon starts it; noHistory would finish it before the picker's result arrives, so it finishes itself. -->
+        <activity android:name=".phone.PhoneContactPickerActivity" android:exported="false" android:excludeFromRecents="true" android:taskAffinity="" android:configChanges="orientation|screenSize|screenLayout|smallestScreenSize|keyboardHidden|navigation|uiMode" android:theme="@android:style/Theme.Translucent.NoTitleBar" />
         <!-- The agent phone's setup view (L5): secure, full screen; opened from Settings by class name. configChanges keeps the live
              view and its socket through a turn, a fold or a theme change. -->
-        <activity android:name=".agentphone.AgentPhoneActivity" android:exported="false" android:resizeableActivity="true" android:windowSoftInputMode="adjustResize" android:configChanges="orientation|screenSize|screenLayout|smallestScreenSize|keyboard|keyboardHidden|navigation|uiMode" />
+        <activity android:name=".agentphone.AgentPhoneActivity" android:exported="false" android:resizeableActivity="true" android:supportsPictureInPicture="true" android:windowSoftInputMode="adjustResize" android:configChanges="orientation|screenSize|screenLayout|smallestScreenSize|keyboard|keyboardHidden|navigation|uiMode" />
         <!-- Installed launcher component remains a technical compatibility alias. -->
         <activity-alias android:name=".MainActivity" android:targetActivity=".BeaconActivity" android:exported="true">
             <intent-filter><action android:name="android.intent.action.MAIN" /><category android:name="android.intent.category.LAUNCHER" /></intent-filter>
+            <!-- 161, 55: the share target that makes the icon's chats targets of the share sheet. Call Beacon and New chat are published
+                 at run time, so no entry of the icon's is declared here. -->
+            <meta-data android:name="android.app.shortcuts" android:resource="@xml/shortcuts" />
         </activity-alias>
         <!-- The agent phone's questions to its owner (L6): a secure dialog over whatever is on screen, its own task, opened only by
              Beacon (a notification or the open app); not over the lock screen, so a payment asks for the unlock first. -->
-        <activity android:name=".agentphone.AgentApprovalActivity" android:exported="false" android:taskAffinity="" android:launchMode="singleTop" android:autoRemoveFromRecents="true" android:theme="@style/Theme.Beacon.Assist" android:windowSoftInputMode="adjustResize" />
+        <activity android:name=".agentphone.AgentApprovalActivity" android:exported="false" android:taskAffinity="" android:launchMode="singleTop" android:autoRemoveFromRecents="true" android:theme="@style/Theme.Beacon.Assist" android:windowSoftInputMode="adjustResize" android:configChanges="orientation|screenSize|screenLayout|smallestScreenSize|keyboardHidden" />
         <!-- "What {name} did on its phone" (L6): a done notification opens it at its row; the phone page can open it by class name. -->
         <activity android:name=".agentphone.AgentPhoneLogActivity" android:exported="false" android:resizeableActivity="true" />
         <service android:name=".voice.BeaconCallService" android:exported="false" android:foregroundServiceType="microphone|phoneCall|camera|mediaProjection" />
+        <!-- 302: Android's App Functions entry point. Each function opens an existing Beacon screen and returns only its status. Nothing is sent or called without the owner's tap. -->
+        <service android:name=".appfunctions.BeaconAppFunctions" android:exported="true" android:permission="android.permission.BIND_APP_FUNCTION_SERVICE" tools:targetApi="36">
+            <property android:name="android.app.appfunctions" android:value="beacon_app_functions-v1.xml" />
+            <intent-filter><action android:name="android.app.appfunctions.AppFunctionService" /></intent-filter>
+        </service>
         <activity android:name=".voice.IncomingDialerActivity" android:exported="false" android:excludeFromRecents="true"
             android:taskAffinity="${applicationId}.incoming" android:showWhenLocked="true" android:turnScreenOn="true" />
         <service android:name=".voice.IncomingRingtoneService" android:exported="false" android:foregroundServiceType="phoneCall" />
+        <!-- 161, 415: the Quick Settings tile that starts a call. Only Android's shade may bind it, it holds no state and starts
+             nothing in the background, so nothing here can be frozen or killed. -->
+        <service android:name=".push.CallTileService" android:exported="true" android:icon="@drawable/ic_tile_call"
+            android:label="@string/tile_call_beacon" android:permission="android.permission.BIND_QUICK_SETTINGS_TILE">
+            <intent-filter><action android:name="android.service.quicksettings.action.QS_TILE" /></intent-filter>
+            <meta-data android:name="android.service.quicksettings.TOGGLEABLE_TILE" android:value="false" />
+        </service>
         <service android:name=".push.KeepConnectedService" android:exported="false" android:foregroundServiceType="specialUse">
             <property android:name="android.app.PROPERTY_SPECIAL_USE_FGS_SUBTYPE" android:value="Maintains an HTTPS notification event connection to the signed-in Hermes account so incoming Beacon calls can reach the phone while the user enables Keep connected." />
         </service>
@@ -137,19 +173,34 @@
             <property android:name="android.app.PROPERTY_SPECIAL_USE_FGS_SUBTYPE" android:value="Keeps the local callback reachable during a user-started browser sign-in to the user's Hermes, bounded by a five-minute callback timeout and the token exchange." />
         </service>
         <receiver android:name=".voice.IncomingCallReceiver" android:exported="false" />
+        <receiver android:name=".widget.BeaconWidgetProvider" android:exported="false" android:label="Beacon">
+            <intent-filter>
+                <action android:name="android.appwidget.action.APPWIDGET_UPDATE" />
+            </intent-filter>
+            <meta-data android:name="android.appwidget.provider" android:resource="@xml/beacon_widget_info" />
+        </receiver>
         <receiver android:name=".updates.UpdateInstallReceiver" android:exported="false" />
         <receiver android:name=".push.DeviceRestartReceiver" android:exported="false">
             <intent-filter><action android:name="android.intent.action.BOOT_COMPLETED" /><action android:name="android.intent.action.MY_PACKAGE_REPLACED" /></intent-filter>
         </receiver>
         <service android:name=".updates.UpdateCheckJob" android:exported="false" android:permission="android.permission.BIND_JOB_SERVICE" />
+        <service android:name=".data.ChatWarmJob" android:exported="false" android:permission="android.permission.BIND_JOB_SERVICE" />
         <receiver android:name=".push.NativeActivityReceiver" android:exported="false" />
         <service android:name=".push.NativeActivityActionJob" android:exported="false" android:permission="android.permission.BIND_JOB_SERVICE" />
         <service android:name=".push.NotificationPreviewJob" android:exported="false" android:permission="android.permission.BIND_JOB_SERVICE" />
+        <service android:name=".push.LiveUpdateRefreshJob" android:exported="false" android:permission="android.permission.BIND_JOB_SERVICE" />
         <!-- Reply typed in a reply notification: the system fills the typed text into a PendingIntent that names this receiver; nothing else can reach it. -->
         <receiver android:name=".push.NotificationReplyReceiver" android:exported="false" />
+        <receiver android:name=".push.NotificationReadReceiver" android:exported="false" />
+        <receiver android:name=".phone.PhoneRequestActionReceiver" android:exported="false" />
+        <receiver android:name=".push.ScheduleNoticeReceiver" android:exported="false" />
+        <!-- The conversation bubble is embedded by System UI and validates its pending-intent source before showing chat data. -->
+        <activity android:name=".push.ChatBubbleActivity" android:exported="false" android:resizeableActivity="true" android:allowEmbedded="true" android:documentLaunchMode="always" android:theme="@style/Theme.Beacon" />
         <service android:name=".push.NotificationReplyJob" android:exported="false" android:permission="android.permission.BIND_JOB_SERVICE" />
         <service android:name=".push.PushRegistrationJob" android:exported="false" android:permission="android.permission.BIND_JOB_SERVICE" />
         <service android:name=".push.BackgroundKeepJob" android:exported="false" android:permission="android.permission.BIND_JOB_SERVICE" />
+        <!-- 210: a queued message's own send, when Beacon is closed or frozen; it reads the sign-in itself, so nothing of it is saved in the job. -->
+        <service android:name=".push.OutboxJob" android:exported="false" android:permission="android.permission.BIND_JOB_SERVICE" />
         <service android:name=".push.BeaconMessagingService" android:exported="false">
             <intent-filter><action android:name="com.google.firebase.MESSAGING_EVENT" /></intent-filter>
         </service>

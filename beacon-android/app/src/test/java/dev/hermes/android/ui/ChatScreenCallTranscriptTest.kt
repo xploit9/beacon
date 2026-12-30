@@ -1,11 +1,13 @@
 package dev.hermes.android.ui
 
+import dev.hermes.android.Message
 import dev.hermes.android.voice.CallTranscript
+import kotlinx.coroutines.runBlocking
 import org.junit.Assert.assertEquals
 import org.junit.Test
 
 class ChatScreenCallTranscriptTest {
-    @Test fun searchMatchesAnyLineAndKeepsTheWholeCallGroup() {
+    @Test fun findCountsMessagesAndCallAnchorsAndMarksTheirVisibleText() = runBlocking {
         val groups = groupCallTranscriptEvents(listOf(
             CallTranscript("call-one:user:1", "user", "Hidden orchid clue", turnId = "1"),
             CallTranscript("call-one:assistant:2", "assistant", "First reply", turnId = "2"),
@@ -16,19 +18,20 @@ class ChatScreenCallTranscriptTest {
             CallTranscript("call-two:user:1", "user", "Another call", turnId = "1"),
         ))
 
-        val matching = callTranscriptGroupsMatchingSearch(groups, "ORCHID")
+        val rows = listOf(
+            Message("message", "user", "An orchid reply"),
+            Message("anchor-one", "assistant", ""),
+            Message("anchor-two", "assistant", ""),
+        ).withIndex().toList()
+        val result = buildChatFindResult(
+            rows, emptyMap(), mapOf("anchor-one" to "call-one", "anchor-two" to "call-two"), groups, "ORCHID",
+        )
 
-        assertEquals(listOf("call-one"), matching.map { it.callId })
-        assertEquals(5, matching.single().lines.size)
-        assertEquals("Hidden orchid clue", matching.single().lines.first().text)
-    }
-
-    @Test fun blankSearchKeepsEveryCallGroup() {
-        val groups = groupCallTranscriptEvents(listOf(
-            CallTranscript("call-one:user:1", "user", "One", turnId = "1"),
-            CallTranscript("call-two:user:1", "user", "Two", turnId = "1"),
-        ))
-
-        assertEquals(groups, callTranscriptGroupsMatchingSearch(groups, "  "))
+        assertEquals(2, result.ids.size)
+        assertEquals(listOf("message", "anchor-one"), result.ids)
+        assertEquals(listOf(3..8), result.marks["An orchid reply"])
+        assertEquals(listOf(7..12), result.marks["Hidden orchid clue"])
+        assertEquals(null, result.marks["Third question"])
+        assertEquals(null, result.marks["Another call"])
     }
 }

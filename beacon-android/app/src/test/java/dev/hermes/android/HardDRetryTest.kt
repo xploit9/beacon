@@ -77,7 +77,7 @@ class HardDRetryTest {
                 at(retry, "if (!current()) return@launch") < at(retry, "if (retryNeeded()") &&
                     retry.contains("fun current() = foreground &&"))
             assertTrue("Going off screen cancels the delay", lifecycle.contains("if (!active)") && lifecycle.contains("reachProbe?.cancel()"))
-            assertTrue("Returning to screen re-arms a pending delay", lifecycle.contains("|| coldBootstrapRetryPending())) checkHermesReach()"))
+            assertTrue("Returning to screen re-arms a pending delay", lifecycle.contains("|| coldBootstrapRetryPending())) checkHermesReach(now = true)"))
             assertTrue("The endpoint can verify the saved sign-in at the next attempt", client.bootstrap(catalog = listOf("default")).length() > 0)
             assertEquals(2, authReads.get())
         } finally {
@@ -99,16 +99,16 @@ class HardDRetryTest {
      */
     @Test fun theAttemptKeepsTheSheetThePersonHasOpen() {
         val details = body(vm, "private fun clearDetails(", "fun loadChatApprovals")
-        assertTrue("the reset can be told to keep the sheet", details.contains("private fun clearDetails(keepPicker: Boolean = false, keepUpload: (String) -> Boolean = { false })"))
+        assertTrue("the reset can be told to keep the sheet", details.contains("private fun clearDetails(keepPicker: Boolean = false, keepForm: Boolean = false, keepUpload: (String) -> Boolean = { false })"))
         assertTrue("a kept sheet keeps the records it draws from", details.contains("if (keepPicker) it - \"profile-defaults\" else it - \"picker:reasoning\" - \"picker:approvals\" - \"profile-defaults\""))
-        assertTrue("a reset that drops them closes the sheet", details.contains("if (!keepPicker) _catalog.value = \"\""))
+        assertTrue("a reset that drops them closes the sheet", details.contains("if (!keepPicker) { _catalog.value = \"\";"))
         assertEquals("nothing else may close it behind that flag", 1, Regex("_catalog\\.value = \"\"").findAll(details).count())
 
         // The attempt: the sheet is taken before the reset and put back after it, so nothing between the two can leave it closed.
         val attempt = body(vm, "private suspend fun connectOnScreen(", "fun reopenSetupWizard(")
         val taken = at(attempt, "val openSheet = _catalog.value.takeIf { sheetSurvivesAttempt(it, initialAuth != null, replacedScreen) }")
         val records = at(attempt, "val sheetRecords = if (openSheet == null) emptyMap<String, JSONObject>() else _data.value.filterKeys { it.startsWith(\"picker:\") }")
-        val cleared = at(attempt, "clearDetails(keepPicker = openSheet != null) { offlineReopen && !replacedScreen }")
+        val cleared = at(attempt, "clearDetails(keepPicker = openSheet != null, keepForm = keepScreen) { offlineReopen && !replacedScreen }")
         val restored = at(attempt, "if (openSheet != null) { _data.update { it + sheetRecords }; _catalog.value = openSheet }")
         assertTrue("the records are taken before the projection is cleared", taken < records && records < at(attempt, "if (!keepScreen) clearRestoreProjection()"))
         assertTrue("the reset keeps them and takes nothing else", records < cleared && cleared < restored)
@@ -122,7 +122,7 @@ class HardDRetryTest {
 
         // The second teardown of the same chat's screen: binding the composer back keeps the sheet this chat opened, records and all.
         assertTrue("binding this chat's composer back keeps its sheet",
-            vm.contains("sourceScope = scope; clearDetails(keepPicker = sameChat) { sameChat && it in uploadsWithoutClient }"))
+            vm.contains("sourceScope = scope; clearDetailsBehind(keepPicker = sameChat, keepForm = sameChat) { sameChat && (reopen || it in uploadsWithoutClient) }"))
     }
 
     /**

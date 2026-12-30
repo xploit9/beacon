@@ -40,6 +40,13 @@ class ProductionUpdateJourneyTest {
         while (action != null && !action.isClickable) action = action.parent
         check(action != null && action.isEnabled && action.performAction(AccessibilityNodeInfo.ACTION_CLICK)) { "UI action was not available: $label" }
     }
+    /** The installed version may have the menu button, or the chat list as its home with an arrow in the chat. */
+    private fun signedIn() = find("Show navigation") != null || find("Settings") != null || find("Back") != null && fields().size == 1
+    private fun openUpdates() {
+        await { signedIn() }
+        if (find("Settings") == null) click(if (find("Show navigation") != null) "Show navigation" else "Back")
+        click("Settings"); click("App updates")
+    }
     private fun fields() = nodes().filter { it.isVisibleToUser && it.className == "android.widget.EditText" }
     private fun text(node: AccessibilityNodeInfo, value: String) = check(node.performAction(AccessibilityNodeInfo.ACTION_SET_TEXT,
         Bundle().apply { putCharSequence(AccessibilityNodeInfo.ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE, value) })) { "Text field rejected input" }
@@ -58,7 +65,7 @@ class ProductionUpdateJourneyTest {
         launch()
         if (phase == "prepare") {
             assertEquals(BuildConfig.VERSION_CODE-1, version())
-            await { find("Sign in") != null || find("Show navigation") != null }
+            await { find("Sign in") != null || signedIn() }
             if (find("Sign in") != null) {
                 val credential = JSONObject(File(context.filesDir, "live-auth.json").readText(Charsets.UTF_8).removePrefix("\uFEFF"))
                 check(fields().size == 3 && fields()[2].isPassword)
@@ -67,13 +74,13 @@ class ProductionUpdateJourneyTest {
                 text(fields()[2], credential.getString("password"))
                 click("Sign in")
             }
-            await(60_000) { find("Show navigation") != null }
+            await(60_000) { signedIn() }
             await { fields().size == 1 }
             val field = fields().single()
             check(field.text.isNullOrBlank() || field.text.toString() == "Message ${dev.hermes.android.data.currentAssistantName}") { "Never replace an existing owner's draft as QA" }
             text(field, marker)
             await { fields().any { it.text?.toString() == marker } }
-            click("Show navigation"); click("Settings"); click("App updates")
+            openUpdates()
             await { find("Check for updates") != null || find("Update") != null }
             shell("input keyevent 3"); SystemClock.sleep(1_000)
             shell("am force-stop $production"); launch()
@@ -84,11 +91,11 @@ class ProductionUpdateJourneyTest {
         }
         check(File(context.filesDir, "production-update-before.json").exists())
         assertEquals(BuildConfig.VERSION_CODE-1, version())
-        await(60_000) { find("Show navigation") != null }
+        await(60_000) { signedIn() }
         assertNull(find("Sign in"))
         val originalInstallMode=Regex("REQUEST_INSTALL_PACKAGES: (allow|deny|ignore|default)").find(shell("appops get $production REQUEST_INSTALL_PACKAGES"))?.groupValues?.get(1) ?: "default"
         try {
-        click("Show navigation"); click("Settings"); click("App updates")
+        openUpdates()
         if(find("Check for updates") != null) click("Check for updates")
         capture("update-entry")
         // This is the app's actual authenticated downloader and verified installer action.
@@ -112,7 +119,7 @@ class ProductionUpdateJourneyTest {
             }
         }
         assertEquals(BuildConfig.VERSION_CODE, version())
-        launch(); await(60_000) { find("Show navigation") != null }
+        launch(); await(60_000) { signedIn() }
         assertNull(find("Sign in"))
         // Back restores the same conversation; selecting another chat would not prove retention.
         repeat(2) { if(fields().none { it.text?.toString()==marker }) { shell("input keyevent 4");SystemClock.sleep(500) } }

@@ -94,7 +94,6 @@ TOOLS = {
         _object({'to': _NUMBER, 'body': _text(1000)}, ('to', 'body'))),
 }
 NAMES = tuple(TOOLS)
-READS = frozenset({'phone_calendars', 'phone_calendar_list', 'phone_contacts_search'})
 # What each tool needs switched on in Settings > Phone access, in the words the owner sees there.
 CAPABILITY = {
     'phone_calendars': 'Calendar & reminders', 'phone_calendar_list': 'Calendar & reminders', 'phone_calendar_create': 'Calendar & reminders',
@@ -119,11 +118,11 @@ def _mobile():
 
 
 def _moment(value):
-    """An ISO-8601 time as an aware datetime (a time with no offset counts as UTC only to compare two of them); ValueError when it is not one."""
+    """Parse an ISO-8601 time, preserving whether its offset belongs to the phone."""
     match = _WHEN.match(value) if isinstance(value, str) else None
     if not match: raise ValueError('not an ISO-8601 time')
     year, month, day, hour, minute, second, offset = match.groups()
-    zone = timezone.utc
+    zone = timezone.utc if offset else None
     if offset and offset != 'Z':
         sign = -1 if offset[0] == '-' else 1
         digits = offset[1:].replace(':', '')
@@ -176,8 +175,12 @@ def validate(name, args):
     if name == 'phone_calendar_update' and len(args) < 2: raise ValueError('give at least one field to change')
     if name == 'phone_calendar_list':
         start, end = _moment(args['from']), _moment(args['to'])
-        if not start < end or (end - start).days > RANGE_DAYS: raise ValueError('to must be after from, within %d days' % RANGE_DAYS)
-    if 'start' in args and 'end' in args and _moment(args['end']) < _moment(args['start']): raise ValueError('end must not be before start')
+        # The phone resolves a mixed local/offset range in its own time zone.
+        if (start.tzinfo is None) == (end.tzinfo is None):
+            if not start < end or (end - start).days > RANGE_DAYS: raise ValueError('to must be after from, within %d days' % RANGE_DAYS)
+    if 'start' in args and 'end' in args:
+        start, end = _moment(args['start']), _moment(args['end'])
+        if (start.tzinfo is None) == (end.tzinfo is None) and end < start: raise ValueError('end must not be before start')
     return args
 
 

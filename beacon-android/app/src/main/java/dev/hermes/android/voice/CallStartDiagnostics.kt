@@ -28,7 +28,7 @@ import java.util.UUID
 /** The short reach probe while the saved sign-in is reconnecting. */
 internal const val GRANT_REACH_MS = 3_000L
 /** The slowest successful fresh grant took 11.338 s on the demo. Leave over three seconds of margin. */
-private const val OUTGOING_ADMISSION_MS = 15_000L
+internal const val OUTGOING_ADMISSION_MS = 15_000L
 /** A callback's answer does more than a grant and Hermes takes the one-time invitation with it: a slow answer is waited for, as in 1.2.0. */
 internal const val CALLBACK_ANSWER_REACH_MS = 15_000L
 internal const val CALL_GRANT_TOTAL_MS = 28_500L
@@ -208,7 +208,7 @@ internal val CallStartPlainRefusals = setOf(
 
 /** What the owner reads when Hermes refuses, never answers, or cannot be reached for a call's admission. */
 internal fun grantFailureText(error: Throwable): String = when {
-    error is ApiFailure && error.status in setOf(401, 403) -> CALL_SIGN_IN_EXPIRED
+    error is NativeAuthExpiredException || error is ApiFailure && error.status in setOf(401, 403) -> CALL_SIGN_IN_EXPIRED
     error is ApiFailure && error.status in 400..499 && error.status !in setOf(408, 429) ->
         error.message.orEmpty().takeIf { it in CallStartPlainRefusals } ?: CALL_START_FAILED
     requestNeverSent(error) -> APP_CONNECTION_ERROR
@@ -248,6 +248,19 @@ internal fun shownKey(line: String): String = when (line) {
     CALL_MIC_FAILED -> "mic_failed"
     CALL_SIGN_IN_EXPIRED -> "sign_in_expired"
     else -> "start_failed"
+}
+
+/** The one useful action after a call could not start. */
+internal enum class CallFailureAction { Retry, SignIn, VoiceSettings }
+
+/** An expired sign-in and a provider's refusal (key, model, credits, limit) need the fix, not another call attempt. */
+internal fun callFailureAction(reason: String, translatedSignIn: String = CALL_SIGN_IN_EXPIRED,
+    translatedRejections: Collection<String> = emptyList()): CallFailureAction {
+    val text = reason.trim()
+    if (text.isEmpty()) return CallFailureAction.Retry
+    if (text == CALL_SIGN_IN_EXPIRED || text == translatedSignIn.trim()) return CallFailureAction.SignIn
+    if (text in ProviderRejectionLines || text in translatedRejections) return CallFailureAction.VoiceSettings
+    return CallFailureAction.Retry
 }
 
 /** How a start ended: every start stage reached is a connected call; otherwise a failure, or the owner's own hang-up. */

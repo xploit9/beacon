@@ -172,7 +172,7 @@ def test_integration_voice_work_requires_live_canonical_proof_and_persists_subje
 def test_integration_call_context_reads_only_exact_subject_without_dispatch(canonical_call, monkeypatch, tmp_path):
     api, client, _, _, _, _, _ = canonical_call
     monkeypatch.setattr(api.voice_context, 'scoped', lambda profile, run, **kwargs: run(tmp_path))
-    monkeypatch.setattr(api.voice_context, 'cached_config', lambda root: {})
+    monkeypatch.setattr(api.voice_context, 'config', lambda root: {})
     monkeypatch.setattr(api.voice_context, 'profile_clock', lambda *args, **kwargs: ('', ''))
     monkeypatch.setattr(api.voice_context, 'cached_owner_name', lambda *args: '')
     response = client.post('/api/plugins/beacon/mobile/calls', json={
@@ -340,6 +340,24 @@ def test_integration_call_history_filters_other_or_unknown_canonical_subject(can
     assert other not in {row['id'] for row in rows} and unknown not in {row['id'] for row in rows}
     sessions[0]=make_session('https://other.example')
     assert client.get('/api/plugins/beacon/mobile/calls?profile=default').json()['calls']==[]
+
+
+def test_lifecycle_call_history_shows_the_saved_chats_ring_only_to_the_login_that_saved_it(canonical_call):
+    # trust-calls: a ring carries no login of its own (a scheduled callback's row), so the call list proves it under the login Beacon
+    # saved its chat with — native.verify_saved's rule — and never under whichever login happens to be asking.
+    api, client, _, sessions, make_session, rows, _ = canonical_call
+    # The owner's own Beacon chat, made by the host owner, saved in Beacon under the login that opened it.
+    rows['same-chat']['user_id'] = 'basic:owner'
+    (api.mobile.home() / 'config.yaml').write_text(
+        'plugins:\n  enabled:\n    - beacon\n  disabled: []\n  entries:\n    beacon:\n      settings: {}\n', encoding='utf-8')
+    saved = client.put('/api/plugins/beacon/mobile/assistant-conversation', json={'profile': 'default', 'session_id': 'same-chat'})
+    assert saved.status_code == 200, saved.text
+    assert api.native.saved_login('owner', 'basic', 'default', 'same-chat') == subject()
+    ring = api.mobile.reserve('owner', 'default', 'same-chat')['call_id']
+    assert {row['id'] for row in client.get('/api/plugins/beacon/mobile/calls?profile=default').json()['calls']} == {ring}
+    # The same ring, asked for by another login on the same account: the saved chat's login is not this one's, so the row is not its own.
+    sessions[0] = make_session('https://other.example')
+    assert client.get('/api/plugins/beacon/mobile/calls?profile=default').json()['calls'] == []
 
 
 def test_lifecycle_activity_never_settles_an_unverified_canonical_notice(canonical_call):
@@ -536,13 +554,13 @@ def test_lifecycle_receipt_binding_requires_exact_native_acceptance(canonical_ca
     home=api.native.home_fingerprint(tmp_path)
     pending={'owner':'owner','provider':'basic','profile':'default','principal':subject(),'home':home,
              'session':'same-chat','request':'request-one','payload_digest':api.native._payload_fingerprint(admission['payload']),
-             'wire_digest':hashlib.sha256(b'synthetic wire').hexdigest()}
+             'wire_digest':hashlib.sha256(b'synthetic wire').hexdigest(),'device':'phone-one'}
     receipt={'admission_id':'admission-one','ref':{'profile_id':str(tmp_path),'session_id':'same-chat'},
              'authority_epoch':7,'execution_generation':None,'status':'queued'}
     assert api.native.confirm_remote_receipt(api.mobile,pending,receipt)
     with api.mobile.connect() as conn:
         saved=dict(conn.execute("SELECT * FROM remote_admissions WHERE admission_id='admission-one'").fetchone())
-    assert saved['principal']==subject() and saved['generation']==0
+    assert saved['principal']==subject() and saved['generation']==0 and saved['device']=='phone-one'
     assert 'synthetic task' not in repr(saved) and 'synthetic wire' not in repr(saved)
     bad=dict(pending,request='different')
     assert not api.native.confirm_remote_receipt(api.mobile,bad,receipt)

@@ -40,6 +40,7 @@ class NativeExperienceDataTest {
         assertEquals("Sign in with Hermes again, then try again.", appErrorText(ApiFailure(401, nativeErrorMessage(json(), 401))))
         // Bare Hermes machine codes never reach the screen.
         assertEquals("This chat changed. Refresh and try again.", nativeErrorMessage(json("detail" to "mutation_identity_required"), 409))
+        assertEquals("This chat is busy with a reply. Try again when it finishes.", nativeErrorMessage(json("detail" to "queue_full"), 409))
         assertEquals("This chat is busy with a reply. Try again when it finishes.", nativeErrorMessage(json("detail" to "session_busy"), 409))
         assertEquals("Hermes couldn't do that. Try again.", nativeErrorMessage(json("detail" to "some_new_code"), 409))
         assertEquals("session not found", nativeErrorMessage(json("detail" to "session not found"), 404))

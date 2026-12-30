@@ -24,14 +24,17 @@ internal fun directDiagnosticTurnId(value: JSONObject): String =
 internal fun isSpeechFailureDiagnostic(value: JSONObject): Boolean =
     value.string("type") == "media_diagnostic" && directDiagnosticTurnId(value) !in setOf("connection", "speech-ready")
 
-data class CallTranscript(val eventId: String, val role: String, val text: String, val final: Boolean = true, val messageId: String = "", val interrupted: Boolean = false, val at: Long = 0L, val turnId: String = "") {
+data class CallTranscript(val eventId: String, val role: String, val text: String, val final: Boolean = true, val messageId: String = "", val interrupted: Boolean = false, val at: Long = 0L, val turnId: String = "", val unconfirmed: Boolean = false) {
     companion object {
         fun from(value: JSONObject, sessionId: String, callId: String): CallTranscript? {
             val role = value.string("role")
             val id = value.string("event_id")
             val prefix = "$callId:$role:"
             if (role !in setOf("user", "assistant") || callId.isBlank() || sessionId.isBlank() || id.length > 256 || !id.startsWith(prefix) || id.removePrefix(prefix).isBlank() || value.string("session_id") != sessionId) return null
-            return CallTranscript(id, role, value.string("text", value.string("transcript")), value.optBoolean("final", true), value.string("message_id"), value.optBoolean("interrupted"), dev.hermes.android.core.recordedMessageTime(value.opt("created_at")), value.string("turn_id"))
+            val at = value.optLong("caption_at_ms").takeIf { it > 0 } ?: dev.hermes.android.core.recordedMessageTime(value.opt("created_at"))
+            val final = value.optBoolean("final", true)
+            val text = value.string("text", value.string("transcript"))
+            return CallTranscript(id, role, text, final, value.string("message_id"), value.optBoolean("interrupted"), at, value.string("turn_id"))
         }
     }
 }
@@ -48,20 +51,40 @@ internal fun CallState.withTranscript(value: JSONObject, sessionId: String, call
     if (event == null && (value.has("session_id") || !value.optBoolean("final", true))) return this
     val next = if (event == null) transcripts else transcripts.acceptTranscript(event)
     if (event != null && next === transcripts) return this
-    return copy(transcript = if (event != null && event.interrupted && !event.final) "" else value.string("text", value.string("transcript")), transcripts = next)
+    return copy(transcript = if (event != null && event.interrupted && !event.final) "" else event?.text ?: value.string("text", value.string("transcript")), transcripts = next)
 }
+
+private val CallTranscript.typed: Boolean get() = eventId.contains(":user:typed-")
+/** Said, not typed. The line's own id tells it, so calls saved by an older Beacon or Hermes read the same. */
+private val CallTranscript.spoken: Boolean get() = role == "user" && eventId.substringAfterLast(':').let { it.startsWith("provider-") || it == turnId }
 
 internal fun orderCallTranscriptLines(lines: List<CallTranscript>): List<CallTranscript> {
-    if (lines.isEmpty()) return emptyList()
-    val numericTurns = lines.all { it.turnId.toLongOrNull() != null }
-    return lines.withIndex().sortedWith(compareBy<IndexedValue<CallTranscript>> {
-        if (numericTurns) it.value.turnId.toLong() else it.value.at.takeIf { at -> at > 0 } ?: Long.MAX_VALUE
-    }.thenBy { if (it.value.role == "user") 0 else 1 }.thenBy { it.index }).map { it.value }
+    if (lines.any { it.turnId.toLongOrNull() == null }) {
+        val hasTyped = lines.any { it.typed }
+        return lines.sortedWith(compareBy<CallTranscript> { it.at.takeIf { at -> at > 0 } ?: Long.MAX_VALUE }
+            .thenBy { if (!hasTyped && it.role == "assistant") 1 else 0 })
+    }
+    return lines.groupBy { it.turnId.toLong() }.toSortedMap().values.flatMap { turn ->
+        val (spoken, rest) = turn.partition { it.spoken }
+        // An untimed line keeps its place in the arrivals, even between two timed lines.
+        val ordered = rest.toMutableList()
+        var start = 0
+        for (end in 0..ordered.size) {
+            if (end == ordered.size || ordered[end].at <= 0) {
+                ordered.subList(start, end).sortBy { it.at }
+                start = end + 1
+            }
+        }
+        spoken + ordered
+    }
 }
 
-internal fun visibleCallTranscriptLines(lines: List<CallTranscript>, expanded: Boolean): List<CallTranscript> {
-    val ordered = orderCallTranscriptLines(lines)
-    return if (expanded) ordered else ordered.takeLast(4)
+/** The visible words of a caption line: a cut reply keeps what played and ends with an em dash. */
+internal fun CallTranscript.displayText(): String {
+    if (text.isBlank()) return ""
+    if (role != "assistant" || !interrupted) return text
+    val words = text.trimEnd().trimEnd('…').trimEnd()
+    return if (words.isEmpty()) "" else "$words \u2014"
 }
 
 /**
@@ -74,7 +97,7 @@ internal fun visibleCallTranscriptLines(lines: List<CallTranscript>, expanded: B
  */
 internal fun deriveCallEndTitle(
     currentTitle: String, transcripts: List<CallTranscript>, assistantName: String,
-    takenTitles: Collection<String> = emptyList(), startedAt: Long = 0, zone: ZoneId = ZoneId.systemDefault(), locale: Locale = Locale.getDefault(),
+    takenTitles: Collection<String> = emptyList(), startedAt: Long = 0, zone: ZoneId = ZoneId.systemDefault(), locale: Locale,
     callWith: String = "Call with ${assistantName.trim().ifBlank { "Beacon" }}",
     startedLabel: (Long) -> String = { DateTimeFormatter.ofPattern("d MMM, HH:mm", locale).withZone(zone).format(Instant.ofEpochMilli(it)) },
 ): String? {
@@ -112,15 +135,13 @@ internal suspend fun renameCallChat(title: String?, rename: suspend (String) -> 
 internal fun List<CallTranscript>.acceptTranscript(event: CallTranscript): List<CallTranscript> {
     val previous = firstOrNull { it.eventId == event.eventId }
     if ((previous?.final == true || previous?.interrupted == true) && !event.final) return this
-    val next = event.copy(at = previous?.at?.takeIf { it > 0 } ?: event.at)
+    val next = event.copy(at = previous?.at ?: event.at,
+        turnId = previous?.turnId?.takeIf { it.isNotBlank() } ?: event.turnId)
     // Room speech progress and canonical conversation items have different IDs.
     // A final item supersedes transient progress of that role; partials never persist.
-    val retained = if (next.final) filterNot { it.role == next.role && !it.final && it.eventId != next.eventId } else this
+    val retained = if (next.final && !next.typed) filterNot { it.role == next.role && !it.final && it.eventId != next.eventId } else this
     val updated = if (previous == null) retained + next else retained.map { if (it.eventId == next.eventId) next else it }
-    if (updated.any { it.turnId.toLongOrNull() == null }) return updated
-    return updated.groupBy { it.turnId.toLong() }.toSortedMap().values.flatMap { turn ->
-        turn.sortedBy { if (it.role == "user") 0 else 1 }
-    }
+    return orderCallTranscriptLines(updated)
 }
 
 /** Saved call turns sit where they happened among text messages; untimed (live) turns stay at the end. */
@@ -136,17 +157,29 @@ internal fun interleaveCallMessages(messages: List<Message>, calls: List<Message
 
 /** The database remains authoritative; these rows never enter chat raw data or draft caches. */
 internal fun List<CallTranscript>.pendingTranscripts(messages: List<Message>, active: Boolean): List<CallTranscript> =
-    filter { event -> event.text.isNotBlank() && !(event.interrupted&&!event.final) && (active || event.final) && messages.none { message ->
-        message.id == event.eventId || event.messageId.isNotBlank() && message.id == event.messageId
-    } }
+    pendingTranscripts(messages.mapTo(HashSet()) { it.id }, active)
+
+private fun List<CallTranscript>.pendingTranscripts(ids: Set<String>, active: Boolean): List<CallTranscript> =
+    filter { it.text.isNotBlank() && !(it.interrupted && !it.final) && (active || it.final) && it.eventId !in ids &&
+        (it.messageId.isBlank() || it.messageId !in ids) }
 
 internal fun CallState.transcriptsFor(scope: Scope?, messages: List<Message>): List<CallTranscript> =
-    if (scope == null || conversationScope != scope) emptyList() else transcripts.pendingTranscripts(messages, active)
+    transcriptsForIds(scope, messages.mapTo(HashSet()) { it.id })
 
-/** Commit the same final caption to live state and the archive; consuming it prevents duplicate completion. */
+internal fun CallState.transcriptsForIds(scope: Scope?, ids: Set<String>): List<CallTranscript> =
+    if (scope == null || conversationScope != scope) emptyList() else transcripts.pendingTranscripts(ids, active)
+
+internal fun CallState.sameTranscriptProjection(other: CallState): Boolean =
+    callId == other.callId && conversationScope == other.conversationScope && active == other.active && transcripts == other.transcripts
+
+internal fun nextTranscriptTurn(callId: String, seed: List<CallTranscript>, server: Long): Long =
+    maxOf(0, server, 1 + (seed.asSequence().filter { it.eventId.startsWith("$callId:") }
+        .mapNotNull { it.turnId.toLongOrNull()?.takeIf { turn -> turn in 0 until Long.MAX_VALUE } }.maxOrNull() ?: -1))
+
 /** Grok and OpenAI flag every new user utterance; only a reply already under way is interrupted by it. */
 internal fun interruptsReply(interrupted:Boolean,captions:Map<String,String>)=interrupted&&!captions["assistant"].isNullOrBlank()
 
+/** Commit the same final caption to live state and the archive; consuming it prevents duplicate completion. */
 internal fun finishDirectTranscriptTurn(callId:String,sessionId:String,turn:Long,captions:MutableMap<String,String>,atMs:Long,
     interrupted:Boolean=false,deliver:(JSONObject)->Unit):Long {
     if(captions.isEmpty()) return turn+1
@@ -169,7 +202,8 @@ internal fun providerTranscript(value:JSONObject,callId:String,sessionId:String,
     if(item.isBlank()||item.length>200||value.optString("role")!="user") return null
     val identity=java.util.UUID.nameUUIDFromBytes((item+":"+value.optInt("content_index",0)).toByteArray(Charsets.UTF_8))
     val turn=value.optString("turn_id").takeIf(String::isNotBlank) ?: "provider-$identity"
-    return JSONObject(value.toString()).put("event_id","$callId:user:provider-$identity").put("session_id",sessionId)
+    val kind = if (item.startsWith("typed:")) "typed" else "provider"
+    return JSONObject(value.toString()).put("event_id","$callId:user:$kind-$identity").put("session_id",sessionId)
         .put("turn_id",turn).put("at_ms",atMs).put("final",true)
 }
 

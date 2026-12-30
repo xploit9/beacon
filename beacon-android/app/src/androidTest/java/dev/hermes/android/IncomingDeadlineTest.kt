@@ -8,6 +8,8 @@ import android.content.Intent
 import android.media.AudioManager
 import androidx.core.content.ContextCompat
 import androidx.test.core.app.ApplicationProvider
+import androidx.test.runner.lifecycle.ActivityLifecycleMonitorRegistry
+import androidx.test.runner.lifecycle.Stage
 import dev.hermes.android.core.digest
 import dev.hermes.android.core.json
 import dev.hermes.android.data.AuthContext
@@ -42,7 +44,7 @@ class IncomingDeadlineTest {
         val wall = System.currentTimeMillis()
         val elapsed = SystemClock.elapsedRealtime()
         val invite = IncomingCall("qa-source", "qa-deadline", wall / 1000 + 120,
-            arrivedAt = wall - 44900, arrivedElapsed = elapsed - 44900, boot = 7)
+            arrivedElapsed = elapsed - 44900, boot = 7)
         val before = invite.ringDurationMillis(wall, elapsed, 7)
         assertEquals(100L, before)
         SystemClock.sleep(150)
@@ -61,7 +63,7 @@ class IncomingDeadlineTest {
             val data=mapOf("kind" to "incoming_call","source_ref" to source,"event_id" to event,
                 "conversation_ref" to "qa-conversation","expires_at" to (System.currentTimeMillis()/1000+120).toString())
             val arrival=SystemClock.elapsedRealtime()
-            receivePush(app,data)
+            receivePush(app,data,null)
             val first=checkNotNull(app.push.deadlineInvitation(source,event))
             var original:Notification?=null
             await(3000) {
@@ -88,7 +90,7 @@ class IncomingDeadlineTest {
                 if(manager.canPostPromotedNotifications()) assertTrue(original!!.hasPromotableCharacteristics())
             }
             waitUntil(arrival+FIRST_DUPLICATE_AFTER_MS)
-            receivePush(app,data)
+            receivePush(app,data,null)
             assertEquals(first,app.push.deadlineInvitation(source,event))
             assertEquals(first,dev.hermes.android.push.PushManager(app).deadlineInvitation(source,event))
             ContextCompat.startForegroundService(app,Intent(app,IncomingRingtoneService::class.java)
@@ -99,7 +101,7 @@ class IncomingDeadlineTest {
             val remaining=manager.activeNotifications.single { it.id==42 }.notification.timeoutAfter
             assertTrue("A restarted foreground card cannot receive a new forty-five-second timeout",remaining in 1..41000)
             waitUntil(arrival+44000)
-            receivePush(app,data)
+            receivePush(app,data,null)
             assertEquals(first,app.push.deadlineInvitation(source,event))
             var missedAt=0L
             // Until the same limit the assertion below states, counted from the first delivery (it was 2,500 ms after the 44 s mark, about 46.5 s).
@@ -114,7 +116,7 @@ class IncomingDeadlineTest {
             assertEquals(1,cards.size);assertEquals(2,cards.single().id)
             val missed=cards.single().notification
         assertEquals("Beacon · Missed call",missed.extras.getString(Notification.EXTRA_TITLE))
-            assertEquals(listOf("Call back"),missed.actions.map { it.title.toString() })
+            assertEquals(listOf("Call back","Open chat"),missed.actions.map { it.title.toString() })
             assertTrue(missed.actions.all { it.actionIntent.creatorPackage==app.packageName })
             assertFalse(app.push.claimInvitation(source,event))
             java.io.File(app.filesDir,"incoming-deadline-probe.json").writeText(json("measured_ms" to measured,
@@ -137,7 +139,7 @@ class IncomingDeadlineTest {
                 val encoded=checkNotNull(prefs.getString(key,null))
                 val state=org.json.JSONObject(String(app.cipher.decrypt(android.util.Base64.decode(encoded,android.util.Base64.NO_WRAP),key)))
                 assertEquals(if(action=="claim") "claimed" else "dismissed",state.getString("state"))
-                state.put("arrived_at",System.currentTimeMillis()-46000).put("arrived_elapsed",SystemClock.elapsedRealtime()-46000)
+                state.put("arrived_elapsed",SystemClock.elapsedRealtime()-46000)
                 persist(app,key,state)
                 app.push.expireInvitation(source,id)
                 assertNull(app.push.missedInvitation(source,id))
@@ -160,8 +162,78 @@ class IncomingDeadlineTest {
         val key="incoming:${checkNotNull(app.push.deadlineInvitation(source,id)).key}"
         val encoded=checkNotNull(app.getSharedPreferences("push-binding",Context.MODE_PRIVATE).getString(key,null))
         val state=org.json.JSONObject(String(app.cipher.decrypt(android.util.Base64.decode(encoded,android.util.Base64.NO_WRAP),key)))
-        state.put("arrived_at",System.currentTimeMillis()-46000).put("arrived_elapsed",SystemClock.elapsedRealtime()-46000)
+        state.put("arrived_elapsed",SystemClock.elapsedRealtime()-46000)
         persist(app,key,state)
+    }
+
+    @Test fun aRingingCallSurvivesTheStartUpCleanUpOnAPhoneEightMinutesFast() {
+        fixture { app,source,event,_ ->
+            val origin=checkNotNull(app.push.sourceScope(source)).origin
+            teachHermesClock(app,app.auth.read(origin),-480_000)
+            assertTrue(app.push.saveInvitation(IncomingCall(source,event,System.currentTimeMillis()/1000-480+120,origin=origin),receiptRequired=false))
+            app.push.reconcileIncomingDeadlines()
+            assertNotNull("Hermes still holds the ring open, so the clean-up leaves it",app.push.ringingInvitation(source,event))
+        }
+    }
+
+    /** The lock screen's button under a call that failed, on an unlocked phone. */
+    @Test fun theButtonUnderAFailedLockScreenCallOpensBeacon() {
+        fixture { app,source,event,_ ->
+            assertTrue(app.push.saveInvitation(IncomingCall(source,event,System.currentTimeMillis()/1000+120,conversation="qa-conversation"),receiptRequired=false))
+            val instrumentation=androidx.test.platform.app.InstrumentationRegistry.getInstrumentation()
+            @Suppress("UNCHECKED_CAST")
+            val calls=dev.hermes.android.voice.CallController::class.java.getDeclaredField("_state").apply { isAccessible=true }
+                .get(app.calls) as kotlinx.coroutines.flow.MutableStateFlow<dev.hermes.android.voice.CallState>
+            val prior=calls.value
+            // Blocking: the start of Beacon is counted, the app itself stays shut.
+            val opened=instrumentation.addMonitor(BeaconActivity::class.java.name,null,true)
+            var shown:dev.hermes.android.voice.IncomingDialerActivity?=null
+            try {
+                // Not startActivitySync: it waits for a still screen, and the page of a ringing call always moves.
+                app.startActivity(Intent(app,dev.hermes.android.voice.IncomingDialerActivity::class.java)
+                    .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK).putExtra("push_source",source).putExtra("push_event",event))
+                await(45_000) {
+                    instrumentation.runOnMainSync { shown=ActivityLifecycleMonitorRegistry.getInstance().getActivitiesInStage(Stage.RESUMED)
+                        .filterIsInstance<dev.hermes.android.voice.IncomingDialerActivity>().firstOrNull() }
+                    shown!=null
+                }
+                val window=checkNotNull(shown)
+                instrumentation.runOnMainSync {
+                    calls.value=dev.hermes.android.voice.CallState(startedAt=7,callId="ended-call",failureReason="Synthetic failure")
+                    val dialer=androidx.lifecycle.ViewModelProvider(window)[dev.hermes.android.voice.IncomingDialerModel::class.java]
+                    dialer.javaClass.getDeclaredMethod("setStartedAt",Long::class.javaPrimitiveType).apply { isAccessible=true }.invoke(dialer,7L)
+                    window.javaClass.getDeclaredMethod("openPrivateCall",String::class.java).apply { isAccessible=true }.invoke(window,"ended-call")
+                }
+                await(3_000) { window.isFinishing }
+                assertEquals("the window leaves for Beacon, not for the home screen",1,opened.hits)
+            } finally {
+                instrumentation.removeMonitor(opened)
+                instrumentation.runOnMainSync { shown?.finish();calls.value=prior }
+            }
+        }
+    }
+
+    @Test fun aPushedCallThatOnlyReadsAsOverRingsOnceItsHermesIsAsked() {
+        fixture { app,source,event,manager ->
+            val auth=app.auth.read(checkNotNull(app.push.sourceScope(source)).origin)
+            for ((id,state) in listOf("$event-decline" to "answered",event to "pending")) {
+                // This Hermes' PC ran three minutes fast when the phone last heard it, and is right again.
+                teachHermesClock(app,auth,180_000)
+                var asked=0
+                withIncomingHost(app,source,id,{ path ->
+                    if(path=="/api/plugins/beacon/mobile/notifications/events/$id") { asked++;200 to incomingRoute(source,state) }
+                    else 404 to json("detail" to "Not in this fixture")
+                }) {
+                    receivePush(app,mapOf("kind" to "incoming_call","source_ref" to source,"event_id" to id,
+                        "conversation_ref" to "qa-conversation","expires_at" to (System.currentTimeMillis()/1000+60).toString()),null)
+                    assertTrue("Hermes is asked before a $state call is dropped",asked>0)
+                    if(state=="pending") assertNotNull("A live call is dropped on an old clock",app.push.ringingInvitation(source,id))
+                    else assertNull("A call answered elsewhere never rings",app.push.deadlineInvitation(source,id))
+                }
+            }
+            app.push.discardInvitation(source,event)
+            await(6_000) { manager.activeNotifications.none { it.id==42 } }
+        }
     }
 
     @Test fun aRingTimeoutReportsMissedOnceAndADeclineDoesNotAlsoReportMissed() {
@@ -318,7 +390,7 @@ class IncomingDeadlineTest {
                 val prefs=app.getSharedPreferences("push-binding",Context.MODE_PRIVATE)
                 val encoded=checkNotNull(prefs.getString(key,null))
                 val state=org.json.JSONObject(String(app.cipher.decrypt(android.util.Base64.decode(encoded,android.util.Base64.NO_WRAP),key)))
-                state.put("arrived_at",System.currentTimeMillis()-46000).put("arrived_elapsed",SystemClock.elapsedRealtime()-46000)
+                state.put("arrived_elapsed",SystemClock.elapsedRealtime()-46000)
                 persist(app,key,state)
                 assertFalse("The original local deadline still bounds a retry",app.push.claimInvitation(source,event))
                 assertNull(app.push.ringingInvitation(source,event))
@@ -340,7 +412,7 @@ class IncomingDeadlineTest {
                         val encoded=checkNotNull(app.getSharedPreferences("push-binding",Context.MODE_PRIVATE).getString(key,null))
                         val state=org.json.JSONObject(String(app.cipher.decrypt(android.util.Base64.decode(encoded,android.util.Base64.NO_WRAP),key)))
                         if(ended=="server") state.put("expires_at",System.currentTimeMillis()/1000)
-                        else state.put("arrived_at",System.currentTimeMillis()-46000).put("arrived_elapsed",SystemClock.elapsedRealtime()-46000)
+                        else state.put("arrived_elapsed",SystemClock.elapsedRealtime()-46000)
                         persist(app,key,state)
                     }
                     503 to json("detail" to "Transient preflight failure")
@@ -373,6 +445,7 @@ class IncomingDeadlineTest {
                     else -> error("Unexpected incoming fixture request: $path for $event")
                 }
                 okhttp3.Response.Builder().request(request).protocol(okhttp3.Protocol.HTTP_1_1).code(status).message("Incoming fixture")
+                    .header("Date",java.time.format.DateTimeFormatter.RFC_1123_DATE_TIME.format(java.time.ZonedDateTime.now(java.time.ZoneOffset.UTC)))
                     .body(body.toString().toResponseBody("application/json".toMediaType())).build()
             } })
         }

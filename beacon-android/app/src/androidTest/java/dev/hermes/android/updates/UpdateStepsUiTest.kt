@@ -49,18 +49,21 @@ class UpdateStepsUiTest {
     private val ui = mutableStateOf(AppUpdateUi(phase = UpdatePhase.Available, release = null, latest = release, checkedAt = now - 60_000))
     private var tries = 0
 
-    private fun show(dark: Boolean, installed: String = "1.1.23") = compose.setContent {
-        dev.hermes.android.ui.NativeLocalization("en") { BeaconTheme(dark = dark) { Surface { Box(Modifier.widthIn(max = 411.dp)) {
+    private fun show(dark: Boolean, installed: String = "1.1.23", language: String = "en") = compose.setContent {
+        dev.hermes.android.ui.NativeLocalization(language) { BeaconTheme(dark = dark) { Surface { Box(Modifier.widthIn(max = 411.dp)) {
             AppUpdateContent(ui.value, installed, false, now, onCheck = {}, onUpdate = { tries++ }, onRetry = {}, onCancel = {}, onAllow = {})
         } } } }
     }
 
     private fun capture(name: String) {
+        if (androidx.test.platform.app.InstrumentationRegistry.getArguments().getString("shots") != "1") return
+        val instrumentation = androidx.test.platform.app.InstrumentationRegistry.getInstrumentation()
         compose.waitForIdle()
-        val directory = java.io.File(compose.activity.filesDir, "update-steps").apply { mkdirs() }
-        val bitmap = requireNotNull(androidx.test.platform.app.InstrumentationRegistry.getInstrumentation().uiAutomation.takeScreenshot())
-        java.io.File(directory, "$name.png").outputStream().use { bitmap.compress(android.graphics.Bitmap.CompressFormat.PNG, 100, it) }
+        val directory = java.io.File(compose.activity.getExternalFilesDir(null), "update-steps").apply { mkdirs() }
+        val bitmap = requireNotNull(instrumentation.uiAutomation.takeScreenshot())
+        val saved = java.io.File(directory, "$name.png").outputStream().use { bitmap.compress(android.graphics.Bitmap.CompressFormat.PNG, 100, it) }
         bitmap.recycle()
+        check(saved) { "Could not save $name" }
     }
 
     private fun reveal(tag: String) = compose.onNodeWithTag("update-screen").performScrollToNode(hasTestTag(tag))
@@ -233,6 +236,65 @@ class UpdateStepsUiTest {
 
     @Test fun theAppUpdateShowsDownloadPercentVerifyingAndInstallingInDark() = appStates(dark = true)
     @Test fun theAppUpdateShowsDownloadPercentVerifyingAndInstallingInLight() = appStates(dark = false)
+
+    /** 303: while Hermes works the update can be left for its next free moment; the wait is one quiet line with Update now. */
+    private fun whenFree(dark: Boolean) {
+        var asked = 0
+        val name = if (dark) "dark" else "light"
+        ui.value = ui.value.copy(plugin = PluginRow(PluginStatus.Available, "1.1.22", "1.1.23", offerWhenFree = true))
+        compose.setContent {
+            BeaconTheme(dark = dark) { Surface { Box(Modifier.widthIn(max = 411.dp)) {
+                AppUpdateContent(ui.value, "1.1.23", false, now, onCheck = {}, onUpdate = { tries++ }, onRetry = {}, onCancel = {}, onAllow = {},
+                    onWhenFree = { asked++; ui.value = ui.value.copy(plugin = PluginRow(PluginStatus.Waiting, "1.1.22", "1.1.23", whenFree = true)) })
+            } } }
+        }
+        compose.onNodeWithTag("update-when-free").assertIsDisplayed()
+        capture("when-free-offer-$name")
+        compose.onNodeWithTag("update-when-free").performClick()
+        compose.onNodeWithText("Updates when Hermes is free").assertIsDisplayed()
+        compose.onAllNodesWithTag("update-when-free").assertCountEquals(0)
+        capture("when-free-waiting-$name")
+        compose.onNodeWithTag("update-primary").assert(hasText("Update now")).performClick()
+        compose.runOnIdle { assertEquals(listOf(1, 1), listOf(asked, tries)) }
+    }
+
+    @Test fun anUpdateCanWaitForAFreeHermesInDark() = whenFree(dark = true)
+    @Test fun anUpdateCanWaitForAFreeHermesInLight() = whenFree(dark = false)
+
+    /** The quiet second choice stands beside the big button also with an app release waiting, and after an update Hermes could not be reached for. */
+    @Test fun theSecondChoiceStandsBesideAnAppUpdateAndAfterAnUnreachableHermes() {
+        val taps = mutableListOf<String>()
+        ui.value = AppUpdateUi(phase = UpdatePhase.Available, release = release, latest = release,
+            plugin = PluginRow(PluginStatus.Available, "1.1.22", "1.1.23", offerWhenFree = true))
+        compose.setContent {
+            BeaconTheme { Surface { AppUpdateContent(ui.value, "1.1.22", false, now, onCheck = {}, onUpdate = {}, onRetry = { taps += "again" }, onCancel = {}, onAllow = {},
+                onWhenFree = { taps += "free" }, onAppOnly = { taps += "app" }) } }
+        }
+        compose.onNodeWithTag("update-when-free").assertIsDisplayed().performClick()
+        compose.runOnIdle { ui.value = AppUpdateUi(phase = UpdatePhase.Failed, release = release, latest = release, failure = UpdateFailure.NoHermes) }
+        compose.onNodeWithTag("update-app-only").assertIsDisplayed().performClick()
+        compose.onNodeWithTag("update-retry").performClick()
+        compose.runOnIdle { assertEquals(listOf("free", "app", "again"), taps) }
+    }
+
+    @Test fun frenchUpdateFiguresUseFrenchSeparators() {
+        val four = 4_404_020L
+        val exactRelease = release.copy(size = four)
+        ui.value = AppUpdateUi(phase = UpdatePhase.Available, release = exactRelease, latest = exactRelease, checkedAt = now)
+        show(dark = true, installed = "1.1.22", language = "fr")
+        compose.onNodeWithTag("update-meta").assert(hasText("4,2 MB", substring = true))
+
+        ui.value = AppUpdateUi(phase = UpdatePhase.Downloading, release = exactRelease, latest = exactRelease, checkedAt = now, downloaded = 2_202_010L,
+            appSteps = listOf(StepRow(UpdateStep.AppDownload, StepState.Active), StepRow(UpdateStep.AppVerify), StepRow(UpdateStep.AppInstall), StepRow(UpdateStep.AppDone)))
+        compose.waitForIdle()
+        compose.onNodeWithTag("update-screen").performScrollToNode(hasTestTag("update-progress-text"))
+        compose.onNodeWithTag("update-progress-text").assert(hasText("4,2 MB", substring = true))
+        reveal("update-step:AppDone")
+        row(UpdateStep.AppDownload).assert(hasText("50", substring = true))
+        row(UpdateStep.AppDownload).assert(hasText("%", substring = true))
+        row(UpdateStep.AppDownload).assert(hasText("50%", substring = true).not())
+        capture("french-update")
+    }
 
     @Test fun withNoChecklistTheComponentRowsAreAsBefore() {
         ui.value = ui.value.copy(release = release, plugin = PluginRow(PluginStatus.Available, "1.1.22", "1.1.23"), phase = UpdatePhase.Available)

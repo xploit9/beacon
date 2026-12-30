@@ -1,5 +1,6 @@
 package dev.hermes.android.agentphone
 
+import android.content.Context
 import dev.hermes.android.core.json
 import dev.hermes.android.data.AgentPhoneEndpoint
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -19,7 +20,14 @@ internal const val APPROVAL_CALL_MS = 20_000L
 internal data class HeldApproval(val account: String, val record: AgentApproval)
 
 /** What a read of the open records came to. [supported] is false when this Hermes has no approvals route (an older plugin). */
-internal data class ApprovalsRead(val fresh: List<AgentApproval>, val gone: List<String>, val reached: Boolean, val supported: Boolean = true)
+internal data class ApprovalsRead(val fresh: List<AgentApproval>, val gone: List<String>, val reached: Boolean, val supported: Boolean = true, val status: Int = 200)
+
+/** A failed read that says Hermes was not reached or was temporarily too busy. */
+internal fun approvalReadUnreachable(status: Int): Boolean =
+    status == 0 || status == 408 || status == 429 || status in 500..599
+
+internal val ApprovalsRead.unreachable: Boolean
+    get() = !reached && approvalReadUnreachable(status)
 
 /**
  * The records this phone knows about, for every account it has asked for. One read replaces an account's list; an answer removes
@@ -39,9 +47,9 @@ internal class AgentApprovalBoard(private val clock: () -> Long) {
     suspend fun refresh(account: String, endpoint: AgentPhoneEndpoint): ApprovalsRead = lock.withLock {
         val answer = endpoint.call("GET", APPROVALS_ROUTE, null, APPROVAL_CALL_MS)
         val records = when {
-            answer.ok -> parseAgentApprovals(answer.body, clock())
-            answer.status == 404 || answer.status == 403 -> emptyList()
-            else -> return@withLock ApprovalsRead(emptyList(), emptyList(), reached = false)
+            answer.ok && answer.body.optJSONArray("approvals") != null -> parseAgentApprovals(answer.body, clock())
+            answer.status == 404 -> emptyList()
+            else -> return@withLock ApprovalsRead(emptyList(), emptyList(), reached = false, status = answer.status)
         }
         val before = _held.value.filter { it.account == account }
         val fresh = records.filter { record -> before.none { it.record.id == record.id } }
@@ -50,7 +58,7 @@ internal class AgentApprovalBoard(private val clock: () -> Long) {
         val kept = records.map { record -> before.firstOrNull { it.record.id == record.id }?.record?.let { record.copy(deadline = minOf(it.deadline, record.deadline)) } ?: record }
         _held.value = _held.value.filter { it.account != account } + kept.map { HeldApproval(account, it) }
         _later.value = _later.value - gone.toSet()
-        ApprovalsRead(fresh, gone, reached = true, supported = answer.status != 404)
+        ApprovalsRead(fresh, gone, reached = true, supported = answer.status != 404, status = answer.status)
     }
 
     /**
@@ -98,3 +106,36 @@ internal const val APPROVAL_GUARD_MS = 700L
 
 /** Whether a card shown at [shownAt] may take an answer at [now]. */
 internal fun approvalAnswerable(shownAt: Long, now: Long): Boolean = now - shownAt >= APPROVAL_GUARD_MS
+
+/** Local on-device switch: a payment yes asks for this phone's fingerprint, face or screen lock before it is sent. */
+internal object PaymentConfirmStore {
+    private const val FILE = "agent-payment-confirm"
+    private const val KEY = "confirm_payments"
+    private fun prefs(context: Context) = context.applicationContext.getSharedPreferences(FILE, Context.MODE_PRIVATE)
+    fun enabled(context: Context): Boolean = prefs(context).getBoolean(KEY, false)
+    fun setEnabled(context: Context, on: Boolean) { prefs(context).edit().putBoolean(KEY, on).apply() }
+}
+
+/** What a payment yes needs before it can be sent: nothing, this phone's unlock, or a phone with no secure lock to ask. */
+internal enum class PaymentYesGate { NotNeeded, AskUnlock, NoSecureLock }
+
+/** Whether a yes to something Hermes marks as a payment must pass this phone's own unlock first, from the local switch and the phone's lock. */
+internal fun paymentYesGate(payment: Boolean, confirmPayments: Boolean, secureLock: Boolean): PaymentYesGate = when {
+    !confirmPayments || !payment -> PaymentYesGate.NotNeeded
+    secureLock -> PaymentYesGate.AskUnlock
+    else -> PaymentYesGate.NoSecureLock
+}
+
+/** Whether a yes for [record] must pass this phone's own unlock first, from the local switch and whether a secure lock is set. */
+internal fun paymentYesGate(record: AgentApproval, confirmPayments: Boolean, secureLock: Boolean): PaymentYesGate =
+    paymentYesGate(record.payment, confirmPayments, secureLock)
+
+/** Hermes' own deny is the only no: every other approval choice sends the yes. */
+internal fun approvalChoiceDenies(choice: String): Boolean = choice == "deny" || choice == "denied"
+
+/**
+ * 272: a yes to one of Hermes' card approvals in the chat ("Confirm card payment", "Fill your saved card") needs the same unlock as the
+ * agent-phone card, from that card's payment marker and the one local switch; deny, and a switch that is off, send as before.
+ */
+internal fun chatApprovalYesGate(payment: Boolean, choice: String, confirmPayments: Boolean, secureLock: Boolean): PaymentYesGate =
+    if (approvalChoiceDenies(choice)) PaymentYesGate.NotNeeded else paymentYesGate(payment, confirmPayments, secureLock)

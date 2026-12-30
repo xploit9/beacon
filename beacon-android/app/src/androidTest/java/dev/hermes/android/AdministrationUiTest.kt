@@ -15,25 +15,22 @@ import org.junit.Test
 
 class AdministrationUiTest {
     @get:Rule val compose = createAndroidComposeRule<ComponentActivity>()
-    @Test fun botModelFailureKeepsDraftAndShowsRealInstructions() {
+    @Test fun botModelPickSavesOnceAndShowsTheRealError() {
         var saved = ""
         compose.setContent {
             var state by remember { mutableStateOf(NativeBotsState(selected = NativeBot("work", "Work bot", "Route work tasks", "Use the approved work inbox.", "custom", "old"))) }
-            MaterialTheme { NativeBotSettings(state, {}, {}, { state = state.copy(editing = true, draftProvider = "custom", draftModel = "old") },
+            MaterialTheme { NativeBotSettings(state, {}, {}, { state = state.copy(editing = true) },
                 { provider, model -> state = state.copy(draftProvider = provider, draftModel = model) },
                 { saved = state.draftModel; state = state.copy(error = "Model changed elsewhere. Review before saving.") },
                 { state = state.copy(editing = false) }, { _, _ -> }, {}, models = listOf("custom" to "listed-model")) }
         }
         compose.onNodeWithTag("profile-instructions").performScrollTo().assertTextContains("Use the approved work inbox.")
         compose.onNodeWithTag("profile-model").performScrollTo().performClick()
-        compose.onNodeWithText("Search models or providers").performScrollTo().performTextInput("listed")
-        compose.onNodeWithText("listed-model").performScrollTo().performClick()
-        compose.onNodeWithTag("profile-model-custom").performScrollTo().performClick()
-        compose.onNodeWithText("Model ID").performScrollTo().performTextReplacement("new-model")
-        compose.onNodeWithText("Save default model").performScrollTo().performClick()
-        compose.runOnIdle { assertEquals("new-model", saved) }
-        compose.onNodeWithText("new-model").assertExists()
-        compose.onNodeWithText("Model changed elsewhere. Review before saving.").performScrollTo().assertExists()
+        compose.onNodeWithTag("profile-model-sheet").assertExists()
+        compose.onNodeWithTag("profile-model:search").performTextInput("listed")
+        compose.onNodeWithTag("profile-model:custom:listed-model").performClick()
+        compose.runOnIdle { assertEquals("listed-model", saved) }
+        compose.onAllNodesWithText("Model changed elsewhere. Review before saving.").onFirst().assertExists()
     }
     @Test fun serverCheckAndApplyAreSeparateRealCallbacks() {
         var checked = false

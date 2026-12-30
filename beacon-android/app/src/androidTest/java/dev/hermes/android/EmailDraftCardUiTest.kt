@@ -59,20 +59,23 @@ class EmailDraftCardUiTest {
 
     private fun view(
         version: Int = 1, versions: Int = 1, subject: String = "Friday review", body: String = "Hi Maya,\n\nCan we move the review to Friday?\n\nThanks",
-        status: String = "draft", reason: String = "", via: String = "tool", canSend: Boolean = true, cc: List<String> = listOf(dan),
+        status: String = "draft", reason: String = "", via: String = "tool", canSend: Boolean = true, cc: List<String> = listOf(dan), undoMs: Int = 0,
     ) = JSONObject().put("id", id).put("version", version).put("versions", versions).put("position", version)
         .put("to", JSONArray(listOf(maya))).put("cc", JSONArray(cc)).put("subject", subject).put("body", body)
         .put("status", status).put("reason", reason).put("via", via).put("can_send", canSend).put("label", "gmail")
+        .apply { if (undoMs > 0) put("undo_ms", undoMs) }
 
     private class FakeApi(var current: JSONObject) : EmailDraftApi {
         val calls = CopyOnWriteArrayList<String>()
         var revise: (String, Int) -> JSONObject = { _, _ -> throw IllegalStateException("no revise") }
         var step: (Int, Int) -> JSONObject = { _, _ -> throw IllegalStateException("no step") }
         var send: (Int) -> JSONObject = { throw IllegalStateException("no send") }
+        var cancel: (Int) -> JSONObject = { throw IllegalStateException("no cancel") }
         override suspend fun read(id: String): JSONObject { calls += "read"; return current }
         override suspend fun revise(id: String, instruction: String, version: Int): JSONObject { calls += "revise:$instruction"; return revise(instruction, version).also { current = it } }
         override suspend fun step(id: String, version: Int, step: Int): JSONObject { calls += "step:$step"; return step(version, step).also { current = it } }
         override suspend fun send(id: String, version: Int): JSONObject { calls += "send:$version"; return send(version).also { current = it } }
+        override suspend fun cancel(id: String, version: Int): JSONObject { calls += "cancel:$version"; return cancel(version).also { current = it } }
     }
 
     private class Chat(var free: Boolean = true) {
@@ -183,6 +186,21 @@ class EmailDraftCardUiTest {
         text("draft-status").assertTextContains("Sent", substring = true)
         text("draft-revise-input").assertDoesNotExist()
         text("draft-confirm").assertDoesNotExist()
+    }
+
+    @Test fun aFiveSecondSendOffersUndoAndReturnsToTheDraft() {
+        val api = FakeApi(view())
+        api.send = { view(status = "sending", undoMs = 5_000) }
+        api.cancel = { view(status = "draft") }
+        show(api)
+        text("draft-confirm").performClick()
+        awaitTag("draft-undo")
+        text("draft-status").assertTextEquals("Sending…")
+        text("draft-undo").assertTextEquals("Undo").performClick()
+        awaitGone("draft-undo")
+        text("draft-confirm").assertTextEquals("Send email").assertIsEnabled()
+        text("draft-progress").assertDoesNotExist()
+        assertEquals(listOf("read", "send:1", "cancel:1"), api.calls.toList())
     }
 
     @Test fun aSendThatDidNotWorkSaysWhyAndOffersTryAgain() {
@@ -334,6 +352,21 @@ class EmailDraftCardUiTest {
             compose.waitUntil(15_000) { runCatching { text("draft-body").assertTextContains("Short version.", substring = true) }.isSuccess }
             assertEquals(messages, vm.chat.value.messages.size)
             assertTrue("A change never starts a turn", fixture.requests.none { it.string("method") == "prompt.submit" })
+        }
+    }
+
+    @Test fun sendIsNotSaidInAnotherChatThatWasOpenedMeanwhile() {
+        val api = FakeApi(view(via = "hermes"))
+        api.cancel = { view(via = "hermes") }
+        inChat(api) { vm, fixture ->
+            api.send = { field(vm, "sourceScope", fixture.scope.session("chat-b")); view(status = "sending", via = "hermes") }
+            awaitTag("draft-card")
+            compose.waitUntil(15_000) { vm.preferences.value.busySendLoaded }
+            text("draft-confirm").performClick()
+            compose.waitUntil(15_000) { "cancel:1" in api.calls }
+            compose.waitForIdle()
+            assertEquals("nothing is written in the other chat", "", vm.composer.value.text)
+            assertTrue("nothing is sent in the other chat", fixture.requests.none { it.string("method") == "prompt.submit" })
         }
     }
 

@@ -13,6 +13,7 @@ import kotlinx.coroutines.flow.first
 import android.app.Notification
 import android.app.NotificationManager
 import android.content.Context
+import android.content.Intent
 import android.media.AudioManager
 import android.os.Build
 import android.os.ParcelFileDescriptor
@@ -26,11 +27,16 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.ui.Modifier
 import androidx.test.ext.junit.rules.ActivityScenarioRule
+import androidx.test.core.app.ActivityScenario
 import androidx.test.core.app.ApplicationProvider
 import androidx.test.platform.app.InstrumentationRegistry
 import dev.hermes.android.core.*
 import dev.hermes.android.data.*
 import dev.hermes.android.push.*
+import dev.hermes.android.ui.LockLeaveStore
+import dev.hermes.android.voice.IncomingCall
+import dev.hermes.android.voice.IncomingCallDrawn
+import dev.hermes.android.voice.IncomingDialerActivity
 import kotlinx.coroutines.runBlocking
 import org.json.JSONObject
 import org.junit.Assert.*
@@ -71,6 +77,82 @@ class IncomingDialerDeviceTest {
 
     private fun shadeShows(labels: Set<String>) = visibleLabel("com.android.systemui", labels) != null
 
+    @Test fun unlockingWithTheDisplayOnShowsTheFixtureReason() = runBlocking<Unit> {
+        assumeTrue("Requires the dedicated 5578 lease", InstrumentationRegistry.getArguments().getString("fixtureSerial") == "emulator-5578")
+        check(shell("getprop ro.kernel.qemu").trim() == "1" || Build.HARDWARE in setOf("ranchu", "goldfish"))
+        val app = ApplicationProvider.getApplicationContext<BeaconApplication>()
+        val keyguard = app.getSystemService(KeyguardManager::class.java)
+        val power = app.getSystemService(android.os.PowerManager::class.java)
+        assumeTrue("The test must not replace an existing screen lock", !keyguard.isDeviceSecure)
+        val lockDisabled = shell("locksettings get-disabled").trim()
+        val lockPrefs = app.getSharedPreferences("beacon-lock", Context.MODE_PRIVATE)
+        val priorChoice = lockPrefs.getString("lock_after", null)
+        val priorLocked = LockLeaveStore.locked
+        val fixture = NativeExperienceFixture("dialer-reason-owner", "https://dialer-reason.invalid")
+        val scope = fixture.scope
+        val previousAuth = app.auth.read(scope.origin)
+        val prefs = app.getSharedPreferences("push-binding", Context.MODE_PRIVATE)
+        val source = "fixture-reason-source"
+        val event = "fixture-reason-event"
+        val bindingKey = "source:${source.digest()}"
+        val reason = "Synthetic fixture reason"
+        check(!prefs.contains(bindingKey) && KeepConnectedService.clientFactoryForTest == null)
+        try {
+            LockLeaveStore.writeChoice(app, "off")
+            app.auth.write(AuthContext(scope.origin, emptyList(), scope.owner, scope.profile, backend = "hermes-dashboard",
+                nativeProvider = scope.nativeProvider, bearer = NativeBearerRecord("fixture-access", "fixture-refresh",
+                    System.currentTimeMillis() + 600_000, scope.origin, scope.owner, scope.profile, "fixture")))
+            KeepConnectedService.clientFactoryForTest = { auth, store ->
+                check(auth.origin == scope.origin)
+                fixture.clientFor(auth, store)
+            }
+            fixture.callHistoryResponse = json("calls" to org.json.JSONArray().put(json("id" to event, "direction" to "incoming", "reason" to reason)))
+            val binding = json("source" to source, "origin" to scope.origin, "owner" to scope.owner,
+                "profile" to scope.profile, "native_provider" to scope.nativeProvider, "backend" to "hermes-dashboard")
+            persistPushBindings(prefs, mapOf(bindingKey to Base64.encodeToString(app.cipher.encrypt(binding.toString().toByteArray(), bindingKey), Base64.NO_WRAP)))
+            shell("locksettings set-pin 1234")
+            waitFor(5_000) { keyguard.isDeviceSecure }
+            shell("input keyevent KEYCODE_SLEEP")
+            waitFor(5_000) { !power.isInteractive && keyguard.isDeviceLocked }
+            shell("input keyevent KEYCODE_WAKEUP")
+            waitFor(5_000) { power.isInteractive && keyguard.isDeviceLocked }
+            // Store the invitation and open its window without posting a notification or starting the ringtone.
+            check(app.push.saveInvitation(IncomingCall(source, event, System.currentTimeMillis() / 1000 + 90, origin = scope.origin), receiptRequired = false))
+            val intent = Intent(app, IncomingDialerActivity::class.java).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                .putExtra("push_source", source).putExtra("push_event", event)
+            ActivityScenario.launch<IncomingDialerActivity>(intent).use { scenario ->
+                lateinit var dialer: IncomingDialerActivity
+                scenario.onActivity {
+                    dialer = it
+                    assertTrue("the dialer starts with a locked device and an on display", keyguard.isDeviceLocked && power.isInteractive)
+                    assertEquals("", IncomingCallDrawn.reasonLine)
+                    keyguard.requestDismissKeyguard(it, null)
+                }
+                waitFor(5_000) { automation.rootInActiveWindow?.findAccessibilityNodeInfosByViewId("com.android.systemui:id/key0")?.any { it.isVisibleToUser } == true ||
+                    "isBouncerShowing(): true" in shell("dumpsys activity service com.android.systemui/.SystemUIService StatusBarKeyguardViewManager") }
+                shell("input keyevent KEYCODE_1 KEYCODE_2 KEYCODE_3 KEYCODE_4 KEYCODE_ENTER")
+                waitFor(5_000) { power.isInteractive && !keyguard.isDeviceLocked }
+                waitFor(10_000) { IncomingCallDrawn.reasonLine == reason }
+                scenario.onActivity { assertSame("same dialer after unlocking", dialer, it) }
+                shell("input keyevent KEYCODE_SLEEP")
+                waitFor(5_000) { !power.isInteractive && keyguard.isDeviceLocked }
+                shell("input keyevent KEYCODE_WAKEUP")
+                waitFor(5_000) { power.isInteractive && keyguard.isDeviceLocked && IncomingCallDrawn.reasonLine.isEmpty() }
+            }
+        } finally {
+            shell("locksettings clear --old 1234")
+            shell("input keyevent KEYCODE_WAKEUP")
+            shell("wm dismiss-keyguard")
+            if (lockDisabled == "true") shell("locksettings set-disabled true")
+            app.push.discardInvitation(source, event)
+            persistPushBindings(prefs, mapOf(bindingKey to null, "incoming:${"$source\u0000$event".digest()}" to null))
+            KeepConnectedService.clientFactoryForTest = null
+            if (previousAuth.owner.isBlank() && previousAuth.bearer == null && previousAuth.cookies.isEmpty()) app.auth.remove(scope.origin) else app.auth.write(previousAuth)
+            lockPrefs.edit().putString("lock_after", priorChoice).commit()
+            LockLeaveStore.locked = priorLocked
+        }
+    }
+
     @Test fun genuineCallCardAndLockScreenSettleAtTheFixture() = runBlocking<Unit> {
         assumeTrue("Requires the dedicated 5578 lease", InstrumentationRegistry.getArguments().getString("fixtureSerial") == "emulator-5578")
         check(Build.VERSION.SDK_INT >= 31 && (shell("getprop ro.kernel.qemu").trim() == "1" || Build.HARDWARE in setOf("ranchu", "goldfish")))
@@ -84,7 +166,7 @@ class IncomingDialerDeviceTest {
         val auth = AuthContext(origin, emptyList(), fixture.scope.owner, fixture.scope.profile, backend = "hermes-dashboard",
             bearer = NativeBearerRecord("fixture-access", "fixture-refresh", System.currentTimeMillis() + 600_000,
                 origin, fixture.scope.owner, fixture.scope.profile, "fixture"))
-        val client = fixture.clientFor(auth, app.auth)
+        val client by lazy { fixture.clientFor(app.auth.read(origin), app.auth) } // once saved: only a saved sign-in may link a phone
         val prefs = app.getSharedPreferences("push-binding", Context.MODE_PRIVATE)
         val pairPrefs = app.getSharedPreferences("native-pairing", Context.MODE_PRIVATE)
         val pairKey = NativePairing.accountKey(fixture.scope)
@@ -94,6 +176,7 @@ class IncomingDialerDeviceTest {
         val audio = app.getSystemService(AudioManager::class.java)
         val volume = audio.getStreamVolume(AudioManager.STREAM_RING)
         val oldRinger = audio.ringerMode
+        val lockDisabled = shell("locksettings get-disabled").trim()
         val events = mutableListOf<Pair<String, String>>()
         val info = automation.serviceInfo
         val oldFlags = info.flags
@@ -137,7 +220,7 @@ class IncomingDialerDeviceTest {
                     "device_id" to only.id, "target" to "fixture-target")
                 check(!prefs.contains(key))
                 persistPushBindings(prefs, mapOf(key to Base64.encodeToString(app.cipher.encrypt(binding.toString().toByteArray(), key), Base64.NO_WRAP)))
-                receivePush(app, listOf("source_ref","event_id","conversation_ref","kind","expires_at").associateWith { event.getString(it) })
+                receivePush(app, listOf("source_ref","event_id","conversation_ref","kind","expires_at").associateWith { event.getString(it) }, null)
                 return event
             }
             if (volume == 0) audio.setStreamVolume(AudioManager.STREAM_RING, 1, 0)
@@ -159,6 +242,7 @@ class IncomingDialerDeviceTest {
                 fixture.incomingNotification?.optString("state") == "declined" && card() == null }
 
             if (Build.VERSION.SDK_INT >= 34) check(manager.canUseFullScreenIntent()) { "Full-screen call permission is off" }
+            shell("locksettings set-disabled false")
             shell("input keyevent KEYCODE_SLEEP")
             waitFor(8000) { keyguard.isKeyguardLocked }
             // R2-F8: the app's tap haptic must be played, not dropped for the ring vibration that was still going.
@@ -188,11 +272,13 @@ class IncomingDialerDeviceTest {
             val source = missed.getString("source_ref")
             val id = missed.getString("event_id")
             waitFor(15000) { app.push.missedInvitation(source, id) != null }
+            // Hermes knows it as missed before the ring's time is up there; Call back works from then on.
+            waitFor(8000) { fixture.incomingNotification?.optString("state") == "missed" }
             val invitation = checkNotNull(app.push.missedInvitation(source, id))
             val callback = manager.activeNotifications.single { it.tag == invitation.key && it.id == 2 }.notification
-            assertTrue(callback.actions.single().actionIntent.isActivity)
+            assertTrue(callback.actions.first().actionIntent.isActivity)
             assertNotNull(callback.contentIntent)
-            assertEquals(callback.contentIntent, callback.actions.single().actionIntent)
+            assertEquals("a tap opens the chat, as the second button says", callback.contentIntent, callback.actions[1].actionIntent)
             // Keep the notification shade on this unsecured test lock, with the synthetic fixture in the foreground behind it.
             if (InstrumentationRegistry.getArguments().getString("systemMedia") == "yes") {
                 waitFor(5000) { visibleLabel(app.packageName, setOf("Call test")) != null }
@@ -215,7 +301,7 @@ class IncomingDialerDeviceTest {
                 dev.hermes.android.voice.requireMissedCallbackRoute(route, invitation, routeClient.scope)
             } finally { routeClient.closeNative() }
             shell("cmd statusbar expand-notifications")
-            val callbackLabel = setOf(callback.actions.single().title.toString())
+            val callbackLabel = setOf(callback.actions.first().title.toString())
             waitFor(6000) { shadeShows(callbackLabel) }
             val backAction = checkNotNull(visibleLabel("com.android.systemui", callbackLabel))
             check(generateSequence(backAction) { it.parent }.first { it.isEnabled && it.isClickable }
@@ -245,7 +331,7 @@ class IncomingDialerDeviceTest {
 
             // C09: a call answered on the lock screen holds. The microphone is granted here; the runner restores the permission afterwards.
             val voice = dev.hermes.android.data.VoiceKeyStore(app)
-            val provider = voice.settings().provider
+            val provider = voice.settings(fixture.scope.profile).provider
             val previousKey = voice.key(provider)
             shell("pm grant ${app.packageName} android.permission.RECORD_AUDIO")
             voice.saveKey(provider, "fixture-voice-key")
@@ -286,6 +372,7 @@ class IncomingDialerDeviceTest {
             }
             shell("input keyevent KEYCODE_WAKEUP")
             shell("wm dismiss-keyguard")
+            if (lockDisabled == "true") shell("locksettings set-disabled true")
             audio.setStreamVolume(AudioManager.STREAM_RING, volume, 0)
             if (audio.ringerMode != oldRinger) audio.ringerMode = oldRinger
             automation.serviceInfo = info.apply { flags = oldFlags }

@@ -2,7 +2,6 @@ package dev.hermes.android.ui
 
 import android.Manifest
 import android.app.NotificationManager
-import android.content.ClipboardManager
 import android.content.Context
 import android.content.ContextWrapper
 import android.content.Intent
@@ -12,18 +11,14 @@ import android.os.Build
 import android.provider.Settings
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
-import androidx.compose.animation.AnimatedContent
-import androidx.compose.animation.EnterTransition
-import androidx.compose.animation.ExitTransition
-import androidx.compose.animation.core.tween
-import androidx.compose.animation.fadeIn
-import androidx.compose.animation.fadeOut
-import androidx.compose.animation.togetherWith
+import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.snap
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
@@ -39,6 +34,7 @@ import androidx.compose.material.icons.rounded.SettingsInputAntenna
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.AssistChip
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Switch
@@ -47,26 +43,41 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalUriHandler
+import androidx.compose.ui.platform.ClipEntry
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.unit.dp
 import androidx.core.app.ActivityCompat
 import androidx.core.content.ContextCompat
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import androidx.lifecycle.repeatOnLifecycle
 import dev.hermes.android.AppState
 import dev.hermes.android.BeaconViewModel
+import dev.hermes.android.core.rows
 import dev.hermes.android.core.trustedOrigin
+import dev.hermes.android.data.ApiFailure
+import dev.hermes.android.data.HERMES_SIGN_IN_FIRST_ERROR
+import dev.hermes.android.data.LoopbackSessionRefreshFailed
+import dev.hermes.android.data.ReachNetwork
+import dev.hermes.android.data.SETUP_ADDRESS_ERROR
 import dev.hermes.android.data.VoiceKeyStore
+import dev.hermes.android.data.tailscaleMayBeStuck
+import dev.hermes.android.data.voiceKeyFromHermes
 import dev.hermes.android.push.KeepConnectedService
+import dev.hermes.android.reachCheckWaitMs
 import dev.hermes.android.updates.PluginInstallController
 import dev.hermes.android.updates.PluginInstallHub
 import dev.hermes.android.updates.PluginInstallStage
@@ -74,6 +85,10 @@ import dev.hermes.android.updates.PluginInstallUi
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 
 private val NoPluginInstall = MutableStateFlow(PluginInstallUi()).asStateFlow()
 
@@ -111,6 +126,7 @@ internal fun KeepConnectedSetupGroup(
     onOpenAutoLaunch: () -> Unit = {},
 ) {
     var showDetails by rememberSaveable { mutableStateOf(false) }
+    val haptics = rememberBeaconHaptics()
     Column(
         Modifier.fillMaxWidth().testTag("setup-keep-connected-group"),
         verticalArrangement = Arrangement.spacedBy(8.dp),
@@ -124,7 +140,7 @@ internal fun KeepConnectedSetupGroup(
             IconButton(onClick = { showDetails = !showDetails }, modifier = Modifier.testTag("setup-keep-connected-info")) {
                 Icon(Icons.Rounded.Info, uiText("Details"), tint = MaterialTheme.colorScheme.onSurfaceVariant)
             }
-            Switch(checked = keepConnected, onCheckedChange = onKeepConnectedChange, modifier = Modifier.testTag("setup-keep-connected"))
+            Switch(checked = keepConnected, onCheckedChange = { haptics.toggled(it); onKeepConnectedChange(it) }, modifier = Modifier.testTag("setup-keep-connected"))
         }
         if (showDetails) Text(
             uiText("Let Hermes reach this phone for incoming calls while Beacon is closed.") + " " + uiText("Shows a quiet notification and uses some battery."),
@@ -157,7 +173,41 @@ internal fun requestBackgroundUse(context: Context): Boolean =
 
 internal fun setupPermissionRequiresSettings(denied: Boolean, showRationale: Boolean): Boolean = denied && !showRationale
 
-private tailrec fun Context.findActivity(): android.app.Activity? = when (this) {
+/** Microphone and notification grants pause on their preview so the voice dust or Send a test offer can appear. */
+internal fun setupPermissionGrantStays(step: String): Boolean = step == "permission-microphone" || step == "permission-notifications"
+
+internal fun setupNotificationTestOffered(step: String, allowed: Boolean): Boolean = step == "permission-notifications" && allowed
+
+internal fun clipboardOffersPaste(mimeTypes: List<String>): Boolean = mimeTypes.any { it.startsWith("text/", ignoreCase = true) }
+
+private const val SETUP_TAILSCALE_OFF = "Tailscale is off"
+private const val SETUP_OFFLINE = "You're offline"
+private const val SETUP_TAILSCALE_STUCK = "Your computer may be asleep, or Tailscale is stuck."
+private const val SETUP_UNREACHED = "Can't reach Hermes. Check your network or VPN, then Retry."
+private const val SETUP_STOPPED = "Hermes isn't running on your computer"
+internal val SetupReachErrors = setOf(SETUP_TAILSCALE_OFF, SETUP_OFFLINE, SETUP_TAILSCALE_STUCK, SETUP_UNREACHED, SETUP_STOPPED)
+internal fun setupSignInError(error: String, connected: Boolean): String = error.takeUnless { connected && it == SETUP_TAILSCALE_OFF }.orEmpty()
+
+internal fun setupProbeFailureMessage(error: Throwable, origin: String, network: ReachNetwork): String {
+    if (error is LoopbackSessionRefreshFailed && error.missingSessionToken) return HERMES_SIGN_IN_FIRST_ERROR
+    if (generateSequence(error as Throwable?) { it.cause }.any { it is javax.net.ssl.SSLException }) {
+        return "Can't connect securely. Check the address and the server's certificate."
+    }
+    if (hermesNotRunning(error)) return SETUP_STOPPED
+    if (error is ApiFailure || error.message == dev.hermes.android.data.NOT_A_HERMES_ERROR) {
+        return dev.hermes.android.data.NOT_A_HERMES_ERROR
+    }
+    if (!network.internetValidated && !network.unconfirmed) return SETUP_OFFLINE
+    return when (offlineBannerCause(origin, network, loading = false, connected = false, cantReach = true, coldStall = false,
+        nearbyLine = null, tailscaleStuck = tailscaleMayBeStuck(origin, network))) {
+        OfflineBannerCause.TailscaleOff -> SETUP_TAILSCALE_OFF
+        OfflineBannerCause.TailscaleStuck -> SETUP_TAILSCALE_STUCK
+        else -> SETUP_UNREACHED
+    }
+}
+
+/** The activity a composable context sits in (275: the key page guards that window, not the whole app). */
+internal tailrec fun Context.findActivity(): android.app.Activity? = when (this) {
     is android.app.Activity -> this
     is ContextWrapper -> baseContext.findActivity()
     else -> null
@@ -165,18 +215,19 @@ private tailrec fun Context.findActivity(): android.app.Activity? = when (this) 
 
 internal data class BeaconConnectInput(val origin: String)
 
-/** The Hermes address in what the user pasted: a `beacon://connect` link or a plain address. */
+/** The Hermes address in what the user pasted: a `beacon://connect` link or a web address, of which only the server counts and not the page. */
 internal fun parseBeaconConnectLink(value: String): BeaconConnectInput {
     val input = value.trim()
-    val uri = Uri.parse(input)
-    val link = uri.scheme.equals("beacon", ignoreCase = true)
-    val address = if (link) {
-        require(uri.host.equals("connect", ignoreCase = true) && uri.path.isNullOrEmpty()) { "Paste the link from your Hermes dashboard or its https address." }
-        uri.getQueryParameter("url")?.takeIf(String::isNotBlank)
-            ?: throw IllegalArgumentException("This link has no Hermes address. Copy it again or paste the https address.")
+    val address = if (input.startsWith("beacon:", ignoreCase = true)) {
+        val uri = Uri.parse(input)
+        require(uri.host.equals("connect", ignoreCase = true) && uri.path.isNullOrEmpty()) { SETUP_ADDRESS_ERROR }
+        uri.getQueryParameter("url").orEmpty().trim()
     } else input
-    val explicitScheme = Regex("^[A-Za-z][A-Za-z0-9+.-]*://").containsMatchIn(address.trim())
-    return BeaconConnectInput(trustedOrigin(if (explicitScheme) address else "https://$address"))
+    val explicitScheme = Regex("^[A-Za-z][A-Za-z0-9+.-]*://").containsMatchIn(address)
+    val url = (if (explicitScheme) address else "https://$address").toHttpUrlOrNull()
+    // A name before the @ can make a foreign server look like his own, so it is refused and not dropped.
+    require(url != null && url.username.isEmpty() && url.password.isEmpty()) { SETUP_ADDRESS_ERROR }
+    return BeaconConnectInput(trustedOrigin(url.newBuilder().encodedPath("/").query(null).fragment(null).toString()))
 }
 
 /** What the address field shows for [value]: a readable beacon://connect link becomes its Hermes address, anything else stays as typed. */
@@ -188,15 +239,43 @@ internal fun parseBeaconConnectInput(value: String): String = parseBeaconConnect
 internal fun setupAddressForDisplay(value: String): String {
     val uri = Uri.parse(value.trim())
     if (!uri.scheme.equals("beacon", ignoreCase = true)) return value
-    if (!uri.host.equals("connect", ignoreCase = true)) return ""
-    return runCatching { trustedOrigin(uri.getQueryParameter("url").orEmpty()) }.getOrDefault("")
+    return runCatching { parseBeaconConnectInput(value) }.getOrDefault("")
 }
 
 @Composable
 fun SetupWizard(vm: BeaconViewModel, modifier: Modifier = Modifier, externalLinkOrigin: String? = null, onExternalLinkCleared: () -> Unit = {}) {
     val state by vm.ui.collectAsStateWithLifecycle()
     val prefs by vm.preferences.collectAsStateWithLifecycle()
+    val data by vm.data.collectAsStateWithLifecycle()
+    val server by vm.phoneSettings.server.collectAsStateWithLifecycle()
+    LaunchedEffect(state.origin, state.owner, state.profile, state.connected) { vm.ensureLoaded("voice-settings", "/api/plugins/beacon/mobile/voice-settings") }
     val context = LocalContext.current
+    val profileName = if (state.profile.isBlank()) "" else profileNamer(vm, data["navigation-profiles"]?.rows("profiles").orEmpty())(state.profile)
+    LaunchedEffect(state.authenticated, vm.client) {
+        val active = vm.client
+        if (state.authenticated && active != null) {
+            vm.ensureLoaded("navigation-profiles", "/api/profiles")
+            try { vm.phoneSettings.warmServer(active, "Health") }
+            catch (cancelled: kotlinx.coroutines.CancellationException) { throw cancelled }
+            catch (_: Exception) { }
+        }
+    }
+    val unreachable by dev.hermes.android.data.HermesReach.origins.collectAsStateWithLifecycle()
+    val signInOrigin = state.setupOrigin.ifBlank { state.origin }
+    // Signed out, nothing else asks Hermes: "Offline" would stand until his tap.
+    if (state.setupWizard && !state.authenticated && state.setupStep == "signin" && signInOrigin in unreachable) {
+        val network by vm.reachNetwork.collectAsStateWithLifecycle()
+        val lifecycle = LocalLifecycleOwner.current.lifecycle
+        LaunchedEffect(signInOrigin, network) {
+            lifecycle.repeatOnLifecycle(Lifecycle.State.STARTED) {
+                var tries = 0
+                while (signInOrigin in dev.hermes.android.data.HermesReach.origins.value) {
+                    vm.askSignedOutHermes(signInOrigin)
+                    delay(reachCheckWaitMs(tries++))
+                }
+            }
+        }
+    }
     val backgroundHint = uiText("Open Beacon’s app settings in Android and allow background use.")
     SetupWizardScreen(
         state = state,
@@ -209,13 +288,19 @@ fun SetupWizard(vm: BeaconViewModel, modifier: Modifier = Modifier, externalLink
         onVoicePage = vm::showVoiceSetupPage,
         onVoiceKeySaved = vm::voiceKeyConfigured,
         ownerName = prefs.ownerName,
+        serverVersion = server.version,
+        profileName = profileName,
         onOwnerNameChange = { vm.setOwnerName(it) },
         onFinish = { vm.finishSetupWizard(it); onExternalLinkCleared() },
         onFinishThenOpen = { keep, page -> vm.finishSetupWizard(keep, openSettings = page); onExternalLinkCleared() },
+        onSayHello = { keep, line -> vm.finishSetupWizard(keep, hello = line); onExternalLinkCleared() },
         onReopen = vm::reopenSetupWizard,
         onCancel = { vm.cancelSetupWizard(); onExternalLinkCleared() },
         onOpenBackgroundSettings = { if (!requestBackgroundUse(context)) vm.notice(backgroundHint) },
         onOpenAutoLaunch = { if (!openMakerBackgroundSettings(context)) vm.notice(backgroundHint) },
+        voiceKeyFromHermes = { provider -> voiceKeyFromHermes(data["voice-settings"], provider) },
+        pluginVoice = remember(vm) { PluginVoice { vm.client } },
+        notificationTest = { NotificationTestOffer(vm) },
     )
 }
 
@@ -229,6 +314,7 @@ internal fun SetupWizardScreen(
     onFinish: (Boolean) -> Unit,
     /** Finish, then open a settings page by name; screens shown without a view model only finish. */
     onFinishThenOpen: (Boolean, String) -> Unit = { keep, _ -> onFinish(keep) },
+    onSayHello: (Boolean, String) -> Unit = { keep, _ -> onFinish(keep) },
     onReopen: (String) -> Unit,
     onCancel: () -> Unit,
     onVoiceKeySaved: () -> Unit = {},
@@ -238,20 +324,31 @@ internal fun SetupWizardScreen(
     externalLinkOrigin: String? = null,
     onSkipVoiceSetup: () -> Unit = onAdvancePermission,
     ownerName: String = "",
+    serverVersion: String = "",
+    profileName: String = "",
     onOwnerNameChange: (String) -> Unit = {},
+    voiceKeyFromHermes: (String) -> Boolean = { false },
+    pluginVoice: PluginVoice? = null,
+    notificationTest: (@Composable () -> Unit)? = null,
     pluginInstall: PluginInstallController? = PluginInstallHub.controller,
 ) {
     val context = LocalContext.current
+    val clipboard = rememberPrivacyClipboard()
+    val pasteScope = rememberCoroutineScope()
+    val micSensor = remember(context) { MicSetupSensor.android(context) }
     SetupSystemBars()
-    val motionEnabled = rememberNativeMotionEnabled()
+    val tier = rememberMotionTier()
     val powerManager = remember(context) { context.getSystemService(android.os.PowerManager::class.java) }
     var ignoringBatteryOptimizations by remember(context) { mutableStateOf(powerManager.isIgnoringBatteryOptimizations(context.packageName)) }
+    var clipboardCheck by remember { mutableIntStateOf(0) }
     androidx.lifecycle.compose.LifecycleResumeEffect(context) {
         ignoringBatteryOptimizations = powerManager.isIgnoringBatteryOptimizations(context.packageName)
+        clipboardCheck++
         onPauseOrDispose { }
     }
     val initialAddress = setupAddressForDisplay(state.setupOrigin.ifBlank { state.origin })
     val visibleOrigin = initialAddress
+    val unreachable by dev.hermes.android.data.HermesReach.origins.collectAsStateWithLifecycle()
     var address by rememberSaveable(initialAddress) { mutableStateOf(initialAddress) }
     val canContinue = !state.loading && address.isNotBlank()
     // The provider chosen on the first voice page, for the key page after it; empty means the saved one.
@@ -264,8 +361,12 @@ internal fun SetupWizardScreen(
     val pluginPhase = setupPluginPhase(state.bootstrap)
     var pluginHandled by rememberSaveable(initialAddress) { mutableStateOf(false) }
     var pluginRestartSeen by rememberSaveable(initialAddress) { mutableStateOf(false) }
+    var setupRestartNeeded by rememberSaveable(initialAddress) { mutableStateOf(false) }
     var pluginCheckTimedOut by remember(initialAddress) { mutableStateOf(false) }
-    LaunchedEffect(installUi.stage) { if (installUi.stage == PluginInstallStage.NeedsRestart || installUi.stage == PluginInstallStage.Restarting) pluginRestartSeen = true }
+    LaunchedEffect(installUi) {
+        if (installUi.stage == PluginInstallStage.NeedsRestart || installUi.stage == PluginInstallStage.Restarting) pluginRestartSeen = true
+        setupRestartNeeded = setupRestartNeededAfter(setupRestartNeeded, installUi)
+    }
     LaunchedEffect(pluginPhase, state.authenticated, initialAddress) {
         if (pluginPhase == SetupPluginPhase.Checking && state.authenticated) { delay(SETUP_PLUGIN_CHECK_MS); pluginCheckTimedOut = true }
     }
@@ -275,9 +376,23 @@ internal fun SetupWizardScreen(
 
     // Typing keeps the words as typed, so a link can be finished by hand; the Paste action shows a link as the address it holds.
     fun updateAddress(value: String) { address = value.take(4096) }
-    fun pasteAddress() {
-        val clip = context.getSystemService(ClipboardManager::class.java)?.primaryClip?.takeIf { it.itemCount > 0 }
-        clip?.getItemAt(0)?.coerceToText(context)?.toString()?.let { address = pastedAddress(it.take(4096)) }
+    var pasteEntry by remember { mutableStateOf<ClipEntry?>(null) }
+    var pasteOffered by remember { mutableStateOf(false) }
+    LaunchedEffect(shownStep, clipboard, clipboardCheck) {
+        if (shownStep != "connect") return@LaunchedEffect
+        val entry = runCatching { clipboard.getClipEntry() }.getOrNull()
+        pasteEntry = entry
+        val description = entry?.clipData?.description
+        pasteOffered = description != null && clipboardOffersPaste((0 until description.mimeTypeCount).mapNotNull { runCatching { description.getMimeType(it) }.getOrNull() })
+    }
+    fun pasteLink() {
+        val entry = pasteEntry ?: return
+        pasteScope.launch {
+            val text = withContext(Dispatchers.IO) {
+                runCatching { entry.clipData.getItemAt(0).coerceToText(context)?.toString() }.getOrNull()
+            }
+            if (text != null) updateAddress(pastedAddress(text.take(4096)))
+        }
     }
 
     val microphoneLabel = uiText("Microphone")
@@ -288,6 +403,7 @@ internal fun SetupWizardScreen(
     val permissionNotGranted = uiText("{0} permission wasn't granted. You can try again or skip for now.")
     var permissionDenied by rememberSaveable(state.setupStep) { mutableStateOf(false) }
     var permissionNotice by rememberSaveable(state.setupStep) { mutableStateOf("") }
+    var permissionJustAllowed by rememberSaveable(state.setupStep) { mutableStateOf(false) }
 
     fun permissionAllowed(step: String): Boolean = when (step) {
         "permission-microphone" -> ContextCompat.checkSelfPermission(context, Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED
@@ -299,11 +415,16 @@ internal fun SetupWizardScreen(
     fun showRationale(permission: String): Boolean =
         context.findActivity()?.let { ActivityCompat.shouldShowRequestPermissionRationale(it, permission) } ?: true
 
-    fun reportPermissionResult(granted: Boolean, step: String) {
+    fun reportPermissionResult(granted: Boolean, step: String, keepOnPage: Boolean = false) {
+        if (granted && keepOnPage && setupPermissionGrantStays(step)) {
+            permissionDenied = false; permissionNotice = ""; permissionJustAllowed = true
+            return
+        }
         handleSetupPermissionResult(granted,
-            advance = { permissionDenied = false; permissionNotice = ""; onAdvancePermission() },
+            advance = { permissionDenied = false; permissionNotice = ""; permissionJustAllowed = false; onAdvancePermission() },
             denied = {
                 permissionDenied = true
+                permissionJustAllowed = false
                 val title = when (step) {
                     "permission-microphone" -> microphoneLabel
                     "permission-notifications" -> notificationsLabel
@@ -324,10 +445,10 @@ internal fun SetupWizardScreen(
     }
 
     val permissionRequest = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
-        reportPermissionResult(granted, state.setupStep)
+        reportPermissionResult(granted, state.setupStep, keepOnPage = true)
     }
     val settingsRequest = rememberLauncherForActivityResult(ActivityResultContracts.StartActivityForResult()) {
-        reportPermissionResult(permissionAllowed(state.setupStep), state.setupStep)
+        reportPermissionResult(permissionAllowed(state.setupStep), state.setupStep, keepOnPage = true)
     }
     var notificationAllowed by remember(context, state.setupStep) {
         mutableStateOf(Build.VERSION.SDK_INT < 33 || ContextCompat.checkSelfPermission(context, Manifest.permission.POST_NOTIFICATIONS) == PackageManager.PERMISSION_GRANTED)
@@ -352,14 +473,28 @@ internal fun SetupWizardScreen(
     val focus = androidx.compose.ui.platform.LocalFocusManager.current
     val keyboard = androidx.compose.ui.platform.LocalSoftwareKeyboardController.current
     LaunchedEffect(shownStep) { if (shownStep != "connect") { focus.clearFocus(); keyboard?.hide() } }
-    AnimatedContent(
-        targetState = shownStep,
-        transitionSpec = {
-            if (motionEnabled) fadeIn(tween(200)) togetherWith fadeOut(tween(180))
-            else EnterTransition.None togetherWith ExitTransition.None
-        },
-        label = "setup-step",
-    ) { current ->
+    val navigationStep = if (shownStep == "plugin") "signin" else shownStep
+    val navigation = animateFloatAsState(
+        targetValue = setupProgress(navigationStep),
+        animationSpec = if (tier.moments()) BeaconMotion.standard(BeaconMotion.Emphasis) else snap(),
+        label = "setup-navigation",
+    )
+    SetupSeaTheme {
+      BeaconScene(Modifier.fillMaxSize()) {
+        SceneBackdrop(
+            navigation = { navigation.value / SETUP_STEPS },
+            modifier = Modifier.fillMaxSize(),
+            tier = tier,
+            background = SetupSea,
+            tint = MaterialTheme.colorScheme.primary,
+        ) {
+          CompositionLocalProvider(LocalSetupShellBackdrop provides true) {
+            BeaconSceneSwitch(
+                targetState = shownStep,
+                modifier = Modifier.fillMaxSize(),
+                label = "setup-step",
+                direction = ::setupSceneDirection,
+            ) { current ->
         val step = setupStepNumber(current)
         // One X in the header of every page that has somewhere to go back to: not before the first sign-in, and not on the last page, whose button finishes setup.
         val close = if (state.authenticated && current != "done") SetupClose(enabled = !state.loading, onClose = onCancel) else null
@@ -383,9 +518,10 @@ internal fun SetupWizardScreen(
             "signin" -> SetupShell(
                 step, uiText("Sign in with Hermes"), modifier, uiText("Use your Hermes account."),
                 content = {
-                    Text(visibleOrigin, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                    val server = setupWizardServerCard(state, serverVersion, profileName, unreachable)
+                    SettingsSection(testTag = "setup-server-card") { ServerIdentityRow(server, visibleOrigin) }
                     SetupStatusLine(state.setupPluginMessage, error = false)
-                    SetupStatusLine(state.error, error = true)
+                    SetupStatusLine(setupSignInError(state.error, server.connected), error = true)
                     SetupStatusLine(state.notice, error = false)
                 },
                 actions = {
@@ -417,16 +553,18 @@ internal fun SetupWizardScreen(
             )
             "voice-provider" -> {
                 val page = voiceProviderPage(
+                    profile = state.profile,
                     onContinue = { provider, hasKey -> if (hasKey) onAdvancePermission() else { voiceKeyProvider = provider; onVoicePage("voice-key") } },
                     onSkip = onSkipVoiceSetup,
+                    keyFromHermes = voiceKeyFromHermes,
                 )
                 SetupShell(step, uiText("Choose a voice provider"), modifier, uiText("Calls use your own account."), page.content, page.actions)
             }
             "voice-key" -> {
-                val provider = voiceKeyProvider.ifBlank { VoiceKeyStore(context.applicationContext).settings().provider }
+                val provider = voiceKeyProvider.ifBlank { VoiceKeyStore(context.applicationContext).settings(state.profile).provider }
                 val name = voiceProviderInfo(provider).short
                 val page = voiceKeyPage(
-                    provider = provider, onKeySaved = onVoiceKeySaved,
+                    profile = state.profile, provider = provider, onKeySaved = onVoiceKeySaved,
                     onVerified = { keyWorks = true; onAdvancePermission() }, onContinueAnyway = onAdvancePermission,
                     onBack = { onVoicePage("voice-provider") }, onSkip = onSkipVoiceSetup,
                 )
@@ -434,8 +572,10 @@ internal fun SetupWizardScreen(
             }
             "voice-customize" -> {
                 val page = voiceChoicesPage(
-                    settingsMode = false, keyWorks = keyWorks, ownerName = ownerName, onOwnerNameChange = onOwnerNameChange,
-                    onContinue = onAdvancePermission, onBack = { onVoicePage("voice-provider") },
+                    profile = state.profile, settingsMode = false, keyWorks = keyWorks, ownerName = ownerName, onOwnerNameChange = onOwnerNameChange,
+                    onContinue = onAdvancePermission, onBack = { onVoicePage("voice-provider") }, onChange = { onVoicePage("voice-provider") },
+                    keyFromHermes = voiceKeyFromHermes,
+                    pluginVoice = pluginVoice,
                 )
                 SetupShell(step, uiText("Call voice"), modifier, "", page.content, page.actions)
             }
@@ -447,7 +587,11 @@ internal fun SetupWizardScreen(
                     "permission-notifications" -> Pair(notificationsLabel, uiText("Allow notifications so replies, calls and updates can reach you."))
                     else -> Pair(fullScreenLabel, uiText("Allow full-screen alerts so an incoming call can get your attention."))
                 }
-                val allowed = permissionAllowed(permission)
+                val allowed = permissionAllowed(permission) || permissionJustAllowed
+                androidx.lifecycle.compose.LifecycleResumeEffect(permission, allowed, micSensor) {
+                    micSensor.setActive(permission == "permission-microphone" && allowed)
+                    onPauseOrDispose { if (permission == "permission-microphone") micSensor.stop() }
+                }
                 val permanentDenial = when (permission) {
                     "permission-microphone" -> setupPermissionRequiresSettings(permissionDenied, showRationale(Manifest.permission.RECORD_AUDIO))
                     "permission-notifications" -> setupPermissionRequiresSettings(permissionDenied, showRationale(Manifest.permission.POST_NOTIFICATIONS))
@@ -466,6 +610,9 @@ internal fun SetupWizardScreen(
                 SetupShell(
                     step, title, modifier, reason,
                     content = {
+                        // 417: what this permission unlocks, in its own preview and two words, before the question itself.
+                        SetupPermissionPreview(permission, micLevel = { micSensor.level })
+                        if (setupNotificationTestOffered(permission, allowed)) notificationTest?.invoke()
                         SetupStatusLine(permissionNotice, error = true)
                         SetupStatusLine(state.notice, error = false)
                     },
@@ -477,10 +624,15 @@ internal fun SetupWizardScreen(
                                 permanentDenial -> uiText("Open app settings")
                                 else -> uiText(if (permission == "permission-microphone") "Allow microphone" else "Allow notifications")
                             },
-                            { if (allowed) reportPermissionResult(true, permission) else action() },
+                            {
+                                if (allowed) {
+                                    permissionDenied = false; permissionNotice = ""; permissionJustAllowed = false
+                                    onAdvancePermission()
+                                } else action()
+                            },
                             Modifier.testTag("setup-permission-primary"), enabled = !state.loading,
                         )
-                        SetupTextAction(uiText("Skip for now"), onAdvancePermission, Modifier.testTag("setup-permission-skip"))
+                        if (!allowed) SetupTextAction(uiText("Skip for now"), onAdvancePermission, Modifier.testTag("setup-permission-skip"))
                     },
                 )
             }
@@ -491,36 +643,34 @@ internal fun SetupWizardScreen(
                 SetupShell(
                     step, uiText(done.title), modifier, if (addOnMissing) uiText(done.line) else assistantText(done.line),
                     content = {
-                        if (addOnMissing) MissingBeaconPluginState(compact = true, illustration = false, brief = true)
-                        SetupContainer {
-                            KeepConnectedSetupGroup(
-                                keepConnected = keepConnected,
-                                notificationAllowed = notificationAllowed,
-                                backgroundActionVisible = setupNeedsBackgroundExemption(ignoringBatteryOptimizations),
-                                onKeepConnectedChange = { enabled -> keepConnectedMoved = enabled; if (enabled) requestKeepConnectedNotifications() },
-                                onOpenBackgroundSettings = onOpenBackgroundSettings,
-                                autoLaunchVisible = !setupNeedsBackgroundExemption(ignoringBatteryOptimizations) && thisPhoneStrictMaker() != null,
-                                onOpenAutoLaunch = onOpenAutoLaunch,
-                            )
-                        }
-                        // The rest of Beacon, one tap each: the side button (Android's own picker; it works on a locked phone too),
-                        // Phone access and the proactive watch (both open once setup is done).
                         val context = androidx.compose.ui.platform.LocalContext.current
                         val assistant = dev.hermes.android.assist.rememberPhoneAssistantState()
-                        val assistantActive = assistant == dev.hermes.android.assist.PhoneAssistantState.Active
-                        SetupContainer {
-                            if (assistant != dev.hermes.android.assist.PhoneAssistantState.Unavailable)
-                                SettingsNavRow(uiText("Phone assistant"), { dev.hermes.android.assist.openAssistantSettings(context) },
-                                    value = if (assistantActive) uiText("Opens over any app, even locked") else uiText("Choose Beacon to open it over any app"), valueMaxLines = Int.MAX_VALUE,
-                                    status = if (assistantActive) SettingsStatus.Ok else null, statusLabel = if (assistantActive) uiText("Active") else "",
-                                    external = true, testTag = "setup-phone-assistant")
-                            SettingsNavRow(uiText("Phone access"), { onFinishThenOpen(keepConnected, "Phone access") },
-                                value = uiText("Calendar, alarms, calls and more"), valueMaxLines = Int.MAX_VALUE, enabled = state.authenticated, testTag = "setup-phone-access")
-                            SettingsNavRow(uiText("What needs you"), { onFinishThenOpen(keepConnected, "Assistant") },
-                                value = uiText("Alerts when something needs you"), valueMaxLines = Int.MAX_VALUE, enabled = state.authenticated, testTag = "setup-proactive")
-                        }
+                        SetupFinalCard(
+                            server = setupWizardServerCard(state, serverVersion, profileName, unreachable), origin = visibleOrigin,
+                            addOnMissing = addOnMissing, keepConnected = keepConnected, notificationAllowed = notificationAllowed,
+                            backgroundActionVisible = setupNeedsBackgroundExemption(ignoringBatteryOptimizations),
+                            autoLaunchVisible = !setupNeedsBackgroundExemption(ignoringBatteryOptimizations) && thisPhoneStrictMaker() != null,
+                            assistant = assistant, authenticated = state.authenticated,
+                            onKeepConnectedChange = { enabled -> keepConnectedMoved = enabled; if (enabled) requestKeepConnectedNotifications() },
+                            onOpenBackgroundSettings = onOpenBackgroundSettings, onOpenAutoLaunch = onOpenAutoLaunch,
+                            onOpenPhoneAssistant = { dev.hermes.android.assist.openAssistantSettings(context) },
+                            onFinishThenOpen = onFinishThenOpen,
+                        )
                     },
-                    actions = { SetupPrimaryButton(uiText("Open chat"), { onFinish(keepConnected) }, Modifier.testTag("setup-finish"), enabled = state.authenticated) },
+                    actions = {
+                        if (setupRestartNeeded && pluginInstall != null) AssistChip(
+                            onClick = { if (!installUi.working) pluginInstall.restart() },
+                            label = { Text(uiText(if (installUi.stage == PluginInstallStage.Restarting) "Restarting…" else "Restart Hermes")) },
+                            enabled = !installUi.working,
+                            modifier = Modifier.heightIn(min = 48.dp).testTag("setup-restart-chip"),
+                        )
+                        // Row 101: the line stands here before the tap that sends it.
+                        val hello = uiText("Hello! What can you help me with?")
+                        Text("“$hello”", Modifier.testTag("setup-hello-line"), color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            style = MaterialTheme.typography.bodyMedium, textAlign = androidx.compose.ui.text.style.TextAlign.Center)
+                        SetupPrimaryButton(uiText("Say hello"), { onSayHello(keepConnected, hello) }, Modifier.testTag("setup-hello"), enabled = state.authenticated)
+                        SetupTextAction(uiText("Open chat"), { onFinish(keepConnected) }, Modifier.testTag("setup-finish"), enabled = state.authenticated)
+                    },
                     wideActionWeight = 2f,
                 )
             }
@@ -530,14 +680,21 @@ internal fun SetupWizardScreen(
                     externalLinkOrigin?.takeIf(String::isNotBlank)?.let {
                         Text(uiText("Address from external link: {0}").replace("{0}", it), color = MaterialTheme.colorScheme.onSurfaceVariant, style = MaterialTheme.typography.bodySmall)
                     }
+                    if (pasteOffered) OutlinedButton(
+                        onClick = ::pasteLink,
+                        modifier = Modifier.fillMaxWidth().heightIn(min = 56.dp).testTag("setup-paste-link"),
+                    ) {
+                        Icon(Icons.Rounded.ContentPaste, null)
+                        Spacer(Modifier.width(8.dp))
+                        Text(uiText("Paste the link you copied"))
+                    }
                     OutlinedTextField(
                         value = address,
                         onValueChange = ::updateAddress,
                         label = { Text(uiText("Paste link or address")) },
                         placeholder = { Text("https://hermes.example.com") },
                         trailingIcon = {
-                            if (address.isEmpty()) IconButton(onClick = ::pasteAddress) { Icon(Icons.Rounded.ContentPaste, uiText("Paste link")) }
-                            else IconButton(onClick = { updateAddress("") }) { Icon(Icons.Rounded.Close, uiText("Clear")) }
+                            if (address.isNotEmpty()) IconButton(onClick = { updateAddress("") }) { Icon(Icons.Rounded.Close, uiText("Clear")) }
                         },
                         isError = state.error.isNotBlank(),
                         keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Uri, autoCorrectEnabled = false, imeAction = ImeAction.Go),
@@ -557,5 +714,9 @@ internal fun SetupWizardScreen(
                 },
             )
         } }
+          }
+        }
+      }
+    }
     }
 }

@@ -6,6 +6,7 @@ import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.style.TextDirection
 import androidx.compose.ui.unit.sp
 import dev.hermes.android.core.json
+import dev.hermes.android.core.HermesReasoningLevels
 import dev.hermes.android.ui.*
 import dev.hermes.android.uiux.gaps.GapsAssets
 import org.junit.Assert.*
@@ -34,20 +35,30 @@ class DefectsTest {
         assertFalse(sessionUsageReadable(org.json.JSONObject()))
     }
 
-    // Skills: a notice is a success only when a save produced it
+    // Skills: the dead success-notice branch is gone; every notice reads as a warning row
 
-    @Test fun onlyTheTwoSaveNoticesAreSuccessAndAnyWarningIsNot() {
-        assertTrue(skillNoticeIsSuccess(SkillsSavedNotice))
-        assertTrue(skillNoticeIsSuccess(SkillInstructionsSavedNotice))
-        for (warning in listOf("This skill could not be saved", "Saved with warnings", "Skill X was not saved", "", "saved")) assertFalse(warning, skillNoticeIsSuccess(warning))
+    @Test fun theDeadSuccessNoticeSymbolsAreGone() {
+        // 433: no save writes a success notice, so the pill branch and its constant were dead code.
+        val source = File(GapsAssets.appDir, "src/main/java/dev/hermes/android/ui/NativeSkillsScreen.kt").readText()
+        assertFalse("SkillsSavedNotice is deleted", source.contains("SkillsSavedNotice"))
+        assertFalse("skillNoticeIsSuccess is deleted", source.contains("skillNoticeIsSuccess"))
+        assertFalse("the success pill branch is deleted", source.contains("SettingsStatus.Ok, uiText(notice)"))
     }
 
-    @Test fun thePhoneSettingsWriteTheSameTwoSaveNotices() {
-        // NativePhoneSettings (outside the UI package) writes the notices; if its words drift, the success pill would silently turn into a warning row.
+    @Test fun thePhoneSettingsWriteNoSaveNoticeAboveTheSkillList() {
+        // 433: a saved skill needs no line; the editor shows the text and only a failure is said.
         val source = File(GapsAssets.appDir, "src/main/java/dev/hermes/android/NativePhoneSettings.kt").readText()
-        // A skill switch shows its own change; only saved instructions add a notice above the list.
-        assertFalse(source.contains("notice = \"$SkillsSavedNotice\""))
-        assertTrue(source.contains("notice = \"$SkillInstructionsSavedNotice\""))
+        assertFalse(source.contains("notice = \"Saved. New chats use this change.\""))
+        assertFalse(source.contains("Instructions saved. New chats use this change."))
+    }
+
+    @Test fun noDeviceTestFeedsASaveNoticeTheAppStoppedWriting() {
+        // The S2 join: a device test still fed "Instructions saved. New chats use this change." after every save went quiet, so it
+        // pinned a success pill no save can produce and would have kept passing if the phrase came back. The words may not survive
+        // in androidTest either, where nothing renders a notice the app never sets.
+        val feeding = File(GapsAssets.appDir, "src/androidTest").walkTopDown().filter { it.isFile && it.extension == "kt" }
+            .filter { it.readText().contains("Instructions saved") }.map { it.name }.toList()
+        assertTrue("androidTest still feeds the removed save notice in $feeding", feeding.isEmpty())
     }
 
     // Hub: keywords in the phone's language and in English
@@ -98,27 +109,25 @@ class DefectsTest {
     // Hub Health pill and Health page: one mapping
 
     @Test fun theHealthPillWordsFollowTheStatusThePageUses() {
-        assertEquals(SettingsRowSummary("", SettingsStatus.Ok, "Healthy"), row("Health", SettingsSnapshot(serverOverall = "ok")))
-        assertEquals(SettingsRowSummary("", SettingsStatus.Attention, "Needs attention"), row("Health", SettingsSnapshot(serverOverall = "degraded")))
-        assertEquals(SettingsRowSummary("", SettingsStatus.Error, "Failed"), row("Health", SettingsSnapshot(serverOverall = "down")))
-        assertEquals("Hermes' own word wins over the older yes/no", SettingsStatus.Error, row("Health", SettingsSnapshot(serverHealthy = true, serverOverall = "error")).status)
-        assertEquals("No word and no yes/no is unknown, not healthy", SettingsRowSummary(), row("Health", SettingsSnapshot()))
+        assertEquals(SettingsRowSummary("", SettingsStatus.Ok, "Healthy"), row("System", SettingsSnapshot(serverOverall = "ok")))
+        assertEquals(SettingsRowSummary("", SettingsStatus.Attention, "Needs attention"), row("System", SettingsSnapshot(serverOverall = "degraded")))
+        assertEquals(SettingsRowSummary("", SettingsStatus.Error, "Failed"), row("System", SettingsSnapshot(serverOverall = "down")))
+        assertEquals("Hermes' own word wins over the older yes/no", SettingsStatus.Error, row("System", SettingsSnapshot(serverHealthy = true, serverOverall = "error")).status)
+        assertEquals("No word and no yes/no is unknown, not healthy", SettingsRowSummary(), row("System", SettingsSnapshot()))
         for (status in listOf(SettingsStatus.Ok, SettingsStatus.Attention, SettingsStatus.Error)) assertTrue(GapsAssets.translated("de", serverHealthWord(status)).isNotBlank())
     }
 
     // Reasoning, offline text and the call title are translated
 
-    @Test fun everyReasoningWordSentenceAndErrorTextHasAnEntryInEveryLanguage() {
+    @Test fun everyReasoningLabelAndErrorTextHasAnEntryInEveryLanguage() {
         val missing = (ReasoningStrings + listOf(OfflineReadError, DefaultReadError) + CallTitleStrings).distinct().flatMap { text -> others.filter { GapsAssets.translated(it, text).isBlank() }.map { "$it: $text" } }
         assertTrue("Without a translation:\n" + missing.take(20).joinToString("\n"), missing.isEmpty())
     }
 
-    @Test fun theReasoningListHoldsEveryLevelWordAndSentence() {
-        for (level in reasoningLevels) {
+    @Test fun theReasoningListHoldsEveryLevelWord() {
+        for (level in HermesReasoningLevels) {
             assertTrue(reasoningLevelLabel(level) in ReasoningStrings)
-            assertTrue(reasoningLevelDescription(level) in ReasoningStrings)
         }
-        assertTrue("The sentence for a level Hermes does not name", reasoningLevelDescription("provider-own-level") in ReasoningStrings)
     }
 
     @Test fun theOfflineAndDefaultErrorsAreTheTextsRecordErrorAndTheViewModelUse() {

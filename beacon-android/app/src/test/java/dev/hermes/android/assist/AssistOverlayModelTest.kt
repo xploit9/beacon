@@ -53,7 +53,7 @@ class AssistOverlayModelTest {
 
     @Test fun aRunningCallOpensStraightIntoTheLiveConversation() {
         assertEquals(OverlaySurface.Live, shown(callActive = true).surface)
-        val asked = reduce(open(), OverlayEvent.Asked("Weather?", false, "s1"))
+        val asked = reduce(open(), OverlayEvent.Asked("Weather?", false))
         // A call started elsewhere while an answer shows takes over; when it ends the answer is back.
         val live = reduce(asked, OverlayEvent.LiveStarted)
         assertEquals(OverlaySurface.Live, live.surface)
@@ -62,7 +62,7 @@ class AssistOverlayModelTest {
     }
 
     @Test fun askingShowsTheCardAndTheReplyStreamsIntoIt() {
-        val asked = reduce(open(), OverlayEvent.Asked("  What's next today?  ", withScreen = true, sessionId = "s1"))
+        val asked = reduce(open(), OverlayEvent.Asked("  What's next today?  ", withScreen = true))
         assertEquals(OverlaySurface.Answer, asked.surface)
         assertEquals("What's next today?", asked.ask?.question)
         assertTrue(asked.ask!!.streaming && asked.ask!!.withScreen)
@@ -72,8 +72,20 @@ class AssistOverlayModelTest {
         assertFalse(done.ask!!.streaming)
     }
 
+    /** Until Hermes or the chat's queue holds it, a question is on its way: a second Send waits, and a new press does not forget it. */
+    @Test fun aQuestionOnItsWayOutlivesANewPress() {
+        val press = OverlayEvent.Show(fresh = true, callActive = false)
+        val asked = reduce(open(), OverlayEvent.Asked("First", false))
+        assertTrue(asked.ask!!.handing)
+        assertEquals("First", reduce(asked, press).ask?.question)
+        assertFalse("It came back", reduce(asked, OverlayEvent.NotSent).ask!!.handing)
+        val held = asked.copy(ask = asked.ask!!.copy(sessionId = "s1"))
+        assertFalse("Hermes has it", held.ask!!.handing)
+        assertNull(reduce(held, press).ask)
+    }
+
     @Test fun aQuestionThatWasNotSentSaysSoAndStopsThinking() {
-        val failed = reduce(reduce(open(), OverlayEvent.Asked("Hi", false, "")), OverlayEvent.NotSent)
+        val failed = reduce(reduce(open(), OverlayEvent.Asked("Hi", false)), OverlayEvent.NotSent)
         assertFalse(failed.ask!!.streaming)
         assertTrue(failed.ask!!.failed)
         assertEquals(OverlayLine.NotSent, failed.line)
@@ -95,11 +107,11 @@ class AssistOverlayModelTest {
     }
 
     @Test fun closingTheCardLeavesThePillAndAFreshGestureClearsTheLastQuestion() {
-        val asked = reduce(open(), OverlayEvent.Asked("Hi", false, "s1"))
+        val asked = reduce(open(), OverlayEvent.Asked("Hi", false))
         val closed = reduce(asked, OverlayEvent.CloseCard)
         assertEquals(OverlaySurface.Pill, closed.surface)
         assertNull(closed.ask)
-        val hidden = reduce(asked, OverlayEvent.Hidden)
+        val hidden = reduce(asked.copy(ask = asked.ask!!.copy(sessionId = "s1")), OverlayEvent.Hidden)
         assertNull(reduce(hidden, OverlayEvent.Show(fresh = true, callActive = false)).ask)
         // An unlock brings the same answer back instead of a fresh pill.
         val back = reduce(hidden, OverlayEvent.Show(fresh = false, callActive = false))
@@ -124,12 +136,15 @@ class AssistOverlayModelTest {
         assertEquals(LineAction.TryAgain, lineAction(OverlayLine.NotSent))
         assertEquals("What's next today?", draftAfterNotSent("", "What's next today?"))
         assertEquals("What's next today?", draftAfterNotSent("   ", "What's next today?"))
-        // Something the owner typed since stays.
-        assertEquals("Actually, tomorrow", draftAfterNotSent("Actually, tomorrow", "What's next today?"))
+        // Try again sends the field, so what he typed since stands behind the question and both go; a late answer takes the question off again.
+        assertEquals("What's next today?\nAnd tomorrow?", draftAfterNotSent("And tomorrow?", "What's next today?"))
+        assertEquals("And tomorrow?", draftAfterLateAnswer(draftAfterNotSent("And tomorrow?", "What's next today?"), "What's next today?"))
+        // The same question typed again is one question.
+        assertEquals("What's next today?", draftAfterNotSent("What's next today? ", "What's next today?"))
     }
 
     @Test fun aLateReplyClearsTheStaleCouldntSendLine() {
-        val failed = reduce(reduce(open(), OverlayEvent.Asked("Hi", false, "s1")), OverlayEvent.NotSent)
+        val failed = reduce(reduce(open(), OverlayEvent.Asked("Hi", false)), OverlayEvent.NotSent)
         // A chat change that shows nothing of the question keeps it failed: no "Thinking…" under "Couldn't send".
         assertEquals(failed, reduce(failed, OverlayEvent.Progress("", streaming = true, accepted = false)))
         // Hermes held it after all: the line goes and the answer streams in.
@@ -141,11 +156,12 @@ class AssistOverlayModelTest {
         // The question put back in the field goes with it, unless the owner changed it.
         assertEquals("", draftAfterLateAnswer("Hi", "Hi"))
         assertEquals("Hi there", draftAfterLateAnswer("Hi there", "Hi"))
+        assertEquals("And more", draftAfterLateAnswer("Hi\nAnd more", "Hi"))
     }
 
     @Test fun aReplyToAnotherQuestionLeavesAnUnrelatedCouldntSendLine() {
         // A typed turn in a call that didn't go says so; the earlier written answer still updating must not take that line away.
-        val answered = reduce(reduce(open(), OverlayEvent.Asked("Hi", false, "s1")), OverlayEvent.Progress("Hello", streaming = false))
+        val answered = reduce(reduce(open(), OverlayEvent.Asked("Hi", false)), OverlayEvent.Progress("Hello", streaming = false))
         val typedFailed = reduce(answered, OverlayEvent.Line(OverlayLine.NotSent))
         assertEquals(OverlayLine.NotSent, reduce(typedFailed, OverlayEvent.Progress("Hello again", streaming = false)).line)
     }
@@ -167,6 +183,16 @@ class AssistOverlayModelTest {
         assertNull(reduce(failed, OverlayEvent.Line(null)).callFailure)
     }
 
+    /** Row 222: a provider's refusal keeps its own words and opens Voice settings, on a locked phone after the unlock; any later line drops it. */
+    @Test fun aProvidersRefusalOffersVoiceSettingsNotCallAgain() {
+        val refused = reduce(open(), OverlayEvent.CallFailed(null, "Your Gemini credits ran out."))
+        assertEquals("Your Gemini credits ran out.", refused.callRefusal)
+        assertEquals(LineAction.VoiceSettings, lineAction(OverlayLine.CallFailed, refused.callFailure, refused = true))
+        assertTrue(needsUnlock(OverlayAction.Settings, locked = true))
+        assertEquals("", reduce(refused, OverlayEvent.Line(OverlayLine.CallFailed)).callRefusal)
+        assertEquals("", reduce(refused, OverlayEvent.CallFailed(CallReason.Dropped)).callRefusal)
+    }
+
     @Test fun everyLineThatCanBeFixedHereOffersItsOneAction() {
         assertEquals(LineAction.Allow, lineAction(OverlayLine.Microphone))
         assertEquals(LineAction.Open, lineAction(OverlayLine.VoiceKey))
@@ -182,7 +208,7 @@ class AssistOverlayModelTest {
         assertEquals(BeaconDustMood.Summon, dustMood(shown()))
         assertEquals(BeaconDustMood.Idle, dustMood(open()))
         assertEquals(BeaconDustMood.Listening, dustMood(reduce(open(), OverlayEvent.DictationStarted)))
-        val asked = reduce(open(), OverlayEvent.Asked("Hi", false, "s1"))
+        val asked = reduce(open(), OverlayEvent.Asked("Hi", false))
         assertEquals(BeaconDustMood.Thinking, dustMood(asked))
         assertEquals(BeaconDustMood.Speaking, dustMood(reduce(asked, OverlayEvent.Progress("Hello", streaming = true))))
         assertEquals(BeaconDustMood.Idle, dustMood(reduce(asked, OverlayEvent.Progress("Hello", streaming = false))))
@@ -214,7 +240,9 @@ class AssistOverlayModelTest {
         assertFalse("A bare pill that nobody touched for a while sleeps like the phone does", keepsScreenOn(open(), reading = false))
         assertTrue(keepsScreenOn(reduce(open(), OverlayEvent.DictationStarted), reading = false))
         assertTrue(keepsScreenOn(open(callActive = true), reading = false))
-        val asked = reduce(open(), OverlayEvent.Asked("Hi", false, "s1"))
+        assertFalse("A conversation nobody is in lets the phone sleep, and so lock", keepsScreenOn(open(callActive = true), reading = false, quiet = true))
+        assertTrue("Just touched", keepsScreenOn(open(callActive = true), reading = false, idleHold = true, quiet = true))
+        val asked = reduce(open(), OverlayEvent.Asked("Hi", false))
         assertTrue(keepsScreenOn(asked, reading = false))
         val answered = reduce(asked, OverlayEvent.Progress("Hello.", streaming = false))
         assertTrue("Half a minute to read it", keepsScreenOn(answered, reading = true))
@@ -230,11 +258,11 @@ class AssistOverlayModelTest {
         // A hidden overlay never holds the screen, whatever the window says; working and answering still hold it on their own.
         assertFalse(keepsScreenOn(reduce(open(), OverlayEvent.Hidden), reading = false, idleHold = true))
         assertTrue(keepsScreenOn(reduce(open(), OverlayEvent.DictationStarted), reading = false, idleHold = false))
-        assertTrue(keepsScreenOn(reduce(open(), OverlayEvent.Asked("Hi", false, "s1")), reading = false, idleHold = false))
+        assertTrue(keepsScreenOn(reduce(open(), OverlayEvent.Asked("Hi", false)), reading = false, idleHold = false))
         assertEquals(30_000L, IDLE_HOLD_MILLIS)
         // The overlay wires the window to every touch (seen before the controls, nothing consumed), typing, summons and changes.
         val overlay = source("AssistOverlay.kt")
-        assertTrue(overlay.contains("keepsScreenOn(state, reading, idleHold)"))
+        assertTrue(overlay.contains("keepsScreenOn(state, reading, idleHold, c.quiet)"))
         assertTrue(overlay.contains("awaitPointerEvent(PointerEventPass.Initial)"))
         assertTrue(overlay.contains("holdWhileIdle({ SystemClock.uptimeMillis() }, { lastTouch[0] }, { idleHold = it }, IDLE_HOLD_MILLIS)"))
         assertTrue(overlay.contains("LaunchedEffect(state.shows, state.surface, state.line, state.dictating, state.ask?.streaming, c.draft.text)"))
@@ -289,7 +317,7 @@ class AssistOverlayModelTest {
         assertEquals(AnswerBody.Text, answerBody(locked = false, ask = partial))
         assertEquals(AnswerBody.Thinking, answerBody(locked = false, ask = partial.copy(answer = "")))
         // Once the phone unlocks the same answer shows at once; nothing is asked again.
-        val asked = reduce(open(), OverlayEvent.Asked("What did I ask this morning?", false, "s1"))
+        val asked = reduce(open(), OverlayEvent.Asked("What did I ask this morning?", false))
         val finished = reduce(asked, OverlayEvent.Progress("You asked about the weather.", streaming = false))
         assertEquals(AnswerBody.Locked, answerBody(locked = true, ask = finished.ask!!))
         val back = reduce(reduce(finished, OverlayEvent.Hidden), OverlayEvent.Show(fresh = false, callActive = false))
@@ -305,7 +333,7 @@ class AssistOverlayModelTest {
         assertEquals("a reply still streaming hides it too", "", answerQuestion(locked = true, ask = done.copy(answer = "", streaming = true)))
         assertEquals(question, answerQuestion(locked = false, ask = done))
         // The phone locks with the card up: the state keeps the question (it is what comes back after the unlock); the draw drops it.
-        val answered = reduce(reduce(reduce(open(), OverlayEvent.Asked(question, false, "s1")), OverlayEvent.Progress(done.answer, streaming = false)), OverlayEvent.DictationStopped)
+        val answered = reduce(reduce(reduce(open(), OverlayEvent.Asked(question, false)), OverlayEvent.Progress(done.answer, streaming = false)), OverlayEvent.DictationStopped)
         assertEquals(OverlaySurface.Answer, answered.surface)
         assertEquals(question, answered.ask?.question)
         assertEquals("", answerQuestion(locked = true, ask = answered.ask!!))
@@ -318,9 +346,9 @@ class AssistOverlayModelTest {
 
     @Test fun lockedNothingIsWrittenOrDictatedAndOpeningAnythingUnlocksFirstButTalkingNever() {
         // On a locked phone the side button talks at once (Lane LS): only what ends in the assistant's chat (a written question, a
-        // dictation) waits for the unlock, as does everything that opens the app or a settings screen. Talking, ending a conversation,
-        // closing and dismissing never do.
-        val free = listOf(OverlayAction.Live, OverlayAction.EndCall, OverlayAction.Type, OverlayAction.CloseCard, OverlayAction.Dismiss, OverlayAction.AttachScreen)
+        // dictation) waits for the unlock, as does everything that opens the app or a settings screen. Talking, closing and dismissing
+        // never do.
+        val free = listOf(OverlayAction.Live, OverlayAction.Type, OverlayAction.CloseCard, OverlayAction.Dismiss)
         val gated = listOf(OverlayAction.Ask, OverlayAction.Dictate,
             OverlayAction.OpenInBeacon, OverlayAction.ContinueChat, OverlayAction.OpenWaiting, OverlayAction.Reveal, OverlayAction.Settings)
         assertEquals(OverlayAction.entries.toSet(), (free + gated).toSet())
@@ -456,7 +484,8 @@ class AssistOverlayModelTest {
             assertEquals(reason, callReason("  ${texts.second} "))
             assertEquals(texts.second, reason.full)
         }
-        assertEquals(CallReason.entries.toSet(), shortReasons.keys)
+        val fullProviderLines = setOf(CallReason.GeminiRetry, CallReason.GrokRetry, CallReason.OpenAiRetry)
+        assertEquals(CallReason.entries.toSet(), shortReasons.keys + fullProviderLines)
         // Every other fixed line the call service can word (BeaconCallService.kt) has no short line: "Couldn't start the call".
         val others = CallFailureStrings.filterNot { line -> shortReasons.values.any { it.second == line } }
         assertTrue("The call service's own start lines are checked too", others.size >= 11)
@@ -522,7 +551,7 @@ class AssistOverlayModelTest {
     // --- N-3: a send that failed goes back to the pill ---
 
     @Test fun aSendThatFailedLeavesThePillWithTheLineAndNoEmptyCard() {
-        val asked = reduce(open(), OverlayEvent.Asked("Hi", false, "s1"))
+        val asked = reduce(open(), OverlayEvent.Asked("Hi", false))
         assertEquals(OverlaySurface.Answer, asked.surface)
         val failed = reduce(asked, OverlayEvent.NotSent)
         assertEquals(OverlaySurface.Pill, failed.surface)
@@ -530,7 +559,7 @@ class AssistOverlayModelTest {
         assertEquals(LineAction.TryAgain, lineAction(failed.line!!))
         // Try again still has the question, and asking again brings the card back.
         assertEquals("Hi", failed.ask?.question)
-        assertEquals(OverlaySurface.Answer, reduce(failed, OverlayEvent.Asked("Hi", false, "")).surface)
+        assertEquals(OverlaySurface.Answer, reduce(failed, OverlayEvent.Asked("Hi", false)).surface)
         // The lost card is not brought back by an unlock's reshow, nor when a call ends.
         val reshown = reduce(reduce(failed, OverlayEvent.Hidden), OverlayEvent.Show(fresh = false, callActive = false))
         assertEquals(OverlaySurface.Pill, reshown.surface)
@@ -546,9 +575,9 @@ class AssistOverlayModelTest {
     }
 
     @Test fun aSendThatFailsDuringACallStaysInTheCallAndAnAnsweredCardStaysACard() {
-        val live = reduce(reduce(open(), OverlayEvent.Asked("Hi", false, "s1")), OverlayEvent.LiveStarted)
+        val live = reduce(reduce(open(), OverlayEvent.Asked("Hi", false)), OverlayEvent.LiveStarted)
         assertEquals(OverlaySurface.Live, reduce(live, OverlayEvent.NotSent).surface)
-        val answered = reduce(reduce(open(), OverlayEvent.Asked("Hi", false, "s1")), OverlayEvent.Progress("Hello.", streaming = false))
+        val answered = reduce(reduce(open(), OverlayEvent.Asked("Hi", false)), OverlayEvent.Progress("Hello.", streaming = false))
         assertEquals(OverlaySurface.Answer, reduce(reduce(answered, OverlayEvent.Hidden), OverlayEvent.Show(fresh = false, callActive = false)).surface)
         assertEquals(OverlaySurface.Answer, reduce(reduce(answered, OverlayEvent.LiveStarted), OverlayEvent.LiveEnded).surface)
     }

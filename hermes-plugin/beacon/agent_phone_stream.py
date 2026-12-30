@@ -30,6 +30,7 @@ import logging
 import math
 import mmap
 import os
+import re
 import secrets
 import struct
 import threading
@@ -40,8 +41,9 @@ SUBPROTOCOL = 'beacon-agent-phone-v1'
 FRAME_WIDTH, FRAME_HEIGHT = 720, 1600  # both, or the emulator ignores the size (S3)
 DEVICE_SIZE = (1080, 2400)  # the phone's screen (§2.4); touches are sent in its pixels
 RGB888 = 2  # ImageFormat.RGB888, emulator_controller.proto
-QUALITY = {'normal': 70, 'low': 50}
+QUALITY = {'normal': 70, 'low': 50, 'small': 50}
 MAX_FPS = 14.0  # §4.2: the computed cap that keeps a scroll's peak <= 12 Mbps; gate B6 measures it
+SMALL_FPS = 4.0  # 253: a view in a small window (picture-in-picture)
 ACK_WAIT_SECONDS = 5.0
 PRECISE_SECONDS = 0.02  # the last part of a cap's wait is slept on a thread (see ViewSession._wait_until)  # a viewer that never acks does not freeze the view for good
 FRAME = struct.Struct('>BIHHB')
@@ -57,6 +59,12 @@ LEASE_CHECK_SECONDS = 1.0
 ACTIVITY_NOTE_SECONDS = 5.0  # every setup input notes the keeper's activity (L1b's note_activity), written at most this often
 KEYBOARD_PROBE_DELAY = 0.6
 KEYBOARD_PROBE_GAP = 1.0
+ELEMENTS_GAP = 2.0  # the tree is read at most this often while an accessibility service wants it (R2 #298): one adb dump, no more
+ELEMENTS_AFTER_INPUT = 0.6  # ... and this long after a finger or a key, as the keyboard probe follows input: the screen changed.
+# shortcut: one fixed delay for every app, measured on one phone; upgrade when a slow app's new screen is read too early
+TAP_SLOP = 0.02  # a finger shifts by a pixel or two on every tap: within 2% of the screen's width it is still a tap
+LONG_PRESS_SECONDS = 0.5  # Android's own ViewConfiguration.getLongPressTimeout()
+TEACH_NAME_MAX = 27  # the owner's own name: one limit with the field, and what fits Hermes' sixty-character description
 GUARD_SECONDS = 1.0  # the debugging-prompt check while a view is open (Root, 17 Nov) ...
 GUARD_AFTER_INPUT = 0.6  # ... and this long after each input
 QUEUE_MAX = 1024  # above the largest compliant burst after a stall (touch: 240 + 240 x CATCH_UP_SECONDS)
@@ -78,7 +86,8 @@ RATES = {'touch': (240.0, 240), 'key': (20.0, 20), 'text': (20.0, 40), 'paste': 
 # still ends at burst + rate x CATCH_UP_SECONDS (the hard ceiling) and closes 1008.
 CATCH_UP_SECONDS = 2.5
 CLASS = {'touch': 'touch', 'key': 'key', 'text': 'text', 'paste': 'paste', 'ack': 'ack', 'quality': 'control', 'refresh': 'control',
-         'background': 'control', 'foreground': 'control', 'done': 'control'}
+         'background': 'control', 'foreground': 'control', 'done': 'control', 'elements': 'control', 'open_app': 'control', 'teach': 'control'}
+PACKAGE = re.compile(r'[A-Za-z][A-Za-z0-9_]*(?:\.[A-Za-z][A-Za-z0-9_]*)+')
 
 log = logging.getLogger('beacon.agent_phone.stream')
 
@@ -87,18 +96,92 @@ class ProtocolError(Exception):
     """The app broke the protocol or its limits: the socket closes 1008. The text is a fixed word, never message content."""
 
 
+AGENT_INPUT_FILE = 'agent-input.jsonl'
+AGENT_INPUT_BYTES = 64 * 1024
+AGENT_INPUT_POLL = 0.05
+# 427: each kind the watching view draws, and its points. 'waiting' is a tap held for the owner's answer, 'answered' its end.
+AGENT_INPUT_KINDS = {'typing': (), 'answered': (), 'tap': ('x', 'y'), 'long_press': ('x', 'y'), 'waiting': ('x', 'y'),
+                     'swipe': ('x', 'y', 'x2', 'y2')}
+
+
+def _input_path(folder):
+    return Path(folder) / 'run' / AGENT_INPUT_FILE
+
+
+def _append_input(folder, message):
+    """The gateway and dashboard are separate processes: a phone-local log carries only fixed kinds and numbers."""
+    path = _input_path(folder)
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        try:
+            if path.stat().st_size > AGENT_INPUT_BYTES:
+                with open(path, 'wb'):
+                    pass
+        except OSError:
+            pass
+        with open(path, 'ab') as fh:
+            fh.write(json.dumps(message, separators=(',', ':')).encode('utf-8') + b'\n')
+    except OSError:  # a ghost trace never fails the phone action that made it
+        pass
+
+
+def _parse_agent_input(line):
+    try:
+        message = json.loads(line.decode('utf-8'))
+    except (UnicodeDecodeError, json.JSONDecodeError):
+        return None
+    if not isinstance(message, dict) or message.get('t') != 'agent_input':
+        return None
+    kind = message.get('kind')
+    if not isinstance(kind, str) or kind not in AGENT_INPUT_KINDS:
+        return None
+    points = {name: message.get(name) for name in AGENT_INPUT_KINDS[kind]}
+    if any(isinstance(v, bool) or not isinstance(v, (int, float)) or not 0 <= v <= 1 for v in points.values()):
+        return None
+    return {'t': 'agent_input', 'kind': kind, **{name: float(v) for name, v in points.items()}}
+
+
+def agent_input(folder, *, kind, width=None, height=None, seconds=0, **points):
+    """Write a normalized ghost point, swipe or text-free cue for watching views. ``seconds``: how long a 'waiting' tap can wait."""
+    if kind not in AGENT_INPUT_KINDS:
+        raise ValueError('kind')
+    message = {'t': 'agent_input', 'kind': kind}
+    if AGENT_INPUT_KINDS[kind]:
+        if (width is None or height is None or not 0 < width < 1 << 20 or not 0 < height < 1 << 20
+                or any(points.get(name) is None for name in AGENT_INPUT_KINDS[kind])):
+            raise ValueError('point')
+        for name in AGENT_INPUT_KINDS[kind]:
+            message[name] = round(max(0.0, min(1.0, points[name] / (width if name[0] == 'x' else height))), 4)
+    if kind == 'waiting':
+        message['until'] = time.time() + seconds  # for a view opened during the wait; never sent on
+    if folder is not None:
+        _append_input(folder, message)
+
+
+def _input_start(folder):
+    """Where a view that opens now starts reading: after everything old, except a tap still waiting for the owner (the last line)."""
+    try:
+        data = _input_path(folder).read_bytes()
+    except OSError:
+        return 0
+    last = data[:-1].rfind(b'\n') + 1
+    try:
+        message = json.loads(data[last:])
+        if message['kind'] == 'waiting' and message['until'] > time.time():
+            return last
+    except (ValueError, KeyError, TypeError):
+        pass
+    return len(data)
+
+
+def agent_typing(folder):
+    agent_input(folder, kind='typing')
+
+
 # -- pure pieces -----------------------------------------------------------------------------------------------------------
 
 def frame_message(seq, width, height, rotation, jpeg):
     return FRAME.pack(FRAME_TYPE, seq & 0xFFFFFFFF, width, height, rotation & 3) + jpeg
-
-
-def read_frame_message(data):
-    """(seq, width, height, rotation, jpeg) of a 0x01 message (the viewer's side, used by tests and the B6 viewer)."""
-    kind, seq, width, height, rotation = FRAME.unpack_from(data)
-    if kind != FRAME_TYPE:
-        raise ValueError('not a frame')
-    return seq, width, height, rotation, bytes(data[FRAME.size:])
 
 
 def rotation_of(value):
@@ -178,7 +261,8 @@ def _text(value, limit):
 
 
 FIELDS = {'ack': {'seq'}, 'touch': {'points'}, 'key': {'key'}, 'text': {'text'}, 'paste': {'text'}, 'quality': {'level'},
-          'refresh': set(), 'background': set(), 'foreground': set(), 'done': set()}
+          'refresh': set(), 'background': set(), 'foreground': set(), 'done': set(), 'elements': {'on'}, 'open_app': {'package'},
+          'teach': {'action'}}
 
 
 def parse_client(raw):
@@ -189,8 +273,11 @@ def parse_client(raw):
         message = json.loads(raw, object_pairs_hook=_no_duplicates, parse_constant=lambda _: (_ for _ in ()).throw(ValueError()))
     except (ValueError, RecursionError):
         raise ProtocolError('message') from None
-    if not isinstance(message, dict) or message.get('t') not in FIELDS or set(message) != FIELDS[message['t']] | {'t'}:
-        raise ProtocolError('message')
+    allowed = FIELDS.get(message.get('t'), set()) | {'t'} if isinstance(message, dict) else set()
+    optional = {'name'} if isinstance(message, dict) and message.get('t') == 'teach' else set()
+    if (not isinstance(message, dict) or message.get('t') not in FIELDS
+            or not set(message) <= allowed | optional or allowed - optional - set(message)):
+        raise ProtocolError('message')  # 'name' is the owner's own name for the errand, sent with Finish when they type one
     t = message['t']
     if t == 'ack' and not (type(message['seq']) is int and 0 <= message['seq'] <= 0xFFFFFFFF):
         raise ProtocolError('message')
@@ -211,6 +298,13 @@ def parse_client(raw):
     if t == 'paste' and not _text(message['text'], PASTE_MAX):
         raise ProtocolError('message')
     if t == 'quality' and message['level'] not in QUALITY:
+        raise ProtocolError('message')
+    if t == 'elements' and type(message['on']) is not bool:
+        raise ProtocolError('message')
+    if t == 'teach' and (message['action'] not in ('start', 'finish', 'cancel')
+                         or 'name' in message and not _text(message['name'], TEACH_NAME_MAX)):
+        raise ProtocolError('message')
+    if t == 'open_app' and not (isinstance(message['package'], str) and len(message['package']) <= 150 and PACKAGE.fullmatch(message['package'])):
         raise ProtocolError('message')
     return message
 
@@ -274,19 +368,6 @@ class Latest:
 def _abort(client):
     """Breaks a gRPC stream that sits in ``recv`` on another thread (L1b's client holds its lock for the stream's life)."""
     client.cancel()
-
-
-def sweep_frame_files(run_dir):
-    """Deletes leftover live-view files (a crash's, §4.5). A file still mapped by a live view can't be deleted on Windows and is
-    left to it; on POSIX the live view keeps its mapping."""
-    removed = 0
-    for path in Path(run_dir).glob('frames-*.bin'):
-        try:
-            path.unlink()
-            removed += 1
-        except OSError:
-            pass
-    return removed
 
 
 def frame_directory_for_view(folder):
@@ -603,25 +684,40 @@ class Probes:
     """The view's one thread for checks that run a command on the phone, so they never overlap or pile up:
     - Android's "Allow USB debugging?" / wireless debugging prompt (Root's rule, 17 Nov): every ``GUARD_SECONDS`` and
       ``GUARD_AFTER_INPUT`` after each input (``guard()`` -> 'usb' | 'wifi' | None, results to ``on_guard``);
-    - the keyboard: ``KEYBOARD_PROBE_DELAY`` after a tap or a key, at most every ``KEYBOARD_PROBE_GAP`` (results to ``on_keyboard``).
+    - the keyboard: ``KEYBOARD_PROBE_DELAY`` after a tap or a key, at most every ``KEYBOARD_PROBE_GAP`` (results to ``on_keyboard``);
+    - the screen's labelled elements for an accessibility service (R2 #298): at most every ``ELEMENTS_GAP``, and only while a
+      viewer asked for them (results to ``on_elements``).
     A check that raises is skipped; the next one runs on time."""
 
-    def __init__(self, keyboard=None, on_keyboard=None, guard=None, on_guard=None, clock=time.monotonic):
+    def __init__(self, keyboard=None, on_keyboard=None, guard=None, on_guard=None, elements=None, on_elements=None,
+                 clock=time.monotonic):
         self.keyboard, self.on_keyboard, self.guard, self.on_guard, self.clock = keyboard, on_keyboard, guard, on_guard, clock
+        self.elements, self.on_elements = elements, on_elements
         self._cond = threading.Condition()
         self._stopping = False
-        self._keyboard_due = self._keyboard_last = self._guard_due = None
+        self._keyboard_due = self._keyboard_last = self._guard_due = self._elements_due = None
+        self._elements_wanted = False
+        self._elements_once = None
         self._thread = None
-        self.guard_runs = self.keyboard_runs = 0
+        self.guard_runs = self.keyboard_runs = self.elements_runs = 0
 
     def start(self):
-        if self.keyboard is None and self.guard is None:
+        if self.keyboard is None and self.guard is None and self.elements is None:
             return self
         if self.guard is not None:
             self._guard_due = self.clock() + GUARD_SECONDS
         self._thread = threading.Thread(target=self._run, name='beacon-agent-phone-probes', daemon=True)
         self._thread.start()
         return self
+
+    def elements_wanted(self, on=True):
+        """A viewer wants the screen's elements (or stops wanting them). On: a read at once, then one every ``ELEMENTS_GAP``."""
+        if self.elements is None:
+            return
+        with self._cond:
+            self._elements_wanted = on
+            self._elements_due = self.clock() if on else None
+            self._cond.notify()
 
     def keyboard_wanted(self):
         if self.keyboard is None:
@@ -634,14 +730,27 @@ class Probes:
                 self._keyboard_due = due
                 self._cond.notify()
 
+    def elements_once(self, deliver, delay=0):
+        """Teach needs a settled screen, on the same thread as the accessibility read."""
+        with self._cond:
+            self._elements_once = (self.clock() + delay, deliver) if deliver is not None else None
+            self._cond.notify()
+
     def input_seen(self):
-        if self.guard is None:
+        """A finger or a key reached the phone: the debugging prompt is checked shortly, and the screen's elements are read again
+        (the screen has changed; the viewer's list was dropped when the input went out)."""
+        if self.guard is None and not self._elements_wanted:
             return
         with self._cond:
             due = self.clock() + GUARD_AFTER_INPUT
-            if self._guard_due is None or due < self._guard_due:
+            if self.guard is not None and (self._guard_due is None or due < self._guard_due):
                 self._guard_due = due
                 self._cond.notify()
+            if self._elements_wanted and self.elements is not None:
+                soon = self.clock() + ELEMENTS_AFTER_INPUT
+                if self._elements_due is None or soon < self._elements_due:
+                    self._elements_due = soon
+                    self._cond.notify()
 
     def stop(self, wait=3.0):
         with self._cond:
@@ -654,7 +763,8 @@ class Probes:
         while True:
             with self._cond:
                 while not self._stopping:
-                    dues = [d for d in (self._keyboard_due, self._guard_due) if d is not None]
+                    once_due = self._elements_once[0] if self._elements_once is not None else None
+                    dues = [d for d in (self._keyboard_due, self._guard_due, self._elements_due, once_due) if d is not None]
                     wait = min(dues) - self.clock() if dues else None
                     if wait is not None and wait <= 0:
                         break
@@ -664,24 +774,44 @@ class Probes:
                 now = self.clock()
                 run_guard = self._guard_due is not None and self._guard_due <= now
                 run_keyboard = self._keyboard_due is not None and self._keyboard_due <= now
+                run_elements = self._elements_due is not None and self._elements_due <= now
+                once = None
+                if self._elements_once is not None and self._elements_once[0] <= now:
+                    _, once = self._elements_once
+                    self._elements_once = None
                 if run_guard:
                     self._guard_due = now + GUARD_SECONDS
                 if run_keyboard:
                     self._keyboard_due, self._keyboard_last = None, now
+                if run_elements:
+                    self._elements_due = now + ELEMENTS_GAP
             if run_guard:
                 self.guard_runs += 1
                 self._call(self.guard, self.on_guard)
             if run_keyboard:
                 self.keyboard_runs += 1
                 self._call(self.keyboard, self.on_keyboard)
+            if run_elements or once is not None:
+                self.elements_runs += 1
+                def deliver(found):
+                    if once is not None:
+                        once(found)
+                    if run_elements and found is not None and self.on_elements is not None:
+                        self.on_elements(found)
+                if once is not None:  # teach's own read wants every control; an accessibility service gets the list it had
+                    self._call(lambda: self.elements(teach=True), deliver, deliver_failure=True)
+                else:
+                    self._call(self.elements, deliver, deliver_failure=True)
 
     @staticmethod
-    def _call(check, deliver):
+    def _call(check, deliver, *, deliver_failure=False):
         try:
             found = check()
         except Exception as exc:  # health: allow BLE001 -- a check that failed this time; the next one runs on time
             log.info('agent phone stream: a phone check failed (%s)', type(exc).__name__)
-            return
+            if not deliver_failure:
+                return
+            found = None
         if deliver is not None:
             deliver(found)
 
@@ -703,19 +833,28 @@ class ViewSession:
     def __init__(self, socket, lease, viewer, *, epoch, watching=False, open_frames, open_control, open_channel=None, keyboard_probe=None,
                  revalidate=None, note_activity=None, phone_running=None, update_in_progress=None, size=DEVICE_SIZE,
                  max_fps=MAX_FPS, clock=time.perf_counter, limits=None, revalidate_seconds=None, lease_check_seconds=None,
-                 pace=KEY_PACE_SECONDS, debug_prompt=None, deny_prompt=None, phone_stopping=None):
+                 pace=KEY_PACE_SECONDS, debug_prompt=None, deny_prompt=None, phone_stopping=None, elements=None, open_app=None,
+                 folder=None, teach_factory=None):
         self.socket, self.lease, self.viewer = socket, lease, viewer
         self.epoch, self.watching = epoch, watching
+        self.folder = folder
         self.open_frames, self.open_control, self.open_channel = open_frames, open_control, open_channel
         self.keyboard_probe, self.revalidate, self.note_activity = keyboard_probe, revalidate, note_activity
         self.debug_prompt, self.deny_prompt = debug_prompt, deny_prompt
+        self.elements = elements  # the screen's elements for an accessibility service (R2 #298), read only while asked for
+        self.open_app = open_app  # the setup view's Go: existing open_app action for one validated package
+        self.teach_factory = teach_factory
+        self._teach = self._teach_read = None
+        self._teach_saving = None
+        self._elements = False
+        self._elements_last = None
         self.probes = None
         self._prompt = None
         self.denied = 0
         self.phone_running, self.update_in_progress = phone_running, update_in_progress
         self.phone_stopping = phone_stopping
         self.size, self.clock = size, clock
-        self.min_interval = 1.0 / max_fps if max_fps else 0.0
+        self.min_interval = self.full_interval = 1.0 / max_fps if max_fps else 0.0
         self.limits = limits or Limits(clock)
         self.revalidate_seconds = REVALIDATE_SECONDS if revalidate_seconds is None else revalidate_seconds
         self.lease_check_seconds = LEASE_CHECK_SECONDS if lease_check_seconds is None else lease_check_seconds
@@ -734,7 +873,8 @@ class ViewSession:
         self._state = {}
         self._noted = None
         self._activity_at = None
-        self._moved = set()  # pointer ids that moved since their down: an up after a move is a swipe, not a tap
+        self._fingers = {}  # pointer id -> (x, y, when) at its down, while it is down: an up is a tap, a long press or a swipe
+        self._pairs = set()  # pointer ids down together: their ups are one two-finger gesture, not a tap or a swipe each
         self._down = {}  # pointer id -> its last point, while it is down on the phone (lifted when a debugging prompt blocks input)
         self._down_lock = threading.Lock()
         self._loop = None
@@ -749,6 +889,8 @@ class ViewSession:
     async def run(self):
         """Run a controlling view with its lease, or an observer bound to the original agent epoch."""
         self._loop = asyncio.get_running_loop()
+        if self.watching and self.folder is not None:
+            self._agent_input_offset = _input_start(self.folder)
         tasks = []
         code = CLOSE_DONE
         try:
@@ -765,6 +907,8 @@ class ViewSession:
             await self._send_state(helper='starting' if self.open_channel else 'off')
             tasks = [asyncio.create_task(self._receive()), asyncio.create_task(self._send_frames()),
                      asyncio.create_task(self._watch())]
+            if self.watching and self.folder is not None:
+                tasks.append(asyncio.create_task(self._agent_inputs()))
             done, _ = await asyncio.wait(tasks, return_when=asyncio.FIRST_COMPLETED)
             for task in done:
                 try:
@@ -777,6 +921,9 @@ class ViewSession:
                     log.info('agent phone stream: ended (%s)', type(exc).__name__)
         finally:
             self._closing = True
+            self._discard_teach()
+            if self._teach_saving is not None:
+                tasks.append(self._teach_saving)
             for task in tasks:
                 task.cancel()
             await asyncio.gather(*tasks, return_exceptions=True)
@@ -803,8 +950,12 @@ class ViewSession:
         if not self.watching:
             self.worker = InputWorker(self.open_control, helper=self._helper, refused=self._refused, size=self.size,
                                       pace=self.pace).start()
-            self.probes = Probes(keyboard=self.keyboard_probe, on_keyboard=self._keyboard_seen, guard=self.debug_prompt,
-                                 on_guard=self._guard_seen).start()
+        # A watching view runs no probe at all: the tree can be dumped once at a time on a phone and the agent's own reads come from
+        # the gateway process, so an element read here would collide with the agent's and leave it an unreadable screen (review 3).
+        # Its picture keeps the one description it had; elements are read on the view whose owner holds the phone.
+        self.probes = None if self.watching else Probes(keyboard=self.keyboard_probe, on_keyboard=self._keyboard_seen,
+                                                        guard=self.debug_prompt, on_guard=self._guard_seen,
+                                                        elements=self.elements, on_elements=self._elements_seen).start()
         self.frames = self.open_frames(self._on_frame).start()
 
     def _stop_parts(self):
@@ -873,9 +1024,49 @@ class ViewSession:
             message['args'] = {k: str(v)[:120] for k, v in args.items()}
         self._from_thread(self._send_json(message))
 
+    async def _agent_inputs(self):
+        """Relay fresh ghost points written by the gateway process; old events are never replayed."""
+        path = _input_path(self.folder)
+        offset = getattr(self, '_agent_input_offset', 0)
+        while not self._closing:
+            await asyncio.sleep(AGENT_INPUT_POLL)
+            try:
+                size = path.stat().st_size
+            except OSError:
+                continue
+            if size < offset:
+                offset = 0
+            if size == offset:
+                continue
+            try:
+                with open(path, 'rb') as fh:
+                    fh.seek(offset)
+                    data = fh.read(AGENT_INPUT_BYTES)
+            except OSError:
+                continue
+            end = data.rfind(b'\n')
+            if end < 0:
+                if len(data) == AGENT_INPUT_BYTES:
+                    offset += len(data)
+                continue
+            complete = data[:end + 1]
+            offset += len(complete)
+            for line in complete.splitlines():
+                message = _parse_agent_input(line)
+                if message is not None:
+                    await self._send_json(message)
+
     def _on_frame(self):
         if self._loop is not None:
             self._loop.call_soon_threadsafe(self._frame_ready.set)
+
+    def _elements_seen(self, found):
+        """The elements probe's result, on the probe's thread: sent only when the screen's tree changed, so a still screen sends
+        nothing (R2 #298)."""
+        if not self._elements or not isinstance(found, dict) or found == self._elements_last:
+            return
+        self._elements_last = found
+        self._from_thread(self._send_json(dict(found, t='elements')))
 
     async def _send_json(self, value):
         await self.socket.send_text(json.dumps(value, separators=(',', ':')))
@@ -888,8 +1079,13 @@ class ViewSession:
         state.setdefault('helper', 'off')
         state.setdefault('prompt', None)
         state['lease'] = 'watch' if self.watching else 'you'
+        state['small'] = True  # this Hermes knows the small window's quality level; an older one closes the view on it
         if not self.watching:
             state['epoch'] = self.epoch
+        if self.open_app is not None and not self.watching:
+            state['open_app'] = True
+        if self.teach_factory is not None and self.elements is not None and not self.watching:
+            state['teach'] = True
         if state != self._state:
             self._state = state
             await self._send_json({'t': 'state', **state})
@@ -909,7 +1105,8 @@ class ViewSession:
                 continue
             if self._in_flight is not None:
                 try:
-                    await asyncio.wait_for(self._acked.wait(), ACK_WAIT_SECONDS)
+                    async with asyncio.timeout(ACK_WAIT_SECONDS):  # wait_for on 3.11 swallows a cancel that lands with the ack
+                        await self._acked.wait()
                 except asyncio.TimeoutError:
                     log.info('agent phone stream: no ack in time; sending the next frame')
                 self._in_flight = None
@@ -991,12 +1188,17 @@ class ViewSession:
             return None
         if t == 'quality':
             self.quality = QUALITY[value['level']]
+            self.min_interval = 1.0 / SMALL_FPS if value['level'] == 'small' else self.full_interval
             self._refresh = True
             self._frame_ready.set()
             return None
         if t == 'background':
             if not self._paused:
                 self._paused = True
+                self._fingers, self._pairs = {}, set()  # a finger left down never lifts: its up would be dropped with the rest
+                if self._teach is not None:
+                    self._discard_teach()
+                    await self._teach_receipt('cancelled')
                 await asyncio.to_thread(self._pause_frames)
                 if not self.watching:
                     await asyncio.to_thread(self.lease.went_away, self.viewer, self.epoch)
@@ -1013,6 +1215,18 @@ class ViewSession:
             self._refresh = True
             self._frame_ready.set()
             return None
+        if t == 'elements':
+            # An accessibility service wants the screen's labelled elements (R2 #298): the tree is read while it does, and the
+            # viewer is told the list is gone when it stops. A watching view has no probe, so it reads nothing (review 3).
+            self._elements = value['on']
+            if self.probes is not None:
+                self.probes.elements_wanted(self._elements)
+            if not self._elements and self._elements_last is not None:
+                self._elements_last = None
+                await self._send_json({'t': 'elements', 'w': 0, 'h': 0, 'items': []})
+            return None
+        if t == 'teach':
+            return await self._teach_command(value['action'], value.get('name') or '')
         if self.watching:
             await self._send_json({'t': 'refused', 'what': t, 'reason': 'read_only'})
             return None
@@ -1022,6 +1236,18 @@ class ViewSession:
             return None  # a debugging prompt is up: only Back, and fingers lifting, reach the phone until it is gone (Root, 17 Nov)
         if not await self._noted_input():
             return 'replaced'
+        if t == 'open_app':
+            if self.open_app is None:
+                await self._send_json({'t': 'refused', 'what': t, 'reason': 'unavailable'})
+                return None
+            result = await asyncio.to_thread(self.open_app, value['package'])
+            if isinstance(result, dict) and result.get('success') is False:
+                line = result.get('message') if isinstance(result.get('message'), str) else "The app didn't open."
+                await self._send_json({'t': 'notice', 'kind': 'failed', 'line': line[:200], 'reason': result.get('reason')})
+            else:
+                self._record_teach_input(t, value, [])
+                self._capture_teach(ELEMENTS_AFTER_INPUT)
+            return None
         if t == 'touch':
             # Under the pointer lock, as the block's lift is: a touch is either queued before the lift (and lifted by it) or sees
             # the block and is dropped; never a down queued after the lift's up, which would leave a finger pressed.
@@ -1048,23 +1274,180 @@ class ViewSession:
         if op is not None and not self.worker.put(op):
             raise ProtocolError('queue')
         self.probes.input_seen()
-        if t == 'key' or t == 'touch' and self._tapped(value['points']):
+        gestures = self._gestures(value['points']) if t == 'touch' else []  # once: it also owns the finger bookkeeping
+        if t != 'touch' or self._all_up(value['points']):
+            self._capture_teach(ELEMENTS_AFTER_INPUT)
+        self._record_teach_input(t, value, gestures)
+        if t == 'key' or any(kind != 'swipe' for kind, *_ in gestures):
             self.probes.keyboard_wanted()  # a tap can open the keyboard and a key can close it; a swipe does neither
+        moved = t == 'touch' and all(p['phase'] == 'move' for p in value['points'])
+        if self._elements and self._elements_last is not None and not moved:
+            # The screen has changed: the nodes go at once, so nothing focuses "Place order" from the screen that is gone and a
+            # double-tap cannot send the old spot (review 6). A move alone changes nothing. The probe reads again after this input.
+            self._elements_last = None
+            await self._send_json({'t': 'elements', 'w': 0, 'h': 0, 'items': []})
         return None
 
-    def _tapped(self, points):
-        """True when a pointer went up without having moved since its down."""
-        tap = False
+    async def _teach_receipt(self, state, reason=None, recording=None):
+        recording = self._teach if recording is None else recording
+        value = {'t': 'teach', 'state': state, 'steps': recording.steps if recording is not None else 0}
+        if reason is not None:
+            value['reason'] = reason
+        await self._send_json(value)
+
+    def _discard_teach(self):
+        if self._teach_read is not None:
+            self._teach_read.cancel()
+        if self._teach is not None and self.probes is not None:
+            self.probes.elements_once(None)
+        self._teach = self._teach_read = None
+
+    def _capture_teach(self, delay=0):
+        recording = self._teach
+        if recording is None or recording.closed or recording.full or self._teach_saving is not None:
+            return
+        if self._teach_read is not None:
+            self._teach_read.cancel()
+        read = self._teach_read = asyncio.get_running_loop().create_future()
+
+        def found(elements):
+            try:
+                snapshot = recording.snapshot(elements) if self._prompt is None else None
+            except Exception as exc:  # health: allow BLE001 -- a bad tree is reported without breaking the probe
+                log.info('agent phone teach: unreadable screen (%s)', type(exc).__name__)
+                snapshot = None
+            self._from_thread(self._record_teach(read, snapshot))
+
+        self.probes.elements_once(found, delay)
+
+    async def _record_teach(self, read, snapshot):
+        if read is not self._teach_read or read.done():
+            return
+        read.set_result(None)
+        held = any(self.clock() - down[2] >= LONG_PRESS_SECONDS for down in self._fingers.values())
+        if self._fingers and (self._teach.hits or held) and snapshot is not None:
+            # A finger still down (a long press) opens menus: this screen is not where the press lands, so it is not kept, and the
+            # phone is asked again when the next gap is due. A read that failed is still the screen it was.
+            self._capture_teach(ELEMENTS_GAP)
+            return
+        self._teach.record(snapshot)
+        await self._teach_receipt('recording', self._teach.reason)
+        # A page that draws itself slowly, or a scroll, changes where the controls are: read again every ``ELEMENTS_GAP`` while
+        # the recording is open, as the accessibility path does, and stop at Finish, at Cancel, and when the view ends.
+        self._capture_teach(ELEMENTS_GAP)
+
+    async def _teach_available(self):
+        if self._paused or self._prompt is not None:
+            return 'unavailable'
+        if self.update_in_progress is not None and await asyncio.to_thread(self.update_in_progress):
+            return 'update'
+        if self._stopping() or self.phone_running is not None and not await asyncio.to_thread(self.phone_running):
+            return 'off'
+        if self.revalidate is not None:
+            try:
+                await asyncio.to_thread(self.revalidate)
+            except Exception:  # health: allow BLE001 -- changed binding ends the view
+                return 'removed'
+        holds, _ = await asyncio.to_thread(self.lease.note_input, self.viewer, epoch=self.epoch)
+        return None if holds else 'replaced'
+
+    async def _teach_command(self, action, name=''):
+        if self.watching or self.teach_factory is None or self.elements is None or self.probes is None:
+            await self._teach_receipt('failed', 'unavailable')
+            return None
+        saving = self._teach_saving
+        if saving is not None and not saving.done():
+            return None
+        self._teach_saving = None
+        if action == 'cancel':
+            self._discard_teach()
+            await self._teach_receipt('cancelled')
+            return None
+        reason = await self._teach_available()
+        if reason is not None:
+            self._discard_teach()
+            await self._teach_receipt('failed', reason)
+            return reason if reason in ('removed', 'replaced') else None
+        if action == 'start':
+            self._teach = self.teach_factory()  # always a new, empty recording: Retry sends Finish again, never Start
+            await self._teach_receipt('recording', self._teach.reason)
+            self._capture_teach()
+        elif self._teach is None:
+            await self._teach_receipt('failed', 'inactive')
+        else:
+            self._teach_saving = asyncio.create_task(self._finish_teach(self._teach, self._teach_read, name))
+        return None
+
+    async def _finish_teach(self, recording, read, name):
+        recording.closed = True  # Finish stops the reads, Cancel and the view's end go through _discard_teach
+        if read is not None and not read.done():
+            read.cancel()  # a screen read on its way is not needed: every step already has its label, and a screen without a
+            self.probes.elements_once(None)  # step is dropped from the skill whatever it says
+        reason = await self._teach_available()
+        if self._teach is not recording:
+            return
+        if reason is None:
+            saved, reason = await asyncio.to_thread(recording.finish, name)
+        else:
+            saved = False
+        self._teach_saving = None
+        if saved or reason != 'failed':
+            self._discard_teach()  # a retry keeps the recording Hermes refused, so the owner does not redo the errand
+        await self._teach_receipt('saved' if saved else 'failed', reason, recording)
+
+    def _record_teach_input(self, t, value, gestures):
+        """The owner's own action while teaching: the control under a tap, a key press, or typing (the text itself is never kept)."""
+        if self._teach is None or self._teach.closed or self._prompt is not None or self._teach_saving is not None:
+            return  # a save was asked for: the steps are settled
+        if t == 'touch':
+            if not self._all_up(value['points']):
+                return
+            for kind, *rest in gestures:
+                if kind == 'swipe':
+                    self._teach.swipe(rest[0])
+                elif kind == 'two':
+                    self._teach.two_fingers()
+                else:
+                    self._teach.tap(*to_device(rest[0], rest[1], 0,
+                                                self.size[::-1] if self._state.get('rotation', 0) & 1 else self.size),
+                                    long=kind == 'long')
+        elif t == 'key':
+            self._teach.press(value['key'])
+        elif t == 'text' or t == 'paste':
+            self._teach.typed(value['text'])
+        elif t == 'open_app':
+            self._teach.opened(value['package'])
+        self._teach.hits = []  # every finished input ends the read it was placed by: no step is ever placed by the screen before
+
+    def _gestures(self, points):
+        """What each finger finished this message: a tap, a long press, or swipe the way it went. Two fingers down together are one
+        ``two``, never two taps and never two swipes: a pinch or a scroll is not an errand's step."""
+        out = []
         for p in points:
             if p['phase'] == 'down':
-                self._moved.discard(p['id'])
-            elif p['phase'] == 'move':
-                self._moved.add(p['id'])
-            elif p['id'] in self._moved:
-                self._moved.discard(p['id'])
-            else:
-                tap = True
-        return tap
+                self._fingers[p['id']] = (p['x'], p['y'], self.clock())
+                if len(self._fingers) > 1:
+                    self._pairs.update(self._fingers)  # every finger down at once belongs to the same two-finger gesture
+            elif p['phase'] == 'up':
+                start = self._fingers.pop(p['id'], None)
+                if start is None:
+                    continue
+                if p['id'] in self._pairs:
+                    self._pairs.discard(p['id'])
+                    if not self._pairs and not self._fingers:
+                        out.append(('two',))
+                else:
+                    out.append(self._gesture(start, p))
+        return out
+
+    def _gesture(self, start, up):
+        """A finger that went down at start and up here: a tap within 2% of the screen's width of where it landed, a long
+        press held past Android's own 500 ms, or a swipe the way it went."""
+        w, h = self.size[::-1] if self._state.get('rotation', 0) & 1 else self.size
+        dx, dy = (up['x'] - start[0]) * w, (up['y'] - start[1]) * h
+        if max(abs(dx), abs(dy)) < TAP_SLOP * w:
+            return ('long' if self.clock() - start[2] >= LONG_PRESS_SECONDS else 'tap', up['x'], up['y'])
+        return ('swipe', ('right' if dx > 0 else 'left') if abs(dx) > abs(dy) else ('down' if dy > 0 else 'up'))
 
     def _pause_frames(self):
         """Frames stop while the app is in the background (§4.3), and the frame file goes with them."""
@@ -1107,6 +1490,12 @@ class ViewSession:
                 self.worker.put(('touch', [dict(p, phase='up') for p in down], self._state.get('rotation', 0)))
         return True
 
+    async def _prompt_shown(self):
+        """The debugging prompt is up, on the view's own loop: a finger still down from before it never lifts, so it is forgotten
+        before the app is told the input is blocked."""
+        self._fingers, self._pairs = {}, set()
+        await self._send_state(prompt='usb_debugging')
+
     def _keyboard_seen(self, shown):
         """The probe's answer: False, True, or 'password' (the field the keyboard serves is a password field, read from Android's
         own field info, never from text; contract revision 5 §11.2). None changes nothing."""
@@ -1117,7 +1506,7 @@ class ViewSession:
         """On the probe thread: a debugging prompt is answered No at once and the view says so until it is gone."""
         if kind in ('usb', 'wifi'):
             if self._block():  # first block input and tell the app, then answer (L3's deny() takes a second or two)
-                self._from_thread(self._send_state(prompt='usb_debugging'))
+                self._from_thread(self._prompt_shown())
             if self.deny_prompt is not None:
                 try:
                     self.deny_prompt()

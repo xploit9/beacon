@@ -45,12 +45,12 @@ class IncomingCallTest {
     }
 
     @Test fun resolvedInvitationMustMatchSourceProfilePendingKindAndExpiry() {
-        requireIncomingRoute(route(), "source-1", "default", 1000)
+        requireIncomingRoute(route(), "source-1", "default", "", 1000)
         listOf("source_ref" to "source-2", "profile" to "other", "kind" to "task_result", "state" to "answered", "state" to "declined", "state" to "expired", "callback_id" to "../unsafe", "expires_at" to 1000, "expires_at" to 1151).forEach { (key, value) ->
-            assertThrows(IllegalArgumentException::class.java) { requireIncomingRoute(route().put(key, value), "source-1", "default", 1000) }
+            assertThrows(IllegalArgumentException::class.java) { requireIncomingRoute(route().put(key, value), "source-1", "default", "", 1000) }
         }
-        assertThrows(IllegalArgumentException::class.java) { requireIncomingRoute(route(), "source-2", "default", 1000) }
-        assertThrows(IllegalArgumentException::class.java) { requireIncomingRoute(route(), "source-1", "other", 1000) }
+        assertThrows(IllegalArgumentException::class.java) { requireIncomingRoute(route(), "source-2", "default", "", 1000) }
+        assertThrows(IllegalArgumentException::class.java) { requireIncomingRoute(route(), "source-1", "other", "", 1000) }
     }
 
     @Test fun declineAuthorizationRunsAfterPreflightAndImmediatelyBeforeTheRequest() = runTest {
@@ -81,7 +81,7 @@ class IncomingCallTest {
         val serverNow = 1000L
         val expiry = serverNow + 120
         assertTrue(validIncoming("source-1", "event-1", expiry, serverNow - 7))
-        requireIncomingRoute(route(), "source-1", "default", serverNow - 7)
+        requireIncomingRoute(route(), "source-1", "default", "", serverNow - 7)
         assertTrue(validIncoming("source-1", "event-1", expiry, serverNow - 30))
         assertFalse(validIncoming("source-1", "event-1", expiry, serverNow - 31))
         assertFalse(validIncoming("source-1", "event-1", expiry, expiry))
@@ -91,8 +91,8 @@ class IncomingCallTest {
         assertFalse(validIncoming("../source", "event-1", 1120, 993))
         assertFalse(validIncoming("source-1", "../event", 1120, 993))
         assertFalse(validIncoming("source-1", "event-1", 0, 993))
-        assertThrows(IllegalArgumentException::class.java) { requireIncomingRoute(route(), "foreign-source", "default", 993) }
-        assertThrows(IllegalArgumentException::class.java) { requireIncomingRoute(route(), "source-1", "foreign-profile", 993) }
+        assertThrows(IllegalArgumentException::class.java) { requireIncomingRoute(route(), "foreign-source", "default", "", 993) }
+        assertThrows(IllegalArgumentException::class.java) { requireIncomingRoute(route(), "source-1", "foreign-profile", "", 993) }
         val scope = Scope("https://hermes.example", "owner-1", "default", nativeProvider = "basic")
         assertTrue(AuthContext(scope.origin, emptyList(), scope.owner,backend="hermes-dashboard", nativeProvider = "basic").authorizesPushSource(scope))
         assertFalse(AuthContext(scope.origin, emptyList(), scope.owner,backend="hermes-dashboard", nativeProvider = "oidc").authorizesPushSource(scope))
@@ -102,27 +102,28 @@ class IncomingCallTest {
         assertFalse(AuthContext("https://foreign.example", emptyList(), scope.owner,backend="hermes-dashboard").authorizesPushSource(scope))
     }
     @Test fun localDeadlineSurvivesCopiesAndFailsClosedOnClockOrBootChanges() {
-        val invite = IncomingCall("source-1", "event-1", 1120, arrivedAt = 1000000, arrivedElapsed = 50000, boot = 7)
+        val invite = IncomingCall("source-1", "event-1", 1120, arrivedElapsed = 50000, boot = 7)
         assertEquals(45000L, invite.ringDurationMillis(1000000, 50000, 7))
         assertEquals(1L, invite.copy().ringDurationMillis(1044999, 94999, 7))
         assertEquals(0L, invite.ringDurationMillis(1045000, 95000, 7))
-        assertEquals(0L, invite.ringDurationMillis(999999, 50001, 7))
+        // The ring counts on the elapsed clock, so a wall clock a second behind arrival takes nothing off it.
+        assertEquals(44999L, invite.ringDurationMillis(999999, 50001, 7))
         assertEquals(0L, invite.ringDurationMillis(1000001, 49999, 7))
         assertEquals(0L, invite.ringDurationMillis(1000001, 50001, 8))
         assertEquals(0L, invite.copy(state = "dismissed").ringDurationMillis(1000001, 50001, 7))
         assertEquals(0L, invite.copy(state = "missed").ringDurationMillis(1000001, 50001, 7))
         assertEquals(0L, invite.copy(expiresAt = 1000).ringDurationMillis(1000000, 50000, 7))
-        assertEquals(0L, invite.copy(arrivedAt = 0).ringDurationMillis(1000000, 50000, 7))
+        assertEquals(0L, invite.copy(arrivedElapsed = 0).ringDurationMillis(1000000, 50000, 7))
         assertEquals(15000L, invite.ringDurationMillis(1030000, 80000, 7))
         assertEquals(10000L, invite.ringDurationMillis(1035000, 85000, 7))
     }
     @Test fun silentRetryKeepsTheOriginalActionDeadlineWithoutRestoringRingtoneEligibility() {
-        val retry = IncomingCall("source-1", "event-1", 1120, arrivedAt = 1000000, arrivedElapsed = 50000, boot = 7, state = "retryable")
+        val retry = IncomingCall("source-1", "event-1", 1120, arrivedElapsed = 50000, boot = 7, state = "retryable")
         assertEquals(0L, retry.ringDurationMillis(1030000, 80000, 7))
         assertEquals(15000L, retry.actionDurationMillis(1030000, 80000, 7))
         assertEquals(1L, retry.actionDurationMillis(1044999, 94999, 7))
         assertEquals(0L, retry.actionDurationMillis(1045000, 95000, 7))
-        assertEquals(0L, retry.actionDurationMillis(999999, 50001, 7))
+        assertEquals(44999L, retry.actionDurationMillis(999999, 50001, 7))
         assertEquals(0L, retry.actionDurationMillis(1000001, 49999, 7))
         assertEquals(0L, retry.actionDurationMillis(1000001, 50001, 8))
         assertEquals(0L, retry.copy(expiresAt = 1030).actionDurationMillis(1030000, 80000, 7))

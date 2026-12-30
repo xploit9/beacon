@@ -169,11 +169,18 @@ def run(coro):
 
 # -- pure pieces ------------------------------------------------------------------------------------------------------------
 
+def read_frame_message(data):
+    """(seq, width, height, rotation, jpeg) of a 0x01 message, as the viewer reads it."""
+    kind, *head = stream.FRAME.unpack_from(data)
+    assert kind == stream.FRAME_TYPE
+    return (*head, bytes(data[stream.FRAME.size:]))
+
+
 def test_frame_message_layout_is_pinned():
     data = stream.frame_message(0x01020304, 720, 1600, 1, b'\xff\xd8JPEG')
     assert stream.FRAME.size == 10
     assert data[:10] == struct.pack('>BIHHB', 0x01, 0x01020304, 720, 1600, 1)
-    assert stream.read_frame_message(data) == (0x01020304, 720, 1600, 1, b'\xff\xd8JPEG')
+    assert read_frame_message(data) == (0x01020304, 720, 1600, 1, b'\xff\xd8JPEG')
     assert stream.frame_message(2 ** 32 + 5, 1, 1, 7, b'')[1:5] == struct.pack('>I', 5)  # seq wraps, rotation is 0-3
 
 
@@ -321,15 +328,6 @@ def test_default_frame_request_is_720x1600():
     assert (frames.width, frames.height) == (720, 1600)
 
 
-def test_sweep_removes_leftover_frame_files(tmp_path):
-    run_dir = tmp_path / 'run'
-    run_dir.mkdir()
-    (run_dir / 'frames-5640-dead.bin').write_bytes(b'x')
-    (run_dir / 'state.json').write_text('{}')
-    assert stream.sweep_frame_files(run_dir) == 1
-    assert [p.name for p in run_dir.iterdir()] == ['state.json']
-
-
 # -- the view session ---------------------------------------------------------------------------------------------------------
 
 def test_one_frame_in_flight_and_drop_to_latest(tmp_path):
@@ -349,13 +347,73 @@ def test_one_frame_in_flight_and_drop_to_latest(tmp_path):
         await until(lambda: len(socket.frames) == 2)
         await asyncio.sleep(0.1)
         assert len(socket.frames) == 2  # frame 2 was dropped: only the newest went
-        seq, w, h, rot, jpeg = stream.read_frame_message(socket.frames[1])
+        seq, w, h, rot, jpeg = read_frame_message(socket.frames[1])
         assert (seq, w, h, rot) == (2, 72, 160, 0) and jpeg[:2] == b'\xff\xd8'
         from PIL import Image
         import io
         assert Image.open(io.BytesIO(jpeg)).getpixel((5, 5))[0] in range(0, 8)  # (3,3,3), not (2,2,2) after JPEG
         socket.push({'t': 'done'})
         assert await task == 'done'
+    run(main())
+
+
+def test_done_right_behind_an_ack_still_ends_the_view(tmp_path):
+    async def main():
+        socket, log = FakeSocket(), []
+        session, _, holder = make(tmp_path, socket, log)
+        task = asyncio.create_task(session.run())
+        await until(lambda: 'frames' in holder)
+        holder['frames'].push()
+        await until(lambda: len(socket.frames) == 1)
+        holder['frames'].push()
+        await asyncio.sleep(0.1)  # the next frame is waiting for the ack
+        socket.push({'t': 'ack', 'seq': 1})
+        socket.push({'t': 'done'})
+        done, _ = await asyncio.wait({task}, timeout=3)
+        assert done and holder['frames'].stopped  # the phone's picture is let go
+        assert task.result() == 'done'
+    run(main())
+
+
+@pytest.mark.parametrize('watching', [False, True])
+def test_253_a_small_window_streams_at_a_quarter_and_the_full_view_as_before(tmp_path, watching):
+    async def main():
+        socket, log = FakeSocket(), []
+        session, lease, holder = make(tmp_path, socket, log, max_fps=20)
+        if watching:
+            session.watching = True
+            session.epoch = lease.release().epoch
+        task = asyncio.create_task(session.run())
+        await until(lambda: 'frames' in holder)
+        await until(lambda: socket.of('state'))
+        known = socket.of('state')[0].get('small')
+
+        acked = 0
+
+        async def scroll(seconds):
+            nonlocal acked
+            sent = len(socket.frames)
+            end = time.perf_counter() + seconds
+            while time.perf_counter() < end:
+                holder['frames'].push()
+                await asyncio.sleep(0.02)
+                if len(socket.frames) > acked:
+                    acked = len(socket.frames)
+                    socket.push({'t': 'ack', 'seq': acked})
+            return len(socket.frames) - sent
+        await scroll(0.2)
+        full = await scroll(0.6)
+        if known:  # as the app does: an older Hermes closes the view on a level it doesn't know
+            socket.push({'t': 'quality', 'level': 'small'})
+        await asyncio.sleep(0.05)
+        small = await scroll(1.0)
+        socket.push({'t': 'quality', 'level': 'normal'})
+        await asyncio.sleep(0.3)
+        again = await scroll(0.6)
+        assert full >= 8 and small <= 5 and again >= 8, (full, small, again)
+        assert known is True
+        socket.push({'t': 'done'})
+        await task
     run(main())
 
 
@@ -646,7 +704,7 @@ def test_keyboard_and_helper_state_reach_the_app(tmp_path, monkeypatch):
         session, _, _ = make(tmp_path, socket, log, keyboard_probe=lambda: True)
         task = asyncio.create_task(session.run())
         await until(lambda: any(s.get('helper') == 'ready' for s in socket.of('state')))
-        assert socket.of('state')[0] == {'t': 'state', 'keyboard': False, 'rotation': 0, 'helper': 'starting', 'prompt': None, 'lease': 'you', 'epoch': session.epoch}
+        assert socket.of('state')[0] == {'t': 'state', 'keyboard': False, 'rotation': 0, 'helper': 'starting', 'prompt': None, 'lease': 'you', 'epoch': session.epoch, 'small': True}
         socket.push({'t': 'touch', 'points': [{'id': 0, 'x': 0.5, 'y': 0.5, 'phase': 'down'}]})
         socket.push({'t': 'touch', 'points': [{'id': 0, 'x': 0.5, 'y': 0.5, 'phase': 'up'}]})
         await until(lambda: any(s.get('keyboard') for s in socket.of('state')))
@@ -690,6 +748,106 @@ def test_the_keyboard_is_probed_after_taps_and_keys_not_swipes_at_most_once_a_se
         socket.push({'t': 'done'})
         await task
     run(main())
+
+
+def test_the_elements_are_read_only_while_a_viewer_wants_them_and_only_when_the_tree_changes(tmp_path, monkeypatch):
+    """R2 #298: the plugin answers `elements` from the tree the agent reads, sends a list only when it changed, and stops reading
+    the moment the viewer stops asking."""
+    monkeypatch.setattr(stream, 'ELEMENTS_GAP', 0.05)
+    reads = []
+    screens = [{'w': 1080, 'h': 2400, 'items': [{'label': 'Place order', 'role': 'button', 'bounds': [0, 0, 10, 10]}]},
+               {'w': 1080, 'h': 2400, 'items': [{'label': 'Place order', 'role': 'button', 'bounds': [0, 0, 10, 10]}]},
+               {'w': 1080, 'h': 2400, 'items': [{'label': 'Accept', 'role': 'button', 'bounds': [0, 0, 10, 10]}]}]
+
+    def probe():
+        reads.append(time.perf_counter())
+        return screens[min(len(reads) - 1, len(screens) - 1)]
+
+    async def main():
+        socket, log = FakeSocket(), []
+        session, _, _ = make(tmp_path, socket, log, elements=probe)
+        task = asyncio.create_task(session.run())
+        await until(lambda: session.frames is not None)
+        await asyncio.sleep(0.3)
+        assert reads == []  # nobody asked: the tree is never read
+        socket.push({'t': 'elements', 'on': True})
+        await until(lambda: len(socket.of('elements')) >= 2)
+        first, second = socket.of('elements')[0], socket.of('elements')[1]
+        assert first == {'t': 'elements', 'w': 1080, 'h': 2400,
+                         'items': [{'label': 'Place order', 'role': 'button', 'bounds': [0, 0, 10, 10]}]}
+        assert second['items'][0]['label'] == 'Accept'  # the same list twice sent nothing; the change did
+        assert len([m for m in socket.of('elements') if m['items'] and m['items'][0]['label'] == 'Place order']) == 1
+        assert all(b - a >= 0.05 - 0.01 for a, b in zip(reads, reads[1:]))  # one read per gap, not per frame
+        socket.push({'t': 'elements', 'on': False})
+        await until(lambda: socket.of('elements')[-1] == {'t': 'elements', 'w': 0, 'h': 0, 'items': []})
+        before = len(reads)
+        await asyncio.sleep(0.25)
+        assert len(reads) == before  # the reader is off
+        socket.push({'t': 'done'})
+        await task
+    run(main())
+
+
+def test_a_watching_view_reads_no_elements_so_the_agents_own_reads_stay_clear(tmp_path):
+    """Review 3: one `uiautomator dump` runs at a time on a phone, and the agent's own reads come from the gateway process while the
+    dashboard's would come from this one. A watching view therefore reads no tree and starts no probe at all: asked for elements, it
+    sends nothing, and its picture keeps the one description it had. Its input is still refused."""
+    reads = []
+
+    async def main():
+        socket, log = FakeSocket(), []
+        session, lease, _ = make(tmp_path, socket, log, elements=lambda: reads.append(1) or {'w': 10, 'h': 10, 'items': []})
+        session.epoch = lease.release().epoch  # the agent holds the phone: this is the view of an owner watching its task
+        session.watching = True
+        task = asyncio.create_task(session.run())
+        await until(lambda: session.frames is not None)
+        assert session.probes is None  # nothing here runs a command on the phone
+        socket.push({'t': 'elements', 'on': True})
+        await asyncio.sleep(0.3)
+        assert reads == []  # the agent's own reads are the only dumps while the owner watches
+        assert socket.of('elements') == []
+        socket.push({'t': 'touch', 'points': [{'id': 0, 'x': 0.5, 'y': 0.5, 'phase': 'down'}]})
+        await until(lambda: socket.of('refused'))
+        assert socket.of('refused')[0]['reason'] == 'read_only'
+        socket.push({'t': 'done'})
+        await task
+    run(main())
+
+
+def test_input_drops_the_elements_at_once_and_a_fresh_read_follows(tmp_path, monkeypatch):
+    """Review 6: after a finger or a key the screen has changed, so the old nodes go at once (a double-tap can no longer reach the
+    previous screen's spot) and a fresh read follows shortly, the way the keyboard probe follows input."""
+    monkeypatch.setattr(stream, 'ELEMENTS_GAP', 30.0)
+    monkeypatch.setattr(stream, 'ELEMENTS_AFTER_INPUT', 0.05)
+    reads = []
+    screen = {'w': 1080, 'h': 2400, 'items': [{'label': 'Place order', 'role': 'button', 'bounds': [0, 0, 10, 10]}]}
+
+    async def main():
+        socket, log = FakeSocket(), []
+        session, _, _ = make(tmp_path, socket, log, elements=lambda: reads.append(1) or screen)
+        task = asyncio.create_task(session.run())
+        await until(lambda: session.frames is not None)
+        socket.push({'t': 'elements', 'on': True})
+        await until(lambda: socket.of('elements'))
+        assert socket.of('elements')[0]['items'][0]['label'] == 'Place order'
+        socket.push({'t': 'touch', 'points': [{'id': 0, 'x': 0.5, 'y': 0.5, 'phase': 'down'}]})
+        await until(lambda: len(socket.of('elements')) >= 3)
+        sent = socket.of('elements')
+        assert sent[1] == {'t': 'elements', 'w': 0, 'h': 0, 'items': []}  # dropped at once, before any new read
+        assert sent[2]['items'][0]['label'] == 'Place order'  # the read that followed the input
+        assert len(reads) == 2  # one for the ask, one for the input
+        socket.push({'t': 'done'})
+        await task
+    run(main())
+
+
+def test_the_elements_message_is_checked_like_every_other_client_message():
+    assert stream.parse_client('{"t":"elements","on":true}') == {'t': 'elements', 'on': True}
+    assert stream.parse_client('{"t":"elements","on":false}') == {'t': 'elements', 'on': False}
+    for bad in ('{"t":"elements"}', '{"t":"elements","on":"yes"}', '{"t":"elements","on":1}', '{"t":"elements","on":true,"x":1}'):
+        with pytest.raises(stream.ProtocolError):
+            stream.parse_client(bad)
+    assert stream.CLASS['elements'] == 'control'
 
 
 class FakeGuard:

@@ -23,10 +23,21 @@ def tools(harness, monkeypatch):
     module = api.phone_tools
     monkeypatch.setattr(api.proactive, 'current_profile', lambda cfg: 'default')
     monkeypatch.setattr(module, '_session_row', lambda profile, session: CHAT if session == 'chat' else None)
-    monkeypatch.setattr(module, 'WAIT_SECONDS', 0.4)
+    # Long enough for the simulated phone's answer on a busy PC or the slower older Hermes; only the no-answer cases wait it out.
+    monkeypatch.setattr(module, 'WAIT_SECONDS', 2.0)
     monkeypatch.setattr(module, 'POLL_SECONDS', 0.02)
     monkeypatch.setitem(module._AVAILABLE, 'at', -10.0)
     return api, client, cfg, module
+
+
+def test_a_calendar_range_uses_the_target_phones_zone_when_an_offset_is_missing(tools):
+    _, _, _, module = tools
+    mixed = {'from': '2026-11-04T10:00:00-05:00', 'to': '2026-11-04T14:00:00'}
+    assert module.validate('phone_calendar_list', mixed) == mixed
+    with pytest.raises(ValueError, match='to must be after from'):
+        module.validate('phone_calendar_list', {**mixed, 'to': '2026-11-04T14:00:00Z'})
+    with pytest.raises(ValueError, match='to must be after from'):
+        module.validate('phone_calendar_list', {'from': '2026-11-05T08:00:00', 'to': '2026-11-04T14:00:00'})
 
 
 def turn_on(client, headers, state=STATE_ON):
@@ -405,8 +416,8 @@ def test_every_contract_tool_has_a_schema_and_a_valid_example(tools):
     assert module.validate('phone_call', {'contact_id': '7'}) == {'contact_id': '7'}
     # An alarm tool says truthfully that Android cannot list, change or delete alarms.
     assert 'no way to list, change or delete alarms' in module.TOOLS['phone_alarm_set'][0]
-    assert module.READS == {'phone_calendars', 'phone_calendar_list', 'phone_contacts_search'}
-    assert all('approves it on the phone' in module.TOOLS[name][0] for name in module.NAMES if name not in module.READS)
+    reads = {'phone_calendars', 'phone_calendar_list', 'phone_contacts_search'}
+    assert all('approves it on the phone' in module.TOOLS[name][0] for name in module.NAMES if name not in reads)
 
 
 @pytest.mark.parametrize('name,args', [
@@ -571,3 +582,116 @@ def test_a_phone_with_the_tool_off_never_sees_or_takes_the_request(tools):
     assert client.post(BASE + '/requests/' + other_tool + '/decision?profile=default', json={'approved': True}, headers=on).status_code == 404
     assert api.mobile.phone_request_get('owner', 'default', request_id)['status'] == 'pending'
     assert client.post(BASE + '/requests/' + request_id + '/decision?profile=default', json={'approved': True}, headers=on).status_code == 200
+
+
+def _approved_phone_request(api, client, headers):
+    request_id = api.mobile.phone_request_create(
+        "owner", "default", "chat", "phone_calendar_list",
+        {"from": "2026-11-04T00:00:00+03:00", "to": "2026-11-05T00:00:00+03:00"},
+    )
+    decision = client.post(BASE + "/requests/" + request_id + "/decision?profile=default",
+                           json={"approved": True}, headers=headers)
+    assert decision.status_code == 200, decision.text
+    return request_id
+
+
+def _post_phone_result(api, client, headers, result=None, body=None):
+    request_id = _approved_phone_request(api, client, headers)
+    if body is None:
+        body = json.dumps({"result": result}, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+    response = client.post(BASE + "/requests/" + request_id + "/result?profile=default",
+                           content=body, headers={**headers, "content-type": "application/json"})
+    return request_id, response
+
+
+def _phone_result_for_length(length, letter):
+    overhead = len(json.dumps({"text": ""}, ensure_ascii=False, separators=(",", ":")))
+    return {"text": letter * (length - overhead)}
+
+
+def test_twenty_arabic_calendar_events_fit_in_a_phone_result(tools):
+    api, client, _, _ = tools
+    headers = phone(client)
+    turn_on(client, headers)
+    note = "مراجعة خطة المشروع والمهام المطلوبة قبل نهاية الأسبوع وتذكير بالفريق قبل الموعد"
+    events = [{
+        "id": str(index + 1), "calendar_id": "1", "title": "اجتماع أسبوعي لفريق المشروع",
+        "start": "2026-11-04T09:00:00+04:00", "end": "2026-11-04T10:00:00+04:00", "all_day": False,
+        "location": "قاعة الاجتماعات الرئيسية", "notes": note, "alert_minutes": [],
+    } for index in range(20)]
+    result = {"events": events, "truncated": False}
+    typed_length = len(json.dumps(result, ensure_ascii=False, separators=(",", ":")))
+    escaped_length = len(json.dumps(result, separators=(",", ":")))
+    assert 5_000 < typed_length < 7_000
+    assert escaped_length > 16_384
+
+    request_id, response = _post_phone_result(api, client, headers, result=result)
+
+    assert response.status_code == 200, response.text
+    assert api.mobile.phone_request_get("owner", "default", request_id)["result"] == result
+
+
+@pytest.mark.parametrize("letter", ["x", "ا"])
+def test_phone_result_counts_16_384_characters_as_typed(tools, letter):
+    api, client, _, _ = tools
+    headers = phone(client)
+    turn_on(client, headers)
+    accepted = _phone_result_for_length(16_384, letter)
+    assert len(json.dumps(accepted, ensure_ascii=False, separators=(",", ":"))) == 16_384
+
+    request_id, response = _post_phone_result(api, client, headers, result=accepted)
+
+    assert response.status_code == 200, response.text
+    assert api.mobile.phone_request_get("owner", "default", request_id)["result"] == accepted
+
+    refused = _phone_result_for_length(16_385, letter)
+    _, over = _post_phone_result(api, client, headers, result=refused)
+    assert over.status_code == 400, over.text
+    assert over.json()["detail"] == "Invalid phone result"
+
+
+def test_phone_result_route_body_limit_fits_the_byte_budget(tools):
+    api, client, _, _ = tools
+    headers = phone(client)
+    turn_on(client, headers)
+    request_id = _approved_phone_request(api, client, headers)
+    payload = json.dumps({"result": {"text": "ok"}}, separators=(",", ":")).encode("utf-8")
+    limit = 16_384 * 4 + len(b'{"result":}')
+    body = payload + b" " * (limit - len(payload))
+
+    response = client.post(BASE + "/requests/" + request_id + "/result?profile=default",
+                           content=body, headers={**headers, "content-type": "application/json"})
+
+    assert response.status_code == 200, response.text
+    assert api.mobile.phone_request_get("owner", "default", request_id)["result"] == {"text": "ok"}
+    too_large = client.post(BASE + "/requests/" + request_id + "/result?profile=default",
+                            content=body + b" ", headers={**headers, "content-type": "application/json"})
+    assert too_large.status_code == 413, too_large.text
+
+
+def test_phone_result_accepts_four_byte_characters_at_the_limit(tools):
+    api, client, _, _ = tools
+    headers = phone(client)
+    turn_on(client, headers)
+    result = _phone_result_for_length(16_384, "😀")
+    assert len(json.dumps(result, ensure_ascii=False, separators=(",", ":"))) == 16_384
+
+    request_id, response = _post_phone_result(api, client, headers, result=result)
+
+    assert response.status_code == 200, response.text
+    assert api.mobile.phone_request_get("owner", "default", request_id)["result"] == result
+
+
+def test_phone_result_with_half_an_emoji_keeps_the_answer(tools):
+    api, client, _, module = tools
+    headers = phone(client)
+    turn_on(client, headers)
+    answer = {"name": "Dana " + chr(0xD83D), "kept": "ok"}
+    body = json.dumps({"result": answer}, separators=(",", ":")).encode("ascii")
+
+    request_id, response = _post_phone_result(api, client, headers, body=body)
+
+    assert response.status_code == 200, response.text
+    held = api.mobile.phone_request_get("owner", "default", request_id)
+    assert held == {"status": "done", "result": answer}
+    assert json.loads(module.json.dumps(module._phone_answer(held["result"])))["untrusted_data"] == answer

@@ -293,6 +293,19 @@ class AgentPhoneModelTest {
         assertEquals(1, owner.state.value.openRequest)
     }
 
+    @Test fun aStartAskedWhileThePhoneTurnsOffSaysItDidNotStartOnceItIsOff() = runTest {
+        val phone = FakePhone().on("GET", "", 200, Contract.OFF).on("POST", "/start", 202, """{"phone": "stopping"}""")
+        val owner = controller(phone)
+        owner.refresh()
+        owner.start(); advanceUntilIdle()
+        assertEquals(AgentPhonePower.Stopping, owner.state.value.status?.power)
+        phone.now("GET", "", 200, Contract.OFF.replace(""""phone": "off"""", """"phone": "stopping"""")).on("GET", "", 200, Contract.OFF)
+        owner.poll(); advanceUntilIdle()
+        assertNull(owner.state.value.actionLine)
+        owner.poll(); advanceUntilIdle()
+        assertEquals(AGENT_PHONE_DIDNT_START, owner.state.value.actionLine?.template)
+    }
+
     @Test fun theHelperUpdateStaysBusyUntilTheHelperReadsReady() = runTest {
         val phone = FakePhone().on("GET", "", 200, Contract.ON_FULL).on("POST", "/helper/update", 202, "{}")
         val owner = controller(phone)
@@ -330,15 +343,14 @@ class AgentPhoneModelTest {
         assertEquals(AGENT_PHONE_HELPER_FAILED, owner.state.value.actionLine?.template)
     }
 
-    @Test fun removeClearsTheJourneyAndReportsTheSpaceFreed() = runTest {
-        val phone = FakePhone().on("GET", "", 200, Contract.ON).on("POST", "/remove", 200, """{"removed": true, "freed_bytes": 9800000000}""")
+    @Test fun removedClearsTheJourneyAndRefreshesThePhone() = runTest {
+        val phone = FakePhone().on("GET", "", 200, Contract.ON)
         val owner = controller(phone)
         owner.refresh(all = false)
         owner.tick(AgentPhoneTask.Shops, true)
+        assertTrue(owner.state.value.setup.ticks.isNotEmpty())
         phone.now("GET", "", 200, Contract.NOT_SET_UP)
-        var freed: Long? = null
-        owner.remove(deleteLogins = false) { freed = it }; advanceUntilIdle()
-        assertEquals(9_800_000_000L, freed)
+        owner.removed(); advanceUntilIdle()
         assertTrue(owner.state.value.setup.ticks.isEmpty())
         assertFalse(owner.state.value.status!!.installed)
     }

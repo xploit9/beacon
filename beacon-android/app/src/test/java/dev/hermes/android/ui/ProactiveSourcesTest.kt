@@ -22,6 +22,15 @@ class ProactiveSourcesTest {
         assertEquals(emptyList<ProactiveSource>(), proactiveSourceChoices(json("source_choices" to JSONArray())))
     }
 
+    @Test fun theWelcomeCardNamesOnlyTheSourcesTheWatchReads() {
+        assertEquals(listOf("gmail", "news"), watchedSources(status(false, choice("gmail", true), choice("github", false), choice("news", true))))
+        // An older plugin cannot say which are chosen: it reads them all.
+        assertEquals(listOf("Gmail", "Notes"), watchedSources(json("sources" to JSONArray(listOf("Gmail", "Notes")))))
+        assertEquals(emptyList<String>(), watchedSources(JSONObject()))
+        assertEquals(watchSourceIcon("mail"), watchSourceIcon("Gmail"))
+        assertNotEquals(watchSourceIcon("google calendar"), watchSourceIcon("phone notifications"))
+    }
+
     @Test fun choicesDropBlankDuplicateAndMalformedRows() {
         val rows = JSONArray().put(choice(" gmail ", true)).put(choice("gmail", false)).put(choice("", true)).put(choice("  ", true))
             .put("github").put(JSONObject.NULL).put(json("watched" to true)).put(json("name" to "news"))

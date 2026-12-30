@@ -1,11 +1,15 @@
 package dev.hermes.android.ui
 
+import android.app.usage.UsageStatsManager
 import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageInstaller
 import android.net.Uri
 import android.os.Build
 import android.provider.Settings
+import dev.hermes.android.data.WarmConditions
+import dev.hermes.android.data.readWarmConditions
+import dev.hermes.android.push.KeepConnectedService
 
 /** Phone makers whose own power manager stops background apps even after the battery exemption. */
 internal enum class StrictMaker { HUAWEI, HONOR, XIAOMI, OPPO, VIVO, SAMSUNG }
@@ -89,8 +93,36 @@ internal fun backgroundStepLimited(step: BackgroundStep, optimized: Boolean, res
 internal fun nextBackgroundStep(optimized: Boolean, restricted: Boolean): BackgroundStep? =
     listOf(BackgroundStep.Battery, BackgroundStep.Background).firstOrNull { backgroundStepLimited(it, optimized, restricted) == true }
 
+/** 224: the one Android page that ends what holds Beacon back. */
+internal enum class AndroidHold { AppInfo, DataSaver }
+
+/**
+ * 224: what holds Beacon back while someone looks at the page, or null when nothing does. Data Saver works only on a metered network and lets
+ * an app through while its foreground service runs ([serviceRunning]); a signed-out Keep connected stops by itself, which is not Android's doing.
+ * Android's other reasons end when Beacon is opened, so they are noted with their time where they happen (DeliveryLog.recordHeldBack).
+ */
+internal fun androidHold(bucket: Int, network: WarmConditions, serviceRunning: Boolean, signedOut: Boolean): AndroidHold? = when {
+    bucket == UsageStatsManager.STANDBY_BUCKET_RESTRICTED -> AndroidHold.AppInfo
+    network.dataSaver && network.metered && !serviceRunning && !signedOut -> AndroidHold.DataSaver
+    else -> null
+}
+
+/** This app's standby bucket, or 0 where Android does not say. */
+internal fun standbyBucket(context: Context): Int = runCatching { context.getSystemService(UsageStatsManager::class.java).appStandbyBucket }.getOrDefault(0)
+
+/** Reads [androidHold] from this phone; what it cannot say holds nothing back. */
+internal fun readAndroidHold(context: Context, signedOut: Boolean): AndroidHold? =
+    androidHold(standbyBucket(context), readWarmConditions(context), KeepConnectedService.isRunning(), signedOut)
+
+/** Android's own question "Unrestricted data for Beacon?", which is Data Saver's exception. */
+internal fun openDataSaverException(context: Context): Boolean = runCatching {
+    context.startActivity(Intent(Settings.ACTION_IGNORE_BACKGROUND_DATA_RESTRICTIONS_SETTINGS, Uri.parse("package:${context.packageName}")))
+}.isSuccess || openAppInfo(context)
+
 internal fun openAppInfo(context: Context): Boolean =
-    runCatching { context.startActivity(Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS, Uri.parse("package:${context.packageName}"))) }.isSuccess
+    runCatching {
+        context.startActivity(Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS, Uri.parse("package:${context.packageName}")))
+    }.isSuccess
 
 /**
  * Android locks "Display over other apps" for an app installed outside a store until App info › Allow restricted settings.

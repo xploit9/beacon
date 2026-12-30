@@ -27,7 +27,7 @@ def test_an_old_phone_uploading_an_incident_loses_nothing_else(harness):
     assert client.get(BASE + '/healing/capabilities').status_code == 404
     assert client.post(BASE + '/incidents', json=INCIDENT).status_code == 404
     version = client.get(BASE + '/plugin/version')
-    assert version.status_code == 200 and set(version.json()) == {'running', 'installed', 'gateway'}
+    assert version.status_code == 200 and set(version.json()) == {'running', 'installed', 'gateway', 'restart_profile', 'can_wait', 'waiting'}
     assert client.get('/api/plugins/beacon/admin/dashboard/restart/status?id=' + '0' * 32).json()['state'] == 'unknown'
 
 

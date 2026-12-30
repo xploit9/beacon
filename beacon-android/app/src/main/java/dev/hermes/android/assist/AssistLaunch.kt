@@ -7,14 +7,20 @@ package dev.hermes.android.assist
 internal const val ACTION_ASSIST_CALL = "dev.hermes.android.action.ASSIST_CALL"
 internal const val EXTRA_ASSIST_TOKEN = "dev.hermes.android.extra.ASSIST_TOKEN"
 
+/** The headset voice buttons Android delivers to the exported entry: the Bluetooth earbud's voice key and a wired headset's long press on the lock screen. */
+internal const val ACTION_VOICE_COMMAND = "android.intent.action.VOICE_COMMAND"
+internal const val ACTION_VOICE_SEARCH_HANDS_FREE = "android.speech.action.VOICE_SEARCH_HANDS_FREE"
+
+/** Whether [action] is one of the headset voice buttons. The owner picked Beacon for it in Android's picker, so it starts a call. */
+internal fun isHeadsetVoiceAction(action: String?): Boolean = action == ACTION_VOICE_COMMAND || action == ACTION_VOICE_SEARCH_HANDS_FREE
+
 /** A gesture older than this is not served: the owner pressed it a while ago and has moved on. */
 internal const val ASSIST_WINDOW_MILLIS = 30_000L
 
 /**
  * Who may start a call from the exported assist entry: only the platform's own gesture reaches it as the system server
  * (android), System UI, the current home/assistant host, or the app itself. Any other package, or an unprovable caller,
- * is served the assistant chat instead. The launched-from package is set by the system on API 34+; older versions
- * fall back to the referrer host, which is also set by the system and cannot be spoofed by the caller.
+ * is served the assistant chat instead. The launched-from package is set by the system on API 34+; older versions name no caller, as a referrer can be forged.
  */
 internal fun assistCallerTrusted(caller: String?, home: String?, ownPackage: String): Boolean =
     !caller.isNullOrBlank() && (caller == ownPackage || caller == "android" || caller == "com.android.systemui" || caller == home)
@@ -28,10 +34,20 @@ internal const val EXTRA_ASSIST_SESSION = "dev.hermes.android.extra.ASSIST_SESSI
 internal const val EXTRA_ASSIST_PROFILE = "dev.hermes.android.extra.ASSIST_PROFILE"
 
 /** What a gesture asks the app to do once it is ready. The assist gesture itself is [Call]; the overlay's buttons are the others. */
-internal enum class AssistPurpose { Call, OpenAssistant, ShowCall, OpenChat }
+internal enum class AssistPurpose { Call, ReadyToCall, OpenAssistant, ShowCall, OpenChat, VoiceSettings }
 
 /** One hand-off: its purpose and, for [AssistPurpose.OpenChat], the conversation to open. */
-internal data class AssistTarget(val purpose: AssistPurpose = AssistPurpose.Call, val session: String = "", val profile: String = "")
+internal data class AssistTarget(val purpose: AssistPurpose = AssistPurpose.Call, val session: String = "", val profile: String = "", val unlock: Boolean = false)
+
+/**
+ * What one fresh launch of the exported entry asks for. A headset voice button starts a call: the owner's picker choice is the consent.
+ * The system's own assist gesture starts a call too; any other caller of ASSIST is served the assistant panel.
+ */
+internal fun assistEntryTarget(action: String?, fromSystemAssist: Boolean, headset: Boolean = false): AssistTarget = when {
+    isHeadsetVoiceAction(action) -> if (headset) AssistTarget() else AssistTarget(AssistPurpose.ReadyToCall)
+    fromSystemAssist -> AssistTarget()
+    else -> AssistTarget(AssistPurpose.OpenAssistant)
+}
 
 /** Tokens the entry activity has issued in this process and BeaconActivity has not yet taken. An outside app cannot guess one. */
 internal object AssistGestures {
@@ -71,7 +87,7 @@ internal fun assistTargetOf(purpose: String?, session: String?, profile: String?
 }
 
 /** What the app does for one served gesture. */
-internal enum class AssistAction { StartCall, ShowCall, OpenAssistant, OpenChat, Expired, None }
+internal enum class AssistAction { StartCall, ReadyToCall, ShowCall, OpenAssistant, OpenChat, VoiceSettings, Expired, None }
 
 /**
  * The routing step decides whether anything may happen; the purpose decides what. A running call always comes first, except for
@@ -80,12 +96,19 @@ internal enum class AssistAction { StartCall, ShowCall, OpenAssistant, OpenChat,
 internal fun assistAction(step: AssistStep, purpose: AssistPurpose): AssistAction = when (step) {
     AssistStep.Call -> when (purpose) {
         AssistPurpose.Call -> AssistAction.StartCall
+        AssistPurpose.ReadyToCall -> AssistAction.ReadyToCall
         AssistPurpose.OpenChat -> AssistAction.OpenChat
+        AssistPurpose.VoiceSettings -> AssistAction.VoiceSettings
         // No call is running any more: the assistant's chat, which holds what the call said.
         AssistPurpose.OpenAssistant, AssistPurpose.ShowCall -> AssistAction.OpenAssistant
     }
     AssistStep.ShowCall -> if (purpose == AssistPurpose.OpenChat) AssistAction.OpenChat else AssistAction.ShowCall
-    AssistStep.OpenChat -> if (purpose == AssistPurpose.OpenChat) AssistAction.OpenChat else AssistAction.OpenAssistant
+    AssistStep.OpenChat -> when (purpose) {
+        AssistPurpose.OpenChat -> AssistAction.OpenChat
+        AssistPurpose.VoiceSettings -> AssistAction.VoiceSettings
+        AssistPurpose.ReadyToCall -> AssistAction.ReadyToCall
+        AssistPurpose.Call, AssistPurpose.OpenAssistant, AssistPurpose.ShowCall -> AssistAction.OpenAssistant
+    }
     AssistStep.Expired -> AssistAction.Expired
     AssistStep.SignIn, AssistStep.Wait -> AssistAction.None
 }

@@ -10,6 +10,7 @@ import importlib.util
 import ipaddress
 import json
 import logging
+import math
 import os
 from pathlib import Path
 import re
@@ -31,8 +32,8 @@ ATTACH_METHODS = frozenset({'file.attach', 'image.attach_bytes'})
 # the socket). So a file frame comes in pieces, binary messages whose first byte says what they are (the ticket's attach_pieces, 4), on a socket
 # of the file's own (form 4, below); a binary message on a chat socket is an invalid frame (the pieces are not taken there):
 # - PIECE_HEAD first: the frame's text before and after the file's base64 ("head", "tail") and the base64's length ("body"), as JSON. Everything
-#   is checked on it before one byte of the file is held (file_header): the frame without the file, its size against Hermes' limits, one file at a
-#   time per phone and a memory budget across phones (AttachBudget). A file the budget cannot take now is answered "busy" and its pieces dropped;
+#   is checked on it before one byte of the file is held (file_header): the frame without the file, its size against Hermes' limits, and the
+#   memory budget across phones (AttachBudget). A file the budget cannot take is answered "busy";
 # - then the base64 alone, in PIECE_MORE pieces and a PIECE_LAST, each checked and copied on a worker thread into the one buffer the file gets;
 # One file at a time per socket, and nothing may come between its pieces.
 # Hermes gets the whole frame as one text message, sent in fragments from that buffer (never decoded or parsed whole: REVIEW-121B F2-P3-1).
@@ -58,11 +59,16 @@ PIECE_MAX = 4 * 1024 * 1024
 HEAD_MAX = 64 * 1024
 # The fragments a file frame goes to Hermes in.
 FRAGMENT_BYTES = 1024 * 1024
-# The memory every phone's file frames may hold at once (one file per phone): 512 MiB, or one frame at Hermes' own limit when that is larger.
+# The memory all file frames may hold: 512 MiB, or one frame at Hermes' own limit when that is larger.
 ATTACH_BUDGET_FLOOR = 512 * 1024 * 1024
 # The params field each file method carries its base64 in.
 ATTACH_FIELDS = {'file.attach': 'data_url', 'image.attach_bytes': 'content_base64'}
 _BASE64 = b'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/='
+# A chat connection's first image.attach_bytes carries the relay's own runtime.describe first, once per connection: Hermes then treats the
+# connection as an explicit-attachments client, so a staged picture the phone stopped sharing is not auto-attached to a later plain prompt.
+# Its id is outside the phone's UUID / capabilities-<UUID> ids and is not part of the relay's submission pending table.
+RELAY_DESCRIBE_ID = 'beacon-relay:runtime.describe'
+RELAY_DESCRIBE = json.dumps({'jsonrpc': '2.0', 'id': RELAY_DESCRIBE_ID, 'method': 'runtime.describe', 'params': {}}, separators=(',', ':'))
 
 
 def attach_frame_limit():
@@ -90,29 +96,50 @@ def attach_budget_bytes():
 
 
 class AttachBudget:
-    """The file frames held at once: at most [limit] bytes across every phone ([take] says False when it is full). One phone may hold
-    several files at once now that a message's files open together; the byte budget is what bounds them."""
+    """The shared byte limit for live uploads and kept partial files."""
 
     def __init__(self, limit):
-        self.limit, self.used, self.phones, self.lock = limit, 0, set(), threading.Lock()
+        self.limit, self.used, self.lock = limit, 0, threading.Lock()
+        self.kept = {}
 
-    def take(self, phone, size):
+    def take(self, size):
+        while self.kept and size <= self.limit < self.used + size:
+            self.drop_kept(next(iter(self.kept)))
         with self.lock:
-            # Files of one message share the phone's memory budget, so a phone may now hold more than one file at once.
             if self.used + size > self.limit:
                 return False
-            self.phones.add(phone)
             self.used += size
             return True
 
-    def give_back(self, phone, size):
+    def give_back(self, size):
         with self.lock:
-            self.phones.discard(phone)
             self.used -= size
+
+    # The cache is owned by the socket event loop. Moving a file to or from it does not change its reservation.
+    def keep(self, file):
+        key = file.resume_key
+        self.drop_kept(key)
+        loop = asyncio.get_running_loop()
+        self.kept[key] = (file, loop.call_later(ATTACH_KEEP_SECONDS, self.drop_kept, key))
+
+    def take_kept(self, key):
+        entry = self.kept.pop(key, None)
+        if entry is None:
+            return None
+        file, timer = entry
+        timer.cancel()
+        if asyncio.get_running_loop().time() < timer.when():
+            return file
+        self.give_back(file.total)
+
+    def drop_kept(self, key):
+        file = self.take_kept(key)
+        if file is not None:
+            self.give_back(file.total)
 
 
 def file_header(data, profile, capabilities_seen, limit):
-    """The checked header (PIECE_HEAD) of a file frame: (the frame's id, head bytes, tail bytes, the base64's length). It is the frame with the
+    """The checked header (PIECE_HEAD) of a file frame: id, head, tail, base64 length and optional offset. It is the frame with the
     file's base64 taken out, and is checked as every frame is (closed JSON, the profile, a file method), against Hermes' limits for the whole
     frame and for the file, and so that the base64 goes exactly at the end of that method's own field (a marker put there must land there and
     change nothing else, so a header cannot end inside an escape or put the file anywhere else). Anything else is an invalid frame."""
@@ -122,10 +149,13 @@ def file_header(data, profile, capabilities_seen, limit):
         header = json.loads(bytes(data[1:]).decode('utf-8'), object_pairs_hook=_pairs)
     except (ValueError, RecursionError):
         raise ValueError('Invalid frame') from None
-    if not isinstance(header, dict) or set(header) != {'head', 'tail', 'body'}:
+    if not isinstance(header, dict) or set(header) - {'offset'} != {'head', 'tail', 'body'}:
         raise ValueError('Invalid frame')
     head, tail, body = header['head'], header['tail'], header['body']
     if not isinstance(head, str) or not isinstance(tail, str) or type(body) is not int or body <= 0:
+        raise ValueError('Invalid frame')
+    offset = header.get('offset', 0)
+    if type(offset) is not int or not 0 <= offset <= body:
         raise ValueError('Invalid frame')
     head_bytes, tail_bytes = head.encode('utf-8'), tail.encode('utf-8')
     if len(head_bytes) + body + len(tail_bytes) > limit:
@@ -148,16 +178,14 @@ def file_header(data, profile, capabilities_seen, limit):
     cap = files if method == 'file.attach' else images
     if cap is not None and body > (cap + 2) // 3 * 4:
         raise ValueError('Invalid frame')
-    return empty.get('id'), head_bytes, tail_bytes, body
+    return empty.get('id'), head_bytes, tail_bytes, body, header.get('offset')
 
 
 # A file frame the budget cannot take is answered "busy" and its file socket ends; the phone's next try opens a new one.
-# A held file whose next piece has not come in this long (a phone gone quiet, an upload stalled on a dead link) gives its buffer and its share of
-# the budget back, and is answered ATTACH_STALLED so the phone stops and sends the file again from its header on a new socket. Only time spent waiting for the
-# phone counts: the relay's own work between its receives (an admission's preparation, a frame Hermes is slow to take) never stalls a file. Hermes'
-# own uploads have no such timeout to match (its staged upload route takes a whole spooled request; its socket pings, 20 s + 20 s off loopback,
-# find a dead peer only).
+# Only time spent waiting for the phone counts toward a stall.
 ATTACH_QUIET_SECONDS = 60
+# A kept part lives for the person's next Send of that file, which comes after they read why the first one stopped: five minutes, not one.
+ATTACH_KEEP_SECONDS = 300
 ATTACH_STALLED = 'File upload stalled'
 
 
@@ -169,6 +197,7 @@ class HeldFile:
         self.body, self.filled = bytearray(size), 0
         self.total = len(head) + size + len(tail)
         self.quiet = 0.0  # seconds spent waiting for the phone since its header or its last piece (ATTACH_QUIET_SECONDS)
+        self.resume_key = None
 
     def take(self, data):
         """Copies one piece's base64 into place (run on a worker thread). Anything but base64, or more than the header declared, is invalid."""
@@ -251,6 +280,64 @@ def authorize_request(request, mobile, dashboard_identity, enforce, profile_name
     return owner, provider, profile
 
 
+class _DeviceSocket:
+    __slots__ = ('key', 'loop', 'ended', 'removed')
+
+    def __init__(self):
+        self.key = None
+        self.loop = asyncio.get_running_loop()
+        self.ended = asyncio.Event()
+        self.removed = threading.Event()
+
+    def revoke(self):
+        self.removed.set()
+        try:
+            self.loop.call_soon_threadsafe(self.ended.set)
+        except RuntimeError:
+            pass
+
+
+_DEVICE_SOCKETS = {}
+_DEVICE_SOCKETS_LOCK = threading.Lock()
+
+
+def track_device_socket(owner, device_id):
+    lease = _DeviceSocket()
+    if isinstance(owner, str) and owner and isinstance(device_id, str) and device_id:
+        lease.key = (owner, device_id)
+        with _DEVICE_SOCKETS_LOCK:
+            _DEVICE_SOCKETS.setdefault(lease.key, set()).add(lease)
+    return lease
+
+
+def untrack_device_socket(lease):
+    if lease.key is None:
+        return
+    with _DEVICE_SOCKETS_LOCK:
+        group = _DEVICE_SOCKETS.get(lease.key)
+        if group is None:
+            return
+        group.discard(lease)
+        if not group:
+            _DEVICE_SOCKETS.pop(lease.key, None)
+
+
+def _revoke_device_sockets(match):
+    with _DEVICE_SOCKETS_LOCK:
+        keys = [key for key in _DEVICE_SOCKETS if match(key)]
+        leases = [lease for key in keys for lease in _DEVICE_SOCKETS.pop(key)]
+    for lease in leases:
+        lease.revoke()
+
+
+def close_device_sockets(owner, device_id):
+    _revoke_device_sockets(lambda key: key == (owner, device_id))
+
+
+def close_other_device_sockets(owner, keep_device_id):
+    _revoke_device_sockets(lambda key: key[0] == owner and key[1] != keep_device_id)
+
+
 class TicketCache:
     def __init__(self, capacity=128, ttl=20, clock=time.monotonic):
         self.capacity, self.ttl, self.clock = capacity, ttl, clock
@@ -313,11 +400,6 @@ def _pairs(pairs):
             raise ValueError('Ambiguous frame')
         result[key] = value
     return result
-
-
-def validate_frame(raw, profile, capabilities_seen, attach_limit=MAX_FRAME, binary=False):
-    _, seen = _validated_frame(raw, profile, capabilities_seen, attach_limit, binary)
-    return seen
 
 
 def _validated_frame(raw, profile, capabilities_seen, attach_limit=MAX_FRAME, binary=False):
@@ -454,12 +536,26 @@ BOUNDED_SECONDS = 6
 # An admission's steps (the gateway ticket's, and the canonical socket's before accept) share one wait for workers, at most this long in all
 # (CHAT-121 P3-4; the ticket since REVIEW-121B FU-P3-3).
 SOCKET_WAIT_SECONDS = 2.0
-# Canonical sockets open at once; each relays Hermes' frames and confirms Hermes' answers first, one confirmation at a time (incoming() awaits
-# it). So confirmations get one worker per socket, apart from admissions: they never wait for a worker, never for an admission, and are never
-# skipped for want of one (REVIEW-121B FU-P2-1). They are short local proofs (state.db reads, one mobile-store write).
+# Confirmations get one worker per socket, apart from admissions (REVIEW-121B FU-P2-1).
 MAX_SOCKETS = 8
-# File sockets (form 4) open at once, beside MAX_SOCKETS so a file never keeps a chat out; a phone may open one per file of a message.
+# File sockets (form 4) have their own limit.
 MAX_FILE_SOCKETS = 4
+RELAY_PROOF_SECONDS = 0.25
+_pending_links = {}
+_proof_lock = threading.Lock()
+_proof_slots = threading.BoundedSemaphore(MAX_SOCKETS * 128)
+
+
+def wait_for_link(owner, provider, profile, home, principal, stored, *, deadline):
+    """An explicit operation that needs a link may follow an already-forwarded receipt on a different connection."""
+    key = owner, provider, profile, home, principal, stored
+    with _proof_lock:
+        events = _pending_links.get(key)
+        event = next(iter(events)) if events else None
+    mobile = sys.modules.get('beacon_mobile')
+    if event is None or deadline <= time.monotonic() or (mobile and mobile.native_conversation(*key)):
+        return
+    event.wait(max(0, min(BOUNDED_SECONDS, deadline - time.monotonic())))
 
 
 def admission_steps(workers):
@@ -481,6 +577,12 @@ CANONICAL_UNAVAILABLE = 'Canonical gateway unavailable'
 log = logging.getLogger('beacon.canonical')
 
 
+class _GatewayRefusal(ValueError):
+    def __init__(self, message, status=None):
+        super().__init__(message)
+        self.status = status
+
+
 async def bounded_call(workers, fn, *args, timeout=None, wait=None, keep_place=False):
     """One canonical step on [workers] within BOUNDED_SECONDS, the wait for a worker included ([wait] overrides that wait; [keep_place]: a
     later step of a started request). No worker in time answers busy (the request may simply be asked again); anything else that fails here
@@ -493,7 +595,11 @@ async def bounded_call(workers, fn, *args, timeout=None, wait=None, keep_place=F
         raise HTTPException(503, CANONICAL_BUSY) from None
     except Exception as error:
         log.warning('Beacon canonical step %s failed: %s', getattr(fn, '__name__', 'step'), type(error).__name__)
-        raise HTTPException(503, CANONICAL_UNAVAILABLE) from None
+        # Keep a 401 visible to the ticket route without changing today's 503 answer.
+        refused = HTTPException(503, CANONICAL_UNAVAILABLE)
+        if isinstance(error, _GatewayRefusal):
+            refused.upstream_status = error.status
+        raise refused from None
 
 
 def native_policy(profile):
@@ -564,6 +670,15 @@ def canonical_proof(request, profile, home, nonce):
     return proof
 
 
+def hermes_ticket(request):
+    """Hermes' own one-use ticket for the socket a Beacon ticket opens: since v1.1.0 Hermes asks for one before Beacon's route runs. It
+    names the person and browser sign-in Hermes just checked, as POST /api/auth/ws-ticket does, so signing out closes the socket."""
+    from hermes_cli.dashboard_auth.ws_tickets import mint_ticket
+    session, signed_in = request.state.session, getattr(request.state, 'webapp_sign_in', None)
+    return mint_ticket(user_id=session.user_id, provider=session.provider, issuer=session.issuer,
+                       **({'extra': {'sign_in': signed_in}} if signed_in else {}))
+
+
 def canonical_live_proof(request, profile, home, stored, runtime, nonce):
     proof = canonical_binding(request, profile, home, nonce)
     if (not isinstance(stored,str) or not stored or len(stored)>256 or runtime!=stored):
@@ -575,7 +690,8 @@ def canonical_live_proof(request, profile, home, stored, runtime, nonce):
     execution=native.execution_subject(session.user_id,session.provider,principal)
     from gateway.session_authorities import authority_for_home
     authority = authority_for_home(request.app.state.gateway_runner,home)
-    row = native.session_store().authority_db(authority).get_session(stored)
+    db = native.session_store().authority_db(authority)
+    row = db.get_session(stored)
     live = authority.sessions.get(runtime)
     def remote_viewer(actor):
         transport=authority.events.get(getattr(actor,'transport_id',None))
@@ -584,7 +700,7 @@ def canonical_live_proof(request, profile, home, stored, runtime, nonce):
                 'session:read' in actor.capabilities and isinstance(identity,dict) and
                 identity.get('native_bootstrap') is not True and identity.get('provider')==session.provider and
                 identity.get('user_id')==session.user_id and identity.get('issuer','')==session.issuer)
-    if (not native.owns_row(session.user_id,session.provider,profile,stored,row,principal,native.session_store().authority_db(authority)) or live is None or
+    if (not native.owns_row(session.user_id,session.provider,profile,stored,row,principal,db) or live is None or
             not any(remote_viewer(actor) for actor in tuple(live.subscribers.values()))):
         raise HTTPException(403, 'Canonical conversation unavailable')
     return {**proof,'stored':stored,'runtime':runtime}
@@ -600,14 +716,15 @@ def validate_proof(proof, expected):
     return ticket
 
 
-def exchange(endpoint, profile, access_token, nonce, stored=None, runtime=None, authority_only=False, timeout=5):
+def _gateway_post(endpoint, access_token, path, body, timeout, *, route, label, unavailable):
+    """One bounded POST to Hermes' private listener; never log the bearer, body or response."""
     origin = urlsplit(endpoint.api_origin)
     if (not isinstance(access_token, str) or not access_token or len(access_token) > 32768 or
             '\r' in access_token or '\n' in access_token):
         raise ValueError('Verified native session required')
     connection_type = http.client.HTTPSConnection if origin.scheme == 'https' else http.client.HTTPConnection
     if not isinstance(timeout,(int,float)) or not 0<timeout<=5:
-        raise ValueError('Canonical admission unavailable')
+        raise ValueError(unavailable)
     connection = connection_type(origin.hostname, origin.port, timeout=timeout)
     connection.set_debuglevel(0)
     deadline=time.monotonic()+timeout
@@ -621,35 +738,82 @@ def exchange(endpoint, profile, access_token, nonce, stored=None, runtime=None, 
         except Exception: pass
     timer=threading.Timer(timeout,abort)
     timer.daemon=True
-    route = 'canonical-authority' if authority_only else 'canonical-admission' if stored is None else 'canonical-session'
-    path = '/api/plugins/beacon/mobile/' + route + '?beacon_profile=' + quote(profile, safe='')
-    payload = {'nonce':nonce} if stored is None else {'nonce':nonce,'stored':stored,'runtime':runtime}
     step = 'connect'
     try:
         timer.start()
         connection.connect()
         held[0]=getattr(connection,'sock',None)
-        if time.monotonic()>=deadline: raise ValueError('Canonical admission unavailable')
+        if time.monotonic()>=deadline: raise ValueError(unavailable)
         step = 'request'
-        connection.request('POST', path, body=json.dumps(payload),
-                           headers={'Authorization': 'Bearer ' + access_token, 'Content-Type': 'application/json'})
+        headers = {'Authorization': 'Bearer ' + access_token}
+        if body is not None:
+            headers['Content-Type'] = 'application/json'
+        connection.request('POST', path, body=body, headers=headers)
         step = 'response'
         response = connection.getresponse()
         data = response.read(16385)
-        if response.status != 200 or len(data) > 16384:
-            step = 'response %d' % response.status if type(response.status) is int else 'response'
-            raise ValueError('Canonical admission unavailable')
-        step = 'answer'
-        result = json.loads(data)
-        if not isinstance(result, dict):
-            raise ValueError('Canonical admission unavailable')
-        return result
+        return response.status, data
     except (OSError, ValueError, http.client.HTTPException) as error:
-        log.warning('Beacon canonical exchange (%s) failed at %s: %s', route, step, type(error).__name__)
-        raise ValueError('Canonical admission unavailable') from None
+        log.warning('%s (%s) failed at %s: %s', label, route, step, type(error).__name__)
+        raise ValueError(unavailable) from None
     finally:
         timer.cancel()
         connection.close()
+
+
+def exchange(endpoint, profile, access_token, nonce, stored=None, runtime=None, authority_only=False, timeout=5):
+    route = 'canonical-authority' if authority_only else 'canonical-admission' if stored is None else 'canonical-session'
+    path = '/api/plugins/beacon/mobile/' + route + '?beacon_profile=' + quote(profile, safe='')
+    payload = {'nonce':nonce} if stored is None else {'nonce':nonce,'stored':stored,'runtime':runtime}
+    status, data = _gateway_post(endpoint, access_token, path, json.dumps(payload), timeout,
+                                 route=route, label='Beacon canonical exchange', unavailable='Canonical admission unavailable')
+    if status != 200 or len(data) > 16384:
+        step = 'response %d' % status if type(status) is int else 'response'
+        log.warning('Beacon canonical exchange (%s) failed at %s: %s', route, step, 'ValueError')
+        raise _GatewayRefusal('Canonical admission unavailable', status)
+    try:
+        result = json.loads(data)
+    except (ValueError, RecursionError) as error:
+        log.warning('Beacon canonical exchange (%s) failed at %s: %s', route, 'answer', type(error).__name__)
+        raise ValueError('Canonical admission unavailable') from None
+    if not isinstance(result, dict):
+        log.warning('Beacon canonical exchange (%s) failed at %s: %s', route, 'answer', 'ValueError')
+        raise ValueError('Canonical admission unavailable')
+    return result
+
+
+WEB_ACCESS_ON = 'web_access_on'
+
+
+def web_access_on(home):
+    """Whether Hermes' own effective config turns Web access on; an unreadable config keeps today's refusal."""
+    try:
+        from gateway.webapp_listener import webapp_settings
+    except ImportError:
+        return False
+    try:
+        return webapp_settings(home).enabled is True
+    except Exception:
+        return False
+
+
+def host_terminal_ticket(endpoint, access_token, timeout=5):
+    """Mint Hermes' one-use host-terminal ticket at the private gateway origin."""
+    status, data = _gateway_post(endpoint, access_token, '/api/webapp/socket-ticket?socket=host-terminal', b'', timeout,
+                                 route='host-terminal-ticket', label='Beacon host terminal ticket',
+                                 unavailable='Host terminal unavailable')
+    if len(data) > 16384:
+        raise ValueError('Host terminal unavailable')
+    payload = None
+    try:
+        payload = json.loads(data) if data else None
+    except (ValueError, RecursionError):
+        pass
+    if status != 200:
+        detail = payload.get('detail') if isinstance(payload, dict) else None
+        return status, detail if isinstance(detail, str) else '', None
+    ticket = payload.get('ticket') if isinstance(payload, dict) else None
+    return (200, '', ticket) if isinstance(ticket, str) else (200, '', None)
 
 
 def _same_endpoint(left, right):
@@ -657,12 +821,25 @@ def _same_endpoint(left, right):
                ('profile_id', 'instance_id', 'authority_epoch', 'runtime_protocol', 'api_origin'))
 
 
+def file_binding_key(binding):
+    endpoint = binding.get('endpoint')
+    return (tuple(binding.get(field) for field in ('device', 'owner', 'provider', 'profile', 'subject', 'principal', 'home', 'epoch', 'request_id')),
+            tuple(getattr(endpoint, field, None) for field in ('instance_id', 'authority_epoch', 'runtime_protocol', 'api_origin')))
+
+
 def verify_live_session(request, profile, stored, runtime, timeout=5):
+    deadline = time.monotonic() + timeout
     home = native_policy(profile)
     endpoint = discover(home)
     session = getattr(request.state,'session',None)
+    if session is not None:
+        from gateway.session_identity import authenticated_subject
+        principal = authenticated_subject({'user_id': session.user_id, 'provider': session.provider, 'issuer': session.issuer})
+        wait_for_link(session.user_id, session.provider, profile, home_digest(home), principal, stored, deadline=deadline)
+    remaining = deadline - time.monotonic()
+    if remaining <= 0: raise TimeoutError('Canonical runtime proof timed out')
     nonce = secrets.token_hex(32)
-    result = exchange(endpoint,profile,getattr(session,'access_token',None),nonce,stored,runtime,timeout=timeout)
+    result = exchange(endpoint,profile,getattr(session,'access_token',None),nonce,stored,runtime,timeout=remaining)
     epoch=result.get('epoch') if isinstance(result,dict) else None
     if type(epoch) is not int or epoch<=0: raise LookupError('Canonical runtime proof unavailable')
     expected = {'profile':profile,'home':home_digest(home),'instance':endpoint.instance_id,
@@ -748,6 +925,33 @@ def annotate(raw):
         return raw
 
 
+def card_prompt_id(frame):
+    """The prompt id a phone-side notice carries for [frame], or '' when it names none (272).
+
+    Hermes' card mark is stored under the id its pre_approval_request announced, and the three approval frames name that same id
+    differently: the canonical prompt route sets it as `prompt_id`, the transport route and a legacy server request as
+    `request_id` (and again as the frame's own `id`).
+    """
+    params = frame.get('params') if isinstance(frame, dict) else None
+    params = params if isinstance(params, dict) else {}
+    for value in (params.get('request_id'), params.get('prompt_id'), (frame or {}).get('id')):
+        if isinstance(value, str) and value:
+            return value
+    return ''
+
+
+def card_payment(prompt_id):
+    """True when Hermes announced this prompt id as its card consent (272).
+
+    The notification event carries it, so the shade offers no one-tap yes to a payment while the owner asked for their phone's own
+    unlock with each one. Nothing else counts: a prompt that merely reads like a card fill is an ordinary approval.
+    """
+    try:
+        return _card_markers().surface_for(prompt_id) is not None
+    except Exception:  # health: allow BLE001 -- no mark on the event only means the shade keeps the button it always offered
+        return False
+
+
 def no_redirect_connect(url, **kwargs):
     from websockets.asyncio.client import connect
     class RefuseRedirect(connect):
@@ -776,11 +980,10 @@ async def settle(awaitable):
 
 async def relay_sockets(client, upstream, profile, mobile=None, binding=None, run=asyncio.to_thread, confirm=None, budget=None, phone=None,
                         file_socket=False, ended=None):
-    # [confirm] runs the confirmations on the path that forwards Hermes' frames to the phone, before each frame: they must never wait for
-    # an admission (CHAT-121 P3-6) and never be skipped for want of a worker (REVIEW-121B FU-P2-1), so the socket route gives them their
-    # own workers, one per socket. [budget] and [phone]: the file frames every socket holds at once (AttachBudget) and this socket's phone.
+    # [confirm] uses separate workers, so proofs never wait for admissions. [budget] and [phone]: the file frames every socket holds
+    # at once (AttachBudget) and this socket's phone.
     # [file_socket]: a socket of one file (form 4, see PIECE_* above), the only one that takes pieces; [ended], an asyncio.Event, ends it from outside
-    # (the phone's newer file socket).
+    # (the phone's newer file socket, or its removal from the owner's device list).
     confirm = confirm or run
     budget = budget or AttachBudget(attach_budget_bytes())
     phone = phone if phone is not None else id(client)
@@ -789,6 +992,8 @@ async def relay_sockets(client, upstream, profile, mobile=None, binding=None, ru
     ack, ack_due = {}, asyncio.Event()
     native=sys.modules.get('beacon_native')
     pending={}
+    proofs, writer = deque(), None
+    described = False  # this chat connection's one relay runtime.describe has gone to Hermes
 
     async def submission(raw, frame):
         if mobile is None or binding is None or native is None: return raw
@@ -827,16 +1032,51 @@ async def relay_sockets(client, upstream, profile, mobile=None, binding=None, ru
         try:
             payload=native.remote_payload(params)
             value={name:binding[name] for name in ('owner','provider','principal','home')}
-            value.update(profile=profile,session=session,request=request,
+            value.update(profile=profile,session=session,request=request,device=binding.get('device'),
                          payload_digest=native._payload_fingerprint(payload),
                          wire_digest=hashlib.sha256(raw.encode('utf-8')).hexdigest())
-            pending[key]=(time.monotonic(),value)
+            pending[key]=(time.monotonic(),value,params.get('attachments',False))
         except Exception:
             pass  # Forward the original input; unsupported payloads acquire no authority.
         return raw
 
+    async def write_proofs():
+        while proofs:
+            fn, args, key, event = proofs.popleft()
+            try:
+                await confirm(fn, *args)
+            except Exception:
+                pass  # The worker logs its failure; Hermes' receipt is still authoritative.
+            finally:
+                if event is not None:
+                    with _proof_lock:
+                        events = _pending_links[key]
+                        events.remove(event)
+                        if not events: del _pending_links[key]
+                        event.set()
+                _proof_slots.release()
+
+    async def queue_proof(fn, args, link=None):
+        nonlocal writer
+        if len(proofs)>=128 or not _proof_slots.acquire(blocking=False):
+            log.warning('Beacon canonical step %s failed: proof queue full', fn.__name__)
+            return
+        key = event = None
+        if link is not None:
+            key = tuple(link[k] for k in ('owner','provider','profile','home','principal','session'))
+            event = threading.Event()
+            with _proof_lock:
+                _pending_links.setdefault(key, set()).add(event)
+        proofs.append((fn, args, key, event))
+        if writer is None or writer.done():
+            # Do not cancel a write when the phone gets its receipt or closes its socket.
+            writer = asyncio.create_task(write_proofs())
+            await asyncio.wait((writer,), timeout=RELAY_PROOF_SECONDS)
+
     async def confirmation(raw):
         if mobile is None or binding is None or native is None: return
+        # Only an answer someone waits for or a turn's start settles anything: a token is not parsed on the loop.
+        if not pending and '"type": "message.start"' not in raw and '"type":"message.start"' not in raw: return
         try:
             frame=json.loads(raw,object_pairs_hook=_pairs)
             if 'method' not in frame and type(frame.get('id')) in (str,int):
@@ -850,12 +1090,17 @@ async def relay_sockets(client, upstream, profile, mobile=None, binding=None, ru
                         for delay in (0,0.05,0.1,0.2,0.4):
                             if delay: await asyncio.sleep(delay)
                             if await confirm(native.confirm_created,mobile,saved[1],frame['result']): break
-                    else: await confirm(native.confirm_remote_receipt,mobile,saved[1],frame['result'])
+                    else:
+                        receipt = frame['result']
+                        proof = {k: receipt.get(k) for k in ('admission_id','authority_epoch','status')}
+                        ref = receipt.get('ref')
+                        if isinstance(ref, dict): proof['ref'] = {k: ref.get(k) for k in ('profile_id','session_id')}
+                        await queue_proof(native.confirm_remote_receipt,(mobile,saved[1],proof,saved[2]),saved[1])
             elif frame.get('method')=='event':
                 params=frame.get('params',{})
                 if params.get('type')=='message.start':
-                    await confirm(native.confirm_remote_start,mobile,params.get('admission_id'),profile,
-                              params.get('session_id'),params.get('authority_epoch'),params.get('execution_generation'))
+                    await queue_proof(native.confirm_remote_start,(mobile,params.get('admission_id'),profile,
+                                      params.get('session_id'),params.get('authority_epoch'),params.get('execution_generation')))
         except Exception:
             return  # Uncertain proof never settles work; the native wire remains authoritative.
 
@@ -863,10 +1108,19 @@ async def relay_sockets(client, upstream, profile, mobile=None, binding=None, ru
     # A file socket: the session its one session.resume named (its file must be for it), whether its file's header came, and the file frame's id once it
     # went to Hermes (Hermes' answer to it ends the socket).
     resumed, file_answer = [None, False], [None]
+    resume_key = (phone, file_binding_key(binding)) if file_socket and binding and binding.get('request_id') else None
+
+    async def file_error(ident, code, message, **data):
+        if type(ident) in (str, int):
+            async with to_phone:
+                await client.send_text(json.dumps({'jsonrpc': '2.0', 'id': ident, 'error': {
+                    'code': code, 'message': message, 'data': {'source': 'beacon', **data}}}, separators=(',', ':')))
 
     async def outgoing():
+        nonlocal described
         capabilities_seen = False
         held = None  # the file frame this file socket is receiving (HeldFile), or None
+        retain = False
         try:
             while True:
                 if isinstance(held, HeldFile):
@@ -874,15 +1128,18 @@ async def relay_sockets(client, upstream, profile, mobile=None, binding=None, ru
                     try:
                         message = await asyncio.wait_for(client.receive(), max(0.0, ATTACH_QUIET_SECONDS - held.quiet))
                     except asyncio.TimeoutError:
-                        # Its pieces stopped coming: its buffer and its share of the budget go back now, not when the socket ends. The phone is told, so it
-                        # stops, and a later try sends the file again from its header on a new socket; this one carries one file and ends with it.
-                        budget.give_back(phone, held.total)
-                        ident, held = held.ident, None
-                        if type(ident) in (str, int):
-                            async with to_phone:
-                                await client.send_text(json.dumps({'jsonrpc': '2.0', 'id': ident, 'error': {
-                                    'code': 408, 'message': ATTACH_STALLED, 'data': {'source': 'beacon'}}}, separators=(',', ':')))
+                        ident = held.ident
+                        status = {'held': held.filled} if held.resume_key is not None else {}
+                        if status.get('held'):
+                            budget.keep(held)
+                        else:
+                            budget.give_back(held.total)
+                        held = None
+                        await file_error(ident, 408, ATTACH_STALLED, **status)
                         return
+                    except (asyncio.CancelledError, ConnectionError):
+                        retain = True
+                        raise
                     held.quiet += time.monotonic() - waited
                 elif file_socket and file_answer[0] is None:
                     # Nothing on a file socket waits longer than a file's piece may: a phone that opened one and went quiet frees it.
@@ -892,7 +1149,9 @@ async def relay_sockets(client, upstream, profile, mobile=None, binding=None, ru
                         return
                 else:
                     message = await client.receive()
-                if message['type'] == 'websocket.disconnect':
+                # Python 3.11's wait_for drops a cancel that arrives together with a message: without this look the old relay waits its whole quiet time.
+                if message['type'] == 'websocket.disconnect' or asyncio.current_task().cancelling():
+                    retain = True
                     return
                 raw, data = message.get('text'), message.get('bytes')
                 if raw is None and isinstance(data, (bytes, bytearray)):
@@ -908,27 +1167,54 @@ async def relay_sockets(client, upstream, profile, mobile=None, binding=None, ru
                     if kind == PIECE_HEAD:
                         if held is not None or resumed[0] is None or resumed[1]:
                             raise ValueError('Invalid frame')
-                        ident, head, tail, size = file_header(data, profile, capabilities_seen, attach_limit)
+                        ident, head, tail, size, offset = file_header(data, profile, capabilities_seen, attach_limit)
                         # Its one file, for the session it resumed (file_header has checked the frame's text whole).
                         resumed[1] = True
                         if json.loads(head + tail)['params'].get('session_id') != resumed[0]:
                             raise ValueError('Invalid frame')
-                        if budget.take(phone, len(head) + size + len(tail)):
-                            try:
-                                held = await asyncio.to_thread(HeldFile, ident, head, tail, size)  # the buffer is made off the loop too
-                            except BaseException:
-                                budget.give_back(phone, len(head) + size + len(tail))
-                                raise
+                        if offset is not None and (resume_key is None or ident != binding['request_id']):
+                            await file_error(ident, 408, ATTACH_STALLED, held=0)
+                            return
+                        if offset:
+                            kept = budget.take_kept(resume_key)
+                            if kept is None or kept.head != head or kept.tail != tail or len(kept.body) != size or kept.filled < offset:
+                                if kept is not None:
+                                    budget.give_back(kept.total)
+                                    kept = None
+                                await file_error(ident, 408, ATTACH_STALLED, held=0)
+                                return
+                            held = kept
+                            held.filled, held.quiet = offset, 0.0
+                            ack['latest'] = (ident, offset)
+                            ack_due.set()
                             continue
-                        if type(ident) in (str, int):
-                            async with to_phone:
-                                await client.send_text(json.dumps({'jsonrpc': '2.0', 'id': ident, 'error': {
-                                    'code': 503, 'message': CANONICAL_BUSY, 'data': {'source': 'beacon'}}}, separators=(',', ':')))
+                        if resume_key is not None:
+                            budget.drop_kept(resume_key)
+                        if budget.take(len(head) + size + len(tail)):
+                            try:
+                                held = await settle(asyncio.to_thread(HeldFile, ident, head, tail, size))
+                            except BaseException:
+                                budget.give_back(len(head) + size + len(tail))
+                                raise
+                            held.resume_key = resume_key if offset is not None else None
+                            continue
+                        await file_error(ident, 503, CANONICAL_BUSY)
                         return  # a file the budget cannot take now: answered busy, and the socket ends (the phone's next try opens a new one)
                     if kind not in (PIECE_MORE, PIECE_LAST):
                         raise ValueError('Invalid frame')
                     # Checked and copied on a worker thread of its own, never on the admissions' or the confirmations' workers.
-                    await asyncio.to_thread(held.take, data)
+                    copy = asyncio.to_thread(held.take, data)
+                    if held.resume_key is None:
+                        await copy
+                    else:
+                        copying = asyncio.create_task(copy)
+                        try:
+                            await asyncio.shield(copying)
+                        except asyncio.CancelledError:
+                            # The replacement cannot take this buffer while the worker is writing into it.
+                            await settle(copying)
+                            retain = True
+                            raise
                     held.quiet = 0.0
                     if type(held.ident) in (str, int):
                         ack['latest'] = (held.ident, held.filled)
@@ -942,7 +1228,7 @@ async def relay_sockets(client, upstream, profile, mobile=None, binding=None, ru
                         file_answer[0] = done.ident  # set first: Hermes may answer before this send returns
                         await upstream.send(done.fragments(), text=True)
                     finally:
-                        budget.give_back(phone, done.total)
+                        budget.give_back(done.total)
                         done.body = None
                     continue
                 # A text frame: at most MAX_FRAME, checked before it is parsed (only a file frame in pieces may be larger).
@@ -958,13 +1244,23 @@ async def relay_sockets(client, upstream, profile, mobile=None, binding=None, ru
                         resumed[0] = session
                     await upstream.send(raw)
                     continue
+                if not described and frame.get('method') == 'image.attach_bytes':
+                    described = True
+                    await upstream.send(RELAY_DESCRIBE)
                 raw=await submission(raw, frame)
                 del frame  # The next receive can wait indefinitely; keep only the text being forwarded.
                 if raw is not None:
                     await upstream.send(raw)
+        except ValueError:
+            if resume_key is not None:
+                budget.drop_kept(resume_key)
+            raise
         finally:
             if isinstance(held, HeldFile):
-                budget.give_back(phone, held.total)
+                if retain and held.resume_key is not None and held.filled:
+                    budget.keep(held)
+                else:
+                    budget.give_back(held.total)
 
     async def incoming():
         while True:
@@ -984,6 +1280,13 @@ async def relay_sockets(client, upstream, profile, mobile=None, binding=None, ru
                 if file_answer[0] is not None and frame.get('id') == file_answer[0]:
                     return  # the file's answer: the socket's work is done
                 continue
+            if described and RELAY_DESCRIBE_ID in raw:
+                try:
+                    frame = json.loads(raw, object_pairs_hook=_pairs)
+                except (ValueError, RecursionError):
+                    frame = None
+                if isinstance(frame, dict) and 'method' not in frame and frame.get('id') == RELAY_DESCRIBE_ID:
+                    continue  # the relay's own describe answer (result or error) is not the phone's frame
             raw = annotate(raw)
             await confirmation(raw)
             async with to_phone:
@@ -1156,7 +1459,7 @@ def revalidate_binding(socket, binding, mobile, profile_names, check_device):
             socket.headers.get('x-beacon-device-id') != binding['device'] or
             binding['expires'] <= time.time()):
         raise HTTPException(403, 'Admission expired')
-    if set(socket.query_params) - {'profile', 'beacon_profile'}:
+    if set(socket.query_params) - {'profile', 'beacon_profile', 'ticket'}:  # 'ticket' is Hermes' own (hermes_ticket)
         raise HTTPException(403, 'Profile not authorized')
     for key in ('profile', 'beacon_profile'):
         values = socket.query_params.getlist(key)
@@ -1167,6 +1470,259 @@ def revalidate_binding(socket, binding, mobile, profile_names, check_device):
             not 1 <= len(profiles) <= 64 or len(set(profiles)) != len(profiles)):
         raise HTTPException(403, 'Profile not authorized')
     check_device(socket, owner, provider, profile)
+
+
+# Plugin approval transports present one host-owned, already-redacted request through the phone's ordinary approval notice.
+# The notice is only transport; the decision returned to Hermes is still built by request.respond and checked by Hermes again.
+APPROVAL_TRANSPORT_NAME = "beacon"
+APPROVAL_TRANSPORT_NOTICE_PREFIX = "transport-"
+APPROVAL_TRANSPORT_META_PREFIX = "approval-transport:"
+_APPROVAL_TRANSPORT_CHOICES = frozenset({"once", "session", "always", "deny"})
+_APPROVAL_TRANSPORT_ID = re.compile(r"[0-9a-f]{32}\Z")
+_APPROVAL_TRANSPORT_DIGEST = re.compile(r"[0-9a-f]{64}\Z")
+
+
+def _approval_transport_valid_request(request):
+    request_id = getattr(request, "request_id", None)
+    digest = getattr(request, "digest", None)
+    command = getattr(request, "command", None)
+    description = getattr(request, "description", None)
+    choices = getattr(request, "allowed_choices", None)
+    timeout = getattr(request, "timeout_seconds", None)
+    if not isinstance(request_id, str) or not _APPROVAL_TRANSPORT_ID.fullmatch(request_id):
+        raise ValueError("Invalid approval request id")
+    if not isinstance(digest, str) or not _APPROVAL_TRANSPORT_DIGEST.fullmatch(digest):
+        raise ValueError("Invalid approval request digest")
+    if not isinstance(command, str) or not command.strip() or len(command) > 16000:
+        raise ValueError("Invalid approval command")
+    if not isinstance(description, str) or len(description) > 4000:
+        raise ValueError("Invalid approval description")
+    if (not isinstance(choices, (tuple, list)) or not choices or len(set(choices)) != len(choices)
+            or any(choice not in _APPROVAL_TRANSPORT_CHOICES for choice in choices) or "deny" not in choices):
+        raise ValueError("Invalid approval choices")
+    if isinstance(timeout, bool) or not isinstance(timeout, (int, float)) or not math.isfinite(timeout) or timeout <= 0:
+        raise ValueError("Invalid approval timeout")
+    if not callable(getattr(request, "respond", None)):
+        raise ValueError("Invalid approval response")
+    return request_id, digest, tuple(choices), min(float(timeout), 14400.0)
+
+
+def _approval_transport_record(conn, request_id):
+    row = conn.execute("SELECT value FROM meta WHERE key=?", (APPROVAL_TRANSPORT_META_PREFIX + request_id,)).fetchone()
+    if not row:
+        return None
+    try:
+        record = json.loads(row[0])
+    except (TypeError, ValueError):
+        return None
+    return record if isinstance(record, dict) else None
+
+
+def _approval_transport_load(mobile, request_id):
+    with mobile.LOCK, mobile.connect() as conn:
+        return _approval_transport_record(conn, request_id)
+
+
+def _approval_transport_matches(row, record, request_id, owner=None, profile=None):
+    if not isinstance(record, dict):
+        return False
+    if (record.get("request_id") != request_id or record.get("notice_id") != row.get("id")
+            or row.get("request_id") != request_id or row.get("kind") != "approval"):
+        return False
+    if owner is not None and (row.get("owner") != owner or record.get("owner") != owner):
+        return False
+    if profile is not None and (row.get("profile") != profile or record.get("profile") != profile):
+        return False
+    return True
+
+
+def _expire_approval_transport(mobile, request_id, now):
+    """Mark a still-pending transport request expired and end its notice after Hermes stopped waiting or the phone timed out."""
+    if not isinstance(request_id, str) or not _APPROVAL_TRANSPORT_ID.fullmatch(request_id):
+        return
+    notice_id = APPROVAL_TRANSPORT_NOTICE_PREFIX + request_id
+    with mobile.LOCK, mobile.connect() as conn:
+        conn.execute("BEGIN IMMEDIATE")
+        latest = _approval_transport_record(conn, request_id)
+        if not latest or latest.get("state") != "pending":
+            return
+        latest["state"] = "expired"
+        # As once it is answered: the command and description are needed only while the card can still be answered.
+        latest.pop("command", None)
+        latest.pop("description", None)
+        conn.execute("UPDATE meta SET value=? WHERE key=?",
+                     (json.dumps(latest, separators=(",", ":")).encode(),
+                      APPROVAL_TRANSPORT_META_PREFIX + request_id))
+        changed = conn.execute("UPDATE notices SET state='expired' WHERE id=? AND state='pending'", (notice_id,))
+        if changed.rowcount:
+            live = conn.execute("SELECT * FROM notices WHERE id=?", (notice_id,)).fetchone()
+            if live:
+                sys.modules["beacon_observers"].ended(mobile, conn, dict(live), now)
+                conn.execute("UPDATE notices SET state='expired' WHERE id=?", (notice_id,))
+
+
+def present_approval_transport(request, profile_name=""):
+    """Present one Hermes approval request on the phone and return the exact correlated decision."""
+    request_id, digest, choices, timeout = _approval_transport_valid_request(request)
+    try:
+        mobile = sys.modules["beacon_mobile"]
+        native = sys.modules["beacon_native"]
+        cfg = mobile.settings()
+        owner, provider = cfg.get("owner_id"), cfg.get("owner_provider")
+        if not isinstance(owner, str) or not owner or not isinstance(provider, str) or not provider:
+            raise RuntimeError("Phone owner is not configured")
+        profile = profile_name.strip() if isinstance(profile_name, str) else ""
+        if not profile:
+            raise RuntimeError("Hermes profile is unavailable")
+        conversation = mobile.settings(profile).get("scheduled_callback_conversation_id")
+        if not isinstance(conversation, str) or not conversation:
+            raise RuntimeError("Phone conversation is not configured")
+        conversation, principal = native.saved_destination(owner, provider, profile, conversation)
+        principal = principal or ""
+        now = time.time()
+        expires = now + timeout
+        notice_id = APPROVAL_TRANSPORT_NOTICE_PREFIX + request_id
+        record = {"request_id": request_id, "digest": digest, "command": request.command,
+                  "description": request.description, "choices": list(choices), "owner": owner,
+                  "profile": profile, "notice_id": notice_id, "created": now, "expires": expires,
+                  "state": "pending", "choice": "", "answered_at": 0}
+        with mobile.LOCK, mobile.connect() as conn:
+            mobile.prune_notices(conn)
+            stale = conn.execute("SELECT key,value FROM meta WHERE key LIKE ?", (APPROVAL_TRANSPORT_META_PREFIX + "%",)).fetchall()
+            for key, value in stale:
+                try:
+                    old = json.loads(value)
+                    if isinstance(old, dict) and float(old.get("expires", 0)) < now - 3600:
+                        conn.execute("DELETE FROM meta WHERE key=?", (key,))
+                except (TypeError, ValueError):
+                    conn.execute("DELETE FROM meta WHERE key=?", (key,))
+            if conn.execute("SELECT COUNT(*) FROM notices").fetchone()[0] >= 10000:
+                raise RuntimeError("Notification capacity reached")
+            conn.execute("INSERT INTO notices(id,owner,profile,kind,conversation,created,expires,activity_key,request_id,principal,push) VALUES(?,?,?,?,?,?,?,?,?,?,?)",
+                         (notice_id, owner, profile, "approval", conversation, now, expires, notice_id, request_id, principal, "pending"))
+            conn.execute("INSERT INTO meta(key,value) VALUES(?,?)",
+                         (APPROVAL_TRANSPORT_META_PREFIX + request_id,
+                          json.dumps(record, separators=(",", ":")).encode()))
+    except Exception as error:
+        logging.getLogger(__name__).info("Beacon approval transport unavailable: %s", type(error).__name__)
+        raise
+
+    poll = min(1.0, max(0.01, timeout / 4))
+    while True:
+        current = time.time()
+        record = _approval_transport_load(mobile, request_id)
+        if isinstance(record, dict) and record.get("state") == "expired":
+            raise TimeoutError("Beacon approval transport ended")
+        if (isinstance(record, dict) and record.get("state") == "answered" and current <= expires
+                and record.get("choice") in choices):
+            return request.respond(record["choice"])
+        if current >= expires:
+            try:
+                _expire_approval_transport(mobile, request_id, current)
+            except Exception as error:
+                logging.getLogger(__name__).info("Beacon approval transport expiry cleanup failed: %s", type(error).__name__)
+            raise TimeoutError("Beacon approval transport expired")
+        time.sleep(min(poll if expires - current > 2 else 0.05, max(0.0, expires - current)))
+
+
+def approval_transport_pending(row):
+    """The ordinary approval frame for a transport notice, or None once it is no longer pending."""
+    request_id = row.get("request_id") if isinstance(row, dict) else None
+    if not isinstance(request_id, str) or not _APPROVAL_TRANSPORT_ID.fullmatch(request_id):
+        return None
+    if not isinstance(row.get("id"), str) or not row["id"].startswith(APPROVAL_TRANSPORT_NOTICE_PREFIX):
+        return None
+    mobile = sys.modules["beacon_mobile"]
+    record = _approval_transport_load(mobile, request_id)
+    if not _approval_transport_matches(row, record, request_id, row.get("owner"), row.get("profile")):
+        return None
+    if record.get("state") != "pending" or row.get("state") != "pending" or float(record.get("expires", 0)) <= time.time():
+        return None
+    if not isinstance(record.get("command"), str) or not isinstance(record.get("description"), str):
+        return None
+    choices = record.get("choices")
+    if not isinstance(choices, list) or any(choice not in _APPROVAL_TRANSPORT_CHOICES for choice in choices):
+        return None
+    return {"id": request_id, "method": "approval",
+            "params": {"request_id": request_id, "command": record["command"],
+                       "description": record["description"], "choices": choices}}
+
+
+def approval_transport_answer(mobile, row, value):
+    """Record the phone's choice against the exact request and digest; stale, disallowed or mismatched answers never land."""
+    if not isinstance(row, dict) or not isinstance(value, str) or not 0 < len(value) <= 32:
+        raise ValueError("Answer was not offered")
+    request_id = row.get("request_id")
+    if (not isinstance(request_id, str) or not _APPROVAL_TRANSPORT_ID.fullmatch(request_id)
+            or not isinstance(row.get("id"), str) or row["id"] != APPROVAL_TRANSPORT_NOTICE_PREFIX + request_id):
+        raise ValueError("Native request expired or settled")
+    with mobile.LOCK, mobile.connect() as conn:
+        conn.execute("BEGIN IMMEDIATE")
+        found = conn.execute("SELECT * FROM notices WHERE id=? AND owner=? AND profile=?",
+                             (row["id"], row.get("owner"), row.get("profile"))).fetchone()
+        current = dict(found) if found else None
+        record = _approval_transport_record(conn, request_id)
+        if current is None or not _approval_transport_matches(current, record, request_id, row.get("owner"), row.get("profile")):
+            raise ValueError("Native request expired or settled")
+        if value not in record.get("choices", []):
+            raise ValueError("Answer was not offered")
+        if record.get("state") == "answered":
+            if record.get("choice") != value:
+                raise ValueError("Native request expired or settled")
+            sys.modules["beacon_observers"].ended(mobile, conn, current, time.time())
+            conn.execute("UPDATE notices SET state='answered' WHERE id=? AND owner=? AND profile=?",
+                         (row["id"], row.get("owner"), row.get("profile")))
+            return True
+        if record.get("state") != "pending" or float(record.get("expires", 0)) <= time.time():
+            raise ValueError("Native request expired or settled")
+        record["state"], record["choice"], record["answered_at"] = "answered", value, time.time()
+        # The command and description are needed only while the owner can still review and answer the card.
+        record.pop("command", None)
+        record.pop("description", None)
+        conn.execute("UPDATE meta SET value=? WHERE key=?",
+                     (json.dumps(record, separators=(",", ":")).encode(), APPROVAL_TRANSPORT_META_PREFIX + request_id))
+        changed = conn.execute("UPDATE notices SET state='answered' WHERE id=? AND owner=? AND profile=? AND state='pending'",
+                               (row["id"], row.get("owner"), row.get("profile")))
+        if changed.rowcount != 1:
+            raise ValueError("Native request expired or settled")
+        sys.modules["beacon_observers"].ended(mobile, conn, current, record["answered_at"])
+        conn.execute("UPDATE notices SET state='answered' WHERE id=? AND owner=? AND profile=?",
+                     (row["id"], row.get("owner"), row.get("profile")))
+    return True
+
+
+def approval_transport_host_ended(surface="", choice="", request_id="", **_):
+    """post_approval_response: when Hermes ends a Beacon transport wait (Stop, a new message or its own timeout), end ours too."""
+    if surface != "transport:" + APPROVAL_TRANSPORT_NAME or not isinstance(choice, str) or not choice.startswith("transport_"):
+        return
+    mobile = sys.modules.get("beacon_mobile")
+    if mobile is None:
+        return
+    try:
+        _expire_approval_transport(mobile, request_id, time.time())
+    except Exception as error:
+        logging.getLogger(__name__).info("Beacon approval transport host-end cleanup failed: %s", type(error).__name__)
+
+
+def register_approval_transport(ctx):
+    """Register the phone transport when this Hermes exposes the plugin contract; older Hermes stays unchanged."""
+    register = getattr(ctx, "register_approval_transport", None)
+    if not callable(register):
+        return False
+
+    profile = getattr(ctx, "profile_name", "")
+    try:
+        register(APPROVAL_TRANSPORT_NAME, lambda request: present_approval_transport(request, profile))
+    except Exception as error:
+        logging.getLogger(__name__).warning("Could not register the Beacon approval transport: %s", type(error).__name__)
+        return False
+    register_hook = getattr(ctx, "register_hook", None)
+    if callable(register_hook):
+        try:
+            register_hook("post_approval_response", approval_transport_host_ended)
+        except Exception as error:
+            logging.getLogger(__name__).warning("Could not register the Beacon approval transport end hook: %s", type(error).__name__)
+    return True
 
 
 def build_router(mobile, dashboard_identity, enforce, profile_names, check_device, body, update_in_progress):
@@ -1184,6 +1740,8 @@ def build_router(mobile, dashboard_identity, enforce, profile_names, check_devic
             yield
         finally:
             cache.clear()
+            for key in list(files.kept):
+                files.drop_kept(key)
             workers.close()
             confirmations.close()
     router = APIRouter(lifespan=lifespan)
@@ -1194,8 +1752,9 @@ def build_router(mobile, dashboard_identity, enforce, profile_names, check_devic
         return await bounded_call(workers, fn, *args)
 
     async def confirmed(fn, *args):
-        # The relay's confirmations, which run before Hermes' frames reach the phone: on their own workers, one per socket (MAX_SOCKETS).
-        return await bounded_call(confirmations, fn, *args)
+        # The send proof has a separate wire deadline; do not time out the worker and let a start proof overtake its write.
+        timeout = float('inf') if fn.__name__ in ('confirm_remote_receipt','confirm_remote_start') else None
+        return await bounded_call(confirmations, fn, *args, timeout=timeout, wait=timeout)
 
     async def check_update(step=bounded):
         if await step(update_in_progress):
@@ -1301,16 +1860,24 @@ def build_router(mobile, dashboard_identity, enforce, profile_names, check_devic
             # The exchange that found no worker in time stays busy (bounded_call), so the phone does not ask again on top of the wait.
             if isinstance(error, HTTPException) and error.status_code == 503 and error.detail == CANONICAL_BUSY: raise
             log.warning('Beacon canonical gateway-ticket failed at %s: %s', stage, type(error).__name__)
+            if stage == 'exchange' and getattr(error, 'upstream_status', None) == 401:
+                enabled = False
+                try:
+                    enabled = await step(web_access_on, home)
+                except Exception:
+                    pass
+                if enabled:
+                    raise HTTPException(503, WEB_ACCESS_ON) from None
             raise HTTPException(503, 'Canonical gateway unavailable') from None
         # attach_frame_limit: the largest file frame a file socket takes, in pieces (PIECE_*), in the form attach_pieces names (4: a header
         # first, each piece acknowledged, on a socket of the file's own); attach_file_limit and attach_image_limit: Hermes' own caps on one file
         # (CHAT-121 follow-ups 4, 6, 8 and 9). A phone that sees none of them (a 1.2.0 plugin), or another form, keeps MAX_FRAME and text frames;
         # the phone checks only the keys it knows. A file socket's ticket also says so ("purpose").
         file_cap, image_cap = attach_file_limits()
-        return JSONResponse({'ticket': ticket, 'path': '/api/plugins/beacon/gateway/ws',
+        return JSONResponse({'ticket': ticket, 'hermes_ticket': hermes_ticket(request), 'path': '/api/plugins/beacon/gateway/ws',
                              'profile': profile, 'canonical': True, 'expires_in': expires_in,
                              'attach_frame_limit': attach_frame_limit(), 'attach_pieces': ATTACH_PIECES,
-                             'attach_parallel': ATTACH_PARALLEL,
+                             'attach_parallel': ATTACH_PARALLEL, 'attach_resume': purpose != 'file' or bool(request_id),
                              'attach_file_limit': file_cap, 'attach_image_limit': image_cap,
                              **({'purpose': 'file'} if purpose == 'file' else {})},
                             headers={'Cache-Control': 'no-store'})
@@ -1332,12 +1899,14 @@ def build_router(mobile, dashboard_identity, enforce, profile_names, check_devic
         if binding is None or not slots.acquire(blocking=False):
             await socket.close(code=1008)
             return
+        lease = None
         # The steps before accept share one wait for workers, SOCKET_WAIT_SECONDS in all, so a full pool cannot hold the upgrade near the
         # phone's 15 s ready limit. A socket that found no worker in that time is refused with 429, which the phone does not ask again (it
         # already waited); the at-once refusals above stay 403, which it does.
         step = admission_steps(workers)
         accepted = False
         try:
+            lease = track_device_socket(binding['owner'], binding.get('device'))
             # The socket's own three proofs share one worker step, as the ticket's do (CHAT-121 P4).
             def admit():
                 if update_in_progress():
@@ -1357,6 +1926,8 @@ def build_router(mobile, dashboard_identity, enforce, profile_names, check_devic
             if not isinstance(proof,dict) or set(proof)!=set(expected) or any(
                     proof.get(key)!=value or type(proof.get(key)) is not type(value) for key,value in expected.items()):
                 raise ValueError('Gateway authority changed')
+            if lease.ended.is_set():
+                raise ValueError('Device removed')
             from hermes_cli.gateway_client import gateway_ws_target
             url, upstream_protocols = gateway_ws_target(endpoint, binding['upstream'])
             connection = no_redirect_connect(url, subprotocols=upstream_protocols, proxy=None, compression=None,
@@ -1375,22 +1946,28 @@ def build_router(mobile, dashboard_identity, enforce, profile_names, check_devic
                 # A phone is its device id; a phone that sent none counts as one with every other such socket of the same account.
                 phone = binding.get('device') or ('account', binding['owner'], binding['subject'])
                 if not file_socket:
-                    await relay_sockets(socket, upstream, binding['profile'],mobile,binding,bounded,confirm=confirmed,budget=files,phone=phone)
+                    await relay_sockets(socket, upstream, binding['profile'],mobile,binding,bounded,confirm=confirmed,budget=files,phone=phone,ended=lease.ended)
+                    if lease.removed.is_set():
+                        await socket.close(code=1008, reason='removed')
                 else:
                     # One file socket per file: a newer socket for the same request id (the phone's next try after this one failed on its side)
                     # ends this one, so a socket the phone has given up on never holds its file's budget until its quiet time. Different
                     # files of one message carry different ids and open together.
-                    ended = asyncio.Event()
-                    file_key = (phone, binding.get('request_id') or '')
-                    earlier, file_phones[file_key] = file_phones.get(file_key), ended
-                    if earlier is not None:
-                        earlier.set()
+                    ended, finished = lease.ended, asyncio.Event()
+                    file_key = phone, file_binding_key(binding)
+                    earlier, file_phones[file_key] = file_phones.get(file_key), (ended, finished)
                     try:
-                        await relay_sockets(socket, upstream, binding['profile'], budget=files, phone=phone, file_socket=True, ended=ended)
+                        if earlier is not None:
+                            earlier[0].set()
+                            await settle(earlier[1].wait())
+                        if not ended.is_set():
+                            await relay_sockets(socket, upstream, binding['profile'], binding=binding, budget=files, phone=phone,
+                                                file_socket=True, ended=ended)
                     finally:
-                        if file_phones.get(file_key) is ended:
+                        finished.set()
+                        if file_phones.get(file_key) == (ended, finished):
                             del file_phones[file_key]
-                    await socket.close(code=1000)
+                    await socket.close(code=1008 if lease.removed.is_set() else 1000, reason='removed' if lease.removed.is_set() else '')
             finally:
                 await settle(upstream.close())
         except Exception as error:
@@ -1404,6 +1981,8 @@ def build_router(mobile, dashboard_identity, enforce, profile_names, check_devic
             except Exception:
                 pass
         finally:
+            if lease is not None:
+                untrack_device_socket(lease)
             slots.release()
 
     return router

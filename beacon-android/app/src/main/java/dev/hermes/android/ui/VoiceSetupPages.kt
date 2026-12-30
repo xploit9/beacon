@@ -1,5 +1,7 @@
 package dev.hermes.android.ui
 
+import dev.hermes.android.phone.joinDots
+
 import android.content.ClipboardManager
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -8,14 +10,18 @@ import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.relocation.BringIntoViewRequester
+import androidx.compose.foundation.relocation.bringIntoViewRequester
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.ShortText
 import androidx.compose.material.icons.rounded.Badge
 import androidx.compose.material.icons.rounded.Balance
+import androidx.compose.material.icons.rounded.DirectionsCar
 import androidx.compose.material.icons.rounded.Favorite
 import androidx.compose.material.icons.rounded.GraphicEq
 import androidx.compose.material.icons.rounded.Info
 import androidx.compose.material.icons.rounded.Key
+import androidx.compose.material.icons.rounded.VerifiedUser
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
@@ -24,8 +30,11 @@ import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -36,33 +45,41 @@ import androidx.compose.ui.semantics.LiveRegionMode
 import androidx.compose.ui.semantics.liveRegion
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.unit.dp
+import androidx.lifecycle.compose.LifecycleResumeEffect
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import dev.hermes.android.data.AUTOMATIC_VOICE_MODEL
+import dev.hermes.android.data.MISSING_VOICE_KEY_MESSAGE
 import dev.hermes.android.data.VoiceKeyStore
+import dev.hermes.android.data.voiceModelId
 import dev.hermes.android.data.VoicePreferences
-import dev.hermes.android.data.defaultVoiceModel
 import dev.hermes.android.data.ownerNameOf
-import dev.hermes.android.voice.GeminiWire
-import dev.hermes.android.voice.GrokWire
-import dev.hermes.android.voice.OpenAiWire
-import dev.hermes.android.voice.VoiceProviderRequest
+import dev.hermes.android.phone.PhoneAccess
 import dev.hermes.android.voice.VoiceProviderTestResult
+import dev.hermes.android.voice.carReplyReadAloudEnabled
+import dev.hermes.android.voice.setCarReplyReadAloudEnabled
 import dev.hermes.android.voice.testVoiceProvider
 import kotlinx.coroutines.CancellationException
-import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
-import okhttp3.CookieJar
-import okhttp3.OkHttpClient
-import org.json.JSONObject
-import java.util.concurrent.ConcurrentHashMap
-import java.util.concurrent.TimeUnit
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 
 // The three Voice & calls pages (Provider, Key, Make it yours). The wizard shows them in the shared shell and
 // Settings > Voice & calls shows the very same pages, built from the Settings kit: option cards for every choice,
 // a status hero for the provider and its key, and one Glass pane per section.
 
-internal data class VoiceCatalog(val models: List<String> = emptyList(), val voices: List<String> = emptyList())
+internal enum class VoiceKeySource { Phone, Hermes, Missing }
+
+internal fun voiceKeySource(phone: Boolean, hermes: Boolean) = when {
+    phone -> VoiceKeySource.Phone
+    hermes -> VoiceKeySource.Hermes
+    else -> VoiceKeySource.Missing
+}
+
+internal fun voiceModelChoiceStillShown(picked: VoicePreferences, shown: VoicePreferences,
+    pickedSource: Pair<String, String?>, shownSource: Pair<String, String?>): Boolean =
+    pickedSource == shownSource && picked.provider == shown.provider && picked.model == shown.model
 
 internal class VoiceProviderInfo(val id: String, val name: String, val short: String, val keyUrl: String)
 
@@ -77,101 +94,12 @@ internal fun voiceProviderInfo(provider: String): VoiceProviderInfo = voiceProvi
 /** Owner, 3 Nov: shown as "Coming soon" and not selectable on the provider page. */
 internal val voiceProvidersComingSoon = setOf("openai")
 
-/** The catalog read for each provider, kept in memory so the choices open already filled and refresh behind it. */
-internal object VoiceCatalogCache {
-    private val catalogs = ConcurrentHashMap<String, VoiceCatalog>()
-    private val inFlight = ConcurrentHashMap.newKeySet<String>()
-    private val background = CoroutineScope(SupervisorJob() + Dispatchers.IO)
-
-    /** The provider read; tests replace it to stay offline. */
-    @Volatile var loader: suspend (String, String) -> VoiceCatalog = ::loadVoiceCatalog
-
-    fun get(provider: String): VoiceCatalog? = catalogs[provider]
-    fun clear(provider: String) { catalogs.remove(provider) }
-
-    /** Null when the read failed; the cached answer, if any, stays. */
-    suspend fun refresh(provider: String, apiKey: String): VoiceCatalog? {
-        val catalog = try { loader(provider, apiKey) } catch (cancelled: CancellationException) { throw cancelled } catch (_: Exception) { return null }
-        if (catalog.models.isEmpty() && catalog.voices.isEmpty()) return null
-        catalogs[provider] = catalog
-        return catalog
-    }
-
-    fun prefetch(provider: String, apiKey: String) {
-        if (inFlight.add(provider)) background.launch { try { refresh(provider, apiKey) } finally { inFlight.remove(provider) } }
-    }
-}
-
-internal fun defaultVoiceChoices(provider: String): List<String> = when (provider) {
-    "grok" -> listOf("eve", "ara", "rex", "sal", "leo")
-    "openai" -> OpenAiWire.VOICES
-    else -> listOf("Puck", "Charon", "Kore", "Fenrir", "Aoede", "Leda", "Orus", "Zephyr")
-}
-
-internal suspend fun loadVoiceCatalog(provider: String, apiKey: String): VoiceCatalog = withContext(Dispatchers.IO) {
-    val client = OkHttpClient.Builder().cookieJar(CookieJar.NO_COOKIES).followRedirects(false).followSslRedirects(false)
-        .callTimeout(15, TimeUnit.SECONDS).build()
-    fun get(request: VoiceProviderRequest): JSONObject? = try {
-        client.newCall(request.rawRequest()).execute().use { response ->
-            if (!response.isSuccessful) return@use null
-            val body = response.body ?: return@use null
-            if (body.contentLength() > 1_000_000) return@use null
-            JSONObject(body.string())
-        }
-    } catch (cancelled: CancellationException) {
-        throw cancelled
-    } catch (_: Exception) {
-        null
-    }
-    try {
-        when (provider) {
-            "gemini" -> VoiceCatalog(
-                GeminiWire.models(get(GeminiWire.modelRequest(apiKey)) ?: JSONObject()),
-                GeminiWire.voices(get(GeminiWire.voiceRequest(apiKey)) ?: JSONObject()),
-            )
-            "grok" -> VoiceCatalog(
-                GrokWire.models(get(GrokWire.modelRequest(apiKey)) ?: JSONObject()),
-                GrokWire.voices(get(GrokWire.voiceRequest(apiKey)) ?: JSONObject()),
-            )
-            "openai" -> VoiceCatalog(
-                OpenAiWire.models(get(OpenAiWire.modelRequest(apiKey)) ?: JSONObject()),
-                OpenAiWire.VOICES,
-            )
-            else -> VoiceCatalog()
-        }
-    } finally {
-        client.dispatcher.cancelAll()
-        client.connectionPool.evictAll()
-        client.dispatcher.executorService.shutdown()
-    }
-}
-
-// One word per voice from the providers' own documentation; a voice outside these lists shows its name alone.
-private val voiceStyles: Map<String, Map<String, String>> = mapOf(
-    "gemini" to mapOf(
-        "Zephyr" to "Bright", "Puck" to "Upbeat", "Charon" to "Informative", "Kore" to "Firm", "Fenrir" to "Excitable",
-        "Leda" to "Youthful", "Orus" to "Firm", "Aoede" to "Breezy", "Callirrhoe" to "Easy-going", "Autonoe" to "Bright",
-        "Enceladus" to "Breathy", "Iapetus" to "Clear voice", "Umbriel" to "Easy-going", "Algieba" to "Smooth", "Despina" to "Smooth",
-        "Erinome" to "Clear voice", "Algenib" to "Gravelly", "Rasalgethi" to "Informative", "Laomedeia" to "Upbeat", "Achernar" to "Soft",
-        "Alnilam" to "Firm", "Schedar" to "Even", "Gacrux" to "Mature", "Pulcherrima" to "Forward", "Achird" to "Friendly",
-        "Zubenelgenubi" to "Casual", "Vindemiatrix" to "Gentle", "Sadachbia" to "Lively", "Sadaltager" to "Knowledgeable", "Sulafat" to "Warm",
-    ),
-    "grok" to mapOf("eve" to "Energetic", "ara" to "Warm and friendly", "rex" to "Confident and clear", "sal" to "Smooth", "leo" to "Authoritative"),
-    "openai" to mapOf("marin" to "Best quality", "cedar" to "Best quality"),
-).mapValues { (_, styles) -> styles.mapKeys { it.key.lowercase() } }
-
-/** The style words under the voices; the picker shows each through uiText. */
-internal val VoiceStyleStrings = voiceStyles.values.flatMap { it.values }.distinct()
-
-internal fun voiceStyle(provider: String, voice: String): String = voiceStyles[provider]?.get(voice.lowercase()).orEmpty()
-
-internal fun voiceModelNote(provider: String, model: String): String = when {
-    model == defaultVoiceModel(provider) -> "Default"
-    model.endsWith("extended-thinking") -> "Thinks longer before answering"
-    model.endsWith("gemini-3.1-flash-live-preview") || model.endsWith("grok-voice-2.0") -> "Older"
-    model.endsWith("grok-voice-latest") -> "Newest, moves with updates"
-    else -> ""
-}
+internal val VoiceStyleStrings = listOf(
+    "Bright", "Upbeat", "Informative", "Firm", "Excitable", "Youthful", "Breezy", "Easy-going", "Breathy",
+    "Clear voice", "Smooth", "Gravelly", "Soft", "Even", "Mature", "Forward", "Friendly", "Casual",
+    "Gentle", "Lively", "Knowledgeable", "Warm", "Energetic", "Warm and friendly", "Confident and clear",
+    "Authoritative", "Best quality",
+)
 
 /** A model as a card: its name, with a trailing "Preview 09 2025" moved to the detail, so a long name never hides what tells it apart. */
 internal fun voiceModelCardText(model: String): Pair<String, String> {
@@ -193,16 +121,18 @@ internal fun <T> visibleOptions(all: List<T>, selected: T, expanded: Boolean, li
 /** Page 1: pick the provider. Nothing is written until Continue, so backing out never leaves a provider without a key. */
 @Composable
 internal fun voiceProviderPage(
+    profile: String,
     onContinue: (provider: String, hasKey: Boolean) -> Unit,
     onSkip: (() -> Unit)? = null,
     onBack: (() -> Unit)? = null,
     onClose: (() -> Unit)? = null,
+    keyFromHermes: (String) -> Boolean = { false },
 ): SetupPage {
     val context = LocalContext.current.applicationContext
     val store = remember(context) { VoiceKeyStore(context) }
     // A provider that is coming soon is never what Continue goes on with.
-    var selected by remember { mutableStateOf(store.settings().provider.takeIf { it !in voiceProvidersComingSoon } ?: voiceProviders.first().id) }
-    var saved by remember { mutableStateOf<Set<String>>(emptySet()) }
+    var selected by rememberSaveable(profile) { mutableStateOf(store.settings(profile).provider.takeIf { it !in voiceProvidersComingSoon } ?: voiceProviders.first().id) }
+    var saved by remember { mutableStateOf<Set<String>?>(null) }
     var busy by remember { mutableStateOf(false) }
     var status by remember { mutableStateOf("") }
     val scope = rememberCoroutineScope()
@@ -214,8 +144,8 @@ internal fun voiceProviderPage(
         status = ""
         scope.launch {
             val provider = selected
-            val hasKey = withContext(Dispatchers.IO) { store.hasKey(provider) }
-            if (hasKey && runCatchingCancellable { withContext(Dispatchers.IO) { store.setSelection(store.settings(provider)) } }.isFailure) {
+            val hasKey = withContext(Dispatchers.IO) { store.hasKey(provider) } || keyFromHermes(provider)
+            if (hasKey && runCatchingCancellable { withContext(Dispatchers.IO) { store.setSelection(profile, store.settings(profile, provider)) } }.isFailure) {
                 status = choiceNotSaved
                 busy = false
                 return@launch
@@ -225,10 +155,18 @@ internal fun voiceProviderPage(
         }
     }
     val keySaved = uiText("Key saved")
+    val keyFromHermesLabel = uiText("Key from Hermes")
     val comingSoon = uiText("Coming soon")
     val options = voiceProviders.map { info ->
         val ready = info.id !in voiceProvidersComingSoon
-        SettingsOption(info.id, info.name, voiceProviderNote(info.id), Icons.Rounded.GraphicEq, badge = if (!ready) comingSoon else if (info.id in saved) keySaved else "",
+        val badge = if (!ready) comingSoon else saved?.let { keys ->
+            when (voiceKeySource(info.id in keys, keyFromHermes(info.id))) {
+                VoiceKeySource.Phone -> keySaved
+                VoiceKeySource.Hermes -> keyFromHermesLabel
+                VoiceKeySource.Missing -> ""
+            }
+        }.orEmpty()
+        SettingsOption(info.id, info.name, voiceProviderNote(info.id), Icons.Rounded.GraphicEq, badge = badge,
             testTag = "voice-model-${info.id}", enabled = ready)
     }
     return SetupPage(
@@ -263,6 +201,7 @@ internal fun voiceKeyCheckStatus(check: VoiceKeyCheck): SettingsStatus? = when (
  */
 @Composable
 internal fun voiceKeyPage(
+    profile: String,
     provider: String,
     onKeySaved: () -> Unit,
     onVerified: () -> Unit,
@@ -271,10 +210,13 @@ internal fun voiceKeyPage(
     onSkip: (() -> Unit)? = null,
     removable: Boolean = false,
     onRemoved: () -> Unit = {},
+    hermesHoldsKey: Boolean = false,
 ): SetupPage {
     val context = LocalContext.current.applicationContext
     val store = remember(context) { VoiceKeyStore(context) }
     val scope = rememberCoroutineScope()
+    val clipboard = remember(context) { context.getSystemService(ClipboardManager::class.java) }
+    var pastedAt by remember(provider) { mutableStateOf<Long?>(null) }
     val uriHandler = LocalUriHandler.current
     val info = voiceProviderInfo(provider)
     var draft by remember(provider) { mutableStateOf("") }
@@ -286,6 +228,12 @@ internal fun voiceKeyPage(
     var check by remember(provider) { mutableStateOf(VoiceKeyCheck.None) }
     // Anything else that went wrong (no key typed, a save that failed), in one short line.
     var status by remember(provider) { mutableStateOf("") }
+    // The activity reapplies its screenshot settings after composition, including after recreation.
+    val window = LocalContext.current.findActivity()?.window
+    DisposableEffect(window) {
+        window?.let { dev.hermes.android.agentphone.setSecretPageVisible(it, true) }
+        onDispose { window?.let { dev.hermes.android.agentphone.setSecretPageVisible(it, false) } }
+    }
     var confirmRemove by remember(provider) { mutableStateOf(false) }
     var removing by remember(provider) { mutableStateOf(false) }
     // Words the callbacks below show are translated here, where uiText can run.
@@ -293,10 +241,14 @@ internal fun voiceKeyPage(
     val keyNotSaved = uiText("That key couldn't be saved. Try again.")
     val choiceNotSaved = uiText("Couldn't save that choice. Try again.")
     val keyNotRemoved = uiText("Couldn't remove the key.")
+    // The working key that a test has replaced and not judged yet.
+    var replaced by remember(provider) { mutableStateOf<String?>(null) }
     LaunchedEffect(provider) { saved = withContext(Dispatchers.IO) { store.maskedKey(provider) } }
     // A first key typed here is saved (encrypted) when the page is left, unless the provider just refused it. A saved key is only replaced by Test key, so a stray paste cannot overwrite a working one.
     DisposableEffect(provider) {
         onDispose {
+            // Left during the test: nobody judged the new key, so the working one goes back.
+            replaced?.let { runCatching { store.saveKey(provider, it) } }
             if (saved == null && draft.isNotBlank() && !rejected) runCatching {
                 if (!store.hasKey(provider)) store.saveKey(provider, draft)
             }
@@ -305,8 +257,10 @@ internal fun voiceKeyPage(
     val canTest = !testing && (draft.isNotEmpty() || saved != null)
 
     fun paste() {
-        val clip = context.getSystemService(ClipboardManager::class.java)?.primaryClip?.takeIf { it.itemCount > 0 }
-        draft = clip?.getItemAt(0)?.coerceToText(context)?.toString().orEmpty().filterNot(Char::isWhitespace).take(8192)
+        val clip = clipboard?.primaryClip?.takeIf { it.itemCount > 0 }
+        val pasted = clip?.getItemAt(0)?.coerceToText(context)?.toString().orEmpty().filterNot(Char::isWhitespace).take(8192)
+        draft = pasted
+        pastedAt = if (pasted.isNotEmpty()) clip?.description?.timestamp else null
         status = ""; check = VoiceKeyCheck.None; rejected = false; retry = false
     }
 
@@ -317,17 +271,28 @@ internal fun voiceKeyPage(
             val previous = withContext(Dispatchers.IO) { store.key(provider) }
             val apiKey = entered.ifEmpty { previous.orEmpty() }
             if (apiKey.isBlank()) { check = VoiceKeyCheck.None; status = enterKeyFirst; testing = false; return@launch }
+            if (entered.isNotEmpty()) replaced = previous
             if (entered.isNotEmpty() && runCatchingCancellable { withContext(Dispatchers.IO) { store.saveKey(provider, entered) } }.isFailure) {
                 check = VoiceKeyCheck.None; status = keyNotSaved; testing = false; return@launch
             }
-            val outcome = testVoiceProvider(provider, apiKey, store.settings(provider).model)
+            val model = withContext(Dispatchers.IO) { store.callSession(profile, provider, recover = false).model }
+            var outcome = testVoiceProvider(provider, apiKey, model)
+            if (outcome == VoiceProviderTestResult.ProviderError) {
+                VoiceCatalogCache.refresh(provider, apiKey, store)
+                val next = withContext(Dispatchers.IO) { store.callSession(profile, provider, recover = false).model }
+                if (next != model) outcome = testVoiceProvider(provider, apiKey, next)
+            }
+            // 275: the key was saved above, so it comes off the clipboard now — a provider that cannot be reached must not leave
+            // the secret behind, and the cleared clipboard draws no system preview.
+            clearPastedSecret(clipboard, pastedAt)
+            pastedAt = null
+            if (outcome != VoiceProviderTestResult.KeyRejected) replaced = null
             when (outcome) {
                 VoiceProviderTestResult.Success -> {
-                    val chosen = runCatchingCancellable { withContext(Dispatchers.IO) { store.setSelection(store.settings(provider)) } }.isSuccess
+                    val chosen = runCatchingCancellable { withContext(Dispatchers.IO) { store.setSelection(profile, store.settings(profile, provider)) } }.isSuccess
                     draft = ""
                     saved = withContext(Dispatchers.IO) { store.maskedKey(provider) }
-                    VoiceCatalogCache.clear(provider)
-                    VoiceCatalogCache.prefetch(provider, apiKey)
+                    VoiceCatalogCache.prefetch(provider, apiKey, store)
                     check = VoiceKeyCheck.Works
                     if (chosen) { onKeySaved(); onVerified() } else { status = choiceNotSaved }
                 }
@@ -336,13 +301,14 @@ internal fun voiceKeyPage(
                     if (entered.isNotEmpty()) withContext(Dispatchers.IO) {
                         runCatching { if (previous != null) store.saveKey(provider, previous) else store.removeKey(provider) }
                     }
+                    replaced = null
                     saved = withContext(Dispatchers.IO) { store.maskedKey(provider) }
                     rejected = true
                     check = VoiceKeyCheck.Rejected
                 }
                 else -> {
                     // The key could not be judged; it stays saved, the provider choice is kept, and the user may carry on.
-                    runCatchingCancellable { withContext(Dispatchers.IO) { store.setSelection(store.settings(provider)) } }
+                    runCatchingCancellable { withContext(Dispatchers.IO) { store.setSelection(profile, store.settings(profile, provider)) } }
                     if (entered.isNotEmpty()) { draft = ""; saved = withContext(Dispatchers.IO) { store.maskedKey(provider) } }
                     retry = true
                     check = if (outcome == VoiceProviderTestResult.Unreachable) VoiceKeyCheck.Unreachable else VoiceKeyCheck.ProviderError
@@ -366,10 +332,15 @@ internal fun voiceKeyPage(
                 SettingsNavRow(uiText("Get a key"), { uriHandler.openUri(info.keyUrl) }, icon = Icons.Rounded.Key, external = true, testTag = "voice-key-get")
                 SettingsDivider()
                 SettingsSecretField(uiText("{0} API key").replace("{0}", info.short), draft,
-                    { draft = it.filterNot(Char::isWhitespace).take(8192); status = ""; check = VoiceKeyCheck.None; rejected = false; retry = false },
+                    {
+                        val next = it.filterNot(Char::isWhitespace).take(8192)
+                        pastedAt = pastedClipAt(clipboard, draft, next, pastedAt)
+                        draft = next
+                        status = ""; check = VoiceKeyCheck.None; rejected = false; retry = false
+                    },
                     savedMask = saved, onPaste = ::paste, visible = visible, onToggleVisible = { visible = !visible }, enabled = !testing, isError = rejected,
                     imeDone = { if (canTest) test() }, pasteLabel = uiText("Paste key"), showLabel = uiText("Show key"), hideLabel = uiText("Hide key"),
-                    savedLabel = uiText("Saved"), testTag = "voice-provider-key")
+                    testTag = "voice-provider-key")
                 voiceKeyCheckStatus(check)?.let { state ->
                     Box(Modifier.padding(start = 16.dp, end = 16.dp, bottom = 12.dp).semantics { liveRegion = LiveRegionMode.Polite }) {
                         SettingsStatusPill(state, checkLabel, testTag = "voice-key-status")
@@ -382,7 +353,7 @@ internal fun voiceKeyPage(
             }
             if (confirmRemove) SettingsConfirmDialog(
                 uiText("Remove the {0} key from this phone?").replace("{0}", info.short),
-                uiText("Calls with {0} stop until you add a key.").replace("{0}", info.short),
+                if (hermesHoldsKey) "" else uiText("Calls with {0} stop until you add a key.").replace("{0}", info.short),
                 uiText("Remove key"),
                 onConfirm = {
                     if (!removing) {
@@ -415,12 +386,13 @@ internal fun voiceKeyPage(
 }
 
 /**
- * Page 3: Voice, Personality and Model as option cards with the current choice marked. A tap saves at once and the lists never
- * reorder (the model chosen when the page opens is listed first). A hero says which provider calls use and whether its key is
+ * Page 3: Voice, Personality and Model as option cards with the current choice marked. A tap saves at once; voice models list
+ * newest first with the current pick kept. A hero says which provider calls use and whether its key is
  * there; in Settings ([settingsMode]) it also offers Change and a way to open the provider's key page.
  */
 @Composable
 internal fun voiceChoicesPage(
+    profile: String,
     settingsMode: Boolean,
     keyWorks: Boolean = false,
     callActive: Boolean = false,
@@ -430,90 +402,214 @@ internal fun voiceChoicesPage(
     onBack: () -> Unit = {},
     onChange: () -> Unit = {},
     onOpenKey: (String, Boolean) -> Unit = { _, _ -> },
+    keyFromHermes: (String) -> Boolean = { false },
+    /** Hermes could not say which keys it holds, so a phone without one is not told that a key is missing. */
+    keysUnread: Boolean = false,
+    pluginVoice: PluginVoice? = null,
+    onOpenPhoneActions: (() -> Unit)? = null,
 ): SetupPage {
     val context = LocalContext.current.applicationContext
     val store = remember(context) { VoiceKeyStore(context) }
     val scope = rememberCoroutineScope()
-    var selection by remember { mutableStateOf(store.settings()) }
+    val voiceSection = remember { BringIntoViewRequester() }
+    val personalitySection = remember { BringIntoViewRequester() }
+    var selection by remember(profile) { mutableStateOf(store.settings(profile)) }
     val provider = selection.provider
-    val openingModel = remember(provider) { selection.model }
-    var hasKey by remember(provider) { mutableStateOf<Boolean?>(null) }
-    var catalog by remember(provider) { mutableStateOf(VoiceCatalogCache.get(provider)) }
-    var moreVoices by remember(provider) { mutableStateOf(false) }
-    var moreModels by remember(provider) { mutableStateOf(false) }
+    val hermesKey = keyFromHermes(provider)
+    val hermesIdentity = pluginVoice?.catalogIdentity()
+    var hasKey by remember(provider, profile, hermesIdentity) { mutableStateOf<Boolean?>(null) }
+    var catalog by remember(provider, profile, hermesIdentity) { mutableStateOf<VoiceCatalog?>(null) }
+    var automaticModel by remember(provider, profile, hermesIdentity) { mutableStateOf<String?>(null) }
+    var specialModels by remember(provider, profile, hermesIdentity) { mutableStateOf(emptySet<String>()) }
+    var shownVoices by remember(provider, profile, hermesIdentity) { mutableStateOf(emptyList<String>()) }
+    var shownModels by remember(provider, profile, hermesIdentity) { mutableStateOf(emptyList<String>()) }
+    var allVoices by rememberSaveable(provider, profile, hermesIdentity) { mutableStateOf(false) }
+    var sourceIdentity by remember(provider, profile, hermesIdentity) { mutableStateOf<String?>(null) }
+    val locale = uiLocale()
+    val savedVoices by produceState(emptyList<VoiceGroup>(), provider, sourceIdentity, locale) {
+        value = emptyList()
+        value = sourceIdentity?.let { withContext(Dispatchers.IO) { voiceGroups(readFullVoices(fullVoicesFile(context, provider, it)), locale) } }.orEmpty()
+    }
+    val rejected by VoiceCatalogCache.refusedVoices.collectAsStateWithLifecycle()
+    val liveIds = catalog?.models.orEmpty()
+    val listedModel = selection.offeredModel(liveIds)
+    val activeModel = (listedModel ?: selection.model.takeIf { liveIds.isEmpty() && it != AUTOMATIC_VOICE_MODEL }
+        ?: automaticModel)?.let { voiceModelId(provider, it) }
+    val refusedVoices = rejected.filter { it.provider == provider && it.identity == sourceIdentity && it.model == activeModel }
+        .mapTo(mutableSetOf()) { it.voice }
+    val choiceWrites = remember(profile) { Mutex() }
+    var moreModels by rememberSaveable(provider, profile, hermesIdentity) { mutableStateOf(false) }
     var status by remember { mutableStateOf("") }
     var ownerDraft by remember(ownerName) { mutableStateOf(ownerName) }
     val choiceNotSaved = uiText("Couldn't save that choice. Try again.")
-    LaunchedEffect(provider) {
-        val key = withContext(Dispatchers.IO) { store.key(provider) }
+    LaunchedEffect(provider, profile, hermesKey, hermesIdentity) {
+        val (key, identity) = withContext(Dispatchers.IO) {
+            val phoneKey = store.key(provider)
+            phoneKey to (phoneKey?.let(::voiceCatalogIdentity) ?: hermesIdentity?.takeIf { hermesKey })
+        }
         hasKey = key != null
-        // A key removed elsewhere sends the wizard back to the provider page; Settings shows "Add key" instead.
-        if (key == null) { if (!settingsMode) onBack(); return@LaunchedEffect }
-        VoiceCatalogCache.refresh(provider, key)?.let { catalog = it }
+        sourceIdentity = identity
+        if (key == null && !hermesKey) { if (!settingsMode) onBack(); return@LaunchedEffect }
+        if (identity == null) return@LaunchedEffect
+        suspend fun show(value: VoiceCatalog) {
+            val (order, special, newest) = withContext(Dispatchers.Default) {
+                val specialties = value.specialModels()
+                Triple(voiceModelChoices(value.models, value.added.keys, specialties), specialties,
+                    VoiceCatalogCache.automatic(provider, identity, value))
+            }
+            shownVoices = keepVoiceCardOrder(shownVoices, value.voices)
+            shownModels = keepVoiceCardOrder(shownModels, order)
+            automaticModel = newest
+            specialModels = special
+            catalog = value
+        }
+        withContext(Dispatchers.IO) { VoiceCatalogCache.saved(provider, identity, store) }?.let { show(it) }
+        val refreshed = if (key != null) VoiceCatalogCache.refresh(provider, key, store, identity)
+            else VoiceCatalogCache.refresh(provider, "", store, identity) { p, _ -> pluginVoice?.catalog(p, identity) ?: VoiceCatalog() }
+        refreshed?.takeUnless { it === catalog }?.let { show(it) }
     }
 
-    fun pick(next: VoicePreferences) {
+    val shownSource by rememberUpdatedState(profile to sourceIdentity)
+    fun pick(next: VoicePreferences, modelPick: Boolean = false) {
         val previous = selection
+        val identity = sourceIdentity
+        val shownCatalog = catalog
         selection = next
         status = ""
         scope.launch {
-            if (runCatchingCancellable { withContext(Dispatchers.IO) { store.setSelection(next) } }.isFailure) {
-                selection = previous
+            val saved = runCatchingCancellable {
+                choiceWrites.withLock {
+                    withContext(Dispatchers.IO) {
+                        store.setSelection(profile, next)
+                        identity?.takeIf { modelPick }?.let {
+                            VoiceCatalogCache.forgetModelRefusals(provider, it, store)
+                            VoiceCatalogCache.automatic(provider, it, shownCatalog)
+                        }
+                    }
+                }
+            }
+            if (saved.isFailure) {
+                if (selection == next) selection = previous
                 status = choiceNotSaved
+            } else if (modelPick && voiceModelChoiceStillShown(next, selection, profile to identity, shownSource)) {
+                automaticModel = saved.getOrNull()
             }
         }
     }
 
     val info = voiceProviderInfo(provider)
-    val heroStatus = when (hasKey) { true -> SettingsStatus.Ok; false -> SettingsStatus.Attention; null -> null }
-    val heroLine = when { hasKey == null -> ""; hasKey == false -> uiText("Add a key to call"); keyWorks -> uiText("Key works"); else -> uiText("Key saved") }
-    val nextCall = uiText("Applies next call")
-    val keyAction = when (hasKey) {
-        true -> SettingsAction(uiText("{0} API key").replace("{0}", info.short), { onOpenKey(provider, true) }, testTag = "voice-manage-key")
-        false -> SettingsAction(uiText("Add key"), { onOpenKey(provider, false) }, testTag = "voice-add-key")
-        null -> null
+    val keyReady = hasKey == true || hermesKey
+    val selectedVoice = selection.offeredVoice(catalog?.voices.orEmpty())
+    val selectedLabel = selection.voiceLabel.ifBlank { catalog?.names?.get(selectedVoice).orEmpty() }
+    val pluginPreview: (suspend (String, String, String) -> dev.hermes.android.voice.VoicePreview.Audio?)? =
+        if (hermesKey && hasKey != true) pluginVoice?.let { source -> { voice, language, sample -> source.preview(provider, voice, language, sample) } } else null
+    fun pickVoice(id: String, name: String) = pick(selection.copy(voice = id, voiceLabel = name, voicePicked = true))
+    val heroLine = when {
+        hasKey == null || hasKey == false && keysUnread && !hermesKey -> ""
+        voiceKeySource(hasKey == true, hermesKey) == VoiceKeySource.Hermes -> uiText("Key from Hermes")
+        hasKey == false -> uiText(MISSING_VOICE_KEY_MESSAGE)
+        settingsMode -> uiText("Key on this phone")
+        keyWorks -> uiText("Your key works")
+        else -> uiText("Key saved")
     }
-    val change = SettingsAction(uiText("Change"), onChange, testTag = "voice-provider-change")
+    val nextCall = uiText("Applies next call")
     // The personalities with their words written here, each through uiText.
     val personalities = listOf(
         SettingsOption("balanced", uiText("Balanced"), uiText("Everyday"), Icons.Rounded.Balance, testTag = "voice-option-personality-balanced"),
         SettingsOption("concise", uiText("Concise"), uiText("Short answers"), Icons.AutoMirrored.Rounded.ShortText, testTag = "voice-option-personality-concise"),
         SettingsOption("warm", uiText("Warm"), uiText("Friendly"), Icons.Rounded.Favorite, testTag = "voice-option-personality-warm"),
     )
+    val personality = personalities.firstOrNull { it.id == selection.personality }
     return SetupPage(
         content = {
-            SettingsStatusHero(heroStatus, info.name, line = heroLine, icon = Icons.Rounded.GraphicEq,
-                meta = if (settingsMode && callActive) ({ SettingsStatusPill(SettingsStatus.Working, nextCall) }) else null,
-                primary = if (settingsMode) keyAction else null,
-                secondary = if (settingsMode) change else null,
-                lineTestTag = "voice-provider-summary", testTag = "voice-hero")
-            // The lists render at once from the built-in choices; only a confirmed missing key hides them (the key read can be slow).
-            if (hasKey != false) {
-                // One card per voice whatever its capitalisation; a saved "aoede" selects the "Aoede" card.
-                val voices = (defaultVoiceChoices(provider) + catalog?.voices.orEmpty() + selection.voice).distinctBy { it.lowercase() }
-                val selectedVoice = voices.firstOrNull { it.equals(selection.voice, ignoreCase = true) } ?: selection.voice
-                val hiddenVoices = voices.size - visibleOptions(voices, selectedVoice, moreVoices, 6).size
-                SettingsSection(uiText("Voice")) {
-                    SettingsOptionCards(voices.map { voice ->
-                        SettingsOption(voice, voiceChoiceLabel(voice, voices), voiceStyle(provider, voice).takeIf(String::isNotBlank)?.let { uiText(it) }.orEmpty(), testTag = "voice-option-voice-$voice")
-                    }, selectedVoice, { voice -> pick(selection.copy(voice = voice)) }, columns = 2, collapsedCount = 6,
-                        moreLabel = uiText("More voices ({0})").replace("{0}", "$hiddenVoices"), moreTestTag = "voice-more-voices", expanded = moreVoices, onExpand = { moreVoices = true })
+            VoicePresenceHero(
+                providerName = info.name,
+                hasKey = if ((hasKey == null || hasKey == false && keysUnread) && !hermesKey) null else keyReady,
+                keyWorks = keyWorks && hasKey == true && !settingsMode,
+                line = heroLine,
+                nextCall = if (settingsMode && callActive) nextCall else null,
+                providerChip = info.name,
+                voiceChip = selectedLabel.ifBlank { selectedVoice },
+                personalityChip = personality?.label ?: selection.personality,
+                personalityIcon = personality?.icon ?: Icons.Rounded.Balance,
+                onProvider = onChange,
+                onVoice = { scope.launch { voiceSection.bringIntoView() } },
+                onPersonality = { scope.launch { personalitySection.bringIntoView() } },
+            )
+            if (settingsMode && hasKey != null) SettingsSection {
+                SettingsNavRow(if (hasKey == true) uiText("{0} API key").replace("{0}", info.short) else uiText("Add key"),
+                    { onOpenKey(provider, hasKey == true) }, if (hasKey == true) Modifier.settingsLookupTarget(uiText("Add key")) else Modifier, icon = Icons.Rounded.Key, testTag = if (hasKey == true) "voice-manage-key" else "voice-add-key")
+                SettingsDivider()
+                SettingsNavRow(uiText("Provider"), onChange, icon = Icons.Rounded.GraphicEq, value = info.name, testTag = "voice-provider-change")
+            }
+            if (settingsMode) {
+                var carReplies by remember(context) { mutableStateOf(carReplyReadAloudEnabled(context)) }
+                SettingsSection(uiText("Car and earbuds")) {
+                    SettingsSwitchRow(uiText("Read replies aloud"), carReplies,
+                        { next -> carReplies = next; setCarReplyReadAloudEnabled(context, next) },
+                        icon = Icons.Rounded.DirectionsCar, testTag = "voice-car-replies-read-aloud")
                 }
-                SettingsSection(uiText("Personality")) {
+                if (onOpenPhoneActions != null) {
+                    var phoneActions by remember(context) { mutableStateOf(PhoneAccess.approvalChoice(context)) }
+                    LifecycleResumeEffect(context) {
+                        phoneActions = PhoneAccess.approvalChoice(context)
+                        onPauseOrDispose {}
+                    }
+                    SettingsSection(testTag = "voice-phone-actions-section") {
+                        SettingsNavRow(uiText("Phone actions"), onOpenPhoneActions, icon = Icons.Rounded.VerifiedUser,
+                            value = uiText(approvalChoiceLabel(phoneActions)), testTag = "voice-phone-actions")
+                    }
+                }
+            }
+            if (hasKey != false || hermesKey) {
+                val voices = shownVoices.take(6).let { first -> if (selectedVoice in first) first else first.take(5) + selectedVoice }
+                SettingsSection(uiText("Voice"), modifier = Modifier.bringIntoViewRequester(voiceSection)) {
+                    VoicePreviewCards(provider, canPreview = hasKey == true, voices, selectedVoice, selectedLabel, refusedVoices,
+                        ::pickVoice, catalog, columns = if (isLargeText(androidx.compose.ui.platform.LocalDensity.current.fontScale)) 1 else 2,
+                        pluginPreview = pluginPreview, covered = allVoices)
+                    SettingsNavRow(uiText("All voices"), { allVoices = true }, enabled = sourceIdentity != null, testTag = "voice-all-voices")
+                }
+                val identity = sourceIdentity
+                if (allVoices && identity != null) {
+                    val small = remember(catalog, provider) { catalog?.voices.orEmpty().map { id ->
+                        CatalogVoice(id, catalog?.names?.get(id).orEmpty().ifBlank { id }, if (provider == "gemini") "en-US" else "",
+                            added = catalog?.added?.get(id) ?: 0)
+                    } }
+                    FullVoicePage(provider, identity, small, selectedVoice, refusedVoices, hasKey == true, pluginVoice.takeIf { hermesKey }, ::pickVoice,
+                        onBack = { allVoices = false }, saved = savedVoices)
+                }
+                SettingsSection(uiText("Personality"), modifier = Modifier.bringIntoViewRequester(personalitySection)) {
                     // Three cards side by side break their names at large text; one column keeps every word whole.
                     SettingsOptionCards(personalities, selection.personality, { id -> pick(selection.copy(personality = id)) }, columns = if (isLargeText(androidx.compose.ui.platform.LocalDensity.current.fontScale)) 1 else 3)
                 }
-                val models = (listOf(openingModel) + catalog?.models.orEmpty().ifEmpty { listOf(defaultVoiceModel(provider)) } + selection.model).distinct()
+                val chosen = listedModel ?: selection.model.takeUnless { it == AUTOMATIC_VOICE_MODEL }
+                val shownSelection = chosen ?: AUTOMATIC_VOICE_MODEL
+                val offered = listOfNotNull(chosen?.takeIf { it !in shownModels }) + shownModels
+                val primary = offered.filterNot { it in specialModels }
+                val labels = remember(catalog, offered) { offered.associateWith { model ->
+                    catalog?.names?.get(model)?.takeIf(String::isNotBlank) ?: voiceModelCardText(model).first
+                } }
+                val duplicateLabels = remember(labels) { labels.values.groupingBy { it }.eachCount().filterValues { it > 1 }.keys }
+                val models = listOf(AUTOMATIC_VOICE_MODEL) + if (moreModels) offered else primary + offered.filter { it in specialModels }
                 SettingsSection(uiText("Model")) {
-                    if (models.size > 1) {
-                        val hiddenModels = models.size - visibleOptions(models, selection.model, moreModels, 4).size
-                        SettingsOptionCards(models.map { model ->
-                            val (label, version) = voiceModelCardText(model)
-                            val note = voiceModelNote(provider, model).takeIf(String::isNotBlank)?.let { uiText(it) }
-                            SettingsOption(model, label, listOfNotNull(version.takeIf(String::isNotBlank), note).joinToString(" · "), testTag = "voice-option-model-$model")
-                        }, selection.model, { model -> pick(selection.copy(model = model)) }, collapsedCount = 4,
-                            moreLabel = uiText("More models ({0})").replace("{0}", "$hiddenModels"), moreTestTag = "voice-more-models", expanded = moreModels, onExpand = { moreModels = true })
-                    } else SettingsValueRow(uiText("Model"), icon = Icons.Rounded.GraphicEq, value = voiceModelDisplayName(selection.model), testTag = "voice-model-single")
+                    val collapsed = minOf(4, primary.size + 1)
+                    val hiddenModels = models.size - visibleOptions(models, shownSelection, moreModels, collapsed).size
+                    val newest = SettingsOption(AUTOMATIC_VOICE_MODEL, uiText("Newest"), automaticModel?.let { catalog?.names?.get(it)?.takeIf(String::isNotBlank) ?: voiceModelDisplayName(it) }.orEmpty(), testTag = "voice-option-newest")
+                    SettingsOptionCards(listOf(newest) + models.drop(1).map { model ->
+                        val (label, version) = voiceModelCardText(model)
+                        val name = labels.getValue(model)
+                        val unavailable = catalog != null && model !in liveIds
+                        val note = when {
+                            unavailable -> uiText("No longer offered. Calls use the newest model.")
+                            model in specialModels -> uiText("Made for another job")
+                            model.endsWith("extended-thinking") -> uiText("Thinks longer before answering")
+                            else -> ""
+                        }
+                        val distinction = if (name in duplicateLabels) model else version.takeIf { name == label }.orEmpty()
+                        SettingsOption(model, name, listOf(distinction, note).filter(String::isNotBlank).joinDots(),
+                            badge = if (catalog?.recent(model) == true && !unavailable) uiText("New") else "", testTag = "voice-option-model-$model", enabled = !unavailable)
+                    }, shownSelection, { model -> pick(selection.copy(model = model), modelPick = true) }, collapsedCount = collapsed,
+                        moreLabel = uiText("More models ({0})").replace("{0}", "$hiddenModels"), moreTestTag = "voice-more-models", expanded = moreModels, onExpand = { moreModels = true })
                 }
                 if (onOwnerNameChange != null) SettingsSection {
                     SettingsTextFieldRow(assistantText("What should Beacon call you?"), ownerDraft, { ownerDraft = ownerNameDraft(it); onOwnerNameChange(ownerNameOf(ownerDraft)) },
@@ -529,4 +625,63 @@ internal fun voiceChoicesPage(
             }
         },
     )
+}
+
+/** The one glass card on the final setup page: server identity, live state, Keep connected, and the follow-up settings. */
+@Composable
+internal fun SetupFinalCard(
+    server: SetupServerCardModel,
+    origin: String,
+    addOnMissing: Boolean,
+    keepConnected: Boolean,
+    notificationAllowed: Boolean,
+    backgroundActionVisible: Boolean,
+    autoLaunchVisible: Boolean,
+    assistant: dev.hermes.android.assist.PhoneAssistantState,
+    authenticated: Boolean,
+    onKeepConnectedChange: (Boolean) -> Unit,
+    onOpenBackgroundSettings: () -> Unit,
+    onOpenAutoLaunch: () -> Unit,
+    onOpenPhoneAssistant: () -> Unit,
+    onFinishThenOpen: (Boolean, String) -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    SettingsSection(modifier = modifier, testTag = "setup-final-card") {
+        ServerIdentityRow(server, origin)
+        if (addOnMissing) {
+            SettingsDivider()
+            Box(Modifier.padding(horizontal = 16.dp, vertical = 10.dp)) {
+                MissingBeaconPluginState(compact = true, illustration = false, brief = true)
+            }
+        }
+        SettingsDivider()
+        Box(Modifier.padding(horizontal = 16.dp, vertical = 12.dp)) {
+            KeepConnectedSetupGroup(
+                keepConnected = keepConnected,
+                notificationAllowed = notificationAllowed,
+                backgroundActionVisible = backgroundActionVisible,
+                onKeepConnectedChange = onKeepConnectedChange,
+                onOpenBackgroundSettings = onOpenBackgroundSettings,
+                autoLaunchVisible = autoLaunchVisible,
+                onOpenAutoLaunch = onOpenAutoLaunch,
+            )
+        }
+        SettingsDivider()
+        if (assistant != dev.hermes.android.assist.PhoneAssistantState.Unavailable) {
+            SettingsNavRow(uiText("Phone assistant"), onOpenPhoneAssistant,
+                value = if (assistant == dev.hermes.android.assist.PhoneAssistantState.Active) uiText("Opens over any app, even locked") else uiText("Choose Beacon to open it over any app"),
+                valueMaxLines = Int.MAX_VALUE,
+                status = if (assistant == dev.hermes.android.assist.PhoneAssistantState.Active) SettingsStatus.Ok else null,
+                statusLabel = if (assistant == dev.hermes.android.assist.PhoneAssistantState.Active) uiText("Active") else "",
+                external = true, testTag = "setup-phone-assistant")
+            SettingsDivider()
+        }
+        SettingsNavRow(uiText("Phone access"), { onFinishThenOpen(keepConnected, "Phone access") },
+            value = uiText("Calendar, alarms, calls and more"), valueMaxLines = Int.MAX_VALUE,
+            enabled = authenticated, testTag = "setup-phone-access")
+        SettingsDivider()
+        SettingsNavRow(uiText("What needs you"), { onFinishThenOpen(keepConnected, "Assistant") },
+            value = uiText("Alerts when something needs you"), valueMaxLines = Int.MAX_VALUE,
+            enabled = authenticated, testTag = "setup-proactive")
+    }
 }

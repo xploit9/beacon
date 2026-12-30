@@ -59,7 +59,7 @@ class ExternalConnectLinkDeviceTest {
         // signIn() keeps setupWizard on, then connect() raises restoringSession while it loads the account.
         compose.runOnUiThread { ui(vm).value = AppState(setupWizard = true, setupStep = "signin", loading = true, restoringSession = true) }
         compose.waitForIdle()
-        compose.onAllNodesWithTag("session-restore-logo").assertCountEquals(0)
+        compose.onAllNodesWithTag("session-restore").assertCountEquals(0)
         compose.onAllNodesWithTag("setup-signin").assertCountEquals(1)
     }
 

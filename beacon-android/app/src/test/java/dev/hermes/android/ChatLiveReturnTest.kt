@@ -26,6 +26,23 @@ class ChatLiveReturnTest {
     private fun shown(vararg rows: JSONObject, id: String = "chat-live") =
         ChatState(sessionId = id, raw = json("messages" to JSONArray(rows.toList())), messages = rows.mapIndexed { index, row -> Message.from(row, index, id) })
 
+    @Test fun theAutomaticChatReadDefersToTheOutageBarWhileTapsStillReportFailures() {
+        val vm = source("src/main/java/dev/hermes/android/BeaconViewModel.kt")
+        val recovery = vm.substringAfter("private fun recoverForeground()").substringBefore("private val forgivenBindRefusals")
+        val ui = AppState(origin = "https://hermes.example", connected = true)
+        val down = setOf(ui.origin)
+        for (status in 502..504) {
+            val error = dev.hermes.android.data.ApiFailure(status, "Unavailable")
+            assertTrue(outageCoversRead(error, ui, down))
+            assertTrue(outageCoversRead(error, ui.copy(connected = false), emptySet()))
+            assertFalse(outageCoversRead(error, ui, setOf("https://other.example")))
+        }
+        assertTrue(outageCoversRead(dev.hermes.android.data.NativeAdmissionRefused(502, java.io.IOException()), ui, down))
+        assertFalse(outageCoversRead(dev.hermes.android.data.ApiFailure(401, "Sign in"), ui, down))
+        assertTrue(recovery.indexOf("outageCoversRead(") in 0 until recovery.indexOf("fail(e)"))
+        assertTrue(vm.substringAfter("fun action(path:").contains("fail(failure)"))
+    }
+
     @Test fun aFollowedTurnKeepsItsSocketOnlyWhileKeepConnectedHoldsTheProcess() {
         assertTrue(keepsFollowedStream(keepConnected = true, followingTurn = true))
         assertFalse("keep connected off: Android freezes the cached process", keepsFollowedStream(keepConnected = false, followingTurn = true))
@@ -69,7 +86,7 @@ class ChatLiveReturnTest {
         assertTrue("a completion or failure saves the chat", service.contains("in setOf(") && service.contains("cacheSettledChat(app.cache"))
         val body = service.substring(service.indexOf("internal suspend fun cacheSettledChat"), service.indexOf("/** How recently"))
         assertTrue("the chat's own live frame stays its writer", body.contains("KEEP_CONNECTED_CHAT_FRAME_FRESH_MILLIS"))
-        assertTrue("only a released turn clears its record", body.contains("active_stream_id") && body.contains("isNullOrBlank()) return"))
+        assertTrue("a read that failed keeps the turn's record", body.indexOf("} ?: return\n") in 1 until body.indexOf("delete(chat, LIVE_TURN)"))
     }
 
     @Test fun keepConnectedRefreshesAnEventNamedChatForItsOwnProfile() {
@@ -78,7 +95,7 @@ class ChatLiveReturnTest {
         assertFalse("a chat the app never followed is refreshed too", body.contains("cache.read(chat, LIVE_TURN) ?: return"))
         assertFalse("the signed-in profile no longer restricts an event's chat", body.contains("scope.profile != client.auth.profile"))
         assertTrue("the saved copy still belongs to the event's account and profile", body.contains("scope.sameAccount(client.scope)"))
-        assertTrue("Hermes must answer for the event's own profile", body.contains("fresh.string(\"profile\") != chat.profile"))
-        assertTrue("only a followed chat has a live record to release", body.contains("if (record != null)"))
+        assertTrue("Hermes must answer for the event's own profile", body.contains("chatCopySource(reader, chat.profile, session)") && service.contains("cacheSettledChat(app.cache, link, scope, session)"))
+        assertTrue("only a followed chat has a live record to release", body.contains("if (record != null && !running)"))
     }
 }

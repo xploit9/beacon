@@ -324,7 +324,7 @@ class KeepConnectedUiTest {
             checkNotNull(dev.hermes.android.push.prepareKeepConnectedCall(auth.scope(), envelope, true, System.currentTimeMillis(), android.os.SystemClock.elapsedRealtime())) { "SETUP_RECEIPT_RELAY" }
             check(app.push.bindKeepConnectedSource(auth.scope(), source)) { "SETUP_RECEIPT_BIND" }
             val token = checkNotNull(app.push.prepareKeepConnectedCall(auth.scope(), envelope, System.currentTimeMillis(), android.os.SystemClock.elapsedRealtime())) { "SETUP_RECEIPT_MANAGER" }
-            val invite = IncomingCall(source, event, expires, token, System.currentTimeMillis(), android.os.SystemClock.elapsedRealtime(),
+            val invite = IncomingCall(source, event, expires, token, android.os.SystemClock.elapsedRealtime(),
                 android.provider.Settings.Global.getInt(real.contentResolver, android.provider.Settings.Global.BOOT_COUNT, -1), conversation = "chat-a")
             app.push.javaClass.getDeclaredMethod("persistInvitation", IncomingCall::class.java, java.lang.Boolean.TYPE).apply { isAccessible = true }.invoke(app.push, invite, true)
             return Triple(source, event, token)
@@ -528,7 +528,7 @@ class KeepConnectedUiTest {
                 val fresh = f.fresh()
                 lateinit var connecting: Job
                 InstrumentationRegistry.getInstrumentation().runOnMainSync {
-                    connecting = BeaconViewModel::class.java.getDeclaredMethod("connect", String::class.java, AuthContext::class.java, java.lang.Boolean.TYPE, dev.hermes.android.data.StallPermit::class.java).apply { isAccessible = true }.invoke(vm, fresh.origin, fresh, false, null) as Job
+                    connecting = vm.connectAsTestAccount(fresh)
                 }
                 phase("SETUP_LOGOUT_CONNECT") { connecting.join() }
                 assertTrue("fresh fixture sign-in actually completed", vm.ui.value.authenticated)
@@ -749,7 +749,7 @@ class KeepConnectedUiTest {
                 values[assistantProfileKey] = assistantProfile
             }
             val voiceStore = VoiceKeyStore(app)
-            voiceStore.saveKey(voiceStore.settings().provider, "fixture-voice-key")
+            voiceStore.saveKey(voiceStore.settings(scope.profile).provider, "fixture-voice-key")
             compose.runOnUiThread {
                 vm = ViewModelProvider(store, viewModelFactory { initializer { BeaconViewModel(app, SavedStateHandle()) } })[BeaconViewModel::class.java]
             }
@@ -779,7 +779,7 @@ class KeepConnectedUiTest {
             } else android.app.Notification.Builder(app)
             manager.notify(4083, signInPrompt.setSmallIcon(R.drawable.ic_beacon_notification).setContentTitle("Sign in again").build())
 
-            fun notificationKey(event: JSONObject) = "${event.getString("source_ref")}\u0000${event.getString("event_id")}".digest()
+            fun notificationKey(event: JSONObject) = dev.hermes.android.push.pushNoticeTag(source = event.getString("source_ref"), event = event.getString("event_id"), conversation = event.getString("conversation_ref"), kind = event.getString("kind"))
             // The first connection starts every profile's cursor at Hermes's current head: an older event is not replayed.
             val olderEvent = fixture.emitTaskResult()
             testEvents += olderEvent
@@ -870,7 +870,7 @@ class KeepConnectedUiTest {
             compose.mainClock.advanceTimeByFrame()
             compose.waitForIdle()
             val answerOriginGeneration = BeaconViewModel::class.java.getDeclaredField("originGeneration").apply { isAccessible = true }.getInt(vm)
-            assertNotNull("The fixture's selected voice key must be readable", voiceStore.session())
+            assertNotNull("The fixture's selected voice key must be readable", voiceStore.session(scope.profile))
             // The product rings a call for 20 s from its arrival (RelayCallback.RING_WINDOW_MS; the JVM suite pins that value and its expiry). On a loaded emulator the sheet, the tap
             // and the product's own opening of the chat before it asks Hermes took more than that (INT r16: 37-41 s), so for the Answer step only this debug-only seam gives the
             // call more time; the invitation's own 45 s limit still applies. It is put back right after the Answer request is asserted, and in the finally.
@@ -939,8 +939,8 @@ class KeepConnectedUiTest {
                 throw failure
             } finally { compose.mainClock.autoAdvance = autoAdvance }
             // The saved Beacon handle starts empty here, as after a cold start; the Beacon screen must still be usable.
-            // The call's chat is its own profile's Beacon conversation (1d59e662: canonicalConversationReady no longer requires the assistant preference to match).
-            try { compose.waitUntil(15_000) { vm.ui.value.tab == expectedTab && vm.ui.value.profile == scope.profile && vm.client?.scope?.profile == scope.profile && vm.chat.value.sessionId == "chat-b" && vm.isBeaconConversation() } }
+            // Beacon's own chat belongs to the assistant's profile only (d10c23f43); a call of another profile opens that profile's chat.
+            try { compose.waitUntil(15_000) { vm.ui.value.tab == expectedTab && vm.ui.value.profile == scope.profile && vm.client?.scope?.profile == scope.profile && vm.chat.value.sessionId == "chat-b" && vm.isBeaconConversation() == (assistantProfile == scope.profile) } }
             catch (timeout: androidx.compose.ui.test.ComposeTimeoutException) {
                 // Keep the state that shows why answering did not open the chat.
                 throw AssertionError("Answer did not open chat-b: tab=${vm.ui.value.tab} session=${vm.chat.value.sessionId} ready=${vm.isBeaconConversation()} error=${vm.ui.value.error} " +
@@ -958,7 +958,7 @@ class KeepConnectedUiTest {
             // This fixture host is hidden; the service posts the explicit receipt before refusing to start a live call.
             try { compose.waitUntil(15_000) { fixture.requests.any { it.string("method") == "POST" && it.string("path") == answerPath } && !app.calls.state.value.active } }
             catch (timeout: androidx.compose.ui.test.ComposeTimeoutException) {
-                println("KEEP_CONNECTED_FIXTURE_ANSWER generation_delta=${BeaconViewModel::class.java.getDeclaredField("originGeneration").apply { isAccessible = true }.getInt(vm) - answerOriginGeneration} assistant_matches_fixture=${AppPreferences.read(app.preferences.data.first()).assistantProfile == scope.profile} profile_matches_fixture=${vm.client?.scope?.profile == scope.profile} permits=${app.push.permitsIncoming(answerSource)} authorized=${app.push.authorizeKeepConnectedAction(answerSource, answerEventId, "answer")} invite=${app.push.invitation(answerSource, answerEventId) != null} phone_provider=${voiceStore.settings().provider} fixture_provider=${fixture.voiceProvider}")
+                println("KEEP_CONNECTED_FIXTURE_ANSWER generation_delta=${BeaconViewModel::class.java.getDeclaredField("originGeneration").apply { isAccessible = true }.getInt(vm) - answerOriginGeneration} assistant_matches_fixture=${AppPreferences.read(app.preferences.data.first()).assistantProfile == scope.profile} profile_matches_fixture=${vm.client?.scope?.profile == scope.profile} permits=${app.push.permitsIncoming(answerSource)} authorized=${app.push.authorizeKeepConnectedAction(answerSource, answerEventId, "answer")} invite=${app.push.invitation(answerSource, answerEventId) != null} phone_provider=${voiceStore.settings(scope.profile).provider} fixture_provider=${fixture.voiceProvider}")
                 println("KEEP_CONNECTED_FIXTURE_REJECTIONS ${fixture.rejectedRequests.map { it.string("method") + " " + it.string("path") + " " + it.optInt("status") }}")
                 println("KEEP_CONNECTED_FIXTURE_ANSWER_REQUESTS ${fixture.requests.drop(answerRequestStart).filter { it.string("path") != "/api/plugins/beacon/mobile/notifications/events" }.map { it.string("method") + " " + it.string("path") }}")
                 throw AssertionError("Answer callback: posted=${fixture.requests.any { it.string("method") == "POST" && it.string("path") == answerPath }} active=${app.calls.state.value.active} stage=${app.calls.state.value.state} error=${app.calls.state.value.error} uiError=${vm.ui.value.error} page=${vm.ui.value.morePage} invite=${app.push.deadlineInvitation(answerSource, answerEventId)} now=${System.currentTimeMillis()} ${ringClock()} permits=${app.push.permitsIncoming(answerSource)} requests=${fixture.requests.filter { it.string("path") != "/api/plugins/beacon/mobile/notifications/events" }.takeLast(12).map { it.string("method") + " " + it.string("path") }}", timeout)
@@ -1011,7 +1011,7 @@ class KeepConnectedUiTest {
                 "conversation_ref" to fcmEvent.getString("conversation_ref"),
                 "kind" to "incoming_call",
                 "expires_at" to fcmEvent.getString("expires_at"),
-            ))
+            ), null)
             assertTrue(app.push.authorizeKeepConnectedAction(fcmSource, fcmEventId, "answer"))
             assertTrue(app.push.authorizeKeepConnectedAction(fcmSource, fcmEventId, "decline"))
 
@@ -1042,7 +1042,7 @@ class KeepConnectedUiTest {
                 app.push.removeKeepConnectedCallback(source, id)
                 dev.hermes.android.voice.IncomingRingtoneService.silence(source, id)
             }
-            compose.runOnUiThread { store.clear(); app.calls.hangup(); app.calls.ownerScope = null; app.calls.uiVisible = false }
+            compose.runOnUiThread { store.clear(); app.calls.hangup(); app.calls.ownerScope = null; app.calls.uiVisible = false; dev.hermes.android.push.ShownChat.scope = null }
             vmClient?.closeNative()
             KeepConnectedService.clientFactoryForTest = null
             val sourceEdit = pushPrefs.edit()

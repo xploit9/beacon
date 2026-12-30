@@ -26,7 +26,7 @@ class RingWindowSeamTest {
         assertEquals(0L, call.remainingRingMillis(1000, 20_050))
         assertNull("a wire window of 60 s is not a call", RelayCallback.parse(payload(60_000L), binding, 1000, 50))
         // The notice a Keep connected call leaves is bounded by the same window: arrival 1,000,000 ms plus 20 s is second 1020.
-        assertEquals("1020", keepConnectedCallData(event(), 1_000_000L).getValue("expires_at"))
+        assertEquals("1020", keepConnectedCallData(event(), "https://hermes.example", 1_000_000L, 0L).getValue("expires_at"))
     }
 
     @Test fun `the widened window applies to what is prepared under it and ends with the test`() {
@@ -36,13 +36,13 @@ class RingWindowSeamTest {
         assertEquals(60_000L, call.remainingRingMillis(1000, 50))
         assertEquals(0L, call.remainingRingMillis(1000, 60_050))
         assertNull("the 20 s wire window does not match a widened window", RelayCallback.parse(payload(), binding, 1000, 50))
-        assertEquals("1060", keepConnectedCallData(event(), 1_000_000L).getValue("expires_at"))
+        assertEquals("1060", keepConnectedCallData(event(), "https://hermes.example", 1_000_000L, 0L).getValue("expires_at"))
 
         RelayCallback.ringWindowForTest(null)
         assertEquals(20_000L, RelayCallback.ringWindowMs())
         assertNull(RelayCallback.parse(payload(60_000L), binding, 1000, 50))
         assertEquals(20_000L, RelayCallback.parse(payload(), binding, 1000, 50)!!.remainingRingMillis(1000, 50))
-        assertEquals("1020", keepConnectedCallData(event(), 1_000_000L).getValue("expires_at"))
+        assertEquals("1020", keepConnectedCallData(event(), "https://hermes.example", 1_000_000L, 0L).getValue("expires_at"))
     }
 
     @Test fun `a test can only widen the window`() {

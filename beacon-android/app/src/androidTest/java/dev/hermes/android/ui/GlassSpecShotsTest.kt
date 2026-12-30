@@ -68,7 +68,7 @@ class GlassSpecShotsTest {
     private val look = mutableStateOf(Look.Dark)
     private val screen = mutableStateOf(Screen.Chat)
     @Before fun prepare() {
-        runBlocking { app.readTranslations() }
+        runBlocking { app.readTranslations("ar") }
     }
 
     private fun shell(command: String): String = InstrumentationRegistry.getInstrumentation().uiAutomation.executeShellCommand(command).use {
@@ -185,7 +185,8 @@ class GlassSpecShotsTest {
                 node.config[SemanticsActions.GetTextLayoutResult].action?.invoke(results)
                 // A node whose own text is not a single string cannot be judged line by line, so it is skipped.
                 val text = node.config.getOrNull(SemanticsProperties.Text)?.singleOrNull()?.text ?: return@mapNotNull null
-                results.firstOrNull()?.let { text to it }
+                // The chat's own title is one line by design (19 December) and ends in "…" when it is long.
+                results.firstOrNull()?.takeUnless { SemanticsProperties.Heading in node.config && it.layoutInput.maxLines == 1 }?.let { text to it }
             }
         assertTrue("$label: nothing was drawn", drawn.isNotEmpty())
         val cut = drawn.mapNotNull { (text, layout) ->

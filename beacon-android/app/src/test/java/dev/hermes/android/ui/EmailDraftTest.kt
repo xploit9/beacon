@@ -4,6 +4,7 @@ import dev.hermes.android.data.ApiFailure
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.test.TestScope
 import kotlinx.coroutines.test.advanceTimeBy
+import kotlinx.coroutines.test.runCurrent
 import kotlinx.coroutines.test.runTest
 import org.json.JSONArray
 import org.json.JSONObject
@@ -25,21 +26,25 @@ class EmailDraftTest {
 
     private fun view(
         version: Int = 1, versions: Int = 1, position: Int = version, subject: String = "Friday review", body: String = "Can we move it?", status: String = "draft",
-        reason: String = "", via: String = "tool", canSend: Boolean? = true, unchanged: Boolean = false, cc: List<String> = listOf(dan),
+        reason: String = "", via: String = "tool", canSend: Boolean? = true, unchanged: Boolean = false, cc: List<String> = listOf(dan), undoMs: Int = 0,
     ) = JSONObject().put("id", id).put("version", version).put("versions", versions).put("position", position)
         .put("to", JSONArray(listOf(maya))).put("cc", JSONArray(cc)).put("subject", subject).put("body", body)
-        .put("status", status).put("reason", reason).put("via", via).apply { canSend?.let { put("can_send", it) }; if (unchanged) put("unchanged", true) }
+        .put("status", status).put("reason", reason).put("via", via).apply {
+            canSend?.let { put("can_send", it) }; if (unchanged) put("unchanged", true); if (undoMs > 0) put("undo_ms", undoMs)
+        }
 
     private class FakeApi : EmailDraftApi {
         var read: () -> JSONObject = { error("no read") }
         var revise: (String, Int) -> JSONObject = { _, _ -> error("no revise") }
         var step: (Int, Int) -> JSONObject = { _, _ -> error("no step") }
         var send: (Int) -> JSONObject = { error("no send") }
+        var cancel: (Int) -> JSONObject = { error("no cancel") }
         val calls = mutableListOf<String>()
         override suspend fun read(id: String): JSONObject { calls += "read"; return read() }
         override suspend fun revise(id: String, instruction: String, version: Int): JSONObject { calls += "revise:$instruction:$version"; return revise(instruction, version) }
         override suspend fun step(id: String, version: Int, step: Int): JSONObject { calls += "step:$version:$step"; return step(version, step) }
         override suspend fun send(id: String, version: Int): JSONObject { calls += "send:$version"; return send(version) }
+        override suspend fun cancel(id: String, version: Int): JSONObject { calls += "cancel:$version"; return cancel(version) }
     }
 
     private class Chat(var free: Boolean = true) {
@@ -77,9 +82,9 @@ class EmailDraftTest {
         assertEquals("Can we move it?", card.body)
         // The result can also arrive folded from its own transcript row.
         assertEquals(id, emailDraftOf(step("beacon_email_draft", draftArguments), FoldedToolResult("m1", ok, false))!!.id)
-        // Hermes' meta-tool names the tool it ran.
-        val wrapped = step("tool_call", JSONObject().put("name", "beacon_email_draft")).put("arguments", JSONObject().put("name", "beacon_email_draft").toString())
-        assertEquals(id, emailDraftOf(wrapped.put("result", ok), null)!!.id)
+        // Hermes' meta-tool carries the call it ran, alone or as a list of one.
+        val inner = JSONObject().put("name", "beacon_email_draft").put("arguments", draftArguments)
+        for (sent in listOf(inner, JSONObject().put("calls", JSONArray(listOf(inner))))) assertEquals(card, emailDraftOf(step("tool_call", sent, ok), null))
         // A refused draft, a draft still being written, and every other step stay ordinary steps.
         assertNull(emailDraftOf(step("beacon_email_draft", draftArguments, """{"error": "to is required"}"""), null))
         assertNull(emailDraftOf(step("beacon_email_draft", draftArguments), null))
@@ -108,6 +113,8 @@ class EmailDraftTest {
         // A status the app does not know is a plain draft, never a claim about sending.
         assertEquals("draft", EmailDraft.parse(view(status = "teleported")).status)
         assertTrue(EmailDraft.parse(view(canSend = null)).canSend)
+        assertEquals(0L, EmailDraft.parse(view()).undoMillis)
+        assertEquals(5_000L, EmailDraft.parse(view(status = "sending", undoMs = 5_000)).undoMillis)
     }
 
     @Test fun theCopyTextIsTheWholeEmail() {
@@ -229,6 +236,119 @@ class EmailDraftTest {
         assertEquals(listOf("Send the email \"Friday review\""), chat.said)
         assertNull(model.send(chat.ask))
         assertEquals(listOf("read", "send:1"), api.calls)
+    }
+
+    @Test fun aSendWhoseChatWasLeftBeforeHermesAnsweredIsTakenBackAndNotSaid() = runTest {
+        val chat = Chat()
+        val api = FakeApi().apply {
+            send = { chat.free = false; view(status = "sending", via = "hermes", undoMs = EMAIL_UNDO_MILLIS.toInt()) }
+            cancel = { view(via = "hermes") }
+        }
+        val model = loaded(api, view(via = "hermes"))
+        model.send(chat.ask)!!.join()
+        assertEquals("said in the chat that is open by then", emptyList<String>(), chat.said)
+        assertEquals(listOf("read", "send:1", "cancel:1"), api.calls)
+        assertEquals("draft", model.state.value.draft.status)
+        assertEquals(DraftProblem.Unsaid, model.state.value.problem)
+    }
+
+    @Test fun aFiveSecondUndoSendAsksHermesAtOnceAndUndoStillTakesItBack() = runTest {
+        val chat = Chat()
+        val api = FakeApi().apply {
+            send = { view(status = "sending", via = "hermes", undoMs = EMAIL_UNDO_MILLIS.toInt()) }
+            cancel = { view(status = "draft", via = "hermes") }
+        }
+        val model = loaded(api, view(via = "hermes"))
+        model.send(chat.ask)!!.join()
+        assertEquals("sending", model.state.value.draft.status)
+        assertEquals(EMAIL_UNDO_MILLIS, model.state.value.draft.undoMillis)
+        assertEquals(listOf("Send the email \"Friday review\""), chat.said)
+
+        val watching = launch { model.watch() }
+        model.undo()!!.join()
+        assertEquals("draft", model.state.value.draft.status)
+        assertEquals(0L, model.state.value.draft.undoMillis)
+        assertEquals(listOf("read", "send:1", "cancel:1"), api.calls)
+        assertEquals(listOf("Send the email \"Friday review\""), chat.said)
+        watching.cancel()
+        watching.join()
+    }
+
+    @Test fun aFiveSecondUndoSendCanBeCancelledBeforeAMailToolRuns() = runTest {
+        val chat = Chat()
+        val api = FakeApi().apply {
+            send = { view(status = "sending", via = "tool", undoMs = EMAIL_UNDO_MILLIS.toInt()) }
+            cancel = { view(status = "draft", via = "tool") }
+        }
+        val model = loaded(api, view(via = "tool"))
+        model.send(chat.ask)!!.join()
+        assertEquals("sending", model.state.value.draft.status)
+        assertEquals(EMAIL_UNDO_MILLIS, model.state.value.draft.undoMillis)
+
+        model.undo()!!.join()
+        assertEquals("draft", model.state.value.draft.status)
+        assertEquals(0L, model.state.value.draft.undoMillis)
+        assertEquals(listOf("read", "send:1", "cancel:1"), api.calls)
+        assertEquals(emptyList<String>(), chat.said)
+    }
+
+    @Test fun theTapAsksHermesImmediatelyAndTheCardStillWatches() = runTest {
+        val chat = Chat()
+        val api = FakeApi().apply {
+            send = { view(status = "sending", via = "hermes", undoMs = EMAIL_UNDO_MILLIS.toInt()) }
+        }
+        val model = loaded(api, view(via = "hermes"))
+        api.read = { view(status = "sent", via = "hermes") }
+        model.send(chat.ask)!!.join()
+        assertEquals(listOf("Send the email \"Friday review\""), chat.said)
+        val watching = launch { model.watch() }
+        advanceTimeBy(EMAIL_UNDO_MILLIS)
+        runCurrent()
+        advanceTimeBy(DRAFT_POLL_MILLIS)
+        runCurrent()
+        watching.join()
+        assertEquals("sent", model.state.value.draft.status)
+        assertEquals(1, chat.said.size)
+    }
+
+    @Test fun undoIsUnavailableWithoutAnUndoWindowOrAfterCancellation() = runTest {
+        val api = FakeApi().apply { send = { view(status = "sending") } }
+        val model = loaded(api)
+        model.send(Chat().ask)!!.join()
+        assertNull(model.undo())
+        assertEquals(listOf("read", "send:1"), api.calls)
+    }
+
+    @Test fun aLateUndoRefreshesTheCardAndSaysAlreadySent() = runTest {
+        for (status in listOf("sending", "sent")) {
+            val chat = Chat()
+            val api = FakeApi().apply {
+                send = { view(status = "sending", via = "hermes", undoMs = EMAIL_UNDO_MILLIS.toInt()) }
+                cancel = { throw ApiFailure(409, "The Undo window has ended.", true) }
+            }
+            val model = loaded(api, view(via = "hermes"))
+            model.send(chat.ask)!!.join()
+            api.read = { view(status = status, via = "hermes") }
+            model.undo()!!.join()
+            runCurrent()
+            assertEquals(listOf("Send the email \"Friday review\""), chat.said)
+            assertEquals(status, model.state.value.draft.status)
+            assertEquals(DraftProblem.TooLate, model.state.value.problem)
+            assertEquals(listOf("read", "send:1", "cancel:1", "read"), api.calls)
+        }
+    }
+
+    @Test fun anUndoThatFailsForADoorOrServerErrorUsesTheOfflineReason() = runTest {
+        for (status in listOf(404, 500, 503)) {
+            val api = FakeApi().apply {
+                send = { view(status = "sending", via = "hermes", undoMs = EMAIL_UNDO_MILLIS.toInt()) }
+                cancel = { throw ApiFailure(status, "This draft changed.", true) }
+            }
+            val model = loaded(api, view(via = "hermes"))
+            model.send(Chat().ask)!!.join()
+            model.undo()!!.join()
+            assertEquals(status.toString(), DraftProblem.Offline, model.state.value.problem)
+        }
     }
 
     @Test fun aBusyComposerStopsTheSendBeforeHermesIsToldAnything() = runTest {

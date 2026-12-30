@@ -1,5 +1,8 @@
 package dev.hermes.android
 
+import dev.hermes.android.core.string
+import org.json.JSONObject
+
 /** How long (ms, the phone's real clock) taps on an approval or question card are ignored after its buttons move. Device tests widen it so a slow emulator cannot outrun it. */
 internal object PromptSettleWindow { @Volatile var ms = 400L }
 
@@ -10,17 +13,17 @@ internal object PromptSettleWindow { @Volatile var ms = 400L }
  *
  * It decides at click time and never disables the buttons, so scrolling past a card does not make them flicker; a click with no finger (an accessibility click) counts only the time since the last move.
  */
-internal class PromptSettle(private val window: () -> Long = { PromptSettleWindow.ms }) {
+internal class PromptSettle(private val turnedIn: Boolean = false, private val window: () -> Long = { PromptSettleWindow.ms }) {
     @Volatile private var placed: FloatArray? = null
     @Volatile private var movedAt = NEVER
     @Volatile private var pressedAt = NEVER
     @Volatile private var releasedAt = NEVER
 
-    /** The buttons' place in the window. The first report is where they are, not a move; any later change is. */
+    /** The buttons' place in the window. The first report is where they are, not a move, unless the card came with another chat ([turnedIn]) and that chat's picture still covers it; any later change is. */
     fun placed(x: Float, y: Float, width: Int, height: Int, now: Long) {
         val before = placed
         placed = floatArrayOf(x, y, width.toFloat(), height.toFloat())
-        if (before != null && (kotlin.math.abs(before[0] - x) > JITTER || kotlin.math.abs(before[1] - y) > JITTER || before[2] != width.toFloat() || before[3] != height.toFloat())) movedAt = now
+        if (if (before == null) turnedIn else (kotlin.math.abs(before[0] - x) > JITTER || kotlin.math.abs(before[1] - y) > JITTER || before[2] != width.toFloat() || before[3] != height.toFloat())) movedAt = now
     }
     fun pressed(now: Long) { pressedAt = now }
     fun released(now: Long) { releasedAt = now }
@@ -49,6 +52,12 @@ internal const val PROMPT_ALREADY_ANSWERED_NOTICE = "This request was already an
 /** What the owner is told when an answer did not go and the chat it was for is no longer the one this call belongs to (it was reselected, or the connection was replaced). */
 internal fun lostAnswerNotice(sameChat: Boolean): String =
     if (sameChat) "Your answer didn't go. Try again." else "Your answer didn't go. Open that chat to answer again."
+
+internal fun acceptedClarificationAnswer(receipt: JSONObject): Boolean = when (receipt.string("status")) {
+    "resolved", "ok", "answered" -> true
+    "" -> receipt.optBoolean("ok")
+    else -> false
+}
 
 /** Hermes took no answer from this tap because the request was already settled: it ended, or another phone answered first. Blank when the answer was taken. */
 internal fun promptAnswerNotice(status: String): String = when (status) {

@@ -1,5 +1,7 @@
 package dev.hermes.android.ui
 
+import dev.hermes.android.phone.joinDots
+
 import androidx.compose.animation.*
 import androidx.compose.animation.core.*
 import androidx.compose.foundation.background
@@ -7,6 +9,7 @@ import androidx.compose.foundation.border
 import androidx.compose.material3.LocalMinimumInteractiveComponentSize
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.gestures.awaitEachGesture
 import androidx.compose.foundation.gestures.awaitFirstDown
@@ -40,15 +43,12 @@ import androidx.compose.ui.AbsoluteAlignment
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.draw.blur
 import androidx.compose.ui.draw.drawWithContent
-import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Rect
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.lerp
 import androidx.compose.ui.graphics.luminance
@@ -67,7 +67,10 @@ import androidx.compose.ui.semantics.clearAndSetSemantics
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.heading
 import androidx.compose.ui.semantics.hideFromAccessibility
+import androidx.compose.ui.semantics.isTraversalGroup
+import androidx.compose.ui.semantics.onClick
 import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.semantics.traversalIndex
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Constraints
 import androidx.compose.ui.unit.Dp
@@ -80,9 +83,13 @@ import dev.hermes.android.QueueBoxAction
 import dev.hermes.android.core.QueuedMessage
 import dev.hermes.android.CHAT_GONE_OUTCOME
 import dev.hermes.android.queueBoxAction
+import dev.hermes.android.savingLocally
 import dev.hermes.android.queueBoxSaysNotSent
 import dev.hermes.android.queueButtonLabel
+import dev.hermes.android.sendAtPending
 import dev.hermes.android.waitingForConnection
+import dev.hermes.android.waitsForBeaconReopen
+import dev.hermes.android.isNoteCompletion
 import kotlin.math.PI
 import kotlin.math.roundToInt
 import kotlin.math.sin
@@ -107,7 +114,7 @@ internal enum class BusyIntent { Steer, Queue, Command }
 
 /**
  * The intent for these words: a typed /queue queues, a slash command runs, files can only wait, and so does anything typed while Hermes asks a
- * question (a steer would sit unseen behind the question card); otherwise the owner's choice. Same rule as [busyComposerCaption].
+ * question (a steer would sit unseen behind the question card); otherwise the owner's choice.
  */
 internal fun busyIntent(slash: Boolean, hasFiles: Boolean, busyAction: String, explicitQueue: Boolean, question: Boolean = false): BusyIntent = when {
     explicitQueue -> BusyIntent.Queue
@@ -123,18 +130,34 @@ internal fun busyIntentFlips(slash: Boolean, hasFiles: Boolean, explicitQueue: B
  * A box row's one action. While Hermes asks a question a waiting message is not offered as a steer (steerQueued would leave it queued); a message
  * that never left the phone (offline) goes by itself once Hermes answers, so it has no Retry (Root msg_79062e2ac91f): swipe or Remove still work.
  */
-internal fun queueRowAction(item: QueuedMessage, replying: Boolean, question: Boolean): QueueBoxAction = when {
+internal fun queueRowAction(item: QueuedMessage, replying: Boolean, question: Boolean, refused: Boolean = false, maySteer: Boolean = !question): QueueBoxAction = when {
+    // Row 512: a message the plugin itself refused with a 403 offers Hermes' own connection check, and only while it waits (once sent, removed or
+    // cancelled it is an ordinary row again: Retry or nothing).
+    item.waitingForConnection() && item.held.isNotBlank() && !item.waitsForBeaconReopen() ->
+        if (replying || item.sendAtPending()) QueueBoxAction.None else QueueBoxAction.Send
+    refused && item.waitingForConnection() -> QueueBoxAction.CheckConnection
     item.waitingForConnection() -> QueueBoxAction.None
-    else -> queueBoxAction(item, replying).let { if (question && it == QueueBoxAction.Steer) QueueBoxAction.None else it }
+    else -> queueBoxAction(item, replying).let { if (!maySteer && it == QueueBoxAction.Steer) QueueBoxAction.None else it }
 }
+
+/** Row 512: the line of a message the plugin itself refused (a 403 at the door), and the button beside it, which opens Hermes' own connection check (Settings). */
+internal const val SOCKET_REFUSED_LINE = "Not sent yet. Hermes refuses the connection."
+internal const val SOCKET_REFUSED_ACTION = "Check connection"
 
 /**
  * The words at the foot of a box row's ghost, where a sent bubble shows its time (Root msg_79062e2ac91f): "Not sent" alone for a message Hermes
- * cancelled before it started, "Not sent · <why>" for a file that did not get through or a deleted chat, "Offline" for one that never left the
- * phone; none for a waiting or held one. Each word is a catalogue key.
+ * cancelled before it started, "Not sent · <why>" for a file that did not get through or a deleted chat, "Offline" or "Waiting" for one that never left the
+ * phone; none for a held one or one behind a reply. Each word is a catalogue key. Row 512: a message the plugin itself refused (a 403 at the door) says so
+ * instead of Offline, while it waits to go by itself, and the ones queued behind it say nothing rather than the phone's own Offline beside it.
  */
-internal fun queueRowNote(item: QueuedMessage): List<String> = when {
-    item.waitingForConnection() -> listOf("Offline")
+internal fun queueRowNote(item: QueuedMessage, refused: Boolean = false, behindRefusal: Boolean = false, offline: Boolean = true): List<String> = when {
+    item.waitingForConnection() && item.held.isBlank() && refused -> listOf(SOCKET_REFUSED_LINE)
+    // The saved retry reason outlives the outage while the box drains, and Hermes can answer while its live link does not: the row still says it waits.
+    // One typed while Beacon's chat still opens waits as well: an opening that fails makes it a "Not sent" row of its own.
+    item.waitingForConnection() && (item.held.isBlank() || item.waitsForBeaconReopen()) -> if (behindRefusal) emptyList() else listOf(if (offline) "Offline" else "Waiting")
+    // 214 (UX-IDEAS-R2): an upload cannot fail for a row with no file. A text-only row whose link was spent three times is plainly Not sent,
+    // which is the same words a cancelled message gets, because the owner's next step is the same: Send it again.
+    item.fileNotSent() && item.attachments.isEmpty() -> listOf("Not sent")
     item.fileNotSent() -> listOf("Not sent", "Upload failed")
     item.notSent() && item.outcome == CHAT_GONE_OUTCOME -> listOf("Not sent", "Its chat was deleted")
     item.notSent() -> listOf("Not sent")
@@ -145,17 +168,31 @@ internal fun queueRowNote(item: QueuedMessage): List<String> = when {
 internal enum class QueueRowLook { Waiting, Held, NotSent, Offline }
 
 /**
+ * 214 (UX-IDEAS-R2): what a row whose file could not get through can still do beside its Send, which tries that same file again. Its words can go
+ * without it ([SendWithoutFile]); a row that holds only the file has no words to send, and its file cannot pass, so it offers to remove it
+ * ([RemoveFile]). Nothing else has a file action.
+ */
+internal enum class QueueFileAction { SendWithoutFile, RemoveFile, None }
+
+internal fun queueFileAction(item: QueuedMessage): QueueFileAction = when {
+    !item.fileNotSent() || item.attachments.isEmpty() -> QueueFileAction.None
+    item.text.isNotBlank() -> QueueFileAction.SendWithoutFile
+    else -> QueueFileAction.RemoveFile
+}
+
+/**
  * A Stop holds what waits behind the stopped reply until the owner's Send (Root msg_3131d7be908c: never stuck). Its row says it waits for them, not the
  * reply's "Interrupted", which stays on the reply.
  */
 internal fun heldForYou(held: String): Boolean = dev.hermes.android.data.TurnLine.decode(held).phone == TURN_STOPPED
 
-internal fun queueRowLook(item: QueuedMessage): QueueRowLook = when {
+internal fun queueRowLook(item: QueuedMessage, nowMs: Long = System.currentTimeMillis()): QueueRowLook = when {
     // A row on its way to the chat (sending, or Hermes has it) is the owner's message going, never "Not sent" (UX-REVIEW-FINAL-129 P0-1).
     !item.inBox() -> QueueRowLook.Waiting
+    item.held.isNotBlank() && !item.waitsForBeaconReopen() && !item.fileNotSent() -> QueueRowLook.Held
     item.waitingForConnection() -> QueueRowLook.Offline
     queueBoxSaysNotSent(item) -> QueueRowLook.NotSent
-    item.held.isNotBlank() -> QueueRowLook.Held
+    item.sendAtPending(nowMs) -> QueueRowLook.Held
     else -> QueueRowLook.Waiting
 }
 
@@ -211,7 +248,7 @@ internal fun joinedSteer(queued: List<QueuedMessage>, messages: List<Message>, r
     if (!replying) return null
     val steer = queued.lastOrNull { it.kind == "steer" && it.state == "accepted" && it.rowId.isBlank() && it.text.isNotBlank() } ?: return null
     val since = maxOf(steer.createdAt, steer.sentAt)
-    val newerPrompt = messages.any { it.role == "user" && it.displayKind != "steer" && epochMillis(it.recordedAt) > since } ||
+    val newerPrompt = messages.any { (it.isNoteCompletion || it.role == "user" && it.displayKind != "steer") && epochMillis(it.recordedAt) > since } ||
         queued.any { it.kind == "queue" && it.state in setOf("sending", "accepted", "sent", "settled") && it.createdAt > since }
     return steer.takeUnless { newerPrompt }
 }
@@ -383,28 +420,14 @@ private fun fieldToBubble(t: Float): RoundedCornerShape {
     val motion = rememberNativeMotionEnabled()
     val shown = remember(steer.id) { MutableTransitionState(!motion) }.apply { targetState = true }
     val description = uiText("Steer") + ": " + steer.text
-    AnimatedVisibility(shown, enter = if (motion) expandVertically(tween(280, easing = FastOutSlowInEasing), expandFrom = Alignment.Top) + fadeIn(tween(220, 80)) else EnterTransition.None, exit = ExitTransition.None) {
-        Row(Modifier.padding(bottom = 6.dp).height(IntrinsicSize.Min).clip(RoundedCornerShape(8.dp)).background(scheme.primary.copy(alpha = .13f))
+    AnimatedVisibility(shown, enter = if (motion) expandVertically(tween(BeaconMotion.Emphasis, easing = FastOutSlowInEasing), expandFrom = Alignment.Top) + fadeIn(tween(BeaconMotion.Standard, 80)) else EnterTransition.None, exit = ExitTransition.None) {
+        Row(Modifier.padding(bottom = 6.dp).height(IntrinsicSize.Min).clip(RoundedCornerShape(BeaconCorners.Chip)).background(scheme.primary.copy(alpha = .13f))
             .testTag("steer-quote:${steer.id}").clearAndSetSemantics { contentDescription = description }, verticalAlignment = Alignment.CenterVertically) {
             Box(Modifier.width(3.dp).fillMaxHeight().background(scheme.primary))
             Icon(Icons.AutoMirrored.Rounded.AltRoute, null, Modifier.padding(start = 8.dp).size(14.dp), tint = scheme.primary)
             Text(steer.text, Modifier.padding(start = 6.dp, end = 10.dp, top = 5.dp, bottom = 5.dp), style = MaterialTheme.typography.labelMedium.contentDirection(),
                 color = scheme.onSurfaceVariant, maxLines = 1, overflow = TextOverflow.Ellipsis)
         }
-    }
-}
-
-/** One gold glow on the reply a steer just joined, keyed by that steer (motion off: none). */
-@Composable internal fun Modifier.steerJoinGlow(steerId: String?): Modifier {
-    if (steerId == null) return this
-    val motion = rememberNativeMotionEnabled()
-    val glow = remember(steerId) { Animatable(if (motion) 1f else 0f) }
-    LaunchedEffect(steerId, motion) { if (motion) glow.animateTo(0f, tween(1_100, delayMillis = 140, easing = LinearOutSlowInEasing)) }
-    val gold = MaterialTheme.colorScheme.primary
-    return drawWithContent {
-        drawContent()
-        val a = glow.value
-        if (a > 0f) drawRoundRect(gold.copy(alpha = .75f * a), cornerRadius = CornerRadius(18.dp.toPx()), style = Stroke((1.5f + 2.5f * a).dp.toPx()))
     }
 }
 
@@ -422,18 +445,6 @@ private fun fieldToBubble(t: Float): RoundedCornerShape {
 
 @Composable internal fun busyIntentTone(intent: BusyIntent?): Color =
     if (intent == BusyIntent.Queue) MaterialTheme.colorScheme.tertiary else MaterialTheme.colorScheme.primary
-
-/** A glyph or word changing in place (Steer, Queue, Send, Stop): it crossfades with a little scale and blur, never a hard swap (owner's reference). */
-internal fun glyphSwap(motion: Boolean): ContentTransform =
-    if (!motion) EnterTransition.None togetherWith ExitTransition.None
-    else (scaleIn(tween(220, easing = FastOutSlowInEasing), .7f) + fadeIn(tween(180))) togetherWith (scaleOut(tween(160), .7f) + fadeOut(tween(140)))
-
-/** The blur half of [glyphSwap]: sharp at rest, soft while it comes and goes (Android 12+; earlier phones get the scale and fade). */
-@Composable internal fun Modifier.glyphBlur(scope: AnimatedVisibilityScope, motion: Boolean): Modifier {
-    if (!motion) return this
-    val blur by scope.transition.animateDp(transitionSpec = { tween(200) }, label = "glyph-blur") { if (it == EnterExitState.Visible) 0.dp else 6.dp }
-    return this.blur(blur, androidx.compose.ui.draw.BlurredEdgeTreatment.Unbounded)
-}
 
 /** Accepted, sent, answered: the tick pulses once as it changes (never on first show; motion off, none). */
 @Composable internal fun Modifier.tickPulse(tick: Any?): Modifier {
@@ -463,7 +474,7 @@ internal fun busyIntentIcon(intent: BusyIntent?): ImageVector = when (intent) {
 @Composable internal fun BusyIntentChip(intent: BusyIntent, flips: Boolean, onFlip: (String) -> Unit, modifier: Modifier = Modifier) {
     val haptic = LocalHapticFeedback.current
     val motion = rememberNativeMotionEnabled()
-    val tone by animateColorAsState(busyIntentTone(intent), if (motion) tween(220) else snap(), label = "intent-tone")
+    val tone by animateColorAsState(busyIntentTone(intent), if (motion) tween(BeaconMotion.Standard) else snap(), label = "intent-tone")
     val chip = lerp(MaterialTheme.colorScheme.surfaceContainerHigh, tone, .2f)
     val ink = readableInk(tone) { listOf(chip) }
     val flipLabel = uiText(if (intent == BusyIntent.Steer) "Queue" else "Steer")
@@ -487,17 +498,21 @@ internal fun busyIntentIcon(intent: BusyIntent?): ImageVector = when (intent) {
 
 // ---------------------------------------------------------------- the tray: waiting messages as ghosts of the owner's bubbles
 
-@Composable private fun QueueStackHeader(count: Int, forYou: Boolean) {
+@Composable private fun QueueStackHeader(count: Int, forYou: Boolean, paused: Boolean, onResume: () -> Unit) {
     val quiet = MaterialTheme.colorScheme.onSurfaceVariant
-    // Root msg_3131d7be908c: when everything in the box waits for the owner's Send, the box says so.
-    val label = if (forYou) uiText("Waiting for you") else uiText("Queued")
-    // Owner, 30 Nov (Root msg_3dffc1c6a332): a light strip above the composer, not a card; the header is a small label.
-    Row(Modifier.padding(start = 12.dp, end = 12.dp).testTag("queue-header").clearAndSetSemantics { heading(); contentDescription = "$label, $count" },
-        verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(5.dp)) {
-        Icon(if (forYou) Icons.Rounded.Pause else Icons.AutoMirrored.Rounded.PlaylistAdd, null, Modifier.size(14.dp), tint = quiet)
-        Text(label, style = MaterialTheme.typography.labelSmall, color = quiet)
-        Box(Modifier.clip(CircleShape).background(MaterialTheme.colorScheme.surfaceContainerHighest).padding(horizontal = 6.dp)) {
-            Text("$count", style = nativeMetadataStyle(), color = MaterialTheme.colorScheme.onSurface)
+    val label = uiText(if (paused) "Paused" else if (forYou) "Waiting for you" else "Queued")
+    Row(Modifier.fillMaxWidth().padding(horizontal = 12.dp), verticalAlignment = Alignment.CenterVertically) {
+        Row(Modifier.weight(1f).heightIn(min = 18.dp).testTag("queue-header").clearAndSetSemantics {
+            heading(); contentDescription = if (count == 0) label else "$label, $count"
+        }, verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(5.dp)) {
+            Icon(if (paused || forYou) Icons.Rounded.Pause else Icons.AutoMirrored.Rounded.PlaylistAdd, null, Modifier.size(14.dp), tint = quiet)
+            Text(label, style = MaterialTheme.typography.labelSmall, color = quiet, maxLines = 1, overflow = TextOverflow.Ellipsis)
+            if (count > 0) Box(Modifier.clip(CircleShape).background(MaterialTheme.colorScheme.surfaceContainerHighest).padding(horizontal = 6.dp)) {
+                Text("$count", style = nativeMetadataStyle(), color = MaterialTheme.colorScheme.onSurface)
+            }
+        }
+        if (paused) CompositionLocalProvider(LocalMinimumInteractiveComponentSize provides Dp.Unspecified) {
+            QueueChip(Icons.Rounded.PlayArrow, uiText("Resume"), MaterialTheme.colorScheme.primary, "queue-resume", onResume)
         }
     }
 }
@@ -508,9 +523,9 @@ internal fun busyIntentIcon(intent: BusyIntent?): ImageVector = when (intent) {
  * toward its start removes it (with Undo). Its one action (Steer while a reply runs, otherwise Send; Retry when it was not sent) and Remove sit on
  * the other side. [departing] rows are leaving for the chat: a running line and no actions. Nothing here has reached the agent.
  */
-@Composable internal fun QueueStack(vm: BeaconViewModel, items: List<QueuedMessage>, replying: Boolean, question: Boolean, departing: Set<String>, looking: String? = null,
-                                    head: String?, onRemove: (QueuedMessage) -> Unit, modifier: Modifier = Modifier, holdShownAbove: Boolean = false,
-                                    justLeft: Set<String> = emptySet(), wide: Boolean = false) {
+@Composable internal fun QueueStack(vm: BeaconViewModel, items: List<QueuedMessage>, replying: Boolean, maySteer: Boolean, departing: Set<String>, looking: String? = null,
+                                    head: String?, onRemove: (QueuedMessage) -> Unit, modifier: Modifier = Modifier,
+                                    justLeft: Set<String> = emptySet(), wide: Boolean = false, connected: Boolean = true, paused: Boolean = false) {
     val motion = rememberNativeMotionEnabled()
     val handOff = LocalHandOff.current
     // P0-1: a copy of a message on its way is drawn only while it waits for its flight (leaving this frame, or held); after that the chat draws the
@@ -532,6 +547,9 @@ internal fun busyIntentIcon(intent: BusyIntent?): ImageVector = when (intent) {
     val waiting = shown.filterNot { it.id in departing }
     val order = queueOrder(waiting)
     val box = waiting.filter { it.inBox() }
+    // Row 512: the place of the waiting row Hermes refused at the door, so the rows queued behind it stay quiet instead of saying Offline beside it.
+    val offline = !connected || LocalOfflineBannerShown.current
+    val refusedAt = box.indexOfFirst { vm.refusedAtTheDoor(it) && it.waitingForConnection() }
     fun movable(item: QueuedMessage) = item.id !in departing && queueRowLook(item) == QueueRowLook.Waiting && item.state == "queued"
     // The gesture outlives a composition: its handlers read the tray's order and rows now, never as they were at the first frame.
     val currentItems by rememberUpdatedState(items)
@@ -567,10 +585,10 @@ internal fun busyIntentIcon(intent: BusyIntent?): ImageVector = when (intent) {
         if (to >= 0) vm.moveQueued(id, to)
         if (motion && from != 0f) scope.launch { settling = id; settle.snapTo(from); settle.animateTo(0f, spring(dampingRatio = .6f, stiffness = Spring.StiffnessMediumLow)); settling = null }
     }
-    Surface(modifier.fillMaxWidth().testTag("queue-box"), shape = RoundedCornerShape(16.dp), color = trayColor()) {
+    Surface(modifier.fillMaxWidth().testTag("queue-box"), shape = RoundedCornerShape(BeaconCorners.Card), color = trayColor()) {
         Column(Modifier.padding(top = 4.dp, bottom = 2.dp)) {
             // P0-1 fix 2: every row the tray shows counts, a leaving one too, so the count drops only when the row has gone.
-            QueueStackHeader(shown.count { !hidden(it.id) }, forYou = box.isNotEmpty() && box.all { queueRowLook(it) == QueueRowLook.Held })
+            QueueStackHeader(shown.count { !hidden(it.id) }, forYou = box.isNotEmpty() && box.all { it.sendAtMs <= 0L && queueRowLook(it) == QueueRowLook.Held }, paused = paused) { vm.resumeQueue() }
             // P2-3: on a wide screen ([wide], the composer's width) a row's pill and × sit next to its message, not across the tray from it.
             Box {
             // Owner, 30 Nov (Root msg_47e0ddaa28f5): the box grows by one-line rows and scrolls past about three; it never lifts the chat by more.
@@ -585,9 +603,9 @@ internal fun busyIntentIcon(intent: BusyIntent?): ImageVector = when (intent) {
                         up = if (movable(item) && index > 0) ({ vm.moveQueued(item.id, index - 1) }) else null,
                         down = if (movable(item) && index in 0 until box.lastIndex) ({ vm.moveQueued(item.id, index + 1) }) else null,
                     )
-                    val motionModifier = if (motion && !lifted) Modifier.animateItem(fadeInSpec = tween(220), placementSpec = spring(stiffness = Spring.StiffnessMediumLow, visibilityThreshold = IntOffset.VisibilityThreshold), fadeOutSpec = if (item.id in departing) null else tween(150))
+                    val motionModifier = if (motion && !lifted) Modifier.animateItem(fadeInSpec = tween(BeaconMotion.Standard), placementSpec = spring(stiffness = Spring.StiffnessMediumLow, visibilityThreshold = IntOffset.VisibilityThreshold), fadeOutSpec = if (item.id in departing) null else tween(BeaconMotion.Quick))
                         else Modifier.animateItem(null, null, null)
-                    QueueStackRow(vm, item, replying, question, order[item.id], item.id in departing, hidden(item.id), head, item.id == looking, wide, !holdShownAbove, moves, onRemove,
+                    QueueStackRow(vm, item, replying, maySteer, order[item.id], item.id in departing, hidden(item.id), head, item.id == looking, wide, refusedAt >= 0 && index > refusedAt, offline, moves, onRemove, paused,
                         motionModifier.zIndex(if (lifted) 1f else 0f).graphicsLayer {
                             if (lifted) {
                                 translationY = if (item.id == dragging) visual(item.id, dragOffset) else settle.value
@@ -610,18 +628,20 @@ internal fun busyIntentIcon(intent: BusyIntent?): ImageVector = when (intent) {
 private class RowMoves(val lift: (() -> Unit)?, val drag: (Float) -> Unit, val drop: () -> Unit, val up: (() -> Unit)?, val down: (() -> Unit)?)
 
 /** The Undo of a removed message, for a few seconds where the tray was: its word and one button. */
-@Composable internal fun QueueUndo(onUndo: () -> Unit, modifier: Modifier = Modifier) {
-    Row(modifier.fillMaxWidth().clip(RoundedCornerShape(20.dp)).background(trayColor()).padding(start = 16.dp, end = 4.dp).heightIn(min = 48.dp).testTag("queue-undo"),
+@Composable internal fun QueueUndo(onUndo: () -> Unit, modifier: Modifier = Modifier, message: String? = null,
+    icon: androidx.compose.ui.graphics.vector.ImageVector = Icons.Rounded.DeleteOutline) {
+    Row(modifier.fillMaxWidth().clip(RoundedCornerShape(BeaconCorners.Bubble)).background(trayColor()).padding(start = 16.dp, end = 4.dp).heightIn(min = 48.dp).testTag("queue-undo"),
         verticalAlignment = Alignment.CenterVertically) {
-        Icon(Icons.Rounded.DeleteOutline, null, Modifier.size(16.dp), tint = MaterialTheme.colorScheme.onSurfaceVariant)
-        Text(uiText("Removed."), Modifier.weight(1f).padding(start = 8.dp), style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
+        Icon(icon, null, Modifier.size(16.dp), tint = MaterialTheme.colorScheme.onSurfaceVariant)
+        Text(message ?: uiText("Removed."), Modifier.weight(1f).padding(start = 8.dp), style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
         TextButton(onClick = onUndo, modifier = Modifier.testTag("queue-undo-button")) { Text(uiText("Undo")) }
     }
 }
 
-@Composable private fun QueueStackRow(vm: BeaconViewModel, item: QueuedMessage, replying: Boolean, question: Boolean, number: Int?, departing: Boolean, hidden: Boolean, head: String?,
-                                      looking: Boolean, wide: Boolean, holdLine: Boolean, moves: RowMoves, onRemove: (QueuedMessage) -> Unit, modifier: Modifier) {
+@Composable private fun QueueStackRow(vm: BeaconViewModel, item: QueuedMessage, replying: Boolean, maySteer: Boolean, number: Int?, departing: Boolean, hidden: Boolean, head: String?,
+                                      looking: Boolean, wide: Boolean, behindRefusal: Boolean, offline: Boolean, moves: RowMoves, onRemove: (QueuedMessage) -> Unit, paused: Boolean, modifier: Modifier) {
     val look = queueRowLook(item)
+    val refused = vm.refusedAtTheDoor(item)
     val scheme = MaterialTheme.colorScheme
     val words = item.text.ifBlank { uiText("Attachment") }
     val handOff = LocalHandOff.current
@@ -640,7 +660,7 @@ private class RowMoves(val lift: (() -> Unit)?, val drag: (Float) -> Unit, val d
     var height by remember { mutableIntStateOf(0) }
     var armed by remember(item.id) { mutableStateOf(false) }
     val toward = if (rtl) 1f else -1f
-    val swipeable = !departing
+    val swipeable = !departing && !item.savingLocally()
     val proven = item.notSent() || item.fileNotSent()
     // Doherty (owner's reference): a tap on the row's pill answers in the same frame with the row's running line, but only while the view
     // model is still carrying that tap out (its claim, or the drain's look at Hermes; REVIEW-5LANES-129 #11). A tap it refused at once (its
@@ -648,7 +668,7 @@ private class RowMoves(val lift: (() -> Unit)?, val drag: (Float) -> Unit, val d
     // shows it going, and only while it still is the head. Motion off: the same still line, with nothing moving.
     var carrying by remember(item.id) { mutableStateOf("") }
     val tapped = carrying == "steer" || carrying == "send" && head == item.id
-    val leaving = departing || tapped
+    val leaving = departing || tapped || item.savingLocally()
     // steer-129 part 4 (UX review P0-2): the same running line while a reopened chat asks whether the reply before this row ended; its actions
     // stay, so a look that hangs never takes Send or Remove away.
     val lookingHere = looking && item.state == "queued" && !leaving
@@ -658,9 +678,9 @@ private class RowMoves(val lift: (() -> Unit)?, val drag: (Float) -> Unit, val d
         if (job != null && job.isActive && (steer || head == item.id)) { carrying = if (steer) "steer" else "send"; job.invokeOnCompletion { carrying = "" } }
     }
     val removeFill = lerp(trayColor(), scheme.error, .55f)
-    @Composable fun row(menu: Modifier) {
+    @Composable fun row(menu: Modifier, heading: Modifier) {
         Box(modifier.fillMaxWidth().onSizeChanged { width = it.width; height = it.height }) {
-            if (swipe.value != 0f) Box(Modifier.matchParentSize().padding(horizontal = 8.dp, vertical = 3.dp).clip(RoundedCornerShape(18.dp))
+            if (swipe.value != 0f) Box(Modifier.matchParentSize().padding(horizontal = 8.dp, vertical = 3.dp).clip(RoundedCornerShape(BeaconCorners.Card))
                 .background(lerp(trayColor(), scheme.error, if (armed) .55f else .25f)), contentAlignment = Alignment.CenterEnd) {
                 Icon(Icons.Rounded.DeleteOutline, null, Modifier.padding(horizontal = 18.dp).size(20.dp), tint = readableInk(scheme.error) { listOf(removeFill) })
             }
@@ -671,7 +691,7 @@ private class RowMoves(val lift: (() -> Unit)?, val drag: (Float) -> Unit, val d
                         onDragEnd = {
                             val gone = swipe.value * toward > width * .4f
                             scope.launch {
-                                if (gone) { if (motion) swipe.animateTo(toward * width, tween(160)); currentRemove(currentItem) }
+                                if (gone) { if (motion) swipe.animateTo(toward * width, tween(BeaconMotion.Quick)); currentRemove(currentItem) }
                                 else if (motion) swipe.animateTo(0f, spring()) else swipe.snapTo(0f)
                                 armed = false
                             }
@@ -687,63 +707,79 @@ private class RowMoves(val lift: (() -> Unit)?, val drag: (Float) -> Unit, val d
                     }
                 })
                 .then(menu)
-                .then(if (departing) Modifier.testTag("queue-departing:${item.id}").clearAndSetSemantics { } else Modifier.testTag("queue-row:${item.id}")),
+                .then(if (departing) Modifier.testTag("queue-departing:${item.id}").clearAndSetSemantics { } else Modifier.testTag("queue-row:${item.id}").semantics { isTraversalGroup = true }),
                 verticalAlignment = Alignment.CenterVertically, horizontalArrangement = if (wide) Arrangement.End else Arrangement.Start) {
                 // Owner, 30 Nov: smaller controls to see; Compose still widens each to 48 dp to touch (ViewConfiguration.minimumTouchTargetSize).
                 if (!leaving) CompositionLocalProvider(LocalMinimumInteractiveComponentSize provides Dp.Unspecified) {
                     IconButton(onClick = { onRemove(item) }, modifier = Modifier.size(32.dp).testTag("queue-remove:${item.id}")) {
                         Icon(Icons.Rounded.Close, queueButtonLabel(uiText("Remove"), words), Modifier.size(16.dp), tint = scheme.onSurfaceVariant)
                     }
-                    when (queueRowAction(item, replying, question)) {
+                    // Row 512: a message Hermes refused at the door offers Hermes' own connection check instead of a Send that would only be refused again.
+                    val action = if (paused && !offline && item.waitingForConnection() && !item.waitsForBeaconReopen() && !item.sendAtPending()) QueueBoxAction.Send
+                        else queueRowAction(item, replying, question = offline || !maySteer, refused)
+                    when (action) {
+                        QueueBoxAction.CheckConnection -> QueueChip(Icons.Rounded.CheckCircle, uiText(SOCKET_REFUSED_ACTION), scheme.primary, "queue-check:${item.id}") { go(false) { vm.more("Connection doctor"); null } }
                         QueueBoxAction.Steer -> QueueChip(Icons.AutoMirrored.Rounded.AltRoute, uiText("Steer"), scheme.primary, "queue-steer:${item.id}") { go(true) { vm.steerQueued(item.id) } }
                         QueueBoxAction.Send -> QueueChip(Icons.Rounded.ArrowUpward, uiText("Send"), scheme.primary, "queue-send:${item.id}") { go(false) { vm.retryQueued(item.id) } }
                         QueueBoxAction.Retry -> QueueChip(Icons.Rounded.Refresh, uiText("Retry"), if (look == QueueRowLook.NotSent) scheme.error else scheme.primary, "queue-retry:${item.id}") { go(false) { vm.retryQueued(item.id) } }
                         QueueBoxAction.None -> Unit
                     }
+                    // 214: a row whose file could not get through says what can still go; a row that holds only that file offers to drop it.
+                    // REVIEW-LIVE-CHAT-S2 finding 9 (Root, 15 Dec): the chip says what it does, and TalkBack reads the same words.
+                    when (queueFileAction(item)) {
+                        QueueFileAction.SendWithoutFile -> QueueChip(Icons.Rounded.ArrowUpward, uiText("Send without file"), scheme.primary,
+                            "queue-send-words:${item.id}") { go(false) { vm.sendQueuedWithoutFile(item.id) } }
+                        QueueFileAction.RemoveFile -> QueueChip(Icons.Rounded.Close, uiText("Remove file"), scheme.error,
+                            "queue-remove-file:${item.id}") { onRemove(item) }
+                        QueueFileAction.None -> Unit
+                    }
                 }
                 if (!wide) Spacer(Modifier.weight(1f))
                 Box(Modifier.padding(start = 8.dp, top = 2.dp, bottom = 2.dp)) {
-                    GhostBubble(item, look, number, leaving || lookingHere, words, holdLine, Modifier.onGloballyPositioned { handOff?.noteRow(item.id, it.boundsInRoot()) }
+                    // Owner, 30 Nov: the row shows one line, so its label carries the whole message (the × and the pill name it shortly).
+                    val editLabel = "${uiText("Edit")} $words"
+                    val editAction = uiText("Edit")
+                    val upLabel = uiText("Move up"); val downLabel = uiText("Move down"); val removeLabel = uiText("Remove")
+                    // A tap on the row puts its words back in the composer (Edit); a long-press lifts a waiting message to drag it, or opens a refused one's menu:
+                    // the tap here takes the finger, so the menu's own long-press on the row behind never hears it.
+                    val openMenu = LocalMessageHold.current?.openMenu
+                    // TalkBack reads one "Edit <words>" here, with Move up, Move down and Remove as its actions; the same row is the
+                    // keyboard-focusable control, so its name and its focus belong to one node.
+                    val spoken = if (leaving) null else Modifier.testTag("queue-edit:${item.id}").then(heading).semantics(mergeDescendants = true) {
+                        contentDescription = editLabel
+                        traversalIndex = -1f
+                        if (!proven) customActions = listOfNotNull(
+                            moves.up?.let { up -> CustomAccessibilityAction(upLabel) { up(); true } },
+                            moves.down?.let { down -> CustomAccessibilityAction(downLabel) { down(); true } },
+                            CustomAccessibilityAction(removeLabel) { onRemove(item); true },
+                        )
+                    }.combinedClickable(onClickLabel = editAction, onLongClick = openMenu) { vm.editQueued(item.id) }
+                        .then(moves.lift?.let { lift -> Modifier.pointerInput(item.id) {
+                            awaitEachGesture {
+                                val down = awaitFirstDown(requireUnconsumed = false)
+                                val held = awaitLongPressOrCancellation(down.id) ?: return@awaitEachGesture
+                                lift()
+                                drag(held.id) { change -> currentMoves.drag(change.positionChange().y); change.consume() }
+                                currentMoves.drop()
+                            }
+                        } } ?: Modifier)
+                    GhostBubble(item, look, number, leaving || lookingHere, words, queueRowNote(item, refused, behindRefusal, offline), spoken = spoken, modifier = Modifier.onGloballyPositioned { handOff?.noteRow(item.id, it.boundsInRoot()) }
                         .then(if (tapped && !departing) Modifier.testTag("queue-sending:${item.id}") else if (lookingHere) Modifier.testTag("queue-looking:${item.id}") else Modifier))
-                    // A tap on the words puts them back in the composer (Edit); a long-press lifts a waiting message to drag it. TalkBack reads one
-                    // "Edit <words>" here, with Move up, Move down and Remove as its actions.
-                    if (!leaving) {
-                        // Owner, 30 Nov: the row shows one line, so its label carries the whole message (the × and the pill name it shortly).
-                        val editLabel = "${uiText("Edit")} $words"
-                        val upLabel = uiText("Move up"); val downLabel = uiText("Move down"); val removeLabel = uiText("Remove")
-                        Box(Modifier.matchParentSize().clip(bubbleShape(own = true, joinedTop = false, tail = true))
-                            .clickable(onClickLabel = uiText("Edit")) { vm.editQueued(item.id) }
-                            .then(moves.lift?.let { lift -> Modifier.pointerInput(item.id) {
-                                awaitEachGesture {
-                                    val down = awaitFirstDown(requireUnconsumed = false)
-                                    val held = awaitLongPressOrCancellation(down.id) ?: return@awaitEachGesture
-                                    lift()
-                                    drag(held.id) { change -> currentMoves.drag(change.positionChange().y); change.consume() }
-                                    currentMoves.drop()
-                                }
-                            } } ?: Modifier)
-                            .semantics {
-                                contentDescription = editLabel
-                                customActions = listOfNotNull(
-                                    moves.up?.let { up -> CustomAccessibilityAction(upLabel) { up(); true } },
-                                    moves.down?.let { down -> CustomAccessibilityAction(downLabel) { down(); true } },
-                                    CustomAccessibilityAction(removeLabel) { onRemove(item); true },
-                                )
-                            }.testTag("queue-edit:${item.id}"))
-                    }
                 }
             }
         }
     }
     // A message proven not sent opens message-menu-129's menu (Copy, Select text, Retry, Delete) on a long-press; waiting ones keep the drag.
     if (hidden) Box(modifier.fillMaxWidth().height(with(LocalDensity.current) { height.toDp() }))
-    else if (proven && !departing) FailedMessageActions(vm, item) { menu -> row(menu) } else row(Modifier)
+    else if (proven && !departing) FailedMessageActions(vm, item) { menu, heading -> row(menu, heading) } else row(Modifier, Modifier)
 }
 
 /** The owner's own bubble, waiting: its shape and side, translucent gold, its words, and at its foot where the time will be, its place in line or why it waits. */
-@Composable private fun GhostBubble(item: QueuedMessage, look: QueueRowLook, number: Int?, departing: Boolean, words: String, holdLine: Boolean, modifier: Modifier) {
+@Composable private fun GhostBubble(item: QueuedMessage, look: QueueRowLook, number: Int?, departing: Boolean, words: String, note: List<String>, spoken: Modifier?, modifier: Modifier) {
     val scheme = MaterialTheme.colorScheme
     val fill = ghostColor(look)
+    val clock = rememberB6Clock()
+    val sendAt = item.sendAtMs.takeIf { it > 0L }
     // P2-1 (owner, 30 Nov): in dark a waiting ghost has a thin gold edge, so it reads as "your gold, waiting" and not as a disabled grey-brown.
     val edge = if (look == QueueRowLook.Waiting && scheme.background.luminance() < .5f) Modifier.border(1.dp, scheme.primary.copy(alpha = .6f), bubbleShape(own = true, joinedTop = false, tail = true)) else Modifier
     val quiet = readableInk(scheme.onSurfaceVariant) { listOf(fill) }
@@ -766,14 +802,17 @@ private class RowMoves(val lift: (() -> Unit)?, val drag: (Float) -> Unit, val d
                 }
             }
         }
-        .padding(start = 12.dp, end = 10.dp, top = 4.dp, bottom = 4.dp)) {
+        // The whole bubble is the Edit control; the line below its words is read on its own.
+        .then(spoken ?: Modifier).padding(start = 12.dp, end = 10.dp, top = 4.dp, bottom = 4.dp)) {
         // Owner, 30 Nov (Root msg_47e0ddaa28f5): one line of words, ended with "…"; the whole message is its Edit label, and a tap opens it.
+        // Hidden words must stand inside [spoken]: alone in a list's row they make TalkBack stop at the whole row, silently.
         Row(verticalAlignment = Alignment.CenterVertically) {
             if (item.attachments.isNotEmpty()) Row(Modifier.padding(end = 6.dp), verticalAlignment = Alignment.CenterVertically) {
                 Icon(Icons.Rounded.AttachFile, null, Modifier.size(14.dp), tint = quiet)
                 if (item.attachments.size > 1) Text("${item.attachments.size}", style = MaterialTheme.typography.labelSmall, color = quiet)
             }
-            Text(words, Modifier.weight(1f, fill = false).testTag("queue-text:${item.id}"), style = MaterialTheme.typography.bodyMedium.contentDirection(),
+            Text(words, Modifier.weight(1f, fill = false).testTag("queue-text:${item.id}")
+                .then(if (spoken == null) Modifier else Modifier.semantics { hideFromAccessibility() }), style = MaterialTheme.typography.bodyMedium.contentDirection(),
                 color = scheme.onSurface, maxLines = 1, overflow = TextOverflow.Ellipsis)
             // P2-2: its place in line, in a small pill like the header's count, at the end of its line. The order is the list's own order for
             // TalkBack; the number is for the eye.
@@ -781,21 +820,21 @@ private class RowMoves(val lift: (() -> Unit)?, val drag: (Float) -> Unit, val d
                 Box(Modifier.padding(start = 6.dp).clip(CircleShape).background(scheme.surfaceContainerHighest).padding(horizontal = 6.dp).testTag("queue-order:${item.id}")) {
                     Text("$number", Modifier.semantics { hideFromAccessibility() }, style = nativeMetadataStyle(), color = scheme.onSurface)
                 }
-            if (look == QueueRowLook.Held && !holdLine) Icon(Icons.Rounded.Pause, null, Modifier.padding(start = 6.dp).size(12.dp), tint = quiet)
         }
-        // A row that waits for the owner says why in one short line under its words (P2-9: a held message's turn line, or "Waiting for you"
-        // after a Stop; the lost-reply choice above the tray says it there instead). It wraps rather than cut what to do.
+        // The held row names its next step alongside its own words.
         when (look) {
-            QueueRowLook.Held -> if (holdLine) Row(Modifier.padding(top = 1.dp), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+            QueueRowLook.Held -> Row(Modifier.padding(top = 1.dp), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(4.dp)) {
                 Icon(Icons.Rounded.Pause, null, Modifier.size(12.dp), tint = quiet)
-                Text(if (heldForYou(item.held)) uiText("Waiting for you") else turnLineText(item.held), Modifier.testTag("queue-held:${item.id}"),
+                if (sendAt != null) Text(uiText("Sends at {0}").replace("{0}", clock(sendAt)), Modifier.testTag("queue-held:${item.id}").semantics(mergeDescendants = true) { },
+                    style = nativeMetadataStyle().contentDirection(), color = quiet)
+                else Text(if (heldForYou(item.held)) uiText("Waiting for you") else turnLineText(item.held), Modifier.testTag("queue-held:${item.id}").semantics(mergeDescendants = true) { },
                     style = nativeMetadataStyle().contentDirection(), color = quiet)
             }
-            QueueRowLook.NotSent, QueueRowLook.Offline -> Row(Modifier.padding(top = 1.dp), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+            QueueRowLook.NotSent, QueueRowLook.Offline -> if (note.isNotEmpty()) Row(Modifier.padding(top = 1.dp), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(4.dp)) {
                 val ink = if (look == QueueRowLook.NotSent) readableInk(scheme.error) { listOf(fill) } else quiet
-                Icon(if (look == QueueRowLook.NotSent) Icons.Rounded.ErrorOutline else Icons.Rounded.CloudOff, null, Modifier.size(12.dp), tint = ink)
-                Text(queueRowNote(item).map { uiText(it) }.joinToString(" · "),
-                    Modifier.testTag("queue-not-sent:${item.id}"), style = nativeMetadataStyle(), color = ink)
+                Icon(if (look == QueueRowLook.NotSent) Icons.Rounded.ErrorOutline else if (note.first() == "Waiting") Icons.Rounded.Schedule else Icons.Rounded.CloudOff, null, Modifier.size(12.dp), tint = ink)
+                Text(note.map { uiText(it) }.joinDots(),
+                    Modifier.testTag("queue-not-sent:${item.id}").semantics(mergeDescendants = true) { }, style = nativeMetadataStyle(), color = ink)
             }
             QueueRowLook.Waiting -> Unit
         }

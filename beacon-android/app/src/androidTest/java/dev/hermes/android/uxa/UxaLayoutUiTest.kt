@@ -41,8 +41,9 @@ import androidx.core.view.WindowInsetsCompat
 import dev.hermes.android.AppState
 import dev.hermes.android.BeaconTheme
 import dev.hermes.android.ui.CommandRow
-import dev.hermes.android.ui.HistoryView
-import dev.hermes.android.ui.HistoryViewChoices
+import dev.hermes.android.ui.FolderChips
+import dev.hermes.android.ui.HistoryFolderKind
+import dev.hermes.android.ui.historyFolders
 import dev.hermes.android.ui.NativeLocalization
 import dev.hermes.android.ui.SettingsSection
 import dev.hermes.android.ui.SettingsStatus
@@ -111,18 +112,16 @@ class UxaLayoutUiTest {
         shot("p1-5-footer-font-2.0")
     }
 
-    // P1-6: All / Pinned / Threads read in full at every font size, in the drawer's width.
-    @Test fun theHistoryFilterNeverCutsALabelAtAnyFontSize() {
+    // P1-6: History folder labels read in full at every font size, in the drawer's width.
+    @Test fun theHistoryFoldersNeverCutALabelAtAnyFontSize() {
         var scale by mutableFloatStateOf(1f)
-        var view by mutableStateOf(HistoryView.All)
-        compose.setContent { NativeLocalization("en") { BeaconTheme(dark = false) { Scaled(scale, 258.dp) { HistoryViewChoices(view, { view = it }) } } } }
+        compose.setContent { NativeLocalization("en") { BeaconTheme(dark = false) { Scaled(scale, 258.dp) {
+            FolderChips(historyFolders(listOf("default"), 0), isSelected = { it.kind == HistoryFolderKind.All }, onSelect = {})
+        } } } }
         for (size in listOf(1f, 1.3f, 1.5f, 2f)) {
             compose.runOnIdle { scale = size }
-            for (selected in HistoryView.entries) {
-                compose.runOnIdle { view = selected }
-                for (tag in listOf("history-view-all", "history-view-pinned", "history-threads")) compose.onNodeWithTag(tag).assertIsDisplayed()
-                for (label in listOf("All", "Pinned", "Threads")) assertWhole(label)
-            }
+            for (tag in listOf("history-folder:all", "history-folder:unread", "history-folder:threads", "history-folder:pinned")) compose.onNodeWithTag(tag).assertExists()
+            for (label in listOf("All", "Unread", "Threads", "Pinned")) assertWhole(label)
             shot("p1-6-history-filter-font-$size")
         }
     }
@@ -149,15 +148,16 @@ class UxaLayoutUiTest {
         shot("p1-7-wizard-done-connected-light-font-2.0")
     }
 
-    // UX re-check of F9, NEW-P2-2: "Add it" sat centred under the page's start-aligned title and line; it now starts where they start.
-    @Test fun theLastWizardPagesAddItStartsUnderItsLine() {
+    // UX re-check of F9, NEW-P2-2: "Add it" sat centred under the page's start-aligned title and line; it now starts where its card's rows start.
+    @Test fun theLastWizardPagesAddItStartsWithItsCardsRows() {
         val state = AppState(origin = "https://hermes.example", authenticated = true, setupWizard = true, setupStep = "done", restoringSession = false, setupPluginMessage = addOnLine)
         compose.setContent { NativeLocalization("en") { BeaconTheme(dark = true) { Scaled(1f) {
             SetupWizardScreen(state, onProbe = {}, onSignIn = {}, onAdvancePermission = {}, onFinish = {}, onReopen = {}, onCancel = {})
         } } } }
-        val line = compose.onNodeWithText(addOnLine).getUnclippedBoundsInRoot()
+        // The button is inside the page's card (16 dp rows); from 720 dp the line stands in another pane.
+        val card = compose.onNodeWithTag("setup-final-card").getUnclippedBoundsInRoot()
         val button = compose.onNodeWithTag("missing-plugin-install").getUnclippedBoundsInRoot()
-        assertEquals("Add it starts where the line starts", line.left.value, button.left.value, 1f)
+        assertEquals("Add it starts where the card's rows start", card.left.value + 16f, button.left.value, 1f)
         shot("ux-recheck-wizard-done-add-it-dark")
     }
 

@@ -8,12 +8,12 @@ import org.junit.Test
 /** Chat QA D20: a reply holding a table takes the transcript's width; and a reply copied or shared names its files. */
 class ReplyTableWidthTest {
     @Test fun aReplyWithATableIsKnown() {
-        assertTrue(holdsMarkdownTable("| a | b |\n|---|:--:|\n| 1 | 2 |"))
-        assertTrue(holdsMarkdownTable("a | b\n--- | ---\n1 | 2"))
-        assertTrue(holdsMarkdownTable("Intro\n\n| Only |\n|---|\n| one |"))
-        assertFalse("a heading underline", holdsMarkdownTable("Title\n---\ntext"))
-        assertFalse(holdsMarkdownTable("a - b | c"))
-        assertFalse(holdsMarkdownTable("Plain words."))
+        assertTrue(holdsTableText("| a | b |\n|---|:--:|\n| 1 | 2 |"))
+        assertTrue(holdsTableText("a | b\n--- | ---\n1 | 2"))
+        assertTrue(holdsTableText("Intro\n\n| Only |\n|---|\n| one |"))
+        assertFalse("a heading underline", holdsTableText("Title\n---\ntext"))
+        assertFalse(holdsTableText("a - b | c"))
+        assertFalse(holdsTableText("Plain words."))
     }
 
     @Test fun copiedOrSharedRepliesNameTheirFiles() {

@@ -29,10 +29,19 @@ from pathlib import Path
 AVD_NAME = 'beacon_agent_phone'
 HELPER = 'dev.hermes.agentphone.helper'
 AUTOFILL_SERVICE = HELPER + '/.HelperAutofillService'
+CREDENTIAL_PROVIDER = HELPER + '/.HelperCredentialService'  # Credential Manager's sheet, Android 14+ (R2-254)
+CREDENTIAL_SETTING = 'credential_service'  # Settings.Secure.CREDENTIAL_SERVICE: the enabled providers, ':' between them
+# The service interface a Credential Manager provider declares (developer.android.com/identity/sign-in/credential-provider), asked
+# of the phone's package manager: the helper APK on the phone is the pinned release, and 1.2.1 has no provider at all (review 4).
+CREDENTIAL_ACTION = 'android.service.credentials.CredentialProviderService'
+HELPER_TOO_OLD = 'helper-too-old'  # the step's word for a helper release that declares no provider: nothing to enable
 INPUT_METHOD = HELPER + '/.HelperInputMethod'  # the phone's keyboard without keys (EMU-JOIN fu2)
 CODE_LISTENER = HELPER + '/' + HELPER + '.CodeListener'  # the full component: the short form returns 0 and does nothing (S13)
 DEAD_ADB_SERVER_PORT = 1  # the emulator notifies "its" adb server here; nothing listens (a port only root can bind on POSIX)
 NO_NETSIM = '-WiFiPacketStream,-Uwb,-BluetoothEmulation'  # feature names from the emulator's advancedFeatures.ini / binaries
+# The phone draws in the computer's memory, never on its graphics card (452). The emulator has this renderer on Windows, Linux and
+# macOS (release notes of 36.4.9). `-gpu software` is no second choice: on Windows the emulator turns it into this one.
+RENDERER = 'lavapipe'
 BOOT_SECONDS = 300.0  # first boot 58.8-67 s, cold 21 s, Quick Boot 2.7 s (S4, L1b)
 STOP_SECONDS = 90.0  # clean stop 3.5-21.5 s (S7, L1b)
 FIRST_START = 'first-start.json'
@@ -59,13 +68,7 @@ def _sibling(name):
 
 def _atomic():
     """The save helper beside this file (``atomic_write.py``), loaded by path the way the plugin loads its siblings."""
-    key = 'beacon_atomic_write'
-    if key not in sys.modules:
-        spec = importlib.util.spec_from_file_location(key, Path(__file__).resolve().parent / 'atomic_write.py')
-        module = importlib.util.module_from_spec(spec)
-        sys.modules[key] = module
-        spec.loader.exec_module(module)
-    return sys.modules[key]
+    return _sibling('atomic_write')
 
 
 class PhoneError(Exception):
@@ -90,6 +93,7 @@ class Folder:
         self.tmp = self.root / 'tmp'
         self.frames = self.tmp / 'AndroidEmulator'
         self.state = self.run / 'state.json'
+        self.memory = self.root / 'memory.json'
         self.keeper_conf = self.run / 'keeper.json'
         self.keeper_py = self.root / 'keeper.py'
         self.discovery_dir = self.avd_home / 'running'
@@ -124,20 +128,42 @@ def guest_ram_mb(total_bytes):
     return 3072 if total_bytes < 16 * 2**30 else 4096
 
 
-def headless_linux(env=None, platform=sys.platform):
-    env = os.environ if env is None else env
-    return platform.startswith('linux') and not env.get('DISPLAY') and not env.get('WAYLAND_DISPLAY')
+def memory_choices_mb(total_bytes):
+    """The default first, then the larger sizes that leave the computer at least half of its memory (252)."""
+    default = guest_ram_mb(total_bytes)
+    return [default] + [mb for mb in (4096, 6144, 8192) if mb > default and mb * 2**21 <= total_bytes]
 
 
-def launch_args(folder, ports, *, ram_mb=4096, gpu='auto', cold=False, headless=False, os_name=os.name):
+def chosen_ram_mb(folder, total_bytes):
+    """The owner's size for the phone, read at each start; the default when none was chosen or this computer can't give it."""
+    chosen = (read_json(folder.memory) or {}).get('memory_mb')
+    return chosen if chosen in memory_choices_mb(total_bytes) else guest_ram_mb(total_bytes)
+
+
+def memory_setting(root):
+    """What the settings page shows: the size the next start uses, and the sizes this computer can give."""
+    total = _psutil().virtual_memory().total
+    return {'memory_mb': chosen_ram_mb(Folder(root), total), 'memory_choices_mb': memory_choices_mb(total)}
+
+
+def set_memory(root, memory_mb):
+    if type(memory_mb) is not int or memory_mb not in memory_setting(root)['memory_choices_mb']:
+        raise ValueError('invalid')
+    write_json(Folder(root).memory, {'memory_mb': memory_mb})
+    return memory_setting(root)
+
+
+def launch_args(folder, ports, *, ram_mb=4096, gpu=RENDERER, cold=False, os_name=os.name):
     """The emulator's command line (§2.4). gRPC as ``-grpc <port>`` (measured: it binds 127.0.0.1 with token auth)."""
     folder = folder if isinstance(folder, Folder) else Folder(folder)
     # -feature: no netsim at all (L1b, 17 Nov). -WiFiPacketStream keeps other emulators off the phone's Wi-Fi (B2); with -Uwb
     # and -BluetoothEmulation too, netsimd never starts, so its unauthenticated loopback gRPC port is gone. The phone keeps
     # internet and Play; it has no Bluetooth or UWB, which it does not need.
+    # -no-window everywhere (452): the emulator's window part is what shares the computer's clipboard with the phone, whatever its
+    # hidden window shows.
     args = [str(folder.emulator(os_name)), '-avd', AVD_NAME, '-port', str(int(ports['console'])), '-grpc', str(int(ports['grpc'])),
             '-grpc-use-token', '-no-metrics', '-crash-report-mode', 'never', '-feature', NO_NETSIM,
-            '-no-window' if headless else '-qt-hide-window', '-no-boot-anim', '-no-audio', '-netfast', '-gpu', gpu,
+            '-no-window', '-no-boot-anim', '-no-audio', '-netfast', '-gpu', gpu,
             '-memory', str(int(ram_mb)), '-cores', '4']
     if cold:
         args.append('-no-snapshot-load')
@@ -269,6 +295,34 @@ def read_json(path):
         return json.loads(_atomic().read_text(path))
     except (OSError, ValueError):
         return None
+
+
+def enable_credential_provider(shell):
+    """Makes the helper one of the phone's credential providers for Credential Manager's sheet (R2-254), the way
+    ``settings put secure autofill_service`` makes it the autofill service. The setting holds every enabled provider, ':' between
+    them (AOSP Settings.Secure.CREDENTIAL_SERVICE), so it is read first and only the helper's component is added: a phone that
+    also has Google's or another manager's provider keeps it. True when the helper is enabled afterwards."""
+    current = shell(['settings', 'get', 'secure', CREDENTIAL_SETTING], timeout=30)
+    listed = [part for part in ((getattr(current, 'stdout', '') or '').strip().split(':')) if part and part != 'null']
+    if CREDENTIAL_PROVIDER in listed:
+        return True
+    return shell(['settings', 'put', 'secure', CREDENTIAL_SETTING, ':'.join(listed + [CREDENTIAL_PROVIDER])],
+                 timeout=30).returncode == 0
+
+
+def credential_provider_enabled(shell):
+    """Whether the helper is already one of the phone's credential providers (the every-start check, as autofill's)."""
+    current = shell(['settings', 'get', 'secure', CREDENTIAL_SETTING], timeout=30)
+    return CREDENTIAL_PROVIDER in ((getattr(current, 'stdout', '') or '').strip().split(':'))
+
+
+def helper_declares_credential_provider(shell):
+    """Whether the helper APK installed on the phone declares the sheet's provider (R2-254). The plugin installs only its pinned
+    release, so a phone on 1.2.1 has no such service: the setting must never name a component that is not there (review 4)."""
+    found = shell(['cmd', 'package', 'query-services', '-a', CREDENTIAL_ACTION, '--brief'], timeout=30)
+    listed = getattr(found, 'stdout', '') or ''
+    long_form = HELPER + '/' + HELPER + '.HelperCredentialService'
+    return CREDENTIAL_PROVIDER in listed or long_form in listed
 
 
 # -- processes -----------------------------------------------------------------------------------------------------------
@@ -549,6 +603,69 @@ class PhoneHost:
         with self.grpc(state, timeout=timeout) as g:
             return g.status(timeout=timeout)
 
+    def _wait_resumed(self, state, seconds=10.0):
+        deadline = time.monotonic() + seconds
+        while time.monotonic() < deadline:
+            if not alive(state.get('pid'), state.get('create_time')):
+                raise PhoneError("The phone didn't start.")
+            try:
+                if self.status(state, timeout=1.0).get('booted'):
+                    try:
+                        if self.adb(state).shell(['getprop', 'sys.boot_completed'], timeout=2).stdout.strip() == '1':
+                            return
+                    except Exception:  # health: adbd is still waking; the next poll retries
+                        pass
+            except Exception:  # health: the controller is replying after RUNNING
+                pass
+            time.sleep(0.05)
+        raise PhoneError("The phone didn't start.")
+
+    def _resume_state(self, state):
+        if not state or not state.get('paused'):
+            return state
+        try:
+            with self.grpc(state, timeout=5.0) as g:
+                g.resume()
+        except Exception as exc:  # health: a failed resume is a plain start failure
+            raise PhoneError("The phone didn't start.") from exc
+        self._wait_resumed(state)
+        state['paused'] = False
+        state.pop('paused_at', None)
+        state.pop('pause', None)
+        write_json(self.folder.state, state)
+        self.write_heartbeat()
+        self.note_activity()
+        return state
+
+    def pause(self, reason='idle'):
+        """Pause the VM's CPUs without ending the emulator process; repeated calls are no-ops."""
+        with self.lock():
+            state = self.state()
+            if not state or not self.running(state):
+                return {'paused': False, 'why': 'not running'}
+            if state.get('paused'):
+                return {'paused': True, 'reused': True}
+            # A step or the owner's view may have begun since the keeper decided.
+            if reason == 'idle' and _sibling('agent_phone_keeper').decide(self.folder.root, time.time(),
+                                                                          read_json(self.folder.keeper_conf) or {}, state) is None:
+                return {'paused': False, 'why': 'in use'}
+            try:
+                with self.grpc(state, timeout=5.0) as g:
+                    g.pause()
+            except Exception as exc:  # health: the keeper stops the phone when pause fails
+                raise PhoneError("The phone's control line is not ready.") from exc
+            state.update(paused=True, paused_at=time.strftime('%Y-%m-%dT%H:%M:%S'), pause={'reason': reason})
+            write_json(self.folder.state, state)
+            return {'paused': True}
+
+    def resume(self):
+        """Resume and wait until gRPC and adbd are ready; an awake phone is returned untouched."""
+        with self.lock():
+            state = self.state()
+            if not state or not self.running(state):
+                return state
+            return self._resume_state(state)
+
     # -- files --
     def note_activity(self, agent=False):
         """Every agent call and setup input calls this; the keeper stops the phone after ``idle_minutes`` without it. An agent
@@ -630,8 +747,7 @@ class PhoneHost:
     def cleanup_masks(self):
         """The masks kept for the gateway (``agent_phone_redact.MaskSet``'s store: digests, never values) are also the record that a
         fill happened. A stop while that record exists saves no snapshot and drops the old one, which deletes them
-        (``_drop_quick_boot``), and every start that boots cold deletes them; a hard kill that keeps an old snapshot leaves them (that
-        snapshot was saved with no fill on record). Removing the phone deletes its folder."""
+        (``_drop_quick_boot``), and every start that boots cold deletes them. Removing the phone deletes its folder."""
         for path in self.folder.run.glob('masks.json*'):  # the record and any temp a save of it left behind
             try:
                 path.unlink()
@@ -697,6 +813,10 @@ class PhoneHost:
                  ('bluetooth_off', 'cmd bluetooth_manager disable; settings put global bluetooth_on 0'),
                  ('helper', None),
                  ('autofill', ['settings', 'put', 'secure', 'autofill_service', AUTOFILL_SERVICE]),
+                 # Credential Manager's sheet (R2-254): the helper's other entry point, enabled beside autofill when the helper
+                 # on the phone declares it (the pinned 1.2.1 helper does not). Not a setting put: the read-modify-write lives in
+                 # enable_credential_provider below.
+                 ('credential', None),
                  # The helper is the phone's keyboard (Root after L5-fu1): Gboard covered the lower part of the owner's picture
                  # though the phone has a hardware keyboard, and again after any restart of it. The helper's input method has an
                  # empty window, so nothing covers the app, while Android still reports a served field (§11.2). Android's own
@@ -721,6 +841,17 @@ class PhoneHost:
                         result[name] = 'done'
                         continue
                     done.discard(name)
+                if name == 'credential' and name in done:
+                    # Every start, as autofill: the owner may have switched the provider off in Settings. A helper that declares
+                    # no provider has nothing to enable, so its marker goes and the step says so (review 4).
+                    if not helper_declares_credential_provider(s.shell):
+                        done.discard(name)
+                        result[name] = HELPER_TOO_OLD
+                        continue
+                    if credential_provider_enabled(s.shell):
+                        result[name] = 'done'
+                        continue
+                    done.discard(name)
                 if name in done:
                     result[name] = 'done'
                     continue
@@ -728,9 +859,14 @@ class PhoneHost:
                     ok = self._install_helper(s)
                     if ok:
                         on_phone = self.helper_sha256.lower()
-                elif name in ('autofill', 'code_listener', 'keyboard') and 'helper' not in done:
+                elif name in ('autofill', 'code_listener', 'keyboard', 'credential') and 'helper' not in done:
                     result[name] = 'waits-for-helper'
                     continue
+                elif name == 'credential':
+                    if not helper_declares_credential_provider(s.shell):
+                        result[name] = HELPER_TOO_OLD  # the pinned helper predates the sheet: never a dead entry in the setting
+                        continue
+                    ok = enable_credential_provider(s.shell)
                 else:
                     ok = s.shell(args, timeout=30).returncode == 0
                 result[name] = 'ok' if ok else 'failed'
@@ -786,6 +922,7 @@ class PhoneHost:
         if not self.running(state):
             return None
         try:
+            self._resume_state(state)
             st = self.status(state)
         except Exception:  # health: allow BLE001 -- not answering = not adoptable
             return None
@@ -841,11 +978,9 @@ class PhoneHost:
         shutil.copyfile(Path(__file__).resolve().parent / 'atomic_write.py', self.folder.root / 'atomic_write.py')
 
     @contextlib.contextmanager
-    def lock(self, seconds=BOOT_SECONDS + 2 * STOP_SECONDS):
-        """One start or stop at a time across every Beacon process and the keeper (``run/host.lock``, an OS lock the system
-        releases when its holder dies)."""
+    def _file_lock(self, name, seconds):
         self.folder.run.mkdir(parents=True, exist_ok=True)
-        fh = open(self.folder.run / 'host.lock', 'a+b')
+        fh = open(self.folder.run / name, 'a+b')
         deadline = time.monotonic() + seconds
         try:
             while True:
@@ -868,10 +1003,23 @@ class PhoneHost:
         finally:
             fh.close()  # closing the handle releases the lock on both systems
 
-    def start(self, cold=False, gpu='auto'):
+    @contextlib.contextmanager
+    def lock(self, seconds=BOOT_SECONDS + 2 * STOP_SECONDS):
+        """One start or stop at a time across every Beacon process and the keeper (``run/host.lock``, an OS lock the system
+        releases when its holder dies)."""
+        with self._file_lock('host.lock', seconds):
+            yield
+
+    @contextlib.contextmanager
+    def screen_lock(self, seconds=30.0):
+        """One `uiautomator dump` at a time across the gateway, dashboard and owner view (``run/screen.lock``)."""
+        with self._file_lock('screen.lock', seconds):
+            yield
+
+    def start(self, cold=False):
         """Starts the phone (or adopts it) and returns its state. Raises PhoneError with a plain reason."""
         with self.lock():
-            return self._start(cold, gpu, False)
+            return self._start(cold, RENDERER, False)
 
     def _start(self, cold, gpu, _retried):
         adopted = self.adopt()
@@ -886,18 +1034,30 @@ class PhoneHost:
         previous = self.state() or {}
         if self.running(previous):
             # Alive but not adoptable: still booting, or gRPC slow. Never kill a live phone for that: wait the boot window,
-            # then adopt; only a phone that stays silent all that time is replaced.
-            try:
-                self._wait_booted(previous, time.time())
-            except PhoneError:
-                pass
+            # then adopt; only a phone that stays silent all that time is replaced. A sleeping one has booted long ago: one more try.
+            if not previous.get('paused'):
+                with contextlib.suppress(PhoneError):
+                    self._wait_booted(previous, time.time())
             adopted = self.adopt()
             if adopted:
                 return adopted
             self._end(previous, save=False)
         elif previous.get('running'):  # it died: whatever it left behind goes now
             self._end(previous, save=False)
-        if cold or not (self.folder.avd_dir / 'snapshots' / 'default_boot').is_dir():
+        # The emulator can't load the screen of a phone that ended without a clean stop. It boots all the same, and then one of its
+        # threads takes a whole CPU core until the phone stops, paused or not (seen on 37.2.13). Told not to load, it stays calm.
+        cold = cold or bool(previous.get('running'))
+        total = _psutil().virtual_memory().total
+        ram_mb = chosen_ram_mb(self.folder, total)
+        # A saved screen belongs to the memory size it was saved with; a phone from before 252 had the default.
+        cold = cold or previous.get('ram_mb', guest_ram_mb(total)) != ram_mb
+        # The emulator only warns about a screen saved with another renderer and loads it, so it goes. This start is cold too, for a
+        # screen that Windows will not delete. A lost state counts as another renderer.
+        if previous.get('gpu') != gpu:
+            self._drop_quick_boot()
+            cold = True
+        cold = cold or not (self.folder.avd_dir / 'snapshots' / 'default_boot').is_dir()
+        if cold:
             self.cleanup_masks()  # a cold boot brings back no screen: the masks that hid one are stale
         self.new_session()
         self.cleanup_frames(force=True)
@@ -908,38 +1068,33 @@ class PhoneHost:
         env = phone_env(self.folder)
         if self.python is None and keeper_python(env) is None:
             raise PhoneError(NO_KEEPER)  # before the emulator exists: nothing could look after it
-        psutil = _psutil()
-        args = launch_args(self.folder, ports, ram_mb=guest_ram_mb(psutil.virtual_memory().total), gpu=gpu, cold=cold,
-                           headless=headless_linux())
+        args = launch_args(self.folder, ports, ram_mb=ram_mb, gpu=gpu, cold=cold)
         log = self.folder.run / f'emulator-{time.strftime("%Y%m%dT%H%M%S")}.log'
         self._rotate_logs()
         t0 = time.time()
         spawned = self.spawner.spawn('emulator', args, env, log=log, cwd=self.folder.run)
         state = {'running': True, 'pid': spawned['pid'], 'create_time': spawned.get('create_time'), 'ports': ports,
-                 'log': str(log), 'gpu': gpu, 'cold': cold, 'spawn': spawned.get('via'), 'started_at': time.strftime('%Y-%m-%dT%H:%M:%S'),
+                 'log': str(log), 'gpu': gpu, 'cold': cold, 'ram_mb': ram_mb, 'spawn': spawned.get('via'), 'started_at': time.strftime('%Y-%m-%dT%H:%M:%S'),
                  'started_at_epoch': t0}
         write_json(self.folder.state, state)
         try:
             self._wait_booted(state, t0)
         except PhoneError:
             self._end(state, save=False)
-            self._mark_stopped(state)
-            if gpu == 'auto' and not _retried:  # §2.4: retry once with the software renderer
-                return self._start(cold, 'software', True)
+            if not _retried:  # §2.4: once more, without the saved screen
+                return self._start(True, gpu, True)
             raise
         state['boot_seconds'] = round(time.time() - t0, 1)
         write_json(self.folder.state, state)
         # adb only now: contacting adbd during boot left the phone key refused (L1b, 17 Nov)
         if not self._adb_ready(state):
             self._end(state, save=False)
-            self._mark_stopped(state)
             if not _retried:
                 return self._start(True, gpu, True)
             raise PhoneError("The phone didn't start.")
         anr = self._anr_or_none(state)
         if anr == 'stuck':
             self._end(state, save=False)
-            self._mark_stopped(state)
             self._drop_quick_boot()
             if not _retried:
                 return self._start(True, gpu, True)
@@ -1071,7 +1226,9 @@ class PhoneHost:
         self.cleanup_masks()
 
     def _end(self, state, save):
-        """Stops the emulator: gRPC SHUTDOWN when ``save`` (Quick Boot saved), else a hard kill; then the leftovers."""
+        """Stops the emulator: gRPC SHUTDOWN when ``save`` (Quick Boot saved), else a hard kill; then the leftovers. True when it
+        had to be killed: no screen can be loaded after that, and ``running`` stays in the state until a clean stop, for _start."""
+        killed = False
         if alive(state.get('pid'), state.get('create_time')):
             if save:
                 try:
@@ -1082,14 +1239,12 @@ class PhoneHost:
                 deadline = time.monotonic() + STOP_SECONDS
                 while time.monotonic() < deadline and alive(state.get('pid'), state.get('create_time')):
                     time.sleep(0.5)
+            killed = alive(state.get('pid'), state.get('create_time'))
             end_tree(state.get('pid'), state.get('create_time'))
             end_tree(state.get('qemu_pid'), state.get('qemu_create_time'))
         self.cleanup_discovery()  # also the recorded file, once it is ours and its QEMU is gone (never another emulator's)
         self.cleanup_frames(force=True)
-
-    def _mark_stopped(self, state):
-        state['running'] = False
-        write_json(self.folder.state, state)
+        return killed
 
     def stop(self, reason='requested'):
         """A clean stop (§7.1): the ANR check first; a window that can't be closed, or a check that could not run because adb
@@ -1104,9 +1259,17 @@ class PhoneHost:
             return {'stopped': False, 'why': 'not set up'}
         if not self.running(state):
             self._end(state, save=False)
-            state.update(running=False)
-            write_json(self.folder.state, state)
             return {'stopped': False, 'why': 'not running'}
+        if state.get('paused'):
+            try:
+                self._resume_state(state)
+            except Exception:  # health: a phone that will not wake is still cleaned up below
+                killed = self._end(state, save=False)
+                self._drop_quick_boot()
+                state.update(running=killed, paused=False, stopped_at=time.strftime('%Y-%m-%dT%H:%M:%S'),
+                             stop={'reason': reason, 'anr': 'unchecked', 'saved': False, 'filled': False, 'seconds': 0.0})
+                write_json(self.folder.state, state)
+                return {'stopped': True, **state['stop']}
         anr = self._anr_or_none(state)
         # The check ran and found nothing stuck, and no fill is on record: a snapshot saved from a session with a fill could bring a filled
         # screen back that nothing masks. 'stuck' and any 'unchecked:*' (adb not answering) save nothing either.
@@ -1119,12 +1282,13 @@ class PhoneHost:
         if save and self.fill_on_record():  # a fill landed while the stop was deciding or syncing
             save, filled = False, True
         t0 = time.time()
-        self._end(state, save=save)
+        killed = self._end(state, save=save)
+        save = save and not killed
         if save and self.fill_on_record():  # ... or while the snapshot was being written: it may hold the filled screen
             save, filled = False, True
         if not save:
             self._drop_quick_boot()
-        state.update(running=False, stopped_at=time.strftime('%Y-%m-%dT%H:%M:%S'),
+        state.update(running=killed, paused=False, stopped_at=time.strftime('%Y-%m-%dT%H:%M:%S'),
                      stop={'reason': reason, 'anr': anr, 'saved': save, 'filled': filled, 'seconds': round(time.time() - t0, 1)})
         write_json(self.folder.state, state)
         return {'stopped': True, **state['stop']}

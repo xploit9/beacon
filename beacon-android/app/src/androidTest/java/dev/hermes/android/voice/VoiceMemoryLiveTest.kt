@@ -14,6 +14,7 @@ import androidx.test.platform.app.InstrumentationRegistry
 import dev.hermes.android.*
 import dev.hermes.android.core.*
 import dev.hermes.android.data.*
+import dev.hermes.android.liveTestProfile
 import kotlinx.coroutines.*
 import org.json.JSONObject
 import org.junit.Assert.*
@@ -90,14 +91,14 @@ class VoiceMemoryLiveTest {
 
     /** One phrase as PCM16 at [RATE], spoken by Gemini's speech model with the key saved on this test phone. */
     private suspend fun spoken(app: BeaconApplication, phrase: String): ByteArray {
-        val credentials = requireNotNull(VoiceKeyStore(app).session(PROVIDER)) { "A Gemini key on the test phone is required to speak the fixture" }
+        val credentials = requireNotNull(VoiceKeyStore(app).session(liveTestProfile, PROVIDER)) { "A Gemini key on the test phone is required to speak the fixture" }
         val http = okhttp3.OkHttpClient.Builder().cookieJar(okhttp3.CookieJar.NO_COOKIES).followRedirects(false).followSslRedirects(false)
             .callTimeout(30, java.util.concurrent.TimeUnit.SECONDS).build()
         try {
             val source = withContext(Dispatchers.IO) {
                 http.newCall(GeminiSpeech.request(credentials, phrase)).execute().use { response ->
                     check(response.isSuccessful) { "Fixture speech failed: ${response.code}" }
-                    val value = requireNotNull(response.body).bytes(); check(value.size <= GeminiSpeech.MAX_JSON_BYTES)
+                    val value = requireNotNull(response.body).bytes(); check(value.size <= 4 * 1024 * 1024)
                     GeminiSpeech.pcm(JSONObject(value.toString(Charsets.UTF_8)))
                 }
             }
@@ -341,11 +342,11 @@ class VoiceMemoryLiveTest {
         lateinit var vm: BeaconViewModel
         rule.runOnIdle { vm = ViewModelProvider(rule.activity)[BeaconViewModel::class.java] }
         val run = MemoryRun(app, vm)
-        val previousVoice = voiceStore.settings()
+        val previousVoice = voiceStore.settings(liveTestProfile)
         var failure: Throwable? = null
         var memoryTouched = false
         try {
-            voiceStore.setSelection(voiceStore.settings(PROVIDER))
+            voiceStore.setSelection(liveTestProfile, voiceStore.settings(liveTestProfile, PROVIDER))
             if (auth != null) {
                 loginLiveTest(app, auth.getString("origin"), auth)
                 withContext(Dispatchers.Main.immediate) { vm.connect(auth.getString("origin")) }.join()
@@ -429,7 +430,7 @@ class VoiceMemoryLiveTest {
                 assertTrue("Phase 6: cleanup removed notes that were in Hermes memory before the test", now.containsAll(run.baseline))
                 run.passed.put("test_notes_removed", true)
             }
-            step("restore the voice selection") { voiceStore.setSelection(previousVoice) }
+            step("restore the voice selection") { voiceStore.setSelection(liveTestProfile, previousVoice) }
             run.calls.toList().forEach { call -> step("delete call record") { run.client.nativeRequest("$CALLS_PATH/$call", "DELETE") } }
             run.chats.toList().forEach { chat -> step("hide the test chat") { run.client.nativeRpc("session.set_hidden", json("session_id" to chat, "hidden" to true)) } }
             step("delete temporary audio") {
@@ -466,11 +467,11 @@ class VoiceMemoryLiveTest {
         lateinit var vm: BeaconViewModel
         rule.runOnIdle { vm = ViewModelProvider(rule.activity)[BeaconViewModel::class.java] }
         val run = MemoryRun(app, vm)
-        val previousVoice = voiceStore.settings()
+        val previousVoice = voiceStore.settings(liveTestProfile)
         val arabic = spoken(app, "مرحبا، كيف حالك اليوم؟")
         val english = spoken(app, "Thanks. Tell me one short fun fact about the moon.")
         try {
-            voiceStore.setSelection(voiceStore.settings(PROVIDER))
+            voiceStore.setSelection(liveTestProfile, voiceStore.settings(liveTestProfile, PROVIDER))
             eventually({ "the app to connect to the demo Hermes" }) { vm.ui.value.connected && vm.client != null && !vm.ui.value.restoringSession }
             run.connected = requireNotNull(vm.client).detached()
             require(android.net.Uri.parse(run.client.auth.origin).port == 8446) { "This test runs only against the isolated demo Hermes" }
@@ -512,7 +513,7 @@ class VoiceMemoryLiveTest {
         } finally { withContext(NonCancellable) {
             arabic.fill(0); english.fill(0)
             runCatching { app.calls.hangup(); withTimeoutOrNull(60_000) { while (app.calls.service != null) delay(100) } }
-            runCatching { voiceStore.setSelection(previousVoice) }
+            runCatching { voiceStore.setSelection(liveTestProfile, previousVoice) }
             run.calls.toList().forEach { call -> runCatching { run.client.nativeRequest("$CALLS_PATH/$call", "DELETE") } }
             run.chats.toList().forEach { chat -> runCatching { run.client.nativeRpc("session.set_hidden", json("session_id" to chat, "hidden" to true)) } }
             runCatching { run.connected?.closeNative() }

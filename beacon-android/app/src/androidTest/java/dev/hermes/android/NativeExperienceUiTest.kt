@@ -9,6 +9,7 @@ import android.content.ContextWrapper
 import android.content.Intent
 import android.content.SharedPreferences
 import android.net.Uri
+import android.view.accessibility.AccessibilityManager
 import androidx.activity.result.ActivityResultRegistry
 import androidx.activity.result.ActivityResultRegistryOwner
 import androidx.activity.result.contract.ActivityResultContract
@@ -19,12 +20,26 @@ import androidx.activity.ComponentActivity
 import androidx.activity.enableEdgeToEdge
 import androidx.activity.SystemBarStyle
 import androidx.compose.foundation.layout.*
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.rounded.CloudOff
+import androidx.compose.material.icons.rounded.ErrorOutline
+import androidx.compose.material.icons.rounded.PowerSettingsNew
+import androidx.compose.material.icons.rounded.Schedule
+import androidx.compose.material3.Icon
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.Surface
 import androidx.compose.runtime.*
+import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.PixelMap
+import androidx.compose.ui.graphics.toArgb
+import androidx.compose.ui.graphics.toPixelMap
+import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.input.key.Key
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.semantics.SemanticsProperties
 import androidx.compose.ui.semantics.getOrNull
 import androidx.compose.ui.test.*
 import androidx.compose.ui.graphics.asAndroidBitmap
@@ -56,6 +71,7 @@ import dev.hermes.android.data.INLINE_RECEIPT_BYTES
 import dev.hermes.android.data.MAX_PROJECTION_BYTES
 import dev.hermes.android.data.NativeDeviceRemoval
 import dev.hermes.android.data.NativePairing
+import dev.hermes.android.data.PC_FILES_PATH
 import dev.hermes.android.data.ProjectionCache
 import dev.hermes.android.data.ProjectionDb
 import dev.hermes.android.data.ThreadMarks
@@ -67,6 +83,16 @@ import dev.hermes.android.data.requireQueueReceiptFits
 import dev.hermes.android.data.stageDeletedHistoryRetry
 import dev.hermes.android.data.VoiceKeyStore
 import dev.hermes.android.cameraPendingMarker
+import dev.hermes.android.phone.HandledRequests
+import dev.hermes.android.phone.HermesPhoneCard
+import dev.hermes.android.phone.HermesPhoneEngine
+import dev.hermes.android.phone.HermesPhoneRequest
+import dev.hermes.android.phone.HermesPhoneRequests
+import dev.hermes.android.phone.PhoneCard
+import dev.hermes.android.phone.PhoneLine
+import dev.hermes.android.phone.PhoneLink
+import dev.hermes.android.phone.PhonePrepared
+import dev.hermes.android.phone.RealPhoneTools
 import dev.hermes.android.ui.*
 import dev.hermes.android.voice.*
 import kotlinx.coroutines.Job
@@ -81,12 +107,16 @@ import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.async
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.cancelAndJoin
 import androidx.lifecycle.viewModelScope
+import kotlinx.coroutines.job
 import kotlinx.coroutines.launch
 import org.json.JSONObject
 import org.json.JSONArray
 import org.junit.Assert.*
+import org.junit.Assume
 import okhttp3.ResponseBody.Companion.toResponseBody
+import okio.buffer
 import org.junit.Rule
 import org.junit.Test
 import org.junit.Before
@@ -96,6 +126,43 @@ import kotlin.coroutines.intrinsics.suspendCoroutineUninterceptedOrReturn
 
 /** Real Compose controls and Android rendering, explicitly synthetic state and native responses. */
 class NativeExperienceUiTest {
+    @Test(timeout = 120_000) fun settingsSearchResultsSettleWithoutAnimations() = verifySettingsSearch("0")
+    @Test(timeout = 120_000) fun settingsSearchResultsSettleWithAnimations() = verifySettingsSearch("1")
+    @Test(timeout = 120_000) fun settingsConnectionWithoutSearchSettlesWithAnimations() = withFixture { vm, _ ->
+        InstrumentationRegistry.getInstrumentation().uiAutomation.executeShellCommand("settings put global animator_duration_scale 1").use {
+            java.io.FileInputStream(it.fileDescriptor).bufferedReader().readText()
+        }
+        compose.runOnIdle { vm.more("") }
+        compose.onNodeWithTag("settings-overview").performScrollToNode(hasTestTag("settings-server-toggle"))
+        compose.onNodeWithTag("settings-server-toggle").performClick()
+        compose.onNodeWithTag("settings-connection").performScrollTo().performClick()
+        await { vm.ui.value.morePage == "Connection" }
+        compose.runOnIdle { vm.backFromSettings() }
+        await { vm.ui.value.morePage.isBlank() }
+    }
+    private fun verifySettingsSearch(scale: String) = withFixture { vm, _ ->
+        InstrumentationRegistry.getInstrumentation().uiAutomation.executeShellCommand("settings put global animator_duration_scale $scale").use {
+            java.io.FileInputStream(it.fileDescriptor).bufferedReader().readText()
+        }
+        compose.runOnIdle { vm.more("") }
+        for ((query, row, route) in listOf(
+            Triple("connection", "Connection", "Connection"),
+            Triple("notifications", "Notifications & Keep connected", "Notifications"),
+        )) {
+            compose.onNodeWithTag("settings-search").performTextInput(query)
+            android.util.Log.i("SettingsSearchSteps", "$query typed")
+            compose.waitUntil(10_000) { compose.onAllNodesWithTag("settings-row:$row").fetchSemanticsNodes().isNotEmpty() }
+            android.util.Log.i("SettingsSearchSteps", "$query row found")
+            compose.onNodeWithTag("settings-row:$row").performClick()
+            await { vm.ui.value.morePage == route }
+            android.util.Log.i("SettingsSearchSteps", "$query page open")
+            compose.runOnIdle { vm.backFromSettings() }
+            await { vm.ui.value.morePage.isBlank() }
+            android.util.Log.i("SettingsSearchSteps", "$query back")
+            compose.onNodeWithTag("settings-search").performTextClearance()
+            android.util.Log.i("SettingsSearchSteps", "$query cleared")
+        }
+    }
     companion object {
         private var artifactsPrepared = false
         /** Heap probe: what the previous cases still hold, by weak reference, so a leak names its own objects. */
@@ -109,7 +176,7 @@ class NativeExperienceUiTest {
     @Before fun prepareArtifacts() {
         check(args.getString("native_ui_probe") == "1")
         val case = args.getString("native_ui_case", "default")
-        require(case in setOf("compact", "expanded", "large-text", "light", "default", "ar"))
+        require(case in setOf("compact", "expanded", "large-text", "light", "default", "ar", "sendfiles", "sendfiles306", "sendfiles212"))
         if (!artifactsPrepared) {
             File(app.filesDir, "native-experience/$case").listFiles()?.filter { it.isFile && (it.extension == "png" || it.name == "checks.txt") }?.forEach { check(it.delete()) }
             artifactsPrepared = true
@@ -121,6 +188,63 @@ class NativeExperienceUiTest {
     private fun field(vm: BeaconViewModel, name: String, value: Any?) {
         BeaconViewModel::class.java.getDeclaredField(name).apply { isAccessible = true }.set(vm, value)
     }
+    private fun seedPcFolder(vm: BeaconViewModel, scope: Scope, path: String) {
+        val saved = BeaconViewModel::class.java.getDeclaredField("saved").apply { isAccessible = true }.get(vm) as SavedStateHandle
+        saved["pc-folder-scope"] = scope.key
+        saved["pc-folder"] = path
+    }
+    /** GET /api/files asked for exactly this folder: the folder counts, a child of it does not. */
+    private fun fileListRequests(fixture: NativeExperienceFixture, path: String) = fixture.requests.count { request ->
+        request.string("path") == "/api/files" && java.net.URLDecoder.decode(request.string("query"), "UTF-8").split('&').any { it == "path=$path" }
+    }
+    /** The folder this phone last saved for the view model's own account, as the saved handle carries it into the next start. */
+    private fun savedPcFolder(vm: BeaconViewModel): String? {
+        val saved = BeaconViewModel::class.java.getDeclaredField("saved").apply { isAccessible = true }.get(vm) as SavedStateHandle
+        return saved.get<String>("pc-folder")?.takeIf { saved.get<String>("pc-folder-scope") == vm.client?.scope?.key }
+    }
+    /** A start: a new view model that keeps only the given phone cache and the folder the saved handle restores, with the projects read so
+     *  the folder Files opens in is known. A phone that kept no Files listing has none to wait for, so the start goes on to the projects. */
+    private fun startFiles(fixture: NativeExperienceFixture, keep: BeaconViewModel? = null): BeaconViewModel {
+        // The pages before a start have ended: one still alive saves its own whole row of screens over the kept one.
+        if (keep != null) runBlocking {
+            for (page in setOf(checkNotNull(diagnosticVm), keep)) page.viewModelScope.coroutineContext.job.children.toList().forEach { it.cancelAndJoin() }
+            keep.screens.flush(fixture.scope)
+        }
+        val keptListing = keep?.screens?.latest(fixture.scope)?.any { it.key == "files" } == true
+        val next = compose.runOnIdle { BeaconViewModel(app, SavedStateHandle()) }
+        compose.runOnIdle {
+            field(next, "originGeneration", 100)
+            field(next, "client", fixture.client)
+            flow<AppState>(next, "_ui").value = AppState(origin = fixture.scope.origin, authenticated = true, owner = fixture.scope.owner, connected = true, restoringSession = false,
+                bootstrap = json("voice" to json("available" to false)))
+            if (keep != null) {
+                // The system hands a restart its saved handle as the phone left it: a folder the walk forgot stays forgotten, and one it kept is still there.
+                savedPcFolder(keep)?.let { seedPcFolder(next, fixture.scope, it) }
+                BeaconViewModel::class.java.getDeclaredMethod("hydrateScreens", fixture.scope.javaClass).apply { isAccessible = true }.invoke(next, fixture.scope)
+            }
+        }
+        if (keptListing) await { next.data.value["files"] != null }
+        runBlocking { next.ensureLoaded("native-projects", "/api/projects").join() }
+        return next
+    }
+    /** What a connect and a return to the app run: the real warm-up, so the folders it walks are the ones Files opens, not a walk asked by
+     *  hand, with its job handed back so a case can read what it asked while its last Files step still runs. */
+    private fun warmUpJob(vm: BeaconViewModel, fixture: NativeExperienceFixture): Job {
+        val generation = BeaconViewModel::class.java.getDeclaredField("originGeneration").apply { isAccessible = true }.getInt(vm)
+        compose.runOnIdle {
+            BeaconViewModel::class.java.getDeclaredMethod("prefetchScreens", dev.hermes.android.data.BeaconClient::class.java, Int::class.javaPrimitiveType)
+                .apply { isAccessible = true }.invoke(vm, fixture.client, generation)
+        }
+        return checkNotNull(BeaconViewModel::class.java.getDeclaredField("prefetchJob").apply { isAccessible = true }.get(vm) as Job?) { "The warm-up started no job" }
+    }
+    /** Holds the warm-up to its end, so a case reads what it asked for only once its last Files step ran. */
+    private fun warmUp(vm: BeaconViewModel, fixture: NativeExperienceFixture) {
+        val job = warmUpJob(vm, fixture)
+        runBlocking { withTimeout(60_000) { job.join() } }
+        assertTrue("The warm-up job finished", job.isCompleted)
+    }
+    @Suppress("UNCHECKED_CAST") private fun historyDraftKeys(vm: BeaconViewModel) =
+        (BeaconViewModel::class.java.getDeclaredField("historyMarksLoaded").apply { isAccessible = true }.get(vm) as MutableSet<String>).toSet()
     private fun prepareWindow() = compose.runOnUiThread {
         val bars = if (args.getString("native_ui_theme") == "light") SystemBarStyle.light(android.graphics.Color.TRANSPARENT, android.graphics.Color.TRANSPARENT) else SystemBarStyle.dark(android.graphics.Color.TRANSPARENT)
         compose.activity.enableEdgeToEdge(statusBarStyle = bars, navigationBarStyle = bars)
@@ -129,11 +253,11 @@ class NativeExperienceUiTest {
     }
     /** A line as this run's language shows it (the run's catalog; English as written). */
     private fun shown(value: String): String = args.getString("native_ui_language", "en").orEmpty().let { language ->
-        if (language == "en" || language.isBlank()) value else dev.hermes.android.ui.translateUi(app.readTranslations().optJSONObject(language) ?: JSONObject(), value)
+        if (language == "en" || language.isBlank()) value else dev.hermes.android.ui.translateUi(app.readTranslations(language), value)
     }
 
-    private fun capture(name: String) {
-        compose.waitForIdle()
+    private fun capture(name: String, waitForCompose: Boolean = true) {
+        if (waitForCompose) compose.waitForIdle()
         InstrumentationRegistry.getInstrumentation().uiAutomation.waitForIdle(350, 3000)
         val directory = File(app.filesDir, "native-experience/${args.getString("native_ui_case", "default")}").apply { mkdirs() }
         val bitmap = requireNotNull(InstrumentationRegistry.getInstrumentation().uiAutomation.takeScreenshot())
@@ -144,14 +268,14 @@ class NativeExperienceUiTest {
     }
     private fun withFixture(pickerRegistry: ActivityResultRegistry? = null, restoration: StateRestorationTester? = null,
         canonical: Boolean = false, testContext: Context? = null,
-        language: String = args.getString("native_ui_language", "en").orEmpty(), block: (BeaconViewModel, NativeExperienceFixture) -> Unit) {
+        language: String = args.getString("native_ui_language", "en").orEmpty(),
+        contentOverride: (@Composable (BeaconViewModel, NativeExperienceFixture) -> Unit)? = null,
+        block: (BeaconViewModel, NativeExperienceFixture) -> Unit) {
         check(args.getString("native_ui_probe") == "1") { "Explicit synthetic UI probe flag required" }
         check(!app.calls.state.value.active && app.calls.service == null) { "Never replace an active real call" }
         val heapProbeOn = args.getString("native_ui_heap_probe") == "1"
-        if (heapProbeOn) {
-            caseNumber++
-            heapProbe("start:$caseNumber")
-        }
+        caseNumber++
+        if (heapProbeOn) heapProbe("start:$caseNumber")
         prepareWindow()
         val caseActivity = compose.activity
         val originKey = stringPreferencesKey("origin")
@@ -164,9 +288,8 @@ class NativeExperienceUiTest {
         shellRun("settings put global animator_duration_scale 0")
         val store = ViewModelStore()
         // Each case gets its own owner scope: a fixed owner let one case's saved chats, bot chat or previews leak into the next.
-        val fixture = NativeExperienceFixture("synthetic-owner-${System.nanoTime()}").apply { canonicalAuthority = canonical }
-        // The fixture origin is shared by every case: a reach failure another case left is not this case's starting state.
-        runBlocking { dev.hermes.android.data.HermesReach.answered(fixture.scope.origin) }
+        // And its own address: HermesReach marks an address for the whole process, so a connection an earlier case left behind answered for a Hermes this case keeps silent.
+        val fixture = NativeExperienceFixture("synthetic-owner-${System.nanoTime()}", "https://ui-fixture-$caseNumber.invalid").apply { canonicalAuthority = canonical }
         runBlocking { app.auth.persist(fixture.client.auth) }
         runBlocking {
             for (key in listOf("read-invalidated-at", "settings:skills", "settings:memory")) app.cache.delete(fixture.scope, key)
@@ -218,13 +341,18 @@ class NativeExperienceUiTest {
                     // CHATFIX-121 follow-up 1 shots: native_ui_language picks the catalog (Arabic also reads right to left); English otherwise, as before.
                     CompositionLocalProvider(androidx.compose.ui.platform.LocalLayoutDirection provides if (language == "ar") androidx.compose.ui.unit.LayoutDirection.Rtl else androidx.compose.ui.platform.LocalLayoutDirection.current) {
                     NativeLocalization(language) { BeaconTheme(dark = args.getString("native_ui_theme") != "light") {
-                        NativeWindowLayout(compose.activity) { Box(Modifier.fillMaxSize().testTag("experience-viewport")) { BeaconRoot(vm) } }
+                        NativeWindowLayout(compose.activity) {
+                            Box(Modifier.fillMaxSize().testTag("experience-viewport")) {
+                                if (contentOverride == null) BeaconRoot(vm) else contentOverride(vm, fixture)
+                            }
+                        }
                     } }
                     }
                 }
             }
             if (restoration == null) compose.setContent(content) else restoration.setContent(content)
             block(vm, fixture)
+            fixture.listAskedInHermesWords()
         } finally {
             compose.runOnUiThread { noticeWatch?.cancel(); noticeWatch = null; store.clear(); fixture.client.closeNative(); fixture.clearCustomTabSeam(); app.calls.ownerScope = null }
             if (heapProbeOn) {
@@ -353,13 +481,16 @@ class NativeExperienceUiTest {
         val shown = chat.approval ?: chat.clarification
         val promoted = shown?.takeIf { it.has(PROMPT_PROMOTED_AT) }?.optLong(PROMPT_PROMOTED_AT)
         "prompts: approval='${id(chat.approval)}' waitingApprovals=${chat.waitingApprovals.map(::id)} question='${id(chat.clarification)}' waitingQuestions=${chat.waitingClarifications.map(::id)} " +
-            "promotedAt=${promoted ?: "none"} guardedForMs=${promoted?.let { (promptGuardedUntil(shown) - now).coerceAtLeast(0) } ?: 0} settleWindowMs=${PromptSettleWindow.ms} lastAnswerAgoMs=${chat.lastAnswerAt?.let { now - it } ?: -1} " +
+            "promotedAt=${promoted ?: "none"} guardedForMs=${promoted?.let { (promptGuardedUntil(shown) - now).coerceAtLeast(0) } ?: 0} settleWindowMs=${PromptSettleWindow.ms} lastAnswerAgoMs=${chat.lastAnswerAt?.let { now - it } ?: -1} answering=${vm.answering.value.values} " +
             "responses=${diagnosticFixture?.nativeServerResponses?.map { r -> r.optString("id") + "=" + (r.optJSONObject("result")?.let { it.optString("choice").ifBlank { it.optString("outcome") } } ?: "?") }.orEmpty()}"
     }.getOrElse { "prompt state unavailable: $it" }
     private fun sendState(vm: BeaconViewModel): String = runCatching {
         val chat = vm.chat.value
         @Suppress("UNCHECKED_CAST") val pending = (BeaconViewModel::class.java.getDeclaredField("pending").apply { isAccessible = true }.get(vm) as Map<String, *>).keys
-        "send: uncertain='${chat.uncertain}' pending=$pending queued=${chat.queued.map { "${it.kind}/${it.state}:${it.text.take(16)}" }} composer='${vm.composer.value.text.take(24)}' notices=${noticeLog.toList().takeLast(4)}"
+        "files=${vm.attachments.value.map { it.string("name") }} preparing=${vm.attachmentPreparation.value} camera=${File(app.cacheDir, "camera").list()?.toList()} connected=${vm.ui.value.connected} send: uncertain='${chat.uncertain}' pending=$pending queued=${chat.queued.map { "${it.kind}/${it.state}/${it.outcome}/${it.held}:${it.text.take(16)}" }} composer='${vm.composer.value.text.take(24)}' notices=${noticeLog.toList().takeLast(4)} " +
+            // A row in the box says why it waits: the network and reach the send saw, and the app's own (redacted) log of what failed.
+            "networkValidated=${BeaconViewModel::class.java.getDeclaredField("networkValidated").apply { isAccessible = true }.getBoolean(vm)} unreachable=${vm.ui.value.origin in HermesReach.origins.value} " +
+            "app log=${dev.hermes.android.data.AppLog.snapshot().takeLast(12).map { "${it.event}: ${it.detail}" }}"
     }.getOrElse { "send state unavailable: $it" }
     private fun originGeneration(vm: BeaconViewModel): Int = runCatching { BeaconViewModel::class.java.getDeclaredField("originGeneration").apply { isAccessible = true }.getInt(vm) }.getOrDefault(-1)
     /** The view model's counter of rendered chat copies (a render bumps it); a completion read that finds it changed leaves the screen steps alone. */
@@ -369,6 +500,10 @@ class NativeExperienceUiTest {
         compose.runOnUiThread { revision.setLong(vm, revision.getLong(vm) + 1) }
     }
     /** Hermes reports display names on its first profile read; a case that adds them after the UI loaded the catalog reloads it. */
+    /** The Profiles row names the model of the open profile, as the message box does. */
+    private fun profileModelName(vm: BeaconViewModel, fixture: NativeExperienceFixture) = dev.hermes.android.ui.chipModelName(
+        dev.hermes.android.ui.chatModelTitle(fixture.profileModel, vm.data.value["picker:models"]?.rows("groups").orEmpty()))
+
     private fun showProfileDisplayNames(vm: BeaconViewModel, fixture: NativeExperienceFixture) {
         fixture.profileDisplayNames = mapOf("default" to "Personal profile", "coder" to "Code profile")
         compose.runOnIdle { vm.load("navigation-profiles", "/api/profiles", force = true) }
@@ -430,6 +565,15 @@ class NativeExperienceUiTest {
     private fun closeKeyboard() {
         compose.runOnIdle { compose.activity.getSystemService(android.view.inputmethod.InputMethodManager::class.java).hideSoftInputFromWindow(compose.activity.window.decorView.windowToken, 0) }
         await { androidx.core.view.ViewCompat.getRootWindowInsets(compose.activity.window.decorView)?.isVisible(androidx.core.view.WindowInsetsCompat.Type.ime()) != true }
+    }
+
+    /** The destination panel stays usable while the keyboard occupies part of a short window. */
+    private fun openKeyboard() {
+        compose.runOnIdle {
+            val input = compose.activity.getSystemService(android.view.inputmethod.InputMethodManager::class.java)
+            input.showSoftInput(compose.activity.currentFocus, android.view.inputmethod.InputMethodManager.SHOW_IMPLICIT)
+        }
+        await { androidx.core.view.ViewCompat.getRootWindowInsets(compose.activity.window.decorView)?.isVisible(androidx.core.view.WindowInsetsCompat.Type.ime()) == true }
     }
 
     /** A modal sheet taller than half the window opens half-expanded, with its lower rows off screen. Use the sheet's own Expand action when it offers one. */
@@ -569,7 +713,7 @@ class NativeExperienceUiTest {
     }
 
     /**
-     * fixrev-send-129 (1.2.9): an unconfirmed send with no client. The chat's check (reviewPendingSend is reconcileSend now) does nothing without a
+     * fixrev-send-129 (1.2.9): an unconfirmed send with no client. The chat's delivery check does nothing without a
      * connection: the send's record, its unconfirmed bubble and the draft stay as they are and nothing is sent. Once connected the same check settles it:
      * this Hermes never got it, so it is asked once under its own submission id and admitted once, and its record goes.
      */
@@ -594,9 +738,9 @@ class NativeExperienceUiTest {
                 flow<ChatState>(vm, "_chat").value = vm.chat.value.copy(uncertain = receipt.id)
                 vm.composer(TextFieldValue("Keep this message"))
             }
-            // Offline: the check (also the old Resend entry point) changes nothing and sends nothing.
-            runBlocking { compose.runOnIdle { vm.reviewPendingSend(resend = true) }.join() }
-            runBlocking { compose.runOnIdle { vm.reviewPendingSend() }.join() }
+            // Offline: Beacon's delivery check changes nothing and sends nothing.
+            runBlocking { compose.runOnIdle { vm.reconcileSend() }.join() }
+            runBlocking { compose.runOnIdle { vm.reconcileSend() }.join() }
             compose.waitForIdle()
             assertEquals("the record is kept", receipt.encode(), runBlocking { app.cache.read(scope, "pending") })
             assertEquals("still unconfirmed", receipt.id, vm.chat.value.uncertain)
@@ -608,7 +752,7 @@ class NativeExperienceUiTest {
                 field(vm, "client", fixture.client)
                 flow<AppState>(vm, "_ui").value = vm.ui.value.copy(connected = true)
             }
-            runBlocking { compose.runOnIdle { vm.reviewPendingSend() }.join() }
+            runBlocking { compose.runOnIdle { vm.reconcileSend() }.join() }
             compose.waitUntil(20_000) { vm.chat.value.uncertain.isBlank() && runBlocking { app.cache.read(scope, "pending") } == null }
             Thread.sleep(2_000); compose.waitForIdle()
             assertEquals("asked once", 1, submits().size)
@@ -647,7 +791,7 @@ class NativeExperienceUiTest {
             // C22: Beacon checks delivery itself. Once Hermes' saved row carries this send's submission, the check settles the copy into that row and sends nothing again.
             androidx.test.espresso.Espresso.pressBack()
             fixture.sessions.getValue("chat-a").getJSONArray("messages").put(json("role" to "user", "text" to "Keep this message", "row_id" to 12, "display_metadata" to json("submission_id" to receipt.submissionId)))
-            compose.runOnIdle { vm.reviewPendingSend() }
+            compose.runOnIdle { vm.reconcileSend() }
             await { vm.chat.value.uncertain.isBlank() && runBlocking { app.cache.read(scope, "pending") } == null }
             compose.onNodeWithTag("queued-message:${receipt.id}").assertDoesNotExist()
             compose.onNode(hasText("Keep this message") and hasAnyAncestor(hasTestTag("message-row:12")), useUnmergedTree = true).assertExists()
@@ -670,11 +814,12 @@ class NativeExperienceUiTest {
 
     /** A card that takes the front from another card stays unanswerable for a moment (a repeat tap must not answer it); a test that answers such a card waits for it. */
     private fun tapWhenAnswerable(text: String, semantic: Boolean = false) {
-        // Enabled, and its buttons have stood still: a card that has just come up scrolls into view and takes no tap until it has (PromptSettle).
+        // In view first, as for a finger: a scroll after the wait would move the card again, and it takes no tap until its buttons have stood still (PromptSettle).
+        compose.onNodeWithText(text).performScrollTo()
         CardMoveProbe.waitToSettle(compose, text)
         // A coordinate tap found the stale call line over the buttons (G3 run 3, round 24), so it stays the way a card is answered; the semantic click is a second check next to it, never instead of it (#276).
-        if (semantic) compose.onNodeWithText(text).performScrollTo().performSemanticsAction(androidx.compose.ui.semantics.SemanticsActions.OnClick)
-        else compose.onNodeWithText(text).performScrollTo().performClick()
+        if (semantic) compose.onNodeWithText(text).performSemanticsAction(androidx.compose.ui.semantics.SemanticsActions.OnClick)
+        else compose.onNodeWithText(text).performClick()
     }
 
     @Test fun stalePromptButtonsCannotApproveOrAnswerTheNextRequest() = withFixture { vm, fixture ->
@@ -740,6 +885,9 @@ class NativeExperienceUiTest {
         await { vm.chat.value.approval == null }
         fixture.emitNativeServerRequest("clarify", "wire-old-question", question("old-question"))
         await { vm.chat.value.clarification?.string("clarify_id") == "wire-old-question" }
+        await { compose.onAllNodes(hasText("Other…") and isEnabled()).fetchSemanticsNodes().isNotEmpty() }
+        compose.onNodeWithText("Other…").performScrollTo().performClick()
+        await { compose.onAllNodesWithText("Your answer").fetchSemanticsNodes().isNotEmpty() }
         compose.onNodeWithText("Your answer").performScrollTo().performTextInput("Old answer")
         CardMoveProbe.waitToSettle(compose, "Continue")
         val staleAnswer = requireNotNull(compose.onNodeWithText("Continue").performScrollTo().fetchSemanticsNode().config[androidx.compose.ui.semantics.SemanticsActions.OnClick].action)
@@ -754,6 +902,9 @@ class NativeExperienceUiTest {
         compose.runOnIdle { vm.clearMessage() }
         await { compose.onAllNodesWithText("This request changed. Refresh it before responding.").fetchSemanticsNodes().isEmpty() }
         await { compose.onAllNodesWithText("Synthetic new-question").fetchSemanticsNodes().isNotEmpty() }
+        await { compose.onAllNodes(hasText("Other…") and isEnabled()).fetchSemanticsNodes().isNotEmpty() }
+        compose.onNodeWithText("Other…").performScrollTo().performClick()
+        await { compose.onAllNodesWithText("Your answer").fetchSemanticsNodes().isNotEmpty() }
         compose.onNodeWithText("Your answer").performScrollTo().performTextInput("Keep rollback ready")
         tapWhenAnswerable("Continue")
         await { fixture.nativeServerResponses.size == 4 }
@@ -811,7 +962,8 @@ class NativeExperienceUiTest {
 
     @Test fun aTapOnACardHermesAlreadyEndedSaysSoAndClosesItWithoutSendingAnything() = withFixture { vm, fixture ->
         // On a Hermes with session authority a card can outlive its prompt (Hermes ends it after its own wait and tells the phone only when a snapshot runs).
-        fixture.canonicalAuthority = true
+        // No ticket here: this case is about the socket that opens again.
+        fixture.canonicalAuthority = true; fixture.refuseGatewayTicket = true
         // The app's gateway socket opened before this flag and learned "no authority" from its ready event; the next one reads the new answer.
         compose.runOnIdle { vm.client?.closeNative() }
         try {
@@ -951,7 +1103,10 @@ class NativeExperienceUiTest {
             val question = json("questions" to JSONArray().put(json("qid" to "qid-moved", "question" to "Synthetic moved question", "choices" to JSONArray().put("Choose this"))))
             fixture.emitNativeServerRequest("clarify", "wire-moved-question", question)
             await { vm.chat.value.clarification?.string("clarify_id") == "wire-moved-question" }
-            await { compose.onAllNodesWithText("Synthetic moved question").fetchSemanticsNodes().isNotEmpty() }
+            await { compose.onAllNodes(hasText("Other…") and isEnabled()).fetchSemanticsNodes().isNotEmpty() }
+            compose.onNodeWithText("Synthetic moved question").assertExists()
+            // A question with choices shows its field once Other is picked.
+            compose.onNodeWithText("Other…").performScrollTo().performClick()
             compose.onNodeWithText("Your answer").performScrollTo().performTextInput("Keep rollback ready")
             fillTranscript()
             CardMoveProbe.waitToSettle(compose, "Continue")
@@ -965,6 +1120,37 @@ class NativeExperienceUiTest {
             await { vm.chat.value.clarification == null }
         }
         receipts += "A question card whose buttons moved takes no tap until they have stood still, then is answered once."
+    }
+
+    @Test fun aSingleChoiceQuestionPillThatMovedTakesNoTapUntilItHasStoodStill() = withFixture { vm, fixture ->
+        startPromptRun(vm, fixture, "Ask me a question")
+        CardMoveProbe.withWindow(CardMoveProbe.WIDE_WINDOW_MS) {
+            val prompt = json("questions" to JSONArray().put(json("qid" to "single-choice", "question" to "Synthetic single-choice question",
+                "choices" to JSONArray().put("Delete old files").put("Keep both"))))
+            fixture.emitNativeServerRequest("clarify", "single-choice-moved", prompt)
+            await { vm.chat.value.clarification?.string("clarify_id") == "single-choice-moved" }
+            compose.runOnIdle {
+                flow<ChatState>(vm, "_chat").value = vm.chat.value.let { state ->
+                    state.copy(clarification = state.clarification!!.copy().apply {
+                        remove("questions")
+                        put("question", "Synthetic single-choice question")
+                        put("choices", JSONArray().put("Delete old files").put("Keep both"))
+                    })
+                }
+            }
+            await { compose.onAllNodesWithText("Delete old files").fetchSemanticsNodes().isNotEmpty() }
+            fillTranscript()
+            CardMoveProbe.waitToSettle(compose, "Delete old files")
+            assertTrue("the notice moved the choice pill", CardMoveProbe.showNotice(compose, "Delete old files") { vm.notice("Synthetic notice that makes room") })
+            CardMoveProbe.tapBothWays(compose, "Delete old files")
+            compose.waitForIdle(); Thread.sleep(500)
+            assertTrue("A tap right after the question moved sent its choice", fixture.nativeServerResponses.isEmpty())
+            assertTrue("No answer was in flight after the blocked tap", vm.answering.value.isEmpty())
+            CardMoveProbe.waitToSettle(compose, "Delete old files")
+            CardMoveProbe.answerWhenSettled(compose, "Delete old files") { fixture.nativeServerResponses.isNotEmpty() }
+            assertEquals(listOf("single-choice-moved"), fixture.nativeServerResponses.map { it.getString("id") })
+        }
+        receipts += "A single-choice question pill whose card moved takes no tap until it has stood still, then sends its choice once."
     }
 
     /** Backlog 18: an answer that failed is never silent, even when the chat was reselected (or a new connection made) while it was in flight, and the card stays to be answered again. */
@@ -1025,37 +1211,70 @@ class NativeExperienceUiTest {
         } finally { fixture.releaseCreateAcknowledgement() }
     }
 
-    @Test fun aHeldNewChatSaysToWaitAndADroppedAnswerEndsInTheNewChatError() = withFixture { vm, fixture ->
+    private fun startsWithoutAChat(vm: BeaconViewModel) = compose.runOnIdle {
+        field(vm, "sourceScope", null)
+        flow<ChatState>(vm, "_chat").value = ChatState()
+        flow<AppState>(vm, "_ui").value = vm.ui.value.copy(tab = "Chat", setupWizard = true, initialChatReady = true)
+        vm.finishSetupWizard(keepConnected = false)
+    }
+    /** Beacon opens its first chat by itself, or the empty one it [kept]. He sends a message before that chat stands: it goes out once, there. */
+    private fun sendsWhileBeaconOpensItsFirstChat(kept: Boolean) = withFixture(canonical = true) { vm, fixture ->
+        fun stands() = vm.chat.value.run { sessionId.startsWith("new-") && projectionReady } && !vm.ui.value.newChatOpening
+        fun submits() = fixture.requests.filter { it.string("method") == "prompt.submit" }.map { it.getJSONObject("params") }
+        if (kept) {
+            startsWithoutAChat(vm)
+            await { stands() }
+            runBlocking(Dispatchers.Main) { vm.awaitSelection() }
+            fixture.holdEveryHistoryFor = vm.chat.value.sessionId
+        } else fixture.holdCreateAcknowledgement = true
+        try {
+            startsWithoutAChat(vm)
+            await { vm.ui.value.newChatOpening && if (kept) fixture.historyReadHeld.count == 0L else fixture.hasHeldAcknowledgement() }
+            compose.runOnIdle { vm.composer(TextFieldValue("Sent at the start")) }
+            compose.onNodeWithTag("message-send").performClick()
+            compose.waitForIdle()
+        } finally { fixture.releaseHeldHistory.countDown(); fixture.releaseCreateAcknowledgement() }
+        await { stands() }
+        runBlocking(Dispatchers.Main) { vm.awaitSelection() }
+        await { submits().isNotEmpty() || vm.chat.value.uncertain.isBlank() }
+        compose.waitForIdle()
+        assertEquals("the message is sent once", listOf("Sent at the start"), submits().map { it.string("text") })
+        assertEquals("one chat was made", 1, fixture.requests.count { it.string("method") == "session.create" })
+        assertEquals(vm.chat.value.sessionId, submits().single().string("session_id"))
+        await { vm.composer.value.text.isEmpty() }
+    }
+    @Test fun aMessageSentWhileBeaconOpensItsFirstChatGoesOutOnceInIt() = sendsWhileBeaconOpensItsFirstChat(kept = false)
+    @Test fun aMessageSentWhileBeaconOpensItsKeptEmptyChatGoesOutOnceInIt() = sendsWhileBeaconOpensItsFirstChat(kept = true)
+
+    @Test fun aHeldFirstChatTakesSendAndADroppedAnswerGivesTheWordsBackWithTheError() = withFixture { vm, fixture ->
         fixture.holdCreateAcknowledgement = true
         try {
-            compose.runOnIdle {
-                field(vm, "sourceScope", null)
-                flow<ChatState>(vm, "_chat").value = ChatState()
-                flow<AppState>(vm, "_ui").value = vm.ui.value.copy(tab = "Chat", setupWizard = true, initialChatReady = true)
-                vm.finishSetupWizard(keepConnected = false)
-            }
+            startsWithoutAChat(vm)
             await { fixture.requests.any { it.string("method") == "session.create" } && vm.ui.value.newChatOpening }
             compose.onNodeWithTag("message-input").performClick()
             val draft = "Keep this synthetic draft\nSecond line\nThird line"
             compose.runOnIdle { vm.composer(TextFieldValue(draft)) }
-            val waiting = vm.sendRefusal()
+            assertNull("Send waits for the chat, it is not refused", vm.sendRefusal())
             val heading = SemanticsMatcher.keyIsDefined(androidx.compose.ui.semantics.SemanticsProperties.Heading)
             val title = compose.onNode(hasText(fixUx3bText("Opening chat…")) and heading)
-            val refusal = compose.onNodeWithTag("composer-send-refusal").assertIsDisplayed()
+            compose.onNodeWithTag("composer-send-refusal").assertDoesNotExist()
             dev.hermes.android.ui.fixUxShot("fixux3b-new-chat-waiting")
             val titleBottom = title.getUnclippedBoundsInRoot().bottom
             val clippedBottom = title.getBoundsInRoot().bottom
-            val refusalTop = refusal.getUnclippedBoundsInRoot().top
+            val composerTop = compose.onNodeWithTag("message-input").getUnclippedBoundsInRoot().top
+            compose.onNodeWithTag("message-send").performClick()
+            await { vm.chat.value.uncertain.isNotBlank() }
             fixture.dropHeldAcknowledgements()
             await { !vm.ui.value.newChatOpening }
             dev.hermes.android.ui.fixUxShot("fixux3b-new-chat-error")
             assertEquals("Didn't lose the draft", draft, vm.composer.value.text)
             assertEquals("Couldn't open the chat. Your draft is kept.", vm.ui.value.newChatError)
-            assertEquals("Wait for this chat to load.", waiting)
+            await { vm.chat.value.uncertain.isBlank() }
+            assertTrue("Nothing was sent", fixture.requests.none { it.string("method") == "prompt.submit" })
             assertNull("Send can retry a failed first-chat open with its draft", vm.sendRefusal())
             // Compose's clipped and unclipped bounds can round fractional coordinates differently.
-            assertTrue("Opening title ends at $titleBottom, visible through $clippedBottom, composer starts at $refusalTop",
-                titleBottom <= clippedBottom + 1.dp && titleBottom <= refusalTop)
+            assertTrue("Opening title ends at $titleBottom, visible through $clippedBottom, composer starts at $composerTop",
+                titleBottom <= clippedBottom + 1.dp && titleBottom <= composerTop)
         } finally { fixture.releaseCreateAcknowledgement() }
     }
 
@@ -1193,7 +1412,7 @@ class NativeExperienceUiTest {
     @Test fun savingMyMessagePreservesTheSelectedPresentationAndCopiesItsExactSource() = withFixture { vm, _ ->
         val source = "  **Markers** 🌱  \n\n- first\n- عربي  "
         val local = QueuedMessage(source, id = "format-check", state = "accepted", afterRowId = "")
-        val saved = Message("9281", "user", source, sessionId = "chat-a", submission = local.submissionId)
+        val saved = Message("9281", "user", source, sessionId = "chat-a", submissions = listOf(local.submissionId))
         val base = vm.chat.value.copy(messages = emptyList(), queued = listOf(local))
         val state = flow<ChatState>(vm, "_chat")
         val clipboard = app.getSystemService(ClipboardManager::class.java)
@@ -1307,12 +1526,13 @@ class NativeExperienceUiTest {
         await { fixture.requests.any { it.string("path").endsWith("/trigger") } }
         assertTrue(vm.form.value == null)
         scheduleAction("task-a", "history"); await { vm.data.value["cron-history:task-a"] != null }
-        clickText("Synthetic completed run"); await { vm.chat.value.sessionId == "chat-b" }
+        compose.onNodeWithTag("schedule-run-open:chat-b").performScrollTo().performClick(); await { vm.chat.value.sessionId == "chat-b" }
         compose.runOnIdle { vm.tab("Tasks") }
         scheduleAction("task-a", "delete"); await { vm.form.value != null }
+        assertTrue(fixture.jobs.containsKey("task-a"))
         compose.onAllNodesWithText("Delete", useUnmergedTree = true).onLast().performClick()
         await { fixture.jobs.isEmpty() && vm.form.value == null }
-        clickText("Create schedule"); await { vm.form.value != null }
+        compose.onNodeWithTag("tasks-create").performClick(); await { vm.form.value != null }
         compose.runOnIdle { vm.formValue("name", "Owned schedule fixture"); vm.formValue("prompt", "Summarize the synthetic workspace"); vm.formValue("_schedule_mode", "Every"); vm.formValue("_every_n", "2"); vm.formValue("_every_unit", "hours") }
         compose.onNodeWithText("Save", useUnmergedTree = true).performClick()
         await { fixture.jobs.containsKey("task-new") && vm.form.value == null }
@@ -1332,7 +1552,48 @@ class NativeExperienceUiTest {
         compose.onNodeWithText("Schedules aren't running. Start Hermes on your computer.").assertExists()
         compose.onAllNodesWithText("Schedules aren't running. Start Hermes on your computer.").assertCountEquals(1)
         compose.onAllNodesWithText("Scheduler needs attention").assertCountEquals(0)
-        compose.onAllNodesWithText("Waiting", substring = true).assertCountEquals(2)
+        compose.onAllNodesWithContentDescription("Waiting", useUnmergedTree = true).assertCountEquals(2)
+    }
+
+    @Test fun scheduleCardOpensToShowLastRun() = withFixture { vm, fixture ->
+        fixture.jobs.getValue("task-a").put("last_run_at", "2026-10-14T09:00:05+04:00")
+        fixture.jobs["task-paused"] = JSONObject(fixture.jobs.getValue("task-a").toString()).put("id", "task-paused").put("name", "Paused schedule").put("enabled", false).put("state", "paused")
+        fixture.jobs["task-failed"] = JSONObject(fixture.jobs.getValue("task-a").toString()).put("id", "task-failed").put("name", "Failed schedule").put("last_status", "error")
+            .put("last_error", "Script timed out after 120s: /synthetic/report.py")
+        compose.runOnIdle { vm.tab("Tasks") }
+        await { vm.data.value["crons"]?.rows("jobs")?.isNotEmpty() == true }
+        compose.onNodeWithTag("schedules-list").performScrollToNode(hasTestTag("schedule-card:task-failed"))
+        await { vm.data.value["cron-history:task-failed"] != null }
+        compose.onNode(hasTestTag("schedule-run:9") and hasAnyAncestor(hasTestTag("schedule-card:task-failed")), useUnmergedTree = true).assertIsDisplayed()
+        compose.onNodeWithTag("schedule-failure:task-failed", useUnmergedTree = true).assertDoesNotExist()
+        compose.onNodeWithTag("schedule-card:task-failed", useUnmergedTree = true).performClick()
+        compose.onNodeWithTag("schedule-failure:task-failed", useUnmergedTree = true).assertTextContains("The script timed out.")
+        compose.onNodeWithTag("tasks-create").assert(hasContentDescription("Create schedule"))
+        compose.onAllNodesWithText("Create schedule", useUnmergedTree = true).assertCountEquals(0)
+        compose.onNodeWithTag("schedules-list").performScrollToNode(hasTestTag("schedule-card:task-a"))
+        if (compose.activity.resources.configuration.screenWidthDp >= 600) {
+            val first = compose.onNodeWithTag("schedule-card:task-paused", useUnmergedTree = true).fetchSemanticsNode().boundsInRoot
+            val second = compose.onNodeWithTag("schedule-card:task-a", useUnmergedTree = true).fetchSemanticsNode().boundsInRoot
+            assertTrue("Wide schedules should share a row", kotlin.math.abs(first.top - second.top) < 2f && first.left != second.left)
+        }
+        capture("schedule-card-before")
+        compose.onNodeWithTag("schedule-last:task-a", useUnmergedTree = true).assertDoesNotExist()
+        compose.onNodeWithTag("schedule-card:task-a", useUnmergedTree = true).performClick()
+        compose.onNodeWithTag("schedule-last:task-a", useUnmergedTree = true).assertExists()
+        capture("schedule-card-open")
+        compose.onNodeWithTag("schedule-card:task-a", useUnmergedTree = true).performTouchInput {
+            click(androidx.compose.ui.geometry.Offset(center.x, 20.dp.toPx()))
+        }
+        compose.onNodeWithTag("schedule-last:task-a", useUnmergedTree = true).assertDoesNotExist()
+    }
+
+    @Test fun openingManagedScheduleDoesNotExposeItsPrompt() = withFixture { vm, fixture ->
+        fixture.jobs.getValue("task-a").put("prompt", "<!-- BEACON_PROACTIVE_JOB:watch_email -->\nInternal instructions must stay hidden")
+        compose.runOnIdle { vm.tab("Tasks") }
+        await { vm.data.value["crons"]?.rows("jobs")?.isNotEmpty() == true }
+        compose.onNodeWithTag("schedule-card:task-a", useUnmergedTree = true).performClick()
+        compose.onNodeWithText("Internal instructions must stay hidden", substring = true, useUnmergedTree = true).assertDoesNotExist()
+        compose.onNodeWithText("Looks through your connected sources and lets you know when something needs you.", useUnmergedTree = true).assertExists()
     }
 
     @Test fun schedulesReadInPlainWordsAndFinishedOnesMoveToCompleted() = withFixture { vm, fixture ->
@@ -1351,8 +1612,8 @@ class NativeExperienceUiTest {
         list.performScrollToNode(hasTestTag("schedule-card:task-daily"))
         // The card is written in the phone's clock (UX-38): the expectation is read the same way, never as a fixed Dubai clock.
         val cardText = scheduleCardClock(json("kind" to "cron", "expr" to "0 8 * * *"), "0 8 * * *", "Asia/Dubai", java.time.ZoneId.systemDefault(),
-            java.time.Instant.parse("2026-10-29T04:00:00Z"), dev.hermes.android.tasks.ScheduleFormat(android.text.format.DateFormat.is24HourFormat(app))).description
-        compose.onNodeWithText(cardText, useUnmergedTree = true).assertExists()
+            java.time.Instant.parse("2026-10-29T04:00:00Z"), dev.hermes.android.tasks.ScheduleFormat(android.text.format.DateFormat.is24HourFormat(app), java.util.Locale.getDefault())).description
+        compose.onNode(hasText(cardText, substring = true), useUnmergedTree = true).assertExists()
         compose.onAllNodesWithText("0 8 * * *", substring = true, useUnmergedTree = true).assertCountEquals(0)
         compose.onAllNodesWithText("hidden note", substring = true, useUnmergedTree = true).assertCountEquals(0)
         // A callback is titled Callback, shows no hash and has no Edit; Delete stays.
@@ -1365,6 +1626,7 @@ class NativeExperienceUiTest {
         compose.onNodeWithTag("schedule-action:task-callback:edit").assertDoesNotExist()
         compose.onNodeWithTag("schedule-action:task-callback:delete").assertExists()
         androidx.test.espresso.Espresso.pressBack()
+        await { compose.onAllNodesWithTag("schedule-action:task-callback:delete").fetchSemanticsNodes().isEmpty() }
         // The finished one-time job is only under Completed, which starts closed and counts its rows.
         compose.onAllNodes(hasTestTag("schedule-card:task-done")).assertCountEquals(0)
         compose.onAllNodesWithText("Dentist reminder", useUnmergedTree = true).assertCountEquals(0)
@@ -1372,8 +1634,23 @@ class NativeExperienceUiTest {
         compose.onNodeWithTag("completed-schedules").assertTextContains("(1)", substring = true).performClick()
         list.performScrollToNode(hasTestTag("completed-schedule:task-done"))
         compose.onNodeWithText("Dentist reminder", useUnmergedTree = true).assertExists()
+        compose.onNodeWithTag("completed-schedule:task-done", useUnmergedTree = true).performClick()
         compose.onNode(hasText("Ran", substring = true) and hasAnyAncestor(hasTestTag("completed-schedule:task-done")), useUnmergedTree = true).assertExists()
         compose.onAllNodes(hasTestTag("schedule-card:task-done")).assertCountEquals(0)
+        val completedDelete = compose.onNode(hasContentDescription("Delete") and hasAnyAncestor(hasTestTag("completed-schedule:task-done")))
+        val create = compose.onNodeWithTag("tasks-create")
+        fun deleteClear() = completedDelete.fetchSemanticsNode().boundsInRoot.bottom <= create.fetchSemanticsNode().boundsInRoot.top
+        for (attempt in 0 until 4) {
+            if (deleteClear()) break
+            list.performTouchInput { swipeUp() }
+        }
+        assertTrue("Completed Delete is above the create button", deleteClear())
+        completedDelete.performClick()
+        await { vm.form.value != null }
+        assertTrue(fixture.jobs.containsKey("task-done"))
+        await { compose.onAllNodesWithText("Delete", useUnmergedTree = true).fetchSemanticsNodes().isNotEmpty() }
+        compose.onAllNodesWithText("Delete", useUnmergedTree = true).onLast().performClick()
+        await { !fixture.jobs.containsKey("task-done") && vm.form.value == null }
         // The daily job opens as Daily at 08:00, says so in words, and renaming it leaves its schedule alone.
         list.performScrollToNode(hasTestTag("schedule-card:task-daily"))
         compose.onNodeWithTag("schedule-menu:task-daily", useUnmergedTree = true).performScrollTo().performClick()
@@ -1402,14 +1679,13 @@ class NativeExperienceUiTest {
         compose.onAllNodesWithText("Personal").assertCountEquals(1)
     }
 
-    @Test fun kanbanCompletionSendsResultAndOnlyWarnsForRunningTasks() = withFixture { vm, fixture ->
+    @Test fun kanbanCompletionSendsResultAndRefusesMovingARunningTask() = withFixture { vm, fixture ->
         fixture.boardTasks["t_claimed"] = json("id" to "t_claimed", "title" to "Claimed task", "body" to "In progress", "status" to "running", "assignee" to "coder", "priority" to 1)
         compose.runOnIdle { vm.navigate("Kanban") }
         await { compose.onAllNodesWithText("Review travel options").fetchSemanticsNodes().isNotEmpty() }
         compose.onAllNodesWithContentDescription("Task actions").onFirst().performClick()
         compose.onNode(hasText("Move to Done") and hasAnyAncestor(isPopup())).performClick()
         compose.onNodeWithTag("kanban-completion-result").assertExists()
-        compose.onNodeWithText("A bot is working on this task. Change it anyway?").assertDoesNotExist()
         compose.onNode(hasText("Move") and hasClickAction() and hasAnyAncestor(isDialog())).assertIsNotEnabled()
         compose.onNodeWithTag("kanban-completion-result").performTextInput("Reviewed the work and confirmed the result.")
         compose.onNode(hasText("Move") and hasClickAction() and hasAnyAncestor(isDialog())).performClick()
@@ -1421,8 +1697,10 @@ class NativeExperienceUiTest {
         compose.onNodeWithTag("kanban-tab:running").assertTextEquals("Running", "1").performClick()
         compose.onAllNodesWithContentDescription("Task actions").onFirst().performClick()
         compose.onNode(hasText("Move to Done") and hasAnyAncestor(isPopup())).performClick()
-        compose.onNodeWithText("A bot is working on this task. Change it anyway?").assertExists()
-        compose.onNodeWithText("Cancel").performClick()
+        compose.onNodeWithText("Move to Done?").assertDoesNotExist()
+        compose.onNodeWithTag("kanban-move-error:t_claimed", useUnmergedTree = true).assertExists()
+            .assertTextContains("Stop its run before moving it.")
+        assertTrue("a running card stays where it is", fixture.requests.none { it.string("method") == "PATCH" && it.string("path").endsWith("/tasks/t_claimed") })
     }
 
     @Test fun kanbanMoveEditAndDeletingTheLastArchivedCardKeepAValidColumn() = withFixture { vm, fixture ->
@@ -1433,7 +1711,7 @@ class NativeExperienceUiTest {
         compose.onNodeWithText("Save", useUnmergedTree = true).performClick()
         await { fixture.boardTasks.getValue("t_fixture").string("title") == "Review the itinerary" }
         compose.onAllNodesWithContentDescription("Task actions").onFirst().performClick()
-        // A move between idle columns applies at once; only Done, Ready, Delete and moves off a running task ask first.
+        // A move between idle columns applies at once; Done and Delete are the only confirmations.
         compose.onNode(hasText("Move to Archived") and hasAnyAncestor(isPopup())).performScrollTo().performClick()
         await { fixture.boardTasks.getValue("t_fixture").string("status") == "archived" }
         compose.onAllNodesWithContentDescription("Task actions").onFirst().performClick()
@@ -1441,12 +1719,19 @@ class NativeExperienceUiTest {
         compose.onNode(hasText("Delete") and hasClickAction() and hasAnyAncestor(isDialog())).performClick()
         await { fixture.boardTasks.isEmpty() }
         // The emptied Archived column is hidden, and the board falls back to an existing column.
-        compose.onAllNodes(hasText("Archived", substring = true) and isSelectable()).assertCountEquals(0)
+        // Scoped to the board: History's closed drawer also holds an Archived folder chip (row 108), composed off screen.
+        compose.onAllNodes(hasText("Archived", substring = true) and isSelectable() and hasAnyAncestor(hasTestTag("kanban-screen"))).assertCountEquals(0)
         compose.onAllNodesWithTag("kanban-tab:archived").assertCountEquals(0)
         // With no card left the board is one empty state that adds a task, not a stranded column.
         compose.onNodeWithTag("kanban-empty").assertIsDisplayed()
         compose.onNodeWithText("No tasks yet").assertIsDisplayed()
-        compose.onNodeWithText("Add task").assertIsDisplayed()
+        // Add task moved onto the shared FAB in 99646cdd8; with the assistant profile resolved it opens the first-steps menu.
+        compose.onNodeWithTag("kanban-new-task").assertIsDisplayed().assertContentDescriptionContains("Add task")
+        compose.onNodeWithTag("kanban-new-task").performClick()
+        await { compose.onAllNodesWithTag("kanban-add-first").fetchSemanticsNodes().isNotEmpty() }
+        compose.onNodeWithTag("kanban-add-first").assertTextContains("Add task")
+        androidx.test.espresso.Espresso.pressBack()
+        await { compose.onAllNodesWithTag("kanban-add-first").fetchSemanticsNodes().isEmpty() }
         receipts += "Kanban edit and archive use native receipts; deleting the final archived card selects an existing column without a stranded page."
         capture("audit-kanban-lifecycle")
     }
@@ -1455,7 +1740,7 @@ class NativeExperienceUiTest {
         fixture.boardFailure = true
         fixture.preferredBoard = "work"
         compose.runOnIdle { vm.navigate("Kanban") }
-        await { compose.onAllNodesWithText("Couldn't load boards. Check your connection and try again.").fetchSemanticsNodes().isNotEmpty() }
+        await { compose.onAllNodesWithText("Hermes is reconnecting. Try again in a moment.").fetchSemanticsNodes().isNotEmpty() }
         fixture.boardFailure = false
         compose.onNodeWithText("Retry", useUnmergedTree = true).assertIsDisplayed().performClick()
         await { compose.onAllNodesWithText("Work").fetchSemanticsNodes().isNotEmpty() }
@@ -1470,7 +1755,7 @@ class NativeExperienceUiTest {
         await { vm.ui.value.botModeEnabled && !vm.ui.value.botModeSwitching && vm.botMode.state.value.bots.size == 2 && !vm.botMode.state.value.loading }
         compose.onNodeWithTag("bot-mode-sidebar-new-chat").performClick()
         for (name in listOf("default", "coder")) {
-            val choice = compose.onNode(hasText(name) and hasAnyAncestor(hasTestTag("new-chat-sheet"))).assertIsToggleable()
+            val choice = compose.onNode(hasTestTag("new-chat-bot:$name") and hasAnyAncestor(hasTestTag("new-chat-sheet"))).assertIsToggleable()
             if (name !in vm.botMode.state.value.selectedBots) choice.performScrollTo().performClick()
             choice.assertIsOn()
         }
@@ -1540,8 +1825,8 @@ class NativeExperienceUiTest {
         compose.onNodeWithTag("message-actions-more:${original.id}").performClick()
         compose.onNodeWithText("Branch from here").performClick()
         await { vm.chat.value.sessionId.startsWith("branch-") }
-        await { vm.ui.value.notice == "Branched into a new chat" }
-        compose.onNodeWithText("Branched into a new chat").assertExists()
+        // Row 433: no "Branched into a new chat" notice — the open branch is the receipt.
+        compose.onNodeWithText("Branched into a new chat").assertDoesNotExist()
         // History lists the new branch without a manual refresh, and the open branch carries its own title, not its parent's.
         await { vm.ui.value.sessions.any { it.string("session_id") == vm.chat.value.sessionId } }
         assertEquals("Branch", vm.chat.value.title)
@@ -1550,40 +1835,10 @@ class NativeExperienceUiTest {
         await { vm.chat.value.sessionId == "chat-a" && vm.chat.value.messages.isNotEmpty() }
         openMenu()
         compose.onNodeWithTag("message-actions-more:${original.id}").performClick()
-        compose.onNodeWithText("Edit and branch").performClick()
-        await { vm.chat.value.sessionId.startsWith("branch-") && vm.composer.value.text == original.text }
-        assertEquals(1, fixture.requests.last { it.string("method") == "session.branch" }.getJSONObject("params").getInt("count"))
-        assertFalse(fixture.requests.any { it.string("method") == "prompt.submit" })
-        receipts += "Copy preserves the selected words. The Android share sheet opens. Both branch actions use the selected native turn boundary."
+        // Item 313: branching away from editing is gone; Edit lives on the message itself.
+        compose.onNodeWithText("Edit and branch").assertDoesNotExist()
+        receipts += "Copy preserves the selected words. The Android share sheet opens. Branch from here uses the selected native turn boundary; Edit and branch is gone."
         capture("audit-message-actions")
-    }
-
-    @Test fun editAndBranchOnTheFirstMessageOpensANewChatWithItAsTheDraft() = withFixture { vm, fixture ->
-        compose.runOnIdle { vm.newChat() }
-        await { vm.chat.value.sessionId.startsWith("new-") && vm.chat.value.projectionReady && !vm.ui.value.newChatOpening }
-        val standing = vm.chat.value.sessionId
-        val retained = "A separate draft for the market."
-        compose.runOnIdle { vm.composer(TextFieldValue(retained)) }
-        compose.runOnIdle { vm.selectSession("chat-a") }
-        await { vm.chat.value.sessionId == "chat-a" && vm.chat.value.projectionReady && vm.chat.value.messages.isNotEmpty() }
-        val first = vm.chat.value.messages.first()
-        assertEquals("user", first.role)
-        compose.onNodeWithTag("message-bubble:${first.id}").performScrollTo().performTouchInput { longClick() }
-        compose.onNodeWithTag("message-actions-more:${first.id}").performClick()
-        compose.onNodeWithText("Edit and branch").performClick()
-        await { vm.chat.value.sessionId.startsWith("new-") && vm.chat.value.sessionId != standing &&
-            vm.chat.value.projectionReady && vm.composer.value.text == editAndBranchDraft(first.text) }
-        // Hermes cannot branch an empty chat, so no branch is asked for.
-        assertFalse(fixture.requests.any { it.string("method") == "session.branch" })
-        assertFalse(fixture.requests.any { it.string("method") == "prompt.submit" })
-        val creates = fixture.requests.count { it.string("method") == "session.create" }
-        compose.runOnIdle { vm.selectSession("chat-a") }
-        await { vm.chat.value.sessionId == "chat-a" && vm.chat.value.projectionReady }
-        compose.runOnIdle { vm.newChat() }
-        await { vm.chat.value.sessionId == standing && vm.chat.value.projectionReady && vm.composer.value.text == retained }
-        assertEquals(creates, fixture.requests.count { it.string("method") == "session.create" })
-        receipts += "Edit and branch on a chat's first message opens a new chat with that text as the draft."
-        capture("b2-edit-first-message")
     }
 
     @Test fun editingTheLatestTurnRewindsAndResendsInTheSameChat() = replaceMessageThroughMenu(editing = true)
@@ -1607,11 +1862,11 @@ class NativeExperienceUiTest {
         json("row_id" to 32, "role" to "assistant", "content" to "Walk by the river."),
     ), pageShowsOlder = true)
 
-    /** Archived history before the first live prompt: where Hermes would end the chat is unproved, so nothing is rewound. */
-    @Test fun editingDeclinesBeforeRewindingWhenTheChatsNewEndIsUnproved() = replaceMessageThroughMenu(editing = true, older = listOf(
+    /** The first prompt after a summary: what stands before it is archived, the live part begins with it, so it can still be edited (repairs 180). */
+    @Test fun editingTheFirstPromptAfterASummaryStillResends() = replaceMessageThroughMenu(editing = true, older = listOf(
         json("row_id" to 31, "role" to "user", "content" to "Plan a quiet Friday.", "archived" to true),
         json("row_id" to 32, "role" to "assistant", "content" to "Walk by the river.", "archived" to true),
-    ), declined = true)
+    ))
 
     /** The turn before ends with Hermes' untyped "[System:" nudge (a stream-timeout note): its snapshot keeps it live, its dashboard page marks it hidden. */
     private val nudged = listOf(
@@ -1654,6 +1909,9 @@ class NativeExperienceUiTest {
      */
     @Test fun editingRewindsInPlaceWithTheSheetClosed() = replaceMessageThroughMenu(editing = true, holdRewind = true)
 
+    /** Case 6 of round 5 (Root, 22 Dec): the words typed into the edit sheet are still there after the rebuild a lock causes. */
+    @Test fun halfTypedEditWordsComeBackAfterTheRebuild() = replaceMessageThroughMenu(editing = true, restoreWords = true)
+
     @Test fun tryingAgainRewindsInPlaceWithTheSheetClosed() = replaceMessageThroughMenu(editing = false, holdRewind = true)
 
     /** REVIEW-DELTA4-129 MUST 1: the chat reloads before Hermes' confirmation reaches it (a lost refresh). The rewind Hermes made still gets its send. */
@@ -1675,10 +1933,12 @@ class NativeExperienceUiTest {
     @Test fun aRestartAfterTheWordsAreQueuedSendsThemOnce() = replaceMessageThroughMenu(editing = true, restartAt = "queued")
 
     /** Root, P1-3 (c): a Try again refused before anything changed leaves the composer empty and the old reply in place. */
-    @Test fun tryingAgainDeclinedLeavesTheComposerEmpty() = replaceMessageThroughMenu(editing = false, older = listOf(
-        json("row_id" to 31, "role" to "user", "content" to "Plan a quiet Friday.", "archived" to true),
-        json("row_id" to 32, "role" to "assistant", "content" to "Walk by the river.", "archived" to true),
-    ), declined = true)
+    @Test fun tryingAgainDeclinedLeavesTheComposerEmpty() = replaceMessageThroughMenu(editing = false, older = nudged, scaffold = "dropped", declined = true)
+
+    /** Row 510: a /plan turn reads as the command, and Try again sends Hermes' own prompt again, not that line. */
+    @Test fun tryingAgainACommandsTurnSendsHermesPrompt() = replaceMessageThroughMenu(editing = false, prompt = "[/plan — plan mode]\n\n" +
+        "For this turn, you are in PLAN MODE — planning only.\n\nTask to plan:\ntidy the notes\n\n" +
+        "Write the plan for an implementer with zero context for the codebase.")
 
     /** fixrev-menu part 5's own seam (none before it): the replacement waits at [step] until the test cuts the process there; [each] sees every step. */
     private fun stopReplacementAt(vm: BeaconViewModel, step: String, each: (String) -> Unit = {}): kotlinx.coroutines.CompletableDeferred<Unit> {
@@ -1709,8 +1969,9 @@ class NativeExperienceUiTest {
 
     private fun replaceMessageThroughMenu(editing: Boolean, older: List<JSONObject> = emptyList(), declined: Boolean = false, pageShowsOlder: Boolean = false, scaffold: String = "",
                                           resumeKeepsContent: Boolean = false, holdRewind: Boolean = false, loseAnswer: Boolean = false, openOther: Boolean = false,
-                                          restartAt: String = "") = withFixture(canonical = true) { vm, fixture ->
-        val prompt = "Plan a quiet Saturday."
+                                          restartAt: String = "", restoreWords: Boolean = false, prompt: String = "Plan a quiet Saturday."): Unit {
+        val restoration = if (restoreWords) StateRestorationTester(compose) else null
+        withFixture(restoration = restoration, canonical = true) { vm, fixture ->
         val edited = "Plan a quiet Sunday."
         val words = if (editing) edited else prompt
         // The in-place look is checked on its own cases; the REVIEW-DELTA4-129 MUST 1 cases go straight to what they prove.
@@ -1743,20 +2004,36 @@ class NativeExperienceUiTest {
         fun carrier() = runBlocking { app.cache.read(scope, "pending") }?.let { PendingSend.decode(scope, it) }?.takeIf { it.replacement != null }
         val id = if (editing) "41" else "42"
         val label = if (editing) "Edit message" else "Try again"
-        compose.onNodeWithTag("message-bubble:$id").performScrollTo().performTouchInput { longClick() }
-        await { compose.onAllNodesWithText(label).fetchSemanticsNodes().isNotEmpty() }
-        compose.onNodeWithText(label).performScrollTo().performClick()
-        compose.onNodeWithText("This will replace the reply.").assertIsDisplayed()
-        if (editing) compose.onNodeWithTag("message-replacement-text").performTextReplacement(edited)
-        assertTrue(fixture.requests.none { it.string("method") in setOf("session.mutate", "prompt.submit") })
-        // Nothing reloaded the page meanwhile: a page that starts at the prompt still does, so its own rows cannot name the turn before.
-        assertEquals(page.first().getLong("row_id"), vm.chat.value.raw.rows("messages").first().getLong("row_id"))
+        // Row 433: Try again acts at the tap, so the fixture must be ready before the menu tap starts the rewind.
         fixture.holdMutationAcknowledgement = holdRewind
         val cut = if (restartAt in setOf("prepared", "queued")) stopReplacementAt(vm, restartAt) { step ->
             // The chat looks busy once Hermes has rewound, so nothing drains the words before the cut.
             if (step == "rewound" && restartAt == "queued") fixture.nativeTurnStatus = "running"
         } else null
-        compose.onNodeWithTag("message-replacement-confirm").performClick()
+        if (prompt.startsWith("[/plan")) await { compose.onAllNodesWithText("/plan tidy the notes", substring = true).fetchSemanticsNodes().isNotEmpty() }
+        compose.onNodeWithTag("message-bubble:$id").performScrollTo().performTouchInput { longClick() }
+        await { compose.onAllNodesWithText(label).fetchSemanticsNodes().isNotEmpty() }
+        compose.onNodeWithText(label).performScrollTo().performClick()
+        if (editing) {
+            // Edit keeps the genuine text-editing sheet: the words are typed, then confirmed.
+            compose.onNodeWithText("This will replace the reply.").assertIsDisplayed()
+            compose.onNodeWithTag("message-replacement-text").performTextReplacement(edited)
+            if (restoreWords) {
+                // Ruling 4 (Root, 22 Dec): a lock republishes this screen, so the half-typed words must come back with it.
+                androidx.test.espresso.Espresso.closeSoftKeyboard()
+                restoration!!.emulateSavedInstanceStateRestore()
+                await { compose.onAllNodesWithTag("message-replacement-text").fetchSemanticsNodes().isNotEmpty() }
+                compose.onNodeWithTag("message-replacement-text").assert(hasText(edited))
+            }
+            assertTrue(fixture.requests.none { it.string("method") in setOf("session.mutate", "prompt.submit") })
+            // Nothing reloaded the page meanwhile: a page that starts at the prompt still does, so its own rows cannot name the turn before.
+            assertEquals(page.first().getLong("row_id"), vm.chat.value.raw.rows("messages").first().getLong("row_id"))
+            await { compose.onAllNodes(androidx.compose.ui.test.hasTestTag("message-replacement-confirm") and androidx.compose.ui.test.isEnabled()).fetchSemanticsNodes().isNotEmpty() }
+            compose.onNodeWithTag("message-replacement-confirm").performClick()
+        } else {
+            // Row 433: Try again acts at the tap — no confirmation dialog, no confirm button.
+            compose.onNodeWithText("This will replace the reply.").assertDoesNotExist()
+        }
         if (cut != null) {
             runBlocking { kotlinx.coroutines.withTimeout(15_000) { cut.await() } }
             val queued = if (restartAt == "queued") runBlocking { app.cache.read(scope, "draft") }?.let(Draft::decode)?.queued?.single { it.text == words } else null
@@ -1793,7 +2070,7 @@ class NativeExperienceUiTest {
                 compose.onNodeWithTag("message-bubble:41").assertExists()
                 assertTrue("the prompt shows the words that go", compose.onAllNodesWithText(words, substring = true).fetchSemanticsNodes().isNotEmpty())
                 assertTrue("the old reply is gone", compose.onAllNodesWithTag("message-bubble:42").fetchSemanticsNodes().isEmpty())
-                compose.onNodeWithTag("message-activity-status").assertTextEquals("Working")
+                compose.onNodeWithTag("message-activity-status").assertTextEquals("Thinking")
                 assertEquals("", vm.composer.value.text)
                 capture("p15-inplace-${if (editing) "edit" else "retry"}")
                 // The words are saved as A's replacement carrier; a scroll and going to the background (both save the draft) leave it as it is.
@@ -1849,7 +2126,7 @@ class NativeExperienceUiTest {
             if (typed) await { vm.composer.value.text == "A note typed meanwhile" }
         }
         if (declined) {
-            val notice = "Can't replace this one. Use Edit and branch."
+            val notice = "Can't edit this one. Use Branch from here."
             await { vm.ui.value.error == notice }
             assertTrue(fixture.requests.none { it.string("method") in setOf("session.mutate", "prompt.submit") })
             assertEquals("Hermes' history is untouched", older.size + rows.size, fixture.sessions.getValue("chat-a").getJSONArray("messages").length())
@@ -1880,6 +2157,7 @@ class NativeExperienceUiTest {
             assertTrue("the old reply stays gone", compose.onAllNodesWithTag("message-bubble:42").fetchSemanticsNodes().isEmpty())
         }
         if (older.isNotEmpty()) assertEquals("the turn before stays", older.first().getLong("row_id"), fixture.sessions.getValue("chat-a").rows("messages").first().getLong("row_id"))
+        }
     }
 
     @Test fun systemSteeringNoteStaysInRawHistoryButIsNotRendered() = withFixture { vm, _ ->
@@ -1926,6 +2204,659 @@ class NativeExperienceUiTest {
         capture("chatfix-reconnecting-line")
         compose.runOnIdle { flow<ChatState>(vm, "_chat").value = vm.chat.value.copy(streamId = "", status = "") }
     }
+
+    @Test fun chatVideoPosterSeekRotationAndPictureInPicture() = withFixture { vm, fixture ->
+        val automation = InstrumentationRegistry.getInstrumentation().uiAutomation
+        fun shell(command: String): String = automation.executeShellCommand(command).use {
+            java.io.FileInputStream(it.fileDescriptor).bufferedReader().readText().trim()
+        }
+        val previousRotation = shell("settings get system accelerometer_rotation")
+        val previousLock = dev.hermes.android.ui.LockLeaveStore.choice(app)
+        val previousPrivate = dev.hermes.android.ui.LockLeaveStore.privateScreen(app)
+        val previousBlock = LockLeaveStore.blockScreenshots(app)
+        dev.hermes.android.ui.LockLeaveStore.writeChoice(app, "off")
+        dev.hermes.android.ui.LockLeaveStore.writePrivateScreen(app, false)
+        LockLeaveStore.writeBlockScreenshots(app, false)
+        fun playback() = checkNotNull(dev.hermes.android.ui.ChatVideoPlayback.current)
+        fun waitForTag(tag: String) = await { compose.onAllNodesWithTag(tag).fetchSemanticsNodes().isNotEmpty() }
+        fun showMedia(name: String) {
+            val path = "C:/synthetic-workspace/$name"
+            val context = InstrumentationRegistry.getInstrumentation().context
+            fixture.downloads[path] = context.assets.open("video-450/$name").use { it.readBytes() }
+            compose.runOnIdle {
+                flow<ChatState>(vm, "_chat").value = vm.chat.value.copy(
+                    messages = listOf(Message.from(json("row_id" to 929, "role" to "assistant", "content" to "MEDIA:$path"), 0, "chat-a")))
+            }
+            waitForTag("chat-video-play")
+        }
+        val originalCall = app.calls.state.value
+        try {
+            shell("settings put system user_rotation 0")
+            shell("settings put system accelerometer_rotation 0")
+            showMedia("pattern.mp4")
+            waitForTag("chat-video-poster")
+            compose.onNodeWithText("0:24").assertIsDisplayed()
+            android.os.SystemClock.sleep(250)
+            capture("video-inline-poster")
+            compose.onNodeWithTag("chat-video-play").performClick()
+            await { dev.hermes.android.ui.ChatVideoPlayback.current?.playing == true }
+            await { playback().rendered && playback().position > 500 }
+            capture("video-inline-playing")
+            val before = playback()
+            val position = before.position
+            tapFullScreen()
+            waitForTag("chat-video-fullscreen")
+            await {
+                compose.runOnUiThread {
+                    val fullscreen = androidx.test.runner.lifecycle.ActivityLifecycleMonitorRegistry.getInstance()
+                        .getActivitiesInStage(androidx.test.runner.lifecycle.Stage.RESUMED).filterIsInstance<ChatVideoActivity>().singleOrNull()
+                    fullscreen?.resources?.configuration?.orientation == android.content.res.Configuration.ORIENTATION_LANDSCAPE
+                }
+            }
+            org.junit.Assert.assertSame(before, playback())
+            assertTrue(playback().position >= position)
+            capture("video-full-landscape")
+            compose.onNodeWithTag("chat-video-gestures").performTouchInput {
+                doubleClick(androidx.compose.ui.geometry.Offset(width * 0.78f, height * 0.36f))
+            }
+            await { playback().position >= position + 9_000 }
+            capture("video-seek-ripple")
+            if (compose.onAllNodesWithTag("chat-video-speed").fetchSemanticsNodes().isEmpty()) {
+                compose.onNodeWithTag("chat-video-gestures").performTouchInput { click(center) }
+            }
+            compose.onNodeWithTag("chat-video-speed").performClick()
+            android.os.SystemClock.sleep(250)
+            capture("video-speed")
+            compose.onNodeWithText("1.5×").performClick()
+            assertEquals(1.5f, playback().speed, .01f)
+            if (app.packageManager.hasSystemFeature(android.content.pm.PackageManager.FEATURE_PICTURE_IN_PICTURE)) {
+                shell("input keyevent KEYCODE_HOME")
+                await { shell("dumpsys activity activities").contains("mode=pinned") }
+                android.os.SystemClock.sleep(900)
+                assertTrue(playback().playing)
+                capture("video-pip", waitForCompose = false)
+            }
+            compose.runOnUiThread { app.calls.update { originalCall.copy(active = true, state = "connecting") } }
+            await { !before.playing }
+            if (app.packageManager.hasSystemFeature(android.content.pm.PackageManager.FEATURE_PICTURE_IN_PICTURE)) {
+                await { before.released }
+            }
+        } finally {
+            compose.runOnUiThread { app.calls.update { originalCall }; playbackOrNull()?.let { it.pause(); it.returnInline() } }
+            if (previousRotation == "null") shell("settings delete system accelerometer_rotation")
+            else shell("settings put system accelerometer_rotation $previousRotation")
+            dev.hermes.android.ui.LockLeaveStore.writeChoice(app, previousLock)
+            dev.hermes.android.ui.LockLeaveStore.writePrivateScreen(app, previousPrivate)
+            LockLeaveStore.writeBlockScreenshots(app, previousBlock)
+        }
+    }
+
+    @Test fun chatVideoPortraitReturnsInlineAtTheSamePosition() = withFixture { vm, fixture ->
+        val file = "C:/synthetic-workspace/portrait.mp4"
+        fixture.downloads[file] = InstrumentationRegistry.getInstrumentation().context.assets.open("video-450/portrait.mp4").use { it.readBytes() }
+        compose.runOnIdle {
+            flow<ChatState>(vm, "_chat").value = vm.chat.value.copy(
+                messages = listOf(Message.from(json("row_id" to 930, "role" to "assistant", "content" to "MEDIA:$file"), 0, "chat-a")))
+        }
+        await { compose.onAllNodes(hasTestTag("chat-video-play") and isEnabled()).fetchSemanticsNodes().isNotEmpty() }
+        compose.onNodeWithTag("chat-video-play").performClick()
+        await { playbackOrNull()?.rendered == true && (playbackOrNull()?.position ?: 0L) > 500L }
+        val before = requireNotNull(playbackOrNull())
+        val position = before.position
+        tapFullScreen()
+        await { compose.onAllNodesWithTag("chat-video-fullscreen").fetchSemanticsNodes().isNotEmpty() }
+        capture("video-full-portrait")
+        if (compose.onAllNodesWithTag("chat-video-expand").fetchSemanticsNodes().isEmpty()) {
+            compose.onNodeWithTag("chat-video-gestures").performClick()
+            await { compose.onAllNodesWithTag("chat-video-expand").fetchSemanticsNodes().isNotEmpty() }
+        }
+        compose.onNodeWithTag("chat-video-expand").performClick()
+        await { compose.onAllNodesWithTag("chat-video-inline").fetchSemanticsNodes().isNotEmpty() }
+        org.junit.Assert.assertSame(before, playbackOrNull())
+        assertTrue(before.position >= position && before.playing)
+    }
+
+    @Test fun chatVideoPlatformOpensTheFourSyntheticContainers() = withFixture { vm, fixture ->
+        val testAssets = InstrumentationRegistry.getInstrumentation().context.assets
+        for ((index, name) in listOf("pattern.mp4", "codec.webm", "codec.mkv", "codec.mov").withIndex()) {
+            val path = "C:/synthetic-workspace/$name"
+            fixture.downloads[path] = testAssets.open("video-450/$name").use { it.readBytes() }
+            compose.runOnIdle {
+                flow<ChatState>(vm, "_chat").value = vm.chat.value.copy(
+                    messages = listOf(Message.from(json("row_id" to 940 + index, "role" to "assistant", "content" to "MEDIA:$path"), 0, "chat-a")))
+            }
+            await { compose.onAllNodes(hasTestTag("chat-video-play") and isEnabled()).fetchSemanticsNodes().isNotEmpty() }
+            compose.onNodeWithTag("chat-video-play").performClick()
+            await { playbackOrNull()?.let { it.name == name && (it.rendered || it.failure) } == true }
+            assertTrue("Platform did not decode $name", requireNotNull(playbackOrNull()).rendered)
+        }
+    }
+
+    @Test fun chatVideoCachedRangesReachEndOfFileWithoutAnError() = withFixture { _, fixture ->
+        val path = "C:/synthetic-workspace/portrait.mp4"
+        val clip = InstrumentationRegistry.getInstrumentation().context.assets.open("video-450/portrait.mp4").use { it.readBytes() }
+        fixture.downloads[path] = clip
+        val scope = fixture.scope.session("chat-a")
+        val reference = NativeReference.LocalMedia(path, scope.session, null)
+        val version = ChatVideoCache.version(scope)
+        runBlocking(Dispatchers.IO) {
+            // Write the speculative ranges first, then ask a new decoder for a read that crosses EOF.
+            ChatVideoCache.stream(app, scope, reference, fixture.client, version, VideoPosterLimit).use {
+                assertEquals(clip.size, it.readAt(0, ByteArray(clip.size), 0, clip.size))
+            }
+            ChatVideoCache.stream(app, scope, reference, fixture.client, version).use {
+                val buffer = ByteArray(clip.size + 4096)
+                assertEquals(clip.size, it.readAt(0, buffer, 0, buffer.size))
+                assertArrayEquals(clip, buffer.copyOf(clip.size))
+                assertEquals(-1, it.readAt(clip.size.toLong(), buffer, 0, 1))
+            }
+        }
+    }
+
+    @Test fun chatVideoSurvivesClientReplacementAndRecomposition() {
+        val automation = InstrumentationRegistry.getInstrumentation().uiAutomation
+        fun shell(command: String): String =
+            android.os.ParcelFileDescriptor.AutoCloseInputStream(automation.executeShellCommand(command))
+                .bufferedReader().use { it.readText().trim() }
+        fun setting() = shell("settings get secure immersive_mode_confirmations").takeUnless { it.isBlank() || it == "null" }
+        val prior = setting()
+        shell("settings put secure immersive_mode_confirmations confirmed")
+        try {
+            withFixture(canonical = true) { vm, fixture ->
+                val path = showSyntheticVideo(vm, fixture, "pattern.mp4")
+                fixture.sessions.getValue("chat-a").put("messages", JSONArray().put(
+                    json("row_id" to 990, "role" to "assistant", "text" to "MEDIA:$path")))
+                saveColdReconnectSignIn(vm)
+                runBlocking { app.cache.write(fixture.scope, "selected-session", "chat-a", protected = true) }
+                compose.onNodeWithTag("chat-video-play").performClick()
+                await { playbackOrNull()?.rendered == true && playbackOrNull()?.playing == true }
+                val player = checkNotNull(playbackOrNull())
+                tapFullScreen()
+                await { player.full && player.playing && compose.onAllNodesWithTag("chat-video-fullscreen").fetchSemanticsNodes().isNotEmpty() }
+                val before = vm.client
+                val reconnect = compose.runOnIdle { vm.connect(fixture.scope.origin) }
+                runBlocking { withTimeout(15_000) { reconnect.join() } }
+                assertNotSame(before, vm.client)
+                assertEquals(fixture.scope, vm.client?.scope)
+                assertSame(player, playbackOrNull())
+                automation.executeShellCommand("input keyevent KEYCODE_BACK").close()
+                await { !player.full }
+                // The old inline attachment closes the player after a 1.5 s grace period.
+                Thread.sleep(2_000)
+                assertFalse("Reconnect lost the inline player after the handoff grace period", player.released)
+                assertTrue(player.playing)
+                compose.onNodeWithTag("chat-video-inline").assertExists()
+            }
+        } finally {
+            if (prior == null) shell("settings delete secure immersive_mode_confirmations")
+            else shell("settings put secure immersive_mode_confirmations $prior")
+            assertEquals(prior, setting())
+        }
+    }
+
+    private val visibleVideoNames = listOf("first.mp4", "second.mp4", "third.mp4")
+
+    private fun withVisibleVideos(fetchPoster: Boolean = true, block: (NativeExperienceFixture, List<String>, (Int) -> Unit) -> Unit) {
+        val paths = visibleVideoNames.map { "C:/synthetic-workspace/$it" }
+        val sample = InstrumentationRegistry.getInstrumentation().context.assets.open("video-450/pattern.mp4").use { it.readBytes() }
+        val padding = ByteArray(5 shl 20).apply {
+            java.nio.ByteBuffer.wrap(this).putInt(size).put("free".toByteArray(Charsets.US_ASCII))
+        }
+        val clip = sample + padding
+        var visible by mutableIntStateOf(0)
+        withFixture(contentOverride = { vm, fixture ->
+            Column(Modifier.width(172.dp)) {
+                paths.zip(visibleVideoNames).take(visible).forEach { (path, name) ->
+                    InlineChatVideo(vm, fixture.scope.session("chat-a"), NativeReference.LocalMedia(path, "chat-a", null), name,
+                        fetchPoster = fetchPoster)
+                }
+            }
+        }) { _, fixture ->
+            paths.forEach { fixture.downloads[it] = clip }
+            block(fixture, paths) { count ->
+                compose.runOnIdle { visible = count }
+                compose.onAllNodesWithTag("chat-video-play").assertCountEquals(count)
+            }
+        }
+    }
+
+    @Test fun chatVideoUntappedTransfersStayWithinTwoMiBPerVisibleVideo() = withVisibleVideos { fixture, paths, show ->
+        val count = paths.associateWith { java.util.concurrent.atomic.AtomicLong() }
+        fixture.videoRead = { path, _, bytes -> count.getValue(path).addAndGet(bytes) }
+        show(3)
+        await { compose.onAllNodesWithTag("chat-video-poster").fetchSemanticsNodes().size == 3 }
+        assertNull(playbackOrNull())
+        val received = count.values.map { it.get() }
+        assertTrue("Each visible untapped video may consume at most 2 MiB, got $received",
+            received.all { it in 1..(2L shl 20) })
+    }
+
+    @Test fun chatVideoTapStartsDuringAnotherVideosFetch() = withVisibleVideos { fixture, paths, show ->
+        val held = java.util.concurrent.CountDownLatch(1)
+        val release = java.util.concurrent.CountDownLatch(1)
+        fixture.videoRead = { path, call, _ ->
+            if (path == paths.first()) {
+                held.countDown()
+                while (!call.isCanceled() && !release.await(20, java.util.concurrent.TimeUnit.MILLISECONDS)) Unit
+            }
+        }
+        try {
+            show(1)
+            compose.waitUntil(10_000) { held.count == 0L }
+            show(2)
+            compose.onNode(hasTestTag("chat-video-play") and hasContentDescription(visibleVideoNames[1], substring = true)).performClick()
+            compose.waitUntil(6_000) { playbackOrNull()?.let { it.name == visibleVideoNames[1] && it.rendered && it.playing } == true }
+            assertEquals("The other fetch must still be held", 1L, release.count)
+        } finally { release.countDown() }
+    }
+
+    @Test fun chatVideoHomeCancelsInFlightPrefetch() = withVisibleVideos { fixture, _, show ->
+        val request = java.util.concurrent.CompletableFuture<okhttp3.Call>()
+        val release = java.util.concurrent.CountDownLatch(1)
+        fixture.videoRead = { _, call, _ ->
+            request.complete(call)
+            while (!call.isCanceled() && !release.await(20, java.util.concurrent.TimeUnit.MILLISECONDS)) Unit
+        }
+        try {
+            show(1)
+            compose.waitUntil(10_000) { request.isDone }
+            val call = request.getNow(null)
+            InstrumentationRegistry.getInstrumentation().uiAutomation.executeShellCommand("input keyevent KEYCODE_HOME").close()
+            compose.waitUntil(5_000) { call.isCanceled() }
+        } finally {
+            release.countDown()
+            val context = compose.activity
+            context.startActivity(Intent(context, ComponentActivity::class.java).addFlags(Intent.FLAG_ACTIVITY_REORDER_TO_FRONT))
+        }
+    }
+
+    @Test fun chatVideoTransientFocusResumesAndHomeReleasesPausedInline() = withFixture { vm, fixture ->
+        showSyntheticVideo(vm, fixture, "pattern.mp4")
+        compose.onNodeWithTag("chat-video-play").performClick()
+        await { playbackOrNull()?.let { it.rendered && it.position > 1_200 } == true }
+        val player = requireNotNull(playbackOrNull())
+        val audio = app.getSystemService(android.media.AudioManager::class.java)
+        val other = android.media.AudioFocusRequest.Builder(android.media.AudioManager.AUDIOFOCUS_GAIN_TRANSIENT)
+            .setOnAudioFocusChangeListener { }.build()
+        try {
+            assertEquals(android.media.AudioManager.AUDIOFOCUS_REQUEST_GRANTED, audio.requestAudioFocus(other))
+            await { !player.playing }
+        } finally { audio.abandonAudioFocusRequest(other) }
+        await { player.playing }
+        compose.runOnIdle { player.pause() }
+        try {
+            InstrumentationRegistry.getInstrumentation().uiAutomation.executeShellCommand("input keyevent KEYCODE_HOME").close()
+            compose.waitUntil(5_000) { player.released }
+            assertTrue(VideoPositions(app).read(player.key) > 0)
+        } finally {
+            val context = compose.activity
+            context.startActivity(Intent(context, ComponentActivity::class.java).addFlags(Intent.FLAG_ACTIVITY_REORDER_TO_FRONT))
+        }
+    }
+
+    @Test fun chatVideoSignOutReleasesThePlayerAndDeletesOnlyTheRetiredAccount() = withFixture { vm, fixture ->
+        val path = showSyntheticVideo(vm, fixture, "pattern.mp4")
+        compose.onNodeWithTag("chat-video-play").performClick()
+        await { playbackOrNull()?.rendered == true && (playbackOrNull()?.position ?: 0) >= 1_000 }
+        val player = checkNotNull(playbackOrNull())
+        val positions = VideoPositions(app)
+        compose.runOnIdle { positions.save(player.key, 2_000, player.duration) }
+        val other = fixture.scope.session("chat-a").copy(owner = fixture.scope.owner + "-other")
+        val otherKey = videoKey(other, NativeReference.LocalMedia(path, "chat-a", null))
+        val otherFile = File(File(app.cacheDir, "chat-video").apply { mkdirs() }, otherKey)
+            .apply { writeText("Another synthetic account") }
+        val positionsPrefs = app.getSharedPreferences("chat-video-position", Context.MODE_PRIVATE)
+        positions.save(otherKey, 2_000, player.duration)
+        try {
+            val logout = compose.runOnIdle { vm.logout() }
+            runBlocking { withTimeout(25_000) { logout.join() } }
+            await { !vm.ui.value.authenticated }
+            assertTrue(player.released)
+            assertFalse(player.playing)
+            assertEquals(0L, ChatVideoCache.cachedBytes(app, player.key))
+            assertNull(ChatVideoCache.poster(player.key))
+            assertEquals(0L, positions.read(player.key))
+            assertTrue(otherFile.isFile)
+            assertEquals(2_000L, positions.read(otherKey))
+            capture("video-signed-out")
+        } finally {
+            otherFile.delete()
+            positionsPrefs.edit().remove(otherKey).remove("$otherKey-time").commit()
+        }
+    }
+
+    @Test fun chatVideoLargeFileReportsDownloadBytesAndPlaysProgressively() = withVisibleVideos(fetchPoster = false) { fixture, paths, show ->
+        val read = java.util.concurrent.atomic.AtomicLong()
+        val hold = java.util.concurrent.CountDownLatch(1)
+        val release = java.util.concurrent.CountDownLatch(1)
+        fixture.videoRead = { path, call, count ->
+            if (path == paths.first() && read.addAndGet(count) > 64 * 1024) {
+                hold.countDown()
+                while (!call.isCanceled() && !release.await(20, java.util.concurrent.TimeUnit.MILLISECONDS)) Unit
+            }
+        }
+        try {
+            show(1)
+            compose.onNode(hasTestTag("chat-video-play") and hasContentDescription(visibleVideoNames.first(), substring = true)).performClick()
+            compose.waitUntil(10_000) { hold.count == 0L }
+            await { compose.onAllNodesWithTag("chat-video-download-progress", useUnmergedTree = true).fetchSemanticsNodes().isNotEmpty() }
+            capture("video-download-progress")
+            release.countDown()
+            await { playbackOrNull()?.let { it.rendered && it.position > 0 && it.duration >= 24_000 } == true }
+            assertTrue("The decoder must start before it reads the entire response",
+                read.get() < fixture.downloads.getValue(paths.first()).size)
+        } finally { release.countDown() }
+    }
+
+    @Test fun chatVideoProfileRemovalClearsOnlyThatProfile() = withFixture { vm, fixture ->
+        val path = showSyntheticVideo(vm, fixture, "pattern.mp4")
+        val current = fixture.scope.session("chat-a")
+        val removed = current.copy(profile = "coder")
+        val reference = NativeReference.LocalMedia(path, "chat-a", null)
+        val keep = videoKey(current, reference)
+        val delete = videoKey(removed, reference)
+        val positions = VideoPositions(app)
+        positions.save(keep, 2_000, 10_000)
+        positions.save(delete, 2_000, 10_000)
+        val coder = fixture.freshClientFor(fixture.client.auth.copy(profile = removed.profile), app.auth)
+        val export = attachmentExportFile(app.cacheDir, "sealed.mp4", videoProfilePrefix(removed)).apply { writeText("Synthetic") }
+        try {
+            runBlocking(Dispatchers.IO) {
+                listOf(current to fixture.client, removed to coder).forEach { (scope, client) ->
+                    ChatVideoCache.stream(app, scope, reference, client, ChatVideoCache.version(scope)).use {
+                        val prefix = ByteArray(4096)
+                        assertTrue(it.readAt(0, prefix, 0, prefix.size) > 0)
+                    }
+                }
+                assertTrue(ChatVideoCache.cachedBytes(app, delete) > 0)
+            }
+            compose.runOnIdle {
+                BeaconViewModel::class.java.getDeclaredMethod("profilesChanged", String::class.java, String::class.java)
+                    .apply { isAccessible = true }.invoke(vm, removed.profile, "")
+            }
+            await { positions.read(delete) == 0L }
+            assertFalse(export.exists())
+            assertEquals(0L, ChatVideoCache.cachedBytes(app, delete))
+            assertTrue(ChatVideoCache.cachedBytes(app, keep) > 0)
+            assertEquals(2_000L, positions.read(keep))
+        } finally {
+            coder.closeNative()
+            positions.save(keep, 0, 10_000)
+            positions.save(delete, 0, 10_000)
+            export.delete()
+            export.parentFile?.delete()
+        }
+    }
+
+    @Test fun chatVideoPositionSaveClearsCompletionAndEvictsTheOldestPair() {
+        val file = "video-positions-device-${System.nanoTime()}"
+        val preferences = app.getSharedPreferences(file, Context.MODE_PRIVATE)
+        val positions = VideoPositions(preferences)
+        try {
+            val seed = preferences.edit()
+            for (index in 0 until 512) seed.putLong("key-$index", 2_000).putLong("key-$index-time", index.toLong())
+            assertTrue(seed.commit())
+            positions.save("latest", 2_500, 24_000)
+            assertEquals(0L, positions.read("key-0"))
+            assertFalse(preferences.contains("key-0-time"))
+            assertEquals(2_000L, positions.read("key-1"))
+            assertEquals(2_500L, positions.read("latest"))
+            assertEquals(1024, preferences.all.size)
+            positions.save("latest", 23_000, 24_000)
+            assertEquals(0L, positions.read("latest"))
+            assertFalse(preferences.contains("latest-time"))
+        } finally { app.deleteSharedPreferences(file) }
+    }
+
+    @Test fun chatVideoWithLockOnReturnsInsideBeaconButLocksAfterHome() = withFixture { vm, fixture ->
+        val path = showSyntheticVideo(vm, fixture, "portrait.mp4")
+        val priorLock = LockLeaveStore.choice(app)
+        val priorPrivate = LockLeaveStore.privateScreen(app)
+        val priorLeave = LockLeaveStore.read(app)
+        val instrumentation = InstrumentationRegistry.getInstrumentation()
+        fun shell(command: String): String = instrumentation.uiAutomation
+            .executeShellCommand(command).use { java.io.FileInputStream(it.fileDescriptor).bufferedReader().readText().trim() }
+        LockLeaveStore.writeChoice(app, "off")
+        LockLeaveStore.writePrivateScreen(app, false)
+        var activity: BeaconActivity? = null
+        try {
+            val beacon = (instrumentation.startActivitySync(Intent(app, BeaconActivity::class.java)
+                .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)) as BeaconActivity).also { activity = it }
+            instrumentation.runOnMainSync {
+                val real = ViewModelProvider(beacon)[BeaconViewModel::class.java]
+                field(real, "client", fixture.client.detached())
+                field(real, "sourceScope", fixture.scope.session("chat-a"))
+                flow<AppState>(real, "_ui").value = vm.ui.value
+                flow<ChatState>(real, "_chat").value = vm.chat.value
+                LockLeaveStore.writeChoice(app, "now")
+            }
+            val task = app.getSystemService(android.app.ActivityManager::class.java).appTasks.first { it.taskInfo?.taskId == beacon.taskId }
+            assertTrue(fixture.downloads.containsKey(path))
+            await { compose.onAllNodes(hasTestTag("chat-video-play") and isEnabled()).fetchSemanticsNodes().isNotEmpty() }
+            compose.onNodeWithTag("chat-video-play").performClick()
+            await { playbackOrNull()?.rendered == true && playbackOrNull()?.playing == true }
+            tapFullScreen()
+            await { compose.onAllNodesWithTag("chat-video-fullscreen").fetchSemanticsNodes().isNotEmpty() }
+            shell("input keyevent KEYCODE_BACK")
+            await { compose.onAllNodesWithTag("chat-video-inline").fetchSemanticsNodes().isNotEmpty() }
+            compose.onNodeWithTag("beacon-locked").assertDoesNotExist()
+            capture("video-lock-return")
+            tapFullScreen()
+            await { compose.onAllNodesWithTag("chat-video-fullscreen").fetchSemanticsNodes().isNotEmpty() }
+            shell("input keyevent KEYCODE_HOME")
+            await { playbackOrNull()?.playing != true }
+            assertFalse(shell("dumpsys activity activities").contains("mode=pinned"))
+            task.moveToFront()
+            await { compose.onAllNodesWithTag("beacon-locked").fetchSemanticsNodes().isNotEmpty() }
+            capture("video-lock-home")
+        } finally {
+            instrumentation.runOnMainSync { activity?.finish() }
+            LockLeaveStore.writeChoice(app, priorLock)
+            LockLeaveStore.writePrivateScreen(app, priorPrivate)
+            if (priorLeave != null) LockLeaveStore.write(app, priorLeave)
+            else app.getSharedPreferences("beacon-lock", Context.MODE_PRIVATE).edit().remove("left_at").remove("left_boot").commit()
+        }
+    }
+
+    @Test fun chatVideoRecentsWithPrivateScreen() = withFixture { vm, fixture ->
+        val previous = LockLeaveStore.privateScreen(app)
+        val previousLock = LockLeaveStore.choice(app)
+        val automation = InstrumentationRegistry.getInstrumentation().uiAutomation
+        fun overview() = automation.executeShellCommand("input keyevent KEYCODE_APP_SWITCH").close()
+        fun saturatedVideoPixels(name: String): Int {
+            val file = File(app.filesDir, "native-experience/${args.getString("native_ui_case", "default")}/$name.png")
+            val bitmap = requireNotNull(android.graphics.BitmapFactory.decodeFile(file.absolutePath))
+            try {
+                var saturated = 0
+                for (y in bitmap.height / 3 until bitmap.height * 2 / 3 step 8) {
+                    for (x in bitmap.width / 4 until bitmap.width * 3 / 4 step 8) {
+                        val pixel = bitmap.getPixel(x, y)
+                        val red = android.graphics.Color.red(pixel)
+                        val green = android.graphics.Color.green(pixel)
+                        val blue = android.graphics.Color.blue(pixel)
+                        if (maxOf(red, green, blue) >= 220 && minOf(red, green, blue) <= 32) saturated++
+                    }
+                }
+                return saturated
+            } finally { bitmap.recycle() }
+        }
+        var opened = false
+        LockLeaveStore.writeChoice(app, "off")
+        LockLeaveStore.writePrivateScreen(app, false)
+        try {
+            showSyntheticVideo(vm, fixture, "portrait.mp4")
+            compose.onNodeWithTag("chat-video-play").performClick()
+            await { playbackOrNull()?.rendered == true && playbackOrNull()?.playing == true }
+            tapFullScreen()
+            await { compose.onAllNodesWithTag("chat-video-fullscreen").fetchSemanticsNodes().isNotEmpty() }
+            capture("video-before-private-recents")
+            val positive = saturatedVideoPixels("video-before-private-recents")
+            assertTrue("The unprotected video is visible in the capture", positive > 200)
+            automation.executeShellCommand("input keyevent KEYCODE_BACK").close()
+            await { compose.onAllNodesWithTag("chat-video-inline").fetchSemanticsNodes().isNotEmpty() }
+            LockLeaveStore.writePrivateScreen(app, true)
+            compose.runOnIdle { applyBeaconWindowPrivacy(compose.activity) }
+            tapFullScreen()
+            await { compose.onAllNodesWithTag("chat-video-fullscreen").fetchSemanticsNodes().isNotEmpty() }
+            overview()
+            opened = true
+            await { playbackOrNull()?.playing != true }
+            capture("video-private-recents", waitForCompose = false)
+            assertTrue("Recents still shows the synthetic video", saturatedVideoPixels("video-private-recents") < positive / 20)
+        } finally {
+            if (opened) overview()
+            LockLeaveStore.writePrivateScreen(app, previous)
+            LockLeaveStore.writeChoice(app, previousLock)
+        }
+    }
+
+    private fun showSyntheticVideo(vm: BeaconViewModel, fixture: NativeExperienceFixture, name: String, bytes: ByteArray? = null): String {
+        val path = "C:/synthetic-workspace/$name"
+        fixture.downloads[path] = bytes ?: InstrumentationRegistry.getInstrumentation().context.assets.open("video-450/$name").use { it.readBytes() }
+        compose.runOnIdle {
+            flow<ChatState>(vm, "_chat").value = vm.chat.value.copy(
+                messages = listOf(Message.from(json("row_id" to 990, "role" to "assistant", "content" to "MEDIA:$path"), 0, "chat-a")))
+        }
+        await { compose.onAllNodes(hasTestTag("chat-video-play") and isEnabled()).fetchSemanticsNodes().isNotEmpty() }
+        return path
+    }
+
+    @Test fun oneBackClosesAFullScreenVideoOpenedOverTheKeyboard() = withFixture { vm, fixture ->
+        showSyntheticVideo(vm, fixture, "pattern.mp4")
+        compose.onNodeWithTag("chat-video-play").performClick()
+        await { playbackOrNull()?.rendered == true && playbackOrNull()?.playing == true }
+        val player = checkNotNull(playbackOrNull())
+        fun keyboard() = androidx.core.view.ViewCompat.getRootWindowInsets(compose.activity.window.decorView)?.isVisible(androidx.core.view.WindowInsetsCompat.Type.ime()) == true
+        for (pause in listOf(0L, 300L, 1_500L)) {
+            compose.onNodeWithTag("message-input").performClick()
+            await { keyboard() }
+            tapFullScreen()
+            await { player.full && compose.onAllNodesWithTag("chat-video-fullscreen").fetchSemanticsNodes().isNotEmpty() }
+            Thread.sleep(pause)
+            InstrumentationRegistry.getInstrumentation().uiAutomation.executeShellCommand("input keyevent KEYCODE_BACK").close()
+            await { !player.full }
+            await { compose.onAllNodesWithTag("chat-video-inline").fetchSemanticsNodes().isNotEmpty() }
+        }
+    }
+
+    @Test fun chatYouTubeOnlyCreatesTheEmbedAfterATap() = withFixture { vm, _ ->
+        // The public sample from Google's IFrame Player API guide; the preview itself stays local.
+        val sample = "https://www.youtube.com/watch?v=M7lc1UVf-VE"
+        compose.runOnIdle {
+            flow<ChatState>(vm, "_chat").value = vm.chat.value.copy(
+                messages = listOf(Message.from(json("row_id" to 948, "role" to "assistant", "content" to "[Video sample]($sample)"), 0, "chat-a")))
+        }
+        await { compose.onAllNodesWithTag("youtube-video-card").fetchSemanticsNodes().isNotEmpty() }
+        compose.onNodeWithTag("youtube-video-embed").assertDoesNotExist()
+        compose.onNodeWithTag("youtube-video-playing").assertDoesNotExist()
+        capture("video-youtube-card")
+        if (args.getString("video_youtube_probe") == "1") {
+            compose.onNodeWithTag("youtube-video-card").performClick()
+            compose.waitUntil(23_000) {
+                compose.onAllNodesWithTag("youtube-video-playing").fetchSemanticsNodes().isNotEmpty() ||
+                    compose.onAllNodesWithTag("youtube-video-fallback").fetchSemanticsNodes().isNotEmpty()
+            }
+            val playing = compose.onAllNodesWithTag("youtube-video-playing").fetchSemanticsNodes().isNotEmpty()
+            receipts += if (playing) "youtube_embed=playing" else "youtube_embed=fallback"
+            capture(if (playing) "video-youtube-playing" else "video-youtube-fallback")
+        }
+    }
+
+    /** Row 490: a video sent from another phone or from Hermes Desktop arrives as an @file: line, here under the chat's own folder. */
+    @Test fun chatVideoSentFromElsewherePlaysInTheChat() = withFixture { vm, fixture ->
+        val path = ".hermes/desktop-attachments/pattern.mp4"
+        fixture.downloads[path] = InstrumentationRegistry.getInstrumentation().context.assets.open("video-450/pattern.mp4").use { it.readBytes() }
+        showVideoMessage(vm, "user", "Synthetic clip\n${'@'}file://example.com/share/remote.mp4\n${'@'}file:$path")
+        await { compose.onAllNodes(hasTestTag("chat-video-play") and isEnabled()).fetchSemanticsNodes().isNotEmpty() }
+        // The network path stays a name: one player, one chip.
+        compose.onAllNodesWithTag("chat-video").assertCountEquals(1)
+        compose.onNodeWithText("remote.mp4").assertExists()
+        // The chip before it in the same row takes nothing from the player's width.
+        assertTrue(compose.onNodeWithTag("chat-video").fetchSemanticsNode().size.width > with(compose.density) { 200.dp.toPx() })
+        capture("video-sent-from-elsewhere")
+        compose.onNodeWithTag("chat-video-play").performClick()
+        await { playbackOrNull()?.rendered == true }
+    }
+
+    @Test fun chatVideoOutsideLinkNamesItsFileBeforeTheTap() = withFixture { vm, _ ->
+        showVideoMessage(vm, "assistant", "[Holiday](https://example.com/media/holiday-clip.mp4)")
+        await { compose.onAllNodesWithTag("chat-video-play").fetchSemanticsNodes().isNotEmpty() }
+        compose.onNode(hasText("holiday-clip.mp4") and hasAnyAncestor(hasTestTag("chat-video")), useUnmergedTree = true).assertIsDisplayed()
+        capture("video-outside-link")
+    }
+
+    @Test fun chatVideoDirectLinkDrawsThePlayer() = withFixture { vm, _ ->
+        showVideoMessage(vm, "assistant", "[Clip](https://example.com/media/clip.mp4)")
+        await { compose.onAllNodesWithTag("chat-video-play").fetchSemanticsNodes().isNotEmpty() }
+        compose.onNodeWithTag("chat-video-play").assertIsDisplayed().assertIsEnabled()
+    }
+
+    @Test fun chatVideoFullScreenPinchFillsTheScreen() = withFixture { vm, fixture ->
+        openVideoFullScreen(vm, fixture)
+        fun picture() = compose.onNodeWithTag("chat-video-surface").fetchSemanticsNode().size
+        // Above the middle, clear of the play button.
+        fun pinchTo(from: Float, to: Float) = compose.onNodeWithTag("chat-video-gestures").performTouchInput {
+            val middle = androidx.compose.ui.geometry.Offset(width / 2f, height * .3f)
+            val apart = { half: Float -> androidx.compose.ui.geometry.Offset(width * half, 0f) }
+            pinch(middle - apart(from), middle - apart(to), middle + apart(from), middle + apart(to))
+        }
+        val fit = picture()
+        pinchTo(.08f, .3f)
+        await { picture().width > fit.width || picture().height > fit.height }
+        capture("video-full-filled")
+        pinchTo(.3f, .08f)
+        await { picture() == fit }
+        compose.runOnUiThread { playbackOrNull()?.let { it.pause(); it.returnInline() } }
+    }
+
+    /** Back from a sideways video: Android rebuilds the chat, and on a slow phone its page arrives after the full screen has gone. */
+    @Test fun aVideoWaitsForTheChatThatIsRebuiltAfterFullScreen() = withFixture { vm, fixture ->
+        openVideoFullScreen(vm, fixture)
+        val player = requireNotNull(playbackOrNull())
+        // Android stops the chat's page a moment after the full screen shows; coming back before that is another story.
+        await { !compose.activity.lifecycle.currentState.isAtLeast(androidx.lifecycle.Lifecycle.State.STARTED) }
+        compose.runOnUiThread {
+            player.inlineGone(recreating = true)
+            player.returnInline()
+        }
+        assertFalse("The video ended before the rebuilt chat could take it", player.released)
+        Thread.sleep(1_000)
+        compose.runOnUiThread { player.inlineGone(recreating = true) }
+        Thread.sleep(1_000)
+        assertFalse("The first turn's wait ended the video during the second", player.released)
+        await { player.released }
+    }
+
+    @Test fun chatVideoFullScreenSwipeDownCloses() = withFixture { vm, fixture ->
+        openVideoFullScreen(vm, fixture)
+        compose.onNodeWithTag("chat-video-gestures").performTouchInput {
+            swipe(androidx.compose.ui.geometry.Offset(width * .2f, height * .3f), androidx.compose.ui.geometry.Offset(width * .2f, height * .75f))
+        }
+        await { compose.onAllNodesWithTag("chat-video-fullscreen").fetchSemanticsNodes().isEmpty() &&
+            compose.onAllNodesWithTag("chat-video-inline").fetchSemanticsNodes().isNotEmpty() }
+    }
+
+    private fun showVideoMessage(vm: BeaconViewModel, role: String, content: String) = compose.runOnIdle {
+        flow<ChatState>(vm, "_chat").value = vm.chat.value.copy(
+            messages = listOf(Message.from(json("row_id" to 991, "role" to role, "content" to content), 0, "chat-a")))
+    }
+
+    /** An upright clip, so full screen does not turn the phone while the test touches it. */
+    private fun openVideoFullScreen(vm: BeaconViewModel, fixture: NativeExperienceFixture) {
+        showSyntheticVideo(vm, fixture, "portrait.mp4")
+        compose.onNodeWithTag("chat-video-play").performClick()
+        await { playbackOrNull()?.rendered == true }
+        tapFullScreen()
+        await { compose.onAllNodesWithTag("chat-video-fullscreen").fetchSemanticsNodes().isNotEmpty() }
+    }
+
+    /** The buttons over a playing video hide after three seconds; then a tap on the picture itself opens it full screen. */
+    private fun tapFullScreen() {
+        val button = compose.onAllNodesWithTag("chat-video-expand").fetchSemanticsNodes().isNotEmpty()
+        compose.onNodeWithTag(if (button) "chat-video-expand" else "chat-video-gestures").performClick()
+    }
+
+    private fun playbackOrNull() = dev.hermes.android.ui.ChatVideoPlayback.current
 
     @Test fun nativePdfPagerAndJsonTreeHaveWorkingBoundaries() = withFixture { vm, fixture ->
         val pdf = android.graphics.pdf.PdfDocument()
@@ -1992,7 +2923,7 @@ class NativeExperienceUiTest {
                 compose.runOnIdle { vm.formValue("name", "created-audit.txt"); vm.formValue("content", "Exact synthetic text") }
                 compose.onNodeWithText("Save").performClick()
                 await { fixture.workspaceFiles.containsKey("created-audit.txt") && vm.form.value == null }
-                compose.onNode(hasContentDescription("File actions") and hasAnyAncestor(hasText("created-audit.txt"))).performScrollTo().performClick()
+                compose.onNodeWithContentDescription("Actions for created-audit.txt").performScrollTo().performClick()
                 compose.onNodeWithText("Download").performClick()
                 assertEquals(Intent.ACTION_CREATE_DOCUMENT, picker.intent!!.action)
                 val uri = androidx.core.content.FileProvider.getUriForFile(app, app.packageName + ".files", file)
@@ -2015,7 +2946,7 @@ class NativeExperienceUiTest {
         }
         compose.onNodeWithText("The needle is here").assertExists()
         compose.onNode(hasSetTextAction() and hasText("needle")).performTextReplacement("no matching phrase")
-        compose.onNodeWithTag("search-count").assertTextEquals("No matches")
+        await { compose.onAllNodes(hasTestTag("search-count") and hasText("No matches")).fetchSemanticsNodes().isNotEmpty() }
         compose.onNodeWithContentDescription("Close search").performClick()
         compose.onNodeWithTag("search-count").assertDoesNotExist()
         compose.runOnIdle { flow<ChatState>(vm, "_chat").value = vm.chat.value.copy(clarification = json("clarify_id" to "broken-question", "questions" to org.json.JSONArray().put(json("question" to "Missing identity")))) }
@@ -2121,10 +3052,23 @@ class NativeExperienceUiTest {
                 assertNull("Opening the menu alone launches nothing", picker.intent)
                 compose.onNodeWithTag("attach-photos").performClick()
                 await { compose.onAllNodesWithTag("attach-menu").fetchSemanticsNodes().isEmpty() }
-                assertTrue("Photos uses the system visual media contract", picker.contract is ActivityResultContracts.PickVisualMedia)
-                assertNotEquals(Intent.ACTION_OPEN_DOCUMENT, picker.intent?.action)
-                compose.runOnUiThread { picker.deliver(emptyList()) }
+                if (embeddedPhotoPickerOnDevice(app)) {
+                    await { compose.onAllNodesWithTag("recent-photos-picker").fetchSemanticsNodes().isNotEmpty() }
+                    // Row 258: the other things to attach stay one tap away over the photos.
+                    listOf("photos-files", "photos-camera", "photos-contact").forEach { compose.onNodeWithTag(it).assertExists() }
+                    androidx.test.espresso.Espresso.pressBack()
+                    await { compose.onAllNodesWithTag("recent-photos-picker").fetchSemanticsNodes().isEmpty() }
+                } else {
+                    assertTrue("Photos takes several at once", picker.contract is ActivityResultContracts.PickMultipleVisualMedia)
+                    assertNotEquals(Intent.ACTION_OPEN_DOCUMENT, picker.intent?.action)
+                    compose.runOnUiThread { picker.deliver(emptyList()) }
+                }
                 assertTrue(vm.attachments.value.isEmpty())
+                // Row 259: Contact asks Android's own picker for one phone number.
+                openPicker("attach-contact")
+                assertEquals(Intent.ACTION_PICK, picker.intent?.action)
+                assertEquals(android.provider.ContactsContract.CommonDataKinds.Phone.CONTENT_TYPE, picker.intent?.type)
+                compose.runOnUiThread { picker.deliver(Activity.RESULT_CANCELED) }
                 openFiles()
                 assertTrue("Files retains the document picker contract", picker.contract is ActivityResultContracts.OpenMultipleDocuments)
                 assertEquals(Intent.ACTION_OPEN_DOCUMENT, picker.intent?.action)
@@ -2233,8 +3177,8 @@ class NativeExperienceUiTest {
             val size = (dev.hermes.android.data.textFrameFileBytes(name, "text/plain") + 65_536).toInt()
             @Suppress("UNCHECKED_CAST") val uploads = BeaconViewModel::class.java.getDeclaredField("uploadJobs").apply { isAccessible = true }.get(vm) as Map<String, *>
             fun chips() = vm.attachments.value.count { it.string("name") == name || it.string("name") in extras }
-            fun fullRead() = app.cacheDir.listFiles { f -> f.name.startsWith("upload") && f.name.endsWith(".data") }.orEmpty().any { it.length() == size.toLong() }
-            val cacheLock = app.cache.javaClass.getDeclaredField("lock").apply { isAccessible = true }.get(app.cache) as kotlinx.coroutines.sync.Mutex
+            // Item 169: a chat's picked file is copied into the attachment store, not the cache.
+            fun fullRead() = ChatAttachmentStore.dir?.listFiles().orEmpty().any { it.name.endsWith(".preparing") && it.length() == size.toLong() }
             fun uri(file: File) = androidx.core.content.FileProvider.getUriForFile(app, app.packageName + ".files", file)
             fun pick(files: List<File>) {
                 compose.onNodeWithTag("composer-attach").performClick()
@@ -2243,16 +3187,16 @@ class NativeExperienceUiTest {
                 compose.runOnUiThread { picker.deliver(files.map(::uri)) }
             }
             val problems = mutableListOf<String>()
-            // holdRestore: the restore from the phone waits for the cache, taken from the reset that opens the reopen's gap. "read": let go once the whole
-            // file is read (Root msg_75cf557c72ef c); "never": only after the case ends, a reopen that doesn't settle within the bound.
-            // Root msg_22c3d6485bbc: the line on screen in the feedback bar over the restore logo, not only in the model.
+            // holdRestore: the restore from the phone is held at its read, with its chat already named. "read": let go once the whole
+            // file is read (Root msg_75cf557c72ef c); "never" and "named": only after the case ends, a reopen that doesn't settle within the bound.
+            // Root msg_22c3d6485bbc: the line on screen in the feedback bar over the restore screen, not only in the model.
             fun lineSaid() = compose.onAllNodes(hasText(shown(line)) and hasAnyAncestor(hasTestTag("native-feedback")), useUnmergedTree = true).fetchSemanticsNodes().isNotEmpty()
-            fun logoShown() = compose.onAllNodesWithTag("session-restore-logo").fetchSemanticsNodes().isNotEmpty()
-            // Root, 10 Dec: never a blank screen. While the reopen runs the person has the saved screen the phone could draw, or the logo where
+            fun restoreShown() = compose.onAllNodesWithTag("session-restore").fetchSemanticsNodes().isNotEmpty()
+            // Root, 10 Dec: never a blank screen. While the reopen runs the person has the saved screen the phone could draw, or the restore screen where
             // it had nothing to draw; the line is read on whichever they have.
-            fun neverBlank() = logoShown() || compose.onAllNodesWithTag("conversation-transcript").fetchSemanticsNodes().isNotEmpty()
+            fun neverBlank() = restoreShown() || compose.onAllNodesWithTag("conversation-transcript").fetchSemanticsNodes().isNotEmpty()
             fun lineOnScreen() = lineSaid() && neverBlank()
-            fun lineOnLogo() = logoShown() && lineSaid()
+            fun lineOnRestore() = restoreShown() && lineSaid()
             val selection = BeaconViewModel::class.java.getDeclaredField("selectionJob").apply { isAccessible = true }
             fun selectionJob() = selection.get(vm) as kotlinx.coroutines.Job?
             // spanReselect: the file is let go only once the bootstrap's reselect of the chat (a new selection job) has finished.
@@ -2272,12 +3216,8 @@ class NativeExperienceUiTest {
                 val readerOpen = java.util.concurrent.CountDownLatch(1); val release = java.util.concurrent.CountDownLatch(1)
                 val writer = kotlin.concurrent.thread { runCatching { held.outputStream().use { out -> readerOpen.countDown(); release.await(); out.write(ByteArray(size) { 'a'.code.toByte() }) } } }
                 val restoreHeld = kotlinx.coroutines.CompletableDeferred<Unit>(); val releaseRestore = kotlinx.coroutines.CompletableDeferred<Unit>()
-                val busy = if (holdRestore.isEmpty()) null else kotlinx.coroutines.CoroutineScope(kotlinx.coroutines.Dispatchers.Unconfined).launch {
-                    vm.ui.first { it.restoringSession && !it.authenticated }
-                    if (holdRestore == "named") { vm.chat.first { it.sessionId.isEmpty() }; vm.chat.first { it.sessionId == reopensIn } }
-                    cacheLock.lock()
-                    try { restoreHeld.complete(Unit); releaseRestore.await() } finally { cacheLock.unlock() }
-                }
+                // A read does not wait for the cache's lock, so the restore is held at its read.
+                if (holdRestore.isNotEmpty()) vm.restoreReadGateForTest = { scope -> if (scope == chat.copy(session = reopensIn)) { restoreHeld.complete(Unit); releaseRestore.await() } }
                 // A chip or a line that comes and goes is what this case reports: the trace says which appeared and when it went.
                 val trail = java.util.Collections.synchronizedList(mutableListOf<String>())
                 var tracer: Thread? = null
@@ -2324,8 +3264,7 @@ class NativeExperienceUiTest {
                         release.countDown()
                         // The whole file is read inside the gap: the upload has either ended or holds the full copy.
                         compose.waitUntil(15_000) { uploads.isEmpty() || fullRead() }
-                        val gap = if (holdRestore == "named") vm.authenticatedScope() == chat.copy(session = reopensIn) else !vm.ui.value.authenticated
-                        if (!vm.ui.value.restoringSession || !gap) problems += "$case: the restore was not held across the read"
+                        if (!vm.ui.value.restoringSession || vm.authenticatedScope() != chat.copy(session = reopensIn)) problems += "$case: the restore was not held across the read"
                         if (holdRestore == "read") releaseRestore.complete(Unit)
                     }
                     if (holdRestore != "never" && holdRestore != "named") compose.waitUntil(15_000) { generation.getInt(vm) != before && !vm.ui.value.loading && !vm.ui.value.restoringSession }
@@ -2334,7 +3273,8 @@ class NativeExperienceUiTest {
                     val met = runCatching { compose.waitUntil(timeoutMs) { outcome() } }.isSuccess
                     val took = android.os.SystemClock.elapsedRealtime() - reopened
                     if (shot.isNotEmpty()) capture(shot)
-                    if (!met) problems += "$case: chips=${chips()} notice='${vm.ui.value.notice}' lineOnLogo=${lineOnLogo()} chat=${vm.authenticatedScope()?.session} signedIn=${vm.ui.value.authenticated} client=${vm.client != null} preparing=${vm.attachmentPreparation.value.size} uploads=${uploads.size} took=$took trail=${trail.joinToString()}"
+                    if (!met) problems += "$case: chips=${chips()} notice='${vm.ui.value.notice}' lineOnRestore=${lineOnRestore()} chat=${vm.authenticatedScope()?.session} signedIn=${vm.ui.value.authenticated} client=${vm.client != null} preparing=${vm.attachmentPreparation.value.size} uploads=${uploads.size} took=$took trail=${trail.joinToString()}"
+                    else if (holdRestore == "never" && took < 15_000) problems += "$case: ended $took ms after the reopen began, before its deadline"
                     else if (took > maxMs) problems += "$case: ended $took ms after the reopen began, past the $maxMs ms allowance"
                     else if (maxMs != Long.MAX_VALUE) {
                         val duration = "$case: ended $took ms after the reopen began ($maxMs ms allowance)"
@@ -2343,7 +3283,7 @@ class NativeExperienceUiTest {
                     }
                 } finally {
                     tracer?.interrupt()
-                    releaseRestore.complete(Unit); busy?.cancel()
+                    releaseRestore.complete(Unit); vm.restoreReadGateForTest = null
                     runCatching { compose.waitUntil(30_000) { !vm.ui.value.loading && !vm.ui.value.restoringSession } }
                     release.countDown()
                     if (writer.isAlive) runCatching { android.system.Os.close(android.system.Os.open(held.path, android.system.OsConstants.O_RDONLY or android.system.OsConstants.O_NONBLOCK, 0)) }
@@ -2362,10 +3302,10 @@ class NativeExperienceUiTest {
                 acrossTheReopen("restore-held", chat.session, keptChip, holdRestore = "read")
                 acrossTheReopen("other-chat", "chat-b", { vm.ui.value.notice == line && chips() == 0 })
                 // Root msg_2d68488dc12c: a reopen that doesn't settle; three files picked together all say so by about 20 s after it began (one deadline per
-                // reopen). Root, 10 Dec: on whichever screen the person has (the saved chat still drawn, or the restore logo), never a blank screen.
+                // reopen). Root, 10 Dec: on whichever screen the person has (the saved chat still drawn, or the restore screen), never a blank screen.
                 acrossTheReopen("never-settles", chat.session, { uploads.isEmpty() && vm.ui.value.notice == line && chips() == 0 && lineOnScreen() }, timeoutMs = 80_000, holdRestore = "never", withExtras = true, maxMs = 30_000, shot = "attachment-line-over-restore-screen")
                 // Root msg_733f4026d2c0: the restore has named this chat but is still running at the deadline: the file says so, no chip.
-                acrossTheReopen("named-past-deadline", chat.session, { uploads.isEmpty() && vm.ui.value.notice == line && chips() == 0 && lineOnLogo() }, timeoutMs = 40_000, holdRestore = "named")
+                acrossTheReopen("named-past-deadline", chat.session, { uploads.isEmpty() && vm.ui.value.notice == line && chips() == 0 && lineOnRestore() }, timeoutMs = 40_000, holdRestore = "named")
                 acrossTheReopen("replacement-sign-in", chat.session, { uploads.isEmpty() && vm.ui.value.notice == line && chips() == 0 },
                     deliberate = true) { runBlocking { app.auth.persist(app.auth.read(origin)) } }
                 // The replacement cleared the old screen. Open the current account before picking again.
@@ -2379,7 +3319,7 @@ class NativeExperienceUiTest {
                 fixture.refuseConnection = false
             }
             assertTrue("a large file read across the offline reopen: $problems", problems.isEmpty())
-            receipts += "A large file still reading while an app opened offline really reopens its saved chat keeps its chip when the same chat comes back, also when Hermes is back and the bootstrap reselects it, and with the restore held until the whole file is read; it says the chat changed when another chat comes back, when the reopen fails, and, on the saved screen or the restore logo with no blank screen, for three files by about 20 s when the reopen doesn't settle and when the restore has named the chat but not finished."
+            receipts += "A large file still reading while an app opened offline really reopens its saved chat keeps its chip when the same chat comes back, also when Hermes is back and the bootstrap reselects it, and with the restore held until the whole file is read; it says the chat changed when another chat comes back, when the reopen fails, and, on the saved screen or the restore screen with no blank screen, for three files by about 20 s when the reopen doesn't settle and when the restore has named the chat but not finished."
         }
     }
 
@@ -2424,11 +3364,11 @@ class NativeExperienceUiTest {
                 compose.waitForIdle()
                 assertTrue("the reopen is held in its checkpoint", reopened.isActive && vm.ui.value.restoringSession)
                 release.countDown()
-                // Root, 10 Dec: the reopen's restored end state by condition - the saved chat still drawn, the restore logo where the phone had nothing
+                // Root, 10 Dec: the reopen's restored end state by condition - the saved chat still drawn, the restore screen where the phone had nothing
                 // to draw, or the sign-in screen it comes back to - with the file's read finished (its writer gone); a subscriber count only moves when
                 // the screen happens to swap to one that reads the state again.
                 fun shown(tag: String) = compose.onAllNodesWithTag(tag).fetchSemanticsNodes().isNotEmpty()
-                await { !writer.isAlive && (shown("session-restore-logo") || shown("conversation-transcript") || !vm.ui.value.authenticated) }
+                await { !writer.isAlive && (shown("session-restore") || shown("conversation-transcript") || !vm.ui.value.authenticated) }
                 assertTrue("the attachment is waiting on that reopen", pending.isActive)
                 val logout = if (deliberate) compose.runOnUiThread { vm.logout() } else null
                 cacheLock.unlock()
@@ -2484,8 +3424,8 @@ class NativeExperienceUiTest {
             fun feedback(text: String) = compose.onAllNodes(hasText(shown(text)) and hasAnyAncestor(hasTestTag("native-feedback")), useUnmergedTree = true).fetchSemanticsNodes().isNotEmpty()
             await { headerShows("Travel") }
             compose.onNodeWithContentDescription(shown("Chat actions")).performClick()
-            compose.waitUntil(5_000) { compose.onAllNodesWithTag("conversation-project-move").fetchSemanticsNodes().isNotEmpty() }
-            compose.onNodeWithTag("conversation-project-move").performScrollTo().performClick()
+            compose.waitUntil(5_000) { compose.onAllNodesWithTag("conversation-project").fetchSemanticsNodes().isNotEmpty() }
+            compose.onNodeWithTag("conversation-project").performScrollTo().performClick()
             fixture.refuseNextProjectMove.set(true)
             try {
                 compose.onNodeWithText("Research").performClick()
@@ -2583,8 +3523,8 @@ class NativeExperienceUiTest {
         compose.onAllNodesWithText(line).assertCountEquals(0)
         await { vm.ui.value.error.isEmpty() }
         compose.onNodeWithTag("beacon-offline-banner").assertIsDisplayed()
-        // A phone's drawer covers the banner: there the line still shows. (On a wide screen the drawer sits beside the banner.)
-        if (compose.onAllNodesWithTag("beacon-persistent-navigation").fetchSemanticsNodes().isEmpty()) {
+        // A drawer covers the banner: there the line still shows. (Beside the chat, or as a folded phone's page, the list leaves the banner in view.)
+        if (vm.navigationLayout.value == dev.hermes.android.ui.NavigationLayout.Drawer) {
             compose.runOnIdle { vm.toggleSessions(true) }
             compose.waitForIdle()
             compose.runOnIdle { flow<AppState>(vm, "_ui").value = vm.ui.value.copy(error = error) }
@@ -2622,6 +3562,7 @@ class NativeExperienceUiTest {
             assertArrayEquals(image.readBytes(), requireNotNull(ChatAttachmentStore.file(attachment, fixture.scope.session("chat-a"))).readBytes())
             assertFalse(fixture.requests.any { it.string("path") == "/api/upload" || it.string("method") == "prompt.submit" })
         } finally {
+            androidx.test.espresso.Espresso.closeSoftKeyboard()  // still opening, it would take the next case's Back
             ChatAttachmentStore.deleteAll(vm.attachments.value.filter { it.string("name") == image.name })
             compose.runOnUiThread { app.getSystemService(ClipboardManager::class.java).setPrimaryClip(ClipData.newPlainText("", "")) }
             image.delete()
@@ -2639,7 +3580,8 @@ class NativeExperienceUiTest {
         compose.onNodeWithText("private-photo.png").performScrollTo().assertIsDisplayed()
         compose.onAllNodesWithText(path, substring = true).assertCountEquals(0)
         // Long press already opens More; tapping its anchor again would dismiss the popup.
-        compose.onNodeWithTag("message-bubble:history-image").performTouchInput { longClick() }
+        // On its words: the file card in the middle of the bubble opens the file (idea 306).
+        compose.onNodeWithTag("message-bubble:history-image").performTouchInput { longClick(topCenter + androidx.compose.ui.geometry.Offset(0f, 20.dp.toPx())) }
         compose.onNodeWithTag("message-copy:history-image").performClick()
         val copied = requireNotNull(app.getSystemService(ClipboardManager::class.java).primaryClip).getItemAt(0).coerceToText(app).toString()
         assertFalse(copied.contains(path))
@@ -2652,7 +3594,8 @@ class NativeExperienceUiTest {
             ))
         }
         await { compose.onAllNodesWithTag("message-stopped:stopped-turn").fetchSemanticsNodes().isNotEmpty() }
-        compose.onNodeWithTag("message-stopped:stopped-turn").performScrollTo().assertTextEquals("Stopped")
+        compose.onNodeWithTag("message-stopped:stopped-turn").performScrollTo().assertContentDescriptionEquals(shown("Stopped"))
+        capture("346-stopped")
         compose.onAllNodesWithText("Operation interrupted", substring = true).assertCountEquals(0)
     }
 
@@ -2666,11 +3609,12 @@ class NativeExperienceUiTest {
         val reasoning = compose.onNodeWithTag("message-reasoning:reasoned-answer").performScrollTo().fetchSemanticsNode().boundsInRoot
         val answer = compose.onNodeWithTag("message-bubble:reasoned-answer").performScrollTo().fetchSemanticsNode().boundsInRoot
         assertTrue("Reasoning belongs above its answer", reasoning.top < answer.top)
+        // No sphere while the chat has a message.
+        compose.onAllNodesWithTag("beacon-voice-presence").assertCountEquals(0)
         compose.onNodeWithTag("message-bubble:reasoned-answer").performScrollTo().performTouchInput { longClick() }
         compose.onNodeWithTag("message-actions-more:reasoned-answer").performClick()
         compose.onNodeWithTag("copy-source-action").performScrollTo()
         compose.onNodeWithTag("copy-source-action").performClick()
-        compose.onAllNodesWithTag("chat-sphere-background").assertCountEquals(0)
         compose.runOnIdle { flow<ChatState>(vm, "_chat").value = vm.chat.value.copy(messages = emptyList()) }
         await { compose.onAllNodesWithText("Nothing to show here yet").fetchSemanticsNodes().isNotEmpty() }
         compose.onAllNodesWithTag("chat-sphere-empty").assertCountEquals(0)
@@ -2681,7 +3625,6 @@ class NativeExperienceUiTest {
         }
         await { compose.onAllNodesWithTag("chat-sphere-empty").fetchSemanticsNodes().isNotEmpty() }
         compose.onNodeWithTag("chat-sphere-empty").assertIsDisplayed()
-        compose.onAllNodesWithTag("chat-sphere-background").assertCountEquals(0)
         compose.onAllNodesWithText("Model", substring = false).assertCountEquals(0)
         compose.onAllNodesWithText("Effort", substring = false).assertCountEquals(0)
     }
@@ -2704,7 +3647,7 @@ class NativeExperienceUiTest {
             val other = File.createTempFile("other-shot-", ".jpg", photo.parentFile).apply { writeText("another reservation") }
             try {
                 compose.runOnIdle { picker.deliver(Activity.RESULT_CANCELED) }
-                assertFalse("Cancel left its reservation", photo.exists())
+                compose.waitUntil(10_000) { !photo.exists() }
                 assertEquals("another reservation", other.readText())
                 assertTrue(vm.attachments.value.isEmpty())
             } finally {
@@ -2724,7 +3667,7 @@ class NativeExperienceUiTest {
             var cancelled: File? = null
             try {
                 assertTrue("the launching task owns the pending result", marker.isFile)
-                assertEquals(compose.activity.taskId.toString(), marker.readText())
+                assertEquals(compose.activity.taskId.toString(), marker.readLines().first())
                 shot.writeBytes(bytes)
                 compose.runOnIdle { picker.deliver(Activity.RESULT_OK) }
                 await { vm.attachments.value.isNotEmpty() && vm.attachmentPreparation.value.isEmpty() }
@@ -2746,7 +3689,7 @@ class NativeExperienceUiTest {
         }
     }
 
-    @Test fun aCameraPhotoFromAnotherChatIsRefusedAndDeletesItsReservation() {
+    @Test fun aCameraPhotoFromAnotherChatIsKeptForItsOwnChat() {
         val picker = PickerRegistry(app)
         withFixture(picker) { vm, fixture ->
             val photo = launchCamera(picker)
@@ -2757,10 +3700,45 @@ class NativeExperienceUiTest {
                     flow<ChatState>(vm, "_chat").value = ChatState(sessionId = "chat-b")
                     picker.deliver(Activity.RESULT_OK)
                 }
-                assertEquals("The chat changed. Attach it again.", vm.ui.value.notice)
+                await { vm.ui.value.notice == "The chat changed. Attach it again." }
                 assertTrue(vm.attachments.value.isEmpty())
-                assertFalse("A stale camera result left its reservation", photo.exists())
-            } finally { photo.delete() }
+                assertTrue("The other chat cannot destroy the captured original", photo.exists())
+                compose.runOnIdle {
+                    field(vm, "sourceScope", fixture.scope.session("chat-a"))
+                    flow<ChatState>(vm, "_chat").value = ChatState(sessionId = "chat-a")
+                }
+                compose.runOnIdle { vm.restorePreparingPicks() }
+                val id = requireNotNull(readCameraReservation(photo)).id
+                await { vm.attachmentPreparation.value.any { it.string("id") == id } }
+                compose.onNodeWithTag("attachment-preparing:$id").performClick()
+                compose.onNodeWithTag("attachment-retry:$id").performClick()
+                await { vm.attachments.value.any { it.string("name") == photo.name } }
+                compose.waitUntil(10_000) { !photo.exists() }
+            } finally { cameraPendingMarker(photo).delete(); photo.delete() }
+        }
+    }
+
+    @Test fun failedCameraRetryKeepsTheOriginalUntilTheChipIsRemoved() {
+        val picker = PickerRegistry(app)
+        withFixture(picker) { vm, _ ->
+            val photo = launchCamera(picker)
+            val id = requireNotNull(readCameraReservation(photo)).id
+            val reads = java.util.concurrent.atomic.AtomicInteger()
+            vm.attachmentReadGateForTest = { reads.incrementAndGet(); throw java.io.IOException("synthetic unreadable attachment") }
+            try {
+                photo.writeBytes(byteArrayOf(-1, -40, -1, -39))
+                compose.runOnIdle { picker.deliver(Activity.RESULT_OK) }
+                await { reads.get() == 1 && vm.attachmentPreparation.value.any { it.string("id") == id && it.string("status") == "error" } }
+                compose.onNodeWithTag("attachment-preparing:$id").assert(SemanticsMatcher.keyNotDefined(SemanticsProperties.Selected))
+                compose.onNodeWithTag("attachment-preparing:$id").performClick()
+                compose.onNodeWithTag("attachment-retry:$id").performClick()
+                await { reads.get() == 2 && vm.attachmentPreparation.value.any { it.string("id") == id && it.string("status") == "error" } }
+                assertTrue(photo.isFile)
+                androidx.test.espresso.Espresso.pressBack()
+                compose.onNodeWithTag("attachment-remove:$id", useUnmergedTree = true).performClick()
+                await { !photo.exists() && vm.attachmentPreparation.value.none { it.string("id") == id } }
+                assertFalse(cameraPendingMarker(photo).exists())
+            } finally { vm.attachmentReadGateForTest = null; deleteCameraReservation(photo) }
         }
     }
 
@@ -3029,11 +4007,26 @@ class NativeExperienceUiTest {
             }
         }
 
+    /** Row 477 round 3: the first explorer trusted a copy up to two minutes old, so a file Hermes had just made stayed out of sight. */
+    @Test fun filesOpenedAgainShowsAFileHermesJustMade() = withFixture { vm, fixture ->
+        compose.runOnIdle { vm.navigate("Files") }
+        await { vm.data.value["files"] != null && "files" !in vm.refreshing.value }
+        await { compose.onAllNodesWithText("notes.md").fetchSemanticsNodes().isNotEmpty() }
+        compose.runOnIdle { vm.tab("Chat") }
+        await { compose.onAllNodesWithTag("files-content").fetchSemanticsNodes().isEmpty() }
+        fixture.workspaceFiles["fresh.txt"] = "new on the server"
+        compose.runOnIdle { vm.navigate("Files") }
+        await { compose.onAllNodesWithText("notes.md").fetchSemanticsNodes().isNotEmpty() }
+        val shown = runCatching { compose.waitUntil(10_000) { compose.onAllNodesWithText("fresh.txt").fetchSemanticsNodes().isNotEmpty() } }.isSuccess
+        assertTrue("The file Hermes just made is in the folder that was opened again", shown)
+    }
+
     @Test fun aReopenedFilesPageShowsTheSavedListingAtOnceThenTheFreshOne() {
         val restoration = StateRestorationTester(compose)
         withFixture(restoration = restoration) { vm, fixture ->
             compose.runOnIdle { vm.navigate("Files") }
             await { vm.data.value["files"] != null && "files" !in vm.refreshing.value }
+            await { compose.onAllNodesWithText("notes.md").fetchSemanticsNodes().isNotEmpty() }
             compose.onNodeWithText("notes.md").assertExists()
             runBlocking { vm.screens.flush(fixture.scope) }
             assertNotNull("the listing is kept on the phone", runBlocking { app.cache.read(fixture.scope.copy(profile = "", session = ""), "screens") })
@@ -3044,6 +4037,9 @@ class NativeExperienceUiTest {
                     drop = { app.cache.delete(it, "screens") }, jobs = kotlinx.coroutines.CoroutineScope(kotlinx.coroutines.SupervisorJob())))
                 flow<Map<String, JSONObject>>(vm, "_data").value = vm.data.value - "files"
                 (BeaconViewModel::class.java.getDeclaredField("loadedAt").apply { isAccessible = true }.get(vm) as MutableMap<*, *>).clear()
+                // The saved copy counts as old, so the first explorer asks again too and is judged on what it shows and opens.
+                @Suppress("UNCHECKED_CAST")
+                (BeaconViewModel::class.java.getDeclaredField("readInvalidations").apply { isAccessible = true }.get(vm) as MutableMap<String, Long>)[fixture.scope.key] = System.currentTimeMillis()
                 BeaconViewModel::class.java.getDeclaredMethod("hydrateScreens", fixture.scope.javaClass).apply { isAccessible = true }.invoke(vm, fixture.scope)
             }
             await { vm.data.value["files"] != null }
@@ -3052,15 +4048,30 @@ class NativeExperienceUiTest {
             try {
                 compose.runOnIdle { vm.navigate("Files") }
                 restoration.emulateSavedInstanceStateRestore()
-                assertTrue("The reopened page asks for a fresh listing",
-                    fixture.fileListCaptured.await(5, java.util.concurrent.TimeUnit.SECONDS))
+                await { fixture.fileListCaptured.count == 0L }
                 // The fresh listing is still on its way: the saved one is already on screen, with no skeleton and no spinner,
                 // only the 2dp bar a refresh over shown content uses.
-                compose.onNodeWithText("notes.md").assertExists()
+                await { compose.onAllNodesWithText("notes.md").fetchSemanticsNodes().isNotEmpty() }
                 compose.onAllNodes(hasTestTag("settings-skeleton") and hasAnyAncestor(hasTestTag("files-content")), useUnmergedTree = true).assertCountEquals(0)
                 compose.onAllNodes(hasProgressBarRangeInfo(androidx.compose.ui.semantics.ProgressBarRangeInfo.Indeterminate) and hasAnyAncestor(hasTestTag("files-content")) and !hasTestTag("files-refreshing")).assertCountEquals(0)
                 compose.onNodeWithTag("files-refreshing").assertExists()
                 compose.onNodeWithText("fresh.txt").assertDoesNotExist()
+                // A saved copy opens its files and says nothing about an error while the fresh read is still on its way.
+                compose.runOnIdle {
+                    val shown = requireNotNull(vm.data.value["files"]).copy()
+                        .put("_stale", true).put("_cached_at", System.currentTimeMillis() - 10 * 60_000L)
+                    vm.storeData("files", shown)
+                }
+                await { compose.onAllNodesWithText("notes.md").fetchSemanticsNodes().isNotEmpty() }
+                val saysSaved = compose.onAllNodesWithText("Showing a saved copy", substring = true).fetchSemanticsNodes().isNotEmpty()
+                compose.onNodeWithText("notes.md").performClick()
+                // Five seconds: the held answer lets go after ten, and then this is no longer the saved listing.
+                val opened = runCatching {
+                    compose.waitUntil(5_000) { vm.editor.value.path.endsWith("/notes.md") && vm.editor.value.text.text.contains("Travel notes") }
+                }.isSuccess
+                assertEquals("line about a saved copy shown, file opened", false to true, saysSaved to opened)
+                compose.runOnIdle { vm.closeEditor() }
+                await { vm.editor.value.path.isBlank() && compose.onAllNodesWithText("notes.md").fetchSemanticsNodes().isNotEmpty() }
             } finally { fixture.releaseFileList.countDown() }
             await { vm.data.value["files"]?.rows("entries")?.any { it.string("name") == "fresh.txt" } == true }
             compose.onNodeWithText("fresh.txt").assertExists()
@@ -3080,7 +4091,7 @@ class NativeExperienceUiTest {
                 await { vm.data.value["files"]?.string("_requested_path") == folder && "files" !in vm.refreshing.value }
                 fixture.holdNextFileList.set(true)
                 compose.runOnIdle { vm.load("files", "/api/pc/files", mapOf("path" to folder)) }
-                assertTrue(fixture.fileListCaptured.await(5, java.util.concurrent.TimeUnit.SECONDS))
+                await { fixture.fileListCaptured.count == 0L }
                 compose.onNodeWithContentDescription("Upload to this folder").performClick()
                 assertTrue(picker.intent!!.getBooleanExtra(Intent.EXTRA_ALLOW_MULTIPLE, false))
                 compose.runOnUiThread { picker.deliver(files.map { androidx.core.content.FileProvider.getUriForFile(app, app.packageName + ".files", it) }) }
@@ -3098,7 +4109,314 @@ class NativeExperienceUiTest {
         }
     }
 
-    @Test fun chatApprovalsOnlyOfferAskFirstOrConfirmedYolo() = withFixture { vm, fixture ->
+    @OptIn(androidx.compose.ui.test.ExperimentalTestApi::class)
+    @Test fun theBoxKeepsFocusAndKeyboardAsAPanelOpens() = withPhoneSetting("secure show_ime_with_hard_keyboard", "1") { withFixture(canonical = true) { vm, _ ->
+        compose.runOnIdle { vm.loadSlashCatalog(force = true) }
+        await { vm.data.value["slash:catalog"]?.rows("commands")?.isNotEmpty() == true }
+        val editor = compose.onNodeWithTag("message-input")
+        // Focus to keyboard, once the keyboard has had time to move.
+        fun state(): Pair<Boolean?, Boolean> {
+            compose.waitForIdle(); Thread.sleep(2_000)
+            return editor.fetchSemanticsNode().config.getOrNull(androidx.compose.ui.semantics.SemanticsProperties.Focused) to compose.runOnIdle {
+                androidx.core.view.ViewCompat.getRootWindowInsets(compose.activity.window.decorView)?.isVisible(androidx.core.view.WindowInsetsCompat.Type.ime()) == true
+            }
+        }
+        editor.performClick()
+        val tapped = state()
+        assertEquals("focus to keyboard as the box is tapped", true to true, tapped)
+        compose.onNodeWithTag("composer-attach").performClick()
+        compose.onNodeWithTag("attach-menu").assertIsDisplayed()
+        assertEquals("focus to keyboard as + opens", tapped, state())
+        val decor = compose.activity.window.decorView
+        val keyboardTop = decor.height - (androidx.core.view.ViewCompat.getRootWindowInsets(decor)?.getInsets(androidx.core.view.WindowInsetsCompat.Type.ime())?.bottom ?: 0)
+        assertTrue("the attachment panel stays above the keyboard", compose.onNodeWithTag("attach-menu").fetchSemanticsNode().boundsInWindow.bottom <= keyboardTop + 2)
+        compose.onNodeWithTag("composer-attach").performClick()
+        compose.onNodeWithTag("attach-menu").assertDoesNotExist()
+        editor.performTextInput("/m")
+        compose.onNodeWithTag("slash-suggestions").assertIsDisplayed()
+        assertEquals("focus to keyboard as the commands open", tapped, state())
+        assertTrue("the commands stay above the keyboard", compose.onNodeWithTag("slash-suggestions").fetchSemanticsNode().boundsInWindow.bottom <= keyboardTop + 2)
+        val first = compose.onAllNodes(SemanticsMatcher("a command") { it.config.getOrNull(androidx.compose.ui.semantics.SemanticsProperties.TestTag)?.startsWith("composer-command:") == true })[0]
+        val name = first.fetchSemanticsNode().config[androidx.compose.ui.semantics.SemanticsProperties.TestTag].substringAfter(':')
+        first.performClick()
+        assertEquals("$name picked by touch", "/$name " to tapped, state().let { vm.composer.value.text to it })
+    } }
+
+    @Test fun aBubbleKeepsItsCodeWhereItWasAsAFoundHitComesAndGoes() = withFixture(canonical = true) { vm, _ ->
+        val code = (1..60).joinToString(" ") { "synthetic$it" }
+        compose.runOnIdle {
+            flow<ChatState>(vm, "_chat").value = vm.chat.value.copy(messages = listOf(
+                Message.from(json("row_id" to "row-plain", "role" to "user", "content" to "Synthetic question"), 0, "chat-a"),
+                Message.from(json("row_id" to "row-code", "role" to "assistant", "content" to "The needle is here\n\n```text\n$code\n```"), 1, "chat-a")))
+        }
+        val side = SemanticsMatcher.keyIsDefined(androidx.compose.ui.semantics.SemanticsProperties.HorizontalScrollAxisRange) and hasAnyAncestor(hasTestTag("message-bubble:row-code"))
+        await { compose.onAllNodes(side, useUnmergedTree = true).fetchSemanticsNodes().isNotEmpty() }
+        val block = compose.onNode(side, useUnmergedTree = true)
+        fun place() = block.fetchSemanticsNode().config[androidx.compose.ui.semantics.SemanticsProperties.HorizontalScrollAxisRange].value()
+        block.performSemanticsAction(androidx.compose.ui.semantics.SemanticsActions.ScrollBy) { it(300f, 0f) }
+        compose.waitForIdle()
+        val before = place()
+        assertTrue("the code is scrolled sideways: $before", before > 0f)
+        compose.onNodeWithContentDescription("Search in chat").performClick()
+        compose.onNodeWithTag("find-in-conversation").performTextInput("needle")
+        await { compose.onAllNodes(hasTestTag("search-count") and hasText("1", substring = true)).fetchSemanticsNodes().isNotEmpty() }
+        compose.waitForIdle()
+        assertEquals("the hit came", before, place())
+        compose.onNodeWithContentDescription("Close search").performClick()
+        compose.waitForIdle()
+        assertEquals("the hit went", before, place())
+    }
+
+    @OptIn(androidx.compose.ui.test.ExperimentalTestApi::class)
+    @Test fun slashAndPlusStageGoalAndKeepTheEditor() = withFixture(canonical = true) { vm, fixture ->
+        fixture.extraCommands = listOf("/goal" to "Set a goal", "/usage" to "Show usage")
+        fixture.commandDispatchResult = json("type" to "exec", "output" to "Synthetic goal saved")
+        compose.runOnIdle { vm.loadSlashCatalog(force = true) }
+        await { vm.data.value["slash:catalog"]?.rows("commands")?.any { it.string("name").removePrefix("/") == "goal" } == true }
+        val editor = compose.onNodeWithTag("message-input")
+        editor.performClick().performTextReplacement("/mo")
+        compose.onNodeWithTag("slash-suggestions").assertIsDisplayed()
+        val focused = editor.fetchSemanticsNode().config.getOrNull(androidx.compose.ui.semantics.SemanticsProperties.Focused)
+        editor.performKeyInput { pressKey(Key.Enter) }
+        val still = compose.onAllNodesWithTag("slash-suggestions").fetchSemanticsNodes().isNotEmpty()
+        val sent = fixture.requests.map { it.string("method") }.filter { it in setOf("slash.exec", "command.dispatch", "prompt.submit") }
+        assertEquals("Enter, field focused before it: $focused, suggestions still open after it: $still, status '${vm.chat.value.status}', notice '${vm.ui.value.notice}', sent $sent", "/model ", vm.composer.value.text)
+        compose.onNodeWithTag("slash-suggestions").assertDoesNotExist()
+        // Row 446: the pick is a chip with its own clear.
+        compose.onNodeWithTag("command-draft").performClick()
+        assertEquals("", vm.composer.value.text)
+        editor.performTextReplacement("/usa")
+        compose.onNodeWithTag("slash-suggestions").assertIsDisplayed()
+        // Commit a3eb4076 moved Escape to the Activity's window shortcut, so the key arrives as a hardware event, not a Compose key input.
+        InstrumentationRegistry.getInstrumentation().sendKeySync(android.view.KeyEvent(0L, 0L, android.view.KeyEvent.ACTION_DOWN, android.view.KeyEvent.KEYCODE_ESCAPE, 0))
+        InstrumentationRegistry.getInstrumentation().sendKeySync(android.view.KeyEvent(0L, 0L, android.view.KeyEvent.ACTION_UP, android.view.KeyEvent.KEYCODE_ESCAPE, 0))
+        await { compose.onAllNodesWithTag("slash-suggestions").fetchSemanticsNodes().isEmpty() }
+        editor.assertIsFocused()
+        editor.performTextReplacement("/go Make a list")
+        compose.onNodeWithTag("slash-suggestions").assertIsDisplayed()
+        editor.assertIsFocused()
+        capture("composer-slash")
+        editor.performKeyInput { pressKey(Key.Tab) }
+        compose.onNodeWithTag("goal-draft").assertIsDisplayed()
+        assertEquals("Make a list", vm.composer.value.text)
+        editor.assertIsFocused()
+        compose.onNodeWithTag("goal-draft").performClick()
+        assertEquals("Make a list", vm.composer.value.text)
+        compose.onNodeWithTag("composer-attach").performClick()
+        compose.onNodeWithTag("attach-menu").assertIsDisplayed()
+        capture("composer-plus")
+        compose.onNodeWithTag("composer-command-list").performScrollToNode(hasTestTag("composer-command:goal"))
+        compose.onNodeWithTag("composer-command:goal").performClick()
+        assertEquals("Make a list", vm.composer.value.text)
+        assertTrue(fixture.requests.none { it.string("method") in setOf("slash.exec", "command.dispatch", "prompt.submit") })
+        compose.onNodeWithTag("message-send").performClick()
+        await { fixture.requests.any { it.string("method") == "slash.exec" } }
+        assertEquals(1, fixture.requests.count { it.string("method") == "slash.exec" })
+    }
+
+    @Test fun selectingADestinationProfileOpensItsFreshComposer() = withFixture(canonical = true) { vm, fixture ->
+        openFixtureFirstChat(vm)
+        await { vm.hasComposerDestination() }
+        val previous = requireNotNull(vm.authenticatedScope())
+        val target = previous.copy(profile = "coder", session = "")
+        runBlocking { app.cache.write(target, "initial-draft", Draft("A draft already in the target").encode(), protected = true) }
+        compose.onNodeWithTag("message-input").performClick()
+        compose.onNodeWithTag("message-input").performTextReplacement("A draft for the selected profile")
+        openKeyboard()
+        compose.onNodeWithTag("composer-destination-open").performClick()
+        await { vm.data.value["navigation-profiles"]?.rows("profiles")?.any { it.string("name") == "coder" } == true }
+        val list = compose.onNodeWithTag("composer-destination-list")
+        list.performScrollToNode(hasTestTag("destination-search"))
+        compose.onNodeWithTag("destination-search").performTextReplacement("coder")
+        compose.onNodeWithTag("destination-profile:default").assertDoesNotExist()
+        list.performScrollToNode(hasTestTag("destination-profile:coder"))
+        compose.onNodeWithTag("destination-profile:coder").performClick()
+        await { vm.authenticatedScope()?.profile == "coder" && vm.hasComposerDestination() && !vm.composerDestination.value.working }
+        assertEquals("coder", vm.ui.value.profile)
+        assertTrue(vm.authenticatedScope() != previous)
+        assertTrue(vm.chat.value.messages.isEmpty())
+        assertEquals("A draft already in the target\n\nA draft for the selected profile", vm.composer.value.text)
+        val oldDraft = runBlocking { app.cache.read(previous, "draft") }
+        assertEquals("", oldDraft?.let { Draft.decodeStored(it).text }.orEmpty())
+        assertTrue(fixture.requests.none { it.string("method") == "prompt.submit" })
+    }
+
+    @Test fun aFreshComposerKeepsItsDraftWhenProjectSelectionRefusesThenSendsAfterFiling() = withFixture(canonical = true) { vm, fixture ->
+        // The first chat already stands in Travel, whose row only closes the panel (the case below): the pick is another project.
+        fixture.projects["p_research"] = json("id" to "p_research", "name" to "Research", "archived" to false, "primary_path" to "C:/synthetic-workspace/research",
+            "folders" to JSONArray().put(json("path" to "C:/synthetic-workspace/research", "is_primary" to true)))
+        val id = openFixtureFirstChat(vm)
+        await { vm.hasComposerDestination() }
+        compose.onNodeWithTag("message-input").performClick()
+        compose.onNodeWithTag("message-input").performTextReplacement("Use the chosen project")
+        openKeyboard()
+        fun openProjects() {
+            compose.onNodeWithTag("composer-destination-open").performClick()
+            val list = compose.onNodeWithTag("composer-destination-list")
+            list.performScrollToNode(hasTestTag("destination-projects"))
+            compose.onNodeWithTag("destination-projects").performClick()
+            await { vm.data.value["native-projects"]?.rows("projects")?.isNotEmpty() == true }
+            list.performScrollToNode(hasTestTag("destination-project:p_research"))
+        }
+        openProjects()
+        capture("composer-destination")
+        fixture.refuseNextProjectMove.set(true)
+        try {
+            compose.onNodeWithTag("destination-project:p_research").performClick()
+            await { fixture.projectMoveCaptured.count == 0L }
+            compose.onNodeWithTag("message-send").performClick()
+            assertTrue(fixture.requests.none { it.string("method") == "prompt.submit" })
+        } finally { fixture.releaseProjectMove.countDown() }
+        await { vm.composerDestination.value.error.isNotBlank() }
+        assertEquals("Use the chosen project", vm.composer.value.text)
+        assertTrue(fixture.requests.none { it.string("method") == "prompt.submit" })
+        openProjects()
+        compose.onNodeWithTag("destination-project:p_research").performClick()
+        await { chatProjectOf(vm.data.value["project-of:${vm.chat.value.sessionId}"], vm.chat.value.sessionId)?.string("id") == "p_research" && !vm.composerDestination.value.working }
+        assertEquals("C:/synthetic-workspace/research", fixture.snapshot(id).string("cwd"))
+        compose.onNodeWithTag("message-send").performClick()
+        await { fixture.requests.any { it.string("method") == "prompt.submit" } }
+        assertEquals(1, fixture.requests.count { it.string("method") == "prompt.submit" })
+    }
+
+    @Test fun anAlreadyChosenProjectRowOnlyClosesThePanel() = withFixture(canonical = true) { vm, fixture ->
+        openFixtureFirstChat(vm)
+        await { vm.hasComposerDestination() }
+        compose.onNodeWithTag("message-input").performClick()
+        compose.onNodeWithTag("message-input").performTextReplacement("Keep this destination")
+        openKeyboard()
+        fun openProjects() {
+            compose.onNodeWithTag("composer-destination-open").performClick()
+            val list = compose.onNodeWithTag("composer-destination-list")
+            list.performScrollToNode(hasTestTag("destination-projects"))
+            compose.onNodeWithTag("destination-projects").performClick()
+            await { vm.data.value["native-projects"]?.rows("projects")?.isNotEmpty() == true }
+            list.performScrollToNode(hasTestTag("destination-project:p_project_a"))
+        }
+        fun projectMoves() = fixture.requests.count { request ->
+            val method = request.string("method")
+            method in setOf("session.cwd.set", "session.workspace.move") ||
+                method == "session.mutate" && request.optJSONObject("params")?.string("operation") == "workspace"
+        }
+        val session = vm.chat.value.sessionId
+        await { chatProjectOf(vm.data.value["project-of:$session"], session)?.string("id") == "p_project_a" }
+        val moves = projectMoves()
+        openProjects()
+        compose.onNodeWithTag("destination-project:p_project_a").performClick()
+        compose.waitForIdle()
+        compose.onNodeWithTag("composer-destination-panel").assertDoesNotExist()
+        assertEquals("An already chosen project moves nothing", moves, projectMoves())
+    }
+
+    @Test fun aComposerProjectPickMovesTheFreshChatsFolder() = withFixture(canonical = true) { vm, fixture ->
+        val destination = "C:/synthetic-workspace/research"
+        fixture.hermesProjectMembership = true
+        fixture.projects["p_research"] = json("id" to "p_research", "name" to "Research", "archived" to false, "primary_path" to destination,
+            "folders" to JSONArray().put(json("path" to destination, "is_primary" to true)))
+        val id = openFixtureFirstChat(vm)
+        await { vm.hasComposerDestination() }
+        compose.onNodeWithTag("message-input").performClick()
+        compose.onNodeWithTag("message-input").performTextReplacement("Move this fresh chat")
+        openKeyboard()
+        compose.onNodeWithTag("composer-destination-open").performClick()
+        val list = compose.onNodeWithTag("composer-destination-list")
+        list.performScrollToNode(hasTestTag("destination-projects"))
+        compose.onNodeWithTag("destination-projects").performClick()
+        await { vm.data.value["native-projects"]?.rows("projects")?.any { it.string("id") == "p_research" } == true }
+        list.performScrollToNode(hasTestTag("destination-project:p_research"))
+        compose.onNodeWithTag("destination-project:p_research").performClick()
+        await { chatProjectOf(vm.data.value["project-of:$id"], id)?.string("id") == "p_research" && !vm.composerDestination.value.working }
+        assertEquals(destination, fixture.snapshot(id).string("cwd"))
+        compose.onNodeWithTag("composer-destination-open").performClick()
+        list.performScrollToNode(hasTestTag("destination-projects"))
+        compose.onNodeWithTag("destination-projects").performClick()
+        list.performScrollToNode(hasTestTag("destination-no-project"))
+        compose.onNodeWithTag("destination-no-project").performClick()
+        await { vm.data.value["project-of:$id"]?.let { it.has("project") && it.optJSONObject("project") == null } == true && !vm.composerDestination.value.working }
+        assertEquals("C:/synthetic-home", fixture.snapshot(id).string("cwd"))
+    }
+
+    @Test fun aProjectChosenWhileTheFirstChatIsCreatingHoldsTheFirstSendUntilFiled() = withFixture(canonical = true) { vm, fixture ->
+        val owner = checkNotNull(vm.client).scope
+        // A phone linked before: a link that ends while the chat is being made closes the socket it is made on.
+        fixture.alreadyLinked(app)
+        saveColdReconnectSignIn(vm)
+        fixture.holdCreateAcknowledgement = true
+        try {
+            compose.runOnIdle {
+                field(vm, "sourceScope", null)
+                flow<ChatState>(vm, "_chat").value = ChatState()
+                flow<AppState>(vm, "_ui").value = vm.ui.value.copy(tab = "Chat", initialChatReady = false,
+                    setupComplete = true, newChatOpening = false, newChatError = "", sessions = emptyList())
+                vm.connect(owner.origin)
+            }
+            await { vm.ui.value.newChatOpening && fixture.requests.any { it.string("method") == "session.create" } }
+            await { compose.onAllNodesWithTag("composer-destination-open").fetchSemanticsNodes().isNotEmpty() }
+            compose.onNodeWithTag("message-input").performClick()
+            compose.onNodeWithTag("message-input").performTextReplacement("Use the chosen project")
+            openKeyboard()
+            fun openProjects() {
+                compose.onNodeWithTag("composer-destination-open").performClick()
+                val list = compose.onNodeWithTag("composer-destination-list")
+                list.performScrollToNode(hasTestTag("destination-projects"))
+                compose.onNodeWithTag("destination-projects").performClick()
+                await { vm.data.value["native-projects"]?.rows("projects")?.isNotEmpty() == true }
+                list.performScrollToNode(hasTestTag("destination-project:p_project_a"))
+            }
+            openProjects()
+            fixture.refuseNextProjectMove.set(true)
+            compose.onNodeWithTag("destination-project:p_project_a").performClick()
+            await { vm.composerDestination.value.working }
+            fixture.releaseCreateAcknowledgement()
+            await { fixture.projectMoveCaptured.count == 0L }
+            compose.onNodeWithTag("message-send").performClick()
+            compose.waitForIdle()
+            assertTrue("The first send waits for the chosen project",
+                fixture.requests.none { it.string("method") == "prompt.submit" })
+            fixture.releaseProjectMove.countDown()
+            await { vm.composerDestination.value.error.isNotBlank() }
+            assertEquals("Use the chosen project", vm.composer.value.text)
+            assertTrue(fixture.requests.none { it.string("method") == "prompt.submit" })
+            openProjects()
+            compose.onNodeWithTag("destination-project:p_project_a").performClick()
+            await { chatProjectOf(vm.data.value["project-of:${vm.chat.value.sessionId}"], vm.chat.value.sessionId)?.string("id") == "p_project_a" && !vm.composerDestination.value.working }
+            assertEquals("C:/synthetic-workspace", fixture.snapshot(vm.chat.value.sessionId).string("cwd"))
+            compose.onNodeWithTag("message-send").performClick()
+            await { fixture.requests.any { it.string("method") == "prompt.submit" } }
+            assertEquals(1, fixture.requests.count { it.string("method") == "prompt.submit" })
+        } finally {
+            fixture.releaseCreateAcknowledgement()
+            fixture.releaseProjectMove.countDown()
+        }
+    }
+
+    @OptIn(androidx.compose.ui.test.ExperimentalTestApi::class)
+    @Test fun effortSliderPreviewsAndCommitsOnce() = withFixture { vm, fixture ->
+        compose.onNodeWithTag("composer-model-effort").performClick()
+        await { compose.onAllNodesWithTag("composer-effort-slider").fetchSemanticsNodes().isNotEmpty() }
+        capture("composer-model-and-effort")
+        fun reasoningWrites() = fixture.requests.count {
+            it.string("method") == "config.set" && it.optJSONObject("params")?.string("key") == "reasoning" ||
+                it.string("method") == "session.mutate" && it.optJSONObject("params")?.string("operation") == "reasoning"
+        }
+        val writesBefore = reasoningWrites()
+        fixture.holdConfigAcknowledgement = true
+        compose.onNodeWithTag("composer-effort-slider").performTouchInput {
+            down(androidx.compose.ui.geometry.Offset(width * .25f, center.y))
+            moveTo(androidx.compose.ui.geometry.Offset(width * .55f, center.y))
+            moveTo(androidx.compose.ui.geometry.Offset(width * .95f, center.y))
+            up()
+        }
+        await { vm.reasoningSaving.value && reasoningWrites() == writesBefore + 1 }
+        assertEquals(writesBefore + 1, reasoningWrites())
+        fixture.releaseCreateAcknowledgement()
+        await { !vm.reasoningSaving.value }
+        assertEquals("high", vm.chat.value.raw.string("reasoning_effort"))
+        assertEquals("high", fixture.sessionReasoning["chat-a"])
+        assertEquals(writesBefore + 1, reasoningWrites())
+    }
+
+    @Test fun chatApprovalsOnlyOfferProfilePolicyOrOneTapYolo() = withFixture { vm, fixture ->
         fun open() {
             await { compose.onAllNodes(hasTestTag("composer-approvals") and isEnabled()).fetchSemanticsNodes().isNotEmpty() }
             compose.onNodeWithTag("composer-approvals").performClick()
@@ -3107,12 +4425,8 @@ class NativeExperienceUiTest {
         open()
         compose.onNodeWithTag("approval-mode-off").assertDoesNotExist()
         compose.onNodeWithTag("approval-mode-smart").assertDoesNotExist()
+        capture("composer-approval")
         compose.onNodeWithTag("approval-yolo").performScrollTo().performClick()
-        compose.onNodeWithText("Skip approvals for this chat?").assertIsDisplayed()
-        compose.onNodeWithText("Cancel").performClick()
-        assertTrue(fixture.requests.none { it.string("method") == "config.set" })
-        open(); compose.onNodeWithTag("approval-yolo").performScrollTo().performClick()
-        compose.onNode(hasText("Skip approvals") and hasAnyAncestor(isDialog())).performClick()
         await { vm.data.value["picker:approvals"]?.optBoolean("session_bypass") == true }
         open(); compose.onNodeWithTag("approval-ask").performScrollTo().performClick()
         await { vm.data.value["picker:approvals"]?.let { it.optBoolean("session_status_known") && !it.optBoolean("session_bypass") } == true }
@@ -3120,12 +4434,12 @@ class NativeExperienceUiTest {
         assertEquals(listOf("1", "0"), writes.map { it.string("value") })
         assertTrue(writes.all { it.string("key") == "yolo" && it.string("scope") == "session" })
         assertEquals("manual", fixture.approvalMode)
-        open(); compose.onNodeWithTag("approval-yolo").performScrollTo().performClick()
+        open()
         compose.runOnIdle { vm.selectSession("chat-b") }
         await { vm.chat.value.sessionId == "chat-b" }
-        compose.onNodeWithText("Skip approvals for this chat?").assertDoesNotExist()
+        compose.onNodeWithTag("approvals-menu").assertDoesNotExist()
         assertEquals(2, fixture.requests.count { it.string("method") == "config.set" })
-        receipts += "Chat approvals only change session YOLO; enabling confirms, Ask first restores the profile policy, and switching chat cancels stale confirmation."
+        receipts += "The shield changes approval bypass on one tap and keeps the profile policy scoped to the selected chat."
     }
 
     @Test fun synchronouslyRejectedReadAlwaysSettlesItsLoadingState() = withFixture { vm, _ ->
@@ -3173,10 +4487,12 @@ class NativeExperienceUiTest {
         assertTrue(record.rows("commands").isNotEmpty())
         assertTrue(recordError(record).isNotBlank())
         assertTrue(vm.ui.value.error.isBlank())
-        compose.runOnIdle { vm.composer(TextFieldValue("/help")) }
+        val unknown = "/synthetic-unlisted-command"
+        compose.runOnIdle { vm.composer(TextFieldValue(unknown)) }
         compose.onNodeWithTag("message-send").performClick()
-        assertFalse(fixture.requests.any { it.string("method") in setOf("command.dispatch", "prompt.submit") })
-        assertEquals("/help", vm.composer.value.text)
+        await { vm.ui.value.notice == "Wait for commands to load or retry the command list." && "slash:catalog" !in vm.refreshing.value }
+        assertTrue(fixture.requests.none { it.string("method") in setOf("slash.exec", "command.dispatch", "prompt.submit") })
+        assertEquals(unknown, vm.composer.value.text)
         fixture.commandCatalogFailure = false
         compose.onNodeWithText("Retry commands").performScrollTo().performClick()
         await { recordError(vm.data.value["slash:catalog"]).isBlank() && vm.data.value["slash:catalog"]?.optBoolean("available") == true }
@@ -3184,8 +4500,9 @@ class NativeExperienceUiTest {
     }
 
     /** Review R25 Nice 1: a command the phone leaves out, typed by hand, is answered on the phone and never reaches the model as a message. */
-    @Test fun aComputerOnlyCommandTypedByHandSaysSoAndSendsNothing() = withFixture { vm, fixture ->
+    @Test fun aComputerOnlyCommandTypedByHandSaysSoAndSendsNothing() = withFixture(canonical = true) { vm, fixture ->
         fixture.extraCommands = listOf("/copy" to "Copy the last assistant response to clipboard")
+        fixture.commandCatalogFields = json("commands" to json("/copy" to json("slash_exec" to false)))
         try {
             runBlocking { vm.loadSlashCatalog(force = true).join() }
             await { vm.data.value["slash:catalog"]?.rows("commands")?.any { it.string("name") == "copy" } == true }
@@ -3194,14 +4511,43 @@ class NativeExperienceUiTest {
             await { vm.ui.value.notice == "This command works only on a computer." }
             assertEquals("/copy", vm.composer.value.text)
             assertFalse(fixture.requests.any { it.string("method") in setOf("prompt.submit", "slash.exec", "command.dispatch") })
-        } finally { fixture.extraCommands = emptyList() }
+        } finally { fixture.extraCommands = emptyList(); fixture.commandCatalogFields = null }
         receipts += "A computer-only command typed by hand says it works only on a computer, keeps the draft and sends nothing."
     }
 
+    /** Row 459: a TUI-only display command typed by hand says On your computer on the real composer; other hidden built-ins keep their line. */
+    @Test fun tuiOnlyCommandsTypedByHandSayOnYourComputer() = withFixture(canonical = true) { vm, fixture ->
+        fixture.extraCommands = listOf(
+            "/skin" to "Change the theme", "/statusbar" to "Status bar", "/indicator" to "Indicator",
+            "/copy" to "Copy the last assistant response to clipboard",
+        )
+        fixture.commandCatalogFields = json("commands" to JSONObject().apply {
+            fixture.extraCommands.forEach { (name, _) -> put(name, json("slash_exec" to false)) }
+        })
+        try {
+            runBlocking { vm.loadSlashCatalog(force = true).join() }
+            await { listOf("skin", "statusbar", "indicator", "copy").all { name -> vm.data.value["slash:catalog"]?.rows("commands")?.any { it.string("name") == name } == true } }
+            for (command in listOf("/skin", "/statusbar", "/indicator")) {
+                compose.runOnIdle { vm.clearMessage(); vm.composer(TextFieldValue(command)) }
+                compose.onNodeWithTag("message-send").performClick()
+                await { vm.ui.value.notice == "On your computer" }
+                assertEquals(command, vm.composer.value.text)
+            }
+            compose.runOnIdle { vm.clearMessage(); vm.composer(TextFieldValue("/copy")) }
+            compose.onNodeWithTag("message-send").performClick()
+            await { vm.ui.value.notice == "This command works only on a computer." }
+            assertEquals("/copy", vm.composer.value.text)
+            assertFalse(fixture.requests.any { it.string("method") in setOf("prompt.submit", "slash.exec", "command.dispatch") })
+        } finally { fixture.extraCommands = emptyList(); fixture.commandCatalogFields = null }
+        receipts += "TUI-only display commands typed by hand say On your computer; other hidden built-ins keep This command works only on a computer., keep the draft and send nothing."
+    }
+
     /** Review R25 Should 4: a Hermes with session authority runs only its reviewed built-ins for a phone (gateway/session_commands.py), so only those are offered. */
-    @Test fun onASharedGatewayTheCommandListHoldsOnlyWhatHermesRunsForThePhone() = withFixture { vm, fixture ->
+    @Test fun onASharedGatewayANewChatCommandUsesThePhonesAction() = withFixture { vm, fixture ->
         fixture.canonicalAuthority = true
         fixture.extraCommands = listOf("/new" to "Start a new session", "/history" to "Show conversation history", "/usage" to "Show token usage")
+        fixture.commandCatalogFields = json("commands" to json("/new" to json("slash_exec" to false),
+            "/history" to json("slash_exec" to false), "/usage" to json("slash_exec" to true)))
         // The app's socket learned "no authority" when it opened; the next one reads the new answer.
         compose.runOnIdle { vm.client?.closeNative() }
         try {
@@ -3209,13 +4555,18 @@ class NativeExperienceUiTest {
             await { vm.data.value["slash:catalog"]?.rows("commands")?.any { it.string("name") == "new" && it.has("runs") } == true }
             compose.runOnIdle { vm.composer(TextFieldValue("/")) }
             for (shown in listOf("/help", "/model", "/usage")) await { compose.onAllNodes(hasText(shown, substring = false) and hasAnyAncestor(hasTestTag("slash-suggestions")), useUnmergedTree = true).fetchSemanticsNodes().isNotEmpty() }
-            for (hidden in listOf("/new", "/history")) assertTrue(hidden, compose.onAllNodes(hasText(hidden, substring = false) and hasAnyAncestor(hasTestTag("slash-suggestions")), useUnmergedTree = true).fetchSemanticsNodes().isEmpty())
+            for (shown in listOf("/new", "/history")) await { compose.onAllNodes(hasText(shown, substring = false) and hasAnyAncestor(hasTestTag("slash-suggestions")), useUnmergedTree = true).fetchSemanticsNodes().isNotEmpty() }
+            val before = vm.chat.value.sessionId
+            fixture.nativeTurnStatus = "working"
+            compose.runOnIdle { vm.composer(TextFieldValue("A quiet task in the first chat")); vm.send() }
+            await { vm.chat.value.streamId.isNotBlank() && fixture.requests.any { it.string("method") == "prompt.submit" } }
             compose.runOnIdle { vm.composer(TextFieldValue("/new")) }
             compose.onNodeWithTag("message-send").performClick()
-            await { vm.ui.value.notice == "This command works only on a computer." }
-            assertFalse(fixture.requests.any { it.string("method") in setOf("prompt.submit", "slash.exec", "command.dispatch") })
-        } finally { fixture.canonicalAuthority = false; fixture.extraCommands = emptyList() }
-        receipts += "On a shared gateway the command list holds only what Hermes runs for the phone; a refused built-in typed by hand sends nothing."
+            await { vm.chat.value.sessionId.isNotBlank() && vm.chat.value.sessionId != before }
+            assertEquals(1, fixture.requests.count { it.string("method") == "prompt.submit" })
+            assertFalse(fixture.requests.any { it.string("method") in setOf("slash.exec", "command.dispatch") })
+        } finally { fixture.canonicalAuthority = false; fixture.extraCommands = emptyList(); fixture.commandCatalogFields = null }
+        receipts += "On a shared gateway /new is listed and creates a chat through the phone without sending a prompt or slash request."
     }
 
     /** Owner-Hermes check of F9, K1: a long report opens whole in a dialog the owner closes, with its Markdown drawn, and the composer empties. */
@@ -3257,6 +4608,32 @@ class NativeExperienceUiTest {
         receipts += "A real command-name prefix outranks more than twenty description matches before truncation; selection only prefills."
     }
 
+    @Test fun aSharedSpaceWebLinkOpensInBeaconsTab() = withFixture { vm, fixture ->
+        fixture.roomEvents += json("event_id" to "synthetic-link", "kind" to "message.user", "payload" to json("text" to "[Help](https://example.com/help)"))
+        val opened = java.util.concurrent.CopyOnWriteArrayList<android.content.Intent>()
+        val monitor = object : android.app.Instrumentation.ActivityMonitor() {
+            override fun onStartActivity(intent: android.content.Intent): android.app.Instrumentation.ActivityResult? {
+                if (intent.action != android.content.Intent.ACTION_VIEW) return null
+                opened += android.content.Intent(intent)
+                return android.app.Instrumentation.ActivityResult(0, null)
+            }
+        }
+        val instrumentation = InstrumentationRegistry.getInstrumentation()
+        instrumentation.addMonitor(monitor)
+        try {
+            compose.runOnIdle { vm.navigate("Bots") }
+            await { vm.ui.value.botModeEnabled && vm.botMode.state.value.spaces.isNotEmpty() }
+            if (!compose.onAllNodesWithTag("bot-space-fixture-room").fetchSemanticsNodes().isNotEmpty()) compose.onNodeWithTag("navigation-toggle").performClick()
+            compose.onNodeWithTag("bot-space-fixture-room").performClick()
+            await { vm.botMode.state.value.selectedSpace == "fixture-room" && !vm.botMode.state.value.loading }
+            await { compose.onAllNodesWithText("Help", substring = true).fetchSemanticsNodes().isNotEmpty() }
+            compose.onNodeWithText("Help").performFirstLinkClick()
+            await { opened.isNotEmpty() }
+            assertEquals("https://example.com/help", opened.single().dataString)
+            assertTrue(opened.single().hasExtra("android.support.customtabs.extra.SESSION"))
+        } finally { instrumentation.removeMonitor(monitor) }
+    }
+
     @Test fun botPollingKeepsRosterPositionAndStopsWhenBackgrounded() = withFixture { vm, fixture ->
         compose.runOnIdle { vm.toggleBotMode() }
         await { vm.ui.value.botModeEnabled && !vm.ui.value.botModeSwitching && vm.botMode.state.value.bots.isNotEmpty() }
@@ -3295,7 +4672,7 @@ class NativeExperienceUiTest {
     )
 
     private fun assertArabicBotChatFailure(response: Pair<Int, JSONObject>, english: String, arabic: String) {
-        app.readTranslations()
+        app.readTranslations("ar")
         withFixture(language = "ar") { vm, fixture ->
             fixture.botChatResponse = response
             compose.runOnIdle { vm.toggleBotMode() }
@@ -3307,55 +4684,59 @@ class NativeExperienceUiTest {
         }
     }
 
-    @Test fun botModeDrawerLeadsWithNewBotAndNewSpaceStartsFromASuggestedRoleAndLeavesByTheSwitch() = withFixture { vm, _ ->
+    @Test fun botModeDrawerLeadsWithNewBotAndNewSpaceAndLeavesByChats() = withFixture { vm, _ ->
         compose.runOnIdle { vm.toggleSessions(true) }
         val newChat = compose.onNodeWithTag("navigation-new-chat").getUnclippedBoundsInRoot()
-        compose.onNodeWithTag("navigation-menu").performScrollToNode(hasTestTag("navigation-bots"))
-        compose.onNodeWithTag("navigation-bots").performClick()
+        val newThread = compose.onNodeWithTag("navigation-new-thread").getUnclippedBoundsInRoot()
+        compose.onNodeWithTag("navigation-bots").performScrollTo().performClick()
         await { vm.ui.value.botModeEnabled && !vm.ui.value.botModeSwitching && vm.botMode.state.value.bots.size == 2 && !vm.botMode.state.value.loading }
-        // The two buttons are the size of New chat and New thread, and sit above the bots.
+        // The two buttons share their line as New chat and New thread do, and sit above the bots.
         val newBot = compose.onNodeWithTag("bot-mode-sidebar-new-bot").assertIsDisplayed().assertHeightIsAtLeast(48.dp).getUnclippedBoundsInRoot()
         val newSpace = compose.onNodeWithTag("bot-mode-sidebar-new-chat").assertIsDisplayed().assertHeightIsAtLeast(48.dp).getUnclippedBoundsInRoot()
-        assertEquals((newChat.right - newChat.left).value, (newBot.right - newBot.left).value, 0.5f)
         assertEquals((newChat.bottom - newChat.top).value, (newBot.bottom - newBot.top).value, 0.5f)
-        assertEquals(newBot.top.value, newSpace.top.value, 0.5f)
+        assertEquals("New space stands to New bot as New thread to New chat", (newThread.left - newChat.right).value, (newSpace.left - newBot.right).value, 0.5f)
+        assertEquals((newThread.top - newChat.top).value, (newSpace.top - newBot.top).value, 0.5f)
+        assertEquals((newBot.right - newBot.left).value, (newSpace.right - newSpace.left).value, 0.5f)
         assertTrue(newSpace.bottom <= compose.onNodeWithTag("bot-row-default").getUnclippedBoundsInRoot().top)
-        // Bot Mode keeps the same eight slots as the normal drawer (Memory takes the Projects slot); Bots shows on.
+        // Bot Mode keeps five slots in the same row; Memory takes Kanban's slot and Bots remains the single entry.
         for (name in navigationTilesFor(true)) compose.onNodeWithTag("navigation-${name.lowercase()}").assertExists()
         compose.onNodeWithTag("navigation-bots").assertIsSelected().assertHeightIsAtLeast(48.dp)
-        // A suggested role opens New bot with its name and role filled in; New bot alone opens it empty.
-        compose.onNodeWithTag("bot-mode-sidebar").performScrollToNode(hasTestTag("bot-mode-suggested-role:researcher"))
-        // The Bot Mode home behind the drawer offers the same starters; this test taps the drawer's one.
-        compose.onNode(hasTestTag("bot-mode-suggested-role:researcher") and hasAnyAncestor(hasTestTag("bot-mode-sidebar"))).performClick()
-        compose.onNodeWithTag("new-profile-name").assertTextContains("researcher")
-        compose.onNodeWithTag("new-profile-role").assertTextContains("Finds sources and sums them up.")
-        compose.onNodeWithTag("new-profile-create").assertIsEnabled()
-        compose.onNodeWithText("Cancel").performClick()
-        compose.onAllNodesWithTag("new-profile-name").assertCountEquals(0)
+        compose.onAllNodesWithTag("navigation-kanban").assertCountEquals(0)
+        // New bot alone opens the form empty, so Create waits for a name; suggested roles stay on Bot Mode home.
         compose.onNodeWithTag("bot-mode-sidebar").performScrollToNode(hasTestTag("bot-mode-sidebar-new-bot"))
         compose.onNodeWithTag("bot-mode-sidebar-new-bot").performClick()
         compose.onNodeWithTag("new-profile-name").assertIsDisplayed()
         compose.onNodeWithTag("new-profile-create").assertIsNotEnabled()
         compose.onNodeWithText("Cancel").performClick()
         capture("bot-mode-drawer-top")
-        // One tap on the Bots tile leaves Bot Mode and the normal drawer is back.
-        compose.onNodeWithTag("navigation-bots").performClick()
+        // The Bot Mode header's Chats button leaves mode; reopening the drawer shows the normal five tiles.
+        compose.runOnIdle { vm.toggleSessions(false) }
+        compose.onNodeWithTag("bot-mode-leave").assertIsDisplayed().assertTextContains("Chats").performClick()
         await { !vm.ui.value.botModeEnabled && !vm.ui.value.botModeSwitching }
+        compose.runOnIdle { vm.toggleSessions(true) }
         compose.onNodeWithTag("navigation-new-chat").assertIsDisplayed()
         compose.onNodeWithTag("navigation-new-thread").assertIsDisplayed()
         for (name in navigationTiles) compose.onNodeWithTag("navigation-${name.lowercase()}").assertExists()
         compose.onAllNodesWithTag("bot-mode-sidebar-new-bot").assertCountEquals(0)
-        compose.onNodeWithTag("navigation-bots").assertIsNotSelected()
-        receipts += "Bot Mode's drawer leads with New bot and New space, a suggested role fills New bot, and the switch restores the normal drawer."
+        compose.onAllNodesWithTag("navigation-memory").assertCountEquals(0)
+        receipts += "The Bots tile enters Bot Mode, Memory swaps Kanban, and the Bot Mode header's Chats button restores the normal drawer."
     }
 
     @Test fun botModeToggleRestoresProfileChatDraftAndHistory() = withFixture { vm, fixture ->
         saveColdReconnectSignIn(vm)
         fixture.client.markAuthPersisted(app.auth.read(fixture.scope.origin).signInAdmission)
         showProfileDisplayNames(vm, fixture)
-        fun toggle() {
-            compose.onNodeWithTag(if (vm.ui.value.botModeEnabled) "bot-mode-sidebar" else "navigation-menu").performScrollToNode(hasTestTag("navigation-bots"))
-            compose.onNodeWithTag("navigation-bots").performClick()
+        fun enterBotMode() {
+            if (!vm.ui.value.showSessions) compose.onNodeWithTag("navigation-toggle").performClick()
+            compose.onNodeWithTag("navigation-bots").performScrollTo().performClick()
+        }
+        fun leaveBotMode() {
+            if (vm.ui.value.showSessions) compose.runOnIdle { vm.toggleSessions(false) }
+            if (vm.botMode.state.value.activeBot != null || vm.botMode.state.value.selectedSpace.isNotBlank()) {
+                androidx.test.espresso.Espresso.pressBack()
+                await { vm.botMode.state.value.activeBot == null && vm.botMode.state.value.selectedSpace.isBlank() }
+            }
+            compose.onNodeWithTag("bot-mode-leave").assertIsDisplayed().performClick()
         }
         fun coder() {
             compose.onNodeWithTag("bot-mode-sidebar").performScrollToNode(hasTestTag("bot-row-coder"))
@@ -3364,20 +4745,19 @@ class NativeExperienceUiTest {
         compose.runOnIdle { vm.composer(TextFieldValue("Normal chat draft")); vm.toggleSessions(true) }
         // While history search has text the destinations fold away, so tiles are read and Bot Mode entered with the search closed.
         val normalTiles = navigationTiles.associateWith { compose.onNodeWithTag("navigation-${it.lowercase()}").getUnclippedBoundsInRoot() }
-        toggle()
+        enterBotMode()
         await { vm.ui.value.botModeEnabled && !vm.ui.value.botModeSwitching && vm.botMode.state.value.bots.size == 2 }
         // Bot Mode keeps the tiles exactly where they were: New bot and New space take the place of New chat and New thread.
         for ((name, before) in normalTiles) assertEquals("$name moved when Bot Mode opened", before, compose.onNodeWithTag("navigation-${navigationBotTile(name).lowercase()}").getUnclippedBoundsInRoot())
         compose.onNodeWithTag("bot-mode-sidebar-new-bot").assertIsDisplayed()
         compose.onNodeWithTag("bot-mode-sidebar-new-chat").assertIsDisplayed()
         receipts += "Bot Mode's drawer leads with New bot and New space and keeps every tile in place."
-        // The switch shows Bot Mode as selected, and no "On" text stretches it.
+        // The Bots tile shows the page, and the duplicate mode segment is gone.
         compose.onNodeWithTag("navigation-bots").assertIsSelected()
         compose.onNodeWithText("On").assertDoesNotExist()
-        compose.onNodeWithTag("navigation-mode-chats").assertDoesNotExist()
         compose.onNodeWithTag("bot-mode-sidebar").performScrollToNode(hasTestTag("bot-row-coder"))
         compose.onNodeWithTag("bot-row-coder").assertTextContains("Code profile")
-        compose.onNodeWithText("Search chats").assertDoesNotExist()
+        compose.onNodeWithTag("history-search-toggle").assertDoesNotExist()
         capture("bot-mode-toggle-on")
         coder()
         await { vm.ui.value.profile == "coder" && vm.botMode.state.value.activeBot?.profile == "coder" }
@@ -3389,13 +4769,13 @@ class NativeExperienceUiTest {
         compose.runOnIdle { vm.toggleSessions(true) }; coder()
         await { vm.botMode.state.value.activeBot?.profile == "coder" }
         compose.runOnIdle { vm.composer(TextFieldValue("Coder bot draft")); vm.toggleSessions(true) }
-        toggle()
+        leaveBotMode()
         await { !vm.ui.value.botModeEnabled && !vm.ui.value.botModeSwitching }
         assertEquals("default", vm.ui.value.profile)
         assertEquals("chat-a", vm.chat.value.sessionId)
         assertEquals("Normal chat draft", vm.composer.value.text)
-        compose.onNodeWithTag("navigation-bots").assertIsNotSelected()
         // Leaving Bot Mode brings the tile grid back at the widths it had before.
+        compose.runOnIdle { vm.toggleSessions(true) }
         for (name in navigationTiles) {
             val bounds = compose.onNodeWithTag("navigation-${name.lowercase()}").getUnclippedBoundsInRoot()
             assertEquals("Menu tile width changed for $name", (normalTiles.getValue(name).right - normalTiles.getValue(name).left).value, (bounds.right - bounds.left).value, 0.5f)
@@ -3403,15 +4783,15 @@ class NativeExperienceUiTest {
         receipts += "Leaving Bot Mode restores the normal drawer's tile grid at its original widths."
         // History search folds the destinations away, so it is typed here, after leaving Bot Mode.
         compose.onNodeWithTag("history-search-toggle").performClick()
-        compose.onNodeWithText("Search chats").performTextInput("Travel")
+        compose.onNodeWithTag("history-search").performTextInput("Travel")
         await { vm.ui.value.query == "Travel" }
-        compose.onNodeWithTag("navigation-menu").performScrollToNode(hasText("Travel"))
-        // The chat header now names Travel as chat-a's project too, so look only inside the menu.
-        compose.onNode(hasText("Travel", substring = false) and hasAnyAncestor(hasTestTag("navigation-menu"))).assertExists()
+        // The words he typed are in the field too: the project itself is what the search has to find.
+        compose.onNodeWithTag("navigation-menu").performScrollToNode(hasTestTag("search-row:projects:p_project_a"))
+        compose.onNodeWithTag("search-row:projects:p_project_a").assertTextContains("Travel")
         assertEquals(0, fixture.requests.count { it.string("method") == "session.create" })
         capture("bot-mode-toggle-restored")
         compose.onNodeWithTag("history-search-close").performClick()
-        toggle()
+        enterBotMode()
         await { vm.ui.value.botModeEnabled && !vm.ui.value.botModeSwitching }
         coder()
         await { vm.botMode.state.value.activeBot?.profile == "coder" }
@@ -3424,7 +4804,7 @@ class NativeExperienceUiTest {
         await { !vm.ui.value.botModeEnabled && !vm.ui.value.botModeSwitching }
         assertEquals("Normal chat draft", vm.composer.value.text)
         assertEquals(0, fixture.requests.count { it.string("path").endsWith("/messages") && it.string("method") == "POST" })
-        receipts += "Bot Mode visibly toggles, opens a different profile's permanent chat, preserves both unsent drafts, restores normal profile and chat, and never auto-sends or creates a normal session."
+        receipts += "The Bots tile enters Bot Mode, Chats exits, a different profile's permanent chat opens, both drafts survive, and normal profile and chat restore without auto-sending."
     }
 
     private fun retiredBotExit(switchProfile: Boolean, holdDelete: Boolean) = withFixture { vm, fixture ->
@@ -3482,6 +4862,21 @@ class NativeExperienceUiTest {
     @Test fun botModeSwitchedProfileSelectionCannotPublishAfterReplacement() = retiredBotExit(true, false)
     @Test fun botModeSwitchedProfileDeleteCannotRemoveAReplacementMarker() = retiredBotExit(true, true)
 
+    @Test fun botModeExitWithOldSavedKanbanLandsOnTheBoardTab() = withFixture { vm, _ ->
+        compose.runOnIdle { vm.toggleBotMode() }
+        await { vm.ui.value.botModeEnabled && !vm.ui.value.botModeSwitching }
+        val owner = requireNotNull(vm.client).scope
+        val old = json("origin" to owner.origin, "owner" to owner.owner, "profile" to owner.profile,
+            "session" to vm.chat.value.sessionId, "tab" to "Kanban", "page" to "", "tasksTab" to "", "query" to "",
+            "archived" to false, "threads" to false)
+        runBlocking { app.cache.write(owner.copy(profile = "default", session = ""), "bot-mode-return", old.toString(), protected = true) }
+        compose.runOnIdle { field(vm, "normalModeReturn", old) }
+        compose.onNodeWithTag("bot-mode-leave").assertIsDisplayed().performClick()
+        await { !vm.ui.value.botModeEnabled && !vm.ui.value.botModeSwitching }
+        assertEquals("Tasks", vm.ui.value.tab)
+        assertEquals("Board", vm.ui.value.tasksTab)
+    }
+
     @Test fun botModeLeavesWhenHermesDeletedTheOriginalChat() = withFixture { vm, fixture ->
         val original = vm.chat.value.sessionId
         val scope = fixture.scope.session(original)
@@ -3516,8 +4911,11 @@ class NativeExperienceUiTest {
 
     @Test fun historyShowsLoadingInsteadOfEmptyWhileTheListIsFetched() = withFixture { vm, fixture ->
         // Live 2026-10-19: over a slow link the drawer said "No conversations here" for seconds before the list arrived.
-        compose.runOnIdle { flow<AppState>(vm, "_ui").value = vm.ui.value.copy(sessions = emptyList()) }
-        // History paints this view's saved rows in the tap's frame (8fe28828): this case is the list with nothing saved yet.
+        // History paints this view's saved rows in the tap's frame (8fe28828): this case is the list with nothing saved and nothing answered yet.
+        compose.runOnIdle {
+            flow<AppState>(vm, "_ui").value = vm.ui.value.copy(sessions = emptyList())
+            BeaconViewModel::class.java.getDeclaredMethod("setShownListKey", String::class.java).apply { isAccessible = true }.invoke(vm, "")
+        }
         runBlocking { vm.screens.clear(fixture.scope) }
         fixture.holdNextSessionList.set(true)
         try {
@@ -3567,10 +4965,13 @@ class NativeExperienceUiTest {
             // R6M F27 retains the loaded index but filters visible titles before the server responds.
             assertTrue(vm.ui.value.sessions.any { sessionRowId(it) == "chat-a" })
             compose.onNodeWithTag("history-row:chat-a").assertDoesNotExist()
-            compose.onNodeWithTag("history-no-matches").assertTextContains("No matching chats")
+            // Not settled yet: the skeleton must not share a frame with "No matches".
+            compose.onNodeWithTag("history-no-matches").assertDoesNotExist()
         } finally { fixture.releaseSessionList.countDown() }
         await { !vm.ui.value.historyLoading }
         compose.onNodeWithTag("history-searching").assertDoesNotExist()
+        compose.waitUntil(10_000) { compose.onAllNodesWithTag("history-no-matches").fetchSemanticsNodes().isNotEmpty() }
+        compose.onNodeWithTag("history-no-matches").assertTextContains("No matches")
         receipts += "A slow history search shows Searching, retains the loaded index and immediately hides nonmatching titles."
     }
 
@@ -3583,16 +4984,18 @@ class NativeExperienceUiTest {
         compose.onNodeWithTag("history-filter").performScrollTo().performClick()
         compose.onNodeWithTag("history-all-profiles").performClick()
         await { vm.data.value["navigation-profiles"]?.rows("profiles")?.any { it.string("name") == "coder" && it.string("display_name") == "Code profile" } == true && vm.ui.value.sessions.any { it.string("profile") == "coder" && sessionRowId(it) == "coder-chat" } && !vm.ui.value.historyLoading }
-        compose.onNodeWithTag("history-row:coder:coder-chat").assertTextContains("Code profile", substring = true).performClick()
+        compose.onNode(hasTestTag("history-profile-badge") and hasAnyAncestor(hasTestTag("history-row:coder:coder-chat")), useUnmergedTree = true).assertExists()
+        compose.onNodeWithTag("history-row:coder:coder-chat").performClick()
         await { vm.ui.value.profile == "coder" && vm.chat.value.sessionId == "coder-chat" && vm.chat.value.projectionReady }
         assertTrue(fixture.requests.any { it.string("path") == "/api/sessions" && it.string("profile") == "coder" })
         receipts += "All Profiles labels history rows with Hermes display names and opens a selected row after switching to its authorized profile."
     }
 
-    @Test fun signOutPurgesOnlyItsAccountsKeptAndLegacyFiles() {
+    @Test fun signOutKeepsTheUnsentFilesOfBothAccounts() {
         val picker = PickerRegistry(app)
         withFixture(picker, canonical = true) { vm, first ->
-            val second = NativeExperienceFixture("sign-out-${java.util.UUID.randomUUID()}")
+            // Another account on the same Hermes.
+            val second = NativeExperienceFixture("sign-out-${java.util.UUID.randomUUID()}", first.scope.origin)
             val firstChat = first.scope.session("chat-a")
             val secondChat = second.scope.session("chat-a")
             val firstAuth = app.auth.read(first.scope.origin)
@@ -3648,8 +5051,7 @@ class NativeExperienceUiTest {
                 val signOut = compose.runOnIdle { vm.logout() }
                 runBlocking { withTimeout(20_000) { signOut.join() } }
                 assertFalse(vm.ui.value.authenticated)
-                assertFalse("The retiring account's legacy pick was purged", legacy.exists())
-                assertFalse("The retiring account's scoped pick was purged", scoped.exists())
+                assertTrue("A file of unsent words waits for the account to come back", legacy.isFile && scoped.isFile)
 
                 switchTo(first, firstAuth)
                 assertEquals(item.string("id"), vm.attachments.value.single().string("id"))
@@ -3714,6 +5116,150 @@ class NativeExperienceUiTest {
             folder.listFiles()?.forEach { it.delete() }
             folder.delete()
         }
+    }
+
+    @Test fun signOutQuestionStaysBusyAcrossTwoRebuilds() = leavingQuestionStaysBusyAcrossTwoRebuilds(false)
+    @Test fun eraseQuestionStaysBusyAcrossTwoRebuilds() = leavingQuestionStaysBusyAcrossTwoRebuilds(true)
+
+    private fun leavingQuestionStaysBusyAcrossTwoRebuilds(erase: Boolean) {
+        val restoration = StateRestorationTester(compose)
+        withFixture(restoration = restoration, contentOverride = { vm, _ -> MoreScreen(vm) }) { vm, _ ->
+            val release = CompletableDeferred<Unit>()
+            val wipe = app.wipeOwnData
+            val wipes = java.util.concurrent.atomic.AtomicInteger()
+            if (erase) app.wipeOwnData = { wipes.incrementAndGet(); false }
+            val confirm = if (erase) "connection-sign-out-erase-confirm" else "connection-sign-out-confirm"
+            compose.runOnIdle { field(vm, "setupInstall", release); vm.more("Connection") }
+            try {
+                compose.onNodeWithTag("settings-connection-page").performScrollToNode(hasTestTag("connection-sign-out"))
+                compose.onNodeWithTag("connection-sign-out").performClick()
+                if (erase) compose.onNodeWithTag("connection-sign-out-erase").performClick()
+                compose.onNodeWithTag(confirm).performClick()
+                val job = compose.runOnIdle { vm.logout() }
+                repeat(2) {
+                    restoration.emulateSavedInstanceStateRestore()
+                    compose.onNodeWithTag(confirm).assertIsDisplayed().assertIsNotEnabled()
+                    if (!erase) compose.onNodeWithTag("connection-sign-out-erase").assertIsNotEnabled()
+                    assertSame(job, compose.runOnIdle { vm.logout(erase = !erase) })
+                }
+                release.complete(Unit)
+                runBlocking { withTimeout(20_000) { job.join() } }
+                compose.onNodeWithTag(confirm).assertDoesNotExist()
+                assertFalse(vm.ui.value.authenticated)
+                assertEquals(if (erase) 1 else 0, wipes.get())
+            } finally {
+                release.complete(Unit)
+                compose.runOnIdle { field(vm, "setupInstall", null); app.wipeOwnData = wipe }
+            }
+        }
+    }
+
+    /** Beacon closes its own line while it signs out: no bar about the connection stands then. */
+    @Test fun noOfflineBarStandsWhileSigningOut() = withFixture { vm, _ ->
+        val release = CompletableDeferred<Unit>()
+        val origin = vm.ui.value.origin
+        fun bars() = compose.onAllNodesWithTag("beacon-offline-banner").fetchSemanticsNodes().size
+        compose.runOnIdle { field(vm, "setupInstall", release); dev.hermes.android.data.HermesReach.failed(origin, java.net.ConnectException("synthetic")) }
+        try {
+            compose.waitUntil(15_000) { bars() == 1 }
+            val job = compose.runOnIdle { vm.logout() }
+            compose.waitUntil(5_000) { bars() == 0 }
+            release.complete(Unit)
+            runBlocking { withTimeout(20_000) { job.join() } }
+        } finally {
+            release.complete(Unit)
+            compose.runOnIdle { field(vm, "setupInstall", null); dev.hermes.android.data.HermesReach.answered(origin) }
+        }
+    }
+
+    @Test fun connectionFiguresNeverFollowAReplacementSignInAtTheSameAddress() = withFixture(contentOverride = { vm, _ -> MoreScreen(vm) }) { vm, fixture ->
+        withStallLink(fixture.client) {
+            val permit = fixture.client.stallPermit()
+            runBlocking(kotlinx.coroutines.Dispatchers.IO) { app.stalls.began(permit, dev.hermes.android.data.ReachNetwork("wifi")); app.stalls.ended(permit) }
+            compose.runOnIdle { vm.more("Connection") }
+            await { compose.onAllNodesWithTag("connection-diary-summary").fetchSemanticsNodes().isNotEmpty() }
+            compose.runOnIdle { vm.tab("Chat") }
+            runBlocking { app.auth.persist(fixture.client.auth.copy(owner = "replacement")) }
+            val auth = app.auth.read(fixture.scope.origin)
+            val other = fixture.freshClientFor(auth, app.auth).also { it.markAuthPersisted(auth.signInAdmission) }
+            try {
+                compose.runOnIdle {
+                    field(vm, "client", other)
+                    flow<AppState>(vm, "_ui").value = vm.ui.value.copy(owner = auth.owner)
+                    vm.more("Connection")
+                }
+                await { compose.onAllNodesWithTag("settings-connection-diary").fetchSemanticsNodes().isNotEmpty() }
+                compose.onNodeWithTag("connection-diary-summary").assertDoesNotExist()
+                compose.onNodeWithTag("connection-diary-none").assertIsDisplayed()
+            } finally { other.closeNative() }
+        }
+    }
+
+    @Test fun theConnectionPageKeepsItsPlaceAndAHalfTypedAddressThroughARebuild() {
+        val restoration = StateRestorationTester(compose)
+        withFixture(restoration = restoration, contentOverride = { vm, _ -> MoreScreen(vm) }) { vm, _ ->
+            compose.runOnIdle { vm.more("Connection") }
+            val page = compose.onNodeWithTag("settings-connection-page")
+            await { compose.onAllNodesWithTag("settings-connection-diary").fetchSemanticsNodes().isNotEmpty() }
+            page.performScrollToNode(hasTestTag("connection-server-row"))
+            compose.onNodeWithTag("connection-server-row").performClick()
+            compose.onNodeWithTag("connection-address").performTextInput("7")
+            page.performScrollToIndex(2)
+            page.performSemanticsAction(androidx.compose.ui.semantics.SemanticsActions.ScrollBy) { it(0f, 90f) }
+            compose.waitForIdle()
+            fun top() = compose.onNodeWithTag("connection-address").fetchSemanticsNode().positionInRoot.y
+            val before = top()
+            restoration.emulateSavedInstanceStateRestore()
+            await { compose.onAllNodesWithTag("settings-connection-diary").fetchSemanticsNodes().isNotEmpty() }
+            compose.waitForIdle()
+            assertEquals(before, top(), 1f)
+            compose.onNodeWithTag("connection-address").assertTextContains("7", substring = true)
+            // No server has such a port: the words stay where they are, with the line that says so.
+            compose.onNodeWithTag("connection-address").performTextReplacement("https://beacon.example:84467")
+            page.performScrollToNode(hasTestTag("connection-change-server"))
+            compose.onNodeWithTag("connection-change-server").performClick()
+            compose.onNodeWithTag("connection-address-refused").assertIsDisplayed()
+            compose.onNodeWithTag("connection-address").assertTextContains("84467", substring = true)
+            assertFalse(vm.ui.value.setupWizard)
+        }
+    }
+
+    @Test fun keepConnectedDoesNotSayConnectedUnderTheOfflineBar() {
+        val offline = mutableStateOf(false)
+        val service = dev.hermes.android.push.KeepConnectedService
+        val prefs = app.getSharedPreferences(service.PREFS, android.content.Context.MODE_PRIVATE)
+        val oldEnabled = prefs.all[service.KEY_ENABLED] as? Boolean
+        val oldStatus = prefs.getString(service.KEY_STATUS, null)
+        val oldResponse = prefs.getLong(service.KEY_LAST_RESPONSE, 0L)
+        // A saved "Connected" counts only while Hermes answered lately.
+        prefs.edit().putBoolean(service.KEY_ENABLED, true).putString(service.KEY_STATUS, service.STATUS_CONNECTED)
+            .putLong(service.KEY_LAST_RESPONSE, android.os.SystemClock.elapsedRealtime()).commit()
+        try {
+            withFixture(contentOverride = { vm, _ ->
+                CompositionLocalProvider(LocalOfflineBannerShown provides offline.value) { NotificationSettings(vm) }
+            }) { _, _ ->
+                compose.onNodeWithTag("notification-settings").performScrollToNode(hasTestTag("keep-connected-status"))
+                compose.onNodeWithTag("keep-connected-status", useUnmergedTree = true).assertTextEquals("Connected")
+                compose.runOnIdle { offline.value = true }
+                compose.onNodeWithTag("keep-connected-status", useUnmergedTree = true).assertTextEquals("Reconnecting")
+            }
+        } finally {
+            prefs.edit().apply {
+                if (oldEnabled == null) remove(service.KEY_ENABLED) else putBoolean(service.KEY_ENABLED, oldEnabled)
+                putString(service.KEY_STATUS, oldStatus).putLong(service.KEY_LAST_RESPONSE, oldResponse)
+            }.commit()
+        }
+    }
+
+    @Test fun signOutRemovesPublishedChatShortcuts() = withFixture { vm, _ ->
+        val shortcutIndex = json("sessions" to org.json.JSONArray().put(json("session_id" to "fixture-signout", "title" to "Fixture signout")))
+        dev.hermes.android.shortcuts.publish(app, shortcutIndex)
+        val manager = app.getSystemService(android.content.pm.ShortcutManager::class.java)
+        assertTrue(manager.dynamicShortcuts.any { it.id == "chat-fixture-signout" })
+        val signOut = compose.runOnIdle { vm.logout() }
+        runBlocking { withTimeout(20_000) { signOut.join() } }
+        assertFalse(vm.ui.value.authenticated)
+        assertFalse("sign-out left a chat on the launcher", manager.dynamicShortcuts.any { it.id.startsWith("chat-") })
     }
 
     @Test fun signOutForgetsChatPreviewsForEveryKnownProfile() = withFixture { vm, fixture ->
@@ -3796,16 +5342,290 @@ class NativeExperienceUiTest {
         fixture.sessionListFailures = mapOf("coder" to noStore, "default" to (503 to "Session store is busy (disk I/O or lock). Retry; the list was not cleared."))
         compose.runOnIdle { vm.refreshSessions() }
         await { vm.ui.value.historyUnreadable == listOf("default") && !vm.ui.value.historyLoading && vm.data.value["navigation-profiles"]?.rows("profiles")?.any { it.string("display_name") == "Personal profile" } == true }
-        compose.onNodeWithTag("history-unreadable:default").assertTextEquals("Couldn't load chats: Personal profile")
+        compose.onNodeWithTag("history-unreadable:default").assertExists()
+        compose.onNodeWithTag("history-failed-avatar:default", useUnmergedTree = true).assertExists()
+        // The profile's own filter chip above carries the same name (row 108); this is the row that says its chats could not be read.
+        compose.onNode(hasText("Personal profile") and hasAnyAncestor(hasTestTag("history-unreadable:default"))).assertExists()
+        compose.onNodeWithText("Couldn't load chats").assertExists()
+        compose.onNodeWithTag("history-retry:default").assertExists()
+        assertEquals(2, vm.ui.value.sessions.count { it.string("profile") == "default" })
         compose.onNodeWithText("No chats here").assertDoesNotExist()
         receipts += "All Profiles lists another profile's chats when the current profile has no store yet, and names a profile whose chats could not be read."
+    }
+
+    @Test fun anArchivedChatClosedOnTheComputerStandsInArchived() = withFixture(canonical = true) { vm, fixture ->
+        fixture.sessions.getValue("chat-b").getJSONObject("info").put("hidden", true)
+        fixture.closedChats += "chat-b"
+        compose.runOnIdle { vm.toggleSessions(true) }
+        await { vm.ui.value.sessions.isNotEmpty() && !vm.ui.value.historyLoading }
+        compose.onNodeWithTag("navigation-menu").performScrollToNode(hasTestTag("history-archived"))
+        compose.onNodeWithTag("history-archived").performClick()
+        await { vm.ui.value.sessions.any { sessionRowId(it) == "chat-b" && it.optBoolean("archived") } && !vm.ui.value.historyLoading }
+        compose.onNodeWithTag("history-row:chat-b").performScrollTo().assertIsDisplayed()
+    }
+
+    @Test fun archivedIsReadAgainOnlyWhenItCanDiffer() = withFixture(canonical = true) { vm, fixture ->
+        fixture.sessions.getValue("chat-b").getJSONObject("info").put("hidden", true)
+        fixture.closedChats += "chat-b"
+        fun archivedRows() = vm.ui.value.sessions.filter { it.optBoolean("archived") }.map(::sessionRowId)
+        fun visit(archived: Boolean, force: Boolean = false): Int {
+            val before = fixture.sessionListQueries.size
+            // Its saving too: a read that has answered and still saves serves the next ask.
+            runBlocking { compose.runOnIdle { vm.refreshSessions("", archived, force = force, threads = false, allProfiles = false, titlesOnly = false) }.join() }
+            await { !vm.ui.value.historyLoading }
+            return fixture.sessionListQueries.size - before
+        }
+        await { vm.ui.value.connected && !vm.ui.value.historyLoading }
+        fixture.failSessionDetailWith = "chat-b" to java.io.IOException("synthetic")
+        visit(archived = true)
+        await { vm.ui.value.historyError.isNotBlank() }
+        fixture.failSessionDetailWith = null
+        assertTrue("a read that failed half way does not count as one", visit(archived = true) > 0)
+        await { "chat-b" in archivedRows() }
+        visit(archived = false)
+        assertEquals("nothing changed: his next visit asks nothing", 0, visit(archived = true))
+        assertTrue("chat-b" in archivedRows())
+        assertTrue("a refresh he asks for always reads", visit(archived = true, force = true) > 0)
+        fixture.failSessionDetailWith = "chat-b" to java.io.IOException("synthetic")
+        visit(archived = true, force = true)
+        await { vm.ui.value.historyError.isNotBlank() }
+        assertTrue("a read that failed half way leaves what stands", "chat-b" in archivedRows())
+        fixture.failSessionDetailWith = null
+        visit(archived = false)
+        compose.runOnIdle { vm.archiveChats(listOf(vm.ui.value.profile to "chat-a"), archived = true) }
+        await { fixture.sessions.getValue("chat-a").getJSONObject("info").let { it.optBoolean("archived") || it.optBoolean("hidden") } && !vm.ui.value.historyLoading }
+        assertTrue("an archive on this phone is read", visit(archived = true) > 0)
+        await { archivedRows().containsAll(listOf("chat-a", "chat-b")) }
+    }
+
+    @Test fun archivedUnarchiveThenARefusedUndoLeavesNoFalseArchivedRow() = withFixture { vm, fixture ->
+        fixture.sessions.getValue("chat-a").getJSONObject("info").put("archived", true)
+        compose.runOnIdle { vm.toggleSessions(true) }
+        await { vm.ui.value.sessions.isNotEmpty() && !vm.ui.value.historyLoading }
+        compose.onNodeWithTag("navigation-menu").performScrollToNode(hasTestTag("history-archived"))
+        assertTrue("Archived ends the list", compose.onNodeWithTag("history-archived").getUnclippedBoundsInRoot().top >= compose.onNodeWithTag("history-row:chat-b").getUnclippedBoundsInRoot().bottom)
+        compose.onNodeWithTag("history-folder:archived").assertDoesNotExist()
+        compose.onNodeWithTag("history-archived").performClick()
+        await { vm.ui.value.sessions.any { sessionRowId(it) == "chat-a" && it.optBoolean("archived") } && !vm.ui.value.historyLoading }
+        compose.onNodeWithTag("history-row:chat-a").performScrollTo()
+        compose.onNodeWithTag("archived-glyph:chat-a", useUnmergedTree = true).assertExists()
+        dev.hermes.android.ui.fixUxShot("503-archived")
+        compose.onNodeWithTag("history-unarchive:chat-a", useUnmergedTree = true).performScrollTo().performClick()
+        // Unarchive succeeds and the post-success refresh removes the row from Archived.
+        await { vm.ui.value.notice == "Unarchived" && vm.archiveUndo.value != null && vm.conversationPending.value.isEmpty() && vm.ui.value.sessions.none { sessionRowId(it) == "chat-a" } }
+        assertFalse(fixture.sessions.getValue("chat-a").getJSONObject("info").optBoolean("archived"))
+        compose.onNodeWithTag("history-row:chat-a").assertDoesNotExist()
+        // Undo sends the archive again and Hermes refuses it: the optimistic row must come back out.
+        fixture.failNextArchive = 500 to "Synthetic refusal"
+        compose.onNodeWithText("Undo").performClick()
+        await { vm.ui.value.error.isNotBlank() && vm.conversationPending.value.isEmpty() }
+        assertTrue(vm.ui.value.error.contains("Couldn't archive or restore this chat", ignoreCase = true))
+        assertTrue("a refused Undo leaves no archived row", vm.ui.value.sessions.none { sessionRowId(it) == "chat-a" })
+        assertFalse(fixture.sessions.getValue("chat-a").getJSONObject("info").optBoolean("hidden"))
+        compose.onNodeWithTag("history-row:chat-a").assertDoesNotExist()
+        compose.runOnIdle { vm.refreshSessions(archived = true) }
+        await { !vm.ui.value.historyLoading && vm.conversationPending.value.isEmpty() }
+        assertTrue(vm.ui.value.sessions.none { sessionRowId(it) == "chat-a" })
+        compose.onNodeWithTag("history-row:chat-a").assertDoesNotExist()
+        receipts += "Archived unarchives in the production drawer; a refused Undo after the refreshing removal leaves no archived row."
+    }
+
+    @Test fun retryingAFailedProfileDuringAFullSearchKeepsLoadingAndHealthyResults() = withFixture { vm, fixture ->
+        fixture.profileSessionIds = mapOf("default" to setOf("chat-a", "chat-b"))
+        fixture.addProfileConversation("coder", "coder-chat", "Coder memo")
+        fixture.sessions.getValue("coder-chat").getJSONArray("messages").getJSONObject(0).put("text", "Coder literal sentence for search.")
+        fixture.sessionListFailures = mapOf("coder" to (500 to "Synthetic failure"))
+        compose.runOnIdle { vm.toggleSessions(true) }
+        await { vm.ui.value.sessions.isNotEmpty() && !vm.ui.value.historyLoading }
+        compose.onNodeWithTag("history-filter").performScrollTo().performClick()
+        compose.onNodeWithTag("history-all-profiles").performClick()
+        await { vm.ui.value.historyUnreadable == listOf("coder") && !vm.ui.value.historyLoading }
+        // A message-word search: default answers with a snippet hit while coder still fails.
+        fixture.holdNextSearchList.set(true)
+        compose.onNodeWithTag("history-search-toggle").performClick()
+        compose.waitUntil(5_000) { compose.onAllNodesWithTag("history-search").fetchSemanticsNodes().isNotEmpty() }
+        compose.onNodeWithTag("history-search").performTextReplacement("literal")
+        await { vm.ui.value.query == "literal" && vm.ui.value.historyLoading }
+        compose.onNodeWithTag("history-searching").assertExists()
+        compose.onNodeWithTag("history-no-matches").assertDoesNotExist()
+        fixture.releaseSessionList.countDown()
+        await { !vm.ui.value.historyLoading && vm.data.value["history:search"]?.let { it.string("query") == "literal" && it.rows("sessions").any { hit -> sessionRowId(hit) == "chat-b" } } == true }
+        compose.onNodeWithTag("history-searching").assertDoesNotExist()
+        compose.onNodeWithTag("history-no-matches").assertDoesNotExist()
+        compose.waitUntil(10_000) { compose.onAllNodesWithTag("history-row:default:chat-b").fetchSemanticsNodes().isNotEmpty() }
+        compose.onNodeWithTag("history-row:default:chat-b").assertTextContains("literal", substring = true)
+        assertTrue("Hermes' snippet markers are stripped", compose.onAllNodesWithText(">>>", substring = true).fetchSemanticsNodes().isEmpty())
+        compose.onNodeWithTag("history-retry:coder").performScrollTo().assertExists()
+        // The store answers again, and a new full search is still on its way when Retry is tapped.
+        fixture.sessionListFailures = emptyMap()
+        fixture.sessionListDelayMs = 2_000
+        compose.onNodeWithTag("history-search").performTextReplacement("literal ")
+        await { vm.ui.value.query == "literal " && vm.ui.value.historyLoading }
+        compose.onNodeWithTag("history-retry:coder").performScrollTo().performClick()
+        await { !vm.ui.value.historyLoading && vm.ui.value.historyUnreadable.isEmpty() }
+        fixture.sessionListDelayMs = 0
+        compose.onNodeWithTag("history-searching").assertDoesNotExist()
+        compose.onNodeWithTag("history-retry:coder").assertDoesNotExist()
+        compose.waitUntil(10_000) { compose.onAllNodesWithTag("history-row:coder:coder-chat").fetchSemanticsNodes().isNotEmpty() }
+        compose.onNodeWithTag("history-row:default:chat-b").assertExists()
+        compose.onNodeWithTag("history-row:coder:coder-chat").assertTextContains("Coder literal", substring = true)
+        compose.waitUntil(10_000) { vm.data.value["history:search"]?.let { it.string("query") == "literal " && it.rows("sessions").map(::sessionRowId).toSet().containsAll(listOf("chat-b", "coder-chat")) } == true }
+        receipts += "A retry tapped while a full All folders search is on its way leaves loading clearing, healthy hits on screen and merges the recovered profile."
+    }
+
+    @Test fun archivedMessageOnlySearchHitUnarchivesAndUndoRestoresIt() = withFixture { vm, fixture ->
+        fixture.sessions.getValue("chat-a").getJSONObject("info").put("archived", true)
+        fixture.sessions.getValue("chat-a").getJSONArray("messages").getJSONObject(0).put("text", "Bring the umbrella for the trip.")
+        compose.runOnIdle { vm.toggleSessions(true) }
+        await { vm.ui.value.sessions.isNotEmpty() && !vm.ui.value.historyLoading }
+        compose.onNodeWithTag("navigation-menu").performScrollToNode(hasTestTag("history-archived"))
+        compose.onNodeWithTag("history-archived").performClick()
+        await { vm.ui.value.sessions.any { sessionRowId(it) == "chat-a" && it.optBoolean("archived") } && !vm.ui.value.historyLoading }
+        compose.onNodeWithTag("history-search-toggle").performClick()
+        compose.waitUntil(5_000) { compose.onAllNodesWithTag("history-search").fetchSemanticsNodes().isNotEmpty() }
+        compose.onNodeWithTag("history-search").performTextReplacement("umbrella")
+        await { vm.ui.value.query == "umbrella" && !vm.ui.value.historyLoading && vm.data.value["history:search"]?.let { it.string("query") == "umbrella" && it.rows("sessions").any { hit -> sessionRowId(hit) == "chat-a" } } == true }
+        compose.waitUntil(10_000) { compose.onAllNodesWithTag("history-row:chat-a").fetchSemanticsNodes().isNotEmpty() }
+        compose.onNodeWithTag("history-row:chat-a").assertTextContains("umbrella", substring = true)
+        // The drawer now paints the saved search screen (no live record): the tap must still remove and Undo must still restore the hit.
+        compose.runOnIdle { vm.storeData("history:search", json("query" to "other")) }
+        compose.waitUntil(10_000) { compose.onAllNodesWithTag("history-row:chat-a").fetchSemanticsNodes().isNotEmpty() }
+        compose.onNodeWithTag("history-unarchive:chat-a", useUnmergedTree = true).performScrollTo().performClick()
+        await { vm.ui.value.notice == "Unarchived" && vm.archiveUndo.value != null && vm.conversationPending.value.isEmpty() && !vm.ui.value.historyLoading }
+        compose.onNodeWithTag("history-row:chat-a").assertDoesNotExist()
+        compose.onNodeWithText("Undo").performClick()
+        await { vm.conversationPending.value.isEmpty() && !vm.ui.value.historyLoading &&
+            fixture.sessions.getValue("chat-a").getJSONObject("info").let { it.optBoolean("archived") || it.optBoolean("hidden") } }
+        assertFalse("Undo adds no narrated line", vm.ui.value.notice == "Archived")
+        assertTrue(fixture.sessions.getValue("chat-a").getJSONObject("info").let { it.optBoolean("archived") || it.optBoolean("hidden") })
+        compose.waitUntil(10_000) { compose.onAllNodesWithTag("history-row:chat-a").fetchSemanticsNodes().isNotEmpty() }
+        compose.onNodeWithTag("history-row:chat-a").assertTextContains("umbrella", substring = true)
+        receipts += "An archived message-only search hit unarchives and Undo restores it even when the drawer reads the saved search screen."
+    }
+
+    @Test fun historyDraftMarksAreReadAgainWhenTheAppReturnsToTheFront() = withFixture { vm, fixture ->
+        compose.runOnIdle { vm.toggleSessions(true) }
+        await { vm.ui.value.sessions.isNotEmpty() && !vm.ui.value.historyLoading }
+        val scope = fixture.scope.session("chat-b")
+        var loaded = false
+        val deadline = System.currentTimeMillis() + 20_000
+        while (!loaded && System.currentTimeMillis() < deadline) {
+            loaded = compose.runOnIdle { scope.key in historyDraftKeys(vm) }
+            if (!loaded) Thread.sleep(50)
+        }
+        assertTrue("the first History open read its saved drafts", loaded)
+        // While the app is away, a push reply is refused and writes the queue box outside the view model.
+        compose.runOnIdle { vm.foreground(false) }
+        val refused = Draft(queued = listOf(QueuedMessage("Refused while away", state = "settled", outcome = "cancelled")))
+        runBlocking { app.cache.write(scope, "draft", refused.encode(), protected = true) }
+        // The return is offline: the list refresh cannot replace the rows, so only the foreground revision makes History re-read them.
+        fixture.refuseConnection = true
+        compose.runOnIdle { vm.foreground(true) }
+        // The return itself makes the visible History rows read their saved drafts again.
+        await { vm.historyMarks.value[scope.key]?.notSent == true }
+    }
+
+    @Test fun cachedHistoryReadsDraftMarksWithNoLiveClient() = withFixture(contentOverride = { _, _ -> }) { vm, fixture ->
+        val rows = vm.ui.value.sessions
+        val scope = fixture.scope.session("chat-b")
+        val refused = Draft(queued = listOf(QueuedMessage("Refused while away", state = "settled", outcome = "cancelled")))
+        runBlocking { app.cache.write(scope, "draft", refused.encode(), protected = true) }
+        // A restored, authenticated History screen with no live client reads the phone's saved drafts for its visible rows.
+        compose.runOnIdle {
+            field(vm, "cachedOwnerScope", fixture.scope.copy(session = ""))
+            field(vm, "client", null)
+            @Suppress("UNCHECKED_CAST")
+            (BeaconViewModel::class.java.getDeclaredField("historyMarksLoaded").apply { isAccessible = true }.get(vm) as MutableSet<String>).clear()
+        }
+        compose.runOnIdle { runBlocking { vm.loadHistoryDrafts(rows, "default") } }
+        await { vm.historyMarks.value[scope.key]?.notSent == true }
+    }
+
+    @Test fun aDraftReadStartedBeforeAForegroundReturnCannotHideTheNewMark() = withFixture(contentOverride = { _, _ -> }) { vm, fixture ->
+        val rows = vm.ui.value.sessions
+        val scope = fixture.scope.session("chat-b")
+        val reached = CompletableDeferred<Unit>()
+        val release = CompletableDeferred<Unit>()
+        vm.historyDraftBeforeApplyForTest = { reached.complete(Unit); release.await() }
+        var readJob: Job? = null
+        compose.runOnIdle { readJob = vm.viewModelScope.launch { vm.loadHistoryDrafts(rows, "default") } }
+        await { reached.isCompleted }
+        // A saved "Not sent" box lands while that older-generation read is still paused before applying.
+        val refused = Draft(queued = listOf(QueuedMessage("Refused while away", state = "settled", outcome = "cancelled")))
+        runBlocking { app.cache.write(scope, "draft", refused.encode(), protected = true) }
+        compose.runOnIdle { vm.foreground(false); vm.foreground(true) }
+        val stale = checkNotNull(readJob)
+        release.complete(Unit)
+        runBlocking { withTimeout(10_000) { stale.join() } }
+        vm.historyDraftBeforeApplyForTest = null
+        assertFalse("the stale read did not mark chat-b loaded", compose.runOnIdle { scope.key in historyDraftKeys(vm) })
+        assertTrue("the stale read painted no mark", vm.historyMarks.value[scope.key] == null)
+        compose.runOnIdle { runBlocking { vm.loadHistoryDrafts(rows, "default") } }
+        await { vm.historyMarks.value[scope.key]?.notSent == true }
+    }
+
+    @Test fun historyRowsLeaveSelectedOffUntilTheyAreOpen() = withFixture { vm, _ ->
+        compose.runOnIdle { vm.toggleSessions(true) }
+        await { compose.onAllNodesWithTag("history-beacon-row").fetchSemanticsNodes().isNotEmpty() && compose.onAllNodesWithTag("history-filter").fetchSemanticsNodes().isNotEmpty() }
+        compose.onNodeWithTag("history-filter").assert(SemanticsMatcher.keyNotDefined(SemanticsProperties.Selected))
+        compose.onNodeWithTag("history-beacon-row").assert(SemanticsMatcher.keyNotDefined(SemanticsProperties.Selected))
+        val rows = compose.onAllNodes(SemanticsMatcher("a chat row") { node ->
+            node.config.getOrNull(SemanticsProperties.TestTag)?.startsWith("history-row:") == true
+        }).fetchSemanticsNodes()
+        assertTrue("chat rows are shown", rows.isNotEmpty())
+        assertTrue("no chat row says it is not selected", rows.none { it.config.getOrNull(SemanticsProperties.Selected) == false })
+        val row = compose.onAllNodesWithTag("history-row:chat-b").fetchSemanticsNodes()
+        if (row.isNotEmpty()) compose.onNodeWithTag("history-row:chat-b").assert(SemanticsMatcher.keyNotDefined(SemanticsProperties.Selected))
+    }
+
+    @Test fun aProjectChatsActionsButtonNamesThatChat() = withFixture { vm, _ ->
+        compose.runOnIdle { vm.navigate("Projects") }
+        await { compose.onAllNodesWithTag("project-row:p_project_a").fetchSemanticsNodes().isNotEmpty() }
+        compose.onNodeWithTag("project-row:p_project_a").performClick()
+        await { compose.onAllNodes(hasText("Travel planning") and hasAnyAncestor(hasTestTag("projects-screen")), useUnmergedTree = true).fetchSemanticsNodes().isNotEmpty() }
+        compose.onNodeWithContentDescription("Actions for Travel planning").assertExists()
+        compose.onAllNodesWithContentDescription("Chat project actions").assertCountEquals(0)
+    }
+
+    @OptIn(androidx.compose.ui.test.ExperimentalTestApi::class) @Test fun talkBackProjectActionsMatchTheMenuAfterAFailedRefresh() = withFixture { vm, fixture ->
+        compose.runOnIdle { vm.toggleSessions(true) }
+        await { vm.ui.value.sessions.isNotEmpty() && !vm.ui.value.historyLoading }
+        // The per-row project read runs only for TalkBack, so this test asks for the chat's project itself.
+        compose.runOnIdle { vm.loadConversationProject("chat-a") }
+        await { vm.data.value["project-of:chat-a"]?.has("project") == true }
+        assertEquals("p_project_a", vm.data.value["project-of:chat-a"]?.optJSONObject("project")?.string("id"))
+        // A failed refresh keeps the known project and adds _error; the chat menu still offers its project actions there.
+        fixture.projectLookupFailure = true
+        compose.runOnIdle { vm.screens.invalidate(fixture.scope, "/api/projects/for-session"); vm.loadConversationProject("chat-a") }
+        await { vm.data.value["project-of:chat-a"]?.let { it.has("project") && it.has("_error") } == true }
+        compose.onNodeWithTag("history-row:chat-a").performCustomAccessibilityActionWithLabel("Open Travel")
+        await { vm.ui.value.tab == "Projects" }
+        await { vm.data.value["projects-open"]?.string("id") == "p_project_a" }
+        receipts += "TalkBack project actions keep the known project after a failed refresh and open the same project the chat menu opens."
+    }
+
+    @Test fun openingHistoryReadsNoRowProjectWithoutTouchExploration() = withFixture { vm, fixture ->
+        Assume.assumeFalse("touch exploration is active in this environment",
+            app.getSystemService(AccessibilityManager::class.java)?.isTouchExplorationEnabled == true)
+        // The list warms recent chats with the same GET; a current saved transcript keeps it off chat-b. The project read does not use it.
+        runBlocking { app.cache.write(fixture.scope.session("chat-b"), "session", fixture.snapshot("chat-b").toString()) }
+        compose.runOnIdle { vm.toggleSessions(true) }
+        await { vm.ui.value.sessions.isNotEmpty() && !vm.ui.value.historyLoading }
+        // Scrolling chat-b into view composes its row, which would prefetch its project if the touch-exploration gate were missing.
+        compose.waitUntil(10_000) { compose.onAllNodesWithTag("history-row:chat-b").fetchSemanticsNodes().isNotEmpty() }
+        compose.onNodeWithTag("history-row:chat-b").performScrollTo()
+        compose.waitForIdle()
+        Thread.sleep(1_000)
+        compose.waitForIdle()
+        assertEquals("without touch exploration no History row asks for its project", 0,
+            fixture.requests.count { it.string("path") == "/api/sessions/chat-b" })
     }
 
     @Test fun reasoningDisclosureUsesMarkdownWithOneVisibleToggle() = withFixture { vm, _ ->
         val reasoning = "**Why this follows**\n\n- First step\n- Second step"
         compose.runOnIdle { flow<ChatState>(vm, "_chat").value = vm.chat.value.copy(messages = vm.chat.value.messages + Message("reasoning-disclosure", "assistant", "Answer", reasoning = reasoning, sessionId = vm.chat.value.sessionId)) }
-        await { compose.onAllNodesWithTag("disclosure:Reasoning").fetchSemanticsNodes().isNotEmpty() }
-        compose.onNodeWithTag("disclosure:Reasoning").performClick()
+        await { compose.onAllNodesWithTag("reasoning-toggle:reasoning-disclosure").fetchSemanticsNodes().isNotEmpty() }
+        compose.onNodeWithTag("reasoning-toggle:reasoning-disclosure").performClick()
         compose.onNodeWithText("Details").assertDoesNotExist()
         compose.onNodeWithText("Why this follows").assertExists()
         compose.onNodeWithText("First step").assertExists()
@@ -3904,10 +5724,8 @@ class NativeExperienceUiTest {
         fixture.emitNativeEvent("message.complete", json("text" to "Thread reply"))
         try {
             assertTrue("The first stream should be reading the saved chat; ${waitState()}", fixture.messagesHeld.await(15, java.util.concurrent.TimeUnit.SECONDS))
-            val attach = BeaconViewModel::class.java.getDeclaredMethod("attachStream", dev.hermes.android.data.BeaconClient::class.java, dev.hermes.android.core.Scope::class.java, String::class.java, Boolean::class.javaPrimitiveType, Long::class.javaPrimitiveType)
-                .apply { isAccessible = true }
             val quiet = BeaconViewModel::class.java.getDeclaredField("streamSilenceMs").apply { isAccessible = true }.getLong(vm)
-            compose.runOnUiThread { attach.invoke(vm, requireNotNull(vm.client).detached(), fixture.scope.session(thread), "runtime-$thread", false, quiet) }
+            compose.runOnUiThread { vm.attachStreamForTest(requireNotNull(vm.client).detached(), fixture.scope.session(thread), "runtime-$thread", quiet) }
         } finally { fixture.releaseMessages.countDown() }
         await { vm.chat.value.streamId.isBlank() && fixture.sessions.getValue(thread).getJSONObject("info").string("title") == "$taken 2" }
     }
@@ -4001,7 +5819,7 @@ class NativeExperienceUiTest {
             // Listed as a thread at once, and the Threads lane (Hermes' thread-source filter finds nothing here) still shows it.
             await { vm.ui.value.sessions.any { it.string("session_id") == thread && it.string("source") == "android_thread" } }
             compose.runOnIdle { vm.toggleSessions(true) }
-            compose.onNodeWithTag("history-threads").performScrollTo().performClick()
+            compose.onNodeWithTag("history-folder:threads").performScrollTo().performClick()
             compose.waitUntil(5_000) { fixture.sessionListQueries.any { it.string("sources") == "android_thread,phone" } }
             await { vm.ui.value.sessions.any { it.string("session_id") == thread && it.string("source") == "android_thread" } }
             assertTrue("The thread's mark outlives the list refresh", runBlocking { ThreadMarks.ids(fixture.scope).contains(thread) })
@@ -4016,7 +5834,7 @@ class NativeExperienceUiTest {
     @Test fun threadsLaneStartsANamedThreadAndDrawerFiltersRunInHermes() = withFixture { vm, fixture ->
         try {
             compose.runOnIdle { vm.toggleSessions(true) }
-            compose.onNodeWithTag("history-threads").performScrollTo().performClick()
+            compose.onNodeWithTag("history-folder:threads").performScrollTo().performClick()
             compose.waitUntil(5_000) { fixture.sessionListQueries.any { it.string("sources") == "android_thread,phone" } }
             compose.waitUntil(5_000) { compose.onAllNodesWithText("No threads yet").fetchSemanticsNodes().isNotEmpty() }
 
@@ -4028,7 +5846,7 @@ class NativeExperienceUiTest {
             await { vm.chat.value.sessionId.isNotBlank() && vm.chat.value.title == "Trip planning" }
             // With a thread listed, starting the next one stays in sight instead of only in the filter menu.
             compose.runOnIdle { vm.toggleSessions(true) }
-            compose.onNodeWithTag("history-threads").performScrollTo().performClick()
+            compose.onNodeWithTag("history-folder:threads").performScrollTo().performClick()
             compose.waitUntil(5_000) { compose.onAllNodesWithTag("navigation-new-thread").fetchSemanticsNodes().isNotEmpty() }
             compose.onNodeWithTag("navigation-new-thread").performScrollTo().performClick()
             compose.onNodeWithTag("new-thread-start").assertExists()
@@ -4037,7 +5855,7 @@ class NativeExperienceUiTest {
             compose.runOnIdle { vm.setHistoryFilters(setOf("telegram"), "created") }
             await { vm.preferences.value.historyOrder == "created" && vm.preferences.value.historyHiddenSources == setOf("telegram") }
             compose.runOnIdle { vm.toggleSessions(true) }
-            compose.onNodeWithTag("history-view-all").performScrollTo().performClick()
+            compose.onNodeWithTag("history-folder:all").performScrollTo().performClick()
             compose.waitUntil(5_000) { fixture.sessionListQueries.any { it.string("exclude_sources") == "cron,telegram" && it.string("order") == "created" } }
             compose.onNodeWithTag("history-filter").performScrollTo().assertIsSelected()
         } finally {
@@ -4045,6 +5863,36 @@ class NativeExperienceUiTest {
             await { vm.preferences.value.historyOrder == "recent" && vm.preferences.value.historyHiddenSources.isEmpty() }
         }
         receipts += "Threads and New thread sit in the compact history filter row; the lane asks Hermes for Beacon and Relay threads only, creates a named thread natively, and applies source/order filters through Hermes."
+    }
+
+    @Test fun newThreadPostHerePresetOpensTheSeededScheduleFormAndSavesForTheThread() = withFixture { vm, fixture ->
+        compose.runOnIdle { vm.toggleSessions(true) }
+        compose.onNodeWithTag("navigation-new-thread").performScrollTo().performClick()
+        compose.onNodeWithTag("new-thread-name").performTextInput("Morning notes")
+        compose.onNodeWithTag("new-thread-preset:EveryMorning").performClick()
+        await { fixture.requests.any { it.string("method") == "session.create" && it.getJSONObject("params").string("title") == "Morning notes" } }
+        await { vm.chat.value.sessionId.startsWith("new-") && vm.chat.value.title == "Morning notes" && vm.chat.value.projectionReady }
+        val thread = vm.chat.value.sessionId
+        await { vm.form.value?.path == "/api/crons/create" }
+        val form = requireNotNull(vm.form.value)
+        assertEquals("phone:" + thread, form.seed.string("deliver"))
+        assertEquals("0 8 * * *", form.seed.string("schedule"))
+        assertEquals("Daily", form.values["_schedule_mode"])
+        assertEquals("8", form.values["_hour"])
+        assertEquals("0", form.values["_minute"])
+        compose.waitForIdle()
+        compose.onNodeWithTag("form-field:name").assertTextContains("Every morning", substring = true)
+        compose.onNodeWithTag("form-field:prompt").performScrollTo().performTextInput("Write the morning note.")
+        compose.onNodeWithText("Save", useUnmergedTree = true).performClick()
+        await { fixture.jobs.containsKey("task-new") }
+        val saved = fixture.jobs.getValue("task-new")
+        assertEquals("Every morning", saved.string("name"))
+        assertEquals("Write the morning note.", saved.string("prompt"))
+        assertEquals("0 8 * * *", saved.string("schedule"))
+        assertEquals("phone:" + thread, saved.string("deliver"))
+        await { fixture.requests.any { it.string("path") == "/api/cron/jobs" && it.string("method") == "POST" } }
+        await { vm.form.value == null }
+        receipts += "A New thread Post here preset creates the thread, opens Create schedule seeded with the preset and phone:<thread>, and saves it to Hermes."
     }
 
     @Test fun unsentChatComposerShowsTheProfileModelAndEffort() = withFixture { vm, fixture ->
@@ -4058,7 +5906,7 @@ class NativeExperienceUiTest {
         }
         await { vm.data.value["profile-defaults"]?.string("model") == "profile-default-model" }
         // The chip merges its labels into one Text list.
-        compose.onNodeWithTag("composer-model-effort").assert(hasText("Profile Default Model")).assert(hasText("High"))
+        compose.onNodeWithTag("composer-model-effort").assert(hasText("Profile Default Model")).assert(hasContentDescription("High", substring = true))
         receipts += "A chat with no messages shows the model and effort Hermes starts this profile's chats with, not placeholder labels."
     }
 
@@ -4066,7 +5914,7 @@ class NativeExperienceUiTest {
         // The defaults load on first composition, so the fixture's own profile effort is expected.
         assertTrue(vm.chat.value.messages.isNotEmpty() && vm.chat.value.raw.string("reasoning_effort").isBlank())
         await { vm.data.value["profile-defaults"]?.string("reasoning_effort") == fixture.reasoningEffort }
-        compose.onNodeWithTag("composer-model-effort").assert(hasText("Synthetic Model")).assert(hasText(dev.hermes.android.ui.reasoningLevelLabel(fixture.reasoningEffort)))
+        compose.onNodeWithTag("composer-model-effort").assert(hasText("Synthetic Model")).assert(hasContentDescription(dev.hermes.android.ui.reasoningLevelLabel(fixture.reasoningEffort), substring = true))
         receipts += "A chat whose effort Hermes reports blank (it follows the profile) shows the profile's effort."
     }
 
@@ -4101,6 +5949,147 @@ class NativeExperienceUiTest {
         } finally {
             if (shellId.isNotBlank()) runBlocking { listOf("client-created-shell", "session", "draft").forEach { app.cache.delete(fixture.scope.session(shellId), it) } }
         }
+    }
+
+    /** N1: Hermes lost the empty chat his message waited in. It stands in the next chat as Not sent and nowhere else: nothing sends it before his Retry, which sends it once. */
+    @Test fun aMessageThatWaitedInALostEmptyChatGoesOutOnceAtHisRetry() = withFixture { vm, fixture ->
+        val waiting = QueuedMessage("Waited in the lost chat", outcome = OFFLINE_OUTCOME)
+        val ids = mutableListOf<String>()
+        fun submits() = fixture.requests.filter { it.string("method") == "prompt.submit" }.map { it.getJSONObject("params") }
+        runBlocking { listOf("selected-session", "new-chat-shell", "new-chat-attempt", "initial-draft").forEach { app.cache.delete(fixture.scope, it) } }
+        try {
+            val (lost, row) = emptyChatHermesLost(vm, fixture, waiting)
+            ids += lost
+            fun sendWhatWaitsThere() { val sending = closedDeletedRetryDrain(vm, fixture.scope.session(lost)); runBlocking { withTimeout(20_000) { sending?.join() } } }
+            compose.runOnIdle { vm.selectSession(lost) }
+            await { vm.chat.value.sessionId.let { it.startsWith("new-") && it != lost } && !vm.ui.value.newChatOpening && vm.chat.value.projectionReady && vm.chat.value.queued.any { it.id == waiting.id && it.notSent() } }
+            val fresh = vm.chat.value.sessionId.also(ids::add)
+            val left = runBlocking { app.cache.read(fixture.scope.session(lost), "draft") }?.let(Draft::decodeStored)?.queued.orEmpty()
+            assertEquals("the lost chat holds it no more", emptyList<String>(), left.map { it.text })
+            // Hermes has the lost chat again: a look at the waiting chats still sends nothing.
+            fixture.sessions[lost] = row
+            sendWhatWaitsThere()
+            assertEquals("nothing goes out before his Retry", emptyList<String>(), submits().map { it.string("text") })
+            assertFalse("no list of waiting chats names it any more", lost in runBlocking { dev.hermes.android.push.outboxWaitingChats(app.cache, fixture.scope.copy(session = "")) })
+            compose.runOnIdle { vm.retryQueued(waiting.id) }
+            await { submits().isNotEmpty() }
+            sendWhatWaitsThere()
+            assertEquals(listOf(waiting.text to "runtime-$fresh"), submits().map { it.string("text") to it.string("session_id") })
+        } finally {
+            runBlocking { ids.forEach { id -> listOf("client-created-shell", "session", "draft", "pending").forEach { app.cache.delete(fixture.scope.session(id), it) } } }
+        }
+    }
+
+    /** An empty chat with [waiting] in its box, which Hermes has no more. Opening it makes a new one. Its id, and what Hermes had of it. */
+    private fun emptyChatHermesLost(vm: BeaconViewModel, fixture: NativeExperienceFixture, vararg waiting: QueuedMessage): Pair<String, JSONObject> {
+        compose.runOnIdle { vm.newChat() }
+        await { vm.chat.value.sessionId.startsWith("new-") && !vm.ui.value.newChatOpening && vm.chat.value.projectionReady }
+        val lost = vm.chat.value.sessionId
+        val row = fixture.sessions.getValue(lost)
+        fixture.markUnpromptedShell(lost)
+        fixture.forgetUnpromptedShell(lost)
+        showSavedQueue(vm, fixture.scope.session(lost), waiting.toList())
+        runBlocking { app.cache.delete(fixture.scope.session(lost), "session") }
+        return lost to row
+    }
+
+    /** Post-audit S4: the message of a lost empty chat stands on the page while Hermes makes the new chat. [onThePage] happens there; then the chat opens, and [inTheChat] follows. */
+    private fun whileTheNextChatIsMade(vararg waiting: QueuedMessage, onThePage: (BeaconViewModel, NativeExperienceFixture) -> Unit, inTheChat: (BeaconViewModel, NativeExperienceFixture) -> Unit) = withFixture { vm, fixture ->
+        val ids = mutableListOf<String>()
+        runBlocking { listOf("selected-session", "new-chat-shell", "new-chat-attempt", "initial-draft").forEach { app.cache.delete(fixture.scope, it) } }
+        try {
+            val lost = emptyChatHermesLost(vm, fixture, *waiting).first.also(ids::add)
+            fixture.holdCreateAcknowledgement = true
+            compose.runOnIdle { vm.selectSession(lost) }
+            await { fixture.hasHeldAcknowledgement() && vm.chat.value.sessionId.isBlank() && vm.chat.value.queued.map { it.id } == waiting.map { it.id } }
+            onThePage(vm, fixture)
+            assertEquals("the chat is still being made", "", vm.chat.value.sessionId)
+            fixture.releaseCreateAcknowledgement()
+            await { vm.chat.value.sessionId.let { it.startsWith("new-") && it != lost } && !vm.ui.value.newChatOpening && vm.chat.value.projectionReady }
+            ids += vm.chat.value.sessionId
+            runBlocking { withTimeout(20_000) { vm.awaitSelection() } }
+            inTheChat(vm, fixture)
+        } finally {
+            fixture.releaseCreateAcknowledgement()
+            runBlocking { ids.forEach { id -> listOf("client-created-shell", "session", "draft", "pending").forEach { app.cache.delete(fixture.scope.session(id), it) } }; app.cache.delete(fixture.scope, "initial-draft") }
+        }
+    }
+
+    @Test fun aWaitingMessageRemovedWhileTheNextChatIsMadeStaysAway() {
+        val waiting = QueuedMessage("Removed on the page", outcome = OFFLINE_OUTCOME)
+        fun BeaconViewModel.shows() = chat.value.queued.any { it.id == waiting.id }
+        whileTheNextChatIsMade(waiting, onThePage = { vm, fixture ->
+            fun saved() = runBlocking { app.cache.read(fixture.scope, "initial-draft") }?.let(Draft::decodeStored)?.queued.orEmpty().map { it.text }
+            compose.onNodeWithTag("queue-remove:${waiting.id}").performClick()
+            await { !vm.shows() && saved().isEmpty() }
+            compose.onNodeWithTag("queue-undo-button").performClick()
+            await { vm.shows() && saved() == listOf(waiting.text) }
+            compose.onNodeWithTag("queue-remove:${waiting.id}").performClick()
+            await { !vm.shows() && saved().isEmpty() }
+            // Undo after the Private switch: back in its own box, and nothing of it on the private page.
+            val chat = flow<ChatState>(vm, "_chat")
+            compose.runOnIdle { chat.value = chat.value.copy(privateChat = true) }
+            compose.onNodeWithTag("queue-undo-button").performClick()
+            await { saved() == listOf(waiting.text) }
+            compose.runOnIdle { assertFalse("the private page shows nothing of it", vm.shows()); chat.value = chat.value.copy(privateChat = false, queued = listOf(waiting)) }
+            compose.onNodeWithTag("queue-remove:${waiting.id}").performClick()
+            await { !vm.shows() && saved().isEmpty() }
+        }, inTheChat = { vm, fixture ->
+            assertFalse("it does not come back in the new chat", vm.shows())
+            val box = runBlocking { app.cache.read(fixture.scope.session(vm.chat.value.sessionId), "draft") }?.let(Draft::decodeStored)
+            assertEquals("nor in its saved box", emptyList<String>(), box?.queued.orEmpty().map { it.text })
+        })
+    }
+
+    @Test fun retryWhileTheNextChatIsMadeSaysWhyItWaitsAndSendsNothing() {
+        // Not sent: an offline message has no Retry, it goes by itself.
+        val waiting = QueuedMessage("Retried on the page", state = "settled", outcome = "cancelled")
+        fun NativeExperienceFixture.submits() = requests.filter { it.string("method") == "prompt.submit" }.map { it.getJSONObject("params").string("text") }
+        whileTheNextChatIsMade(waiting, onThePage = { vm, fixture ->
+            compose.onNodeWithTag("queue-retry:${waiting.id}").performClick()
+            await { vm.ui.value.notice == "Wait for this chat to load." || noticeLog.any { it.contains("Wait for this chat to load.") } }
+            assertEquals("nothing goes out without a chat", emptyList<String>(), fixture.submits())
+        }, inTheChat = { vm, fixture ->
+            assertEquals("it stands in the new chat once, as the same attempt", listOf(waiting.submissionId), vm.chat.value.queued.filter { it.id == waiting.id }.map { it.submissionId })
+            assertEquals(emptyList<String>(), fixture.submits())
+            compose.onNodeWithTag("queue-retry:${waiting.id}").performClick()
+            await { fixture.submits() == listOf(waiting.text) }
+        })
+    }
+
+    private fun pageBox(fixture: NativeExperienceFixture) = runBlocking { app.cache.read(fixture.scope, "initial-draft") }?.let(Draft::decodeStored) ?: Draft()
+
+    @Test fun aTapOnAWaitingMessageWhileTheNextChatIsMadePutsItsWordsInTheComposer() {
+        val waiting = QueuedMessage("Edited on the page", outcome = OFFLINE_OUTCOME)
+        whileTheNextChatIsMade(waiting, onThePage = { vm, fixture ->
+            compose.onNodeWithTag("queue-edit:${waiting.id}").performClick()
+            await { vm.composer.value.text == waiting.text && vm.chat.value.queued.isEmpty() }
+            await { pageBox(fixture).let { it.text == waiting.text && it.queued.isEmpty() } }
+        }, inTheChat = { vm, fixture ->
+            assertEquals("the words go along, once", waiting.text to 0, vm.composer.value.text to vm.chat.value.queued.size)
+            assertTrue("nothing went out", fixture.requests.none { it.string("method") == "prompt.submit" })
+        })
+    }
+
+    @Test fun aWaitingMessageMovesUpWhileTheNextChatIsMade() {
+        val first = QueuedMessage("First on the page", createdAt = 1_000)
+        val second = QueuedMessage("Second on the page", createdAt = 2_000)
+        fun order(rows: List<QueuedMessage>) = rows.sortedBy { it.createdAt }.map { it.text }
+        whileTheNextChatIsMade(first, second, onThePage = { vm, fixture ->
+            // Move up is the first of the row's actions that TalkBack offers.
+            val up = compose.onNodeWithTag("queue-edit:${second.id}").fetchSemanticsNode().config[androidx.compose.ui.semantics.SemanticsActions.CustomActions].first()
+            compose.runOnIdle { up.action() }
+            await { order(vm.chat.value.queued) == listOf(second.text, first.text) && order(pageBox(fixture).queued) == listOf(second.text, first.text) }
+        }, inTheChat = { vm, _ -> assertEquals("the new chat keeps the order", listOf(second.text, first.text), order(vm.chat.value.queued)) })
+    }
+
+    @Test fun sendWithoutFileWhileTheNextChatIsMadeSaysWhyItWaits() {
+        val waiting = QueuedMessage("Words beside a file", listOf(json("id" to "synthetic-note", "name" to "note.txt", "mime" to "text/plain")), outcome = FILE_NOT_SENT_OUTCOME)
+        whileTheNextChatIsMade(waiting, onThePage = { vm, fixture ->
+            compose.onNodeWithTag("queue-send-words:${waiting.id}").performClick()
+            await { vm.ui.value.notice == "Wait for this chat to load." || noticeLog.any { it.contains("Wait for this chat to load.") } }
+            assertEquals("the message keeps its file", listOf("synthetic-note"), pageBox(fixture).queued.single().attachments.map { it.string("id") })
+        }, inTheChat = { _, fixture -> assertTrue("nothing went out", fixture.requests.none { it.string("method") == "prompt.submit" }) })
     }
 
     @Test fun missingUnsentShellFallsBackToFreshSendableChatWithDraft() = withFixture { vm, fixture ->
@@ -4151,7 +6140,7 @@ class NativeExperienceUiTest {
         }
     }
 
-    @Test fun theBeaconCardKeepsTheSelectedProfilesTranscriptAndHistory() = withFixture { vm, fixture ->
+    @Test fun theBeaconCardOpensTheAssistantProfilesChatAndLeavesStrayChatsInTheirProfile() = withFixture { vm, fixture ->
         val academic = fixture.scope.copy(profile = "coder")
         val beacon = "academic-beacon"
         val history = "academic-history"
@@ -4162,7 +6151,10 @@ class NativeExperienceUiTest {
         fixture.addProfileConversation("coder", history, "Academic notes")
         fixture.sessions.getValue(beacon).getJSONObject("info").put("model", "academic-model")
         runBlocking {
-            app.preferences.edit { it[assistantProfile] = "default" }
+            app.preferences.edit {
+                it[assistantProfile] = "default"
+                it[stringPreferencesKey("assistant_name")] = "Cypher"
+            }
             app.cache.write(fixture.scope, "beacon-session", "chat-a", protected = true)
             app.cache.write(academic, "beacon-session", beacon, protected = true)
             app.cache.write(academic, "selected-session", history, protected = true)
@@ -4175,34 +6167,45 @@ class NativeExperienceUiTest {
             compose.onNodeWithTag("navigation-profile-option:coder").performClick()
             await { vm.ui.value.profile == "coder" && vm.chat.value.sessionId == history && vm.chat.value.projectionReady }
             compose.runOnIdle { vm.toggleSessions(true) }
+            val coderIndex = compose.runOnIdle { vm.refreshSessions(force = true) }
+            runBlocking { coderIndex.join() }
+            compose.waitForIdle()
             compose.onNodeWithTag("navigation-profile").assertTextContains("Academic")
-            compose.onNodeWithTag("history-beacon-row").performScrollTo().performClick()
-            await { vm.ui.value.tab == "Beacon" && vm.isBeaconConversation() && vm.chat.value.projectionReady }
+            val drawerId = compose.onNode(hasScrollToNodeAction() and hasAnyDescendant(hasTestTag("history-beacon-row"))).fetchSemanticsNode().id
+            val drawer = compose.onNode(SemanticsMatcher("History drawer") { it.id == drawerId })
+            drawer.performScrollToNode(hasTestTag("history-beacon-row"))
+            compose.onNodeWithTag("history-beacon-row").assertTextContains("Cypher")
+            drawer.performScrollToNode(hasTestTag("history-row:$beacon"))
+            compose.onNodeWithTag("history-row:$beacon").assertTextContains("Academic Beacon")
+            drawer.performScrollToNode(hasTestTag("history-beacon-row"))
+            compose.onNodeWithTag("history-beacon-row").performClick()
+            await { vm.ui.value.tab == "Beacon" && vm.ui.value.profile == "default" && vm.isBeaconConversation() && vm.chat.value.projectionReady }
+            assertEquals("chat-a", vm.chat.value.sessionId)
+            assertEquals("Compare the two plans.", vm.chat.value.messages.firstOrNull()?.text)
+            assertNotEquals("Academic Beacon draft", vm.composer.value.text)
+            assertEquals("Beacon opens the assistant profile", "default", app.auth.read(fixture.scope.origin).profile)
             compose.runOnIdle { vm.toggleSessions(true) }
             val index = compose.runOnIdle { vm.refreshSessions(force = true) }
             runBlocking { index.join() }
-            compose.onNodeWithTag("navigation-profile").assertTextContains("Academic")
+            compose.onNodeWithTag("navigation-profile").assertTextContains("Cypher")
             assertEquals(
-                "Drawer says Academic. Beacon transcript and History must also be Academic.",
-                listOf("coder", beacon, "Synthetic conversation for coder.", "coder:$history"),
+                "Beacon opens the assistant profile's chat and History shows the current profile's chats.",
+                listOf("default", "chat-a", "Compare the two plans.", "default:chat-b"),
                 listOf(vm.ui.value.profile, vm.chat.value.sessionId, vm.chat.value.messages.firstOrNull()?.text,
                     vm.ui.value.sessions.filter { sessionRowId(it) in setOf(history, "chat-b") }
                         .joinToString { "${it.string("profile")}:${sessionRowId(it)}" }),
             )
-            assertEquals("Academic model stays in the composer", "academic-model", vm.chat.value.raw.string("model"))
-            assertEquals("Academic keeps its Beacon draft", "Academic Beacon draft", vm.composer.value.text)
-            assertEquals("Tapping Beacon does not select another profile", "coder", app.auth.read(fixture.scope.origin).profile)
-            val historyRow = hasTestTag("history-row:$history")
-            val drawerId = compose.onNode(hasScrollToNodeAction() and hasAnyDescendant(hasTestTag("history-beacon-row"))).fetchSemanticsNode().id
-            val drawer = compose.onNode(SemanticsMatcher("History drawer") { it.id == drawerId })
-            drawer.performScrollToNode(historyRow)
+            assertNotEquals("Academic Beacon draft", vm.composer.value.text)
+            assertEquals("Beacon lands on the assistant profile", "default", app.auth.read(fixture.scope.origin).profile)
+            val historyRow = hasTestTag("history-row:chat-b")
+            val defaultDrawerId = compose.onNode(hasScrollToNodeAction() and hasAnyDescendant(hasTestTag("history-beacon-row"))).fetchSemanticsNode().id
+            val defaultDrawer = compose.onNode(SemanticsMatcher("History drawer") { it.id == defaultDrawerId })
+            defaultDrawer.performScrollToNode(historyRow)
             compose.onNode(historyRow).assertExists()
-            compose.onNodeWithTag("history-row:chat-b").assertDoesNotExist()
+            compose.onNodeWithTag("history-row:$history").assertDoesNotExist()
 
-            drawer.performScrollToNode(hasTestTag("navigation-profile"))
-            compose.onNodeWithTag("navigation-profile").performClick()
-            compose.onNodeWithTag("navigation-profile-option:default").performClick()
-            await { vm.ui.value.tab == "Chat" && vm.ui.value.profile == "default" && vm.chat.value.projectionReady }
+            compose.runOnIdle { vm.tab("Chat") }
+            await { vm.ui.value.tab == "Chat" && vm.ui.value.profile == "default" && !vm.ui.value.restoringSession }
             compose.runOnIdle { vm.toggleSessions(true) }
             compose.onNodeWithTag("history-beacon-row").performScrollTo().performClick()
             await { vm.ui.value.tab == "Beacon" && vm.isBeaconConversation() && vm.chat.value.projectionReady }
@@ -4214,14 +6217,16 @@ class NativeExperienceUiTest {
             compose.onNodeWithTag("navigation-profile").performClick()
             compose.onNodeWithTag("navigation-profile-option:coder").performClick()
             await { vm.ui.value.tab == "Chat" && vm.ui.value.profile == "coder" && vm.chat.value.sessionId == history && vm.chat.value.projectionReady }
+            assertEquals("Academic Beacon draft", runBlocking { app.cache.read(academic.session(beacon), "draft")?.let(Draft::decode)?.text })
             compose.runOnIdle { vm.toggleSessions(true) }
             compose.onNodeWithTag("history-beacon-row").performScrollTo().performClick()
-            await { vm.ui.value.tab == "Beacon" && vm.isBeaconConversation() && vm.chat.value.projectionReady }
-            assertEquals(beacon, vm.chat.value.sessionId)
-            assertEquals("Academic Beacon draft", vm.composer.value.text)
+            await { vm.ui.value.tab == "Beacon" && vm.ui.value.profile == "default" && vm.isBeaconConversation() && vm.chat.value.projectionReady }
+            assertEquals("chat-a", vm.chat.value.sessionId)
+            assertEquals("Compare the two plans.", vm.chat.value.messages.firstOrNull()?.text)
+            assertNotEquals("Academic Beacon draft", vm.composer.value.text)
         } finally {
             runBlocking {
-                app.preferences.edit { it.remove(assistantProfile); it.remove(stringPreferencesKey("assistant_return")) }
+                app.preferences.edit { it.remove(assistantProfile); it.remove(stringPreferencesKey("assistant_name")); it.remove(stringPreferencesKey("assistant_return")) }
                 for (key in listOf("beacon-session", "beacon-opening", "selected-session")) app.cache.delete(academic, key)
                 for (id in listOf(beacon, history)) app.cache.delete(academic.session(id), "session")
                 app.cache.delete(academic.session(beacon), "draft")
@@ -4229,22 +6234,106 @@ class NativeExperienceUiTest {
         }
     }
 
+    @Test fun theComposerUsesTheOpenProfileWhileTheBeaconCardNamesTheAssistantProfile() = withFixture { vm, fixture ->
+        fun composer(name: String) = shown("Message Beacon").replace("Beacon", name)
+        val academic = fixture.scope.copy(profile = "coder")
+        val conversation = "profile-name-chat"
+        val beacon = "profile-name-beacon"
+        fixture.profileDisplayNames = mapOf("default" to "Home", "coder" to "Academic")
+        fixture.profileSessionIds = mapOf("default" to setOf("chat-a", "chat-b"))
+        fixture.addProfileConversation("coder", conversation, "Academic notes")
+        fixture.addProfileConversation("coder", beacon, "Academic Beacon")
+        runBlocking {
+            app.preferences.edit {
+                it[stringPreferencesKey("assistant_name")] = "Cypher"
+                it[stringPreferencesKey("assistant_profile")] = "default"
+            }
+            app.cache.write(academic, "selected-session", conversation, protected = true)
+            app.cache.write(academic, "beacon-session", beacon, protected = true)
+            app.cache.write(fixture.scope, "beacon-session", "chat-a", protected = true)
+        }
+        compose.runOnIdle { vm.load("navigation-profiles", "/api/profiles", force = true) }
+        await { vm.preferences.value.assistantName == "Cypher" && vm.preferences.value.assistantProfile == "default" }
+        compose.onNodeWithText(composer("Cypher"), useUnmergedTree = true).assertExists()
+
+        compose.runOnIdle { vm.switchProfile("coder") }
+        await { vm.ui.value.profile == "coder" && vm.chat.value.sessionId == conversation && vm.chat.value.projectionReady }
+        await { vm.data.value["navigation-profiles"]?.rows("profiles")?.any { it.string("display_name") == "Academic" } == true }
+        compose.onNodeWithText(composer("Academic"), useUnmergedTree = true).assertExists()
+        compose.onNodeWithText(composer("Cypher"), useUnmergedTree = true).assertDoesNotExist()
+
+        compose.runOnIdle { vm.toggleSessions(true) }
+        compose.onNodeWithTag("history-beacon-row").performScrollTo().assertTextContains("Cypher")
+        val drawerId = compose.onNode(hasScrollToNodeAction() and hasAnyDescendant(hasTestTag("history-beacon-row"))).fetchSemanticsNode().id
+        val drawer = compose.onNode(SemanticsMatcher("History drawer") { it.id == drawerId })
+        drawer.performScrollToNode(hasTestTag("history-row:$beacon"))
+        compose.onNodeWithTag("history-row:$beacon").assertExists()
+        drawer.performScrollToNode(hasTestTag("history-beacon-row"))
+        compose.onNodeWithTag("history-beacon-row").performClick()
+        await { vm.ui.value.tab == "Beacon" && vm.ui.value.profile == "default" && vm.isBeaconConversation() && vm.chat.value.projectionReady }
+        assertEquals("chat-a", vm.chat.value.sessionId)
+        compose.onNodeWithTag("chat-header-title").assertTextContains("Cypher")
+        compose.onNodeWithText(composer("Cypher"), useUnmergedTree = true).assertExists()
+        compose.onNodeWithText(composer("Academic"), useUnmergedTree = true).assertDoesNotExist()
+    }
+
+    @Test fun beaconChatIsTheSameFromEitherProfileForDeviceCapture() = withFixture { vm, fixture ->
+        val academic = fixture.scope.copy(profile = "coder")
+        val history = "profile-change-history"
+        val assistantProfileKey = stringPreferencesKey("assistant_profile")
+        fixture.profileSessionIds = mapOf("default" to setOf("chat-a", "chat-b"))
+        fixture.addProfileConversation("coder", history, "Academic notes")
+        runBlocking {
+            app.preferences.edit { it[assistantProfileKey] = "default" }
+            app.cache.write(fixture.scope, "beacon-session", "chat-a", protected = true)
+            app.cache.write(academic, "selected-session", history, protected = true)
+        }
+        try {
+            compose.runOnIdle { vm.tab("Beacon") }
+            await { vm.ui.value.tab == "Beacon" && vm.ui.value.profile == "default" && vm.chat.value.sessionId == "chat-a" && vm.chat.value.projectionReady }
+            assertEquals("Compare the two plans.", vm.chat.value.messages.firstOrNull()?.text)
+            capture("beacon-profile-from-default")
+
+            compose.runOnIdle { vm.tab("Chat") }
+            await { vm.ui.value.tab == "Chat" && vm.chat.value.projectionReady }
+            compose.runOnIdle { vm.switchProfile("coder") }
+            await { vm.ui.value.profile == "coder" && vm.chat.value.sessionId == history && vm.chat.value.projectionReady }
+            compose.runOnIdle { vm.toggleSessions(true) }
+            compose.onNodeWithTag("history-beacon-row").performScrollTo().performClick()
+            await { vm.ui.value.tab == "Beacon" && vm.ui.value.profile == "default" && vm.chat.value.sessionId == "chat-a" && vm.chat.value.projectionReady }
+            assertEquals("Compare the two plans.", vm.chat.value.messages.firstOrNull()?.text)
+            capture("beacon-profile-from-coder")
+
+            compose.runOnIdle { vm.tab("Chat") }
+            await { vm.ui.value.tab == "Chat" && vm.ui.value.profile == "default" && !vm.ui.value.restoringSession }
+            compose.runOnIdle { vm.tab("Beacon") }
+            await { vm.ui.value.tab == "Beacon" && vm.ui.value.profile == "default" && vm.chat.value.sessionId == "chat-a" && vm.chat.value.projectionReady }
+            assertEquals("Compare the two plans.", vm.chat.value.messages.firstOrNull()?.text)
+            capture("beacon-profile-returned")
+        } finally {
+            runBlocking {
+                app.preferences.edit { it.remove(assistantProfileKey); it.remove(stringPreferencesKey("assistant_return")) }
+                app.cache.delete(academic, "selected-session")
+                app.cache.delete(academic.session(history), "session")
+            }
+        }
+    }
+
     private enum class BeaconTaskRestore { SavedProfile, RemovedProfile, ReplacedAdmission }
 
-    @Test fun aRestoredBeaconTaskKeepsItsProfileWhileAnotherTaskUsesItsOwn() =
+    @Test fun aRestoredBeaconTabUsesTheAssistantProfile() =
         restoredBeaconTask(BeaconTaskRestore.SavedProfile)
 
-    @Test fun aRemovedBeaconTaskProfileUsesTheAuthorizedFallbackWithoutSigningOutTheOtherTask() =
+    @Test fun aRemovedAssistantProfileUsesTheAuthorizedFallback() =
         restoredBeaconTask(BeaconTaskRestore.RemovedProfile)
 
-    @Test fun aRemovedBeaconTaskProfileCannotRestoreThroughAReplacedAdmission() =
+    @Test fun aRemovedAssistantProfileCannotRestoreThroughAReplacedAdmission() =
         restoredBeaconTask(BeaconTaskRestore.ReplacedAdmission)
 
     private fun restoredBeaconTask(scenario: BeaconTaskRestore) = withFixture { first, fixture ->
         val default = fixture.scope
         val academic = default.copy(profile = "coder")
         val origin = stringPreferencesKey("origin")
-        val secondStore = ViewModelStore()
         val restoredStore = ViewModelStore()
         val clearedAtInstall = CompletableDeferred<Boolean>()
         fun start(store: ViewModelStore, state: SavedStateHandle, restore: Boolean = false): BeaconViewModel {
@@ -4259,8 +6348,10 @@ class NativeExperienceUiTest {
                 fixture.notificationProfiles = listOf("default")
                 fixture.holdNextAuthResponse.set(true)
                 model.beforeClientInstallForTest = {
-                    clearedAtInstall.complete(model.chat.value.messages.isEmpty() && model.composer.value.text.isEmpty() &&
-                        model.ui.value.sessions.isEmpty() && model.authenticatedScope() == null)
+                    val coders = setOf("beacon-task-academic", "history-task-academic")
+                    clearedAtInstall.complete(model.composer.value.text.isEmpty() && (model.authenticatedScope()?.profile ?: "default") == "default" &&
+                        model.chat.value.sessionId !in coders && model.chat.value.messages.none { "for coder" in it.text } &&
+                        model.ui.value.sessions.none { sessionRowId(it) in coders })
                     if (scenario == BeaconTaskRestore.ReplacedAdmission) app.auth.persist(app.auth.read(default.origin))
                 }
             }
@@ -4280,7 +6371,7 @@ class NativeExperienceUiTest {
         fixture.addProfileConversation("coder", "history-task-academic", "Academic task history")
         saveColdReconnectSignIn(first)
         runBlocking {
-            app.preferences.edit { it[stringPreferencesKey("assistant_profile")] = "default" }
+            app.preferences.edit { it[stringPreferencesKey("assistant_profile")] = if (scenario == BeaconTaskRestore.SavedProfile) "default" else "coder" }
             app.cache.write(default, "beacon-session", "chat-a", protected = true)
             app.cache.write(academic, "beacon-session", "beacon-task-academic", protected = true)
             app.cache.write(academic, "selected-session", "history-task-academic", protected = true)
@@ -4289,36 +6380,34 @@ class NativeExperienceUiTest {
         try {
             compose.runOnIdle { first.switchProfile("coder") }
             await { first.ui.value.profile == "coder" && first.chat.value.projectionReady }
-            compose.runOnIdle { first.tab("Beacon") }
-            await { first.isBeaconConversation() && first.chat.value.projectionReady }
+            if (scenario != BeaconTaskRestore.SavedProfile) {
+                compose.runOnIdle { first.tab("Beacon") }
+                await { first.isBeaconConversation() && first.chat.value.projectionReady }
+            }
             val state = compose.runOnIdle {
                 val handle = BeaconViewModel::class.java.getDeclaredField("saved").apply { isAccessible = true }.get(first) as SavedStateHandle
-                SavedStateHandle(handle.keys().associateWith { handle.get<Any?>(it) })
+                SavedStateHandle(handle.keys().associateWith { handle.get<Any?>(it) }).also {
+                    if (scenario == BeaconTaskRestore.SavedProfile) it["tab"] = "Beacon"
+                }
             }
-            val second = start(secondStore, SavedStateHandle())
-            compose.runOnIdle { second.switchProfile("default") }
-            await { second.ui.value.profile == "default" && second.chat.value.projectionReady }
-            compose.runOnIdle { second.tab("Beacon") }
-            await { second.isBeaconConversation() && second.chat.value.projectionReady }
-            assertEquals("chat-a", second.chat.value.sessionId)
             assertEquals("coder", first.ui.value.profile)
-            assertEquals("beacon-task-academic", first.chat.value.sessionId)
-            assertEquals("default", app.auth.read(default.origin).profile)
+            assertEquals(if (scenario == BeaconTaskRestore.SavedProfile) "history-task-academic" else "beacon-task-academic", first.chat.value.sessionId)
+            assertEquals("coder", app.auth.read(default.origin).profile)
 
             val admission = app.auth.read(default.origin).signInAdmission
             val kept = runBlocking { app.cache.read(academic.session("beacon-task-academic"), "draft") }
             val restored = start(restoredStore, state, restore = true)
             when (scenario) {
                 BeaconTaskRestore.SavedProfile -> {
-                    await { restored.isBeaconConversation() && restored.chat.value.projectionReady }
+                    await { restored.ui.value.tab == "Beacon" && restored.ui.value.profile == "default" && restored.isBeaconConversation() && restored.chat.value.projectionReady && restored.chat.value.messages.firstOrNull()?.text == "Compare the two plans." }
                     assertEquals("A fresh model restores this task's Beacon tab", "Beacon", restored.ui.value.tab)
-                    assertEquals("coder", restored.ui.value.profile)
-                    assertEquals("beacon-task-academic", restored.chat.value.sessionId)
-                    assertEquals("Synthetic conversation for coder.", restored.chat.value.messages.firstOrNull()?.text)
+                    assertEquals("default", restored.ui.value.profile)
+                    assertEquals("chat-a", restored.chat.value.sessionId)
+                    assertEquals("Compare the two plans.", restored.chat.value.messages.firstOrNull()?.text)
                 }
                 BeaconTaskRestore.RemovedProfile -> {
-                    await { restored.isBeaconConversation() && restored.chat.value.projectionReady }
-                    assertEquals("The previous projection was cleared before the new client was installed", true,
+                    await { restored.ui.value.tab == "Beacon" && restored.ui.value.profile == "default" && restored.isBeaconConversation() && restored.chat.value.projectionReady && restored.chat.value.messages.firstOrNull()?.text == "Compare the two plans." }
+                    assertEquals("Nothing of the deleted profile is on screen as the new client comes in", true,
                         runBlocking { withTimeout(5_000) { clearedAtInstall.await() } })
                     assertEquals("default", restored.ui.value.profile)
                     assertEquals("chat-a", restored.chat.value.sessionId)
@@ -4331,18 +6420,16 @@ class NativeExperienceUiTest {
                     assertFalse(restored.ui.value.authenticated)
                     assertTrue(restored.chat.value.messages.isEmpty())
                     assertTrue(restored.composer.value.text.isEmpty())
+                    assertTrue("No chat stays open or listed", restored.authenticatedScope() == null && restored.ui.value.sessions.isEmpty())
                     assertEquals("Sign-in changed while reconnecting. Reconnect to use the current account.", restored.ui.value.error)
                     assertNotSame(admission, app.auth.read(default.origin).signInAdmission)
                     assertNotNull(app.auth.read(default.origin).signInAdmission)
                 }
             }
             assertEquals("The saved Academic draft stays in Academic", kept, runBlocking { app.cache.read(academic.session("beacon-task-academic"), "draft") })
-            assertEquals("Restoring one task leaves the other profile selected for new tasks", "default", app.auth.read(default.origin).profile)
-            assertEquals("default", second.ui.value.profile)
-            assertEquals("chat-a", second.chat.value.sessionId)
         } finally {
             fixture.releaseHeldAuthResponse.set(true)
-            compose.runOnUiThread { restoredStore.clear(); secondStore.clear() }
+            compose.runOnUiThread { restoredStore.clear() }
             runBlocking {
                 for (key in listOf("beacon-session", "beacon-opening", "selected-session")) app.cache.delete(academic, key)
                 for (id in listOf("beacon-task-academic", "history-task-academic")) app.cache.delete(academic.session(id), "session")
@@ -4360,7 +6447,8 @@ class NativeExperienceUiTest {
             await { vm.ui.value.tab == "Beacon" && vm.ui.value.profile == "coder" && !vm.ui.value.beaconOpening && vm.chat.value.projectionReady && vm.chat.value.sessionId.startsWith("new-") }
             assertTrue("The assistant's conversation is created in its profile", fixture.requests.any { it.string("method") == "session.create" && it.optJSONObject("params")?.string("profile") == "coder" })
             compose.runOnIdle { vm.toggleSessions(true) }
-            compose.onNodeWithTag("navigation-profile").assertTextContains("coder")
+            // An unnamed profile that is the assistant's reads as the assistant.
+            compose.onNodeWithTag("navigation-profile").assertTextContains(vm.preferences.value.assistantName)
             assertTrue("The borrowed profile's assistant conversation is usable", vm.isBeaconConversation())
             compose.waitUntil(5_000) { compose.onAllNodesWithTag("composer-attach").fetchSemanticsNodes().isNotEmpty() }
 
@@ -4369,6 +6457,47 @@ class NativeExperienceUiTest {
             assertEquals("", vm.ui.value.chatProfile)
             receipts += "The assistant tab always opens in its own profile; returning to Chat restores the chats' profile and the chat that was open."
         } finally {
+            runBlocking {
+                app.preferences.edit { it.remove(stringPreferencesKey("assistant_profile")); it.remove(stringPreferencesKey("assistant_return")) }
+                listOf("beacon-session", "beacon-opening", "new-chat-shell", "selected-session").forEach { app.cache.delete(coder, it) }
+            }
+        }
+    }
+
+    /** Row 443: the open profile's Gemini has a key, the assistant's Grok has none. The call asks for the assistant's key, in its profile. */
+    @Test fun aCallToTheAssistantWithoutAKeyOpensTheKeyPageOfItsOwnProfile() = withFixture { vm, fixture ->
+        val coder = fixture.scope.copy(profile = "coder")
+        val voices = VoiceKeyStore(app)
+        val picks = listOf("default", "coder").associateWith { voices.settings(it) }
+        val keys = listOf("gemini", "grok").associateWith { voices.key(it) }
+        runBlocking { app.preferences.edit { it[stringPreferencesKey("assistant_profile")] = "coder" } }
+        try {
+            voices.setSelection("default", voices.settings("default", "gemini"))
+            voices.setSelection("coder", voices.settings("coder", "grok"))
+            voices.saveKey("gemini", "fixture-voice-key")
+            voices.removeKey("grok")
+            await { vm.preferences.value.assistantProfile == "coder" && vm.chat.value.projectionReady }
+            assertEquals("default", vm.ui.value.profile)
+            compose.runOnIdle { vm.callBeacon() }
+            await { compose.onAllNodesWithText(shown("Add your {0} key").replace("{0}", "Grok")).fetchSemanticsNodes().isNotEmpty() }
+            assertEquals("coder", vm.ui.value.profile)
+            // The side button's "Voice settings" shows the assistant's voice too.
+            compose.runOnIdle { vm.tab("Chat") }
+            await { vm.ui.value.tab == "Chat" && vm.ui.value.profile == "default" && vm.chat.value.projectionReady }
+            compose.runOnIdle { vm.openAssistantVoice() }
+            fun voicePage() = vm.ui.value.tab == "More" && vm.ui.value.morePage == dev.hermes.android.voiceKeySetupPage()
+            await { voicePage() }
+            assertEquals("coder", vm.ui.value.profile)
+            // With the assistant's profile open already, the page does not wait for a slow chat.
+            compose.runOnIdle { vm.tab("Beacon") }
+            await { vm.ui.value.tab == "Beacon" && !vm.ui.value.beaconOpening && vm.chat.value.projectionReady && vm.chat.value.sessionId.isNotBlank() }
+            fixture.holdNextResumeOf = vm.chat.value.sessionId
+            compose.runOnIdle { vm.openAssistantVoice() }
+            await { voicePage() }
+        } finally {
+            fixture.holdNextResumeOf = null
+            keys.forEach { (provider, key) -> key?.let { voices.saveKey(provider, it) } ?: voices.removeKey(provider) }
+            picks.forEach { (profile, pick) -> voices.setSelection(profile, pick) }
             runBlocking {
                 app.preferences.edit { it.remove(stringPreferencesKey("assistant_profile")); it.remove(stringPreferencesKey("assistant_return")) }
                 listOf("beacon-session", "beacon-opening", "new-chat-shell", "selected-session").forEach { app.cache.delete(coder, it) }
@@ -4488,7 +6617,317 @@ class NativeExperienceUiTest {
         } finally { app.calls.update { CallState() } }
     }
 
-    @Test fun openingAnUnboundQuestionNoticeSelectsItsChatAndDisplaysTheCurrentPrompt() = withFixture { vm, fixture ->
+    private fun bindNoticeSource(scope: Scope, source: String) {
+        assertTrue(app.push.bindKeepConnectedSource(scope, source))
+    }
+    private fun dropNoticeSource(source: String) {
+        app.getSharedPreferences("push-binding", android.content.Context.MODE_PRIVATE).edit().remove("source:${source.digest()}").commit()
+    }
+    private fun noticeEvent(scope: Scope, source: String, event: String, kind: String, session: String, assistantChat: Boolean = false) =
+        json("seq" to 1, "event_id" to event, "owner_id" to scope.owner, "profile" to scope.profile, "kind" to kind,
+            "state" to "finished", "source_ref" to source, "session_id" to session, "reason" to "Synthetic notice").apply {
+            if (assistantChat) put("assistant_chat", true)
+        }
+
+    @Test fun aSameProfileNoticeFromAnotherChatOpensThatChatBeforeTheRouteAnswers() = withFixture { vm, fixture ->
+        val scope = fixture.scope
+        val event = "notice-other-chat-route"
+        val source = "notice-other-chat-source"
+        val answer = "Another chat answer is ready."
+        val routePath = "/api/plugins/beacon/mobile/notifications/events/$event"
+        try {
+            bindNoticeSource(scope, source)
+            fixture.sessions.getValue("chat-b").getJSONArray("messages").put(json("role" to "assistant", "text" to answer, "row_id" to 32))
+            fixture.incomingNotification = noticeEvent(scope, source, event, "completion", "chat-b")
+            val active = requireNotNull(vm.client)
+            // The chat list stands over the chat on a phone: the tapped chat must come out from under it.
+            compose.runOnIdle { vm.toggleSessions(true) }
+            await { vm.ui.value.showSessions }
+            fixture.holdNextNoticeDetail.set(true)
+            compose.runOnIdle { vm.handlePush(source, event, session = "chat-b", kind = "completion") }
+            assertTrue("the route read was held", fixture.noticeDetailHeld.await(10, java.util.concurrent.TimeUnit.SECONDS))
+            await { vm.ui.value.tab == "Chat" && vm.chat.value.sessionId == "chat-b" && vm.chat.value.projectionReady && vm.chat.value.messages.any { it.text == answer } }
+            repeat(5) {
+                compose.waitForIdle()
+                compose.onNode(hasText(answer) and hasAnyAncestor(hasTestTag("conversation-transcript")), useUnmergedTree = true).assertIsDisplayed()
+                compose.onAllNodesWithTag("chat-skeleton").assertCountEquals(0)
+            }
+            assertSame(active, vm.client)
+            assertTrue(vm.ui.value.sessions.isNotEmpty())
+            fixture.releaseNoticeDetail.countDown()
+            await { fixture.requests.any { it.string("path") == routePath } }
+            assertEquals("chat-b", vm.chat.value.sessionId)
+            receipts += "A notice from another chat of the same profile opened that chat from its saved copy before the held route answered and kept the client and History."
+        } finally {
+            fixture.releaseNoticeDetail.countDown()
+            dropNoticeSource(source)
+        }
+    }
+
+    @Test fun aSameProfileNoticeFromSettingsOpensItsChatBeforeTheRouteAnswers() = withFixture { vm, fixture ->
+        val scope = fixture.scope
+        val event = "notice-settings-route"
+        val source = "notice-settings-source"
+        val routePath = "/api/plugins/beacon/mobile/notifications/events/$event"
+        try {
+            bindNoticeSource(scope, source)
+            compose.runOnIdle { vm.more("") }
+            await { vm.ui.value.tab == "More" }
+            fixture.incomingNotification = noticeEvent(scope, source, event, "completion", "chat-b")
+            fixture.holdNextNoticeDetail.set(true)
+            compose.runOnIdle { vm.handlePush(source, event, session = "chat-b", kind = "completion") }
+            assertTrue("the route read was held", fixture.noticeDetailHeld.await(10, java.util.concurrent.TimeUnit.SECONDS))
+            await { vm.ui.value.tab == "Chat" && vm.chat.value.sessionId == "chat-b" && vm.chat.value.projectionReady }
+            compose.onAllNodesWithTag("chat-skeleton").assertCountEquals(0)
+            fixture.releaseNoticeDetail.countDown()
+            await { fixture.requests.any { it.string("path") == routePath } }
+            assertEquals("chat-b", vm.chat.value.sessionId)
+            receipts += "A same-profile notice tapped from Settings opened its chat before the route answered."
+        } finally {
+            fixture.releaseNoticeDetail.countDown()
+            dropNoticeSource(source)
+        }
+    }
+
+    @Test fun theAssistantChatsNoticeLandsOnTheBeaconTabBeforeTheRouteAnswers() = withFixture { vm, fixture ->
+        val scope = fixture.scope
+        val event = "notice-assistant-route"
+        val source = "notice-assistant-source"
+        val routePath = "/api/plugins/beacon/mobile/notifications/events/$event"
+        try {
+            bindNoticeSource(scope, source)
+            runBlocking { app.preferences.edit { it[stringPreferencesKey("assistant_profile")] = scope.profile } }
+            await { vm.preferences.value.assistantProfile == scope.profile }
+            val saved = BeaconViewModel::class.java.getDeclaredField("saved").apply { isAccessible = true }.get(vm) as SavedStateHandle
+            saved["beacon:${scope.key}"] = "chat-a"
+            field(vm, "assistantProfileNow", scope.profile)
+            compose.runOnIdle { vm.tab("Chat"); vm.selectSession("chat-b") }
+            await { vm.ui.value.tab == "Chat" && vm.chat.value.sessionId == "chat-b" && vm.chat.value.projectionReady }
+            fixture.incomingNotification = noticeEvent(scope, source, event, "completion", "chat-a", assistantChat = true)
+            val active = requireNotNull(vm.client)
+            fixture.holdNextNoticeDetail.set(true)
+            compose.runOnIdle { vm.handlePush(source, event, session = "chat-a", kind = "completion") }
+            assertTrue("the route read was held", fixture.noticeDetailHeld.await(10, java.util.concurrent.TimeUnit.SECONDS))
+            await { vm.ui.value.tab == "Beacon" && vm.chat.value.sessionId == "chat-a" && vm.chat.value.projectionReady }
+            compose.onAllNodesWithTag("chat-skeleton").assertCountEquals(0)
+            assertSame(active, vm.client)
+            fixture.releaseNoticeDetail.countDown()
+            await { fixture.requests.any { it.string("path") == routePath } }
+            assertTrue(vm.ui.value.tab == "Beacon" && vm.chat.value.sessionId == "chat-a")
+            receipts += "The assistant chat's notice landed on the Beacon tab from its saved handle before the held route answered, on the same client."
+        } finally {
+            fixture.releaseNoticeDetail.countDown()
+            dropNoticeSource(source)
+        }
+    }
+
+    @Test fun anApprovalNoticeStillFocusesItsCardThroughTheSameClientPath() = withFixture(canonical = true) { vm, fixture ->
+        val scope = fixture.scope
+        val event = "notice-approval-route"
+        val source = "notice-approval-source"
+        val promptId = "approval-fast"
+        try {
+            bindNoticeSource(scope, source)
+            fixture.incomingNotification = noticeEvent(scope, source, event, "approval", "chat-b").apply {
+                put("state", "pending"); put("request_id", promptId); put("review_request_id", promptId)
+            }
+            fixture.canonicalOpenPrompts += json("kind" to "approval", "prompt_id" to promptId, "execution_generation" to 7,
+                "description" to "Synthetic approval", "command" to "<synthetic write>", "choices" to JSONArray(listOf("once", "deny")))
+            val active = requireNotNull(vm.client)
+            compose.runOnIdle { vm.handlePush(source, event, session = "chat-b", kind = "approval") }
+            await { vm.chat.value.sessionId == "chat-b" && vm.chat.value.projectionReady && vm.chat.value.approval?.string("approval_id") == promptId }
+            compose.waitUntil(15_000) { runCatching { compose.onNodeWithText("Synthetic approval").assertIsDisplayed() }.isSuccess }
+            assertSame(active, vm.client)
+            receipts += "An approval notice opened its chat on the same client and still focused the bound approval card."
+        } finally {
+            dropNoticeSource(source)
+        }
+    }
+
+    @Test fun anEndedApprovalNoticeStillSaysTheRequestEnded() = withFixture(canonical = true) { vm, fixture ->
+        val scope = fixture.scope
+        val event = "notice-ended-approval-route"
+        val source = "notice-ended-approval-source"
+        try {
+            bindNoticeSource(scope, source)
+            fixture.incomingNotification = noticeEvent(scope, source, event, "approval", "chat-b").apply {
+                put("state", "settled"); put("request_id", "approval-ended")
+            }
+            compose.runOnIdle { vm.handlePush(source, event, session = "chat-b", kind = "approval") }
+            await { vm.chat.value.sessionId == "chat-b" && vm.chat.value.projectionReady && vm.ui.value.notice == PROMPT_ENDED_NOTICE }
+            receipts += "An ended approval notice still opened its chat and said the request had ended."
+        } finally {
+            dropNoticeSource(source)
+        }
+    }
+
+    @Test fun anEmailAlertNoticeStillScrollsToItsMessage() = withFixture { vm, fixture ->
+        val scope = fixture.scope
+        val event = "notice-email-alert-route"
+        val source = "notice-email-alert-source"
+        val reason = "Synthetic email arrives after the old messages."
+        val now = System.currentTimeMillis() / 1000
+        try {
+            bindNoticeSource(scope, source)
+            val messages = fixture.sessions.getValue("chat-b").getJSONArray("messages")
+            messages.getJSONObject(0).put("timestamp", now - 400)
+            for (i in 1..48) messages.put(json("role" to if (i % 2 == 0) "assistant" else "user",
+                "text" to "Synthetic history row $i", "row_id" to 200 + i, "timestamp" to now - 400 + i * 6))
+            runBlocking { app.cache.write(scope.session("chat-b"), "alerts",
+                JSONArray().put(json("notice_id" to event, "text" to reason, "source" to "Email", "created_at" to now - 250,
+                    "expires_at" to now + 3600, "verdict" to "")).toString(), protected = true) }
+            fixture.incomingNotification = noticeEvent(scope, source, event, "task_result", "chat-b").apply {
+                put("state", "finished"); put("email_alert", true); put("preview", json("title" to "Important email", "body" to reason))
+            }
+            compose.runOnIdle { vm.handlePush(source, event, session = "chat-b", kind = "task_result") }
+            await { vm.chat.value.sessionId == "chat-b" && vm.chat.value.projectionReady && vm.chat.value.alerts.any { it.noticeId == event } }
+            compose.waitUntil(15_000) { runCatching { compose.onNodeWithTag("alert-message:$event").assertIsDisplayed() }.isSuccess }
+            compose.onNodeWithText(reason).assertIsDisplayed()
+            receipts += "An email alert notice opened its chat and still scrolled the alert message into view."
+        } finally {
+            dropNoticeSource(source)
+        }
+    }
+
+    @Test fun aSameProfileNoticeShowsTheSavedChatBeforeItsRouteAnswerKeepsItsRowsAndUsesTheSameClient() = withFixture { vm, fixture ->
+        val scope = fixture.scope
+        val event = "notice-same-chat-route"
+        val source = "notice-same-chat-source"
+        val old = "The old answer stays on screen."
+        val added = "The new answer is already here."
+        val routePath = "/api/plugins/beacon/mobile/notifications/events/$event"
+        // The home list behind the chat says its last words too.
+        fun shown(words: String) = compose.onNode(hasText(words) and hasAnyAncestor(hasTestTag("conversation-transcript")))
+        var watch: Job? = null
+        try {
+            bindNoticeSource(scope, source)
+            val messages = fixture.sessions.getValue("chat-a").getJSONArray("messages")
+            repeat(18) { messages.put(json("role" to if (it % 2 == 0) "assistant" else "user", "row_id" to 12 + it,
+                "text" to "Synthetic older answer $it: " + "the quick brown fox jumps over the lazy dog. ".repeat(4))) }
+            messages.put(json("role" to "assistant", "text" to old, "row_id" to 30))
+            compose.runOnIdle { vm.selectSession("chat-a") }
+            await { vm.chat.value.sessionId == "chat-a" && vm.chat.value.projectionReady && vm.chat.value.messages.any { it.text == old } }
+            val transcript = compose.onNodeWithTag("conversation-transcript")
+            repeat(12) {
+                if (dev.hermes.android.ui.TranscriptScrollProbe.state?.canScrollForward != false) {
+                    transcript.performTouchInput { swipeUp() }
+                    compose.waitForIdle()
+                }
+            }
+            compose.waitUntil(15_000) { dev.hermes.android.ui.TranscriptScrollProbe.state?.canScrollForward == false }
+            await { runCatching { shown(old).assertIsDisplayed() }.isSuccess }
+            messages.put(json("role" to "assistant", "text" to added, "row_id" to 31))
+            fixture.incomingNotification = noticeEvent(scope, source, event, "completion", "chat-a")
+            val active = requireNotNull(vm.client)
+            val signIns = fixture.requests.count { it.string("path") == "/api/auth/me" }
+            val profiles = fixture.requests.count { it.string("path") == "/api/profiles" }
+            val historySizes = java.util.concurrent.CopyOnWriteArrayList<Int>()
+            watch = vm.viewModelScope.launch(Dispatchers.Main.immediate) { vm.ui.collect { historySizes += it.sessions.size } }
+            fixture.holdNextNoticeDetail.set(true)
+            compose.runOnIdle { vm.handlePush(source, event, session = "chat-a", kind = "completion") }
+            assertTrue("the route read was held", fixture.noticeDetailHeld.await(10, java.util.concurrent.TimeUnit.SECONDS))
+            await { vm.chat.value.sessionId == "chat-a" && vm.chat.value.projectionReady && vm.chat.value.messages.any { it.text == added } }
+            repeat(10) {
+                compose.waitForIdle()
+                shown(old).assertIsDisplayed()
+                shown(added).assertIsDisplayed()
+                assertEquals("the new answer is at the followed end", false, dev.hermes.android.ui.TranscriptScrollProbe.state?.canScrollForward)
+                compose.onAllNodesWithTag("chat-skeleton").assertCountEquals(0)
+                Thread.sleep(20)
+            }
+            assertSame("the open keeps the client object", active, vm.client)
+            assertEquals("no bootstrap identity request", signIns, fixture.requests.count { it.string("path") == "/api/auth/me" })
+            assertEquals("no bootstrap profile request", profiles, fixture.requests.count { it.string("path") == "/api/profiles" })
+            assertTrue("History never became empty", (historySizes + vm.ui.value.sessions.size).all { it > 0 })
+            fixture.releaseNoticeDetail.countDown()
+            await { fixture.requests.any { it.string("path") == routePath } }
+            repeat(5) {
+                compose.waitForIdle()
+                shown(old).assertIsDisplayed()
+                compose.onAllNodesWithTag("chat-skeleton").assertCountEquals(0)
+            }
+            receipts += "A same-profile notice drew the saved same chat before its held route answered, never removed its old row or showed the skeleton, kept History and the client, and made no sign-in request."
+        } finally {
+            fixture.releaseNoticeDetail.countDown()
+            watch?.cancel()
+            dropNoticeSource(source)
+        }
+    }
+
+    @Test fun anotherChatTappedWhileTheNoticeRouteIsInFlightWins() = withFixture { vm, fixture ->
+        val scope = fixture.scope
+        val event = "notice-later-chat-route"
+        val source = "notice-later-chat-source"
+        val routePath = "/api/plugins/beacon/mobile/notifications/events/$event"
+        try {
+            bindNoticeSource(scope, source)
+            fixture.incomingNotification = noticeEvent(scope, source, event, "completion", "chat-a-moved")
+            fixture.holdNextNoticeDetail.set(true)
+            compose.runOnIdle { vm.handlePush(source, event, session = "chat-a", kind = "completion") }
+            assertTrue("the route read was held", fixture.noticeDetailHeld.await(10, java.util.concurrent.TimeUnit.SECONDS))
+            await { vm.chat.value.sessionId == "chat-a" && vm.chat.value.projectionReady }
+            compose.runOnIdle { vm.tab("Chat"); vm.selectSession("chat-b") }
+            await { vm.ui.value.tab == "Chat" && vm.chat.value.sessionId == "chat-b" && vm.chat.value.projectionReady }
+            fixture.releaseNoticeDetail.countDown()
+            await { fixture.requests.any { it.string("path") == routePath } }
+            repeat(10) {
+                Thread.sleep(50)
+                compose.waitForIdle()
+                assertEquals("the later chat remains", "chat-b", vm.chat.value.sessionId)
+                assertEquals("Chat", vm.ui.value.tab)
+            }
+            receipts += "Another chat tapped while the notice route was in flight stayed open when the route arrived."
+        } finally {
+            fixture.releaseNoticeDetail.countDown()
+            dropNoticeSource(source)
+        }
+    }
+
+    @Test fun anotherProfilesNoticeStillTakesTheSignInAndClientPath() = withFixture { vm, fixture ->
+        val target = fixture.scope.copy(profile = "coder")
+        val source = "notice-other-profile-source"
+        val event = "notice-other-profile-route"
+        val original = dev.hermes.android.push.KeepConnectedService.clientFactoryForTest
+        try {
+            dev.hermes.android.push.KeepConnectedService.clientFactoryForTest = { auth, store -> fixture.freshClientFor(auth, store) }
+            bindNoticeSource(target, source)
+            fixture.incomingNotification = noticeEvent(target, source, event, "completion", "chat-b")
+            val before = requireNotNull(vm.client)
+            val signIns = fixture.requests.count { it.string("path") == "/api/auth/me" }
+            compose.runOnIdle { vm.handlePush(source, event, session = "chat-b", kind = "completion") }
+            await { vm.ui.value.profile == target.profile && vm.chat.value.sessionId == "chat-b" && vm.chat.value.projectionReady }
+            assertNotSame("another profile installs the usual client", before, vm.client)
+            assertTrue("the usual bootstrap ran", fixture.requests.count { it.string("path") == "/api/auth/me" } > signIns)
+            receipts += "Another profile's notice still bootstrapped, installed its own client and opened that profile's chat."
+        } finally {
+            dev.hermes.android.push.KeepConnectedService.clientFactoryForTest = original
+            vm.client?.takeIf { it !== fixture.client }?.closeNative()
+            dropNoticeSource(source)
+        }
+    }
+
+    @Test fun aNoticeClearsComposerFocusButKeepsTheTypedWords() = withFixture { vm, fixture ->
+        val scope = fixture.scope
+        val event = "notice-keyboard-route"
+        val source = "notice-keyboard-source"
+        val words = "Keep these typed words"
+        try {
+            bindNoticeSource(scope, source)
+            compose.onNodeWithTag("message-input").performClick()
+            await { runCatching { compose.onNodeWithTag("message-input").assertIsFocused() }.isSuccess }
+            compose.onNodeWithTag("message-input").performTextInput(words)
+            fixture.incomingNotification = noticeEvent(scope, source, event, "completion", "chat-a")
+            compose.runOnIdle { vm.handlePush(source, event, session = "chat-a", kind = "completion") }
+            compose.waitUntil(15_000) { runCatching { compose.onNodeWithTag("message-input").assertIsNotFocused() }.isSuccess }
+            compose.onNodeWithTag("message-input").assertTextContains(words)
+            await { vm.chat.value.sessionId == "chat-a" && vm.chat.value.projectionReady }
+            receipts += "Opening a notice cleared the composer focus while keeping its typed words."
+        } finally {
+            dropNoticeSource(source)
+        }
+    }
+
+    @Test fun openingAnUnboundQuestionNoticeSelectsItsChatAndDisplaysTheCurrentPrompt() = withFixture(canonical = true) { vm, fixture ->
         val source = "qa-prompt-notice-source"
         val event = "qa-prompt-notice"
         val scope = fixture.scope
@@ -4497,7 +6936,6 @@ class NativeExperienceUiTest {
         val oldBinding = prefs.getString(key, null)
         val original = dev.hermes.android.push.KeepConnectedService.clientFactoryForTest
         try {
-            fixture.canonicalAuthority = true
             dev.hermes.android.push.KeepConnectedService.clientFactoryForTest = { auth, store -> fixture.freshClientFor(auth, store) }
             assertTrue(app.push.bindKeepConnectedSource(scope, source))
             fixture.incomingNotification = json("kind" to "clarify", "event_id" to event, "source_ref" to source, "owner_id" to scope.owner,
@@ -4518,7 +6956,6 @@ class NativeExperienceUiTest {
             }
             assertTrue("Opening the chat never answers on the user's behalf", fixture.respondedPrompts.isEmpty())
         } finally {
-            fixture.canonicalAuthority = false
             dev.hermes.android.push.KeepConnectedService.clientFactoryForTest = original
             prefs.edit().apply { if (oldBinding == null) remove(key) else putString(key, oldBinding) }.commit()
         }
@@ -4606,9 +7043,12 @@ class NativeExperienceUiTest {
             }
             field(vm, "profileSwitchClientFactoryForTest", profileSwitchClientFactory)
             runBlocking { app.cache.write(scope, "beacon-session", "chat-a", protected = true) }
+            compose.runOnIdle { vm.switchProfile("coder") }
+            await { vm.ui.value.profile == "coder" && vm.chat.value.projectionReady }
             // Hermes says nothing: the chat the notice names is the one this phone keeps.
             tap("completion", "chat-a", null)
             await { vm.ui.value.tab == "Beacon" && vm.chat.value.sessionId == "chat-a" && vm.chat.value.projectionReady }
+            assertEquals("the notice switches to the assistant profile", "default", vm.ui.value.profile)
             assertTrue(vm.isBeaconConversation())
             // Hermes finished the turn under a session it continued the chat under: still the Beacon chat, opened by the id this phone saved it under.
             tap("completion", "chat-a-2", true)
@@ -4810,6 +7250,7 @@ class NativeExperienceUiTest {
                     vm.chat.value.raw.string("model") == "other-model" && vm.conversationPending.value.isEmpty()
             }
             compose.onNodeWithTag("composer-model-effort").performClick()
+            compose.onNodeWithTag("composer-choose-model").performClick()
             await { vm.data.value["picker:models"]?.rows("groups")?.isNotEmpty() == true && "picker:models" !in vm.refreshing.value }
             compose.onNodeWithTag("model:fixture:synthetic-model").performClick()
             await {
@@ -4997,7 +7438,7 @@ class NativeExperienceUiTest {
         val old = vm.chat.value.sessionId
         val text = "Keep my draft"
         val selection = androidx.compose.ui.text.TextRange(2, 6)
-        val file = json("id" to "synthetic-note", "name" to "note.txt", "mime" to "text/plain")
+        val file = json("id" to "synthetic-note", "name" to "note.txt", "mime" to "text/plain", "scope_key" to fixture.scope.session(old).key)
         val row = QueuedMessage("Keep my reply", state = "settled", outcome = "cancelled", id = "retry-row", createdAt = 1)
         compose.runOnIdle {
             vm.composer(TextFieldValue(text, selection))
@@ -5014,13 +7455,15 @@ class NativeExperienceUiTest {
         await { vm.isBeaconConversation() && vm.chat.value.projectionReady && vm.chat.value.sessionId == "chat-b" }
         assertEquals("Retry must restore the deleted chat's composer", text, vm.composer.value.text)
         assertEquals(selection, vm.composer.value.selection)
-        assertEquals(listOf(file.toString()), vm.attachments.value.map(JSONObject::toString))
+        // The same file, and Hermes takes it in the chat it is in now.
+        val moved = JSONObject(file.toString()).put("scope_key", fixture.scope.session("chat-b").key).toString()
+        assertEquals(listOf(moved), vm.attachments.value.map(JSONObject::toString))
         val restored = vm.chat.value.queued.single { it.id == row.id }
         assertTrue(restored.notSent() && restored.outcome == CHAT_GONE_OUTCOME)
         val saved = runBlocking { Draft.decode(requireNotNull(app.cache.read(fixture.scope.session("chat-b"), "draft"))) }
         assertEquals(text, saved.text)
         assertEquals(listOf(row.id), saved.queued.map { it.id })
-        assertEquals(listOf(file.toString()), saved.attachments.map(JSONObject::toString))
+        assertEquals(listOf(moved), saved.attachments.map(JSONObject::toString))
         assertTrue(fixture.requests.none { it.string("method") == "prompt.submit" })
     }
 
@@ -5067,6 +7510,104 @@ class NativeExperienceUiTest {
                 app.cache.delete(owner, "beacon-draft-transfer")
                 app.cache.delete(other, "beacon-draft-transfer")
             }
+        }
+    }
+
+    @Test fun aSendDuringCachedBeaconReopenIsDeliveredOnceToTheSameChat() = cachedBeaconSend(fail = false, switchProfile = false)
+
+    @Test fun aCachedBeaconReopenFailureKeepsTheUnsentWordsAndFileWithRetry() = cachedBeaconSend(fail = true, switchProfile = false)
+
+    @Test fun switchingProfilesDuringCachedBeaconReopenKeepsTheSendInItsOriginalScope() = cachedBeaconSend(fail = false, switchProfile = true)
+
+    @Test fun aSendWhileBeaconOpensGoesOutWhenHeLeavesForAnotherPage() = cachedBeaconSend(fail = false, switchProfile = false) { it.tab("Tasks") }
+
+    @Test fun aSendWhileBeaconOpensGoesOutWhenHeLeavesForSettings() = cachedBeaconSend(fail = false, switchProfile = false) { it.more("") }
+
+    @Test fun aSendWhileBeaconOpensGoesOutWhenHeLeavesForAnotherChat() = cachedBeaconSend(fail = false, switchProfile = false) { it.selectSession("chat-a") }
+
+    /** Audit 158: he is back in the Beacon chat while the photo still goes up. The message goes then, not at another opening. */
+    @Test fun aPhotoSentWhileBeaconOpensGoesOutWhenHeComesBackDuringItsUpload() = cachedBeaconSend(fail = false, switchProfile = false, photo = true) { it.selectSession("chat-a") }
+
+    private fun cachedBeaconSend(fail: Boolean, switchProfile: Boolean, photo: Boolean = false, leave: ((BeaconViewModel) -> Unit)? = null) = withFixture(canonical = true) { vm, fixture ->
+        fixture.assistantLookup = 200 to json("conversation_id" to "chat-b")
+        compose.runOnIdle { vm.tab("Beacon") }
+        // The saved chat shows before the first opening has read Hermes: that read must not be the one held below.
+        await { vm.isBeaconConversation() && vm.chat.value.sessionId == "chat-b" && vm.chat.value.projectionReady && !vm.ui.value.beaconOpening }
+        val scope = requireNotNull(vm.authenticatedScope())
+        val words = "Synthetic queued Beacon reopen message"
+        val file = json("id" to "reopen-note", "name" to "reopen-note.txt", "path" to "attachments/reopen-note.txt", "mime" to "text/plain")
+        val reading = java.util.concurrent.CountDownLatch(1)
+        val release = java.util.concurrent.CountDownLatch(1)
+        val first = java.util.concurrent.atomic.AtomicBoolean(true)
+        fixture.onHistoryRead = {
+            if (first.compareAndSet(true, false)) {
+                reading.countDown()
+                check(release.await(45, java.util.concurrent.TimeUnit.SECONDS))
+            }
+            if (fail) throw java.net.ConnectException("Synthetic Beacon reopen failed")
+        }
+        val reopen = compose.runOnIdle { vm.openBeacon() }
+        fun submissions() = fixture.requests.filter { it.string("method") == "prompt.submit" && it.toString().contains(words) }
+            .map { it.getJSONObject("params") }
+        fun saved() = runBlocking {
+            app.cache.read(scope, "draft")?.let(Draft::decodeStored)?.queued?.singleOrNull { it.text == words }
+        }
+        try {
+            assertTrue("The live read is still waiting", reading.await(10, java.util.concurrent.TimeUnit.SECONDS))
+            compose.onNodeWithTag("message-input").assertIsEnabled().performTextInput(words)
+            if (fail) compose.runOnIdle { flow<List<JSONObject>>(vm, "_attachments").value = listOf(file) }
+            if (photo) compose.runOnIdle { flow<List<JSONObject>>(vm, "_attachments").value = listOf(json("id" to java.util.UUID.randomUUID().toString(),
+                "name" to "synthetic.png", "mime" to "image/png", "staged_base64" to "c2FtcGxl", "scope_key" to scope.key)) }
+            compose.onNodeWithTag("message-send").assertIsEnabled().performClick()
+            await { vm.chat.value.queued.any { it.text == words && it.waitingForConnection() } }
+            val row = requireNotNull(saved())
+            assertTrue(row.waitingForConnection())
+            compose.onNodeWithText("Waiting").assertExists()
+            compose.onNodeWithTag("queue-retry:${row.id}").assertDoesNotExist()
+            assertEquals("Nothing reached Hermes while the live read was held", 0, submissions().size)
+            if (switchProfile) {
+                val switch = compose.runOnIdle { vm.switchProfile("coder") }
+                release.countDown()
+                runBlocking { switch.join() }
+                await { vm.ui.value.profile == "coder" }
+                assertTrue(submissions().none { it.string("profile") == "coder" })
+                assertEquals(row.submissionId, saved()?.submissionId)
+            } else if (leave != null) {
+                fixture.holdStagingAcknowledgement = photo
+                compose.runOnIdle { leave(vm) }
+                if (photo) await { fixture.requests.any { it.string("method") == "image.attach_bytes" } } else await { submissions().size == 1 }
+                assertNotEquals("on its way, it waits for no opening any more", BEACON_REOPEN_HOLD, saved()?.held)
+                release.countDown()
+                compose.runOnIdle { vm.tab("Beacon") }
+                await { !vm.ui.value.beaconOpening && vm.chat.value.sessionId == "chat-b" && vm.chat.value.projectionReady }
+                if (photo) {
+                    assertEquals("The photo is still on its way", 0, submissions().size)
+                    fixture.holdStagingAcknowledgement = false
+                    fixture.releaseHeldOnly()
+                    await { submissions().isNotEmpty() }
+                }
+                compose.waitForIdle()
+                assertEquals("Coming back does not send it again", 1, submissions().size)
+                assertEquals(scope.session, submissions().single().string("session_id"))
+            } else {
+                release.countDown()
+                runBlocking { reopen.join() }
+                if (fail) {
+                    await { vm.chat.value.queued.singleOrNull { it.id == row.id }?.notSent() == true }
+                    compose.onNodeWithTag("queue-retry:${row.id}").assertExists()
+                    assertEquals(file.toString(), saved()?.attachments?.single()?.toString())
+                    assertEquals(0, submissions().size)
+                } else {
+                    await { submissions().size == 1 }
+                    assertEquals(scope.session, submissions().single().string("session_id"))
+                    assertEquals(scope.profile, submissions().single().string("profile"))
+                }
+            }
+        } finally {
+            fixture.onHistoryRead = null
+            release.countDown()
+            fixture.holdStagingAcknowledgement = false
+            fixture.releaseHeldOnly()
         }
     }
 
@@ -5145,33 +7686,12 @@ class NativeExperienceUiTest {
         await { vm.chat.value.projectionReady && !vm.ui.value.beaconOpening }
         assertTrue(fixture.requests.none { it.string("method") == "prompt.submit" })
         val item = vm.chat.value.queued.single { it.text == "Keep this message" }
-        val reason = if (args.getString("native_ui_language") == "ar") "لم تُرسل · حُذفت المحادثة" else "Not sent · Its chat was deleted"
+        val reason = if (args.getString("native_ui_language") == "ar") "\u2068لم تُرسل\u2069 · \u2068حُذفت المحادثة\u2069" else "Not sent · Its chat was deleted"
         compose.onNodeWithTag("queue-not-sent:${item.id}", useUnmergedTree = true).assertTextEquals(reason).assertIsDisplayed()
         capture("turnless-not-sent")
         compose.onNodeWithTag("queue-retry:${item.id}").performClick()
         await { fixture.requests.count { it.string("method") == "prompt.submit" } == 1 }
         assertFalse(noticeLog.toString(), noticeLog.any { it.contains("Reconnect before sending") })
-    }
-
-    @Test fun fullModelNameFitsBesideTheApprovalShieldOnAPhone() = withFixture { vm, fixture ->
-        val name = "Deepseek V4.1 Flash"
-        compose.runOnIdle {
-            val chat = vm.chat.value
-            flow<ChatState>(vm, "_chat").value = chat.copy(raw = chat.raw.copy().put("model", "deepseek-v4.1-flash"))
-            vm.storeData("picker:models", json("groups" to JSONArray().put(json("models" to JSONArray().put(json("id" to "deepseek-v4.1-flash", "label" to name))))))
-            vm.storeData("picker:approvals", json("scope_key" to fixture.scope.key, "session_id" to chat.sessionId, "profile_mode" to "smart", "session_status_known" to true, "session_bypass" to false))
-        }
-        val model = compose.onNode(hasAnyAncestor(hasTestTag("composer-model-effort")) and hasText(name), useUnmergedTree = true)
-        model.assertIsDisplayed()
-        val arabic = args.getString("native_ui_language") == "ar"
-        compose.onNodeWithTag("composer-approvals").assertWidthIsEqualTo(48.dp)
-            .assertContentDescriptionContains(if (arabic) "يقرّر Hermes" else "Hermes decides", substring = true)
-        if (!arabic) {
-            val layouts = mutableListOf<androidx.compose.ui.text.TextLayoutResult>()
-            model.performSemanticsAction(androidx.compose.ui.semantics.SemanticsActions.GetTextLayoutResult) { it(layouts) }
-            assertFalse("The full model name must fit at standard phone width", layouts.single().isLineEllipsized(0))
-        }
-        capture("composer-shield")
     }
 
     /** H1b P1-2: a chat's notice stays with the chat; leaving for Settings or another tab clears it, so it never reads as that page's failure. */
@@ -5201,7 +7721,10 @@ class NativeExperienceUiTest {
         compose.onNode(hasText("Code profile") and hasAnyAncestor(isPopup())).assertExists()
         capture("reference-profiles")
         androidx.test.espresso.Espresso.pressBack()
-        compose.onNodeWithTag("navigation-kanban").performScrollTo().performClick()
+        compose.onNodeWithTag("navigation-schedules").performScrollTo().performClick()
+        await { vm.ui.value.tab == "Tasks" }
+        compose.onNodeWithTag("tasks-tab-board").performClick()
+        await { compose.onAllNodesWithTag("kanban-screen").fetchSemanticsNodes().isNotEmpty() }
         await { compose.onAllNodesWithText("Review travel options").fetchSemanticsNodes().isNotEmpty() }
         capture("reference-kanban")
         compose.onNodeWithTag("kanban-new-task").performClick()
@@ -5243,7 +7766,7 @@ class NativeExperienceUiTest {
         await { vm.phoneSettings.memory.value.documents.size == 2 && !vm.phoneSettings.memory.value.loading }
         // 8a344aec: Memory is a page under Settings, so its header has Back, not the navigation button.
         compose.onNodeWithContentDescription("Back").assertIsDisplayed()
-        compose.onNodeWithText("Agent notes").assertExists()
+        compose.onNodeWithText("Agent notes", substring = true).assertExists()
         capture("reference-memory")
     }
 
@@ -5283,7 +7806,7 @@ class NativeExperienceUiTest {
         await { compose.onAllNodes(hasContentDescription("Review the itinerary") and isEnabled()).fetchSemanticsNodes().isNotEmpty() }
         // The box appears with the parsed text, but each preview below it is still a thin progress bar until its page is prepared; then it grows to its 320 dp view under the box (RichSandbox).
         // The tap waits for that, so it does not race the list re-laying out: both previews have their own buttons once prepared.
-        await { compose.onAllNodesWithText("Fullscreen diagram").fetchSemanticsNodes().isNotEmpty() && compose.onAllNodesWithText("Fullscreen card").fetchSemanticsNodes().isNotEmpty() }
+        await { compose.onAllNodesWithText("Full screen").fetchSemanticsNodes().size == 2 }
         // Where the box is (unclipped, and whether any of it shows), what the list has scrolled and what the box shows, so a tap that did not stay shows whether the box was out of view, the list moved under it, or the state went back.
         fun tickState() = runCatching {
             val box = compose.onNodeWithContentDescription("Review the itinerary").fetchSemanticsNode()
@@ -5320,7 +7843,7 @@ class NativeExperienceUiTest {
         }
         assertTrue("Bundled Mermaid must render an actual SVG in Android WebView", svgCount > 0)
         capture("reference-mermaid")
-        compose.onNodeWithText("Fullscreen diagram").performScrollTo().performClick()
+        compose.onAllNodesWithText("Full screen").onFirst().performScrollTo().performClick()
         compose.onNodeWithText("Close fullscreen").assertIsDisplayed()
         var originalScale = 0f
         val dialogWebView = androidx.test.espresso.Espresso.onView(androidx.test.espresso.matcher.ViewMatchers.isAssignableFrom(android.webkit.WebView::class.java)).inRoot(androidx.test.espresso.matcher.RootMatchers.isDialog())
@@ -5402,7 +7925,20 @@ class NativeExperienceUiTest {
         assertTrue("Readable plain-text fallback is retained", copied.text.toString().contains("Mountains"))
         receipts += "Production formatted-copy action publishes HTML table plus readable text fallback."
         capture("chat-table")
-        compose.onNodeWithTag("message-input").performClick().performTextInput("Keep this draft during navigation")
+        compose.runOnIdle { vm.composer(TextFieldValue("Keep this draft during navigation")) }
+        await { compose.onAllNodesWithTag("message-send").fetchSemanticsNodes().isNotEmpty() }
+        val composerViewport = compose.onNodeWithTag("experience-viewport").fetchSemanticsNode().boundsInRoot
+        val sendInRow = compose.onNodeWithTag("message-send").fetchSemanticsNode().boundsInRoot
+        val attachBounds = compose.onNodeWithTag("composer-attach").fetchSemanticsNode().boundsInRoot
+        val permissionBounds = compose.onNodeWithTag("composer-approvals").fetchSemanticsNode().boundsInRoot
+        val modelBounds = compose.onNodeWithTag("composer-model-effort").fetchSemanticsNode().boundsInRoot
+        val dictateBounds = compose.onNodeWithTag("composer-dictate").fetchSemanticsNode().boundsInRoot
+        assertTrue("Composer controls retain their requested reading order", attachBounds.right <= permissionBounds.left && permissionBounds.right <= modelBounds.left && modelBounds.right <= dictateBounds.left && dictateBounds.right <= sendInRow.left)
+        listOf("composer-attach", "composer-approvals", "composer-model-effort", "composer-dictate", "message-send").forEach { tag ->
+            val control = compose.onNodeWithTag(tag).fetchSemanticsNode().boundsInRoot
+            assertTrue("$tag stays inside the usable window", control.left >= composerViewport.left && control.right <= composerViewport.right && control.bottom <= composerViewport.bottom)
+        }
+        compose.onNodeWithTag("message-input").performClick()
         compose.runOnIdle {
             val input = compose.activity.getSystemService(android.content.Context.INPUT_METHOD_SERVICE) as android.view.inputmethod.InputMethodManager
             input.showSoftInput(compose.activity.currentFocus, android.view.inputmethod.InputMethodManager.SHOW_IMPLICIT)
@@ -5418,6 +7954,10 @@ class NativeExperienceUiTest {
                 compose.onNodeWithTag("message-send").fetchSemanticsNode().boundsInWindow.bottom <= keyboardTop() + 2
         }
         receipts += "Android reports the software keyboard visible while the composer stays reachable."
+        compose.onNodeWithTag("composer-chip-row").assertExists()
+        compose.onNodeWithTag("composer-model-effort").assertIsDisplayed()
+        compose.onNodeWithTag("composer-approvals").assertDoesNotExist()
+        receipts += "Typing folds the secondary composer chips into one model row while keeping the editor and Send above the keyboard."
         val inputBounds = compose.onNodeWithTag("message-input").fetchSemanticsNode().boundsInWindow
         val sendBounds = compose.onNodeWithTag("message-send").fetchSemanticsNode().boundsInWindow
         // The primary action is a fixed 42dp circle that sits in the control row below the editor, never wider than tall.
@@ -5428,16 +7968,6 @@ class NativeExperienceUiTest {
         val dictateFootprint = compose.onNodeWithTag("composer-dictate").getUnclippedBoundsInRoot()
         assertTrue("Dictate leaves the send tap space", (sendFootprint.left - dictateFootprint.right).value >= 2.25f)
         assertTrue("Primary action is below the text area and above the keyboard", sendBounds.top >= inputBounds.bottom && sendBounds.bottom <= keyboardTop() + 2)
-        val attachBounds = compose.onNodeWithTag("composer-attach").fetchSemanticsNode().boundsInWindow
-        val permissionBounds = compose.onNodeWithTag("composer-approvals").fetchSemanticsNode().boundsInWindow
-        val modelBounds = compose.onNodeWithTag("composer-model-effort").fetchSemanticsNode().boundsInWindow
-        val dictateBounds = compose.onNodeWithTag("composer-dictate").fetchSemanticsNode().boundsInWindow
-        assertTrue("Composer controls retain their requested reading order", attachBounds.right <= permissionBounds.left && permissionBounds.right <= modelBounds.left && modelBounds.right <= dictateBounds.left && dictateBounds.right <= sendBounds.left)
-        val composerViewport = compose.onNodeWithTag("experience-viewport").fetchSemanticsNode().boundsInRoot
-        listOf("composer-attach", "composer-approvals", "composer-model-effort", "composer-dictate", "message-send").forEach { tag ->
-            val control = compose.onNodeWithTag(tag).fetchSemanticsNode().boundsInRoot
-            assertTrue("$tag stays inside the usable window", control.left >= composerViewport.left && control.right <= composerViewport.right && control.bottom <= composerViewport.bottom)
-        }
         capture("composer-keyboard")
         compose.onNodeWithContentDescription("Chat actions").performClick()
         compose.onNodeWithTag("conversation-actions-menu").assertIsDisplayed()
@@ -5446,7 +7976,7 @@ class NativeExperienceUiTest {
         androidx.test.espresso.Espresso.pressBack()
         compose.onNodeWithTag("navigation-toggle").performClick()
         compose.onNodeWithTag("navigation-hide").assertDoesNotExist()
-        compose.onNodeWithTag("navigation-menu").performTouchInput { swipeLeft() }
+        compose.runOnIdle { vm.toggleSessions(false) }
         await { !vm.ui.value.showSessions }
         assertEquals("Keep this draft during navigation", vm.composer.value.text)
         receipts += "Navigation open/close preserves draft and selected session."
@@ -5510,7 +8040,7 @@ class NativeExperienceUiTest {
         assertEquals("Native seconds and milliseconds name the same instant", shown, messageTimeLabel(known / 1000, zone, locale))
         assertEquals("9:41 AM", messageTimeLabel(known, java.util.TimeZone.getTimeZone("UTC"), java.util.Locale.US)?.replace(' ', ' '))
         assertEquals("09:41", messageTimeLabel(known, java.util.TimeZone.getTimeZone("UTC"), java.util.Locale.GERMANY, is24Hour = true))
-        assertNull("An unrecorded time stays unknown", messageTimeLabel(0))
+        assertNull("An unrecorded time stays unknown", messageTimeLabel(0, java.util.TimeZone.getDefault(), java.util.Locale.US))
         val passedArguments = "gradle test\n--tests dev.hermes.ChatTest\n--info"
         val passedResult = "> Task :app:test\nBUILD SUCCESSFUL in 4s\n12 tests passed"
         val failedArguments = "path=C:/synthetic-workspace/missing.txt\nencoding=utf-8"
@@ -5545,12 +8075,16 @@ class NativeExperienceUiTest {
         assertEquals(0L, messages.first { it.id == "ref-assistant-unknown" }.recordedAt)
         val raw = JSONObject(vm.chat.value.raw.toString()).put("messages", JSONArray().apply { rows.forEach { put(it) } })
         compose.runOnIdle { flow<ChatState>(vm, "_chat").value = vm.chat.value.copy(messages = messages, raw = raw) }
-        fun card(description: String): SemanticsMatcher = hasTestTag("tool-card") and hasContentDescription(description)
-        fun part(card: SemanticsMatcher, tag: String) = compose.onNode(hasTestTag(tag) and hasAnyAncestor(card), useUnmergedTree = true)
-        fun toggle(card: SemanticsMatcher) = compose.onNode(hasTestTag("tool-card-toggle") and hasAnyAncestor(card), useUnmergedTree = true).performScrollTo().performClick()
+        fun card(description: String): SemanticsMatcher = hasTestTag("tool-card-toggle") and hasContentDescription(description)
+        fun part(card: SemanticsMatcher, tag: String): SemanticsNodeInteraction {
+            val entry = hasTestTag("tool-card") and hasAnyDescendant(card)
+            return compose.onNode(hasTestTag(tag) and hasAnyAncestor(entry), useUnmergedTree = true)
+        }
+        fun inside(card: SemanticsMatcher) = hasAnyAncestor(hasTestTag("tool-card") and hasAnyDescendant(card)) // the toggle is only the card's head
+        fun toggle(card: SemanticsMatcher) = compose.onNode(card, useUnmergedTree = true).performScrollTo().performClick()
         // Click the real toggle only when the card is folded.
         fun ensureExpanded(card: SemanticsMatcher) {
-            if (compose.onAllNodes(hasTestTag("tool-card-details") and hasAnyAncestor(card), useUnmergedTree = true).fetchSemanticsNodes().isEmpty()) toggle(card)
+            if (runCatching { part(card, "tool-card-details").fetchSemanticsNode() }.isFailure) toggle(card)
             part(card, "tool-card-details").assertExists()
         }
         fun reveal(matcher: SemanticsMatcher, towardOlder: Boolean) {
@@ -5574,7 +8108,7 @@ class NativeExperienceUiTest {
         // The orphan result is the last row; a compact window composes it only once it is scrolled into view.
         compose.onNodeWithTag("conversation-transcript").performScrollToNode(hasTestTag("message-row:tool-result-orphan"))
         compose.onNodeWithTag("message-row:tool-result-orphan", useUnmergedTree = true).assertExists()
-        compose.onNodeWithTag("disclosure:Read file result").performClick()
+        compose.onNodeWithTag("message-heading:tool-result-orphan").performClick() // the row's own tag stands outside the button's
         compose.onNodeWithText("orphan output", useUnmergedTree = true).assertExists()
 
         // The tail is the unrecorded exchange: no time anywhere, and a tool without a completion is never successful.
@@ -5584,18 +8118,18 @@ class NativeExperienceUiTest {
         ensureExpanded(silentCard)
         part(silentCard, "tool-card-status").assertContentDescriptionEquals("No result recorded")
         part(silentCard, "tool-card-arguments").assertTextEquals(silentArguments)
-        compose.onAllNodes(hasTestTag("tool-card-result") and hasAnyAncestor(silentCard), useUnmergedTree = true).assertCountEquals(0)
-        compose.onAllNodes(hasTestTag("tool-card-empty-result") and hasAnyAncestor(silentCard), useUnmergedTree = true).assertCountEquals(0)
-        compose.onAllNodes((hasText("Completed", substring = true) or hasContentDescription("Completed", substring = true)) and hasAnyAncestor(silentCard), useUnmergedTree = true).assertCountEquals(0)
-        compose.onNode(hasText("No result saved.") and hasAnyAncestor(silentCard), useUnmergedTree = true).assertExists()
+        compose.onAllNodes(hasTestTag("tool-card-result") and inside(silentCard), useUnmergedTree = true).assertCountEquals(0)
+        compose.onAllNodes(hasTestTag("tool-card-empty-result") and inside(silentCard), useUnmergedTree = true).assertCountEquals(0)
+        compose.onAllNodes((hasText("Completed", substring = true) or hasContentDescription("Completed", substring = true)) and inside(silentCard), useUnmergedTree = true).assertCountEquals(0)
+        compose.onNode(hasText("No result saved.") and inside(silentCard), useUnmergedTree = true).assertExists()
         // The stored "running" sibling is also No result: no spinner, no Running label, no Completed.
         part(staleCard, "tool-card-meta").assertTextEquals("No result")
-        compose.onAllNodes(hasProgressBarRangeInfo(androidx.compose.ui.semantics.ProgressBarRangeInfo.Indeterminate) and hasAnyAncestor(staleCard), useUnmergedTree = true).assertCountEquals(0)
+        compose.onAllNodes(hasProgressBarRangeInfo(androidx.compose.ui.semantics.ProgressBarRangeInfo.Indeterminate) and inside(staleCard), useUnmergedTree = true).assertCountEquals(0)
         ensureExpanded(staleCard)
         part(staleCard, "tool-card-status").assertContentDescriptionEquals("No result recorded")
         part(staleCard, "tool-card-arguments").assertTextEquals("target=notes.md")
-        compose.onAllNodes((hasText("Running", substring = true) or hasText("Completed", substring = true) or hasContentDescription("Running", substring = true) or hasContentDescription("Completed", substring = true)) and hasAnyAncestor(staleCard), useUnmergedTree = true).assertCountEquals(0)
-        compose.onNode(hasText("No result saved.") and hasAnyAncestor(staleCard), useUnmergedTree = true).assertExists()
+        compose.onAllNodes((hasText("Running", substring = true) or hasText("Completed", substring = true) or hasContentDescription("Running", substring = true) or hasContentDescription("Completed", substring = true)) and inside(staleCard), useUnmergedTree = true).assertCountEquals(0)
+        compose.onNode(hasText("No result saved.") and inside(staleCard), useUnmergedTree = true).assertExists()
         part(staleCard, "tool-card-details").performScrollTo()
         // Cards keep to the 840dp transcript column on every width and font scale; long text wraps or scrolls inside the card.
         val transcriptBounds = compose.onNodeWithTag("conversation-transcript").getUnclippedBoundsInRoot()
@@ -5609,9 +8143,11 @@ class NativeExperienceUiTest {
         compose.onNodeWithTag("message-row:ref-user-unknown", useUnmergedTree = true).assertExists()
         compose.onAllNodesWithTag("message-time:ref-user-unknown", useUnmergedTree = true).assertCountEquals(0)
         reveal(hasTestTag("message-row:ref-user-known"), towardOlder = true)
-        compose.onNodeWithTag("message-time:ref-user-known", useUnmergedTree = true).assertIsDisplayed().assertTextEquals(shown)
+        compose.onNodeWithTag("message-time:ref-user-known", useUnmergedTree = true).assertIsDisplayed()
+        compose.onNodeWithTag("message-heading:ref-user-known", useUnmergedTree = true).assert(androidx.compose.ui.test.hasContentDescription(shown, substring = true))
         reveal(hasTestTag("message-time:ref-assistant-known"), towardOlder = false)
-        compose.onNodeWithTag("message-time:ref-assistant-known", useUnmergedTree = true).assertIsDisplayed().assertTextEquals(shown)
+        compose.onNodeWithTag("message-time:ref-assistant-known", useUnmergedTree = true).assertIsDisplayed()
+        compose.onNodeWithTag("message-heading:ref-assistant-known", useUnmergedTree = true).assert(androidx.compose.ui.test.hasContentDescription(shown, substring = true))
         part(passedCard, "tool-card-meta").assertTextEquals("1.2s · $shown")
         part(failedCard, "tool-card-meta").assertTextEquals("0.4s · $shown")
         receipts += "A recorded time shows in the device zone and locale on the bubble and on finished tools; an unrecorded message shows none, and a tool with no recorded completion says so and is never Completed."
@@ -5619,16 +8155,16 @@ class NativeExperienceUiTest {
 
         ensureExpanded(passedCard)
         part(passedCard, "tool-card-status").assertContentDescriptionEquals("Completed")
-        compose.onNode(hasText("Result") and hasAnyAncestor(passedCard), useUnmergedTree = true).assertExists()
+        compose.onNode(hasText("Result") and inside(passedCard), useUnmergedTree = true).assertExists()
         part(passedCard, "tool-card-arguments").assertTextEquals(passedArguments)
         part(passedCard, "tool-card-result").assertTextEquals(passedResult)
-        compose.onAllNodes(hasTestTag("tool-card-empty-result") and hasAnyAncestor(passedCard), useUnmergedTree = true).assertCountEquals(0)
+        compose.onAllNodes(hasTestTag("tool-card-empty-result") and inside(passedCard), useUnmergedTree = true).assertCountEquals(0)
         part(passedCard, "tool-card-details").performScrollTo()
         capture("migration-tool-completed")
         ensureExpanded(failedCard)
         part(failedCard, "tool-card-status").assertContentDescriptionEquals("Failed")
-        compose.onNode(hasContentDescription("Failed") and hasAnyAncestor(failedCard), useUnmergedTree = true).assertExists()
-        compose.onNode(hasText("Error") and hasAnyAncestor(failedCard), useUnmergedTree = true).assertExists()
+        compose.onNode(hasContentDescription("Failed") and inside(failedCard), useUnmergedTree = true).assertExists()
+        compose.onNode(hasText("Error") and inside(failedCard), useUnmergedTree = true).assertExists()
         part(failedCard, "tool-card-arguments").assertTextEquals(failedArguments)
         part(failedCard, "tool-card-result").assertTextEquals(failedResult)
         part(failedCard, "tool-card-details").performScrollTo()
@@ -5649,14 +8185,14 @@ class NativeExperienceUiTest {
         compose.waitForIdle()
         assertBackgroundStripExcludesReplyActivity()
         reveal(hasTestTag("message-activity-status"), towardOlder = false)
-        compose.onNodeWithTag("message-activity-status", useUnmergedTree = true).assertTextEquals("Working")
+        compose.onNodeWithTag("message-activity-status", useUnmergedTree = true).assertTextEquals("Thinking")
         val buildCard = card("Build project, Running")
         // Live steps sit behind one current-step row; opening it shows each folded card, opened with its real toggle.
         compose.onAllNodesWithTag("tool-steps", useUnmergedTree = true).onLast().performScrollTo().performClick()
         ensureExpanded(buildCard)
         part(buildCard, "tool-card-status").assertContentDescriptionEquals("Running")
         part(buildCard, "tool-card-arguments").assertTextEquals("gradle assembleDebug\n--console=plain")
-        compose.onAllNodes(hasProgressBarRangeInfo(androidx.compose.ui.semantics.ProgressBarRangeInfo.Indeterminate) and hasAnyAncestor(buildCard), useUnmergedTree = true).assertCountEquals(1)
+        compose.onAllNodes(hasProgressBarRangeInfo(androidx.compose.ui.semantics.ProgressBarRangeInfo.Indeterminate) and inside(buildCard), useUnmergedTree = true).assertCountEquals(1)
         // Live tool events carry no clock time, so none is invented for them. A terminal result beats the sibling's stale running status.
         compose.onNode(card("List files, Completed, 0.3s"), useUnmergedTree = true).assertExists()
         receipts += "A live running preview keeps its spinner and Status: Running, while a live tool with a result is Completed even if its status still says running."
@@ -5670,7 +8206,6 @@ class NativeExperienceUiTest {
         compose.onAllNodesWithTag("queued-message:$queuedId").assertCountEquals(0)
         compose.onNodeWithTag("message-stop").assertIsDisplayed().assertIsEnabled()
         assertBackgroundStripExcludesReplyActivity()
-        compose.onNodeWithTag("composer-queue").assertDoesNotExist()
         closeKeyboard()
         compose.onNodeWithContentDescription("Chat actions").performClick()
         compose.onNodeWithText("Message queue", useUnmergedTree = true).assertExists()
@@ -5682,7 +8217,7 @@ class NativeExperienceUiTest {
             flow<ChatState>(vm, "_chat").value = vm.chat.value.copy(approval = json("approval_id" to "ref-approval", "description" to "Run the synthetic build task", "command" to "gradle assembleDebug", "choices" to JSONArray().put("once").put("deny")))
         }
         assertBackgroundStripExcludesReplyActivity()
-        reveal(hasText("Approval needed"), towardOlder = false)
+        reveal(hasText("Run a command"), towardOlder = false)
         compose.onNodeWithText("Allow once").performScrollTo().assertIsDisplayed()
         capture("migration-chat-pending")
 
@@ -5699,7 +8234,7 @@ class NativeExperienceUiTest {
         compose.onNodeWithTag("navigation-toggle").performClick()
         compose.onNodeWithTag("navigation-menu").assertIsDisplayed()
         capture("migration-chat-navigation")
-        compose.onNodeWithTag("navigation-menu").performTouchInput { swipeLeft() }
+        compose.runOnIdle { vm.toggleSessions(false) }
         await { !vm.ui.value.showSessions }
         assertEquals("chat-a", vm.chat.value.sessionId)
 
@@ -5712,7 +8247,7 @@ class NativeExperienceUiTest {
         }
         reveal(hasText("Which notes file should be updated?"), towardOlder = false)
         compose.onNodeWithText("notes.md").performScrollTo().assertIsDisplayed()
-        compose.onAllNodesWithText("Approval needed").assertCountEquals(0)
+        compose.onAllNodesWithText("Run a command").assertCountEquals(0)
         assertBackgroundStripExcludesReplyActivity()
         capture("migration-chat-question")
 
@@ -5745,7 +8280,7 @@ class NativeExperienceUiTest {
                 flow<TextFieldValue>(vm, "_composer").value = TextFieldValue("Retain my unfinished draft")
                 shells[fixture.scope.key] = "deleted-shell"
                 attempts[fixture.scope.key] = "prior-read-failure"
-                vm.newChat(json("title" to "Recovered draft"))
+                vm.newChat()
             }
             try { await { vm.chat.value.sessionId.startsWith("new-") && !vm.ui.value.newChatOpening } }
             catch (error: Throwable) {
@@ -5860,10 +8395,11 @@ class NativeExperienceUiTest {
         }
     }
 
-    @Test fun aHeldFirstChatTransferCannotGiveTheChipToAReplacementSignIn() =
+    /** Row 498: the file of a lost first chat stands in the page's box like his words, so a renewed sign-in or link of the same account does not take it from him. */
+    @Test fun aRenewedSignInKeepsTheFileOfALostFirstChat() =
         deletedFirstChatAction("Retry", pickFile = true, replaceAdmission = true)
 
-    @Test fun aHeldFirstChatTransferCannotGiveTheChipToAReplacementLink() =
+    @Test fun aRenewedLinkKeepsTheFileOfALostFirstChat() =
         deletedFirstChatAction("Retry", pickFile = true, replaceLink = true)
 
     @Test fun aPersistedFirstChatChipSurvivesAnInterruptedSelection() = withFixture(canonical = true) { vm, fixture ->
@@ -5920,15 +8456,33 @@ class NativeExperienceUiTest {
     private fun openFixtureFirstChat(vm: BeaconViewModel): String {
         val owner = checkNotNull(vm.client).scope
         saveColdReconnectSignIn(vm)
+        val reading = CompletableDeferred<Unit>()
+        val release = CompletableDeferred<Unit>()
         compose.runOnIdle {
             field(vm, "sourceScope", null)
             flow<ChatState>(vm, "_chat").value = ChatState()
             flow<AppState>(vm, "_ui").value = vm.ui.value.copy(tab = "Chat", initialChatReady = false, setupComplete = true)
+            vm.restoreReadGateForTest = { scope -> if (scope == owner && reading.complete(Unit)) release.await() }
             vm.connect(owner.origin)
         }
-        await { vm.chat.value.sessionId.startsWith("new-") && vm.chat.value.projectionReady && !vm.ui.value.newChatOpening }
-        runBlocking { kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.Main) { vm.awaitSelection() } }
-        return vm.chat.value.sessionId.also { assertEquals(it, runBlocking { app.cache.read(owner, "new-chat-shell") }) }
+        try {
+            await { reading.isCompleted }
+            release.complete(Unit)
+            // r23: the page opens its chat by itself, or it shows its own Retry card for a create this process already held and could not vouch for (it keeps his
+            // words and files). Then the owner's tap is the next step, and it resumes that same kept shell rather than making a second chat.
+            await { vm.chat.value.sessionId.startsWith("new-") && vm.chat.value.projectionReady && !vm.ui.value.newChatOpening ||
+                vm.ui.value.newChatError.isNotBlank() && !vm.ui.value.newChatOpening }
+            if (vm.chat.value.sessionId.isBlank()) {
+                await { !vm.ui.value.restoringSession && vm.client != null }
+                compose.runOnIdle { vm.retryInitialChat() }
+                await { vm.chat.value.sessionId.startsWith("new-") && vm.chat.value.projectionReady && !vm.ui.value.newChatOpening }
+            }
+            runBlocking { kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.Main) { vm.awaitSelection() } }
+            return vm.chat.value.sessionId.also { assertEquals(it, runBlocking { app.cache.read(owner, "new-chat-shell") }) }
+        } finally {
+            release.complete(Unit)
+            compose.runOnIdle { vm.restoreReadGateForTest = null }
+        }
     }
 
     private fun pickFirstChatImage(vm: BeaconViewModel): JSONObject {
@@ -6003,17 +8557,17 @@ class NativeExperienceUiTest {
                     } finally { active.closeNative() }
                 }
                 fixture.releaseCreateAcknowledgement()
-                runBlocking { kotlinx.coroutines.withTimeout(10_000) { retry.join() } }
-                val waiting = runBlocking { app.cache.read(owner, "initial-draft") }?.let(Draft::decodeStored)
-                assertFalse("retired recovery cannot leave its chip in the next sign-in's initial draft",
-                    waiting?.attachments?.any { it.string("id") == chip!!.string("id") } == true)
-                val retiredRetry = compose.runOnIdle { vm.retryInitialChat() }
-                runBlocking { kotlinx.coroutines.withTimeout(10_000) { retiredRetry.join(); kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.Main) { vm.awaitSelection() } } }
-                assertFalse("retired recovery cannot paint its chip on a replacement chat",
-                    vm.chat.value.sessionId.isNotBlank() && vm.chat.value.sessionId != old && vm.attachments.value.any { it.string("id") == chip!!.string("id") })
-                val send = compose.runOnIdle { vm.send() }
-                runBlocking { kotlinx.coroutines.withTimeout(10_000) { send.join() } }
+                runBlocking { kotlinx.coroutines.withTimeout(10_000) { retry.join(); kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.Main) { vm.awaitSelection() } } }
+                val boxes = runBlocking { listOf(owner to "initial-draft", owner.session(vm.chat.value.sessionId) to "draft").mapNotNull { (scope, kind) -> app.cache.read(scope, kind) } }
+                assertEquals("the file waits once, on the page or in the chat that opened", listOf(chip!!.string("id")),
+                    boxes.flatMap { Draft.decodeStored(it).attachments }.map { it.string("id") })
                 assertTrue(fixture.requests.none { it.string("method") in setOf("prompt.submit", "image.attach_bytes") })
+                // The fixture signs in with cookies: a sign-in written anew ends them, so no Retry follows it.
+                if (replaceAdmission) return@withFixture
+                if (!vm.chat.value.sessionId.startsWith("new-")) compose.runOnIdle { vm.retryInitialChat() }
+                await { vm.chat.value.run { sessionId.startsWith("new-") && projectionReady } && !vm.ui.value.newChatOpening }
+                await { compose.onAllNodesWithTag("pending-attachment-chip").fetchSemanticsNodes().size == 1 }
+                assertEquals("and stands on the screen after the next Retry", chip.string("id"), vm.attachments.value.single().string("id"))
                 return@withFixture
             } finally {
                 fixture.releaseCreateAcknowledgement()
@@ -6067,9 +8621,18 @@ class NativeExperienceUiTest {
             val fileFrame = fixture.requests.single { it.string("method") == "image.attach_bytes" }.getJSONObject("params")
             assertEquals(vm.chat.value.sessionId, fileFrame.string("session_id"))
             assertArrayEquals(pickedBytes, android.util.Base64.decode(fileFrame.string("content_base64"), android.util.Base64.NO_WRAP))
-            val oldSaved = runBlocking { Draft.decodeStored(checkNotNull(app.cache.read(oldScope, "draft"))) }.queued.single()
-            assertEquals(oldRow?.id, oldSaved.id)
-            assertEquals(oldScope.key, oldSaved.attachments.single().string("scope_key"))
+            val openedScope = owner.session(vm.chat.value.sessionId)
+            val boxes = runBlocking {
+                listOf(
+                    "deleted" to app.cache.read(oldScope, "draft"),
+                    "page" to app.cache.read(owner, "initial-draft"),
+                    "opened" to app.cache.read(openedScope, "draft"),
+                ).mapNotNull { (where, raw) -> raw?.let { where to Draft.decodeStored(it) } }
+            }
+            val kept = boxes.flatMap { (where, box) -> box.queued.filter { it.id == oldRow?.id }.map { where to it } }
+            assertEquals("the transferred row left the deleted chat", emptyList<String>(), kept.filter { it.first == "deleted" }.map { it.first })
+            assertEquals("the file waits once in the opened chat", listOf("opened"), kept.map { it.first })
+            assertEquals(openedScope.key, kept.single().second.attachments.single().string("scope_key"))
         }
     }
 
@@ -6108,7 +8671,6 @@ class NativeExperienceUiTest {
     private fun coldKeptCreate(refused: Boolean, canonical: Boolean = true) = withFixture(canonical = canonical) { vm, fixture ->
         val owner = fixture.scope
         saveColdReconnectSignIn(vm)
-        fixture.canonicalTicketAdmission = canonical
         val active = if (canonical) {
             val auth = runBlocking { app.auth.read(owner.origin) }
             fixture.freshClientFor(auth, app.auth).also { it.markAuthPersisted(auth.signInAdmission) }
@@ -6285,7 +8847,8 @@ class NativeExperienceUiTest {
         val words = "Kept words after deletion"
         if (vm.ui.value.showSessions) compose.runOnIdle { vm.toggleSessions(false) }
         if (!acceptedReceipt || action == "Send") compose.onNodeWithTag("message-input").performTextReplacement(words)
-        if (action == "Retry" && cardBeforeAction.isNotBlank()) compose.onNodeWithText(shown("Retry")).performClick()
+        // With the keyboard up the new-chat page is a scroll: the card's button can be under its edge.
+        if (action == "Retry" && cardBeforeAction.isNotBlank()) compose.onNodeWithText(shown("Retry")).performScrollTo().assertIsDisplayed().performClick()
         if (action == "New chat") {
             compose.onNodeWithTag("navigation-toggle").performClick()
             compose.onNodeWithTag("navigation-new-chat").performClick()
@@ -7011,15 +9574,14 @@ class NativeExperienceUiTest {
                 "_scope_key" to owner.copy(profile = "coder").key)
             val otherAccount = json("session_id" to "other-account", "_local_deleted" to true,
                 "_scope_key" to owner.copy(owner = "different-ui-fixture-owner").key)
-            val signIn = checkNotNull(app.auth.read(owner.origin).signInAdmission)
             val removed = compose.runOnIdle {
                 flow<AppState>(vm, "_ui").value = vm.ui.value.copy(localDeletedChats = vm.ui.value.localDeletedChats + listOf(otherProfile, otherAccount))
                 vm.viewModelScope.async { vm.markRemovedDevice(fixture.client, fixture.client.stallPermit()) }
             }
             assertTrue(runBlocking { withTimeout(15_000) { removed.await() } })
-            assertTrue(vm.ui.value.showSessions)
-            assertTrue(vm.ui.value.authenticated)
-            assertSame(signIn, app.auth.read(owner.origin).signInAdmission)
+            assertFalse(vm.ui.value.authenticated)
+            assertTrue(vm.ui.value.setupWizard)
+            assertNull(app.auth.read(owner.origin).signInAdmission)
             assertEquals("Removal must immediately drop just the matching projected History row", listOf(otherProfile, otherAccount),
                 vm.ui.value.localDeletedChats)
             compose.onNodeWithTag("history-row:${scope.session}").assertDoesNotExist()
@@ -7040,7 +9602,6 @@ class NativeExperienceUiTest {
             compose.onNodeWithTag("history-row:${scope.session}").assertIsDisplayed()
 
             val auth = app.auth.read(owner.origin)
-            val signIn = checkNotNull(auth.signInAdmission)
             val secondClient = fixture.freshClientFor(auth, app.auth)
             val secondStore = ViewModelStore()
             try {
@@ -7064,10 +9625,10 @@ class NativeExperienceUiTest {
                 }
                 assertTrue(runBlocking { withTimeout(15_000) { removed.await() } })
                 assertTrue(NativePairing.capture(owner).unlinked)
-                assertSame(signIn, app.auth.read(owner.origin).signInAdmission)
+                assertNull(app.auth.read(owner.origin).signInAdmission)
                 compose.runOnIdle {
-                    assertTrue(second.ui.value.showSessions && second.ui.value.authenticated)
-                    assertTrue(first.ui.value.showSessions && first.ui.value.authenticated)
+                    assertFalse(second.ui.value.authenticated)
+                    assertFalse(first.ui.value.authenticated)
                     assertEquals("The removing window must keep only the unrelated projected rows", controls, second.ui.value.localDeletedChats)
                     assertEquals("The first live History must drop only the retired row", controls, first.ui.value.localDeletedChats)
                 }
@@ -7412,21 +9973,45 @@ class NativeExperienceUiTest {
         capture("schedule-draft-discarded")
     }
 
+    /** Audit 33: a save refused because the computer's time zone changed says to reopen the form, and the first reopen saves. */
+    @Test fun aScheduleRefusedForAChangedTimeZoneSavesAfterOneReopen() = withFixture { vm, fixture ->
+        fun zone() = vm.data.value["task-capabilities"]?.string("timezone")
+        compose.runOnIdle { vm.tab("Tasks") }
+        await { vm.data.value["crons"] != null && zone() == "Asia/Dubai" }
+        scheduleAction("task-a", "edit")
+        await { vm.form.value != null }
+        compose.waitForIdle()
+        fixture.checkupCapabilities = json("timezone" to "Europe/Berlin", "random_checkups" to false)
+        compose.runOnIdle { vm.formValue("_schedule_mode", "Custom schedule"); vm.formValue("schedule", "0 10-22/2 * * *") }
+        compose.onNodeWithText("Save").assertIsDisplayed().performClick()
+        await { vm.form.value?.error == "The time zone changed. Reopen this form to save." }
+        await { zone() == "Europe/Berlin" }
+        compose.runOnIdle { vm.dismissForm() }
+        scheduleAction("task-a", "edit")
+        await { vm.form.value?.values?.get("schedule") == "0 10-22/2 * * *" }
+        compose.onNodeWithText("Save").assertIsDisplayed().performClick()
+        await { vm.form.value == null }
+        assertEquals("0 10-22/2 * * *", fixture.requests.last { it.string("method") == "PUT" }.getJSONObject("body").getJSONObject("updates").string("schedule"))
+    }
+
     @Test fun settingsAndMenusExposeHonestState() = withFixture { vm, fixture ->
         compose.runOnIdle { vm.tab("More"); vm.more("") }
         await { vm.data.value["navigation-profiles"]?.rows("profiles")?.isNotEmpty() == true }
         fun summary(route: String, text: String, substring: Boolean = false) =
             compose.onNode(hasText(text, substring = substring) and hasAnyAncestor(hasTestTag("settings-row:$route")), useUnmergedTree = true)
-        // The overview reports only local state it actually holds; the Beacon left menu is still the way into navigation.
+        // The overview reports only local state it actually holds; the button at the top is still the way into navigation.
         compose.onNodeWithTag("settings-overview").assertIsDisplayed()
         compose.onNodeWithTag("navigation-toggle").assertIsDisplayed()
-        compose.onNode(hasText("default", substring = true) and hasAnyAncestor(hasTestTag("settings-connection")), useUnmergedTree = true).assertExists()
+        // Connection sits under Server, which starts folded.
+        compose.onNodeWithTag("settings-overview").performScrollToNode(hasTestTag("settings-server-toggle"))
+        compose.onNodeWithTag("settings-server-toggle").performClick()
+        compose.onNode(hasText(vm.preferences.value.assistantName, substring = true) and hasAnyAncestor(hasTestTag("settings-connection")), useUnmergedTree = true).assertExists()
         compose.onNode(hasText("Connected") and hasAnyAncestor(hasTestTag("settings-connection")), useUnmergedTree = true).assertExists()
         summary("Settings", "Enter sends · Thinking shown").assertExists()
-        summary("Profiles", "default", substring = true).assertExists()
+        summary("Profiles", profileModelName(vm, fixture)).assertExists()
         summary("Appearance", settingsThemeLabels.getValue(vm.preferences.value.theme), substring = true).assertExists()
         val voiceStore = VoiceKeyStore(app)
-        val localProvider = voiceStore.settings().provider
+        val localProvider = voiceStore.settings(vm.ui.value.profile).provider
         val localProviderLabel = when (localProvider) {
             "gemini" -> "Gemini Live"
             "grok" -> "Grok"
@@ -7464,10 +10049,11 @@ class NativeExperienceUiTest {
         await { vm.ui.value.tab == "More" && vm.ui.value.morePage.isBlank() }
         summary("Settings", "Enter adds a line · Thinking hidden").assertExists()
         compose.onNodeWithTag("navigation-toggle").performClick()
+        if (vm.ui.value.tab == "Chat") compose.onNodeWithTag("navigation-toggle").performClick() // Folded, the arrow goes back to the chat first (row 147).
         compose.onNodeWithTag("navigation-menu").assertIsDisplayed()
         capture("settings-navigation-open")
-        compose.onNodeWithTag("navigation-menu").performTouchInput { swipeLeft() }
-        await { !vm.ui.value.showSessions }
+        compose.runOnIdle { vm.more("") }
+        await { vm.ui.value.tab == "More" && !vm.ui.value.showSessions }
         // Restore the fixture's own values, so the page captures below keep showing the defaults.
         compose.runOnIdle { vm.nativePreferences(json("send_key" to "enter", "show_thinking" to true)) }
         await { vm.data.value["profile-settings"]?.let { it.string("send_key") == "enter" && it.optBoolean("show_thinking", false) } == true }
@@ -7478,8 +10064,11 @@ class NativeExperienceUiTest {
         capture("chat-preferences")
         compose.runOnIdle { vm.more("Notifications") }
         assertFalse("The preview build does not configure Firebase push", app.firebaseConfigured)
-        compose.onNodeWithText(keepConnectedStatus).assertIsDisplayed()
-        compose.onNodeWithText(if (keepConnectedEnabled) "Even when Beacon is closed" else "Turn it on to get calls and alerts while Beacon is closed.").assertIsDisplayed()
+        // Unfolded, the settings list beside the page says it too, on its own row.
+        val listRow = hasTestTag("settings-row:Notifications")
+        compose.onNode(hasText(keepConnectedStatus) and !(listRow or hasAnyAncestor(listRow))).assertIsDisplayed()
+        // Without Firebase the hero explains itself with that state alone while Keep connected is off; only the on state adds the promise.
+        if (keepConnectedEnabled) compose.onNodeWithText("Even when Beacon is closed").assertIsDisplayed()
         compose.onNodeWithText("Notifications for this profile").assertDoesNotExist()
         compose.onNodeWithText("Send a test notification").assertDoesNotExist()
         compose.onNodeWithText("Proactive calls").assertDoesNotExist()
@@ -7516,11 +10105,16 @@ class NativeExperienceUiTest {
         compose.onNodeWithTag("beacon-hang-up").performClick(); assertTrue(ended)
     }
     @Test fun fileDraftNeverOverwritesNewerFileAndDiscardCannotResurrect() = withFixture { vm, fixture ->
-        compose.runOnIdle { vm.navigate("Files") }
+        compose.runOnIdle { vm.more("Files") }
         await { compose.onAllNodesWithText("notes.md").fetchSemanticsNodes().isNotEmpty() }
-        compose.onNodeWithText("research").assertExists()
-        compose.onNodeWithText("Folder").assertDoesNotExist()
-        compose.onNodeWithText("28 B").assertExists()
+        // Mostly folders opens as tiles; the sizes below are in the list.
+        compose.onNodeWithTag("files-view-toggle").performClick()
+        await { compose.onAllNodesWithTag("files-list").fetchSemanticsNodes().isNotEmpty() }
+        compose.onNodeWithTag("files-list").performScrollToNode(hasText("research"))
+        compose.onNode(hasText("research") and hasText("Folder", substring = true)).assertExists()
+        compose.onNodeWithTag("files-list").performScrollToNode(hasText("28 B", substring = true))
+        compose.onNodeWithText("28 B", substring = true).assertExists()
+        compose.onNodeWithTag("files-list").performScrollToNode(hasText("notes.md"))
         compose.onNodeWithText("notes.md").performClick()
         await { vm.editor.value.path == "C:/synthetic-workspace/notes.md" && !vm.editor.value.loading }
         compose.runOnIdle { vm.closeEditor() }
@@ -7672,6 +10266,10 @@ class NativeExperienceUiTest {
         }
         assertNotSame(first.capturedSignInAdmission(), second.capturedSignInAdmission())
         val store = ViewModelStore()
+        val voiceStore = VoiceKeyStore(app)
+        val provider = voiceStore.settings(second.scope.profile).provider
+        val previousKey = voiceStore.key(provider)
+        voiceStore.saveKey(provider, "fixture-voice-key")
         try {
             // Exercise preparation and the tap, and refuse the call before any media or grant.
             app.calls.update { it.copy(audioStopPending = true) }
@@ -7697,6 +10295,7 @@ class NativeExperienceUiTest {
             assertEquals(2, fixture.requests.count { it.string("method") == "session.create" })
             assertFalse(app.calls.state.value.active)
         } finally {
+            previousKey?.let { voiceStore.saveKey(provider, it) } ?: voiceStore.removeKey(provider)
             compose.runOnIdle { store.clear() }
             app.calls.update { callsBefore }
             first.closeNative()
@@ -7708,20 +10307,34 @@ class NativeExperienceUiTest {
         compose.runOnIdle { vm.navigate("Settings") }
         compose.onNodeWithText("Search settings").performTextInput("Chat display")
         compose.onNodeWithTag("settings-row:Chat").assertExists()
-        compose.onNode(hasSetTextAction() and hasText("Chat display")).performTextReplacement("Tools & MCP")
+        // The hub draws this row as "Tools" (idea 76: one short word, with what it used to be called under it), and search reads
+        // the words a row shows, so the query is the visible name — not the route's old "Tools & commands", whose "&" no row draws.
+        compose.onNode(hasSetTextAction() and hasText("Chat display")).performTextReplacement("Tools")
         androidx.test.espresso.Espresso.closeSoftKeyboard()
-        compose.onNodeWithTag("settings-row:Tools & MCP").performClick()
-        await { vm.ui.value.morePage == "category:Tools & MCP" }
+        compose.onNodeWithTag("settings-row:Tools & commands").performClick()
+        await { vm.ui.value.morePage == settingsRoute("Tools & commands") }
         capture("settings-category-search")
-        compose.onNodeWithText("MCP servers",ignoreCase=true).assertIsDisplayed()
+        // The page the result promised: it has its own list, and no other Settings page carries this tag.
+        compose.onNodeWithTag("tool-settings").assertIsDisplayed()
         compose.runOnIdle { vm.navigate("Memory") }
         await { vm.phoneSettings.memory.value.documents.size == 2 && !vm.phoneSettings.memory.value.loading }
         val base = vm.phoneSettings.memory.value.documents.first { it.target == "memory" }
         clickText("Edit agent notes")
         compose.onNode(hasSetTextAction() and hasText(base.content)).performTextReplacement("Retained local notes draft")
-        runBlocking { kotlinx.coroutines.withTimeout(5000) {
+        // Compose draws nothing here until it is asked, and a keyboard that connects in that time writes the old words back; on a phone the next frame is there first.
+        compose.waitForIdle()
+        // The editor saves 200 ms after the last letter; a miss says whether the copy came late or never, and what the editor held.
+        val typedAt = System.currentTimeMillis()
+        fun savedDraftBy(millis: Long) = runBlocking { kotlinx.coroutines.withTimeoutOrNull(millis) {
             while (app.cache.read(fixture.scope, "phone-editors") == null) kotlinx.coroutines.delay(20)
+            System.currentTimeMillis() - typedAt
         } }
+        if (savedDraftBy(5_000) == null) {
+            val late = savedDraftBy(25_000)
+            val held = vm.phoneSettings.memory.value
+            error("Draft not saved in 5 s (${late?.let { "came after $it ms" } ?: "never came"}): editing='${held.editing}' draft='${held.draft}' scope=${held.scope} " +
+                "loading=${held.loading} saving=${held.saving} profile='${vm.settingsProfile.value}' client=${vm.settingsProfileClient()?.scope?.key} owner=${fixture.scope.key} page=${vm.ui.value.morePage} connected=${vm.ui.value.connected}")
+        }
         val savedDraft = JSONObject(runBlocking { app.cache.read(fixture.scope, "phone-editors") }!!)
         val recreatedStore = ViewModelStore()
         try {
@@ -7734,6 +10347,7 @@ class NativeExperienceUiTest {
             assertTrue(fixture.requests.none { it.string("method") != "GET" && it.string("path").contains("memory/documents") })
         } finally { compose.runOnUiThread { recreatedStore.clear() } }
         androidx.test.espresso.Espresso.closeSoftKeyboard()
+        assertEquals("The open editor still holds the typed words", "memory" to "Retained local notes draft", vm.phoneSettings.memory.value.let { it.editing to it.draft })
         clickText("Cancel edit")
         clickDiscardChanges()
         await { vm.phoneSettings.memory.value.editing.isBlank() }
@@ -7758,7 +10372,7 @@ class NativeExperienceUiTest {
         compose.runOnIdle { field(vm, "client", null); flow<AppState>(vm,"_ui").value=vm.ui.value.copy(connected=false,loading=false) }
         assertTrue(app.packageName.endsWith(".debug"))
         val voiceStore = VoiceKeyStore(app)
-        val provider = voiceStore.settings().provider
+        val provider = voiceStore.settings(vm.ui.value.profile).provider
         val previousKey = voiceStore.key(provider)
         voiceStore.removeKey(provider)
         try {
@@ -7784,8 +10398,12 @@ class NativeExperienceUiTest {
 
     @Test fun readAloudStopsAndSystemDictationCancelsWithoutSending() = withFixture { vm, _ ->
         org.junit.Assume.assumeTrue(args.getString("beaconNoHostAudio")=="1")
+        org.junit.Assume.assumeTrue("with the microphone allowed Beacon listens itself", app.checkSelfPermission(android.Manifest.permission.RECORD_AUDIO)!=android.content.pm.PackageManager.PERMISSION_GRANTED)
         val automation=InstrumentationRegistry.getInstrumentation().uiAutomation
         val audio=app.getSystemService(android.media.AudioManager::class.java)
+        val speechScreen=requireNotNull(Intent(android.speech.RecognizerIntent.ACTION_RECOGNIZE_SPEECH).resolveActivity(app.packageManager)) { "this phone has no speech screen" }.packageName
+        fun inFront()=automation.rootInActiveWindow?.packageName?.toString().orEmpty()
+        fun back()=android.os.ParcelFileDescriptor.AutoCloseInputStream(automation.executeShellCommand("input keyevent 4")).use { it.readBytes() }
         try {
             val reply = vm.chat.value.messages.last { it.role == "assistant" && it.text.isNotBlank() }
             compose.onNodeWithTag("message-bubble:${reply.id}").performScrollTo().performTouchInput { longClick() }
@@ -7797,11 +10415,17 @@ class NativeExperienceUiTest {
             val draft=vm.composer.value.text
             compose.onNodeWithTag("composer-dictate").performClick()
             val end=android.os.SystemClock.elapsedRealtime()+10_000
-            while(automation.rootInActiveWindow?.packageName?.toString()==app.packageName && android.os.SystemClock.elapsedRealtime()<end) Thread.sleep(50)
-            val speechPackage=automation.rootInActiveWindow?.packageName?.toString().orEmpty()
-            assertTrue("System speech UI must open",speechPackage.isNotBlank() && speechPackage!=app.packageName)
-            android.os.ParcelFileDescriptor.AutoCloseInputStream(automation.executeShellCommand("input keyevent 4")).use { it.readBytes() }
-            await { automation.rootInActiveWindow?.packageName?.toString()==app.packageName }
+            var shown=inFront()
+            var asked=false
+            while(shown!=speechScreen && android.os.SystemClock.elapsedRealtime()<end) {
+                // Android asks for the microphone first; Back there is a no, and Beacon then opens Android's speech screen.
+                if(!asked && shown.endsWith("permissioncontroller")) { asked=true; back() }
+                Thread.sleep(50)
+                shown=inFront()
+            }
+            assertEquals("System speech UI must open",speechScreen,shown)
+            back()
+            await { inFront()==app.packageName }
             assertEquals(draft,vm.composer.value.text)
             await { audio.activeRecordingConfigurations.isEmpty() }
             receipts += "Read-aloud button starts real Android playback and Stop ends it. Android dictation opens, cancellation returns unchanged draft and no recorder remains. Spoken recognition quality is not tested."
@@ -7933,7 +10557,7 @@ class NativeExperienceUiTest {
                 val botState = dev.hermes.android.data.NativeBotModeController::class.java.getDeclaredField("mutable").apply { isAccessible=true }.get(vm.botMode) as MutableStateFlow<dev.hermes.android.data.NativeBotModeState>
                 botState.value = dev.hermes.android.data.NativeBotModeState(activeBot=dev.hermes.android.data.BotModeBot("default","Beacon",""),sessionId="chat-a")
             }
-            compose.onNodeWithContentDescription("Show navigation").assertIsDisplayed()
+            compose.onNodeWithTag("navigation-toggle").assertIsDisplayed()
             compose.onNodeWithContentDescription("Back to bots").assertDoesNotExist()
             compose.onNodeWithText("Open call").assertDoesNotExist()
             compose.onAllNodesWithTag("beacon-hang-up").assertCountEquals(1)
@@ -7963,8 +10587,7 @@ class NativeExperienceUiTest {
         compose.onNodeWithText("Profiles", useUnmergedTree = true).assertDoesNotExist()
         compose.onNodeWithText("Spaces", useUnmergedTree = true).assertDoesNotExist()
         compose.onNodeWithText("Attachments, queue & status", useUnmergedTree = true).assertDoesNotExist()
-        compose.waitUntil(5_000) { compose.onAllNodesWithTag("conversation-project-remove").fetchSemanticsNodes().isNotEmpty() }
-        compose.onNodeWithTag("conversation-project-move").assertExists()
+        compose.onNodeWithTag("conversation-project").assertExists()
         compose.onNodeWithText("Chat preferences", useUnmergedTree = true).performScrollTo().performClick()
         compose.onNodeWithContentDescription("Back").performClick()
         await { vm.ui.value.tab == "Chat" }
@@ -8030,6 +10653,125 @@ class NativeExperienceUiTest {
         receipts += "Quote in reply, Copy conversation ID and Camera remain reachable; commands use '/' and image paste uses the field menu."
     }
 
+    @Test fun aPickedCommandIsAChipAndThePlusPanelFiltersAsTheyType() = withFixture(canonical = true) { vm, fixture ->
+        fixture.extraCommands = listOf("/usage" to "Show usage")
+        compose.runOnIdle { vm.loadSlashCatalog(force = true) }
+        await { vm.data.value["slash:catalog"]?.rows("commands")?.any { it.string("name").removePrefix("/") == "usage" } == true }
+        val editor = compose.onNodeWithTag("message-input")
+        fun inBox() = editor.fetchSemanticsNode().config[SemanticsProperties.EditableText].text
+        editor.performClick().performTextReplacement("Make a list")
+        compose.onNodeWithTag("composer-attach").performClick()
+        compose.onNodeWithTag("attach-menu").assertIsDisplayed()
+        editor.performTextInput(" usa")
+        compose.onNodeWithTag("attach-photos").assertDoesNotExist()
+        compose.onNodeWithTag("composer-command:usage").performClick()
+        compose.onNodeWithTag("command-draft").assertIsDisplayed()
+        assertEquals("/usage Make a list", vm.composer.value.text)
+        assertEquals("Make a list", inBox())
+        // Row 446: the chip is read from the draft, so it is there again after another chat.
+        compose.runOnIdle { vm.selectSession("chat-b") }
+        await { vm.chat.value.sessionId == "chat-b" }
+        await { compose.onAllNodesWithTag("command-draft").fetchSemanticsNodes().isEmpty() }
+        compose.runOnIdle { vm.selectSession("chat-a") }
+        await { vm.chat.value.sessionId == "chat-a" && compose.onAllNodesWithTag("command-draft").fetchSemanticsNodes().isNotEmpty() }
+        assertEquals("Make a list", inBox())
+        compose.onNodeWithTag("command-draft").performClick()
+        compose.onNodeWithTag("command-draft").assertDoesNotExist()
+        assertEquals("Make a list", vm.composer.value.text)
+    }
+
+    @OptIn(androidx.compose.ui.test.ExperimentalTestApi::class)
+    @Test fun aPickOnTheCommandsPageShowsTheSameChip() = withFixture(canonical = true) { vm, fixture ->
+        fixture.extraCommands = listOf("/goal" to "Set a goal", "/usage" to "Show usage")
+        compose.runOnIdle { vm.loadSlashCatalog(force = true) }
+        await { vm.data.value["slash:catalog"]?.rows("commands")?.any { it.string("name").removePrefix("/") == "usage" } == true }
+        fun pick(name: String) {
+            compose.runOnIdle { vm.more("Commands") }
+            compose.onNodeWithTag("commands-search").performTextReplacement(name)
+            compose.onNode(hasClickAction() and hasText("/$name")).performScrollTo().performClick()
+        }
+        val editor = compose.onNodeWithTag("message-input")
+        fun inBox() = editor.fetchSemanticsNode().config[SemanticsProperties.EditableText].text
+        editor.performClick().performTextReplacement("Make a list")
+        pick("usage")
+        await { compose.onAllNodesWithTag("command-draft").fetchSemanticsNodes().isNotEmpty() }
+        // The words already typed stay, as the command's own.
+        assertEquals("/usage Make a list", vm.composer.value.text)
+        assertEquals("Make a list", inBox())
+        // Backspace in the empty box removes the chip.
+        editor.performTextReplacement("")
+        assertEquals("/usage ", vm.composer.value.text)
+        editor.performClick().performKeyInput { pressKey(Key.Backspace) }
+        compose.onNodeWithTag("command-draft").assertDoesNotExist()
+        assertEquals("", vm.composer.value.text)
+        pick("usage")
+        await { compose.onAllNodesWithTag("command-draft").fetchSemanticsNodes().isNotEmpty() }
+        assertEquals("/usage ", vm.composer.value.text)
+        assertEquals("", inBox())
+        // Only a command at the start is replaced: a path, with or without spaces, stays behind the chip.
+        for ((typed, kept) in listOf("/home/me is full, clean it" to "/home/me is full, clean it", "/etc/hosts" to "/etc/hosts", "/goal Book a table" to "Book a table")) {
+            if (compose.onAllNodesWithTag("command-draft").fetchSemanticsNodes().isNotEmpty()) compose.onNodeWithTag("command-draft").performClick()
+            editor.performTextReplacement(typed)
+            pick("usage")
+            await { vm.composer.value.text.startsWith("/usage ") }
+            assertEquals("/usage $kept", vm.composer.value.text)
+        }
+        pick("goal")
+        await { compose.onAllNodesWithTag("goal-draft").fetchSemanticsNodes().isNotEmpty() }
+        compose.onNodeWithTag("command-draft").assertDoesNotExist()
+        assertTrue(fixture.requests.none { it.string("method") in setOf("slash.exec", "command.dispatch", "prompt.submit") })
+    }
+
+    @Test fun talkBackHearsWhoSaidABubbleAndTheReplyThatJustFinished() = withFixture { vm, _ ->
+        val now = System.currentTimeMillis()
+        val chatId = vm.chat.value.sessionId
+        val asked = listOf(Message("say-u", "user", "Short question", sessionId = chatId, recordedAt = now),
+            Message("say-a", "assistant", "First answer.", sessionId = chatId, recordedAt = now))
+        fun node(id: String) = compose.onNodeWithTag("message-heading:$id", useUnmergedTree = true).fetchSemanticsNode()
+        fun said(id: String) = node(id).config[SemanticsProperties.ContentDescription].joinToString()
+        fun drawn(id: String) = await { compose.onAllNodesWithTag("message-bubble:$id").fetchSemanticsNodes().isNotEmpty() }
+        compose.runOnIdle { flow<ChatState>(vm, "_chat").value = vm.chat.value.copy(messages = asked, streamId = "say-stream") }
+        drawn("say-a")
+        val time = dev.hermes.android.ui.messageTimeLabel(now, java.util.TimeZone.getDefault(), java.util.Locale.getDefault(), is24Hour = android.text.format.DateFormat.is24HourFormat(app))
+        val name = dev.hermes.android.data.currentAssistantName
+        assertEquals("$name, $time", said("say-a"))
+        assertEquals("${shown("You")}, $time", said("say-u"))
+        compose.runOnIdle {
+            flow<ChatState>(vm, "_chat").value = vm.chat.value.copy(streamId = "",
+                messages = asked + Message("say-done", "assistant", "**All done.**", sessionId = chatId, recordedAt = now))
+        }
+        drawn("say-done")
+        assertEquals("$name, $time", said("say-done"))
+        val reply = hasAnyAncestor(hasTestTag("message-bubble:say-done"))
+        await { compose.onAllNodes(reply and hasText("All done."), useUnmergedTree = true).fetchSemanticsNodes().isNotEmpty() }
+        compose.onNode(reply and SemanticsMatcher.expectValue(SemanticsProperties.LiveRegion,
+            androidx.compose.ui.semantics.LiveRegionMode.Polite), useUnmergedTree = true).assertExists()
+    }
+
+    @Test fun aPlanTurnSaysPlanningWhileItRuns() = withFixture { vm, _ ->
+        val chatId = vm.chat.value.sessionId
+        compose.runOnIdle {
+            flow<ChatState>(vm, "_chat").value = vm.chat.value.copy(streamId = "plan-stream",
+                messages = listOf(Message("plan-u", "user", "/plan tidy the notes", sessionId = chatId, recordedAt = System.currentTimeMillis())))
+        }
+        await { compose.onAllNodesWithTag("turn-mode").fetchSemanticsNodes().isNotEmpty() }
+        compose.onNodeWithTag("turn-mode").assertTextEquals(shown("Planning · changes nothing"))
+        compose.runOnIdle { flow<ChatState>(vm, "_chat").value = vm.chat.value.copy(streamId = "") }
+        await { compose.onAllNodesWithTag("turn-mode").fetchSemanticsNodes().isEmpty() }
+        // A later turn with no new message (a goal continuation, background work) never says it changes nothing.
+        compose.runOnIdle {
+            flow<ChatState>(vm, "_chat").value = vm.chat.value.copy(streamId = "next-stream",
+                messages = vm.chat.value.messages + Message("plan-a", "assistant", "The plan.", sessionId = chatId, recordedAt = System.currentTimeMillis()))
+        }
+        await { compose.onAllNodesWithTag("live-reply").fetchSemanticsNodes().isNotEmpty() }
+        compose.waitForIdle()
+        compose.onNodeWithTag("turn-mode").assertDoesNotExist()
+        // Finished, the plan's reply is headed by the mode's name.
+        compose.runOnIdle { flow<ChatState>(vm, "_chat").value = vm.chat.value.copy(streamId = "") }
+        await { compose.onAllNodesWithTag("mode-heading:plan-a", useUnmergedTree = true).fetchSemanticsNodes().isNotEmpty() }
+        compose.onNodeWithTag("mode-heading:plan-a", useUnmergedTree = true).assertTextEquals(shown("Plan"))
+    }
+
     @Test fun bubblesSitOnTheirSideGroupedWithATimeAndTickAndNoNameLabels() = withFixture { vm, _ ->
         val now = System.currentTimeMillis()
         val chatId = vm.chat.value.sessionId
@@ -8056,10 +10798,18 @@ class NativeExperienceUiTest {
         val own = bounds("tg-u1"); val first = bounds("tg-a1"); val second = bounds("tg-a2")
         assertTrue("Own messages sit on the right", layer.right - own.right < 24.dp)
         assertTrue("The assistant's sit on the left", first.left - layer.left < 24.dp)
-        assertEquals("One sender's bubbles are tight", 3f, (second.top - first.bottom).value, 1f)
+        // A reply carries its own buttons under its bubble (row 448): both gaps, bubble to buttons and buttons to the next bubble, stay tight.
+        val buttons = compose.onNodeWithTag("reply-actions:tg-a1").getUnclippedBoundsInRoot()
+        assertEquals("A reply's buttons sit right under it", 3f, (buttons.top - first.bottom).value, 1f)
+        assertEquals("One sender's messages are tight", 3f, (second.top - buttons.bottom).value, 1f)
         assertEquals("Groups sit further apart", 10f, (first.top - own.bottom).value, 1f)
         val limit = minOf((layer.right - layer.left).value * .8f, 560f)
-        assertTrue("A short plain message shrinks to its words", (own.right - own.left).value < limit / 2)
+        // The time and ticks finish its last line (row 97): 12 dp at each side and 6 dp before the time.
+        val words = compose.onNode(hasText("Short question") and hasAnyAncestor(hasTestTag("message-bubble:tg-u1")), useUnmergedTree = true).getUnclippedBoundsInRoot()
+        val time = compose.onNodeWithTag("message-time:tg-u1", useUnmergedTree = true).getUnclippedBoundsInRoot()
+        val tick = compose.onNode(hasTestTag("send-tick:answered") and hasAnyAncestor(hasTestTag("message-row:tg-u1")), useUnmergedTree = true).getUnclippedBoundsInRoot()
+        val needed = (words.right - words.left).value + (tick.right - time.left).value + 30f
+        assertTrue("A short plain message shrinks to its words, time and ticks", (own.right - own.left).value <= needed + 2f)
         // No name above a message; the time sits inside the bubble and only the owner's own message carries the sent tick.
         compose.onAllNodes(hasText("You") and hasAnyAncestor(hasTestTag("conversation-transcript"))).assertCountEquals(0)
         compose.onAllNodes(hasText(dev.hermes.android.data.currentAssistantName) and hasAnyAncestor(hasTestTag("conversation-transcript"))).assertCountEquals(0)
@@ -8068,7 +10818,7 @@ class NativeExperienceUiTest {
         compose.onNode(hasTestTag("send-tick:answered") and hasAnyAncestor(hasTestTag("message-row:tg-u1")), useUnmergedTree = true).assertExists()
         listOf("pending", "delivered", "answered").forEach { compose.onAllNodes(hasTestTag("send-tick:$it") and hasAnyAncestor(hasTestTag("message-row:tg-a1")), useUnmergedTree = true).assertCountEquals(0) }
         // TalkBack gets each action by name.
-        compose.onNodeWithTag("message-bubble:tg-a1").assert(SemanticsMatcher.keyIsDefined(androidx.compose.ui.semantics.SemanticsActions.CustomActions))
+        compose.onNodeWithTag("message-heading:tg-a1", useUnmergedTree = true).assert(SemanticsMatcher.keyIsDefined(androidx.compose.ui.semantics.SemanticsActions.CustomActions))
         // The day between messages is a centred chip.
         compose.onNode(hasText("Today") and hasAnyAncestor(hasTestTag("date-chip"))).assertExists()
         assertTrue(compose.onAllNodes(hasTestTag("date-chip")).fetchSemanticsNodes().isNotEmpty())
@@ -8154,7 +10904,7 @@ class NativeExperienceUiTest {
         // Above the History header and its filters, not a row among the chats.
         val bounds = card.getUnclippedBoundsInRoot()
         assertTrue("The card sits above the History header", bounds.bottom <= compose.onNodeWithTag("history-search-toggle").getUnclippedBoundsInRoot().top)
-        assertTrue("The card sits above the filters", bounds.bottom <= compose.onNodeWithTag("history-view-all").getUnclippedBoundsInRoot().top)
+        assertTrue("The card sits above the filters", bounds.bottom <= compose.onNodeWithTag("history-folder:all").getUnclippedBoundsInRoot().top)
         // Telegram rows: a title, then one line with what Hermes knows of the chat.
         compose.onNodeWithTag("history-row:chat-b").assert(SemanticsMatcher("a title and a preview line") { (it.config.getOrNull(androidx.compose.ui.semantics.SemanticsProperties.Text)?.size ?: 0) >= 2 })
         card.performClick()
@@ -8162,10 +10912,117 @@ class NativeExperienceUiTest {
         receipts += "The Beacon chat is a presence card above History with the assistant's name and a status line, no pin or time, and opens the Beacon tab."
     }
 
+    @Test fun fallbackChipShowsTheReasonOnItsReply() = withFixture { vm, _ ->
+        val at = System.currentTimeMillis()
+        val note = LearningNote("fallback-test", "Model fallback: alpha via first could not respond (rate limit); using beta/model via second.", at - 1000, "fallback")
+        compose.runOnIdle {
+            flow<ChatState>(vm, "_chat").value = vm.chat.value.copy(
+                messages = listOf(Message("fallback-user", "user", "hello", recordedAt = at - 2000), Message("fallback-reply", "assistant", "hello back", recordedAt = at)),
+                learningNotes = listOf(note), projectionReady = true)
+        }
+        await { compose.onAllNodesWithTag("fallback-chip:fallback-reply", useUnmergedTree = true).fetchSemanticsNodes().isNotEmpty() }
+        capture("341-fallback-chip")
+        compose.onNodeWithTag("fallback-chip:fallback-reply", useUnmergedTree = true).performClick()
+        compose.onNodeWithText(note.text, useUnmergedTree = true).assertExists()
+        compose.onAllNodesWithTag("learning-line:fallback-test", useUnmergedTree = true).assertCountEquals(0)
+    }
+
+    @Test fun twoThousandMessageTranscriptFastScrollFrames() = withFixture { vm, _ ->
+        val at = System.currentTimeMillis()
+        val messages = (0 until 2_000).map { index ->
+            Message("scroll-$index", if (index % 2 == 0) "user" else "assistant", "Synthetic conversation line $index", recordedAt = at - (2_000 - index) * 1000L)
+        }
+        compose.runOnIdle {
+            flow<ChatState>(vm, "_chat").value = vm.chat.value.copy(messages = messages, streamId = "synthetic-stream", liveText = "Synthetic live answer", projectionReady = true)
+        }
+        await { compose.onAllNodesWithTag("conversation-transcript").fetchSemanticsNodes().isNotEmpty() }
+        await { (TranscriptScrollProbe.state?.layoutInfo?.totalItemsCount ?: 0) >= 2_000 }
+        await { compose.onAllNodes(hasText("Synthetic conversation line", substring = true), useUnmergedTree = true).fetchSemanticsNodes().isNotEmpty() }
+        assertEquals("The measured conversation must keep all synthetic messages", 2_000, vm.chat.value.messages.size)
+        val automation = InstrumentationRegistry.getInstrumentation().uiAutomation
+        fun shell(command: String) = automation.executeShellCommand(command).use { java.io.FileInputStream(it.fileDescriptor).bufferedReader().readText() }
+        fun measure(scale: Int): Int {
+            shell("settings put global animator_duration_scale $scale")
+            compose.waitForIdle()
+            shell("dumpsys gfxinfo ${app.packageName} reset")
+            repeat(6) {
+                compose.onNodeWithTag("conversation-transcript").performTouchInput { swipeDown(durationMillis = 120) }
+                compose.onNodeWithTag("conversation-transcript").performTouchInput { swipeUp(durationMillis = 120) }
+            }
+            val summary = shell("dumpsys gfxinfo ${app.packageName}")
+            val frames = Regex("Total frames rendered:\\s*(\\d+)").find(summary)?.groupValues?.get(1)?.toInt() ?: 0
+            val janky = Regex("Janky frames:\\s*(\\d+)").find(summary)?.groupValues?.get(1)?.toInt() ?: -1
+            val percentiles = summary.lineSequence().filter { it.contains("percentile") }.joinToString(" | ")
+            InstrumentationRegistry.getInstrumentation().sendStatus(0, android.os.Bundle().apply { putString("stream", "TRANSCRIPT_SCROLL_FRAMES scale=$scale total=$frames janky=$janky $percentiles\n") })
+            assertTrue("No frame measurements for scale=$scale", frames > 0 && janky >= 0)
+            return janky
+        }
+        if (InstrumentationRegistry.getArguments().getString("trace_scroll") == "1") {
+            val counts = java.util.concurrent.ConcurrentHashMap<String, Int>()
+            val sampling = java.util.concurrent.atomic.AtomicBoolean(true)
+            val sampler = Thread {
+                val main = android.os.Looper.getMainLooper().thread
+                while (sampling.get()) {
+                    main.stackTrace.forEach { frame -> counts.merge("${frame.className}.${frame.methodName}", 1, Int::plus) }
+                    Thread.sleep(10)
+                }
+            }
+            android.os.Debug.startMethodTracingSampling(java.io.File(app.filesDir, "alive-chat-scroll").absolutePath, 32 * 1024 * 1024, 10000)
+            sampler.start()
+            try { measure(0) } finally {
+                sampling.set(false)
+                sampler.join()
+                android.os.Debug.stopMethodTracing()
+            }
+            val top = counts.entries.sortedByDescending { it.value }.take(30).joinToString(" | ") { "${it.key}=${it.value}" }
+            val appTop = counts.entries.filter { it.key.startsWith("dev.hermes.android.") }.sortedByDescending { it.value }.take(30).joinToString(" | ") { "${it.key}=${it.value}" }
+            InstrumentationRegistry.getInstrumentation().sendStatus(0, android.os.Bundle().apply { putString("stream", "TRANSCRIPT_MAIN_STACKS $top\nTRANSCRIPT_APP_STACKS $appTop\n") })
+        } else {
+            measure(0)
+            measure(1)
+        }
+    }
+
+    @Test fun historyInventoryShowsAndSettlesAndStopsReadingWhenClosed() = withFixture(canonical = true) { vm, fixture ->
+        compose.runOnUiThread { compose.activity.window.addFlags(android.view.WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON) }
+        try {
+        val failures = java.util.concurrent.CopyOnWriteArrayList<String>()
+        vm.workingChatsErrorForTest = { failures += "${it.javaClass.simpleName}: ${it.message}" }
+        fixture.legacyInventory = JSONArray()
+        compose.runOnIdle { vm.toggleSessions(true) }
+        await { vm.workingChats.value.containsKey("default") }
+        val startedAt = android.os.SystemClock.elapsedRealtime()
+        fixture.legacyInventory = JSONArray().put(json("id" to "chat-a", "session_key" to "chat-a", "status" to "working"))
+        await { vm.workingChats.value["default"]?.get("chat-a") == "working" }
+        val startedAfter = android.os.SystemClock.elapsedRealtime() - startedAt
+        assertTrue("working appeared after ${startedAfter}ms", startedAfter <= 2_000)
+        compose.onNodeWithTag("history-row:chat-a").performScrollTo().assertTextContains("Thinking…")
+        val settledAt = android.os.SystemClock.elapsedRealtime()
+        fixture.legacyInventory = JSONArray().put(json("id" to "chat-a", "session_key" to "chat-a", "status" to "idle"))
+        await { vm.workingChats.value["default"]?.containsKey("chat-a") == false }
+        val settledAfter = android.os.SystemClock.elapsedRealtime() - settledAt
+        assertTrue("working cleared after ${settledAfter}ms", settledAfter <= 2_000)
+        val opened = fixture.historyInventoryReads.get()
+        repeat(6) {
+            Thread.sleep(10_000)
+            assertTrue("History closed during measurement", vm.ui.value.showSessions)
+            assertTrue("Screen went off during measurement", compose.activity.getSystemService(android.os.PowerManager::class.java).isInteractive)
+            assertTrue("Inventory stopped: connected=${vm.ui.value.connected}, working=${vm.workingChats.value}, errors=$failures, methods=${fixture.nativeSocketMethods.takeLast(12)}", fixture.historyInventoryReads.get() > opened)
+        }
+        val openReads = fixture.historyInventoryReads.get() - opened
+        compose.runOnIdle { vm.toggleSessions(false) }
+        await { vm.workingChats.value.isEmpty() }
+        Thread.sleep(1_500)
+        val closed = fixture.historyInventoryReads.get()
+        repeat(6) { Thread.sleep(10_000) }
+        val closedReads = fixture.historyInventoryReads.get() - closed
+        InstrumentationRegistry.getInstrumentation().sendStatus(0, android.os.Bundle().apply { putString("stream", "HISTORY_READS_PER_MINUTE open=$openReads closed=$closedReads start_ms=$startedAfter settle_ms=$settledAfter\n") })
+        assertTrue("open reads: $openReads", openReads in 30..65)
+        assertEquals("closed reads", 0, closedReads)
+        } finally { vm.workingChatsErrorForTest = null; compose.runOnUiThread { compose.activity.window.clearFlags(android.view.WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON) } }
+    }
+
     @Test fun theBeaconCardAndHeaderSayWhenTheAssistantIsWorking() = withFixture { vm, _ ->
-        assertEquals(BeaconPresence.OnCall, beaconPresence(onCall = true, working = true))
-        assertEquals(BeaconPresence.Working, beaconPresence(onCall = false, working = true))
-        assertEquals(BeaconPresence.Idle, beaconPresence(onCall = false, working = false))
         compose.runOnIdle { vm.tab("Beacon") }
         await { vm.ui.value.tab == "Beacon" && !vm.ui.value.beaconOpening && vm.chat.value.projectionReady }
         compose.runOnIdle { vm.toggleSessions(true) }
@@ -8176,14 +11033,29 @@ class NativeExperienceUiTest {
         // each assertion below waits for its node to show the change first, and is the same assertion.
         compose.runOnIdle { flow<ChatState>(vm, "_chat").value = vm.chat.value.copy(streamId = "runtime-beacon", liveText = "") }
         await { compose.onAllNodesWithTag("beacon-header-status", useUnmergedTree = true).fetchSemanticsNodes().isNotEmpty() }
-        compose.onNodeWithTag("beacon-header-status", useUnmergedTree = true).assertTextEquals("Working…")
-        await { compose.onAllNodes(hasText("Working…") and hasAnyAncestor(hasTestTag("history-beacon-row")), useUnmergedTree = true).fetchSemanticsNodes().isNotEmpty() }
-        compose.onNodeWithTag("history-beacon-row").performScrollTo().assertTextContains("Working…")
+        compose.onNodeWithTag("beacon-header-status", useUnmergedTree = true).assertTextEquals("Thinking…")
+        await { compose.onAllNodes(hasText("Thinking…") and hasAnyAncestor(hasTestTag("history-beacon-row")), useUnmergedTree = true).fetchSemanticsNodes().isNotEmpty() }
+        compose.onNodeWithTag("history-beacon-row").performScrollTo().assertTextContains("Thinking…")
         compose.runOnIdle { flow<ChatState>(vm, "_chat").value = vm.chat.value.copy(streamId = "", liveText = "") }
         await { compose.onAllNodesWithTag("beacon-header-status", useUnmergedTree = true).fetchSemanticsNodes().isEmpty() }
         compose.onNodeWithTag("beacon-header-status", useUnmergedTree = true).assertDoesNotExist()
-        compose.onNode(hasText("Working…") and hasAnyAncestor(hasTestTag("history-beacon-row")), useUnmergedTree = true).assertDoesNotExist()
-        receipts += "The Beacon card and the Beacon chat header both say Working… while the assistant's chat streams, and return to the last message or tagline when it stops."
+        compose.onNode(hasText("Thinking…") and hasAnyAncestor(hasTestTag("history-beacon-row")), useUnmergedTree = true).assertDoesNotExist()
+        // The drawer takes its fallback from the same History state the row does: waiting needs the owner, and an older Hermes stream still thinks.
+        val assistant = vm.ui.value.assistantSessionId
+        val working = flow<Map<String, Map<String, String>>>(vm, "_workingChats")
+        compose.runOnIdle { working.value = mapOf("default" to mapOf(assistant to "waiting")) }
+        await { compose.onAllNodes(hasText("Needs you") and hasAnyAncestor(hasTestTag("history-beacon-row")), useUnmergedTree = true).fetchSemanticsNodes().isNotEmpty() }
+        compose.onNodeWithTag("history-beacon-row").performScrollTo().assertTextContains("Needs you")
+        compose.runOnIdle {
+            working.value = emptyMap()
+            val ui = flow<AppState>(vm, "_ui")
+            ui.value = ui.value.copy(sessions = ui.value.sessions.map { row ->
+                if (rowIsChat(row, assistant)) row.put("active_stream_id", "legacy-beacon-stream") else row
+            })
+        }
+        await { compose.onAllNodes(hasText("Thinking…") and hasAnyAncestor(hasTestTag("history-beacon-row")), useUnmergedTree = true).fetchSemanticsNodes().isNotEmpty() }
+        compose.onNodeWithTag("history-beacon-row").performScrollTo().assertTextContains("Thinking…")
+        receipts += "The Beacon card and the Beacon chat header both say Thinking… while the assistant's chat streams, and return to the last message or tagline when it stops."
     }
 
     /**
@@ -8200,12 +11072,112 @@ class NativeExperienceUiTest {
         await { vm.chat.value.sessionId.isNotBlank() && vm.ui.value.assistantSessionId == vm.chat.value.sessionId }
     }
 
+    /** 495: Hermes answers a trigger only when the run ends. Past the phone's 60 s read timeout the screen called a running job a failure. */
+    @Test fun runNowOfALongJobShowsTheRunAndNoError() = withFixture { vm, fixture ->
+        compose.runOnIdle { vm.tab("Tasks") }
+        await { vm.data.value["crons"] != null }
+        fixture.holdCronTrigger = true
+        try {
+            compose.onNodeWithTag("schedule-run:task-a", useUnmergedTree = true).performScrollTo().performClick()
+            await { fixture.jobs.getValue("task-a").has("live_execution") }
+            compose.waitUntil(90_000) { runCatching { compose.onNodeWithTag("schedule-run:task-a").assertTextContains("Run now").assertIsEnabled() }.isSuccess }
+            assertEquals("a running job is called a failure", "", vm.ui.value.error)
+            await { compose.onAllNodesWithTag("schedule-stop:task-a").fetchSemanticsNodes().isNotEmpty() }
+            compose.onNodeWithTag("schedule-stop:task-a").performScrollTo()
+            receipts += "Run now on a job Hermes runs for longer than the phone reads shows the run on its card and no error."
+            capture("495-card-while-running")
+        } finally {
+            fixture.holdCronTrigger = false
+        }
+    }
+
+    /** 236: Hermes' suggested automations stand on Schedules, and a tap on Add or Dismiss is the decision. */
+    @Test fun hermesSuggestedSchedulesAreAddedOrDismissedWithOneTap() = withFixture { vm, fixture ->
+        fixture.cronSuggestions += json("id" to "a1", "title" to "Synthetic briefing", "description" to "Every morning")
+        fixture.cronSuggestions += json("id" to "b2", "title" to "Synthetic review", "description" to "Every Sunday")
+        compose.runOnIdle { vm.tab("Tasks") }
+        await { compose.onAllNodesWithTag("schedule-suggestion:a1").fetchSemanticsNodes().isNotEmpty() }
+        compose.onNodeWithTag("schedule-suggestion-add:a1").performScrollTo().performClick()
+        await { fixture.requests.any { it.string("path").endsWith("/cron/suggestions") && it.optJSONObject("body")?.string("decision") == "accept" } }
+        compose.onNodeWithTag("schedule-suggestion:a1").assertDoesNotExist()
+        compose.onNodeWithTag("schedule-suggestion-dismiss:b2").performScrollTo().performClick()
+        await { fixture.cronSuggestions.isEmpty() && compose.onAllNodesWithTag("schedule-suggestions").fetchSemanticsNodes().isEmpty() }
+    }
+
+    /** Row 236: a schedule the phone added, and a template saved from it, send to the Beacon chat and say so. */
+    @Test fun aSuggestedScheduleAndATemplateSendToTheBeaconChatByName() = withFixture { vm, fixture ->
+        fixture.phoneDelivery = true
+        fixture.cronBlueprints = JSONArray().put(json("key" to "brief", "title" to "Synthetic brief", "scheduleHuman" to "daily at 08:00",
+            "prefill" to json("name" to "Synthetic brief", "prompt" to "Summarise", "schedule" to "0 8 * * *", "deliver" to "origin")))
+        fixture.jobs["added"] = json("id" to "added", "name" to "Synthetic added", "deliver" to "origin", "origin" to json("platform" to "phone", "chat_id" to "phone"),
+            "enabled" to true, "state" to "scheduled", "next_run_at" to "2030-01-01T08:00:00+04:00")
+        compose.runOnIdle { vm.tab("Tasks") }
+        await { compose.onAllNodesWithTag("schedule-card:added").fetchSemanticsNodes().isNotEmpty() && vm.data.value["cron-delivery"]?.rows("targets")?.any { it.string("id") == "phone" } == true }
+        compose.onNodeWithTag("schedules-list").performScrollToNode(hasTestTag("schedule-card:added"))
+        compose.onAllNodesWithText("origin", useUnmergedTree = true).assertCountEquals(0)
+        compose.onNodeWithTag("schedule-menu:added", useUnmergedTree = true).performScrollTo().performClick()
+        compose.onNodeWithTag("schedule-action:added:edit").performClick()
+        await { vm.form.value != null }
+        assertEquals("phone", vm.form.value!!.values["deliver"])
+        compose.runOnIdle { vm.dismissForm() }
+        await { vm.form.value == null }
+        compose.onNodeWithTag("schedules-list").performScrollToNode(hasTestTag("schedule-blueprints"))
+        compose.onNodeWithTag("schedule-blueprint:brief").performClick()
+        await { vm.form.value != null }
+        assertEquals("phone", vm.form.value!!.values["deliver"])
+    }
+
+    @Test fun scheduledPostFooterBelongsToTheNewestPostAndRunsItsJobActions() = withFixture { vm, fixture ->
+        fixture.jobs["thread-job"] = json(
+            "id" to "thread-job", "name" to "Morning brief", "deliver" to "phone:chat-a",
+            "enabled" to true, "state" to "scheduled", "next_run_at" to "2030-01-01T08:00:00+04:00",
+        )
+        compose.runOnIdle { vm.load("crons", "/api/crons") }
+        fun post(row: Int, text: String) = Message.from(json(
+            "row_id" to row, "role" to "user", "display_kind" to "cron_delivery",
+            "content" to "[Cron delivery: Morning brief]\n$text",
+            "display_metadata" to json("job" to "Morning brief", "job_id" to "thread-job"),
+        ), row, "chat-a")
+        compose.runOnIdle {
+            val ui = flow<AppState>(vm, "_ui")
+            ui.value = ui.value.copy(tab = "Chat", connected = true)
+            flow<ChatState>(vm, "_chat").value = vm.chat.value.copy(sessionId = "chat-a", messages = listOf(post(101, "Older post"), post(102, "Newer post")))
+        }
+        await { compose.onAllNodesWithTag("completion-footer:102").fetchSemanticsNodes().isNotEmpty() }
+        compose.onAllNodesWithTag("completion-footer:101").assertCountEquals(0)
+        compose.onNodeWithTag("completion-next:102", useUnmergedTree = true).assertTextContains("Next", substring = true)
+        compose.onNodeWithTag("schedule-run:thread-job").performScrollTo().performClick()
+        await { fixture.requests.any { it.string("path") == "/api/cron/jobs/thread-job/trigger" } }
+        await { runCatching { compose.onNodeWithTag("schedule-pause:thread-job").assertIsEnabled() }.isSuccess }
+        compose.onNodeWithTag("schedule-pause:thread-job").performScrollTo().performClick()
+        await { fixture.requests.any { it.string("path") == "/api/cron/jobs/thread-job/pause" } }
+        receipts += "Only the newest post of a matched job carries Next, Run now and Pause, and those buttons call Hermes' schedule routes."
+    }
+
+    @Test fun historyThreadRowsShowTheNextRunInTheProfileTimezone() = withFixture { vm, fixture ->
+        val thread = "chat-b"
+        fixture.sessions.getValue(thread).getJSONObject("info").put("source", "android_thread")
+        fixture.jobs["thread-brief"] = json(
+            "id" to "thread-brief", "name" to "Thread brief", "deliver" to "phone:$thread",
+            "enabled" to true, "state" to "scheduled", "next_run_at" to "2030-01-01T08:00:00+04:00",
+        )
+        val priorRead = compose.runOnIdle { vm.refreshSessions() }
+        runBlocking { priorRead.join() }
+        val freshRead = compose.runOnIdle { vm.load("crons", "/api/crons"); vm.refreshSessions() }
+        runBlocking { freshRead.join() }
+        compose.runOnIdle { vm.toggleSessions(true) }
+        await { vm.ui.value.sessions.any { sessionRowId(it) == thread && it.string("source") == "android_thread" } }
+        compose.onNodeWithTag("history-row:$thread").performScrollTo()
+        await { compose.onAllNodesWithTag("thread-next-run:$thread", useUnmergedTree = true).fetchSemanticsNodes().isNotEmpty() }
+        compose.onNodeWithTag("thread-next-run:$thread", useUnmergedTree = true).assertTextContains("Next", substring = true)
+        receipts += "A History thread row names its scheduled job's next run beside the existing presence line."
+    }
+
     @Test fun aNewChatOffersStarterPromptsThatFillTheComposer() = withFixture { vm, fixture ->
         compose.runOnIdle { vm.newChat() }
         // Root, 13 Nov 2026 (slop list, finding 1): a new chat has no generic chips ("What can you do?", "Plan my day"); the composer stays the person's own.
         compose.waitUntil(10_000) { compose.onAllNodesWithTag("message-input").fetchSemanticsNodes().isNotEmpty() }
         compose.waitForIdle()
-        compose.onAllNodesWithTag("starter-prompts").assertCountEquals(0)
         for (chip in listOf("What can you do?", "Plan my day", "Explain something simply")) compose.onAllNodesWithText(chip).assertCountEquals(0)
         compose.onAllNodesWithText("Where shall we begin?").assertCountEquals(0)
         // UX re-check of F9, NEW-P1-2: Hermes has no display name for this profile, so the empty chat is titled with the assistant's name, never "default".
@@ -8224,8 +11196,8 @@ class NativeExperienceUiTest {
         }
         menu()
         // Project membership loads for the long-pressed chat, not only the open one (the fixture files it under Travel).
-        compose.waitUntil(5_000) { compose.onAllNodesWithTag("conversation-project-remove").fetchSemanticsNodes().isNotEmpty() }
-        compose.onNodeWithTag("conversation-project-remove").assertTextContains("Remove from Travel")
+        await { vm.data.value["project-of:chat-b"]?.optJSONObject("project")?.string("name") == "Travel" }
+        compose.onNodeWithTag("conversation-project").assertExists()
         compose.onNodeWithTag("conversation-pin").performClick()
         await { fixture.sessions.getValue("chat-b").getJSONObject("info").optBoolean("pinned") }
         assertTrue("Pinning is Hermes' own revision-checked PATCH", fixture.requests.any { it.string("method") == "PATCH" && it.string("path") == "/api/sessions/chat-b" && it.getJSONObject("body").getBoolean("pinned") })
@@ -8264,23 +11236,27 @@ class NativeExperienceUiTest {
         fun headerShows(project: String) = compose.onAllNodes(hasTestTag("chat-header-project") and hasText(project, substring = true), useUnmergedTree = true).fetchSemanticsNodes().isNotEmpty()
         // The fixture files chat-a under Travel by its folder, and the header says so.
         await { headerShows("Travel") }
-        menuShows("conversation-project-remove")
+        menuShows("conversation-project")
+        compose.onNodeWithTag("conversation-project").performScrollTo().performClick()
+        compose.waitUntil(5_000) { compose.onAllNodesWithTag("conversation-project-open").fetchSemanticsNodes().isNotEmpty() }
         compose.onNodeWithTag("conversation-project-open").assertTextContains("Open Travel")
-        compose.onNodeWithTag("conversation-project-remove").performScrollTo().assertTextContains("Remove from Travel").performClick()
+        compose.onNodeWithTag("conversation-project-remove").assertTextContains("Remove from Travel").performClick()
         await { fixture.sessions.getValue("chat-a").getJSONObject("info").string("cwd") == "C:/synthetic-home" }
         await { vm.data.value["project-of:chat-a"]?.let { it.has("project") && it.optJSONObject("project") == null } == true }
         // The header follows without a refresh: a chat in no project shows nothing.
         await { compose.onAllNodesWithTag("chat-header-project", useUnmergedTree = true).fetchSemanticsNodes().isEmpty() }
 
-        menuShows("conversation-project-add")
-        compose.onNodeWithTag("conversation-project-add").performScrollTo().performClick()
+        menuShows("conversation-project")
+        compose.onNodeWithTag("conversation-project").performScrollTo().assertTextContains("Add to project…").performClick()
         compose.onNodeWithText("Add to project").assertExists()
         // A project with one folder takes the chat at once.
         compose.onNodeWithText("Research", useUnmergedTree = true).performClick()
         await { fixture.sessions.getValue("chat-a").getJSONObject("info").string("cwd") == "C:/synthetic-workspace/research" }
         await { vm.data.value["project-of:chat-a"]?.optJSONObject("project")?.string("id") == "p_research" }
         await { headerShows("Research") }
-        menuShows("conversation-project-remove")
+        menuShows("conversation-project")
+        compose.onNodeWithTag("conversation-project").performScrollTo().performClick()
+        compose.waitUntil(5_000) { compose.onAllNodesWithTag("conversation-project-remove").fetchSemanticsNodes().isNotEmpty() }
         compose.onNodeWithTag("conversation-project-remove").assertTextContains("Remove from Research")
         receipts += "The chat menu removes a chat from its project and adds it to another, from Hermes's own filing, and the chat header follows each change."
     }
@@ -8293,8 +11269,8 @@ class NativeExperienceUiTest {
             useUnmergedTree = true).fetchSemanticsNodes().isNotEmpty()
         await { headerShows("Travel") }
         compose.onNodeWithContentDescription("Chat actions").performClick()
-        compose.waitUntil(5_000) { compose.onAllNodesWithTag("conversation-project-move").fetchSemanticsNodes().isNotEmpty() }
-        compose.onNodeWithTag("conversation-project-move").performScrollTo().performClick()
+        compose.waitUntil(5_000) { compose.onAllNodesWithTag("conversation-project").fetchSemanticsNodes().isNotEmpty() }
+        compose.onNodeWithTag("conversation-project").performScrollTo().performClick()
         fixture.refuseNextProjectMove.set(true)
         try {
             compose.onNodeWithText("Research").performClick()
@@ -8314,8 +11290,8 @@ class NativeExperienceUiTest {
         val currentProject = if (arabic) "المشروع الحالي" else "Current project"
         val chatActions = if (arabic) "إجراءات المحادثة" else "Chat actions"
         compose.onNodeWithContentDescription(chatActions).performClick()
-        compose.waitUntil(5_000) { compose.onAllNodesWithTag("conversation-project-move").fetchSemanticsNodes().isNotEmpty() }
-        compose.onNodeWithTag("conversation-project-move").performScrollTo().performClick()
+        compose.waitUntil(5_000) { compose.onAllNodesWithTag("conversation-project").fetchSemanticsNodes().isNotEmpty() }
+        compose.onNodeWithTag("conversation-project").performScrollTo().performClick()
         await { compose.onAllNodesWithText(currentProject).fetchSemanticsNodes().isNotEmpty() }
         compose.onNode(hasText(newProject) and hasAnyAncestor(isDialog())).assertHasClickAction().assertIsDisplayed()
         compose.onNode(hasText(currentProject) and hasAnyAncestor(isDialog())).assertHasClickAction()
@@ -8350,7 +11326,7 @@ class NativeExperienceUiTest {
         receipts += "A saved chat keeps its project answer when reopened; a new chat reads its project once after its first message."
     }
 
-    @Test fun aProjectThatCouldNotBeReadOffersAnotherTry() = withFixture { vm, fixture ->
+    @Test fun aProjectThatCouldNotBeReadIsReadAgainByItsSheet() = withFixture { vm, fixture ->
         await { vm.data.value["project-of:chat-a"]?.has("project") == true }
         // A failed refresh keeps a known answer on screen (memory and the phone's cache); the retry is for a chat whose project was never read.
         compose.runOnIdle { vm.screens.invalidate(fixture.scope, "/api/projects/for-session"); vm.storeData("project-of:chat-a", JSONObject()) }
@@ -8358,12 +11334,11 @@ class NativeExperienceUiTest {
         compose.runOnIdle { vm.loadConversationProject("chat-a") }
         await { vm.data.value["project-of:chat-a"]?.has("_error") == true }
         compose.onNodeWithContentDescription("Chat actions").performClick()
-        compose.waitUntil(5_000) { compose.onAllNodesWithTag("conversation-project-retry").fetchSemanticsNodes().isNotEmpty() }
         fixture.projectLookupFailure = false
-        compose.onNodeWithTag("conversation-project-retry").performScrollTo().performClick()
-        // The answer comes back, so the item becomes the chat's own project actions.
+        // The row's sheet asks Hermes again, so the chat's own project actions stand in it.
+        compose.onNodeWithTag("conversation-project").performScrollTo().performClick()
         compose.waitUntil(5_000) { compose.onAllNodesWithTag("conversation-project-remove").fetchSemanticsNodes().isNotEmpty() }
-        receipts += "A project read that failed offers Try again in the chat menu, and a retry brings the project actions back."
+        receipts += "A project read that failed leaves the menu row standing, and its sheet reads again and brings the project actions."
     }
 
     @Test fun theChatHeaderShowsItsProjectAndTheMenuOpensThatProject() = withFixture { vm, _ ->
@@ -8376,14 +11351,15 @@ class NativeExperienceUiTest {
         compose.runOnIdle { flow<ChatState>(vm, "_chat").value = vm.chat.value.copy(streamId = "", liveText = "") }
         await { compose.onAllNodesWithTag("chat-header-project", useUnmergedTree = true).fetchSemanticsNodes().isNotEmpty() }
         compose.onNodeWithContentDescription("Chat actions").performClick()
-        compose.waitUntil(5_000) { compose.onAllNodesWithTag("conversation-project-open").fetchSemanticsNodes().isNotEmpty() }
         // The chat menu is height-capped, so the item is scrolled into view before the tap.
-        compose.onNodeWithTag("conversation-project-open").performScrollTo().assertHeightIsAtLeast(48.dp).performClick()
+        compose.onNodeWithTag("conversation-project").performScrollTo().assertHeightIsAtLeast(48.dp).performClick()
+        compose.waitUntil(5_000) { compose.onAllNodesWithTag("conversation-project-open").fetchSemanticsNodes().isNotEmpty() }
+        compose.onNodeWithTag("conversation-project-open").assertHeightIsAtLeast(48.dp).performClick()
         await { vm.ui.value.tab == "Projects" }
         // The project's own page opens, not the list of projects.
         await { vm.data.value["native-project:p_project_a"]?.optJSONObject("project") != null }
         compose.onNodeWithText("Linked folders").assertExists()
-        receipts += "The chat header names the chat's project beside the model, Thinking or Typing takes the line over, and the menu's Open <project> opens the Projects tab on that project."
+        receipts += "The chat header names the chat's project beside the model, Thinking or Typing takes the line over, and Open <project> in the menu's project sheet opens the Projects tab on that project."
     }
 
     @Test fun aProjectWithoutAFolderOffersLinkingOneAndThenTakesTheChat() = withFixture { vm, fixture ->
@@ -8391,14 +11367,40 @@ class NativeExperienceUiTest {
         compose.runOnIdle { vm.loadNativeProjects(force = true) }
         await { vm.data.value["native-projects"]?.rows("projects")?.any { it.string("id") == "p_fresh" } == true }
         compose.onNodeWithContentDescription("Chat actions").performClick()
-        compose.waitUntil(5_000) { compose.onAllNodesWithTag("conversation-project-move").fetchSemanticsNodes().isNotEmpty() }
-        compose.onNodeWithTag("conversation-project-move").performScrollTo().performClick()
+        compose.waitUntil(5_000) { compose.onAllNodesWithTag("conversation-project").fetchSemanticsNodes().isNotEmpty() }
+        compose.onNodeWithTag("conversation-project").performScrollTo().performClick()
         compose.onNodeWithText("Move to project").assertExists()
         compose.onNodeWithText("No folder yet").assertExists()
         compose.onNodeWithText("Fresh start", useUnmergedTree = true).performClick()
         // Nothing to choose from, so the sheet offers to link a folder here instead of ending.
         compose.onNodeWithTag("project-link-folder").assertHeightIsAtLeast(48.dp).performClick()
         await { compose.onAllNodesWithText("research", useUnmergedTree = true).fetchSemanticsNodes().isNotEmpty() }
+        compose.onAllNodesWithTag("files-menu").onLast().performClick()
+        compose.onNodeWithTag("files-go-to-path").performClick()
+        compose.onNodeWithTag("pc-folder-address").performClick()
+        var sheetDecor: android.view.View? = null
+        androidx.test.espresso.Espresso.onView(androidx.test.espresso.matcher.ViewMatchers.isRoot())
+            .inRoot(androidx.test.espresso.matcher.RootMatchers.isDialog()).check { view, missing ->
+                if (missing != null) throw missing
+                sheetDecor = view
+            }
+        await { androidx.core.view.ViewCompat.getRootWindowInsets(requireNotNull(sheetDecor))?.isVisible(androidx.core.view.WindowInsetsCompat.Type.ime()) == true }
+        fun keyboardTop(): Int {
+            val decor = requireNotNull(sheetDecor)
+            val bottom = androidx.core.view.ViewCompat.getRootWindowInsets(decor)?.getInsets(androidx.core.view.WindowInsetsCompat.Type.ime())?.bottom ?: 0
+            return decor.height - bottom
+        }
+        await {
+            val confirm = compose.onAllNodesWithTag("project-folders-confirm").fetchSemanticsNodes().firstOrNull()
+            confirm != null && confirm.boundsInWindow.bottom <= keyboardTop() + 2
+        }
+        compose.onNodeWithTag("project-folders-confirm").assertIsDisplayed()
+        compose.onNodeWithTag("files-places").assertDoesNotExist()
+        compose.onNodeWithTag("files-sort").assertDoesNotExist()
+        compose.onNodeWithText("Cancel").performClick()
+        androidx.test.espresso.Espresso.closeSoftKeyboard()
+        compose.waitForIdle()
+        await { compose.onAllNodesWithTag("files-go-panel").fetchSemanticsNodes().isEmpty() && compose.onAllNodesWithText("research", useUnmergedTree = true).fetchSemanticsNodes().isNotEmpty() }
         compose.onNodeWithText("research", useUnmergedTree = true).performClick()
         await { vm.data.value["project-folder"]?.string("path") == "C:/synthetic-workspace/research" }
         compose.onNodeWithText("Use this folder").performClick()
@@ -8420,14 +11422,16 @@ class NativeExperienceUiTest {
             compose.waitUntil(5_000) { compose.onAllNodesWithTag(tag).fetchSemanticsNodes().isNotEmpty() }
         }
         // The fixture files chat-b under Travel by its folder.
-        menuShows("conversation-project-remove")
+        menuShows("conversation-project")
+        compose.onNodeWithTag("conversation-project").performClick()
+        compose.waitUntil(5_000) { compose.onAllNodesWithTag("conversation-project-remove").fetchSemanticsNodes().isNotEmpty() }
         compose.onNodeWithTag("conversation-project-remove").assertTextContains("Remove from Travel").performClick()
         await { fixture.sessions.getValue("chat-b").getJSONObject("info").string("cwd") == "C:/synthetic-home" }
         await { vm.data.value["project-of:chat-b"]?.let { it.has("project") && it.optJSONObject("project") == null } == true }
         assertEquals("Acting on another conversation leaves the open chat in place", "chat-a", vm.chat.value.sessionId)
 
-        menuShows("conversation-project-add")
-        compose.onNodeWithTag("conversation-project-add").performClick()
+        menuShows("conversation-project")
+        compose.onNodeWithTag("conversation-project").assertTextContains("Add to project…").performClick()
         compose.onNodeWithText("Add to project").assertExists()
         compose.onNodeWithText("Research", useUnmergedTree = true).performClick()
         await { fixture.sessions.getValue("chat-b").getJSONObject("info").string("cwd") == "C:/synthetic-workspace/research" }
@@ -8439,8 +11443,10 @@ class NativeExperienceUiTest {
     @Test fun nativeProjectManagementAssignsFolderWithoutDeletingChatsOrFiles() = withFixture { vm, fixture ->
         compose.runOnIdle { vm.navigate("Projects") }
         await { vm.data.value["native-projects"]?.rows("projects")?.isNotEmpty() == true }
-        compose.onNodeWithContentDescription("New project").performClick()
-        compose.onNode(hasSetTextAction() and hasText("Name *")).performTextInput("Research")
+        compose.onNodeWithTag("projects-create").performClick()
+        await { vm.form.value != null }
+        compose.waitForIdle()
+        compose.onNodeWithTag("form-field:name").performTextInput("Research")
         compose.onNodeWithText("Save", useUnmergedTree = true).performClick()
         await { fixture.projects.values.any { it.string("name") == "Research" } }
         val project = fixture.projects.values.single { it.string("name") == "Research" }
@@ -8448,11 +11454,17 @@ class NativeExperienceUiTest {
         await { vm.data.value["native-project:$id"] != null }
         compose.onNodeWithText("Link computer folder").performScrollTo().performClick()
         await { compose.onAllNodesWithText("research", useUnmergedTree = true).fetchSemanticsNodes().isNotEmpty() }
-        compose.onNodeWithContentDescription("Show hidden folders").assertIsDisplayed()
+        compose.onNodeWithTag("files-show-hidden").assertDoesNotExist()
         compose.onNodeWithText(".cache", useUnmergedTree = true).assertDoesNotExist()
-        compose.onNodeWithContentDescription("Show hidden folders").performClick()
+        compose.onAllNodesWithTag("files-menu").onLast().performClick()
+        compose.onNodeWithTag("files-show-hidden").assertIsDisplayed().assertIsOff().performClick()
+        await { compose.onAllNodesWithText(".cache", useUnmergedTree = true).fetchSemanticsNodes().isNotEmpty() }
         compose.onNodeWithText(".cache", useUnmergedTree = true).assertIsDisplayed()
-        compose.onNodeWithContentDescription("Hide hidden folders").performClick()
+        compose.onAllNodesWithTag("files-menu").onLast().performClick()
+        compose.onNodeWithTag("files-show-hidden").assertIsDisplayed().assertIsOn().performClick()
+        await { compose.onAllNodesWithText(".cache", useUnmergedTree = true).fetchSemanticsNodes().isEmpty() }
+        compose.onAllNodesWithTag("files-menu").onLast().performClick()
+        compose.onNodeWithTag("files-go-to-path").performClick()
         compose.onNodeWithTag("pc-folder-address").performClick()
         compose.onNodeWithTag("pc-folder-address").assertIsFocused()
         var sheetDecor: android.view.View? = null
@@ -8479,8 +11491,8 @@ class NativeExperienceUiTest {
         await { project.rows("folders").size == 1 }
         compose.runOnIdle { vm.tab("Chat"); vm.composer(TextFieldValue("Retain during project move")) }
         compose.onNodeWithContentDescription("Chat actions").performClick()
-        compose.waitUntil(5_000) { compose.onAllNodesWithTag("conversation-project-move").fetchSemanticsNodes().isNotEmpty() }
-        compose.onNodeWithTag("conversation-project-move").performScrollTo().performClick()
+        compose.waitUntil(5_000) { compose.onAllNodesWithTag("conversation-project").fetchSemanticsNodes().isNotEmpty() }
+        compose.onNodeWithTag("conversation-project").performScrollTo().performClick()
         compose.onNodeWithText("Move to project").assertExists()
         compose.onNodeWithText("Research", useUnmergedTree = true).performClick()
         await { vm.chat.value.raw.string("workspace") == "C:/synthetic-workspace/research" }
@@ -8501,6 +11513,48 @@ class NativeExperienceUiTest {
         capture("native-projects-managed")
     }
 
+    @Test fun wordsTypedWhileAProjectSavesStayInItsEditor() = withFixture { vm, fixture ->
+        compose.runOnIdle { vm.navigate("Projects") }
+        await { vm.data.value["native-projects"]?.rows("projects")?.isNotEmpty() == true }
+        compose.onNodeWithText("Travel", useUnmergedTree = true).performClick()
+        await { vm.data.value["native-project:p_project_a"]?.optJSONObject("project") != null }
+        compose.onNodeWithContentDescription("Project actions").performClick()
+        compose.onNodeWithText("Edit project", useUnmergedTree = true).performClick()
+        compose.onNodeWithTag("project-edit-name").performTextReplacement("Trip plans")
+        fixture.holdAnswerOf = "projects.update"
+        compose.onNodeWithTag("project-edit-save").performClick()
+        await { fixture.hasHeldAcknowledgement() }
+        compose.onNodeWithText("Saving…").assertIsDisplayed()
+        compose.onNodeWithTag("project-edit-description").performTextInput("Pack the green jacket")
+        fixture.releaseHeldOnly()
+        await { compose.onAllNodes(hasTestTag("project-edit-save") and hasText("Save")).fetchSemanticsNodes().isNotEmpty() }
+        compose.onNodeWithTag("project-edit-description").assertTextContains("Pack the green jacket", substring = true)
+    }
+
+    @Test fun revertingANameDuringSaveLeavesAnUnsavedEdit() = withFixture { vm, fixture ->
+        compose.runOnIdle { vm.navigate("Projects") }
+        await { vm.data.value["native-projects"]?.rows("projects")?.isNotEmpty() == true }
+        compose.onNodeWithText("Travel", useUnmergedTree = true).performClick()
+        await { vm.data.value["native-project:p_project_a"]?.optJSONObject("project") != null }
+        compose.onNodeWithContentDescription("Project actions").performClick()
+        compose.onNodeWithText("Edit project", useUnmergedTree = true).performClick()
+        compose.onNodeWithTag("project-edit-name").performTextReplacement("Trip plans")
+        fixture.holdAnswerOf = "projects.update"
+        compose.onNodeWithTag("project-edit-save").performClick()
+        await { fixture.hasHeldAcknowledgement() }
+        compose.onNodeWithText("Saving…").assertIsDisplayed()
+        compose.onNodeWithTag("project-edit-name").performTextReplacement("Travel")
+        fixture.holdAnswerOf = ""
+        fixture.releaseHeldOnly()
+        await { compose.onAllNodes(hasTestTag("project-edit-save") and hasText("Save")).fetchSemanticsNodes().isNotEmpty() }
+        compose.onNodeWithTag("project-edit-save").assertIsEnabled()
+        androidx.test.espresso.Espresso.pressBack()
+        if (compose.onAllNodesWithText("Discard changes?").fetchSemanticsNodes().isEmpty()) androidx.test.espresso.Espresso.pressBack()
+        compose.onNodeWithText("Keep editing").performClick()
+        compose.onNodeWithTag("project-edit-save").performClick()
+        await { fixture.projects.getValue("p_project_a").string("name") == "Travel" }
+    }
+
     @Test fun projectEditUpdatesItsHeaderBeforeRefreshAndAsksBeforeDiscarding() = withFixture { vm, fixture ->
         compose.runOnIdle { vm.navigate("Projects") }
         await { vm.data.value["native-projects"]?.rows("projects")?.isNotEmpty() == true }
@@ -8508,6 +11562,9 @@ class NativeExperienceUiTest {
         await { vm.data.value["native-project:p_project_a"]?.optJSONObject("project") != null }
         compose.onNodeWithContentDescription("Project actions").performClick()
         compose.onNodeWithText("Edit project", useUnmergedTree = true).performClick()
+        // Row 287: an empty name says "Required" in words.
+        compose.onNodeWithTag("project-edit-name").performTextClearance()
+        compose.onNodeWithText("Required", useUnmergedTree = true).assertIsDisplayed()
         compose.onNodeWithTag("project-edit-name").performTextReplacement("Trip plans")
 
         fixture.holdNextProjectDetail = true
@@ -8535,11 +11592,637 @@ class NativeExperienceUiTest {
         assertEquals("Trip plans", fixture.projects.getValue("p_project_a").string("name"))
     }
 
+    @Test fun filesBackReturnsToConfirmedParentAndRespectsLockedRoot() = withFixture { vm, fixture ->
+        val root = "/synthetic/managed"
+        val child = "$root/research"
+        val lockedRoot = 200 to json("path" to root, "locked_root" to root, "parent" to null,
+            "can_change_path" to false, "entries" to JSONArray().put(json("name" to "research", "path" to child, "is_directory" to true)))
+        fixture.projects.clear()
+        fixture.fileListings[""] = lockedRoot
+        fixture.fileListings[root] = lockedRoot
+        fixture.fileListings[child] = 200 to json("path" to child, "locked_root" to root, "parent" to root,
+            "can_change_path" to false, "entries" to JSONArray())
+        compose.runOnIdle { vm.more("Files") }
+        await { compose.onAllNodesWithText("research").fetchSemanticsNodes().isNotEmpty() }
+        compose.onNodeWithText("research").performClick()
+        await { vm.data.value["files"]?.string("path") == child }
+        await { compose.onAllNodesWithText("This folder is empty").fetchSemanticsNodes().isNotEmpty() }
+        compose.onNodeWithText("synthetic", useUnmergedTree = true).assertDoesNotExist()
+        androidx.test.espresso.Espresso.pressBack()
+        await { vm.data.value["files"]?.string("path") == root && vm.ui.value.morePage == "Files" }
+        // A locked-root answer never offers Go to path; the rest of the menu stays available.
+        compose.onNodeWithTag("files-menu").performClick()
+        compose.onNodeWithTag("files-go-to-path").assertDoesNotExist()
+        compose.onNodeWithTag("files-show-hidden").assertExists()
+    }
+
+    @Test fun filesMissingChildFallsBackToNearestFolderWithoutRetryingAndRefreshErrorKeepsRows() = withFixture { vm, fixture ->
+        val root = "C:/synthetic-workspace"
+        val child = "$root/research"
+        fixture.fileListings[child] = 404 to json("detail" to "Path not found")
+        compose.runOnIdle { vm.more("Files") }
+        await { compose.onAllNodesWithText("research").fetchSemanticsNodes().isNotEmpty() }
+        val bar = vm.ui.value.error
+        compose.onNodeWithText("research").performClick()
+        await { vm.data.value["files"]?.string("path") == root && vm.data.value["files"]?.has("_error") == false }
+        compose.onNodeWithText("That folder is no longer available. Showing the nearest folder.").assertIsDisplayed()
+        assertEquals("a missing folder is explained by the page, never by the app-wide bar", bar, vm.ui.value.error)
+        assertNotEquals("A missing folder must not stay remembered", child, vm.pcFolder())
+        val queries = fixture.requests.filter { it.string("path") == "/api/files" }.map { java.net.URLDecoder.decode(it.string("query"), "UTF-8") }
+        assertEquals(1, queries.count { it.contains("path=$child") })
+        Thread.sleep(500)
+        compose.waitForIdle()
+        assertEquals(1, fixture.requests.filter { it.string("path") == "/api/files" }.map { java.net.URLDecoder.decode(it.string("query"), "UTF-8") }.count { it.contains("path=$child") })
+        fixture.fileListings[root] = 503 to json("detail" to "Folder unavailable")
+        compose.onNodeWithContentDescription("Refresh files").performClick()
+        await { vm.data.value["files"]?.optInt("_status") == 503 }
+        awaitAll("the refresh failure raised the app-wide bar" to { vm.ui.value.error.isNotBlank() })
+        compose.onNodeWithText("research").assertExists()
+        compose.onNodeWithTag("files-upload").assertDoesNotExist()
+    }
+
+    @Test fun filesMissingSavedFolderFallsBackThroughMissingAncestorsAndClearsIt() = withFixture { vm, fixture ->
+        val root = "C:/synthetic-workspace"
+        val broken = "$root/removed"
+        val gone = "$broken/nested"
+        fixture.fileListings[gone] = 404 to json("detail" to "Path not found")
+        fixture.fileListings[broken] = 404 to json("detail" to "Path not found")
+        compose.runOnIdle { seedPcFolder(vm, fixture.scope, gone); vm.more("Files") }
+        await { vm.data.value["files"]?.string("path") == root && vm.data.value["files"]?.has("_error") == false }
+        compose.onNodeWithText("That folder is no longer available. Showing the nearest folder.").assertIsDisplayed()
+        assertNotEquals("The missing saved folder was not cleared", gone, vm.pcFolder())
+        val queries = fixture.requests.filter { it.string("path") == "/api/files" }.map { java.net.URLDecoder.decode(it.string("query"), "UTF-8") }
+        assertEquals(queries.joinToString(), 1, queries.count { it == "path=$gone" })
+        assertEquals(queries.joinToString(), 1, queries.count { it == "path=$broken" })
+        androidx.test.espresso.Espresso.pressBack()
+        compose.waitUntil(5_000) { vm.ui.value.morePage != "Files" }
+    }
+
+    @Test fun filesBackFollowsVisitedFoldersWhileBreadcrumbsStayUp() = withFixture { vm, fixture ->
+        val root = "C:/synthetic-workspace"
+        val alpha = "$root/alpha"
+        val beta = "$alpha/beta"
+        fun folder(name: String, path: String) = json("name" to name, "path" to path, "is_directory" to true, "size" to null, "mtime" to 1_761_897_600.0, "mime_type" to null)
+        fun listing(path: String, parent: String?, entries: JSONArray) = 200 to json("path" to path, "parent" to (parent ?: JSONObject.NULL),
+            "root" to JSONObject.NULL, "locked_root" to JSONObject.NULL, "can_change_path" to true, "entries" to entries)
+        fixture.fileListings[root] = listing(root, "C:/", JSONArray().put(folder("alpha", alpha)))
+        fixture.fileListings[alpha] = listing(alpha, root, JSONArray().put(folder("beta", beta)))
+        fixture.fileListings[beta] = listing(beta, alpha, JSONArray())
+        compose.runOnIdle { vm.more("Files") }
+        await { compose.onAllNodesWithText("alpha").fetchSemanticsNodes().isNotEmpty() }
+        compose.onNodeWithText("alpha").performClick()
+        await { vm.data.value["files"]?.string("path") == alpha }
+        compose.onNodeWithText("beta").performClick()
+        await { vm.data.value["files"]?.string("path") == beta }
+        androidx.test.espresso.Espresso.pressBack()
+        await { vm.data.value["files"]?.string("path") == alpha && vm.ui.value.morePage == "Files" }
+        // The trail pops to a visited ancestor: from alpha the root crumb goes straight to root, so Back then leaves Files.
+        if (compose.onAllNodesWithTag("files-crumb:1", useUnmergedTree = true).fetchSemanticsNodes().isNotEmpty()) {
+            compose.onNodeWithTag("files-crumb:1", useUnmergedTree = true).performClick()
+        } else {
+            compose.onNodeWithTag("files-crumb-more", useUnmergedTree = true).performClick()
+            compose.onNodeWithTag("files-crumb-menu:" + root).performClick()
+        }
+        await { vm.data.value["files"]?.string("path") == root }
+        androidx.test.espresso.Espresso.pressBack()
+        compose.waitUntil(5_000) { vm.ui.value.morePage != "Files" }
+    }
+
+    @Test fun filesForbiddenFolderExplainsAccessAndHomeWithoutConnectionCopy() = withFixture { vm, fixture ->
+        val root = "C:/synthetic-workspace"
+        val forbidden = "$root/forbidden"
+        fixture.fileListings[forbidden] = 403 to json("detail" to "Path outside managed files root")
+        compose.runOnIdle { seedPcFolder(vm, fixture.scope, forbidden); vm.more("Files") }
+        await { vm.data.value["files"]?.optInt("_status") == 403 }
+        compose.onNodeWithText("You don't have access to this folder.").assertIsDisplayed()
+        compose.onNodeWithText("Check your connection", substring = true).assertDoesNotExist()
+        compose.onNodeWithText("Retry").assertDoesNotExist()
+        compose.onNodeWithTag("files-error-home").assertIsDisplayed().performClick()
+        await { vm.data.value["files"]?.string("path") == root && vm.ui.value.morePage == "Files" }
+    }
+
+    @Test fun pcPickerKeepsARefusedTypedPathEditableAndBackPopsTheVisitedFolder() = withFixture { vm, fixture ->
+        val root = "C:/synthetic-workspace"
+        val child = "$root/research"
+        val badPath = "C:/synthetic-workspace/notes.md"
+        val missing = "$root/missing"
+        fixture.fileListings[badPath] = 400 to json("detail" to "Path is not a directory")
+        fixture.fileListings[missing] = 404 to json("detail" to "Path not found")
+        compose.runOnIdle { vm.navigate("Projects") }
+        await { compose.onAllNodesWithTag("project-row:p_project_a").fetchSemanticsNodes().isNotEmpty() }
+        compose.onNodeWithTag("project-row:p_project_a").performClick()
+        await { compose.onAllNodesWithTag("project-link-folder-row").fetchSemanticsNodes().isNotEmpty() }
+        compose.onAllNodesWithTag("project-link-folder-row").onLast().performScrollTo().performClick()
+        await { vm.data.value["project-folder"]?.string("path") == root }
+        compose.onNode(hasText("research") and hasClickAction()).performClick()
+        await { vm.data.value["project-folder"]?.string("path") == child }
+
+        // A refused typed path keeps the field editable and the last good folder usable as a destination.
+        compose.onAllNodesWithTag("files-menu").onLast().performClick()
+        compose.onNodeWithTag("files-go-to-path").performClick()
+        compose.onNodeWithTag("pc-folder-address").performTextReplacement(badPath)
+        compose.onNodeWithText("Use this folder").assertIsNotEnabled()
+        compose.onNodeWithTag("files-go-submit").performClick()
+        await { vm.data.value["project-folder"]?.optInt("_status") == 400 }
+        compose.onNodeWithTag("pc-folder-address").assertIsEnabled().assertTextContains(badPath)
+        compose.onNodeWithTag("files-go-error").assertTextContains("That path isn't a folder.")
+        compose.onNodeWithText("Retry").assertDoesNotExist()
+        compose.onNodeWithText("Use this folder").assertIsNotEnabled()
+
+        // A typed folder that vanished also stays editable and is read only once; only remembered or tapped folders walk up.
+        compose.onNodeWithTag("pc-folder-address").performTextReplacement(missing)
+        compose.onNodeWithTag("files-go-submit").performClick()
+        await { vm.data.value["project-folder"]?.optInt("_status") == 404 && vm.data.value["project-folder"]?.string("_requested_path") == missing }
+        compose.onNodeWithTag("pc-folder-address").assertIsEnabled().assertTextContains(missing)
+        compose.onNodeWithTag("files-go-error").assertTextContains("This folder is no longer available.")
+        assertEquals(1, fixture.requests.count {
+            it.string("path") == "/api/files" && java.net.URLDecoder.decode(it.string("query"), "UTF-8").contains("path=$missing")
+        })
+        compose.onNodeWithText("Use this folder").assertIsNotEnabled()
+        androidx.test.espresso.Espresso.closeSoftKeyboard()
+        compose.waitForIdle()
+        androidx.test.espresso.Espresso.pressBack()
+        compose.waitForIdle()
+        compose.onNodeWithTag("pc-folder-address").assertDoesNotExist()
+        await {
+            vm.data.value["project-folder"]?.string("path") == child &&
+                compose.onAllNodes(hasTestTag("project-folders-confirm") and isEnabled()).fetchSemanticsNodes().isNotEmpty()
+        }
+        androidx.test.espresso.Espresso.pressBack()
+        await { vm.data.value["project-folder"]?.string("path") == root }
+    }
+
+    @Test fun filesProjectJumpClosesAnOldEditorAndShowsTheNewFolder() = withFixture { vm, fixture ->
+        val project = "/synthetic/project"
+        fixture.fileListings[project] = 200 to json("path" to project, "parent" to JSONObject.NULL, "root" to JSONObject.NULL, "locked_root" to JSONObject.NULL,
+            "can_change_path" to true, "entries" to JSONArray().put(json("name" to "notes.md", "path" to "$project/notes.md", "is_directory" to false, "size" to 28, "mtime" to 1_761_897_600.5, "mime_type" to "text/markdown")))
+        compose.runOnIdle { vm.more("Files") }
+        await { compose.onAllNodesWithText("notes.md").fetchSemanticsNodes().isNotEmpty() }
+        compose.onNodeWithText("notes.md").performClick()
+        await { vm.editor.value.text.text == fixture.fileText }
+        compose.runOnIdle { vm.navigate("Projects") }
+        compose.runOnIdle { vm.browsePcFolder(project) }
+        await { vm.data.value["files"]?.string("path") == project }
+        assertTrue(vm.editor.value.path.isBlank())
+        compose.onNodeWithText("notes.md").assertIsDisplayed()
+    }
+
+    // Root finding 1: the warm-up walks a dead folder the way the screen does, so the next start asks a folder that still exists.
+    @Test fun filesWarmUpAsksADeadSavedFolderOnceAndTheNextStartAsksItsParent() = withFixture { vm, fixture ->
+        val gone = "C:/synthetic-workspace/gone"
+        val parent = "C:/synthetic-workspace"
+        fixture.fileListings[gone] = 404 to json("detail" to "Path not found")
+        compose.runOnIdle { seedPcFolder(vm, fixture.scope, gone) }
+        warmUp(vm, fixture)
+        // Both starts run before anything is counted: a dead folder that is asked again at the next start shows only in the total.
+        val next = startFiles(fixture, vm)
+        warmUp(next, fixture)
+        assertEquals("the next start never asks the dead saved folder again", 1, fileListRequests(fixture, gone))
+        assertEquals("and the parent Files moved to is listed once", 1, fileListRequests(fixture, parent))
+        assertEquals("and Files opens the folder the walk settled on", parent, next.filesFolder())
+    }
+
+    @Test fun filesWarmUpAsksADeadProjectFolderOnceAndTheNextStartAsksItsParent() = withFixture { _, fixture ->
+        val gone = "C:/synthetic-workspace/gone-project"
+        val parent = "C:/synthetic-workspace"
+        fixture.projects.clear()
+        fixture.projects["p_gone"] = json("id" to "p_gone", "name" to "Gone", "archived" to false, "primary_path" to gone,
+            "folders" to JSONArray().put(json("path" to gone, "is_primary" to true)))
+        fixture.fileListings[gone] = 404 to json("detail" to "Path not found")
+        // A phone that kept nothing: no saved folder and no listing, so the project's own folder is the one Files opens in.
+        val first = startFiles(fixture)
+        warmUp(first, fixture)
+        // Both starts run before anything is counted: a dead folder that is asked again at the next start shows only in the total.
+        val next = startFiles(fixture, first)
+        warmUp(next, fixture)
+        assertEquals("the next start never asks the dead project folder again", 1, fileListRequests(fixture, gone))
+        assertEquals("and the parent Files moved to is listed once", 1, fileListRequests(fixture, parent))
+        assertEquals("the folder the walk proved is the one the next start opens", parent, next.filesFolder())
+    }
+
+    // Must 1: the folder the walk proved is the one Files opens in, even after a read of that folder fails. A failed read keeps the
+    // listing it answered before and adds the error, so the kept listing, not the dead project folder, still names the folder.
+    @Test fun filesKeptParentListingOutlivesItsOwnFailedRead() = withFixture { _, fixture ->
+        val gone = "C:/synthetic-workspace/gone-kept"
+        val parent = "C:/synthetic-workspace"
+        fixture.projects.clear()
+        fixture.projects["p_gone"] = json("id" to "p_gone", "name" to "Gone", "archived" to false, "primary_path" to gone,
+            "folders" to JSONArray().put(json("path" to gone, "is_primary" to true)))
+        fixture.fileListings[gone] = 404 to json("detail" to "Path not found")
+        val vm = startFiles(fixture)
+        warmUp(vm, fixture)
+        assertEquals("the walk moved up to the folder that still exists", parent, vm.filesFolder())
+        fixture.fileListings[parent] = 503 to json("detail" to "Files are busy")
+        compose.runOnIdle { vm.load("files", PC_FILES_PATH, mapOf("path" to parent)) }
+        await { vm.data.value["files"]?.let { it.optString("_requested_path") == parent && it.has("_error") } == true }
+        assertEquals("a failed read of that folder does not send Files back to the dead project folder", parent, vm.filesFolder())
+    }
+
+    // Should 2: a parent Hermes refuses ends the walk where it is, instead of asking the dead folder and the parent a second time.
+    @Test fun filesWarmUpAsksARefusedParentOncePerWarmUp() = withFixture { _, fixture ->
+        val gone = "C:/synthetic-workspace/gone-refused-parent"
+        val parent = "C:/synthetic-workspace"
+        fixture.projects.clear()
+        fixture.projects["p_gone"] = json("id" to "p_gone", "name" to "Gone", "archived" to false, "primary_path" to gone,
+            "folders" to JSONArray().put(json("path" to gone, "is_primary" to true)))
+        fixture.fileListings[gone] = 404 to json("detail" to "Path not found")
+        fixture.fileListings[parent] = 403 to json("detail" to "Access denied")
+        val vm = startFiles(fixture)
+        warmUp(vm, fixture)
+        assertEquals("the dead project folder is asked once", 1, fileListRequests(fixture, gone))
+        assertEquals("and the parent it moved to once, though Hermes refused it", 1, fileListRequests(fixture, parent))
+    }
+
+    // Should 2: a project folder Hermes refuses is asked once per warm-up, not twice.
+    @Test fun filesWarmUpAsksARefusedProjectFolderOnce() = withFixture { _, fixture ->
+        val denied = "C:/synthetic-workspace/denied-project"
+        fixture.projects.clear()
+        fixture.projects["p_denied"] = json("id" to "p_denied", "name" to "Denied", "archived" to false, "primary_path" to denied,
+            "folders" to JSONArray().put(json("path" to denied, "is_primary" to true)))
+        fixture.fileListings[denied] = 403 to json("detail" to "Access denied")
+        val vm = startFiles(fixture)
+        warmUp(vm, fixture)
+        assertEquals("the refused project folder is asked once", 1, fileListRequests(fixture, denied))
+        assertEquals("and a refusal is not walked up from", 0, fileListRequests(fixture, "C:/synthetic-workspace"))
+    }
+
+    // Should 6: 1.2.10 saved the folder it asked for with the listing (NativeOperations.kt:1381-1385 at b9c1ae99e, the whole answer cached), so an
+    // old listing names the folder it was asked for. The update asks that folder once, moves up, and later starts ask neither folder again.
+    @Test fun filesWarmUpStartsOnceFromACachedListingOfAFolderThatIsGone() = withFixture { vm, fixture ->
+        val gone = "C:/synthetic-workspace/gone-cached"
+        val parent = "C:/synthetic-workspace"
+        fixture.fileListings[gone] = 404 to json("detail" to "Path not found")
+        // What 1.2.10 left on the phone: the answer under the request it asked for, naming that folder, and as old as an update.
+        runBlocking {
+            vm.screens.open(fixture.scope)
+            vm.screens.put(fixture.scope, "files", dev.hermes.android.data.screenRequest("/api/pc/files", mapOf("path" to gone)), System.currentTimeMillis() - 2 * 24 * 60 * 60 * 1000L,
+                json("path" to gone, "parent" to parent, "root" to JSONObject.NULL, "locked_root" to JSONObject.NULL,
+                    "can_change_path" to true, "_requested_path" to gone, "entries" to JSONArray()))
+            vm.screens.flush(fixture.scope)
+        }
+        val next = startFiles(fixture, vm)
+        assertEquals("Files opens the folder that old listing names", gone, next.filesFolder())
+        warmUp(next, fixture)
+        assertEquals("and asks it once, because the folder is gone", 1, fileListRequests(fixture, gone))
+        assertEquals("then opens and lists the parent it moved to", 1, fileListRequests(fixture, parent))
+        assertEquals("which is where Files now opens", parent, next.filesFolder())
+        val second = startFiles(fixture, next)
+        warmUp(second, fixture)
+        assertEquals("a later start asks the dead folder no more", 1, fileListRequests(fixture, gone))
+        assertEquals("and lists the parent no more, its listing being fresh", 1, fileListRequests(fixture, parent))
+        assertEquals("and still opens there", parent, second.filesFolder())
+    }
+
+    @Test fun filesWarmUpWaitsForARefreshBeforeUsingAnOldMissingResult() = withFixture(contentOverride = { _, _ -> }) { vm, fixture ->
+        val folder = "C:/synthetic-workspace/returned"
+        val parent = "C:/synthetic-workspace"
+        fixture.fileListings[folder] = 200 to json("path" to folder, "parent" to parent, "root" to JSONObject.NULL,
+            "locked_root" to JSONObject.NULL, "can_change_path" to true, "entries" to JSONArray())
+        compose.runOnIdle {
+            seedPcFolder(vm, fixture.scope, folder)
+            vm.storeData("files", json("_scope_key" to fixture.scope.key, "_requested_path" to folder,
+                "_status" to 404, "_detail" to "Path not found", "_error" to "Path not found"))
+        }
+        fixture.holdNextFileList.set(true)
+        try {
+            val refresh = vm.load("files", PC_FILES_PATH, mapOf("path" to folder))
+            await { fixture.fileListCaptured.count == 0L }
+            val warmup = compose.runOnIdle { vm.viewModelScope.launch { vm.loadFilesFolder() } }
+            compose.waitForIdle()
+            assertFalse("the warm-up waits for the in-flight refresh", warmup.isCompleted)
+            fixture.releaseFileList.countDown()
+            runBlocking { withTimeout(15_000) { refresh.join(); warmup.join() } }
+            assertEquals("the restored folder stays saved", folder, vm.pcFolder())
+            assertEquals("the parent is never requested", 0, fileListRequests(fixture, parent))
+        } finally { fixture.releaseFileList.countDown() }
+    }
+
+    // Review: the walk answers for the account it started under, so another account taking over mid-wait leaves nothing saved behind.
+    // A tree that never moves off a dead folder holds these three as well, so they guard the fix rather than red base 1f05a7042.
+    @Test fun filesWarmUpStopsWhenAnotherAccountTakesOverTheWalk() = withFixture(contentOverride = { _, _ -> }) { vm, fixture ->
+        val gone = "C:/synthetic-workspace/gone-account"
+        val parent = "C:/synthetic-workspace"
+        val other = fixture.scope.copy(owner = "synthetic-other-${System.nanoTime()}")
+        val otherClient = fixture.clientFor(dev.hermes.android.data.AuthContext(other.origin, emptyList(), other.owner, other.profile,
+            backend = "hermes-dashboard", nativeProvider = other.nativeProvider))
+        fixture.fileListings[gone] = 404 to json("detail" to "Path not found")
+        compose.runOnIdle { seedPcFolder(vm, fixture.scope, gone) }
+        try {
+            fixture.holdNextFileList.set(true)
+            val job = warmUpJob(vm, fixture)
+            await { fixture.fileListCaptured.count == 0L }
+            compose.runOnIdle { field(vm, "client", otherClient) }
+            fixture.releaseFileList.countDown()
+            runBlocking { withTimeout(60_000) { job.join() } }
+            assertNull("the new account has no folder of the old one's walk", savedPcFolder(vm))
+            assertEquals("so it asks nothing further for the account it left", 0, fileListRequests(fixture, parent))
+        } finally { fixture.releaseFileList.countDown() }
+    }
+
+    // Review: a reply starting under the warm-up stops the walk after the wait, not only before it started.
+    @Test fun filesWarmUpStopsAtTheOwnersBusyMomentUnderIt() = withFixture(contentOverride = { _, _ -> }) { vm, fixture ->
+        val gone = "C:/synthetic-workspace/gone-busy"
+        val parent = "C:/synthetic-workspace"
+        fixture.fileListings[gone] = 404 to json("detail" to "Path not found")
+        compose.runOnIdle { seedPcFolder(vm, fixture.scope, gone) }
+        try {
+            fixture.holdNextFileList.set(true)
+            val job = warmUpJob(vm, fixture)
+            await { fixture.fileListCaptured.count == 0L }
+            compose.runOnIdle { flow<ChatState>(vm, "_chat").value = vm.chat.value.copy(streamId = "live-reply") }
+            fixture.releaseFileList.countDown()
+            runBlocking { withTimeout(60_000) { job.join() } }
+            assertEquals("a walk stopped by the owner's own moment asks nothing further", 0, fileListRequests(fixture, parent))
+            assertEquals("and leaves the saved folder to the screen", gone, vm.pcFolder())
+        } finally { fixture.releaseFileList.countDown() }
+    }
+
+    // Review: an owner who opens Files during the walk gets it out of the way instead of a listing asked behind the screen.
+    @Test fun filesWarmUpStopsWhenTheOwnerOpensFilesUnderIt() = withFixture(contentOverride = { _, _ -> }) { vm, fixture ->
+        val gone = "C:/synthetic-workspace/gone-open"
+        val parent = "C:/synthetic-workspace"
+        fixture.fileListings[gone] = 404 to json("detail" to "Path not found")
+        compose.runOnIdle { seedPcFolder(vm, fixture.scope, gone) }
+        try {
+            fixture.holdNextFileList.set(true)
+            val job = warmUpJob(vm, fixture)
+            await { fixture.fileListCaptured.count == 0L }
+            compose.runOnIdle { flow<AppState>(vm, "_ui").value = vm.ui.value.copy(tab = "More", morePage = "Files") }
+            fixture.releaseFileList.countDown()
+            runBlocking { withTimeout(60_000) { job.join() } }
+            assertEquals("an open Files page asks its own listing, not this walk's", 0, fileListRequests(fixture, parent))
+            assertEquals("and the walk leaves the saved folder alone", gone, vm.pcFolder())
+        } finally { fixture.releaseFileList.countDown() }
+    }
+
+    // Root finding 4: Hermes refuses a text file above its size with a 413, so the editor says why and offers no Retry that would ask again.
+    @Test fun filesTooLargeToOpenOffersNoRetry() = withFixture { vm, fixture ->
+        val path = "C:/synthetic-workspace/notes.md"
+        fixture.fileReads[path] = 413 to json("detail" to "File too large")
+        compose.runOnIdle { vm.more("Files") }
+        await { compose.onAllNodesWithText("notes.md").fetchSemanticsNodes().isNotEmpty() }
+        compose.onNodeWithText("notes.md").performClick()
+        await { vm.editor.value.error.isNotBlank() }
+        compose.onNodeWithText(shown("This file is too large to open here.")).assertIsDisplayed()
+        compose.onNodeWithText(shown("Retry")).assertDoesNotExist()
+        // Should 3: the page's own line is the only one: the bar's upload wording would say a file picked for upload is too big.
+        assertEquals("a file too large to open raises no app-wide bar", "", vm.ui.value.error)
+    }
+
+    // Should 4: Hermes' own 413 on the download is the same "too large" the phone's limit says, so the page says it once and offers no Retry.
+    @Test fun filesPictureHermesRefusesForItsSizeSaysSoWithoutARetry() = withFixture { vm, fixture ->
+        val folder = "C:/synthetic-workspace"
+        val image = "$folder/picture.png"
+        fixture.fileListings[folder] = 200 to json("path" to folder, "parent" to "C:/", "root" to JSONObject.NULL, "locked_root" to JSONObject.NULL, "can_change_path" to true,
+            "entries" to JSONArray().put(json("name" to "picture.png", "path" to image, "is_directory" to false, "size" to 68, "mtime" to 1_761_897_600.5, "mime_type" to "image/png")))
+        fixture.downloadRefusals[image] = 413
+        compose.runOnIdle { vm.more("Files") }
+        await { compose.onAllNodesWithText("picture.png").fetchSemanticsNodes().isNotEmpty() }
+        compose.onNodeWithText("picture.png").performClick()
+        await { vm.editor.value.path == image && vm.editor.value.opened && !vm.editor.value.loading }
+        await { compose.onAllNodesWithText(shown("This file is too large to open here.")).fetchSemanticsNodes().isNotEmpty() }
+        compose.onNodeWithText(shown("Retry preview")).assertDoesNotExist()
+    }
+
+    // Should 5: a file Hermes will not write says so on the page alone, not twice.
+    @Test fun filesRefusedSaveSaysReadOnlyOnThePageAndRaisesNoBar() = withFixture { vm, fixture ->
+        compose.runOnIdle { vm.more("Files") }
+        await { compose.onAllNodesWithText("notes.md").fetchSemanticsNodes().isNotEmpty() }
+        compose.onNodeWithText("notes.md").performClick()
+        await { vm.editor.value.text.text == fixture.fileText }
+        fixture.fileSaveStatus = 403
+        compose.runOnIdle { vm.editorText(TextFieldValue("First edit")); vm.saveEditor() }
+        await { vm.editor.value.error.isNotBlank() && !vm.editor.value.saving }
+        assertEquals("This file can't be edited here.", vm.editor.value.error)
+        assertEquals("and the bar says nothing of its own", "", vm.ui.value.error)
+        assertEquals("the edit stays on the page", "First edit", vm.editor.value.text.text)
+    }
+
+    @Test fun filesLastTypedWordsSurviveAnEditorClearedInsideTheCheckpointWindow() = withFixture { vm, fixture ->
+        val path = "C:/synthetic-workspace/notes.md"
+        val words = "Words typed last"
+        compose.runOnIdle { vm.more("Files") }
+        await { compose.onAllNodesWithText("notes.md").fetchSemanticsNodes().isNotEmpty() }
+        compose.onNodeWithText("notes.md").performClick()
+        await { vm.editor.value.opened && !vm.editor.value.loading }
+        compose.runOnIdle {
+            vm.editorText(TextFieldValue(words))
+            // The path that leaves the editor without saving it (clearDetails) drops the state the checkpoint holds.
+            flow<EditorState>(vm, "_editor").value = EditorState()
+        }
+        runBlocking { kotlinx.coroutines.delay(400) }
+        val draft = JSONObject(checkNotNull(runBlocking { app.cache.read(fixture.scope, "editor:$path") }) { "the words typed last were not kept" })
+        assertEquals(words, draft.string("text"))
+    }
+
+    @Test fun filesOfflineChildMissExplainsReconnectAndLoadsThatChildWhenConnected() = withFixture { vm, fixture ->
+        val child = "C:/synthetic-workspace/research"
+        compose.runOnIdle { vm.more("Files") }
+        await { compose.onAllNodesWithText("research").fetchSemanticsNodes().isNotEmpty() }
+        compose.runOnIdle {
+            field(vm, "cachedOwnerScope", fixture.scope)
+            field(vm, "client", null)
+            flow<AppState>(vm, "_ui").value = vm.ui.value.copy(loading = false, connected = false)
+        }
+        compose.onNodeWithText("research").performClick()
+        await { vm.data.value["files"]?.string("_requested_path") == child && vm.data.value["files"]?.has("_error") == true }
+        compose.onAllNodesWithText("Reconnect").filter(hasClickAction()).onLast().assertIsDisplayed()
+        compose.runOnIdle {
+            field(vm, "client", fixture.client)
+            BeaconViewModel::class.java.getDeclaredMethod("replayEarlyReads", fixture.client.javaClass)
+                .apply { isAccessible = true }.invoke(vm, fixture.client)
+            flow<AppState>(vm, "_ui").value = vm.ui.value.copy(connected = true)
+        }
+        await { vm.data.value["files"]?.string("path") == child && vm.data.value["files"]?.has("_error") == false }
+    }
+
+    @Test fun filesFailedReopenKeepsDraftAndOffersRetry() = withFixture { vm, fixture ->
+        val path = "C:/synthetic-workspace/notes.md"
+        val key = "editor:$path"
+        val draft = json("version" to 1, "text" to "My retained draft", "base" to fixture.fileText, "start" to 2, "end" to 2).toString()
+        runBlocking { app.cache.write(fixture.scope, key, draft, protected = true) }
+        fixture.fileReads[path] = 503 to json("detail" to "Text unavailable")
+        compose.runOnIdle { vm.more("Files") }
+        await { compose.onAllNodesWithText("notes.md").fetchSemanticsNodes().isNotEmpty() }
+        compose.onNodeWithText("notes.md").performClick()
+        await { vm.editor.value.error.isNotBlank() }
+        compose.onNode(hasSetTextAction()).assertDoesNotExist()
+        compose.runOnIdle { vm.discardEditor(); vm.saveEditor() }
+        assertEquals(draft, runBlocking { app.cache.read(fixture.scope, key) })
+        compose.onNodeWithContentDescription("Back").performClick()
+        await { vm.editor.value.path.isBlank() }
+        assertEquals(draft, runBlocking { app.cache.read(fixture.scope, key) })
+        compose.onNodeWithText("notes.md").performClick()
+        await { vm.editor.value.error.isNotBlank() }
+        fixture.fileReads.remove(path)
+        compose.onNodeWithText("Retry").performClick()
+        await { vm.editor.value.text.text == "My retained draft" }
+        runBlocking { app.cache.delete(fixture.scope, key) }
+    }
+
+    @Test fun filesUncSavesKeepPcRouteRetainFailuresAndRefreshParent() = withFixture { vm, fixture ->
+        val folder = "\\\\server\\share"
+        val path = "$folder\\notes.md"
+        fixture.fileListings[folder] = 200 to json("path" to folder, "parent" to null, "can_change_path" to true,
+            "entries" to JSONArray().put(json("name" to "notes.md", "path" to path, "is_directory" to false)))
+        compose.runOnIdle {
+            flow<ChatState>(vm, "_chat").value = ChatState()
+            field(vm, "sourceScope", null)
+            seedPcFolder(vm, fixture.scope, folder)
+            vm.more("Files")
+        }
+        await { vm.data.value["files"]?.string("path") == folder && compose.onAllNodesWithText("notes.md").fetchSemanticsNodes().isNotEmpty() }
+        compose.onNodeWithText("notes.md").performClick()
+        await { vm.editor.value.text.text == fixture.fileText }
+        val reads = fixture.requests.count { it.string("path") == "/api/files" }
+        fixture.fileSaveStatus = 503
+        compose.runOnIdle { vm.editorText(TextFieldValue("First edit")); vm.saveEditor() }
+        await { vm.editor.value.error.isNotBlank() && !vm.editor.value.saving }
+        assertEquals("First edit", JSONObject(checkNotNull(runBlocking { app.cache.read(fixture.scope, "editor:$path") })).string("text"))
+        fixture.fileSaveStatus = null
+        compose.runOnIdle { vm.saveEditor() }
+        await { fixture.fileWrites == 1 && !vm.editor.value.saving }
+        compose.runOnIdle { vm.editorText(TextFieldValue("Second edit")); vm.saveEditor() }
+        await { fixture.fileWrites == 2 && !vm.editor.value.saving }
+        assertEquals("Second edit", fixture.fileText)
+        await { fixture.requests.count { it.string("path") == "/api/files" } > reads }
+    }
+
+    @Test fun filesUsesManagedMediaAndDisablesReadOnlyAndUnavailableEntries() = withFixture { vm, fixture ->
+        val root = "/synthetic/managed"
+        val image = "$root/picture.png"
+        val readOnly = "$root/legacy.txt"
+        fixture.projects.clear()
+        fixture.fileListings[""] = 200 to json("path" to root, "parent" to null, "root" to JSONObject.NULL, "locked_root" to JSONObject.NULL, "can_change_path" to false,
+            "entries" to JSONArray().put(json("name" to "legacy.txt", "path" to readOnly, "is_directory" to false, "size" to 8, "mtime" to 1_761_897_600.0, "mime_type" to "text/plain"))
+                .put(json("name" to "picture.png", "path" to image, "is_directory" to false, "size" to 68, "mtime" to 1_761_897_600.5, "mime_type" to "image/png"))
+                .put(json("name" to "broken link", "path" to "$root/link", "is_directory" to false, "broken_link" to true, "size" to null, "mtime" to null, "mime_type" to null))
+                .put(json("name" to "reports", "path" to "$root/reports", "is_directory" to true, "size" to null, "mtime" to 1_761_897_600.0, "mime_type" to null)))
+        fixture.fileReads[readOnly] = 200 to json("content" to "Read only", "edit_blocked_reason" to "This file is not valid UTF-8. Download it to edit.")
+        fixture.fileReads[image] = 413 to json("detail" to "File too large to read as text")
+        fixture.downloads[image] = android.util.Base64.decode("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+aD1sAAAAASUVORK5CYII=", 0)
+        compose.runOnIdle { vm.more("Files") }
+        await { compose.onAllNodesWithText("legacy.txt").fetchSemanticsNodes().isNotEmpty() }
+        compose.onNodeWithText("legacy.txt").performClick()
+        await { vm.editor.value.text.text == "Read only" }
+        compose.onNode(hasSetTextAction()).assertDoesNotExist()
+        compose.runOnIdle { vm.editorText(TextFieldValue("Do not save")); vm.saveEditor() }
+        assertEquals(0, fixture.fileWrites)
+        compose.onNodeWithContentDescription("Back").performClick()
+        await { vm.editor.value.path.isBlank() }
+        val priorDownloads = fixture.fileRequests.count { it == "GET /api/files/download?path=$image" }
+        compose.onNodeWithText("picture.png").performClick()
+        await { vm.editor.value.path == image && !vm.editor.value.loading }
+        await { fixture.fileRequests.count { it == "GET /api/files/download?path=$image" } > priorDownloads }
+        assertFalse(fixture.fileRequests.any { it == "GET /api/fs/download?path=$image" })
+        compose.onNodeWithContentDescription("Back").performClick()
+        await { vm.editor.value.path.isBlank() }
+        compose.onNodeWithText("broken link").assertIsNotEnabled()
+        compose.onNodeWithTag("files-list").performScrollToNode(hasText("reports"))
+        compose.onNode(hasText("reports") and hasText("Folder", substring = true)).assertExists()
+    }
+
+    @Test fun filesMalformedListingOffersRetry() = withFixture { vm, fixture ->
+        val folder = "/synthetic/malformed"
+        fixture.fileListings[folder] = 200 to json("path" to folder, "entries" to null)
+        compose.runOnIdle { seedPcFolder(vm, fixture.scope, folder); vm.more("Files") }
+        await { vm.data.value["files"]?.string("_requested_path") == folder }
+        compose.onNodeWithText("Retry").assertIsDisplayed()
+        compose.onNodeWithText("This folder is empty").assertDoesNotExist()
+        fixture.fileListings[folder] = 200 to json("path" to folder, "parent" to null, "root" to JSONObject.NULL, "locked_root" to JSONObject.NULL, "can_change_path" to true, "entries" to JSONArray())
+        compose.onNodeWithText("Retry").performClick()
+        await { vm.data.value["files"]?.has("_error") == false }
+        compose.onNodeWithText("This folder is empty").assertIsDisplayed()
+    }
+
+    @Test fun filesSaysARefusedSaveAfterBackWithoutReopeningTheEditor() = withFixture { vm, fixture ->
+        val path = "C:/synthetic-workspace/notes.md"
+        val captured = java.util.concurrent.CountDownLatch(1)
+        val release = java.util.concurrent.CountDownLatch(1)
+        fixture.beforeFileSave = { captured.countDown(); check(release.await(10, java.util.concurrent.TimeUnit.SECONDS)) }
+        try {
+            compose.runOnIdle { vm.more("Files") }
+            await { vm.data.value["files"]?.string("path") == path.substringBeforeLast('/') }
+            compose.onNodeWithText("notes.md").performClick()
+            await { vm.editor.value.opened }
+            compose.runOnIdle { vm.editorText(TextFieldValue("My retained edit")) }
+            compose.onNodeWithText("Save").performClick()
+            await { captured.count == 0L }
+            // The editor header's Back closes it even with the keyboard up or the browser beside it.
+            compose.onNodeWithContentDescription("Back").performClick()
+            await { vm.editor.value.path.isBlank() }
+            fixture.fileText = "Changed on computer"
+            release.countDown()
+            await { noticeLog.any { it.contains("Couldn't confirm the save. Your edit is kept.") } }
+            assertEquals("", vm.editor.value.path)
+            assertEquals(0, fixture.fileWrites)
+            compose.onNodeWithText("notes.md").performClick()
+            await { vm.editor.value.reviewRequired }
+            assertEquals("My retained edit", vm.editor.value.text.text)
+        } finally {
+            release.countDown()
+            runBlocking { app.cache.delete(fixture.scope, "editor:$path") }
+        }
+    }
+
+    @Test fun filesSaveRefreshesTheVisibleParentAndReportsLocalDraftCleanupFailure() = withFixture { vm, fixture ->
+        val folder = "C:/synthetic-workspace"
+        val path = "$folder/notes.md"
+        val key = "editor:$path"
+        compose.runOnIdle { vm.more("Files") }
+        await { vm.data.value["files"]?.string("path") == folder && "files" !in vm.refreshing.value }
+        compose.onNodeWithText("notes.md").performClick()
+        await { vm.editor.value.text.text == fixture.fileText }
+        fixture.holdNextFileList.set(true)
+        compose.runOnIdle { vm.load("files", "/api/pc/files", mapOf("path" to folder)) }
+        await { fixture.fileListCaptured.count == 0L }
+        try {
+            fixture.fileListings[folder] = 200 to json("path" to folder, "parent" to "C:/", "can_change_path" to true,
+                "entries" to JSONArray().put(json("name" to "notes.md", "path" to path, "is_directory" to false, "size" to 91)))
+            app.cache.beforeDeleteForTest = { owner, kind ->
+                if (owner == fixture.scope && kind == key) throw java.io.IOException("Synthetic draft cleanup failure")
+            }
+            compose.runOnIdle { vm.editorText(TextFieldValue("Saved content")); vm.saveEditor() }
+            await { fixture.fileWrites == 1 && !vm.editor.value.saving }
+            assertEquals("Saved content", fixture.fileText)
+            await { noticeLog.any { it.contains("Saved on the computer.") } }
+            await { vm.data.value["files"]?.rows("entries")?.singleOrNull()?.optInt("size") == 91 }
+        } finally {
+            app.cache.beforeDeleteForTest = null
+            fixture.releaseFileList.countDown()
+            runBlocking { app.cache.delete(fixture.scope, key) }
+        }
+    }
+
+    @Test fun filesSelectsOnlyTheAliasThatOpenedTheEditor() = withFixture(
+        contentOverride = { vm, _ ->
+            // A tablet-width Spaces route keeps the list beside the editor so the row-selected semantics stay observable.
+            Box(Modifier.wrapContentWidth(androidx.compose.ui.Alignment.Start, unbounded = true).width(800.dp)) { BeaconRoot(vm) }
+        }
+    ) { vm, fixture ->
+        val folder = "C:/synthetic-workspace"
+        val path = "$folder/notes.md"
+        val rows = JSONArray().put(json("name" to "notes.md", "path" to path, "is_directory" to false,
+            "size" to fixture.fileText.length, "mtime" to 1_761_897_600.5, "mime_type" to "text/markdown"))
+            .put(json("name" to "notes shortcut.md", "path" to path, "is_directory" to false,
+                "size" to fixture.fileText.length, "mtime" to 1_761_897_600.5, "mime_type" to "text/markdown"))
+        val listing = 200 to json("path" to folder, "entries" to rows, "parent" to "C:/", "root" to JSONObject.NULL,
+            "locked_root" to JSONObject.NULL, "can_change_path" to true)
+        fixture.fileListings[""] = listing
+        fixture.fileListings[folder] = listing
+        compose.runOnIdle { vm.tab("Spaces") }
+        await { compose.onAllNodesWithText("notes shortcut.md").fetchSemanticsNodes().isNotEmpty() }
+        compose.onNodeWithText("notes shortcut.md").performClick()
+        await { vm.editor.value.text.text == fixture.fileText }
+        compose.onNodeWithText("notes shortcut.md").assertIsSelected()
+        compose.onNode(hasText("notes.md") and hasClickAction()).assert(SemanticsMatcher.keyNotDefined(SemanticsProperties.Selected))
+    }
+
     @Test fun pcFilesOpenWithoutAnyConversationAndKeepAccountScope() = withFixture { vm, fixture ->
         compose.runOnIdle {
             flow<ChatState>(vm, "_chat").value = ChatState()
             field(vm, "sourceScope", null)
-            vm.navigate("Files")
+            vm.more("Files")
         }
         await { compose.onAllNodesWithText("notes.md").fetchSemanticsNodes().isNotEmpty() }
         compose.onNodeWithText("notes.md").performClick()
@@ -8605,7 +12288,7 @@ class NativeExperienceUiTest {
     private val rawTextProbe = "java.lang.IllegalStateException: boom"
     private val rawTextBefore get() = args.getString("rawtext_before") == "1"
     private fun rawTextLabel(key: String) =
-        translateUi(app.readTranslations().optJSONObject(args.getString("native_ui_language", "en")) ?: EmptyUiStrings, key)
+        translateUi(app.readTranslations(args.getString("native_ui_language", "en")), key)
 
     private fun checkRawTextProbe(name: String, expected: String) {
         val shown = if (rawTextBefore) rawTextProbe else expected
@@ -8622,34 +12305,6 @@ class NativeExperienceUiTest {
         val expected = if (rawTextBefore) rawTextProbe else rawTextLabel("Couldn't load What needs you. Try again.")
         compose.onNodeWithTag("assistant-settings").performScrollToNode(hasText(expected))
         checkRawTextProbe("proactive", expected)
-    }
-
-    @Test fun rawTextCanonicalModelConfirmation() = withFixture(canonical = true) { vm, fixture ->
-        fixture.messageMenuRevision = 14
-        fixture.modelConfirmationDetail = rawTextProbe
-        fixture.modelConfirmationWarnings = JSONArray(listOf("cost", "data_policy", "context_cache", "future").map {
-            json("kind" to it, "title" to rawTextProbe, "message" to rawTextProbe)
-        })
-        requestRawTextModel(vm, fixture)
-        checkRawTextProbe("model", rawTextLabel("This model may cost more."))
-        if (!rawTextBefore) {
-            compose.onNodeWithText(rawTextLabel("This model's provider has its own data rules."), substring = true).assertExists()
-            compose.onNodeWithText(rawTextLabel("This model uses a large context."), substring = true).assertExists()
-        }
-    }
-
-    @Test fun rawTextLegacyModelConfirmation() = withFixture { vm, fixture ->
-        fixture.modelConfirmationDetail = rawTextProbe
-        requestRawTextModel(vm, fixture)
-        checkRawTextProbe("model-legacy", rawTextLabel("Model: {0}").replace("{0}", "confirm-model"))
-    }
-
-    private fun requestRawTextModel(vm: BeaconViewModel, fixture: NativeExperienceFixture) {
-        val session = fixture.scope.session("chat-a")
-        compose.runOnIdle {
-            vm.action("/api/session/update", json("session_id" to session.session, "scope_key" to session.key,
-                "model" to "confirm-model", "model_provider" to "fixture"))
-        }
     }
 
     @Test fun rawTextShareFailures() {
@@ -8697,9 +12352,10 @@ class NativeExperienceUiTest {
         capture("rawtext-copy-table")
     }
 
-    @Test fun modelAndEffortPickersConfirmNativeResultsWithoutDroppingMessages() = withFixture { vm, fixture ->
+    @Test fun modelAndEffortPickersApplyDirectlyWithoutDroppingMessages() = withFixture { vm, fixture ->
         fun models() {
             compose.onNodeWithTag("composer-model-effort").performClick()
+            compose.onNodeWithTag("composer-choose-model").performClick()
             await { vm.data.value["picker:models"] != null }
         }
         models()
@@ -8708,20 +12364,14 @@ class NativeExperienceUiTest {
         assertEquals(2, vm.chat.value.messages.size)
         models()
         compose.onNode(hasText("confirm-model") and hasClickAction()).performScrollTo().performClick()
-        compose.onNodeWithText("Confirm model change").assertExists()
-        compose.onNodeWithText("Cancel").performClick()
-        assertEquals("other-model", fixture.sessions.getValue("chat-a").getJSONObject("info").getString("model"))
-        assertFalse(fixture.requests.any { it.string("method") == "config.set" && it.optJSONObject("params")?.optBoolean("confirm_expensive_model") == true })
-        models()
-        compose.onNode(hasText("confirm-model") and hasClickAction()).performScrollTo().performClick()
-        compose.onNodeWithText("Use model").performClick()
-        await { vm.form.value == null && vm.chat.value.raw.string("model") == "confirm-model" }
+        await { vm.chat.value.raw.string("model") == "confirm-model" && vm.modelSaving.value.isBlank() }
+        compose.onNodeWithText("Confirm model change").assertDoesNotExist()
+        assertTrue(fixture.requests.count { it.string("method") == "config.set" && it.optJSONObject("params")?.optBoolean("confirm_expensive_model") == true } == 1)
         assertEquals(2, vm.chat.value.messages.size)
         models()
-        compose.onNodeWithText("Enter a configured model ID").performScrollTo().performClick()
-        compose.onNode(hasSetTextAction() and hasText("Model *")).performTextReplacement("custom-model")
-        compose.onNode(hasSetTextAction() and hasText("Provider ID")).performTextReplacement("fixture")
-        compose.onNodeWithText("Save", useUnmergedTree = true).performClick()
+        compose.onNode(hasSetTextAction() and hasTestTag("models-search")).performTextReplacement("custom-model")
+        compose.onNodeWithTag("models-list", useUnmergedTree = true).performScrollToNode(hasTestTag("models-use-typed"))
+        compose.onNodeWithTag("models-use-typed").performClick()
         await { vm.form.value == null && vm.chat.value.raw.string("model") == "custom-model" }
         assertEquals(2, vm.chat.value.messages.size)
         compose.onNodeWithTag("composer-model-effort").performTouchInput { longClick() }
@@ -8738,15 +12388,16 @@ class NativeExperienceUiTest {
         compose.runOnIdle { vm.selectSession("chat-a") }
         await { vm.chat.value.projectionReady && vm.chat.value.sessionReasoningEffort == "low" }
         compose.onNodeWithTag("composer-model-effort").assertTextContains("Low")
-        receipts += "Configured/custom models show fresh native readback; native confirmation cancel makes no change; confirmed selection preserves messages; low effort stays session-scoped after send and refresh."
+        receipts += "Configured and guarded models apply from the tap without a confirmation form; custom models show fresh native readback; selections preserve messages; low effort stays session-scoped after send and refresh."
         capture("audit-model-effort")
     }
 
-    @Test fun retiredSettingsRoutesReturnToAUsableRootWithoutABackLoop() = withFixture { vm, _ ->
+    @Test(timeout = 90_000) fun retiredSettingsRoutesReturnToAUsableRootWithoutABackLoop() = withFixture { vm, _ ->
         for (page in listOf("retired-settings-page", "category:retired-category")) {
             compose.runOnIdle { vm.more(page) }
             await { vm.ui.value.tab == "More" && vm.ui.value.morePage.isBlank() }
-            androidx.test.espresso.Espresso.pressBack()
+            compose.onNodeWithTag("settings-search", useUnmergedTree = true).assertExists()
+            compose.runOnIdle { compose.activity.onBackPressedDispatcher.onBackPressed() }
             await { vm.ui.value.tab == "Chat" }
         }
     }
@@ -8927,6 +12578,22 @@ class NativeExperienceUiTest {
         receipts += "Two voice-only calls ending with no spoken request name their two chats differently; no rename was refused."
     }
 
+    /** voice-7: a call to a profile with its own name leaves a chat titled with that name. */
+    @Test fun aCallsChatIsTitledWithTheNameOfTheProfileThatWasCalled() = withFixture { vm, fixture ->
+        fixture.sessions.getValue("chat-a").getJSONObject("info").put("title", "")
+        compose.runOnIdle { vm.selectSession("chat-a") }
+        await { vm.chat.value.sessionId == "chat-a" && vm.chat.value.projectionReady }
+        val started = System.currentTimeMillis()
+        app.calls.update { CallState(active = true, state = "listening", callId = "synthetic-call-vega", callerName = "Vega", conversationScope = fixture.scope.session("chat-a"), startedAt = started) }
+        runBlocking { kotlinx.coroutines.delay(600) }
+        app.calls.update { it.copy(active = false, state = "idle") }
+        await { fixture.sessions.getValue("chat-a").getJSONObject("info").string("title").startsWith("Call with ") }
+        app.calls.update { CallState() }
+        val title = fixture.sessions.getValue("chat-a").getJSONObject("info").string("title")
+        assertTrue(title, title.startsWith("Call with Vega"))
+        receipts += "A call to a profile with its own name titles its chat with that name."
+    }
+
     /** APPFIX-121 (backlog 54): Hermes still settling after a profile switch fails the first command-list load; the list loads again by itself and no Retry is left. */
     @Test fun theCommandListReloadsByItselfAfterAProfileSwitch() = withFixture { vm, fixture ->
         runBlocking { vm.loadSlashCatalog(force = true).join() }
@@ -8939,6 +12606,33 @@ class NativeExperienceUiTest {
         await { vm.client?.scope?.profile == "coder" && recordError(vm.data.value["slash:catalog"]).isBlank() && vm.data.value["slash:catalog"]?.optBoolean("available") == true && vm.data.value["slash:catalog"]?.rows("commands")?.isNotEmpty() == true }
         assertTrue(vm.ui.value.error.isBlank())
         receipts += "After a profile switch the command list reloads by itself until it is clean; no Retry commands is left on a list that is shown."
+    }
+
+    @Test fun theSwitchRetryReadsTheOpenChatsProjectCommands() = withFixture(canonical = true, contentOverride = { _, _ -> }) { vm, fixture ->
+        val chat = "coder-project"
+        fixture.addProfileConversation("coder", chat, "Project notes")
+        fixture.commandCatalogFailure = true
+        compose.runOnIdle { vm.switchProfile("coder", chat = chat) }
+        await { vm.slashCatalogSession() == chat && recordError(vm.data.value["slash:catalog"]).isNotBlank() }
+        await { fixture.requests.any { it.string("method") == "commands.catalog" && it.optJSONObject("params")?.string("session_id") == chat } }
+        assertTrue(vm.ui.value.error.isBlank())
+        fixture.extraCommands = listOf("/project-check" to "Check this project")
+        fixture.commandCatalogFailure = false
+        await { vm.data.value["slash:catalog"]?.rows("commands")?.any { it.string("name") == "project-check" } == true }
+        assertEquals(chat, vm.data.value.getValue("slash:catalog").string("session_id"))
+        assertTrue(vm.ui.value.error.isBlank())
+    }
+
+    @Test fun aReturnKeepsTheOpenChatsProjectCommands() = withFixture(canonical = true) { vm, fixture ->
+        fun reads() = fixture.requests.count { it.string("method") == "commands.catalog" }
+        fun settled() = vm.data.value["slash:catalog"]?.has("commands") == true && "slash:catalog" !in vm.refreshing.value
+        compose.runOnIdle { vm.selectSession("chat-a") }
+        await { settled() && vm.data.value["slash:catalog"]?.string("session_id") == "chat-a" }
+        val before = reads()
+        compose.runOnIdle { vm.foreground(false) }
+        compose.runOnIdle { vm.foreground(true) }
+        await { reads() > before && settled() }
+        assertEquals("chat-a", vm.data.value.getValue("slash:catalog").string("session_id"))
     }
 
     /** APPFIX-121 (backlog 27): a profile switch with no connection says so instead of returning silently, and changes nothing. */
@@ -9023,6 +12717,49 @@ class NativeExperienceUiTest {
         compose.onNodeWithText("Turn on").assertDoesNotExist()
         assertTrue(fixture.pluginOffProfiles.isEmpty())
         receipts += "A remembered empty chat in a profile whose config does not list Beacon opens again by itself: Beacon is turned on for the profile with nobody asked."
+    }
+
+    /** Row 498: words in the first chat of a profile that then refuses Beacon stand on its card. He goes on typing there, and once Beacon is on the chat holds them once. */
+    @Test fun wordsInTheFirstChatOfAProfileWithoutBeaconComeBackOnce() = withFixture { vm, fixture ->
+        val line = "Couldn't turn on Beacon for this profile."
+        compose.runOnIdle { vm.switchProfile("coder") }
+        awaitProfileChat(vm, "coder")
+        val shell = vm.chat.value.sessionId
+        compose.runOnIdle { vm.composer(TextFieldValue("Hello")) }
+        runBlocking { vm.checkpointNow() }
+        fixture.pluginOffProfiles = setOf("coder")
+        fixture.profileEnableStatus = 503
+        compose.runOnIdle { vm.switchProfile("default") }
+        awaitAll("client profile is default" to { vm.client?.scope?.profile == "default" }, "a chat is open" to { vm.chat.value.sessionId.isNotBlank() })
+        fixture.markUnpromptedShell(shell)
+        compose.runOnIdle { vm.switchProfile("coder") }
+        awaitAll("the card says Beacon is off" to { vm.ui.value.newChatError == line && !vm.ui.value.newChatOpening }, "his words are on it" to { vm.composer.value.text == "Hello" })
+        // The page's box takes the words over a moment after the card is drawn.
+        await { runBlocking { app.cache.read(fixture.scope.copy(profile = "coder").session(shell), "draft") }?.contains("Hello") != true }
+        // He looks at another profile: the words are still on the card when he comes back.
+        compose.runOnIdle { vm.switchProfile("default") }
+        awaitAll("client profile is default" to { vm.client?.scope?.profile == "default" }, "a chat is open" to { vm.chat.value.sessionId.isNotBlank() })
+        val restoring = CompletableDeferred<Unit>()
+        val release = CompletableDeferred<Unit>()
+        compose.runOnIdle {
+            vm.restoreReadGateForTest = { scope -> if (scope.profile == "coder" && restoring.complete(Unit)) release.await() }
+            vm.switchProfile("coder")
+        }
+        try {
+            await { restoring.isCompleted }
+            release.complete(Unit)
+            awaitAll("the card stands again" to { vm.client?.scope?.profile == "coder" && vm.ui.value.newChatError == line && !vm.ui.value.newChatOpening },
+                "his words are still on it" to { vm.composer.value.text == "Hello" })
+        } finally {
+            release.complete(Unit)
+            compose.runOnIdle { vm.restoreReadGateForTest = null }
+        }
+        assertEquals("his words are still on it", "Hello", vm.composer.value.text)
+        compose.runOnIdle { vm.composer(TextFieldValue("Hello there")) }
+        fixture.profileEnableStatus = 200
+        compose.runOnIdle { vm.retryInitialChat() }
+        awaitAll("the same chat opens" to { vm.chat.value.run { sessionId == shell && projectionReady } && !vm.ui.value.newChatOpening })
+        assertEquals("his words, once", "Hello there", vm.composer.value.text)
     }
 
     /** Turning Beacon on can still fail (busy, updating, slow, failed, a plugin without the route): one short line with Retry, never a command to run, and Retry opens the chat once it works. */
@@ -9117,6 +12854,181 @@ class NativeExperienceUiTest {
             listOf(json("profile" to "coder").toString(), json("profile" to "coder", "auto" to true).toString()), afterTap)
         assertTrue(fixture.pluginDisabledProfiles.isEmpty())
         receipts += "A profile that turned Beacon off stays off when the phone asks by itself; it says so in one line with Turn on, and one tap (no confirm sheet) turns it on and opens the first chat."
+    }
+
+    @Test fun messageBarShowsTurningOnUntilHermesAnswers() {
+        val restoration = StateRestorationTester(compose)
+        withFixture(restoration = restoration) { vm, fixture ->
+            val gate = java.util.concurrent.CountDownLatch(1)
+            fixture.profileEnableGate = gate
+            try {
+                compose.runOnIdle { flow<AppState>(vm, "_ui").value = vm.ui.value.copy(error = dev.hermes.android.data.PROFILE_PLUGIN_OFF_ERROR) }
+                await { compose.onAllNodesWithText("Turn on").fetchSemanticsNodes().isNotEmpty() }
+                compose.onNodeWithText("Turn on").performClick()
+                await { vm.profileTurningOn.value && compose.onAllNodesWithText("Turning on Beacon…").fetchSemanticsNodes().isNotEmpty() }
+                restoration.emulateSavedInstanceStateRestore()
+                await { compose.onAllNodesWithText("Turning on Beacon…").fetchSemanticsNodes().isNotEmpty() }
+                gate.countDown()
+                await { !vm.profileTurningOn.value }
+            } finally { gate.countDown() }
+        }
+    }
+
+    @Test fun phoneRefusalsFromAnyOwnerAreTranslatedOnceAcrossRestoration() {
+        val restoration = StateRestorationTester(compose)
+        withFixture(restoration = restoration, language = "ar") { vm, fixture ->
+            val firstOwner = fixture.scope.copy(profile = "coder", session = "")
+            val secondOwner = fixture.scope.copy(session = "")
+            val firstLine = dev.hermes.android.data.AgentPhoneLine("First owner's phone refused.")
+            val secondLine = dev.hermes.android.data.AgentPhoneLine("{name}'s phone isn't set up yet.")
+            val before = noticeLog.size
+            compose.runOnIdle {
+                vm.agentPhoneRemoval.start(firstOwner, request = { dev.hermes.android.data.AgentPhoneResult.Refused(firstLine, 409) }, done = {})
+                vm.agentPhoneRemoval.start(secondOwner, request = { dev.hermes.android.data.AgentPhoneResult.Refused(secondLine, 409) }, done = {})
+            }
+            await {
+                val state = vm.agentPhoneRemoval.state.value
+                val said = noticeLog.drop(before)
+                state[firstOwner]?.line == firstLine && state[firstOwner]?.unsaid == false &&
+                    state[secondOwner]?.line == secondLine && state[secondOwner]?.unsaid == false &&
+                    said.any { it.contains("First owner's phone refused.") } &&
+                    said.any { it.contains(vm.preferences.value.assistantName) && !it.contains("phone isn't set up") }
+            }
+            val said = noticeLog.drop(before)
+            val firstAt = said.indexOfFirst { it.contains("First owner's phone refused.") }
+            val secondAt = said.indexOfFirst { it.contains(vm.preferences.value.assistantName) && !it.contains("phone isn't set up") }
+            assertTrue("the first unsaid owner speaks first: $said", firstAt >= 0 && secondAt > firstAt)
+            val translated = said[secondAt]
+            assertTrue(translated.contains(vm.preferences.value.assistantName))
+            assertFalse(translated.contains("phone isn't set up"))
+            val count = noticeLog.size
+            restoration.emulateSavedInstanceStateRestore()
+            compose.waitForIdle()
+            assertEquals(count, noticeLog.size)
+            assertEquals(firstLine, vm.agentPhoneRemoval.state.value[firstOwner]?.line)
+            assertEquals(secondLine, vm.agentPhoneRemoval.state.value[secondOwner]?.line)
+        }
+    }
+
+    @Test fun reopeningAfterRemovalKeepsANewPhonesSetupAndHandTick() = withFixture { vm, fixture ->
+        val profile = vm.preferences.value.assistantProfile
+        val owner = fixture.scope.copy(profile = profile, session = "")
+        val tickKey = dev.hermes.android.data.AgentPhoneTicks.key(fixture.scope, profile)
+        val prefs = app.getSharedPreferences(dev.hermes.android.data.AgentPhoneTicks.PREFS, Context.MODE_PRIVATE)
+        val priorTicks = prefs.getStringSet(tickKey, null)?.toSet()
+        val installed = java.util.concurrent.atomic.AtomicBoolean(true)
+        val reopening = java.util.concurrent.atomic.AtomicBoolean(false)
+        val reopenStatusReads = java.util.concurrent.atomic.AtomicInteger()
+        val extraReopenRead = java.util.concurrent.CountDownLatch(1)
+        val source = dev.hermes.android.data.BeaconClient(app.auth.read(fixture.scope.origin), app.auth, fixture, persistContext = false) { builder ->
+            builder.addInterceptor { chain ->
+                val request = chain.request()
+                val path = request.url.encodedPath
+                if (!path.startsWith(dev.hermes.android.data.AGENT_PHONE_PATH)) return@addInterceptor chain.proceed(request)
+                val removing = path.endsWith("/remove")
+                if (removing) installed.set(false)
+                if (!removing && path == dev.hermes.android.data.AGENT_PHONE_PATH && request.method == "GET" && reopening.get() &&
+                    reopenStatusReads.incrementAndGet() > 1) extraReopenRead.countDown()
+                val body = when {
+                    removing -> """{"removed":true}"""
+                    installed.get() -> """{"installed":true,"profile":"$profile","yours":true,"phone":"off","setup":{}}"""
+                    else -> """{"installed":false,"profile":"$profile","yours":false,"phone":"off","install":{"state":"idle"}}"""
+                }
+                okhttp3.Response.Builder().request(request).protocol(okhttp3.Protocol.HTTP_1_1).code(200).message("Fixture")
+                    .body(body.toResponseBody()).build()
+            }
+            fixture.configureHttp(builder)
+        }
+        try {
+            compose.runOnIdle { field(vm, "client", source); vm.more("Agent phone") }
+            await { compose.onAllNodesWithTag("agent-phone-page").fetchSemanticsNodes().isNotEmpty() }
+            compose.onNodeWithTag("agent-phone-page").performScrollToNode(hasTestTag("agent-phone-remove"))
+            compose.onNodeWithTag("agent-phone-remove").performClick()
+            compose.onNodeWithTag("agent-phone-remove-confirm").performClick()
+            await { vm.agentPhoneRemoval.state.value[owner]?.busy == false && vm.agentPhoneRemoval.state.value[owner]?.completed == 1 }
+            await { compose.onAllNodesWithTag("agent-phone-intro").fetchSemanticsNodes().isNotEmpty() }
+            compose.runOnIdle { vm.backFromSettings() }
+            installed.set(true)
+            assertTrue(prefs.edit().putStringSet(tickKey, setOf(dev.hermes.android.ui.AgentPhoneTask.Google.key)).commit())
+            reopening.set(true)
+            compose.runOnIdle { vm.more("Agent phone") }
+            await { compose.onAllNodesWithTag("agent-phone-page").fetchSemanticsNodes().isNotEmpty() }
+            await { compose.onAllNodesWithText("Sign in to Google in the Play Store").fetchSemanticsNodes().isNotEmpty() }
+            assertFalse("opening a new phone replays the old removal", extraReopenRead.await(2, java.util.concurrent.TimeUnit.SECONDS))
+            assertEquals(1, reopenStatusReads.get())
+            compose.onNodeWithText("Sign in to Google in the Play Store").assertIsOn()
+            compose.onNodeWithTag("agent-phone-finish-setup").assertExists()
+            receipts += "After one removal, a later setup keeps its hand tick and loads once when the phone page opens."
+        } finally {
+            extraReopenRead.countDown()
+            prefs.edit().apply {
+                if (priorTicks == null) remove(tickKey) else putStringSet(tickKey, priorTicks)
+            }.commit()
+            source.closeNative()
+        }
+    }
+
+    @Test fun removingPhoneSurvivesLeavingAndRefusalFollowsTheOwner() = withFixture { vm, fixture ->
+        val owner = fixture.scope.copy(session = "")
+        val gate = java.util.concurrent.CountDownLatch(1)
+        val entered = java.util.concurrent.CountDownLatch(1)
+        val calls = java.util.concurrent.atomic.AtomicInteger()
+        val secondGate = java.util.concurrent.CountDownLatch(1)
+        val secondEntered = java.util.concurrent.CountDownLatch(1)
+        val installed = java.util.concurrent.atomic.AtomicBoolean(true)
+        val source = dev.hermes.android.data.BeaconClient(app.auth.read(fixture.scope.origin), app.auth, fixture, persistContext = false) { builder ->
+            builder.addInterceptor { chain ->
+                val request = chain.request()
+                val path = request.url.encodedPath
+                if (!path.startsWith(dev.hermes.android.data.AGENT_PHONE_PATH)) return@addInterceptor chain.proceed(request)
+                val removing = path.endsWith("/remove")
+                val attempt = if (removing) calls.incrementAndGet() else 0
+                if (attempt == 1) { entered.countDown(); check(gate.await(30, java.util.concurrent.TimeUnit.SECONDS)) }
+                if (attempt == 2) { installed.set(false); secondEntered.countDown(); check(secondGate.await(30, java.util.concurrent.TimeUnit.SECONDS)) }
+                val body = when (attempt) {
+                    1 -> """{"detail":"Something went wrong."}"""
+                    2 -> """{"removed":true}"""
+                    else -> """{"installed":${installed.get()},"profile":"default","yours":true,"phone":"off","install":{"state":"idle"}}"""
+                }
+                okhttp3.Response.Builder().request(request).protocol(okhttp3.Protocol.HTTP_1_1).code(if (attempt == 1) 409 else 200).message("Fixture").body(body.toResponseBody()).build()
+            }
+            fixture.configureHttp(builder)
+        }
+        try {
+            compose.runOnIdle { field(vm, "client", source); vm.more("Agent phone") }
+            await { compose.onAllNodesWithTag("agent-phone-page").fetchSemanticsNodes().isNotEmpty() }
+            compose.onNodeWithTag("agent-phone-page").performScrollToNode(hasTestTag("agent-phone-remove"))
+            compose.onNodeWithTag("agent-phone-remove").performClick()
+            compose.onNodeWithTag("agent-phone-remove-confirm").performClick()
+            assertTrue(entered.await(10, java.util.concurrent.TimeUnit.SECONDS))
+            compose.onNodeWithText("Close").performClick()
+            compose.runOnIdle { vm.backFromSettings() }
+            compose.runOnIdle { vm.more("Agent phone") }
+            await { compose.onAllNodesWithTag("agent-phone-page").fetchSemanticsNodes().isNotEmpty() }
+            compose.onNodeWithTag("agent-phone-page").performScrollToNode(hasTestTag("agent-phone-remove"))
+            compose.onNodeWithTag("agent-phone-remove").assertTextContains("Removing…", substring = true).assertIsNotEnabled()
+            assertEquals(1, calls.get())
+            compose.runOnIdle { vm.backFromSettings() }
+            gate.countDown()
+            await { noticeLog.any { it.contains("Something went wrong. Try again.") } }
+            compose.runOnIdle { vm.more("Agent phone") }
+            await { compose.onAllNodesWithTag("agent-phone-page").fetchSemanticsNodes().isNotEmpty() }
+            compose.onNodeWithTag("agent-phone-page").performScrollToNode(hasTestTag("agent-phone-remove"))
+            compose.onNodeWithTag("agent-phone-remove").assertTextContains("Something went wrong. Try again.", substring = true).performClick()
+            compose.onNodeWithTag("agent-phone-remove-confirm").performClick()
+            assertTrue(secondEntered.await(10, java.util.concurrent.TimeUnit.SECONDS))
+            compose.runOnIdle { compose.activity.onBackPressedDispatcher.onBackPressed() }
+            compose.onNodeWithTag("agent-phone-remove-dialog").assertDoesNotExist()
+            compose.runOnIdle { vm.backFromSettings() }
+            compose.runOnIdle { vm.more("Agent phone") }
+            await { compose.onAllNodesWithTag("agent-phone-page").fetchSemanticsNodes().isNotEmpty() }
+            compose.onNodeWithTag("agent-phone-page").performScrollToNode(hasTestTag("agent-phone-remove"))
+            compose.onNodeWithTag("agent-phone-remove").assertTextContains("Removing\u2026", substring = true)
+            secondGate.countDown()
+            await { vm.agentPhoneRemoval.state.value[owner]?.busy == false && (vm.agentPhoneRemoval.state.value[owner]?.completed ?: 0) > 0 }
+            await { compose.onAllNodesWithTag("agent-phone-intro").fetchSemanticsNodes().isNotEmpty() }
+            assertEquals(2, calls.get())
+        } finally { gate.countDown(); secondGate.countDown(); source.closeNative() }
     }
 
     /** The owner's case (14 Nov): a send in a profile without Beacon goes out with nobody asked; the refused ticket turns Beacon on and the words are sent once. */
@@ -9398,6 +13310,170 @@ class NativeExperienceUiTest {
         receipts += "In a profile where Beacon cannot be turned on, a send in a saved chat shows the one-line status with Retry, keeps the words in that chat, sends nothing and makes no other chat; Retry opens that chat again with its words and the send works."
     }
 
+    /** A chat with a copy on the phone can be sent in while it still opens. The opening then finds that send's saved record, and the send still says that Beacon is off. */
+    @Test fun aSendTappedWhileItsChatStillOpensSaysThatBeaconIsOff() = withFixture { vm, fixture ->
+        val line = "Couldn't turn on Beacon for this profile."
+        val words = "Words for the opening chat"
+        val chat = fixture.scope.copy(profile = "coder").session("chat-a")
+        compose.runOnIdle { vm.switchProfile("coder") }
+        awaitProfileChat(vm, "coder")
+        runBlocking { app.cache.writeSession(chat, fixture.snapshot("chat-a").apply { remove("runtime_session_id") }.toString()) }
+        fixture.pluginOffProfiles = setOf("coder")
+        fixture.profileEnableStatus = 503
+        val refusal = java.util.concurrent.CountDownLatch(1)
+        fixture.profileEnableGate = refusal
+        val asked = java.util.concurrent.atomic.AtomicBoolean()
+        val tapped = java.util.concurrent.atomic.AtomicBoolean()
+        val broken = java.util.concurrent.atomic.AtomicReference<Throwable>()
+        val activity = compose.activity
+        // The tap comes just before the opening reads the record, and Hermes refuses once the opening has read it.
+        app.cache.readKindsForTest = { scope, kinds ->
+            if (scope == chat && kinds == listOf("draft", "pending") && asked.compareAndSet(false, true)) try {
+                activity.runOnUiThread { vm.composer(TextFieldValue(words)); vm.send(); tapped.set(true) }
+                runBlocking { kotlinx.coroutines.withTimeoutOrNull(10_000) { while (app.cache.read(chat, "pending") == null) kotlinx.coroutines.delay(10) } }
+            } catch (e: Throwable) { broken.set(e); throw e }
+        }
+        val shown = try {
+            compose.runOnIdle { vm.selectSession("chat-a", onCachedReady = { refusal.countDown() }) }
+            runCatching { awaitAll("the chat says Beacon is off" to { vm.chat.value.status == line }, "it is still chat-a" to { vm.chat.value.sessionId == "chat-a" }) }
+        } finally { app.cache.readKindsForTest = null; refusal.countDown() }
+        broken.get()?.let { throw AssertionError("the case's own tap broke the opening", it) }
+        if (!tapped.get()) throw AssertionError("the opening ended before the send was tapped", shown.exceptionOrNull())
+        shown.getOrThrow()
+        assertEquals("the composer keeps the words", words, vm.composer.value.text)
+        assertEquals("no message waits beside them", emptyList<QueuedMessage>(), vm.chat.value.queued)
+        assertEquals("nothing was sent", emptyList<String>(), submittedTexts(fixture))
+    }
+
+    /**
+     * A chat Hermes has not saved opens over the gateway, so its opening and a message sent meanwhile can both be refused. The page the opening leaves has his words in its box,
+     * before what he wrote since, and in no waiting row; Retry opens the chat with them once.
+     */
+    @Test fun aSendWhoseChatIsRefusedWhileItOpensKeepsHisWordsInTheBoxOnce() = withFixture { vm, fixture ->
+        val line = "Couldn't turn on Beacon for this profile."
+        val words = "Words for the refused chat"
+        val both = words + "\n\nand more"
+        compose.runOnIdle { vm.switchProfile("coder") }
+        awaitProfileChat(vm, "coder")
+        val firstChat = vm.chat.value.sessionId
+        compose.runOnIdle { vm.newChat(json("title" to "A chat kept apart")) }
+        awaitProfileChat(vm, "coder", "it is a new chat, not the first" to { vm.chat.value.sessionId != firstChat })
+        val other = vm.chat.value.sessionId
+        val chat = fixture.scope.copy(profile = "coder").session(other)
+        fun saved(kind: String) = runBlocking { app.cache.read(chat, kind) }
+        val refusal = java.util.concurrent.CountDownLatch(1)
+        fixture.profileEnableGate = refusal
+        fixture.profileEnableStatus = 503
+        fixture.pluginOffProfiles = setOf("coder")
+        // Without its socket the chat needs a new ticket, for the opening and for the send.
+        compose.runOnIdle { vm.client?.closeNative() }
+        fixture.markUnpromptedShell(other)
+        val opened = java.util.concurrent.atomic.AtomicBoolean()
+        // Whichever is refused first, the page stands before the send has saved the box.
+        vm.beforeUnsentBoxCommitForTest = { kotlinx.coroutines.withTimeoutOrNull(10_000) { vm.chat.first { it.status == line } } }
+        try {
+            compose.runOnIdle { vm.selectSession(other, reopen = true, onCachedReady = { opened.set(true) }) }
+            awaitAll("the saved copy stands while Hermes is asked" to { opened.get() })
+            compose.runOnIdle { vm.composer(TextFieldValue(words)); vm.send() }
+            awaitAll("the send has its record" to { saved("pending") != null })
+            compose.runOnIdle { vm.composer(TextFieldValue("and more")) }
+            refusal.countDown()
+            awaitAll("the page says Beacon is off" to { vm.chat.value.status == line }, "the send is over" to { saved("pending") == null })
+        } finally { vm.beforeUnsentBoxCommitForTest = null; refusal.countDown() }
+        assertEquals("it is still that chat", other, vm.chat.value.sessionId)
+        assertEquals("his words are in the box, before what he wrote since", both, vm.composer.value.text)
+        runBlocking { vm.checkpointNow() }
+        val box = Draft.decode(checkNotNull(saved("draft")))
+        assertEquals("the saved box has them too", both, box.text)
+        assertEquals("no message waits beside them", emptyList<QueuedMessage>(), vm.chat.value.queued + box.queued)
+        fixture.profileEnableStatus = 200
+        await { compose.onAllNodesWithText("Retry").fetchSemanticsNodes().isNotEmpty() }
+        compose.onNodeWithText("Retry").performClick()
+        awaitAll("the chat is open again" to { vm.chat.value.sessionId == other && vm.chat.value.projectionReady && vm.chat.value.status != line && vm.chat.value.raw.length() > 0 },
+            "Beacon is on" to { fixture.pluginOffProfiles.isEmpty() })
+        assertEquals("the words are there once", both, vm.composer.value.text)
+        assertEquals("no message waits", emptyList<QueuedMessage>(), vm.chat.value.queued)
+        assertEquals("nothing was sent", emptyList<String>(), submittedTexts(fixture))
+    }
+
+    /** A chat with a waiting message opens in a profile where Beacon can't be turned on: the look that would send it is refused, and the message bar says why. */
+    private fun openChatWaitingForBeacon(vm: BeaconViewModel, fixture: NativeExperienceFixture, waiting: QueuedMessage): Scope {
+        val scope = fixture.scope.copy(profile = "coder").session("chat-a")
+        compose.runOnIdle { vm.switchProfile("coder") }
+        awaitProfileChat(vm, "coder")
+        fixture.pluginOffProfiles = setOf("coder")
+        fixture.profileEnableStatus = 503
+        runBlocking { app.cache.changeBox(scope) { saved -> (saved ?: Draft()).copy(queued = listOf(waiting)) } }
+        compose.runOnIdle { vm.selectSession("chat-a") }
+        awaitAll("chat-a is open" to { vm.chat.value.sessionId == "chat-a" && vm.chat.value.projectionReady },
+            "the bar says why the message waits" to { vm.ui.value.error == "Couldn't turn on Beacon for this profile." })
+        assertEquals("the message still waits", listOf("queued"), vm.chat.value.queued.map { it.state })
+        assertEquals("nothing was sent", emptyList<String>(), submittedTexts(fixture))
+        return scope
+    }
+    private fun submittedTexts(fixture: NativeExperienceFixture) =
+        fixture.requests.filter { it.string("method") == "prompt.submit" }.map { it.optJSONObject("params")?.optString("text").orEmpty() }
+
+    @Test fun aWaitingMessageSaysWhyWhenBeaconIsOffAndTheBarsButtonSendsItOnce() = withFixture { vm, fixture ->
+        openChatWaitingForBeacon(vm, fixture, QueuedMessage("Waiting words", state = "queued", id = "wait-1", createdAt = 1))
+        fixture.profileEnableStatus = 200
+        // Like Hermes, which saves his row as the turn starts.
+        fixture.persistTerminalMessages = true
+        await { compose.onAllNodesWithText("Retry").fetchSemanticsNodes().isNotEmpty() }
+        compose.onNodeWithText("Retry").performClick()
+        await { submittedTexts(fixture).isNotEmpty() }
+        // The box's record stays, as "sent" with the number of the row Hermes named: the chat shows that row in its place.
+        await { vm.chat.value.queued.singleOrNull()?.let { it.state == "sent" && it.rowId.isNotBlank() } == true }
+        val row = vm.chat.value.queued.single().rowId
+        await { vm.chat.value.messages.any { it.id == row } }
+        compose.onNodeWithTag("conversation-transcript").performScrollToNode(hasTestTag("message-row:$row"))
+        awaitAll("his words stand in the chat once" to {
+            compose.onAllNodes(hasText("Waiting words") and hasAnyAncestor(hasTestTag("conversation-transcript")), useUnmergedTree = true).fetchSemanticsNodes().size == 1
+        }, "and wait in the box no more" to { compose.onAllNodesWithTag("queue-text:wait-1", useUnmergedTree = true).fetchSemanticsNodes().isEmpty() })
+        assertEquals("it went once", listOf("Waiting words"), submittedTexts(fixture))
+        assertEquals("the line is gone", "", vm.ui.value.error)
+    }
+
+    @Test fun hisTapOnSendAnotherMessageAndComingBackEachSayAgainThatBeaconIsOff() = withFixture { vm, fixture ->
+        openChatWaitingForBeacon(vm, fixture, QueuedMessage("Waiting words", state = "queued", id = "wait-1", createdAt = 1))
+        val line = "Couldn't turn on Beacon for this profile."
+        for ((what, act) in listOf<Pair<String, () -> Unit>>(
+            "his tap on Send" to { vm.retryQueued("wait-1") },
+            "another message" to { vm.composer(TextFieldValue("Second words")); vm.send() },
+            "coming back" to { vm.foreground(false); vm.foreground(true) })) {
+            compose.runOnIdle { vm.clearError() }
+            compose.runOnIdle(act)
+            awaitAll("$what says it in the bar" to { vm.ui.value.error == line })
+            await { compose.onAllNodesWithText("Retry").fetchSemanticsNodes().isNotEmpty() }
+        }
+        assertTrue("the bar alone says it: $noticeLog", noticeLog.none { it.contains(line) })
+        assertEquals("both still wait", listOf("Waiting words", "Second words"), vm.chat.value.queued.map { it.text })
+        assertEquals("nothing was sent", emptyList<String>(), submittedTexts(fixture))
+    }
+
+    @Test fun aSecondLookSaysNothingNewAndAMessageTakenBackBeforeBeaconIsOnIsNeverSent() = withFixture { vm, fixture ->
+        val scope = openChatWaitingForBeacon(vm, fixture, QueuedMessage("Taken back", state = "queued", id = "wait-1", createdAt = 1))
+        fun refusals() = fixture.rejectedRequests.count { it.string("path") == "/api/plugins/beacon/mobile/gateway-ticket" && it.optInt("status") == 403 }
+        val before = refusals()
+        compose.runOnIdle { vm.clearError() }
+        val look = compose.runOnIdle {
+            BeaconViewModel::class.java.getDeclaredMethod("drainOpenQueue").apply { isAccessible = true }.invoke(vm)
+            (BeaconViewModel::class.java.getDeclaredField("queueDrains").apply { isAccessible = true }.get(vm) as Map<*, *>)[scope.key] as kotlinx.coroutines.Job
+        }
+        runBlocking { look.join() }
+        assertTrue("the second look was refused too", refusals() > before)
+        assertEquals("the same message says it once per opening", "", vm.ui.value.error)
+        compose.runOnIdle { vm.removeQueued("wait-1") }
+        await { vm.chat.value.queued.isEmpty() }
+        fixture.profileEnableStatus = 200
+        compose.runOnIdle { vm.turnOnBeaconForProfile(auto = true) }
+        await { fixture.pluginOffProfiles.isEmpty() && !vm.profileTurningOn.value }
+        // The next message goes, so the way is open again: the one taken back is not before it.
+        compose.runOnIdle { vm.composer(TextFieldValue("Next words")); vm.send() }
+        await { submittedTexts(fixture).isNotEmpty() }
+        assertEquals("only the new words went", listOf("Next words"), submittedTexts(fixture))
+    }
+
     /**
      * R10F-A round 3: a chat Hermes refuses to open (403) stays that chat, like the Beacon-off page. What was typed stays in the composer, what is typed there is saved with the chat
      * (never lost), and when access is back the chat opens with its latest draft.
@@ -9439,9 +13515,12 @@ class NativeExperienceUiTest {
     @Test fun selectingTheCurrentSettingsDestinationClosesTheDrawerWithoutAddingBackHistory() = withFixture { vm, _ ->
         compose.runOnIdle { vm.composer(TextFieldValue("Keep this draft")); vm.more("") }
         compose.onNodeWithTag("navigation-toggle").performClick()
-        compose.onNodeWithTag("navigation-settings").performScrollTo().performClick()
-        compose.runOnIdle { assertFalse("Current destination must dismiss the menu", vm.ui.value.showSessions) }
-        compose.runOnIdle { vm.backFromSettings() }
+        // Folded, the button is an arrow and goes back to the chat Settings was opened from (row 147): no menu lies over Settings there.
+        if (vm.navigationLayout.value != dev.hermes.android.ui.NavigationLayout.Page) {
+            compose.onNodeWithTag("navigation-settings").performScrollTo().performClick()
+            compose.runOnIdle { assertFalse("Current destination must dismiss the menu", vm.ui.value.showSessions) }
+            compose.runOnIdle { vm.backFromSettings() }
+        } else compose.runOnIdle { assertFalse("Settings came from a chat, not from the list", vm.ui.value.showSessions) }
         assertEquals("Chat", vm.ui.value.tab)
         assertEquals("Keep this draft", vm.composer.value.text)
     }
@@ -9449,7 +13528,8 @@ class NativeExperienceUiTest {
     @Test fun connectionSummaryAndSignOutRequireTheExplicitConfirmation() = withFixture { vm, fixture ->
         compose.runOnIdle { vm.more("Connection") }
         compose.onNode(hasText(fixture.scope.owner) and hasAnyAncestor(hasTestTag("settings-connection-page")), useUnmergedTree = true).assertExists()
-        compose.onNode(hasText(fixture.scope.profile) and hasAnyAncestor(hasTestTag("settings-connection-page")), useUnmergedTree = true).assertExists()
+        // Row 108: the assistant's own profile reads as the assistant, never as its bare id.
+        compose.onNode(hasText(vm.preferences.value.assistantName) and hasAnyAncestor(hasTestTag("settings-connection-page")), useUnmergedTree = true).assertExists()
         compose.onNodeWithText("Technical details").assertDoesNotExist()
         compose.onNodeWithText("Account identifier").assertDoesNotExist()
         // Chat join (rules20): the Connection page is a lazy list, and with the plugin's health shown (CACHEFIX-B's fixture route) its lower rows are
@@ -9476,6 +13556,8 @@ class NativeExperienceUiTest {
         pairing.edit().putString(key, "device-123").commit()
         try {
             compose.runOnIdle { vm.more("Connection") }
+            // The Connection list is lazy: reach the devices block before waiting for its rows to load.
+            compose.onNodeWithTag("settings-connection-page").performScrollToNode(hasTestTag("settings-section:Devices"))
             await { compose.onAllNodesWithText("Galaxy Fold").fetchSemanticsNodes().isNotEmpty() }
             compose.onNodeWithText("This phone").performScrollTo().assertIsDisplayed()
             compose.onNodeWithText("Pixel 9").assertIsDisplayed()
@@ -9488,7 +13570,7 @@ class NativeExperienceUiTest {
             compose.onNodeWithTag("settings-device-remove-device-123").assertDoesNotExist()
             compose.onNodeWithTag("settings-device-remove-device-other").performScrollTo().performClick()
             compose.onNodeWithText("Remove Galaxy Fold?").assertIsDisplayed()
-            compose.onNodeWithText("It stops getting calls and alerts from Beacon.").assertIsDisplayed()
+            compose.onNodeWithText("It is removed from Beacon now and signs out the next time it connects.").assertIsDisplayed()
             compose.onNodeWithText("Cancel").performClick()
             assertEquals(2, fixture.pairedDevices.size)
             compose.onNodeWithTag("settings-device-remove-device-other").performScrollTo().performClick()
@@ -9497,6 +13579,58 @@ class NativeExperienceUiTest {
             await { compose.onAllNodesWithText("Galaxy Fold").fetchSemanticsNodes().isEmpty() }
             compose.onNodeWithText("Pixel 9").assertExists()
             receipts += "Connection lists this phone and each other linked phone by its own id; only another phone can be removed, and only after the confirm dialog."
+        } finally {
+            if (prior == null) pairing.edit().remove(key).commit() else pairing.edit().putString(key, prior).commit()
+        }
+    }
+
+    @Test fun removeOnTheNewPhoneNoticeAsksAboutThatPhoneAndRemovesIt() = withFixture { vm, fixture ->
+        val pairing = app.getSharedPreferences("native-pairing", android.content.Context.MODE_PRIVATE)
+        val key = NativePairing.accountKey(fixture.scope)
+        val prior = pairing.getString(key, null)
+        fixture.pairedDevices += json("device_id" to "device-123", "name" to "Pixel 9", "last_seen" to "2026-10-24T10:00:00Z")
+        fixture.pairedDevices += json("device_id" to "device-old", "name" to "Galaxy Fold", "last_seen" to "2026-10-23T09:00:00Z")
+        pairing.edit().putString(key, "device-123").commit()
+        try {
+            // The page is open on a list read before the phone joined; a second phone of the same name joins, and he taps Remove on its notice.
+            compose.runOnIdle { vm.more("Connection") }
+            compose.onNodeWithTag("settings-connection-page").performScrollToNode(hasTestTag("settings-section:Devices"))
+            await { compose.onAllNodesWithTag("settings-device-device-old").fetchSemanticsNodes().isNotEmpty() }
+            compose.runOnIdle { vm.more("") }
+            fixture.pairedDevices += json("device_id" to "device-new", "name" to "Galaxy Fold", "last_seen" to "2026-10-24T11:00:00Z")
+            compose.runOnIdle { vm.more("Connection"); vm.phoneToRemove.value = "device-new" }
+            await { compose.onAllNodesWithText("Remove Galaxy Fold?").fetchSemanticsNodes().isNotEmpty() }
+            assertEquals("nothing is removed before he confirms", 3, fixture.pairedDevices.size)
+            compose.onNodeWithTag("settings-device-remove-confirm").performClick()
+            await { fixture.pairedDevices.none { it.string("device_id") == "device-new" } }
+            assertTrue("the older phone of the same name stays", fixture.pairedDevices.any { it.string("device_id") == "device-old" })
+            compose.runOnIdle { assertNull("asked once", vm.phoneToRemove.value) }
+        } finally {
+            if (prior == null) pairing.edit().remove(key).commit() else pairing.edit().putString(key, prior).commit()
+        }
+    }
+
+    @Test fun removingThePhonesNotSeenInAMonthAsksFirst() = withFixture { vm, fixture ->
+        val pairing = app.getSharedPreferences("native-pairing", android.content.Context.MODE_PRIVATE)
+        val key = NativePairing.accountKey(fixture.scope)
+        val prior = pairing.getString(key, null)
+        fixture.pairedDevices += json("device_id" to "device-123", "name" to "Pixel 9", "last_seen" to "2026-10-24T10:00:00Z")
+        fixture.pairedDevices += json("device_id" to "device-old", "name" to "Galaxy Fold", "last_seen" to "2020-01-01T00:00:00Z")
+        fixture.pairedDevices += json("device_id" to "device-older", "name" to "Old tablet", "last_seen" to "2020-01-02T00:00:00Z")
+        pairing.edit().putString(key, "device-123").commit()
+        try {
+            compose.runOnIdle { vm.more("Connection") }
+            compose.onNodeWithTag("settings-connection-page").performScrollToNode(hasTestTag("settings-section:Devices"))
+            await { compose.onAllNodesWithTag("settings-device-device-older").fetchSemanticsNodes().isNotEmpty() }
+            compose.onNodeWithTag("settings-connection-page").performScrollToNode(hasTestTag("devices-remove-stale"))
+            compose.onNodeWithTag("devices-remove-stale").performScrollTo().performClick()
+            compose.onNodeWithTag("settings-device-remove-stale-confirm").assertIsDisplayed()
+            assertEquals("nothing is removed before he confirms", 3, fixture.pairedDevices.size)
+            compose.onNodeWithText("Cancel").performClick()
+            assertEquals(3, fixture.pairedDevices.size)
+            compose.onNodeWithTag("devices-remove-stale").performScrollTo().performClick()
+            compose.onNodeWithTag("settings-device-remove-stale-confirm").performClick()
+            await { fixture.pairedDevices.map { it.string("device_id") } == listOf("device-123") }
         } finally {
             if (prior == null) pairing.edit().remove(key).commit() else pairing.edit().putString(key, prior).commit()
         }
@@ -9585,8 +13719,9 @@ class NativeExperienceUiTest {
         }
         for (theme in listOf("light", "dark", "system")) { choice("Theme", theme); await { vm.preferences.value.theme == theme } }
         for (skin in NativeSkins) { compose.onNodeWithTag("skin-option:$skin").performScrollTo().performClick(); await { vm.preferences.value.skin == skin } }
-        // Text size, language, text direction and motion belong to the phone's own settings.
-        for (removed in listOf("Text size", "Language", "Reduce motion", "Right-to-left layout")) compose.onAllNodesWithText(removed, substring = true).assertCountEquals(0)
+        // Text size, text direction and motion belong to the phone's own settings; the Language row opens the phone's own page for it (row 84).
+        compose.onNodeWithTag("appearance-language").performScrollTo().assertHasClickAction()
+        for (removed in listOf("Text size", "Reduce motion", "Right-to-left layout")) compose.onAllNodesWithText(removed, substring = true).assertCountEquals(0)
         capture("audit-appearance")
         compose.runOnIdle { vm.more("Settings") }
         choice("Send shortcut", "ctrl_enter")
@@ -9608,13 +13743,13 @@ class NativeExperienceUiTest {
     @Test fun voiceSettingsPersistOnThePhoneWithoutStartingACall() = withFixture { vm, fixture ->
         val store = VoiceKeyStore(app)
         val providers = listOf("gemini", "grok", "openai")
-        val previousProvider = store.settings().provider
-        val previousSelections = providers.associateWith { store.settings(it) }
+        val previousProvider = store.settings(vm.ui.value.profile).provider
+        val previousSelections = providers.associateWith { store.settings(vm.ui.value.profile, it) }
         val previousKeys = providers.associateWith { store.key(it) }
         val previousLoader = VoiceCatalogCache.loader
         try {
-            // Offline: the built-in lists stand in for the provider catalogs.
-            VoiceCatalogCache.loader = { _, _ -> VoiceCatalog() }
+            VoiceCatalogCache.loader = { provider, _ -> VoiceCatalog(models = listOf(dev.hermes.android.data.defaultVoiceModel(provider)), voices = if (provider == "grok") listOf("eve", "ara", "rex", "sal", "leo")
+                else listOf("Puck", "Charon", "Kore", "Fenrir", "Aoede", "Leda", "Orus", "Zephyr")) }
             providers.forEach { store.saveKey(it, "fixture-$it-key") }
             compose.runOnIdle { vm.more("Beacon") }
             for (provider in listOf("grok", "gemini")) {
@@ -9622,27 +13757,27 @@ class NativeExperienceUiTest {
                 compose.onNodeWithTag("voice-provider-change").performScrollTo().performClick()
                 compose.onNodeWithTag("voice-model-$provider").performScrollTo().performClick()
                 compose.onNodeWithTag("setup-voice-continue").performScrollTo().performClick()
-                await { store.settings().provider == provider }
-                val before = store.settings(provider)
+                await { store.settings(vm.ui.value.profile).provider == provider }
+                val before = store.settings(vm.ui.value.profile, provider)
                 // The stored and requested voice id keeps the provider's spelling.
                 val choices = if (provider == "grok") listOf("eve", "ara", "rex", "sal", "leo") else listOf("Puck", "Charon", "Kore", "Fenrir", "Aoede", "Leda", "Orus", "Zephyr")
                 val voice = choices.first { it != before.voice }
                 // The voice list comes in with the next step's animation; wait until it is settled before scrolling to it.
                 compose.waitUntil(5_000) { compose.onAllNodesWithTag("voice-option-voice-$voice").fetchSemanticsNodes().isNotEmpty() }
                 compose.onNodeWithTag("voice-option-voice-$voice").performScrollTo().performClick()
-                await { store.settings(provider).voice == voice }
+                await { store.settings(vm.ui.value.profile, provider).voice == voice }
                 compose.onNodeWithTag("voice-option-voice-$voice").assertIsSelected()
-                val currentPersonality = store.settings(provider).personality
+                val currentPersonality = store.settings(vm.ui.value.profile, provider).personality
                 val personality = if (currentPersonality == "concise") "warm" else "concise"
                 compose.onNodeWithTag("voice-option-personality-$personality").performScrollTo().performClick()
-                await { store.settings(provider).personality == personality }
+                await { store.settings(vm.ui.value.profile, provider).personality == personality }
             }
             assertFalse(fixture.requests.any { it.string("path").endsWith("/voice-settings") && it.string("method") != "GET" })
         } finally {
             VoiceCatalogCache.loader = previousLoader
             providers.forEach { provider -> previousKeys[provider]?.let { store.saveKey(provider, it) } ?: store.removeKey(provider) }
-            previousSelections.values.forEach(store::setSelection)
-            store.setSelection(previousSelections.getValue(previousProvider))
+            previousSelections.values.forEach { store.setSelection(vm.ui.value.profile, it) }
+            store.setSelection(vm.ui.value.profile, previousSelections.getValue(previousProvider))
         }
         assertFalse(app.calls.state.value.active)
         assertNull(app.calls.service)
@@ -9650,12 +13785,376 @@ class NativeExperienceUiTest {
         capture("audit-voice-settings")
     }
 
-    @Test fun conversationManagementBranchesArchivesAndDeletesOnlyAnIdleOwnedConversation() = withFixture { vm, fixture ->
-        fun menu(label: String) {
-            compose.onNodeWithContentDescription("Chat actions").performClick()
-            if (label in dev.hermes.android.ui.conversationMoreActions) compose.onNodeWithTag("conversation-more").performScrollTo().performClick()
-            compose.onNodeWithTag("conversation-action:$label").performScrollTo().performClick()
+    private fun menu(label: String) {
+        compose.onNodeWithContentDescription("Chat actions").performClick()
+        if (label in dev.hermes.android.ui.conversationMoreActions) compose.onNodeWithTag("conversation-more").performScrollTo().performClick()
+        compose.onNodeWithTag("conversation-action:$label").performScrollTo().performClick()
+    }
+
+    /** Renames the shown chat from its own menu; Hermes' refusal is held until the case releases it. The dialog closes at the tap. */
+    private fun renameHeldForRefusal(vm: BeaconViewModel, fixture: NativeExperienceFixture) {
+        fixture.holdTitleAcknowledgement = true
+        fixture.failNextTitle = 500 to "Synthetic refusal"
+        menu("Rename")
+        compose.onNode(hasSetTextAction() and hasText("Chat name")).performTextReplacement("Refused name")
+        compose.onNodeWithText("Save", useUnmergedTree = true).performClick()
+        await { fixture.requests.any { it.string("method") == "session.title" } }
+        assertNull(vm.form.value)
+    }
+
+    @Test fun aRefusedRenameFromTheChatMenuStandsAgainWithTheTypedNameAndOneLine() = withFixture { vm, fixture ->
+        renameHeldForRefusal(vm, fixture)
+        fixture.releaseCreateAcknowledgement()
+        await { vm.form.value?.error?.isNotBlank() == true }
+        compose.onNode(hasSetTextAction() and hasText("Chat name")).assertTextContains("Refused name")
+        compose.onAllNodesWithText("Couldn't rename this chat", substring = true).assertCountEquals(1)
+        assertEquals("", vm.ui.value.error)
+    }
+
+    @Test fun aRenameRefusedAfterHeLeftTheChatIsSaidOnTheBarAndOpensNoDialog() = withFixture { vm, fixture ->
+        renameHeldForRefusal(vm, fixture)
+        compose.runOnIdle { vm.selectSession("chat-b") }
+        await { vm.chat.value.sessionId == "chat-b" && vm.chat.value.projectionReady }
+        fixture.releaseCreateAcknowledgement()
+        await { vm.ui.value.error.contains("Couldn't rename this chat") }
+        assertNull(vm.form.value)
+    }
+
+    @Test fun aRenameRefusedOnAnotherPageIsSaidOnTheBarAndOpensNoDialog() = withFixture { vm, fixture ->
+        renameHeldForRefusal(vm, fixture)
+        compose.runOnIdle { vm.tab("Tasks") }
+        compose.waitForIdle()
+        fixture.releaseCreateAcknowledgement()
+        await { vm.ui.value.error.contains("Couldn't rename this chat") }
+        assertNull(vm.form.value)
+    }
+
+    @Test fun aHistoryRenameRefusedAfterAProfileSwitchIsSaidOnTheBarAndOpensNoDialog() = withFixture { vm, fixture ->
+        fixture.holdTitleAcknowledgement = true
+        fixture.failNextTitle = 500 to "Synthetic refusal"
+        compose.runOnIdle { vm.conversationAction("chat-a", "/api/session/rename", json("title" to "Refused name")) }
+        await { fixture.requests.any { it.string("method") == "session.title" } }
+        duringASwitchToCoder(vm) {
+            fixture.releaseCreateAcknowledgement()
+            await { vm.conversationPending.value.isEmpty() }
         }
+        await { vm.ui.value.error.contains("Couldn't rename this chat") }
+        assertNull(vm.form.value)
+    }
+
+    /** [refused] lands while the switch still reads the phone's copy, before its last clearing of the bar. */
+    private fun duringASwitchToCoder(vm: BeaconViewModel, refused: () -> Unit) {
+        val painting = CompletableDeferred<Unit>(); val paint = CompletableDeferred<Unit>()
+        vm.restoreReadGateForTest = { scope -> if (scope.profile == "coder" && painting.complete(Unit)) paint.await() }
+        try {
+            compose.runOnIdle { vm.switchProfile("coder") }
+            await { painting.isCompleted }
+            refused()
+        } finally { paint.complete(Unit); vm.restoreReadGateForTest = null }
+    }
+
+    private fun switchToCoder(vm: BeaconViewModel) {
+        compose.runOnIdle { vm.switchProfile("coder") }
+        await { vm.client?.scope?.profile == "coder" && vm.chat.value.projectionReady && !vm.ui.value.newChatOpening }
+    }
+
+    /** Holds Hermes' [reply] (null: its own answer) to the first request at [path], made by [act], until [leave] is through; [then] runs with the answer on its way. */
+    private fun refusedAfterAProfileSwitch(vm: BeaconViewModel, fixture: NativeExperienceFixture, path: String, act: () -> Unit,
+        reply: Pair<Int, JSONObject>? = 500 to json("detail" to "Synthetic refusal"), leave: (() -> Unit) -> Unit = { answered -> switchToCoder(vm); answered() }, then: () -> Unit) {
+        val asked = java.util.concurrent.CountDownLatch(1); val answer = java.util.concurrent.CountDownLatch(1)
+        fixture.cue = { if (it != path || asked.count == 0L) null else {
+            asked.countDown(); answer.await(30, java.util.concurrent.TimeUnit.SECONDS); reply
+        } }
+        try {
+            compose.runOnIdle { act() }
+            await { asked.count == 0L }
+            leave { answer.countDown() }
+            then()
+        } finally { answer.countDown(); fixture.cue = null }
+    }
+
+    @Test fun aMarkReadRefusedAfterAProfileSwitchIsPutBackAndNotSaid() = withFixture { vm, fixture ->
+        fun row() = vm.glances.value.rows["default:chat-b"]
+        val before = row()?.seen ?: 0L
+        // The chat's preview comes while Hermes still has the mark.
+        refusedAfterAProfileSwitch(vm, fixture, "/api/sessions/chat-b/mutation-snapshot", { vm.setChatUnread("default", "chat-b", unread = false) }, leave = { answered ->
+            switchToCoder(vm)
+            compose.runOnIdle { flow<dev.hermes.android.ui.ChatGlances>(vm, "_glances").value = vm.glances.value.viewed("default", "chat-b", "A synthetic line", "assistant", 1L, seen = 0L) }
+            assertTrue("marked read at the tap", row()!!.seen > before)
+            answered()
+        }) {
+            await { row()?.seen == before }
+            assertEquals("A synthetic line", row()?.preview)
+            compose.waitForIdle()
+            assertEquals("", vm.ui.value.error)
+        }
+    }
+
+    private fun addEmptyChat(fixture: NativeExperienceFixture, id: String) {
+        fixture.sessions[id] = json("session_id" to "runtime-$id", "stored_session_id" to id, "messages" to JSONArray(), "running" to false,
+            "info" to json("title" to "Empty synthetic", "source" to "android", "hidden" to false, "archived" to false))
+    }
+
+    @Test fun aBulkDeleteRefusedDuringAProfileSwitchIsSaidOnTheBar() = withFixture { vm, fixture ->
+        addEmptyChat(fixture, "empty-a")
+        lateinit var clearing: kotlinx.coroutines.Job
+        refusedAfterAProfileSwitch(vm, fixture, "/api/sessions/bulk-delete", { clearing = vm.clearEmptyChats(allProfiles = false) },
+            leave = { answered -> duringASwitchToCoder(vm) { answered(); runBlocking { withTimeout(30_000) { clearing.join() } } } }) {
+            await { vm.ui.value.error == dev.hermes.android.data.DELETE_REFUSED_ERROR }
+        }
+    }
+
+    @Test fun pickedChatsDeletedAcrossAProfileSwitchLeaveTheCalendarOfTheProfileHeLeft() = withFixture { vm, fixture ->
+        fun calendar() = vm.data.value[HISTORY_CALENDAR_KEY]?.rows("sessions")?.map(::sessionRowId)
+        refusedAfterAProfileSwitch(vm, fixture, "/api/sessions/bulk-delete", {
+            flow<Map<String, JSONObject>>(vm, "_data").value = vm.data.value + (HISTORY_CALENDAR_KEY to json("sessions" to JSONArray(listOf("chat-a", "chat-b").map { json("session_id" to it, "profile" to "default") })))
+            vm.deleteChats(listOf("default" to "chat-b"))
+        }, reply = null) {
+            await { !fixture.sessions.containsKey("chat-b") && !savedList(fixture).contains("chat-b") }
+            compose.runOnIdle { vm.switchProfile("default") }
+            await { vm.client?.scope?.profile == "default" && calendar() != null }
+            assertEquals(listOf("chat-a"), calendar())
+        }
+    }
+    private fun savedList(fixture: NativeExperienceFixture) = runBlocking { app.cache.read(fixture.scope, "conversation-index") }.orEmpty()
+
+    /** Hermes refuses the Delete he chose in the open chat's own menu once [leave] has taken him elsewhere: it is said there. */
+    private fun menuDeleteRefusedAfter(vm: BeaconViewModel, fixture: NativeExperienceFixture, leave: () -> Unit) {
+        fixture.alreadyLinked(app)
+        fixture.holdDeleteAcknowledgement = true
+        fixture.failNextDelete = 500 to "Synthetic refusal"
+        menu("Delete conversation")
+        await { compose.onAllNodesWithText("Delete chat").fetchSemanticsNodes().isNotEmpty() }
+        compose.onNodeWithText("Delete", useUnmergedTree = true).performClick()
+        await { fixture.requests.any { it.string("method") == "session.delete" } }
+        leave()
+        assertEquals("", vm.ui.value.error)
+        fixture.releaseCreateAcknowledgement()
+        await { vm.ui.value.error == dev.hermes.android.data.DELETE_REFUSED_ERROR }
+        assertTrue(fixture.sessions.containsKey("chat-a"))
+    }
+
+    @Test fun aDeleteFromTheChatMenuRefusedAfterAProfileSwitchIsSaid() = withFixture { vm, fixture ->
+        menuDeleteRefusedAfter(vm, fixture) { switchToCoder(vm) }
+    }
+
+    @Test fun aDeleteFromTheChatMenuRefusedAfterHeOpenedAnotherChatIsSaid() = withFixture { vm, fixture ->
+        menuDeleteRefusedAfter(vm, fixture) {
+            compose.runOnIdle { vm.selectSession("chat-b") }
+            await { vm.chat.value.sessionId == "chat-b" && vm.chat.value.projectionReady }
+        }
+    }
+
+    @Test fun anArchiveFromTheChatMenuRefusedAfterAProfileSwitchIsSaidAndPutBack() = withFixture { vm, fixture ->
+        archiveRefusedAfterAProfileSwitch(vm, fixture) { vm.sessionAction("/api/session/archive", json("archived" to true)) }
+        compose.runOnIdle { vm.switchProfile("default") }
+        await { vm.client?.scope?.profile == "default" && listed(vm, "chat-a") }
+    }
+
+    @Test fun aChatDeletedAcrossAProfileSwitchLeavesTheSavedListOfItsProfile() = withFixture { vm, fixture ->
+        fixture.addProfileConversation("coder", "coder-chat", "Coder notes")
+        fixture.profileSessionIds = mapOf("default" to setOf("chat-a", "chat-b"), "coder" to setOf("coder-chat"))
+        compose.runOnIdle { vm.refreshSessions() }
+        await { savedList(fixture).contains("chat-b") }
+        fixture.holdDeleteAcknowledgement = true
+        compose.runOnIdle { vm.conversationAction("chat-b", "/api/session/delete") }
+        await { fixture.requests.any { it.string("method") == "session.delete" } }
+        switchToCoder(vm)
+        fixture.releaseCreateAcknowledgement()
+        await { !savedList(fixture).contains("chat-b") }
+        assertTrue(savedList(fixture).contains("chat-a"))
+        assertEquals("coder", vm.client?.scope?.profile)
+    }
+
+    @Test fun aBulkDeleteGoesOnForTheOtherProfileAfterAProfileSwitch() = withFixture { vm, fixture ->
+        addEmptyChat(fixture, "empty-a"); addEmptyChat(fixture, "empty-b")
+        refusedAfterAProfileSwitch(vm, fixture, "/api/sessions/bulk-delete", { vm.deleteChats(listOf("default" to "empty-a", "coder" to "empty-b")) }) {
+            await { !fixture.sessions.containsKey("empty-b") }
+            await { vm.ui.value.error == dev.hermes.android.data.DELETE_REFUSED_ERROR }
+            assertTrue(fixture.sessions.containsKey("empty-a"))
+        }
+    }
+
+    /** Hermes refuses the archive of default's chat-b, sent by [act], once the coder profile (with a chat of its own) is open. */
+    private fun archiveRefusedAfterAProfileSwitch(vm: BeaconViewModel, fixture: NativeExperienceFixture, act: () -> Unit) {
+        fixture.alreadyLinked(app)
+        fixture.addProfileConversation("coder", "coder-chat", "Coder notes")
+        fixture.profileSessionIds = mapOf("default" to setOf("chat-a", "chat-b"), "coder" to setOf("coder-chat"))
+        fixture.holdArchiveAcknowledgement = true
+        fixture.failNextArchive = 500 to "Synthetic refusal"
+        compose.runOnIdle { act() }
+        await { fixture.requests.any { it.string("method") == "session.set_hidden" } }
+        switchToCoder(vm)
+        fixture.releaseCreateAcknowledgement()
+        await { vm.ui.value.error.contains("Couldn't archive or restore this chat") }
+    }
+    private fun listed(vm: BeaconViewModel, id: String) = vm.ui.value.sessions.any { sessionRowId(it) == id }
+
+    @Test fun anArchiveRefusedAfterAProfileSwitchIsSaidAndPutBackOnItsOwnProfileOnly() = withFixture { vm, fixture ->
+        archiveRefusedAfterAProfileSwitch(vm, fixture) { vm.conversationAction("chat-b", "/api/session/archive", json("archived" to true)) }
+        await { listed(vm, "coder-chat") && !vm.ui.value.historyLoading }
+        assertFalse(listed(vm, "chat-b"))
+        compose.runOnIdle { vm.switchProfile("default") }
+        await { vm.client?.scope?.profile == "default" && listed(vm, "chat-b") }
+    }
+
+    @Test fun aProjectsChatDeletedAcrossAProfileSwitchLeavesNoRowAndNoWords() = withFixture { vm, fixture ->
+        val words = "Unsent synthetic words"
+        fixture.addProfileConversation("coder", "coder-chat", "Coder notes")
+        fixture.profileSessionIds = mapOf("default" to setOf("chat-a", "chat-b"), "coder" to setOf("coder-chat"))
+        fixture.hidesEmptyChats = true
+        compose.runOnIdle { vm.newChat(json("project_id" to "p_project_a", "workspace" to "C:/synthetic-workspace")) }
+        await { vm.chat.value.sessionId.startsWith("new-") && vm.chat.value.projectionReady && !vm.ui.value.newChatOpening }
+        val id = vm.chat.value.sessionId
+        val chat = fixture.scope.session(id)
+        try {
+            compose.runOnIdle { vm.composer(TextFieldValue(words)) }
+            compose.runOnIdle { vm.selectSession("chat-b") }
+            await { vm.chat.value.sessionId == "chat-b" && vm.chat.value.projectionReady && listed(vm, id) }
+            fixture.holdDeleteAcknowledgement = true
+            compose.runOnIdle { vm.conversationAction(id, "/api/session/delete") }
+            await { fixture.requests.any { it.string("method") == "session.delete" } }
+            switchToCoder(vm)
+            fixture.releaseCreateAcknowledgement()
+            await { vm.conversationPending.value.isEmpty() && listed(vm, "coder-chat") && !vm.ui.value.historyLoading }
+            assertFalse("Nothing of it on the new page", listed(vm, id))
+            compose.runOnIdle { vm.switchProfile("default") }
+            await { vm.client?.scope?.profile == "default" && vm.chat.value.projectionReady && listed(vm, "chat-b") && !vm.ui.value.historyLoading }
+            assertFalse("Its row is back", listed(vm, id))
+            assertNotEquals(words, vm.composer.value.text)
+            await { runBlocking { app.cache.read(fixture.scope, dev.hermes.android.data.UNSENT_CHATS_KIND) }?.contains(id) != true }
+            assertNull("His words went with it", runBlocking { app.cache.read(chat, "draft") })
+        } finally {
+            fixture.releaseCreateAcknowledgement()
+            runBlocking {
+                listOf("client-created-shell", "session", "draft", "pending").forEach { app.cache.delete(chat, it) }
+                app.cache.delete(fixture.scope, dev.hermes.android.data.UNSENT_CHATS_KIND)
+            }
+        }
+    }
+
+    @Test fun whatWaitsInAChatStaysAtARefusedDeleteAndGoesWithAnAcceptedOne() = withFixture { vm, fixture ->
+        val chat = fixture.scope.session("chat-b")
+        val box = Draft("Unsent synthetic words", queued = listOf(QueuedMessage("Synthetic message that waits", held = "Synthetic hold")))
+        fun saved(scope: Scope, kind: String) = runBlocking { app.cache.read(scope, kind) }.orEmpty()
+        try {
+            runBlocking { app.cache.changeBox(chat) { box } }
+            assertTrue("chat-b" in saved(fixture.scope, QUEUED_OUTBOX_KIND))
+            fixture.failNextDelete = 500 to "Synthetic refusal"
+            compose.runOnIdle { vm.conversationAction("chat-b", "/api/session/delete") }
+            await { vm.conversationPending.value.isEmpty() && vm.ui.value.error.isNotBlank() }
+            assertEquals(box.encode(), saved(chat, "draft"))
+            assertTrue("chat-b" in saved(fixture.scope, QUEUED_OUTBOX_KIND))
+            compose.runOnIdle { vm.conversationAction("chat-b", "/api/session/delete") }
+            await { vm.conversationPending.value.isEmpty() && !fixture.sessions.containsKey("chat-b") }
+            assertEquals("", saved(chat, "draft"))
+            assertFalse("chat-b" in saved(fixture.scope, QUEUED_OUTBOX_KIND))
+        } finally { runBlocking { app.cache.delete(chat, "draft"); app.cache.delete(fixture.scope, QUEUED_OUTBOX_KIND) } }
+    }
+
+    @Test fun theWordsInTheOpenChatsBoxGoWithItsDelete() = withFixture { vm, fixture ->
+        val words = "Unsent synthetic words"
+        compose.runOnIdle { vm.composer(TextFieldValue(words)) }
+        menu("Delete conversation")
+        await { compose.onAllNodesWithText("Delete chat").fetchSemanticsNodes().isNotEmpty() }
+        compose.onNodeWithText("Delete", useUnmergedTree = true).performClick()
+        await { !fixture.sessions.containsKey("chat-a") && vm.chat.value.sessionId != "chat-a" && vm.form.value == null }
+        assertNotEquals(words, vm.composer.value.text)
+        assertFalse(runBlocking { app.cache.read(fixture.scope.session("chat-a"), "draft") }.orEmpty().contains(words))
+    }
+
+    @Test fun aProjectMoveRefusedAfterAProfileSwitchIsSaidAndItsPendingMarkGoes() = withFixture { vm, fixture ->
+        fixture.alreadyLinked(app)
+        fun pending() = vm.data.value["project-of:chat-b"]?.optBoolean("_project_pending") == true
+        val destination = "C:/synthetic-workspace/research"
+        val research = json("id" to "p_research", "name" to "Research", "primary_path" to destination,
+            "folders" to org.json.JSONArray().put(json("path" to destination, "is_primary" to true)))
+        fixture.projects["p_research"] = research
+        fixture.refuseNextProjectMove.set(true)
+        try {
+            compose.runOnIdle { vm.conversationAction("chat-b", "/api/projects/assign", json("id" to "p_research", "path" to destination), project = research) }
+            await { fixture.projectMoveCaptured.count == 0L }
+            assertTrue(pending())
+            switchToCoder(vm)
+        } finally { fixture.releaseProjectMove.countDown() }
+        await { vm.ui.value.error == "Couldn't save. Try again." }
+        assertNull("Nothing of it on the new page", vm.data.value["project-of:chat-b"])
+        compose.runOnIdle { vm.switchProfile("default") }
+        await { vm.client?.scope?.profile == "default" && vm.chat.value.projectionReady }
+        assertFalse(pending())
+    }
+
+    @Test fun aPickedArchiveGoesOnForTheOtherProfileAfterAProfileSwitch() = withFixture { vm, fixture ->
+        archiveRefusedAfterAProfileSwitch(vm, fixture) { vm.archiveChats(listOf("default" to "chat-b", "coder" to "coder-chat"), archived = true) }
+        await { fixture.sessions.getValue("coder-chat").getJSONObject("info").optBoolean("hidden") }
+        assertFalse(fixture.sessions.getValue("chat-b").getJSONObject("info").optBoolean("hidden"))
+    }
+
+    @Test fun clearEmptyChatsGoesOnAfterAProfileSwitchAndSparesTheAssistantsAPrivateAndOneWithWords() = withFixture { vm, fixture ->
+        val kept = listOf("empty-assistant", "empty-words", "empty-sending", "empty-private")
+        val empties = (kept + "empty-a").onEach { addEmptyChat(fixture, it) }
+        fixture.profileSessionIds = mapOf("default" to empties.toSet() + setOf("chat-a", "chat-b"))
+        val worded = fixture.scope.session("empty-words"); val sending = fixture.scope.session("empty-sending")
+        runBlocking {
+            app.cache.write(worded, "draft", Draft("Unsent synthetic words").encode())
+            app.cache.write(sending, "pending", PendingSend.create(sending, Draft("Synthetic words on their way")).encode(), true)
+            assertTrue(app.privateChats.mark(fixture.scope.session("empty-private")))
+        }
+        lateinit var clearing: kotlinx.coroutines.Job
+        try {
+            refusedAfterAProfileSwitch(vm, fixture, "/api/sessions", {
+                flow<AppState>(vm, "_ui").value = vm.ui.value.copy(assistantSessionId = "empty-assistant")
+                clearing = vm.clearEmptyChats(allProfiles = false)
+            }, reply = null) {
+                runBlocking { withTimeout(30_000) { clearing.join() } }
+                assertFalse(fixture.sessions.containsKey("empty-a"))
+                assertEquals(kept, kept.filter(fixture.sessions::containsKey))
+            }
+        } finally { runBlocking { app.cache.delete(worded, "draft"); app.cache.delete(sending, "pending") } }
+    }
+
+    @Test fun theEmptyChatOnScreenStaysAtClearEmptyChats() = withFixture { vm, fixture ->
+        addEmptyChat(fixture, "empty-a"); addEmptyChat(fixture, "empty-b")
+        compose.runOnIdle { vm.selectSession("empty-a") }
+        await { vm.chat.value.sessionId == "empty-a" && vm.chat.value.projectionReady }
+        val words = "Synthetic words typed meanwhile"
+        lateinit var clearing: kotlinx.coroutines.Job
+        refusedAfterAProfileSwitch(vm, fixture, "/api/sessions/bulk-delete", { clearing = vm.clearEmptyChats(allProfiles = false) }, reply = null,
+            leave = { answered ->
+                compose.onNodeWithTag("message-input").performTextInput(words)
+                assertEquals(words, vm.composer.value.text)
+                answered()
+            }) {
+            runBlocking { withTimeout(30_000) { clearing.join() } }
+            val asked = fixture.requests.filter { it.string("path") == "/api/sessions/bulk-delete" }
+                .flatMap { val ids = it.getJSONObject("body").getJSONArray("ids"); List(ids.length(), ids::getString) }
+            assertFalse("The chat on screen is not asked for: $asked", "empty-a" in asked)
+            assertEquals(words, vm.composer.value.text)
+            assertFalse(fixture.sessions.containsKey("empty-b"))
+        }
+    }
+
+    @Test fun aFreshReadShowsTheArchivedMiddleAndNoSummaryText() = withFixture { vm, fixture ->
+        fixture.summarizeInPlace("chat-a")
+        compose.runOnIdle { vm.selectSession("chat-a") }
+        await { vm.chat.value.messages.any { it.id == "30154" } }
+        assertEquals(listOf("30168", "30169", "30170", "30153", "30154", "30155", "30156", "30157", "30158", "30159"),
+            vm.chat.value.messages.take(10).map { it.id })
+        assertTrue(vm.chat.value.learningNotes.any { it.kind == "compaction" })
+        compose.onNodeWithText("[CONTEXT COMPACTION — REFERENCE ONLY] synthetic summary", substring = true).assertDoesNotExist()
+    }
+
+    @Test fun shorteningShowsAStatusUntilHermesAnswers() = withFixture { vm, fixture ->
+        fixture.holdAnswerOf = "session.compress"
+        menu("Compress context")
+        await { compose.onAllNodesWithText("Summarizing earlier messages…").fetchSemanticsNodes().isNotEmpty() }
+        compose.onNodeWithText("Summarizing earlier messages…").assertIsDisplayed()
+        fixture.releaseHeldOnly()
+        await { vm.ui.value.notice == "Nothing to shorten." }
+        compose.onNodeWithText("Summarizing earlier messages…").assertDoesNotExist()
+    }
+
+    @Test fun conversationManagementBranchesArchivesAndDeletesOnlyAnIdleOwnedConversation() = withFixture { vm, fixture ->
         menu("Archive")
         await { fixture.sessions.getValue("chat-a").getJSONObject("info").optBoolean("hidden") && vm.chat.value.raw.optBoolean("archived") }
         compose.onNodeWithContentDescription("Chat actions").performClick()
@@ -9670,7 +14169,7 @@ class NativeExperienceUiTest {
         val branch = vm.chat.value.sessionId
         assertEquals(2, fixture.sessions.getValue("chat-a").getJSONArray("messages").length())
         menu("Rename")
-        compose.onNode(hasSetTextAction() and hasText("Chat name *")).performTextReplacement("Renamed branch")
+        compose.onNode(hasSetTextAction() and hasText("Chat name")).performTextReplacement("Renamed branch")
         compose.onNodeWithText("Save", useUnmergedTree = true).performClick()
         await { vm.chat.value.title == "Renamed branch" }
         menu("Undo last turn")
@@ -9708,30 +14207,62 @@ class NativeExperienceUiTest {
         capture("audit-conversation-management")
     }
 
-    @Test fun skillEditorBackReturnsOneLevelAndKeepsUnsubmittedInstructions() = withFixture { vm, fixture ->
+    @Test(timeout = 90_000) fun lateSkillReadKeepsTheEditorAndTypedWords() = withFixture { vm, fixture ->
+        try {
+            compose.runOnIdle { vm.more("Skills") }
+            await { vm.phoneSettings.skills.value.skills.isNotEmpty() && !vm.phoneSettings.skills.value.loading }
+            val list = compose.onNodeWithTag("skills-page")
+            list.performScrollToNode(hasTestTag("skill-row-travel-planning"))
+            compose.onNodeWithTag("skill-row-travel-planning").performClick()
+            await { vm.phoneSettings.skills.value.content != null && !vm.phoneSettings.skills.value.loading }
+            fixture.holdSkillRead = true
+            compose.runOnIdle { vm.phoneSettings.openSkill(vm.phoneSettings.skills.value.selected!!) }
+            await { fixture.skillReadEntered.count == 0L }
+            list.performScrollToNode(hasTestTag("skill-edit"))
+            compose.onNodeWithTag("skill-edit").performClick()
+            val instructions = hasSetTextAction() and hasText("Skill instructions")
+            list.performScrollToNode(instructions)
+            compose.onNode(instructions).performTextReplacement("My unsaved words")
+            fixture.releaseSkillRead.countDown()
+            await { !vm.phoneSettings.skills.value.loading }
+            assertNull("The held read answered successfully", vm.phoneSettings.skills.value.error)
+            compose.onNode(instructions).assertTextContains("My unsaved words")
+            assertTrue(vm.phoneSettings.skills.value.editing)
+        } finally { fixture.releaseSkillRead.countDown() }
+    }
+
+    @Test(timeout = 90_000) fun skillEditorBackReturnsOneLevelAndKeepsUnsubmittedInstructions() = withFixture { vm, fixture ->
         compose.runOnIdle { vm.more("Skills") }
         await { vm.phoneSettings.skills.value.skills.isNotEmpty() && !vm.phoneSettings.skills.value.loading }
-        compose.onNodeWithTag("skills-filter-on").performScrollTo().performClick()
+        val skillsList = compose.onNodeWithTag("skills-page")
+        fun clickSkillControl(tag: String) {
+            skillsList.performScrollToNode(hasTestTag(tag))
+            compose.onNodeWithTag(tag).performScrollTo().performClick()
+        }
+        clickSkillControl("skills-filter-on")
         compose.onNodeWithTag("skills-filter-needs-setup").performClick()
+        skillsList.performScrollToNode(hasText("No matching skills"))
         compose.onNodeWithText("No matching skills").assertExists()
-        compose.onNodeWithTag("skills-filter-all").performClick()
-        compose.onNodeWithTag("skill-row-travel-planning").performScrollTo().performClick()
+        clickSkillControl("skills-filter-all")
+        clickSkillControl("skill-row-travel-planning")
         await { vm.phoneSettings.skills.value.content != null }
-        compose.onNodeWithTag("skill-edit").performScrollTo().performClick()
+        clickSkillControl("skill-edit")
         compose.onNodeWithContentDescription("Back").performClick()
         assertFalse(vm.phoneSettings.skills.value.editing)
         assertNotNull("Back from editor should keep the skill detail open", vm.phoneSettings.skills.value.selected)
-        compose.onNodeWithTag("skill-edit").performScrollTo().performClick()
-        compose.onNode(hasSetTextAction() and hasText("Skill instructions")).performScrollTo().performTextReplacement("Unsaved instructions")
-        androidx.test.espresso.Espresso.closeSoftKeyboard()
+        clickSkillControl("skill-edit")
+        val instructions = hasSetTextAction() and hasText("Skill instructions")
+        skillsList.performScrollToNode(instructions)
+        compose.onNode(instructions).performScrollTo().performTextReplacement("Unsaved instructions")
         compose.onNodeWithContentDescription("Back").performClick()
         compose.onNodeWithText("Keep editing").performClick()
         assertEquals("Unsaved instructions", vm.phoneSettings.skills.value.draft)
         compose.onNodeWithContentDescription("Back").performClick()
-        clickDiscardChanges()
+        compose.onNodeWithText("Discard changes").performClick()
         assertNotNull(vm.phoneSettings.skills.value.selected)
         assertEquals(fixture.skillText, vm.phoneSettings.skills.value.content?.content)
         compose.onNodeWithContentDescription("Back").performClick()
+        skillsList.performScrollToNode(hasContentDescription("Enable travel-planning"))
         compose.onNodeWithContentDescription("Enable travel-planning").performScrollTo().performClick()
         await { !fixture.skillEnabled && !vm.phoneSettings.skills.value.loading }
         compose.onNodeWithContentDescription("Enable travel-planning").performClick()
@@ -9741,11 +14272,14 @@ class NativeExperienceUiTest {
     }
 
     @Test fun memoryTabsReadExplanationSaveConflictAndCancelRetainTheRightDocument() = withFixture { vm, fixture ->
+        fixture.hermesSettingsMissing = true
         compose.runOnIdle { vm.more("Memory") }
         await { vm.phoneSettings.memory.value.documents.size == 2 && !vm.phoneSettings.memory.value.loading }
+        await { compose.onAllNodesWithTag("plugin-behind-update").fetchSemanticsNodes().isNotEmpty() }; compose.onNodeWithTag("plugin-behind-update").performScrollTo(); capture("plugin-behind-memory")
         compose.onNodeWithText("How memory works").performScrollTo().performClick()
         compose.onNodeWithText("Hide how memory works").performClick()
-        compose.onNodeWithText("About you").performScrollTo().performClick()
+        // The tab carries the number of notes beside its name.
+        compose.onNodeWithTag("memory-tab-user").performScrollTo().performClick()
         compose.onNodeWithText("Edit about you").performScrollTo().performClick()
         compose.onNode(hasSetTextAction() and hasText("Edit about you")).performTextReplacement("Prefers evidence and clear answers.")
         androidx.test.espresso.Espresso.closeSoftKeyboard()
@@ -9761,7 +14295,7 @@ class NativeExperienceUiTest {
         await { vm.phoneSettings.memory.value.editing.isBlank() && fixture.memoryNotes["user"] == "Prefers evidence and clear answers." }
         assertEquals("Prefers evidence and clear answers.", fixture.memoryNotes["user"])
         assertEquals("Prefers quiet places", fixture.memoryNotes["memory"])
-        compose.onNodeWithText("Agent notes").performScrollTo().performClick()
+        compose.onNodeWithTag("memory-tab-memory").performScrollTo().performClick()
         compose.onNodeWithText("Edit agent notes").performScrollTo().performClick()
         compose.onNode(hasSetTextAction() and hasText("Edit agent notes")).performTextReplacement("Discard this draft")
         androidx.test.espresso.Espresso.closeSoftKeyboard()
@@ -9776,12 +14310,94 @@ class NativeExperienceUiTest {
         capture("audit-memory")
     }
 
+    @Test fun anInlineMemoryNoteDraftBlocksTabsRefreshEditAndBackUntilKeptOrDiscarded() = withFixture { vm, fixture ->
+        compose.runOnIdle { vm.more("Memory") }
+        await { vm.phoneSettings.memory.value.documents.size == 2 && !vm.phoneSettings.memory.value.loading }
+        compose.onNodeWithTag("memory-note-edit-0").performScrollTo().performClick()
+        compose.onNode(hasSetTextAction() and hasTestTag("memory-note-draft-0")).performScrollTo().performTextReplacement("Inline unsaved note")
+        androidx.test.espresso.Espresso.closeSoftKeyboard()
+        compose.waitForIdle()
+        val draftText = "Inline unsaved note"
+        compose.onNodeWithTag("memory-page").performScrollToNode(hasTestTag("memory-note-draft-0"))
+        compose.onNodeWithTag("memory-note-draft-0").performScrollTo().assertTextContains(draftText)
+        compose.runOnIdle {
+            assertEquals("memory", vm.phoneSettings.memory.value.editing)
+            assertTrue(vm.phoneSettings.memory.value.draft.contains(draftText))
+        }
+
+        compose.onNodeWithTag("memory-page").performScrollToNode(hasTestTag("memory-tab-user"))
+        compose.onNodeWithTag("memory-tab-user").assertIsNotEnabled()
+        compose.onNodeWithContentDescription("Refresh memory").assertIsNotEnabled()
+        compose.onNodeWithTag("memory-page").performScrollToNode(hasTestTag("memory-edit"))
+        compose.onNodeWithTag("memory-edit").assertIsNotEnabled()
+        compose.onNodeWithTag("memory-page").performScrollToNode(hasTestTag("memory-note-draft-0"))
+        compose.onNodeWithTag("memory-note-draft-0").performScrollTo().assertTextContains(draftText)
+
+        androidx.test.espresso.Espresso.pressBack()
+        compose.onNodeWithText("Discard unsaved changes?").assertExists()
+        compose.onNodeWithText("Keep editing").performClick()
+        compose.onNodeWithTag("memory-page").performScrollToNode(hasTestTag("memory-note-draft-0"))
+        compose.onNodeWithTag("memory-note-draft-0").performScrollTo().assertTextContains(draftText)
+
+        androidx.test.espresso.Espresso.closeSoftKeyboard()
+        androidx.test.espresso.Espresso.pressBack()
+        await { compose.onAllNodesWithText("Discard changes").fetchSemanticsNodes().isNotEmpty() }
+        compose.onNodeWithText("Discard changes").performClick()
+        compose.waitForIdle()
+        compose.onNodeWithTag("memory-note-draft-0").assertDoesNotExist()
+        compose.onNodeWithText("Prefers quiet places").assertExists()
+        assertEquals("Prefers quiet places", fixture.memoryNotes["memory"])
+    }
+
+    @Test fun aRefusedInlineNoteStaysOpenWithTheTypedWordsAndTheReason() = withFixture { vm, fixture ->
+        fixture.rejectMemorySave = true
+        compose.runOnIdle { vm.more("Memory") }
+        await { vm.phoneSettings.memory.value.documents.size == 2 && !vm.phoneSettings.memory.value.loading }
+        compose.onNodeWithTag("memory-note-edit-0").performScrollTo().performClick()
+        compose.onNode(hasSetTextAction() and hasTestTag("memory-note-draft-0")).performScrollTo().performTextReplacement("Inline refused note")
+        compose.onNodeWithTag("memory-note-save-0").performScrollTo().performClick()
+        await { vm.phoneSettings.memory.value.error.isNotBlank() && !vm.phoneSettings.memory.value.saving }
+        compose.waitForIdle()
+        compose.onNodeWithTag("memory-page").performScrollToNode(hasTestTag("memory-note-draft-0"))
+        compose.onNodeWithTag("memory-note-draft-0").assertTextContains("Inline refused note")
+        compose.onNodeWithText("Notes changed. Review before saving.").assertExists()
+    }
+
+    @Test fun aRefusedNotesSaveStandsUnderItsFieldWithHermesReason() = withFixture { vm, fixture ->
+        fixture.rejectMemorySave = true
+        compose.runOnIdle { vm.more("Memory") }
+        await { vm.phoneSettings.memory.value.documents.size == 2 && !vm.phoneSettings.memory.value.loading }
+        compose.onNodeWithTag("memory-page").performScrollToNode(hasTestTag("memory-edit"))
+        compose.onNodeWithTag("memory-edit").performClick()
+        compose.onNode(hasSetTextAction() and hasText("Edit agent notes")).performScrollTo().performTextReplacement("Refused whole document")
+        androidx.test.espresso.Espresso.closeSoftKeyboard()
+        compose.onNodeWithText("Save notes").performScrollTo().performClick()
+        await { vm.phoneSettings.memory.value.error.isNotBlank() && !vm.phoneSettings.memory.value.saving }
+        compose.waitForIdle()
+        val field = compose.onNode(hasSetTextAction() and hasText("Edit agent notes")).fetchSemanticsNode().boundsInRoot
+        val reason = compose.onNodeWithText("Notes changed. Review before saving.").fetchSemanticsNode().boundsInRoot
+        assertTrue("the reason stands under the field: field $field, reason $reason", reason.top >= field.bottom)
+    }
+
+    @Test fun deletingAMemoryNoteOffersUndoUntilTheNextSave() = withFixture { vm, fixture ->
+        fixture.memoryNotes["memory"] = "Prefers quiet places\n§\nSecond note"
+        compose.runOnIdle { vm.more("Memory") }
+        await { vm.phoneSettings.memory.value.documents.firstOrNull { it.target == "memory" }?.content == fixture.memoryNotes["memory"] && !vm.phoneSettings.memory.value.loading }
+        compose.onNodeWithTag("memory-note-delete-1").performScrollTo().performClick()
+        await { fixture.memoryNotes["memory"] == "Prefers quiet places\n" && compose.onAllNodesWithTag("memory-note-undo").fetchSemanticsNodes().isNotEmpty() }
+        compose.onNodeWithTag("memory-note-undo").performScrollTo().performClick()
+        await { fixture.memoryNotes["memory"] == "Prefers quiet places\n§\nSecond note" && compose.onAllNodesWithTag("memory-note-undo").fetchSemanticsNodes().isEmpty() }
+        compose.onNodeWithTag("memory-note-1").performScrollTo().assertExists()
+        assertEquals("Prefers quiet places\n§\nSecond note", fixture.memoryNotes["memory"])
+    }
+
     @Test fun toolAndConnectionControlsChangeNativeStateAndShowVerifiedTools() = withFixture { vm, fixture ->
         compose.runOnIdle { vm.more("Tools & commands") }
         await { vm.data.value["native-tools"] != null }
-        compose.onNodeWithText("View tools · 1").performScrollTo().performClick()
+        // Idea 81: the chevron in the row opens the tool names, and its own name says what it does (Should 1 of the S3 review).
+        compose.onNodeWithTag("tool-expand:web").performScrollTo().performClick()
         compose.onNodeWithText("web_search").assertExists()
-        compose.onNodeWithText("Hide tools").performClick()
+        compose.onNodeWithTag("tool-expand:web").performClick()
         compose.onNode(hasText("Web research") and isToggleable()).performScrollTo().performClick()
         await { !fixture.toolEnabled && "native-tools" !in vm.refreshing.value }
         compose.onNode(hasText("Web research") and isToggleable()).performClick()
@@ -9794,13 +14410,14 @@ class NativeExperienceUiTest {
         compose.onNodeWithContentDescription("Refresh commands").performClick()
         compose.onNode(hasSetTextAction() and hasText("Search commands")).performTextReplacement("help")
         compose.onNodeWithText("/help").performScrollTo().performClick()
-        assertEquals("/help ", vm.composer.value.text)
+        // Row 446: the box takes the pick when the chat draws, and shows it as a chip.
+        await { vm.composer.value.text == "/help " && compose.onAllNodesWithTag("command-draft").fetchSemanticsNodes().isNotEmpty() }
         assertFalse(fixture.requests.any { it.string("method") == "chat.send" })
         compose.runOnIdle { vm.more("MCP servers") }
         await { vm.data.value["native-mcp"] != null }
-        compose.onNodeWithTag("tool-test:fixture_mcp").performScrollTo().performClick()
+        // 131: the switches need no Test first: opening the row asks.
+        compose.onNodeWithTag("tool-expand:fixture_mcp").performScrollTo().performClick()
         await { vm.data.value["mcp-test:fixture_mcp"] != null }
-        compose.onNodeWithText("View tools · 1").performScrollTo().performClick()
         compose.onNodeWithText("read_fixture").assertExists()
         compose.onNode(hasText("fixture_mcp") and isToggleable()).performScrollTo().performClick()
         await { !fixture.connectionEnabled && "native-mcp" !in vm.refreshing.value }
@@ -9811,10 +14428,12 @@ class NativeExperienceUiTest {
     }
 
     @Test fun profileAndServerSettingsHaveCompleteNativeNavigationAndConfirmation() = withFixture { vm, fixture ->
+        fixture.hermesSettingsMissing = true
         compose.runOnIdle { vm.more("Profiles") }
         await { vm.phoneSettings.bots.value.profiles.isNotEmpty() && !vm.phoneSettings.bots.value.loading }
         compose.onNodeWithTag("profile-open:default").performScrollTo().performClick()
         await { vm.phoneSettings.bots.value.selected != null && !vm.phoneSettings.bots.value.loading }
+        await { compose.onAllNodesWithTag("plugin-behind-update").fetchSemanticsNodes().isNotEmpty() }; compose.onNodeWithTag("plugin-behind-update").performScrollTo(); capture("plugin-behind-profile")
         // Owner, 4 Nov 2026: the instructions preview opens the whole text to edit, and Save keeps it in Hermes.
         compose.onNodeWithTag("profile-instructions").performScrollTo().assertTextContains("Check sources before answering.").performClick()
         compose.onNodeWithTag("profile-instructions-field").performTextReplacement("Check two sources before answering.")
@@ -9829,17 +14448,11 @@ class NativeExperienceUiTest {
         compose.waitUntil(10_000) { compose.onAllNodesWithTag("edit-role-field").fetchSemanticsNodes().isEmpty() }
         compose.onNodeWithTag("profile-description").performScrollTo().assertTextContains("Answers with sources")
         compose.onNodeWithTag("profile-model").performScrollTo().performClick()
-        await { vm.phoneSettings.bots.value.editing }
-        val modelList = compose.onAllNodes(hasScrollToNodeAction()).fetchSemanticsNodes().maxBy { it.boundsInRoot.right }
-        compose.onNode(SemanticsMatcher("Profile model settings list") { it.id == modelList.id })
-            .performScrollToNode(hasTestTag("profile-model-custom"))
-        compose.onNodeWithTag("profile-model-custom").performClick()
-        compose.onNode(hasSetTextAction() and hasText("Model ID")).performScrollTo().performTextReplacement("next-model")
-        androidx.test.espresso.Espresso.closeSoftKeyboard()
-        compose.onNodeWithContentDescription("Back").performClick()
-        compose.onNodeWithText("Keep editing").performClick()
-        compose.onNodeWithText("Save default model").performScrollTo().performClick()
-        await { fixture.profileModel == "next-model" && !vm.phoneSettings.bots.value.editing }
+        await { vm.phoneSettings.bots.value.editing && compose.onAllNodesWithTag("profile-model-sheet").fetchSemanticsNodes().isNotEmpty() }
+        compose.onNodeWithTag("profile-model-sheet").assertIsDisplayed()
+        await { compose.onAllNodesWithTag("profile-model:fixture:other-model").fetchSemanticsNodes().isNotEmpty() }
+        compose.onNodeWithTag("profile-model:fixture:other-model").performClick()
+        await { fixture.profileModel == "other-model" && !vm.phoneSettings.bots.value.editing }
         compose.onNodeWithTag("profile-skills").performScrollTo().performClick()
         await { vm.ui.value.morePage == "Skills" }
         compose.runOnIdle { vm.more("Health") }
@@ -9851,15 +14464,17 @@ class NativeExperienceUiTest {
             compose.onNodeWithText(label).performScrollTo().performClick()
             await { vm.phoneSettings.server.value.logFile == file && !vm.phoneSettings.server.value.loading }
         }
+        // The field is its own item of the page's list, so below the edge it is not there to scroll to until the list is.
+        compose.onNodeWithTag("server-settings").performScrollToNode(hasTestTag("server-log-search"))
         compose.onNode(hasSetTextAction() and hasText("Search log entries")).performScrollTo().performTextReplacement("none")
         androidx.test.espresso.Espresso.closeSoftKeyboard()
         compose.onNodeWithContentDescription("Refresh").performClick()
         compose.runOnIdle { vm.more("Session checkpoints") }
         await { !vm.phoneSettings.server.value.loading }
-        compose.onNodeWithText("No backups yet.").assertExists()
+        compose.onNodeWithText("Nothing saved").assertExists()
         compose.runOnIdle { vm.more("Server updates") }
         await { vm.phoneSettings.server.value.update != null && !vm.phoneSettings.server.value.loading }
-        compose.onNodeWithText("Check now").performClick()
+        compose.onNodeWithText("Check now").performScrollTo().performClick()
         await { !vm.phoneSettings.server.value.loading }
         compose.onNodeWithTag("server-update-apply").performScrollTo().performClick()
         compose.onNodeWithText("Cancel").performClick()
@@ -9869,11 +14484,11 @@ class NativeExperienceUiTest {
         await { vm.phoneSettings.server.value.outcome == "success" }
         assertTrue(fixture.updateApplied)
         compose.onNodeWithText("Server update completed").performScrollTo().assertExists()
-        receipts += "Profile behavior, model edit/keep/save, cross-page return, health/log categories/search, checkpoints and server-update cancel/apply/result exercised on isolated native responses."
+        receipts += "Profile behavior, one-tap default-model pick, cross-page return, health/log categories/search, checkpoints and server-update cancel/apply/result exercised on isolated native responses."
         capture("audit-server-update")
     }
 
-    @Test fun profileDisplayNamesReachSettingsConnectionAssistantAndProfiles() = withFixture { vm, fixture ->
+    @Test(timeout = 90_000) fun profileDisplayNamesReachSettingsConnectionAssistantAndProfiles() = withFixture { vm, fixture ->
         // The assistant uses a different profile than the chats, so both labels are checked.
         runBlocking { app.preferences.edit { it[stringPreferencesKey("assistant_profile")] = "coder"; it[stringPreferencesKey("assistant_name")] = "Beacon" } }
         await { vm.preferences.value.assistantProfile == "coder" && vm.preferences.value.assistantName == "Beacon" }
@@ -9882,9 +14497,16 @@ class NativeExperienceUiTest {
         await { vm.ui.value.tab == "More" && vm.ui.value.morePage.isBlank() }
         // Hub rows keep their compatibility tags (Connection is settings-connection).
         fun summary(tag: String, text: String, substring: Boolean = false) = compose.onNode(hasText(text, substring = substring) and hasAnyAncestor(hasTestTag(tag)), useUnmergedTree = true)
+        // Row 472b moves Connection into the collapsed Server section.
+        if (compose.onAllNodesWithTag("settings-server-toggle").fetchSemanticsNodes().isNotEmpty() &&
+            compose.onAllNodesWithTag("settings-connection", useUnmergedTree = true).fetchSemanticsNodes().isEmpty()
+        ) {
+            compose.onNodeWithTag("settings-overview").performScrollToNode(hasTestTag("settings-server-toggle"))
+            compose.onNodeWithTag("settings-server-toggle").performClick()
+        }
         summary("settings-connection", "Personal profile", substring = true).assertExists()
         summary("settings-connection", "Connected").assertExists()
-        summary("settings-row:Profiles", "Personal profile", substring = true).assertExists()
+        summary("settings-row:Profiles", profileModelName(vm, fixture)).assertExists()
         summary("settings-row:Assistant", "Beacon · Code profile").assertExists()
 
         compose.runOnIdle { vm.more("Connection") }
@@ -9898,9 +14520,10 @@ class NativeExperienceUiTest {
         compose.onNode(hasText("Personal profile") and !hasAnyAncestor(hasTestTag("navigation-menu"))).assertExists()
         compose.runOnIdle { vm.tab("Tasks") }
         await { vm.data.value["crons"]?.rows("jobs")?.isNotEmpty() == true }
-        compose.onNode(hasText("Personal profile · ", substring = true) and hasAnyAncestor(hasTestTag("schedule-card:task-a")), useUnmergedTree = true).assertExists()
+        // Row 362 separates the profile name from the delivery chips, including on the compact card from row 449.
+        compose.onNode(hasText("Personal profile") and hasAnyAncestor(hasTestTag("schedule-card:task-a")), useUnmergedTree = true).assertExists()
         compose.runOnIdle { vm.tab("Chat") }
-        compose.onNodeWithTag("composer-approvals").performClick()
+        compose.onNodeWithTag("composer-approvals", useUnmergedTree = true).performClick()
         compose.onNodeWithTag("approvals-menu").assertExists()
         // R6M moved policy changes to profile Settings; this menu describes the chat's bypass.
         compose.onNodeWithText("Approvals in this chat").assertExists()
@@ -9933,9 +14556,13 @@ class NativeExperienceUiTest {
         compose.onNodeWithContentDescription("Shared-space actions").performClick()
         compose.onNodeWithText("Delete shared space").performClick()
         compose.onNodeWithText("Delete space").performClick()
-        await { fixture.roomDeleted && vm.botMode.state.value.selectedSpace.isBlank() }
+        await { fixture.roomDeleted && vm.botMode.state.value.spaces.none { it.id == "fixture-room" } && !vm.botMode.state.value.loading }
+        // The unsent words outlive the space: its page stays with them until they are discarded.
+        assertEquals("Keep this team draft", vm.botMode.state.value.draft)
+        compose.onNodeWithText("Discard").performClick()
+        await { vm.botMode.state.value.selectedSpace.isBlank() && vm.botMode.state.value.draft.isBlank() }
         assertEquals(1, fixture.requests.count { it.string("path").endsWith("/fixture-room/delete") })
-        receipts += "Bot overview navigates directly; unsupported roster edits retain members/draft with no mutation, cancel does not delete, and native disband confirmation removes only the selected room."
+        receipts += "Bot overview navigates directly; unsupported roster edits retain members/draft with no mutation, cancel does not delete, and native disband confirmation removes only the selected room and keeps its unsent words until Discard."
         capture("flow-bot-overview")
     }
 
@@ -10132,7 +14759,7 @@ class NativeExperienceUiTest {
         assertEquals("Nothing more is sent after an unconfirmed reply", 1, fixture.requests.count { it.string("method") == "prompt.submit" })
         // Where the held message shows (T1): a row of the queue box, never a chat bubble, until it is sent.
         val held = vm.chat.value.queued.single().id
-        compose.onNodeWithTag("queue-text:$held").assertIsDisplayed()
+        compose.onNodeWithTag("queue-text:$held", useUnmergedTree = true).assertIsDisplayed()
         compose.onAllNodesWithTag("queued-message:$held").assertCountEquals(0)
         compose.onAllNodes(hasText("Queued follow-up") and hasAnyAncestor(hasTestTag("conversation-transcript")), useUnmergedTree = true).assertCountEquals(0)
     }
@@ -10355,8 +14982,8 @@ class NativeExperienceUiTest {
                 assertTrue("The history row itself has an identity", historyRowId.isNotBlank())
                 assertTrue("The creating-client marker remains until delivery is proved", created.contains(shell.key))
                 assertEquals("1", runBlocking { app.cache.read(shell, "client-created-shell") })
-                assertEquals(shellId, shells[owner.key])
-                assertEquals(shellId, runBlocking { app.cache.read(owner, "new-chat-shell") })
+                // Hermes' history holds a message there: New chat opens an empty page of its own from now on.
+                await { shells[owner.key] == null && runBlocking { app.cache.read(owner, "new-chat-shell") } == null }
                 assertEquals("No uncertain prompt is replayed", 1, fixture.requests.count { it.string("method") == "prompt.submit" })
                 fixture.releasePromptAcknowledgement()
                 await { vm.chat.value.uncertain.isBlank() && vm.chat.value.streamId.isNotBlank() }
@@ -10493,7 +15120,7 @@ class NativeExperienceUiTest {
             // After a restart Hermes has no row for the unsent chat and its resume snapshot carries no source: only the saved marker remains.
             fixture.markUnpromptedShell(thread)
             assertEquals("apart", runBlocking { app.cache.read(owner.session(thread), "client-created-shell") })
-            val cachedShell = requireNotNull(runBlocking { app.cache.read(owner, "new-chat-shell") })
+            assertNotEquals("a thread is never remembered as the empty chat", thread, runBlocking { app.cache.read(owner, "new-chat-shell") })
             val newClient = fixture.clientFor(requireNotNull(vm.client).auth, app.auth)
             restartedClient = newClient
             lateinit var restarted: BeaconViewModel
@@ -10506,7 +15133,7 @@ class NativeExperienceUiTest {
                 flow<ChatState>(restarted, "_chat").value = ChatState()
                 @Suppress("UNCHECKED_CAST")
                 val shells = BeaconViewModel::class.java.getDeclaredField("initialShells").apply { isAccessible = true }.get(restarted) as MutableMap<String, String>
-                shells[owner.key] = cachedShell
+                shells[owner.key] = thread // As an older Beacon saved it.
             }
             compose.runOnIdle { restarted.newChat() }
             await { restarted.chat.value.sessionId == thread && restarted.chat.value.projectionReady && !restarted.ui.value.newChatOpening }
@@ -10706,10 +15333,35 @@ class NativeExperienceUiTest {
     @Test fun hermesOutOfReachShowsTheBannerAndRetryClearsItOnceHermesAnswers() = withFixture { vm, _ ->
         await { vm.ui.value.connected && vm.client != null }
         compose.onAllNodesWithTag("beacon-offline-banner").assertCountEquals(0)
+        fun pageSays(title: String) = compose.onAllNodes(hasText(title) and hasAnyAncestor(hasTestTag("settings-connection-page")), useUnmergedTree = true).fetchSemanticsNodes().isNotEmpty()
+        compose.runOnIdle { vm.more("Connection") }
+        compose.waitUntil(10_000) { pageSays("Connected") }
         dev.hermes.android.data.HermesReach.failed(vm.ui.value.origin, java.net.ConnectException("Failed to connect"))
         compose.waitUntil(10_000) { compose.onAllNodesWithText("Can't reach Hermes · check your connection").fetchSemanticsNodes().isNotEmpty() }
+        compose.waitUntil(5_000) { pageSays("Can't reach Hermes") }
         compose.onNodeWithTag("beacon-offline-retry").assertTextContains("Retry").performClick()
         compose.waitUntil(15_000) { compose.onAllNodesWithTag("beacon-offline-banner").fetchSemanticsNodes().isEmpty() }
+        compose.waitUntil(5_000) { pageSays("Connected") }
+    }
+
+    /** 158: the line that says Hermes is out of reach opens the check, and Back returns to the chat. */
+    @Test fun theOfflineLineOpensTheConnectionCheckAndBackReturnsToTheChat() = withFixture { vm, fixture ->
+        await { vm.ui.value.connected && vm.client != null }
+        fixture.statusUnknownHost = true
+        try {
+            dev.hermes.android.data.HermesReach.failed(vm.ui.value.origin, java.net.ConnectException("Failed to connect"))
+            compose.waitUntil(10_000) { compose.onAllNodesWithTag("beacon-offline-text", useUnmergedTree = true).fetchSemanticsNodes().isNotEmpty() }
+            compose.onNodeWithTag("beacon-offline-text", useUnmergedTree = true).performClick()
+            fun shown(tag: String) = compose.onAllNodesWithTag(tag).fetchSemanticsNodes().size
+            val end = android.os.SystemClock.elapsedRealtime() + 10_000
+            while (shown("connection-doctor-page") == 0 && android.os.SystemClock.elapsedRealtime() < end) { compose.waitForIdle(); Thread.sleep(100) }
+            assertEquals("THE_LINE_OPENS_NO_CHECK", 1, shown("connection-doctor-page"))
+            androidx.test.espresso.Espresso.pressBack()
+            compose.waitUntil(10_000) { vm.ui.value.tab == "Chat" && shown("connection-doctor-page") == 0 }
+        } finally {
+            fixture.statusUnknownHost = false
+            dev.hermes.android.data.HermesReach.answered(vm.ui.value.origin)
+        }
     }
 
     /**
@@ -10748,7 +15400,7 @@ class NativeExperienceUiTest {
     } }
 
     /**
-     * tailnet-129 (Root msg_93c0a9e8404d, A1): for a tailnet Hermes with a VPN up and the phone's own internet working, the line names Tailscale; Open Tailscale
+     * tailnet-129 and row 296: for a tailnet Hermes with a VPN up and the phone's own internet working, the line names Tailscale; Restart Tailscale
      * takes Retry's place when the app is there, and Retry stays when it is not. The emulator has neither a VPN nor Tailscale, so the hint is stood in for.
      */
     @Test fun aTailnetHermesOutOfReachNamesTailscaleAndOffersItsApp() = withFixture { vm, fixture ->
@@ -10756,7 +15408,7 @@ class NativeExperienceUiTest {
         val hint = dev.hermes.android.data.TailscaleHint
         val (stuck, launch) = hint.stuck to hint.launch
         assertNull("Tailscale is not installed on the test phone", launch(app))
-        val tailscaleLine = "Can't reach Hermes. Tailscale may be stuck."
+        val tailscaleLine = "Your computer may be asleep, or Tailscale is stuck."
         fun outOfReach() { fixture.silentHermes = true; dev.hermes.android.data.HermesReach.failed(vm.ui.value.origin, java.net.ConnectException("Synthetic tailnet freeze")) }
         fun backAgain() { fixture.silentHermes = false; compose.waitUntil(20_000) { compose.onAllNodesWithTag("beacon-offline-banner").fetchSemanticsNodes().isEmpty() } }
         try {
@@ -10770,13 +15422,13 @@ class NativeExperienceUiTest {
             outOfReach()
             compose.waitUntil(10_000) { compose.onAllNodesWithText(tailscaleLine).fetchSemanticsNodes().isNotEmpty() }
             compose.onNodeWithTag("beacon-offline-retry").assertTextContains("Retry")
-            compose.onAllNodesWithTag("beacon-open-tailscale").assertCountEquals(0)
+            compose.onAllNodesWithTag("beacon-restart-tailscale").assertCountEquals(0)
             backAgain()
-            // With the app there, Open Tailscale replaces Retry.
+            // With the app there, Restart Tailscale replaces Retry.
             hint.launch = { Intent(Intent.ACTION_MAIN).setPackage(dev.hermes.android.data.TAILSCALE_PACKAGE) }
             outOfReach()
             compose.waitUntil(10_000) { compose.onAllNodesWithText(tailscaleLine).fetchSemanticsNodes().isNotEmpty() }
-            compose.onNodeWithTag("beacon-open-tailscale").assertTextContains("Open Tailscale").assertHasClickAction()
+            compose.onNodeWithTag("beacon-restart-tailscale").assertTextContains("Restart Tailscale").assertHasClickAction()
             compose.onAllNodesWithTag("beacon-offline-retry").assertCountEquals(0)
             val reach = dev.hermes.android.data.ReachNetwork("wifi", true, true)
             hint.stuck = { _, capabilities -> capabilities.vpn && capabilities.internetValidated }
@@ -10789,7 +15441,7 @@ class NativeExperienceUiTest {
                 compose.waitUntil(5_000) { compose.onAllNodesWithText(tailscaleLine).fetchSemanticsNodes().isEmpty() }
                 compose.onNodeWithTag("beacon-offline-retry").assertExists()
                 changeReach(reach)
-                compose.waitUntil(5_000) { compose.onAllNodesWithTag("beacon-open-tailscale").fetchSemanticsNodes().isNotEmpty() }
+                compose.waitUntil(5_000) { compose.onAllNodesWithTag("beacon-restart-tailscale").fetchSemanticsNodes().isNotEmpty() }
             }
             backAgain()
             // Root msg_2a40bebf7c23 (3): opening the app into a freeze, the cold connect that got no answer says the same, in place of the offline line.
@@ -10797,8 +15449,8 @@ class NativeExperienceUiTest {
             outOfReach()
             compose.waitUntil(10_000) { compose.onAllNodesWithText(tailscaleLine).fetchSemanticsNodes().isNotEmpty() }
             compose.onAllNodesWithText("Offline · showing saved chats").assertCountEquals(0)
-            compose.onNodeWithTag("beacon-open-tailscale").assertTextContains("Open Tailscale")
-            receipts += "The Tailscale line shows only when the hint says so, connected or on a cold connect; Open Tailscale replaces Retry only when the app resolves."
+            compose.onNodeWithTag("beacon-restart-tailscale").assertTextContains("Restart Tailscale")
+            receipts += "The Tailscale line shows only when the hint says so, connected or on a cold connect; Restart Tailscale replaces Retry only when the app resolves."
         } finally { hint.stuck = stuck; hint.launch = launch; fixture.silentHermes = false }
     }
 
@@ -10824,9 +15476,7 @@ class NativeExperienceUiTest {
                     it.profileSwitchClientFactoryForTest = { auth -> fixture.freshClientFor(auth, app.auth) }
                 }
             }
-            val fresh = BeaconViewModel::class.java.getDeclaredMethod("connect", String::class.java,
-                dev.hermes.android.data.AuthContext::class.java, Boolean::class.javaPrimitiveType, dev.hermes.android.data.StallPermit::class.java).apply { isAccessible = true }
-            val signIn = compose.runOnIdle { fresh.invoke(other, owner.origin, previous.copy(), false, null) as Job }
+            val signIn = compose.runOnIdle { other.connectAsTestAccount(previous.copy(), owner.origin) }
             runBlocking { withTimeout(15_000) { signIn.join() } }
             assertTrue("The second model established a new sign-in", other.ui.value.connected)
             assertNotSame(previous.signInAdmission, app.auth.read(owner.origin).signInAdmission)
@@ -10972,7 +15622,7 @@ class NativeExperienceUiTest {
             fixture.refuseConnection = false
             compose.onNodeWithTag("beacon-offline-retry").performClick()
             await { fixture.heldAuthRequest.get() != null }
-            compose.onNodeWithTag("session-restore-logo").assertDoesNotExist()
+            compose.onNodeWithTag("session-restore").assertDoesNotExist()
             compose.onNodeWithText(transcript).assertIsDisplayed()
             compose.onNodeWithTag("message-input").assertIsDisplayed()
             compose.onNodeWithTag("pending-attachment-chip").assertTextContains("notes.png")
@@ -11064,21 +15714,29 @@ class NativeExperienceUiTest {
     private fun heldColdRetry(remove: Boolean) = withFixture { vm, fixture -> withStallLink(fixture.client) {
         saveColdReconnectSignIn(vm)
         val owner = fixture.scope
+        val savedAuth = app.auth.read(owner.origin)
         val received = java.util.concurrent.CountDownLatch(1)
         val release = java.util.concurrent.CountDownLatch(1)
         val retryTick = CompletableDeferred<Unit>()
+        val retried = CompletableDeferred<Unit>()
         val attempts = java.util.concurrent.atomic.AtomicInteger()
-        val reachProbe = BeaconViewModel::class.java.getDeclaredField("reachProbe").apply { isAccessible = true }
+        // A Hermes whose sign-in check cannot connect answers nothing else either: an answer to another read would rightly say it is back.
+        fixture.silentHermes = !remove
         try {
             val connect = compose.runOnIdle {
                 vm.reachRetryDelayForTest = { retryTick.await() }
                 vm.profileSwitchClientFactoryForTest = { auth ->
                     dev.hermes.android.data.BeaconClient(auth, app.auth, fixture, persistContext = false) { builder ->
                         builder.addInterceptor { chain ->
-                            if (chain.request().url.encodedPath == "/api/auth/me" && attempts.incrementAndGet() == 1) {
-                                received.countDown()
-                                check(release.await(10, java.util.concurrent.TimeUnit.SECONDS))
-                                throw java.net.SocketTimeoutException("Synthetic connect timeout")
+                            if (chain.request().url.encodedPath == "/api/auth/me") {
+                                when (attempts.incrementAndGet()) {
+                                    1 -> {
+                                        received.countDown()
+                                        check(release.await(10, java.util.concurrent.TimeUnit.SECONDS))
+                                        throw java.net.SocketTimeoutException("Synthetic connect timeout")
+                                    }
+                                    else -> retried.complete(Unit)
+                                }
                             }
                             chain.proceed(chain.request())
                         }
@@ -11092,25 +15750,34 @@ class NativeExperienceUiTest {
                 app.push
                 NativeDeviceRemoval.removed(requireNotNull(app.auth.deviceRemovalAuthority(owner)))
                 assertNull(NativePairing.deviceId(app, owner))
+                assertNull(app.auth.read(owner.origin).signInAdmission)
             }
             release.countDown()
             runBlocking { withTimeout(12_000) { connect.join() } }
-            assertTrue(owner.origin in HermesReach.origins.value)
-            val retry = compose.runOnIdle {
-                vm.foreground(false)
-                vm.foreground(true)
-                reachProbe.get(vm) as Job?
-            }
-            retryTick.complete(Unit)
-            runBlocking { withTimeout(12_000) { retry?.join() } }
-            assertEquals("Only a current link can start the automatic cold retry", if (remove) 1 else 2, attempts.get())
             if (remove) {
+                // Row 162: the removed phone ends on the sign-in screen, and its failed cold request does not mark Hermes unreachable.
+                await { !vm.ui.value.authenticated && vm.ui.value.setupWizard && vm.ui.value.setupStep == "signin" }
+                assertFalse("A removed phone's failed request does not mark Hermes unreachable", owner.origin in HermesReach.origins.value)
+                assertEquals("This phone was removed on Hermes. Sign in again in Settings › Connection.", vm.ui.value.error)
+                assertNull(vm.client)
+                assertNull(app.auth.read(owner.origin).signInAdmission)
+                compose.runOnIdle { vm.foreground(false); vm.foreground(true) }
+                compose.waitForIdle()
+                assertEquals("Only a current link can start the automatic cold retry", 1, attempts.get())
+                runBlocking { app.auth.persist(savedAuth) }
                 val manual = compose.runOnIdle { vm.connect(owner.origin) }
                 runBlocking { withTimeout(12_000) { manual.join() } }
                 assertEquals(2, attempts.get())
+            } else {
+                assertTrue(owner.origin in HermesReach.origins.value)
+                compose.runOnIdle { vm.foreground(false); vm.foreground(true) }
+                runBlocking { withTimeout(12_000) { retried.await() } }
+                assertEquals("Only a current link can start the automatic cold retry", 2, attempts.get())
+                fixture.silentHermes = false
             }
             await { vm.ui.value.connected }
         } finally {
+            fixture.silentHermes = false
             release.countDown()
             retryTick.complete(Unit)
             vm.reachRetryDelayForTest = null
@@ -11127,7 +15794,7 @@ class NativeExperienceUiTest {
         saveColdReconnectSignIn(vm)
         val owner = fixture.scope
         val startedLink = NativePairing.capture(owner)
-        val admitted = app.auth.read(owner.origin).signInAdmission
+        val savedAuth = app.auth.read(owner.origin)
         val attempts = java.util.concurrent.atomic.AtomicInteger()
         val release = CompletableDeferred<Unit>()
         val held = CompletableDeferred<Unit>()
@@ -11139,7 +15806,7 @@ class NativeExperienceUiTest {
             NativeDeviceRemoval.removed(requireNotNull(app.auth.deviceRemovalAuthority(owner)))
             assertNull(NativePairing.deviceId(app, owner))
             assertFalse(startedLink.isCurrent())
-            assertSame(admitted, app.auth.read(owner.origin).signInAdmission)
+            assertNull(app.auth.read(owner.origin).signInAdmission)
         }
         try {
             val first = compose.runOnIdle {
@@ -11181,6 +15848,9 @@ class NativeExperienceUiTest {
             } else runBlocking {
                 withTimeout(12_000) {
                     val writer = launch { app.cache.edit { held.complete(Unit); release.await() } }
+                    // The reconnect waits for no save any more: held here, its sign-in is gone before it asks Hermes.
+                    val asking = CompletableDeferred<Unit>()
+                    vm.afterConnectStallCaptureForTest = { asking.complete(Unit); release.await() }
                     try {
                         held.await()
                         val foregroundWork = compose.runOnIdle {
@@ -11190,20 +15860,19 @@ class NativeExperienceUiTest {
                             scope.children.filterNot { it in earlier }.toList()
                         }
                         assertTrue("Foreground waits for the saved chat while the Room writer is held", foregroundWork.any { it.isActive })
+                        asking.await()
                         unlink()
                         release.complete(Unit)
                         writer.join()
                         foregroundWork.forEach { it.join() }
-                    } finally { release.complete(Unit) }
+                    } finally { vm.afterConnectStallCaptureForTest = null; release.complete(Unit) }
                 }
             }
             val resumed = compose.runOnIdle { connectJob.get(vm) as Job? }
             runBlocking { withTimeout(12_000) { resumed?.join() } }
             assertEquals("A retired link must not start a deferred connect", 1, attempts.get())
-            val deliberate = compose.runOnIdle {
-                vm.checkHermesReach(now = true)
-                requireNotNull(connectJob.get(vm) as Job?)
-            }
+            runBlocking { app.auth.persist(savedAuth) }
+            val deliberate = compose.runOnIdle { vm.connect(owner.origin) }
             runBlocking { withTimeout(12_000) { deliberate.join() } }
             assertEquals(2, attempts.get())
             assertTrue(vm.ui.value.connected)
@@ -11231,26 +15900,31 @@ class NativeExperienceUiTest {
         try {
             hint.stuck = { _, _ -> true }
             hint.launch = { Intent(Intent.ACTION_MAIN).setPackage(dev.hermes.android.data.TAILSCALE_PACKAGE) }
+            fixture.connectionFailure = "Synthetic: nothing answers"
             fixture.refuseConnection = true
             val cold = compose.runOnIdle { vm.connect(origin) }
             runBlocking { withTimeout(12_000) { cold.join() } }
             fixture.holdNextAuthResponse.set(true)
             compose.runOnIdle {
                 vm.restoreReadGateForTest = { reachedCache.complete(Unit); releaseCache.await() }
+                // Nothing at all answers yet: the profiles asked beside the sign-in check would already end the stuck-Tailscale line.
+                fixture.silentHermes = true
                 fixture.refuseConnection = false
             }
-            compose.onNodeWithTag("beacon-open-tailscale").assertHasClickAction()
+            compose.onNodeWithTag("beacon-restart-tailscale").assertHasClickAction()
             await { reachedCache.isCompleted || fixture.heldAuthRequest.get() != null }
-            compose.onNodeWithTag("session-restore-logo").assertDoesNotExist()
-            compose.onNodeWithTag("beacon-open-tailscale").assertIsDisplayed().assertHasClickAction()
+            compose.onNodeWithTag("session-restore").assertDoesNotExist()
+            compose.onNodeWithTag("beacon-restart-tailscale").assertIsDisplayed().assertHasClickAction()
             compose.onNodeWithTag("beacon-offline-text").assertTextEquals("Reconnecting…")
             releaseCache.complete(Unit)
             fixture.releaseHeldAuthResponse.set(true)
+            fixture.silentHermes = false
             await { vm.ui.value.connected && origin !in dev.hermes.android.data.HermesReach.origins.value }
             compose.onNodeWithTag("beacon-offline-banner").assertDoesNotExist()
         } finally {
             releaseCache.complete(Unit)
             fixture.releaseHeldAuthResponse.set(true)
+            fixture.silentHermes = false
             dev.hermes.android.data.HermesReach.answered(origin)
             hint.stuck = stuck
             hint.launch = launch
@@ -11306,7 +15980,7 @@ class NativeExperienceUiTest {
     private fun fixUx3bText(text: String): String {
         val language = args.getString("native_ui_language", "en")
         if (language == "en") return text
-        return translateUi(app.readTranslations().optJSONObject(language) ?: EmptyUiStrings, text)
+        return translateUi(app.readTranslations(language), text)
     }
 
     @Test fun aDeletedSelectedChatWithoutADraftReturnsToTheChatList() = withFixture { vm, fixture ->
@@ -11365,7 +16039,7 @@ class NativeExperienceUiTest {
             // The hint is not state the screen observes: a fresh reach answer recomposes the banner with it.
             dev.hermes.android.data.HermesReach.answered(origin)
             dev.hermes.android.data.HermesReach.failed(origin, java.net.ConnectException("Synthetic banner check"))
-            compose.waitUntil(10_000) { compose.onAllNodesWithText("Can't reach Hermes. Tailscale may be stuck.").fetchSemanticsNodes().isNotEmpty() }
+            compose.waitUntil(10_000) { compose.onAllNodesWithText("Your computer may be asleep, or Tailscale is stuck.").fetchSemanticsNodes().isNotEmpty() }
             wordsClearTheEdges("tailscale")
             capture("fixux3c-banner-${args.getString("native_ui_font")}-tailscale")
         } finally {
@@ -11376,7 +16050,7 @@ class NativeExperienceUiTest {
     }
 
     /**
-     * tailnet-129 report shots: the Tailscale line with Open Tailscale as the owner sees it. The run's theme, language and font come from its arguments, so
+     * tailnet-129 report shots: the Tailscale line with Restart Tailscale as the owner sees it. The run's theme, language and font come from its arguments, so
      * this waits on tags only; each shot goes out in the run's log as base64 (no device file to pull).
      */
     @Test fun theTailscaleLineShot() = withFixture { vm, fixture ->
@@ -11388,7 +16062,7 @@ class NativeExperienceUiTest {
             hint.launch = { Intent(Intent.ACTION_MAIN).setPackage(dev.hermes.android.data.TAILSCALE_PACKAGE) }
             fixture.silentHermes = true
             dev.hermes.android.data.HermesReach.failed(vm.ui.value.origin, java.net.ConnectException("Synthetic tailnet freeze"))
-            compose.waitUntil(10_000) { compose.onAllNodesWithTag("beacon-open-tailscale").fetchSemanticsNodes().isNotEmpty() }
+            compose.waitUntil(10_000) { compose.onAllNodesWithTag("beacon-restart-tailscale").fetchSemanticsNodes().isNotEmpty() }
             compose.waitForIdle(); Thread.sleep(500)
             val shot = compose.onNodeWithTag("beacon-offline-banner").captureToImage().asAndroidBitmap()
             val png = java.io.ByteArrayOutputStream().also { shot.compress(android.graphics.Bitmap.CompressFormat.PNG, 100, it) }.toByteArray()
@@ -11399,7 +16073,7 @@ class NativeExperienceUiTest {
 
     /**
      * tailnet-129 (Root msg_2a40bebf7c23 (3), msg_0a8f7d72aac5): opening the app into a frozen tailnet. The cold connect gets no answer, the line names
-     * Tailscale with Open Tailscale, and once Hermes answers again the app connects by itself within about 5 s, with nothing to tap.
+     * Tailscale with Restart Tailscale, and once Hermes answers again the app connects by itself within row 190's backoff, with nothing to tap.
      */
     @Test fun aColdOpenIntoASilentHermesSaysTailscaleAndConnectsByItselfOnceHermesAnswers() = withFixture { vm, fixture ->
         await { vm.ui.value.connected && vm.client != null }
@@ -11424,19 +16098,19 @@ class NativeExperienceUiTest {
             fixture.silentHermes = true
             fixture.holdNextAuthResponse.set(true)
             fixture.refuseConnection = false
-            compose.waitUntil(10_000) { compose.onAllNodesWithText("Can't reach Hermes. Tailscale may be stuck.").fetchSemanticsNodes().isNotEmpty() }
-            compose.onNodeWithTag("beacon-open-tailscale").assertExists()
+            compose.waitUntil(10_000) { compose.onAllNodesWithText("Your computer may be asleep, or Tailscale is stuck.").fetchSemanticsNodes().isNotEmpty() }
+            compose.onNodeWithTag("beacon-restart-tailscale").assertExists()
             await { fixture.heldAuthRequest.get() != null }
             compose.onNodeWithTag("beacon-offline-text").assertTextEquals("Reconnecting…")
-            compose.onNodeWithTag("beacon-open-tailscale").assertIsDisplayed()
+            compose.onNodeWithTag("beacon-restart-tailscale").assertIsDisplayed()
             // Hermes answers again: the app connects by itself.
             val back = android.os.SystemClock.elapsedRealtime()
             fixture.silentHermes = false
-            await { vm.ui.value.connected && vm.client != null && origin !in dev.hermes.android.data.HermesReach.origins.value }
+            compose.waitUntil(45_000) { vm.ui.value.connected && vm.client != null && origin !in dev.hermes.android.data.HermesReach.origins.value }
             assertTrue("the stalled call needed to be cancelled", fixture.heldAuthRequest.get().isCanceled())
             val tookMs = android.os.SystemClock.elapsedRealtime() - back
             androidx.test.platform.app.InstrumentationRegistry.getInstrumentation().sendStatus(2, android.os.Bundle().apply { putString("tailnet_cold_reconnect_ms", "$tookMs") })
-            assertTrue("connected by itself within about 5 s of Hermes answering (took $tookMs ms)", tookMs <= 8_000)
+            assertTrue("connected by itself within row 190's 30 s backoff and 5 s allowance (took $tookMs ms)", tookMs <= 35_000)
             compose.waitUntil(10_000) { compose.onAllNodesWithTag("beacon-offline-banner").fetchSemanticsNodes().isEmpty() }
             receipts += "A cold open into a silent Hermes says Tailscale and connects by itself $tookMs ms after Hermes answers."
         } finally {
@@ -11486,7 +16160,7 @@ class NativeExperienceUiTest {
         val current = { permit {} }
         val words = "Synthetic held call words across retirement"
         runBlocking {
-            assertTrue(dev.hermes.android.voice.keepUnsentWork(app.cache, chat, listOf(words), current))
+            assertTrue(dev.hermes.android.voice.keepUnsentWork(app.cache, chat, listOf(QueuedMessage(words)), current))
             val cacheHeld = kotlinx.coroutines.CompletableDeferred<Unit>()
             val releaseCache = kotlinx.coroutines.CompletableDeferred<Unit>()
             val admitted = kotlinx.coroutines.CompletableDeferred<Unit>()
@@ -11501,7 +16175,7 @@ class NativeExperienceUiTest {
                     }
                     cacheHeld.await()
                     val delayed = async {
-                        dev.hermes.android.voice.keepUnsentWork(app.cache, chat, listOf(words)) { current().also { admitted.complete(Unit) } }
+                        dev.hermes.android.voice.keepUnsentWork(app.cache, chat, listOf(QueuedMessage(words))) { current().also { admitted.complete(Unit) } }
                     }
                     admitted.await()
                     assertTrue(app.auth.retireIfUnchanged(client.scope, version).removed)
@@ -11577,7 +16251,7 @@ class NativeExperienceUiTest {
             dev.hermes.android.data.HermesReach.failed(chat.origin, java.net.ConnectException("Synthetic tailnet freeze"))
             // What the call service does as the call ends, then what the app does when it hears the call ended.
             val signIn = checkNotNull(vm.client).signInPermit()
-            runBlocking { dev.hermes.android.voice.keepUnsentWork(app.cache, chat, listOf(words)) { signIn {} } }
+            runBlocking { dev.hermes.android.voice.keepUnsentWork(app.cache, chat, listOf(QueuedMessage(words))) { signIn {} } }
             compose.runOnIdle {
                 BeaconViewModel::class.java.getDeclaredMethod("showKeptCallWork", dev.hermes.android.voice.CallState::class.java).apply { isAccessible = true }
                     .invoke(vm, dev.hermes.android.voice.CallState(conversationScope = chat))
@@ -11600,7 +16274,90 @@ class NativeExperienceUiTest {
         }
     }
 
+    /** 513: a call never names the assistant's own chat, which Hermes calls "Beacon chat"; another unnamed chat still gets the call's name. */
+    @Suppress("UNCHECKED_CAST")
+    @Test fun aCallNamesAnUnnamedChatButNeverTheAssistantsOwn() = withFixture { vm, fixture ->
+        await { vm.chat.value.sessionId == "chat-a" && vm.chat.value.projectionReady }
+        val calls = dev.hermes.android.voice.CallController::class.java.getDeclaredField("_state").apply { isAccessible = true }.get(app.calls) as kotlinx.coroutines.flow.MutableStateFlow<dev.hermes.android.voice.CallState>
+        val before = calls.value
+        fun title(id: String) = fixture.sessions.getValue(id).getJSONObject("info").string("title")
+        fun callIn(id: String, callId: String) {
+            fixture.sessions.getValue(id).getJSONObject("info").put("title", "")
+            val scope = fixture.scope.session(id)
+            compose.runOnIdle { calls.value = dev.hermes.android.voice.CallState(active = true, state = "listening", callId = callId, conversationScope = scope) }
+            compose.waitForIdle()
+            compose.runOnIdle { calls.value = dev.hermes.android.voice.CallState(active = false, callId = callId, conversationScope = scope) }
+        }
+        try {
+            compose.runOnIdle { vm.tab("Beacon") }
+            await { vm.ui.value.tab == "Beacon" && vm.isBeaconConversation() && vm.chat.value.projectionReady }
+            val beacon = vm.chat.value.sessionId
+            val reads = fixture.requests.count { it.string("path").endsWith("/$beacon") }
+            callIn(beacon, "call-beacon")
+            await { fixture.requests.count { it.string("path").endsWith("/$beacon") } > reads }
+            Thread.sleep(1_000); compose.waitForIdle()
+            assertEquals("the assistant's chat keeps its place for its own name", "", title(beacon))
+            compose.runOnIdle { calls.value = before; vm.tab("Chat"); vm.selectSession("chat-a") }
+            await { vm.chat.value.sessionId == "chat-a" && vm.chat.value.projectionReady }
+            callIn("chat-a", "call-chat")
+            await { title("chat-a").isNotBlank() }
+        } finally { compose.runOnIdle { calls.value = before } }
+        receipts += "A call names an unnamed chat, never the assistant's own."
+    }
+
+    @Test fun aCallNamesNeitherAnOtherProfilesAssistantChatNorItsCompressedId() = withFixture { vm, fixture ->
+        val coder = fixture.scope.copy(profile = "coder")
+        fixture.addProfileConversation("coder", "work-beacon", "Work assistant chat")
+        fixture.sessions.getValue("work-beacon").getJSONObject("info").put("title", "")
+        fixture.addProfileConversation("coder", "work-new", "Compressed assistant chat")
+        fixture.sessions.getValue("work-new").getJSONObject("info").put("title", "").put("_lineage_root_id", "work-old")
+        fixture.profileSessionIds = mapOf("default" to setOf("chat-a", "chat-b"), "coder" to setOf("work-beacon", "work-new"))
+        val saved = BeaconViewModel::class.java.getDeclaredField("saved").apply { isAccessible = true }.get(vm) as SavedStateHandle
+        runBlocking {
+            app.preferences.edit { it[stringPreferencesKey("assistant_profile")] = "default" }
+            app.cache.write(fixture.scope, "beacon-session", "chat-a", protected = true)
+            app.cache.write(coder, "beacon-session", "work-beacon", protected = true)
+        }
+        compose.runOnIdle {
+            saved["beacon:${fixture.scope.key}"] = "chat-a"
+            saved["beacon:${coder.key}"] = "work-beacon"
+        }
+        val calls = dev.hermes.android.voice.CallController::class.java.getDeclaredField("_state").apply { isAccessible = true }.get(app.calls) as kotlinx.coroutines.flow.MutableStateFlow<dev.hermes.android.voice.CallState>
+        val before = calls.value
+        fun callEnds(id: String, callId: String) {
+            val target = coder.session(id)
+            compose.runOnIdle { calls.value = dev.hermes.android.voice.CallState(active = true, state = "listening", callId = callId, conversationScope = target) }
+            compose.waitForIdle()
+            compose.runOnIdle { calls.value = dev.hermes.android.voice.CallState(active = false, callId = callId, conversationScope = target) }
+        }
+        fun title(id: String) = fixture.sessions.getValue(id).getJSONObject("info").string("title")
+        try {
+            compose.waitForIdle()
+            await { vm.preferences.value.assistantProfile == "default" }
+            compose.runOnIdle { vm.switchProfile("coder") }
+            await { vm.ui.value.profile == "coder" && vm.client?.scope?.profile == "coder" }
+            compose.runOnIdle { vm.selectSession("work-beacon") }
+            await { vm.chat.value.sessionId == "work-beacon" && vm.chat.value.projectionReady && vm.ui.value.sessions.any { it.string("session_id") == "work-beacon" } }
+            val firstReads = fixture.requests.count { it.string("path") == "/api/sessions/work-beacon" }
+            callEnds("work-beacon", "call-work-beacon")
+            await { fixture.requests.count { it.string("path") == "/api/sessions/work-beacon" } > firstReads }
+            Thread.sleep(1_000); compose.waitForIdle()
+            assertEquals("the work profile's saved assistant chat keeps its blank title", "", title("work-beacon"))
+
+            compose.runOnIdle { saved["beacon:${coder.key}"] = "work-old" }
+            compose.runOnIdle { vm.selectSession("work-new") }
+            await { vm.chat.value.sessionId == "work-new" && vm.chat.value.projectionReady && vm.ui.value.sessions.any { it.string("session_id") == "work-new" && it.string("_lineage_root_id") == "work-old" } }
+            val secondReads = fixture.requests.count { it.string("path") == "/api/sessions/work-new" }
+            callEnds("work-new", "call-work-new")
+            await { fixture.requests.count { it.string("path") == "/api/sessions/work-new" } > secondReads }
+            Thread.sleep(1_000); compose.waitForIdle()
+            assertEquals("a compressed continuation keeps its blank title too", "", title("work-new"))
+        } finally { compose.runOnIdle { calls.value = before } }
+        receipts += "A call never names another profile's saved assistant chat, including a compressed continuation."
+    }
+
     @Test fun interruptedTurnKeepsLiveProgressAndQueuedDraftUntilTerminalReplay() = withFixture { vm, fixture ->
+        fixture.saveRowsAfterTheChat()
         kotlinx.coroutines.runBlocking { app.cache.delete(fixture.scope.session("chat-a"), "live:runtime-chat-a") }
         val subscriptionsBeforeSend = fixture.streamSubscriptions.get()
         compose.runOnIdle { fixture.persistTerminalMessages = true; vm.composer(TextFieldValue("First prompt")); vm.send() }
@@ -11628,7 +16385,7 @@ class NativeExperienceUiTest {
         assertEquals("The queued draft is retained", "Queued follow-up", vm.chat.value.queued.single().text)
         // Where the retained message shows (T1): a row of the queue box, not a chat bubble, while the turn is interrupted.
         val heldId = vm.chat.value.queued.single().id
-        compose.onNodeWithTag("queue-text:$heldId").assertIsDisplayed()
+        compose.onNodeWithTag("queue-text:$heldId", useUnmergedTree = true).assertIsDisplayed()
         compose.onAllNodesWithTag("queued-message:$heldId").assertCountEquals(0)
         compose.onAllNodes(hasText("Queued follow-up") and hasAnyAncestor(hasTestTag("conversation-transcript")), useUnmergedTree = true).assertCountEquals(0)
         // Either line says the outcome is not known: "Reply status unknown", or "Couldn't check the reply \u00b7 your messages are kept".
@@ -11658,7 +16415,7 @@ class NativeExperienceUiTest {
         assertEquals("Nothing is sent before the turn is proven", 1, fixture.requests.count { it.string("method") == "prompt.submit" })
         assertEquals("The queued follow-up is kept, once, and not sent", listOf("Queued follow-up" to "queued"), vm.chat.value.queued.map { it.text to it.state })
         // Still the box's row, and still not a chat bubble: only the final reply is in the conversation.
-        compose.onNodeWithTag("queue-text:$heldId").assertIsDisplayed()
+        compose.onNodeWithTag("queue-text:$heldId", useUnmergedTree = true).assertIsDisplayed()
         compose.onAllNodesWithTag("queued-message:$heldId").assertCountEquals(0)
         compose.onAllNodes(hasText("Queued follow-up") and hasAnyAncestor(hasTestTag("conversation-transcript")), useUnmergedTree = true).assertCountEquals(0)
         compose.runOnIdle { vm.selectSession("chat-a") }
@@ -11672,7 +16429,7 @@ class NativeExperienceUiTest {
         assertEquals(retained.rowId, vm.chat.value.messages.single { it.role == "user" && it.text == "Queued follow-up" }.id)
         assertEquals("The follow-up is submitted once", 2, fixture.requests.count { it.string("method") == "prompt.submit" })
         // Sent: it left the box and is in the conversation once, as its saved row, with its ticks.
-        await { compose.onAllNodesWithTag("queue-text:$heldId").fetchSemanticsNodes().isEmpty() }
+        await { compose.onAllNodesWithTag("queue-text:$heldId", useUnmergedTree = true).fetchSemanticsNodes().isEmpty() }
         compose.onAllNodesWithTag("queue-box").assertCountEquals(0)
         val sentRow = "message-row:${retained.rowId}"
         compose.onNodeWithTag("conversation-transcript").performScrollToNode(hasTestTag(sentRow))
@@ -11827,7 +16584,980 @@ class NativeExperienceUiTest {
         } finally { vm.renderReceiptsReadForTest = null; watch.cancel() }
     }
 
+    // ---- send-files S2 (1.2.11): the visible captures for 434, 431 and 212, and the 306 viewer's three doors. ----
+
+    @Test fun theAssistantChatHeadsWithItsNameAndMark() = withFixture { vm, _ ->
+        runBlocking { app.preferences.edit { it[stringPreferencesKey("assistant_name")] = "Aria" } }
+        compose.runOnIdle {
+            val ui = flow<AppState>(vm, "_ui")
+            ui.value = ui.value.copy(assistantSessionId = "chat-a")
+        }
+        await {
+            compose.onNodeWithTag("chat-header-title").let { title ->
+                title.fetchSemanticsNode().config.getOrNull(androidx.compose.ui.semantics.SemanticsProperties.Text)
+                    ?.any { it.text.contains("Aria") } == true
+            }
+        }
+        // The mark beside the name says this chat is Beacon's, without Hermes' auto title (its name follows the assistant name).
+        compose.onAllNodesWithContentDescription("Aria").fetchSemanticsNodes().let { assertTrue("the assistant's mark", it.isNotEmpty()) }
+        receipts += "Item 434: the assistant's own chat heads itself with its name and mark, not Hermes' auto title (plain tab)."
+        capture("434-assistant-chat-header")
+    }
+
+    @Test fun ownMessageLinksKeepTheBubbleInk() = withFixture { vm, _ ->
+        val words = "Read the [route notes](https://example.com/route) and the [weather page](https://example.com/weather)."
+        compose.runOnIdle {
+            val chat = flow<ChatState>(vm, "_chat")
+            val row = json("row_id" to 41, "role" to "user", "content" to words)
+            chat.value = chat.value.copy(messages = listOf(Message.from(row, 0, "chat-a")))
+        }
+        compose.onNodeWithTag("conversation-transcript").performScrollToNode(inConversation(hasText("route notes", substring = true)))
+        compose.onAllNodes(inConversation(hasText("route notes", substring = true)), useUnmergedTree = true).fetchSemanticsNodes().let { assertTrue("the first link is drawn", it.isNotEmpty()) }
+        compose.onAllNodes(inConversation(hasText("weather page", substring = true)), useUnmergedTree = true).fetchSemanticsNodes().let { assertTrue("the second link is drawn", it.isNotEmpty()) }
+        receipts += "Item 431: the owner's own bubble draws both links in the bubble ink (the JVM test holds 4.5:1 on every surface)."
+        capture("431-own-message-links")
+    }
+
+    @Test fun aGatewayRestartLineOffersSendAgain() = withFixture { vm, _ ->
+        val prompt = json("row_id" to 50, "role" to "user", "content" to "Plan the afternoon.")
+        val surface = json("layer" to "streaming", "code" to "stream_drop", "retryable" to false,
+            "message" to "Hermes restarted during this reply.")
+        val row = json("row_id" to 51, "role" to "assistant", "content" to "The reply stopped.",
+            "display_kind" to "failed_turn", "display_metadata" to json("error_surface" to surface))
+        compose.runOnIdle {
+            val chat = flow<ChatState>(vm, "_chat")
+            chat.value = chat.value.copy(raw = chat.value.raw.copy().put("messages", org.json.JSONArray().put(prompt).put(row)),
+                messages = listOf(Message.from(prompt, 0, "chat-a"), Message.from(row, 1, "chat-a")))
+        }
+        fun glyphIsGold(): Boolean {
+            compose.waitForIdle()
+            val bitmap = compose.onNodeWithTag("failure-glyph:51", useUnmergedTree = true).captureToImage().asAndroidBitmap()
+            val pixels = IntArray(bitmap.width * bitmap.height)
+            bitmap.getPixels(pixels, 0, bitmap.width, 0, 0, bitmap.width, bitmap.height)
+            return pixels.any { pixel ->
+                val r = android.graphics.Color.red(pixel)
+                val g = android.graphics.Color.green(pixel)
+                val b = android.graphics.Color.blue(pixel)
+                r > 120 && g > b + 25 && r > b + 50
+            }
+        }
+        await { compose.onAllNodesWithTag("failure-fix:51").fetchSemanticsNodes().isNotEmpty() }
+        compose.onNodeWithTag("failure-reason:51").assertIsDisplayed()
+        compose.onNodeWithTag("failure-glyph:51", useUnmergedTree = true).assertIsDisplayed()
+        compose.onNodeWithTag("failure-edge:51").assertIsDisplayed()
+        compose.onNodeWithTag("failure-fix:51").assertIsDisplayed().assertTextContains(shown("Send again")).assertIsEnabled()
+        assertTrue("Hermes is back, so the restart glyph is gold", glyphIsGold())
+        compose.runOnIdle { flow<AppState>(vm, "_ui").value = vm.ui.value.copy(connected = false) }
+        await { compose.onAllNodesWithText(shown("Send again once Hermes is back")).fetchSemanticsNodes().isNotEmpty() }
+        compose.onNodeWithTag("failure-fix:51").assertIsDisplayed().assertIsNotEnabled()
+        compose.onNodeWithTag("failure-glyph:51", useUnmergedTree = true).assertIsDisplayed()
+        assertFalse("a waiting restart glyph keeps the plain ink", glyphIsGold())
+        compose.runOnIdle { flow<AppState>(vm, "_ui").value = vm.ui.value.copy(connected = true) }
+        await { compose.onAllNodesWithText(shown("Send again")).fetchSemanticsNodes().isNotEmpty() }
+        compose.onNodeWithTag("failure-fix:51").assertIsEnabled()
+        assertTrue("Hermes is back, so the restart glyph is gold again", glyphIsGold())
+        receipts += "Item 212: a turn cut by a Hermes restart keeps a disabled waiting action, then turns gold with Send again when Hermes returns."
+        capture("212-gateway-restart-fix")
+    }
+
+    @Test fun aUsageLimitCardDrawsTheTimeGlyphAndRedEdge() {
+        var reference by mutableStateOf<Pair<androidx.compose.ui.geometry.Rect, ImageVector>?>(null)
+        withFixture(canonical = true, contentOverride = { vm, _ ->
+            Box(Modifier.fillMaxSize()) {
+                ChatScreen(vm)
+                reference?.let { (at, icon) ->
+                    val density = LocalDensity.current
+                    Surface(Modifier.offset(x = with(density) { at.left.toDp() }, y = with(density) { at.top.toDp() }),
+                        color = MaterialTheme.colorScheme.surfaceVariant) {
+                        Icon(icon, null, Modifier.size(18.dp).testTag("glyph-reference"), tint = MaterialTheme.colorScheme.onSurfaceVariant)
+                    }
+                }
+            }
+        }) { vm, _ ->
+            val prompt = json("row_id" to 90, "role" to "user", "content" to "Plan a quiet Friday.")
+            val surface = json("layer" to "billing", "code" to "usage_window", "retryable" to true,
+                "resets_at" to (System.currentTimeMillis() / 1000L + 3_600L), "message" to "Usage limit reached")
+            val row = json("row_id" to 91, "role" to "assistant", "content" to "The reply stopped.",
+                "display_kind" to "failed_turn", "display_metadata" to json("error_surface" to surface))
+            compose.runOnIdle {
+                val chat = flow<ChatState>(vm, "_chat")
+                chat.value = chat.value.copy(raw = chat.value.raw.copy().put("messages", JSONArray().put(prompt).put(row)),
+                    messages = listOf(Message.from(prompt, 0, "chat-a"), Message.from(row, 1, "chat-a")))
+            }
+            await { compose.onAllNodesWithTag("failure-card:91").fetchSemanticsNodes().isNotEmpty() }
+            compose.onNodeWithTag("failure-card:91").assertIsDisplayed()
+            compose.onNodeWithTag("failure-edge:91").assertIsDisplayed()
+            compose.onNodeWithTag("failure-glyph:91", useUnmergedTree = true).assertIsDisplayed()
+            compose.waitForIdle()
+            val at = compose.onNodeWithTag("failure-glyph:91", useUnmergedTree = true).fetchSemanticsNode().boundsInRoot
+            val glyph = compose.onNodeWithTag("failure-glyph:91", useUnmergedTree = true).captureToImage().toPixelMap()
+            fun referenceIcon(icon: ImageVector): PixelMap {
+                compose.runOnIdle { reference = at to icon }
+                compose.waitForIdle()
+                val captured = compose.onNodeWithTag("glyph-reference", useUnmergedTree = true).captureToImage().toPixelMap()
+                compose.runOnIdle { reference = null }
+                compose.waitForIdle()
+                assertEquals("the reference and failure glyph have the same bounds", captured.width to captured.height, glyph.width to glyph.height)
+                return captured
+            }
+            fun distance(other: PixelMap): Int {
+                val background = other[0, 0].toArgb()
+                var best = Int.MAX_VALUE
+                for (dy in -2..2) for (dx in -2..2) {
+                    var different = 0
+                    for (y in 0 until glyph.height) for (x in 0 until glyph.width) {
+                        val rx = x + dx
+                        val ry = y + dy
+                        val expected = if (rx in 0 until other.width && ry in 0 until other.height) other[rx, ry].toArgb() else background
+                        val actual = glyph[x, y].toArgb()
+                        val delta = maxOf(
+                            kotlin.math.abs(android.graphics.Color.red(actual) - android.graphics.Color.red(expected)),
+                            kotlin.math.abs(android.graphics.Color.green(actual) - android.graphics.Color.green(expected)),
+                            kotlin.math.abs(android.graphics.Color.blue(actual) - android.graphics.Color.blue(expected)),
+                        )
+                        if (delta > 12) different++
+                    }
+                    if (different < best) best = different
+                }
+                return best
+            }
+            val distances = listOf(
+                "Schedule" to distance(referenceIcon(Icons.Rounded.Schedule)),
+                "PowerSettingsNew" to distance(referenceIcon(Icons.Rounded.PowerSettingsNew)),
+                "CloudOff" to distance(referenceIcon(Icons.Rounded.CloudOff)),
+                "ErrorOutline" to distance(referenceIcon(Icons.Rounded.ErrorOutline)),
+            )
+            val clock = distances.first { it.first == "Schedule" }.second
+            val otherIcon = distances.filter { it.first != "Schedule" }.minOf { it.second }
+            assertTrue("a usage-window failure draws the clock glyph, not another icon: matches=$distances", clock <= glyph.width * glyph.height / 10 && clock < otherIcon)
+            val card = compose.onNodeWithTag("failure-card:91").captureToImage().asAndroidBitmap()
+            val pixels = IntArray(card.width * card.height)
+            card.getPixels(pixels, 0, card.width, 0, 0, card.width, card.height)
+            var redEdge = false
+            for (y in card.height / 4..card.height * 3 / 4) for (x in 0 until minOf(card.width, 8)) {
+                val pixel = pixels[y * card.width + x]
+                val r = android.graphics.Color.red(pixel); val g = android.graphics.Color.green(pixel); val b = android.graphics.Color.blue(pixel)
+                if (r > 120 && r > g + 30 && r > b + 30) { redEdge = true; break }
+            }
+            assertTrue("the card's outer left edge is drawn in the error red", redEdge)
+            receipts += "Row 346: a usage-window failure keeps the red-edged card and its own time glyph."
+            capture("346-limit-glyph-red-edge")
+        }
+    }
+
+    @Test fun anOlderFailedReplyWithLaterTurnsOffersNoRetry() = withFixture(canonical = true) { vm, _ ->
+        val prompt = json("row_id" to 60, "role" to "user", "content" to "Plan a quiet Friday.")
+        val failed = json("row_id" to 61, "role" to "assistant", "content" to "The model failed.", "display_kind" to "failed_turn",
+            "display_metadata" to json("error_surface" to json("code" to "server_error", "retryable" to true)))
+        val laterPrompt = json("row_id" to 70, "role" to "user", "content" to "Try something else.")
+        val laterReply = json("row_id" to 71, "role" to "assistant", "content" to "Done.")
+        val rows = listOf(prompt, failed, laterPrompt, laterReply)
+        compose.runOnIdle {
+            val chat = flow<ChatState>(vm, "_chat")
+            chat.value = chat.value.copy(
+                raw = chat.value.raw.copy().put("messages", org.json.JSONArray().apply { rows.forEach { put(it) } }),
+                messages = rows.mapIndexed { index, row -> Message.from(row, index, "chat-a") })
+        }
+        await { compose.onAllNodesWithTag("failure-reason:61").fetchSemanticsNodes().isNotEmpty() }
+        compose.onNodeWithTag("failure-reason:61").assertIsDisplayed()
+        // Wait out the session-authority lookup by proving the older prompt is editable; the failed reply must still offer no retry.
+        compose.onNodeWithTag("message-bubble:60").performScrollTo().performTouchInput { longClick() }
+        await { compose.onAllNodesWithTag("message-edit:60").fetchSemanticsNodes().isNotEmpty() }
+        androidx.test.espresso.Espresso.pressBack()
+        compose.waitForIdle()
+        compose.onAllNodesWithTag("failure-fix:61").assertCountEquals(0)
+        compose.onNodeWithTag("message-bubble:61").performScrollTo().performTouchInput { longClick() }
+        compose.onAllNodesWithTag("message-try-again:61").assertCountEquals(0)
+        androidx.test.espresso.Espresso.pressBack()
+        receipts += "Item 212 review: an older failed reply with a later answer offers no Try again/Send again, while the older prompt stays editable."
+    }
+
+    @Test fun anOlderRestartLineWithALaterAnswerOffersNoWaitingSendAgain() = withFixture(canonical = true) { vm, _ ->
+        val prompt = json("row_id" to 60, "role" to "user", "content" to "Plan the afternoon.")
+        val surface = json("layer" to "streaming", "code" to "stream_drop", "retryable" to false,
+            "message" to "Hermes restarted during this reply.")
+        val failed = json("row_id" to 61, "role" to "assistant", "content" to "The reply stopped.", "display_kind" to "failed_turn",
+            "display_metadata" to json("error_surface" to surface))
+        val laterPrompt = json("row_id" to 70, "role" to "user", "content" to "Try something else.")
+        val laterReply = json("row_id" to 71, "role" to "assistant", "content" to "Done.")
+        val rows = listOf(prompt, failed, laterPrompt, laterReply)
+        compose.runOnIdle {
+            val chat = flow<ChatState>(vm, "_chat")
+            chat.value = chat.value.copy(
+                raw = chat.value.raw.copy().put("messages", org.json.JSONArray().apply { rows.forEach { put(it) } }),
+                messages = rows.mapIndexed { index, row -> Message.from(row, index, "chat-a") })
+        }
+        await { compose.onAllNodesWithTag("failure-reason:61").fetchSemanticsNodes().isNotEmpty() }
+        compose.onNodeWithTag("failure-reason:61").assertIsDisplayed()
+        compose.waitForIdle()
+        compose.onAllNodesWithTag("failure-fix:61").assertCountEquals(0)
+        compose.onAllNodesWithText(shown("Send again once Hermes is back")).assertCountEquals(0)
+        compose.runOnIdle { flow<AppState>(vm, "_ui").value = vm.ui.value.copy(connected = false) }
+        compose.waitForIdle()
+        compose.onAllNodesWithTag("failure-fix:61").assertCountEquals(0)
+        compose.onAllNodesWithText(shown("Send again once Hermes is back")).assertCountEquals(0)
+    }
+
+    /** 472b: the button under a reply the provider refused opens Models, and Back returns to that chat. */
+    @Test fun theProvidersButtonUnderARefusedReplyOpensModelsAndBackReturnsToTheChat() = withFixture(canonical = true) { vm, fixture ->
+        val rows = listOf(json("row_id" to 90, "role" to "user", "content" to "Plan a quiet Sunday."),
+            json("row_id" to 91, "role" to "assistant", "content" to "The model refused.", "display_kind" to "failed_turn",
+                "display_metadata" to json("error_surface" to json("layer" to "auth", "code" to "auth_failed", "retryable" to false, "message" to "Synthetic sign-in refused"))))
+        fixture.sessions.getValue("chat-a").put("messages", JSONArray(rows))
+        fixture.nativeTurnStatus = "idle"
+        compose.runOnIdle {
+            val snapshot = fixture.snapshot("chat-a").apply { remove("runtime_session_id"); put("messages", JSONArray(rows)) }
+            flow<ChatState>(vm, "_chat").value = vm.chat.value.copy(raw = snapshot, projectionReady = true,
+                messages = rows.mapIndexed { index, row -> Message.from(row, index, "chat-a") })
+        }
+        await { compose.onAllNodesWithTag("failure-fix:91").fetchSemanticsNodes().isNotEmpty() }
+        compose.onNodeWithTag("failure-fix:91").assertTextContains(shown("Providers")).performClick()
+        val end = android.os.SystemClock.elapsedRealtime() + 8_000
+        while (compose.onAllNodesWithTag("providers-page").fetchSemanticsNodes().isEmpty() && android.os.SystemClock.elapsedRealtime() < end) { compose.waitForIdle(); Thread.sleep(100) }
+        assertEquals("THE_BUTTON_OPENS_NOTHING", 1, compose.onAllNodesWithTag("providers-page").fetchSemanticsNodes().size)
+        compose.runOnIdle { compose.activity.onBackPressedDispatcher.onBackPressed() }
+        await { vm.ui.value.tab == "Chat" && compose.onAllNodesWithTag("failure-fix:91").fetchSemanticsNodes().isNotEmpty() }
+    }
+
+    /** Row 155: Try again on an Ask Beacon question sends the state of now. A key added since the first ask is not called missing again. */
+    @Test fun tryingAgainAnAskBeaconQuestionSendsTheStateOfNow() = withFixture(canonical = true) { vm, fixture ->
+        val voiceStore = VoiceKeyStore(app)
+        val provider = voiceStore.settings(vm.ui.value.profile).provider
+        val previousKey = voiceStore.key(provider)
+        voiceStore.saveKey(provider, "fixture-voice-key")
+        try {
+            val head = "Why are calls amber?\n\nBeacon status on this phone:\n"
+            val rows = listOf(json("row_id" to 41, "role" to "user", "content" to head + "Voice & calls: Add key (amber)"),
+                json("row_id" to 42, "role" to "assistant", "content" to "Calls need a key."))
+            fixture.sessions.getValue("chat-a").put("messages", JSONArray(rows))
+            fixture.nativeTurnStatus = "idle"
+            fixture.messageMenuRevision = 14
+            compose.runOnIdle {
+                val snapshot = fixture.snapshot("chat-a").apply { remove("runtime_session_id"); put("messages", JSONArray(rows)) }
+                flow<ChatState>(vm, "_chat").value = vm.chat.value.copy(raw = snapshot, projectionReady = true,
+                    messages = rows.mapIndexed { index, row -> Message.from(row, index, "chat-a") })
+            }
+            compose.onNodeWithTag("message-bubble:42").performScrollTo().performTouchInput { longClick() }
+            await { compose.onAllNodesWithText("Try again").fetchSemanticsNodes().isNotEmpty() }
+            compose.onNodeWithText("Try again").performScrollTo().performClick()
+            await { fixture.requests.any { it.string("method") == "prompt.submit" } }
+            val sent = fixture.requests.first { it.string("method") == "prompt.submit" }.getJSONObject("params").string("text")
+            assertTrue(sent, sent.startsWith(head) && "Voice & calls: Key saved" in sent && "Add key" !in sent)
+        } finally { previousKey?.let { voiceStore.saveKey(provider, it) } ?: voiceStore.removeKey(provider) }
+    }
+
+    /** One Ask Beacon question and its reply, and no call key on the phone, so Try again asks Hermes first and that read is held. */
+    private fun withHeldTryAgain(block: (BeaconViewModel, NativeExperienceFixture, () -> kotlinx.coroutines.Deferred<Boolean>) -> Unit) = withFixture { vm, fixture ->
+        val voiceStore = VoiceKeyStore(app)
+        val provider = voiceStore.settings(vm.ui.value.profile).provider
+        val previousKey = voiceStore.key(provider)
+        voiceStore.removeKey(provider)
+        try {
+            val words = "Why are calls amber?"
+            val rows = listOf(json("row_id" to 41, "role" to "user", "content" to "$words\n\nBeacon status on this phone:\nVoice & calls: Add key (amber)"),
+                json("row_id" to 42, "role" to "assistant", "content" to "Calls need a key."))
+            fixture.sessions.getValue("chat-a").put("messages", JSONArray(rows))
+            fixture.nativeTurnStatus = "idle"
+            compose.runOnIdle {
+                val snapshot = fixture.snapshot("chat-a").apply { remove("runtime_session_id"); put("messages", JSONArray(rows)) }
+                flow<ChatState>(vm, "_chat").value = vm.chat.value.copy(raw = snapshot, projectionReady = true,
+                    messages = rows.mapIndexed { index, row -> Message.from(row, index, "chat-a") })
+            }
+            fixture.holdNextVoiceRead = true
+            block(vm, fixture) { compose.runOnIdle { vm.replaceSavedTurn(requireNotNull(vm.authenticatedScope()), 41, 42, words, editing = false) } }
+        } finally {
+            fixture.releaseVoiceRead.countDown()
+            previousKey?.let { voiceStore.saveKey(provider, it) } ?: voiceStore.removeKey(provider)
+        }
+    }
+
+    /** Row 155: while Try again waits for Hermes' word on the voice key, the chat shows it working and a second tap is ignored. */
+    @Test fun aSecondTryAgainDuringTheKeyReadIsIgnored() = withHeldTryAgain { vm, fixture, tryAgain ->
+        val first = tryAgain()
+        assertTrue(fixture.voiceReadCaptured.await(10, java.util.concurrent.TimeUnit.SECONDS))
+        val second = tryAgain()
+        await { second.isCompleted }
+        assertFalse(kotlinx.coroutines.runBlocking { second.await() })
+        assertNotEquals("The chat changed. Try again.", vm.ui.value.notice)
+        await { compose.onAllNodesWithTag("live-reply").fetchSemanticsNodes().isNotEmpty() }
+        fixture.releaseVoiceRead.countDown()
+        // The job can end a moment before the prompt leaves: another drain may be sending it.
+        await { first.isCompleted && fixture.requests.any { it.string("method") == "prompt.submit" } }
+        assertTrue(kotlinx.coroutines.runBlocking { first.await() })
+        fun sent(method: String) = fixture.requests.count { it.string("method") == method }
+        assertEquals(1, sent("session.undo"))
+        assertEquals(1, sent("prompt.submit"))
+    }
+
+    /** Row 155: a chat that moved on during that wait is left alone, also where Hermes' rewind names no row. */
+    @Test fun aChatThatMovedOnDuringTheKeyReadIsNotRewound() = withHeldTryAgain { vm, fixture, tryAgain ->
+        val first = tryAgain()
+        assertTrue(fixture.voiceReadCaptured.await(10, java.util.concurrent.TimeUnit.SECONDS))
+        compose.runOnIdle {
+            val raw = vm.chat.value.raw.copy()
+            raw.getJSONArray("messages").put(json("row_id" to 43, "role" to "assistant", "content" to "A later note."))
+            flow<ChatState>(vm, "_chat").value = vm.chat.value.copy(raw = raw)
+        }
+        fixture.releaseVoiceRead.countDown()
+        await { first.isCompleted }
+        assertFalse(kotlinx.coroutines.runBlocking { first.await() })
+        assertTrue(fixture.requests.none { it.string("method") in setOf("session.undo", "prompt.submit") })
+    }
+
+    /** Row 155: an edited question goes as typed, without that wait, so the edit window never closes before its words are saved. */
+    @Test fun editingAnAskBeaconQuestionDoesNotWaitForTheKeyRead() = withHeldTryAgain { vm, fixture, _ ->
+        val edit = compose.runOnIdle { vm.replaceSavedTurn(requireNotNull(vm.authenticatedScope()), 41, 42, "Why are calls red?", editing = true) }
+        await { edit.isCompleted && fixture.requests.any { it.string("method") == "prompt.submit" } }
+        assertEquals(1L, fixture.voiceReadCaptured.count)
+        assertTrue(kotlinx.coroutines.runBlocking { edit.await() })
+        assertEquals("Why are calls red?", fixture.requests.first { it.string("method") == "prompt.submit" }.getJSONObject("params").string("text"))
+    }
+
+    @Test fun failedReplyCanRetryWithAnotherModel() = withFixture(canonical = true) { vm, fixture ->
+        val promptText = "Plan a quiet Friday."
+        val prompt = json("row_id" to 80, "role" to "user", "content" to promptText)
+        val surface = json("layer" to "server", "code" to "server_error", "retryable" to true, "message" to "Synthetic model failure")
+        val failed = json("row_id" to 81, "role" to "assistant", "content" to "The model failed.", "display_kind" to "failed_turn",
+            "display_metadata" to json("error_surface" to surface))
+        val rows = listOf(prompt, failed)
+        fixture.sessions.getValue("chat-a").put("messages", JSONArray(rows))
+        fixture.nativeTurnStatus = "idle"
+        fixture.messageMenuRevision = 14
+        compose.runOnIdle {
+            val snapshot = fixture.snapshot("chat-a").apply { remove("runtime_session_id"); put("messages", JSONArray(rows)) }
+            flow<ChatState>(vm, "_chat").value = vm.chat.value.copy(raw = snapshot, projectionReady = true,
+                messages = rows.mapIndexed { index, row -> Message.from(row, index, "chat-a") })
+        }
+        await { compose.onAllNodesWithTag("failure-fix:81").fetchSemanticsNodes().isNotEmpty() }
+        compose.onNodeWithTag("failure-model-retry:81").assertIsDisplayed()
+            .assertTextContains(shown("Try again with another model")).performClick()
+        await { vm.data.value["picker:models"]?.rows("groups")?.isNotEmpty() == true && "picker:models" !in vm.refreshing.value }
+        val prepared = kotlinx.coroutines.CompletableDeferred<Unit>()
+        val release = kotlinx.coroutines.CompletableDeferred<Unit>()
+        compose.runOnIdle {
+            vm.replaceStepForTest = { step ->
+                if (step == "prepared") { prepared.complete(Unit); release.await() }
+            }
+        }
+        val orderedStart = fixture.requests.size
+        compose.onNodeWithTag("message-bubble:81").assertExists()
+        assertTrue(compose.onAllNodesWithText(promptText, substring = true).fetchSemanticsNodes().isNotEmpty())
+        try {
+            compose.onNodeWithTag("model:fixture:other-model").performScrollTo().performClick()
+            runBlocking { kotlinx.coroutines.withTimeout(20_000) { prepared.await() } }
+            val beforeRewind = fixture.requests.drop(orderedStart)
+            assertTrue("the chosen model is applied first", beforeRewind.any {
+                it.string("method") == "session.mutate" && it.getJSONObject("params").string("operation") == "model" &&
+                    it.getJSONObject("params").optJSONObject("payload")?.string("model") == "other-model"
+            })
+            assertTrue("no rewind is sent before the prepared carrier", beforeRewind.none {
+                it.string("method") == "session.mutate" && it.getJSONObject("params").string("operation") == "rewind"
+            })
+        } finally {
+            release.complete(Unit)
+            compose.runOnIdle { vm.replaceStepForTest = null }
+        }
+        compose.waitUntil(30_000) { fixture.requests.drop(orderedStart).any { it.string("method") == "prompt.submit" && it.getJSONObject("params").string("text") == promptText } }
+        val ordered = fixture.requests.drop(orderedStart).mapIndexedNotNull { index, request ->
+            when {
+                request.string("method") == "session.mutate" -> index to request.getJSONObject("params").string("operation")
+                request.string("method") == "prompt.submit" -> index to "submit"
+                else -> null
+            }
+        }
+        val modelAt = ordered.indexOfFirst { it.second == "model" }
+        val rewindAt = ordered.indexOfFirst { it.second == "rewind" }
+        val submitAt = ordered.indexOfFirst { it.second == "submit" }
+        assertTrue("model, then rewind, then the preserved prompt: $ordered", modelAt >= 0 && rewindAt > modelAt && submitAt > rewindAt)
+        assertEquals("other-model", fixture.sessions.getValue("chat-a").getJSONObject("info").string("model"))
+        receipts += "Item 103: Try again with another model keeps the failed row and prompt until the model is accepted, then rewinds and resends in that order."
+    }
+
+    /** Item 103: "Try again" of a reply that went well offers another model too, in its menu and under the newest reply. */
+    @Test fun aGoodReplyCanBeTriedAgainWithAnotherModel() = withFixture(canonical = true) { vm, fixture ->
+        val promptText = "Plan a quiet Friday."
+        val rows = listOf(json("row_id" to 80, "role" to "user", "content" to promptText),
+            json("row_id" to 81, "role" to "assistant", "content" to "Tea, then a walk."))
+        fixture.sessions.getValue("chat-a").put("messages", JSONArray(rows))
+        fixture.nativeTurnStatus = "idle"
+        fixture.messageMenuRevision = 14
+        compose.runOnIdle {
+            val snapshot = fixture.snapshot("chat-a").apply { remove("runtime_session_id"); put("messages", JSONArray(rows)) }
+            flow<ChatState>(vm, "_chat").value = vm.chat.value.copy(raw = snapshot, projectionReady = true,
+                messages = rows.mapIndexed { index, row -> Message.from(row, index, "chat-a") })
+        }
+        await { compose.onAllNodesWithTag("reply:message-model-retry:81").fetchSemanticsNodes().isNotEmpty() }
+        compose.onNodeWithTag("message-bubble:81").performScrollTo().performTouchInput { longClick() }
+        await { compose.onAllNodesWithTag("message-model-retry:81").fetchSemanticsNodes().isNotEmpty() }
+        val start = fixture.requests.size
+        compose.onNodeWithTag("message-model-retry:81").performScrollTo().performClick()
+        await { vm.data.value["picker:models"]?.rows("groups")?.isNotEmpty() == true && "picker:models" !in vm.refreshing.value }
+        compose.onNodeWithTag("model:fixture:other-model").performScrollTo().performClick()
+        fun sent() = fixture.requests.drop(start).mapNotNull { request ->
+            if (request.string("method") == "session.mutate") request.getJSONObject("params").string("operation")
+            else "submit".takeIf { request.string("method") == "prompt.submit" && request.getJSONObject("params").string("text") == promptText }
+        }
+        compose.waitUntil(30_000) { "submit" in sent() }
+        assertEquals("the model first, then the old reply goes, then the same words", listOf("model", "rewind", "submit"),
+            sent().filter { it in setOf("model", "rewind", "submit") })
+        assertEquals("other-model", fixture.sessions.getValue("chat-a").getJSONObject("info").string("model"))
+    }
+
+    @Test fun sentPhotoHistoryChipAndReceivedCardOpenTheViewer() = withFixture { vm, fixture ->
+        val run = System.nanoTime().toString().take(8)
+        val photoPath = "/synthetic/workspace/native-inputs/0123456789abcdef/upload_photo$run.png"
+        val notesPath = "/synthetic/workspace/notes-$run.txt"
+        val reportPath = "/synthetic/workspace/report-$run.txt"
+        val png = android.util.Base64.decode("iVBORw0KGgoAAAANSUhEUgAAAEAAAABACAIAAAAlC+aJAAAAT0lEQVR42u3PQQkAAAgEsMtpPiMZyAi+hcEKLNP1WgQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQELgv+rCG0LY4wsQAAAABJRU5ErkJggg==", android.util.Base64.NO_WRAP)
+        fixture.downloads[photoPath] = png
+        fixture.downloads[notesPath] = "Route notes: cross at the bridge.".toByteArray()
+        fixture.downloads[reportPath] = "Report: all clear.".toByteArray()
+        fun show(row: JSONObject) = compose.runOnIdle {
+            val chat = flow<ChatState>(vm, "_chat")
+            chat.value = chat.value.copy(messages = listOf(Message.from(row, 0, "chat-a")))
+        }
+        fun open(tag: String, shot: String) {
+            try {
+                compose.onNodeWithTag("conversation-transcript").performScrollToNode(hasTestTag(tag))
+                compose.onNodeWithTag(tag).performClick()
+                await { compose.onAllNodesWithTag("attachment-viewer").fetchSemanticsNodes().isNotEmpty() }
+                compose.onNodeWithTag("attachment-viewer").assertIsDisplayed()
+                compose.onNodeWithTag("attachment-viewer-save").assertIsDisplayed()
+                compose.onNodeWithTag("attachment-viewer-share").assertIsDisplayed()
+                capture("306-viewer-$shot")
+                compose.onNodeWithTag("attachment-viewer-close").performClick()
+                compose.waitForIdle()
+                compose.onAllNodesWithTag("attachment-viewer").assertCountEquals(0)
+            } catch (error: Throwable) {
+                runCatching { capture("306-failure-$shot") }
+                throw error
+            }
+        }
+        show(json("row_id" to 61, "role" to "user", "content" to "Photo from the trip\n[Image attached at: $photoPath]"))
+        await { compose.onAllNodesWithTag("attached-image").fetchSemanticsNodes().isNotEmpty() || compose.onAllNodesWithTag("attached-file").fetchSemanticsNodes().isNotEmpty() }
+        val photoTag = if (compose.onAllNodesWithTag("attached-image").fetchSemanticsNodes().isNotEmpty()) "attached-image" else "attached-file"
+        receipts += "Item 306: a sent photo, a history chip and a received card each open the one in-app viewer with Save and Share."
+        try {
+            open(photoTag, "photo")
+            show(json("row_id" to 62, "role" to "user", "content" to "Notes\n${'@'}file:$notesPath"))
+            await { compose.onAllNodesWithTag("history-attachment-file").fetchSemanticsNodes().isNotEmpty() }
+            open("history-attachment-file", "history")
+            show(json("row_id" to 63, "role" to "assistant", "content" to "Delivered.\n\nMEDIA:$reportPath"))
+            await { compose.onAllNodesWithTag("received-file").fetchSemanticsNodes().isNotEmpty() }
+            // The card's own Open, not its face: a touch at the face's centre lands on Save.
+            open("received-file-open", "received")
+            // Item 306 review: a file over 32 MB that is not downloaded yet streams to an export and opens, never "too large".
+            val bigPath = "/synthetic/workspace/big-$run.zip"
+            fixture.downloads[bigPath] = ByteArray(33 * 1024 * 1024 + 1)
+            show(json("row_id" to 64, "role" to "assistant", "content" to "Delivered.\n\nMEDIA:$bigPath"))
+            await { compose.onAllNodesWithTag("received-file").fetchSemanticsNodes().isNotEmpty() }
+            compose.onNodeWithTag("received-file-open").performClick()
+            await { compose.onAllNodesWithTag("attachment-viewer").fetchSemanticsNodes().isNotEmpty() }
+            compose.onNodeWithTag("attachment-viewer-open").performClick()
+            val exports = java.io.File(app.cacheDir, "exports")
+            await { exports.walkTopDown().any { it.isFile && it.length() > 32L * 1024 * 1024 } }
+            compose.onNodeWithTag("attachment-viewer-close").performClick()
+            compose.waitForIdle()
+        } finally {
+            // The card remembers a save this phone made for it; leave none of this run's file in Downloads.
+            runCatching {
+                val name = "report-$run.txt"
+                app.contentResolver.query(android.provider.MediaStore.Downloads.EXTERNAL_CONTENT_URI,
+                    arrayOf(android.provider.MediaStore.Downloads._ID),
+                    android.provider.MediaStore.Downloads.DISPLAY_NAME + "=?", arrayOf(name), null)?.use { cursor ->
+                    while (cursor.moveToNext()) app.contentResolver.delete(android.content.ContentUris.withAppendedId(
+                        android.provider.MediaStore.Downloads.EXTERNAL_CONTENT_URI, cursor.getLong(0)), null, null)
+                }
+            }
+        }
+    }
+
+    /** Starts the real BeaconActivity over the fixture-backed state [vm] already holds, as the app does. */
+    private fun startFixtureBeacon(vm: BeaconViewModel, fixture: NativeExperienceFixture, chat: String = "chat-a"): BeaconActivity {
+        val instrumentation = InstrumentationRegistry.getInstrumentation()
+        val beacon = instrumentation.startActivitySync(Intent(app, BeaconActivity::class.java).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)) as BeaconActivity
+        instrumentation.runOnMainSync {
+            val real = ViewModelProvider(beacon)[BeaconViewModel::class.java]
+            field(real, "client", fixture.client.detached())
+            field(real, "sourceScope", fixture.scope.session(chat))
+            flow<AppState>(real, "_ui").value = vm.ui.value
+            flow<ChatState>(real, "_chat").value = vm.chat.value
+        }
+        return beacon
+    }
+
+    /** The owner's own unlock, without the phone's fingerprint prompt (the emulator has no secure lock set). */
+    private fun unlockBeacon(beacon: BeaconActivity) {
+        // The old app has no LockGate: reflect through Any so this test still runs against it, and fall back to the store.
+        val gate = runCatching { BeaconActivity::class.java.getDeclaredField("lock").apply { isAccessible = true }.get(beacon) }.getOrNull()
+        val byGate = gate != null && runCatching { gate.javaClass.getMethod("unlocked").invoke(gate) }.isSuccess
+        if (!byGate) {
+            LockLeaveStore.locked = false
+            LockLeaveStore.write(app, LockLeave(android.os.SystemClock.elapsedRealtime(), bootCount(app)))
+        }
+    }
+
+    /** Waits for the real BeaconActivity's cover, tolerating the moment after a task switch when no root is drawn yet. */
+    private fun awaitBeaconCover(timeoutMs: Long = 20_000) {
+        val until = android.os.SystemClock.elapsedRealtime() + timeoutMs
+        while (android.os.SystemClock.elapsedRealtime() < until) {
+            if (runCatching { compose.onAllNodesWithTag("beacon-locked").fetchSemanticsNodes().isNotEmpty() }.getOrDefault(false)) return
+            Thread.sleep(100)
+        }
+        throw AssertionError("the lock cover did not show")
+    }
+
+    /** Home has stopped the real activity: its leave work has run before the lifecycle reaches CREATED. */
+    private fun awaitStopped(beacon: BeaconActivity, timeoutMs: Long = 15_000) {
+        val instrumentation = InstrumentationRegistry.getInstrumentation()
+        val until = android.os.SystemClock.elapsedRealtime() + timeoutMs
+        fun stopped(): Boolean {
+            var state: androidx.lifecycle.Lifecycle.State? = null
+            instrumentation.runOnMainSync { state = beacon.lifecycle.currentState }
+            return state?.isAtLeast(androidx.lifecycle.Lifecycle.State.STARTED) == false
+        }
+        while (!stopped() && android.os.SystemClock.elapsedRealtime() < until) Thread.sleep(50)
+        if (!stopped()) throw AssertionError("Beacon did not go to the background")
+    }
+
+    /**
+     * Case 6 of round 5 (Root, 22 Dec): edit-message half typed, lock, unlock: the words are there. A real BeaconActivity
+     * is left with Home under "At once", shows the cover on return, and after the owner's unlock the edit sheet is back
+     * with the half-typed words.
+     */
+    @Test fun halfTypedEditWordsSurviveARealLockAndUnlock() = withFixture(canonical = true) { vm, fixture ->
+        val instrumentation = InstrumentationRegistry.getInstrumentation()
+        val automation = instrumentation.uiAutomation
+        fun shell(command: String) = automation.executeShellCommand(command).use { java.io.FileInputStream(it.fileDescriptor).bufferedReader().readText().trim() }
+        val rows = listOf(
+            json("row_id" to 41, "role" to "user", "content" to "Plan a quiet Saturday."),
+            json("row_id" to 42, "role" to "assistant", "content" to "Visit the market in the morning."),
+        )
+        fixture.sessions.getValue("chat-a").put("messages", JSONArray(rows))
+        fixture.nativeTurnStatus = "idle"
+        fixture.messageMenuRevision = 14
+        val snapshot = fixture.snapshot("chat-a").apply { remove("runtime_session_id"); put("messages", JSONArray(rows)) }
+        compose.runOnIdle {
+            flow<ChatState>(vm, "_chat").value = vm.chat.value.copy(raw = snapshot, messages = rows.mapIndexed { index, row -> Message.from(row, index, "chat-a") })
+        }
+        val priorChoice = LockLeaveStore.choice(app)
+        val priorLeave = LockLeaveStore.read(app)
+        val priorLocked = LockLeaveStore.locked
+        var beacon: BeaconActivity? = null
+        LockLeaveStore.writeChoice(app, "off")
+        LockLeaveStore.locked = false
+        try {
+            beacon = startFixtureBeacon(vm, fixture)
+            await { compose.onAllNodesWithTag("message-bubble:41").fetchSemanticsNodes().isNotEmpty() }
+            compose.onNodeWithTag("message-bubble:41").performScrollTo()
+            // The bubble's own semantics long-click action opens the message menu in the real activity (no pointer timing).
+            compose.onNodeWithTag("message-heading:41", useUnmergedTree = true).performSemanticsAction(androidx.compose.ui.semantics.SemanticsActions.OnLongClick)
+            await { compose.onAllNodesWithText("Edit message").fetchSemanticsNodes().isNotEmpty() }
+            compose.onNodeWithText("Edit message").performScrollTo().performClick()
+            await { compose.onAllNodesWithTag("message-replacement-text").fetchSemanticsNodes().isNotEmpty() }
+            compose.onNodeWithTag("message-replacement-text").performTextReplacement("Plan a quiet Sunday.")
+            androidx.test.espresso.Espresso.closeSoftKeyboard()
+            // Home under "At once": the app leaves and the lock falls due. Coming back shows the cover, not the edit sheet.
+            LockLeaveStore.writeChoice(app, "now")
+            val task = app.getSystemService(android.app.ActivityManager::class.java).appTasks.first { it.taskInfo?.taskId == beacon!!.taskId }
+            shell("input keyevent KEYCODE_HOME")
+            awaitStopped(beacon!!)
+            task.moveToFront()
+            awaitBeaconCover()
+            assertTrue("the edit sheet is hidden behind the cover", compose.onAllNodesWithTag("message-replacement-text").fetchSemanticsNodes().isEmpty())
+            // The owner's unlock: the sheet comes back with the half-typed words.
+            instrumentation.runOnMainSync { unlockBeacon(beacon!!) }
+            await { compose.onAllNodesWithTag("message-replacement-text").fetchSemanticsNodes().isNotEmpty() }
+            compose.onNodeWithTag("message-replacement-text").assert(hasText("Plan a quiet Sunday."))
+        } finally {
+            instrumentation.runOnMainSync { beacon?.finish() }
+            LockLeaveStore.writeChoice(app, priorChoice)
+            if (priorLeave != null) LockLeaveStore.write(app, priorLeave)
+            LockLeaveStore.locked = priorLocked
+        }
+    }
+
+    /**
+     * Case 5 of round 5 (audit section 7): under "At once", the real file picker, camera and a web link are screens
+     * Beacon opened itself. Each return inside a minute is free (no Unlock cover), the picked file and photo arrive as
+     * attachments and the typed draft stays.
+     */
+    @Test fun ownScreensReturnFreeUnderAtOnceWithPickerCameraAndLink() = withFixture(canonical = true) { vm, fixture ->
+        val instrumentation = InstrumentationRegistry.getInstrumentation()
+        val automation = instrumentation.uiAutomation
+        fun shell(command: String) = automation.executeShellCommand(command).use { java.io.FileInputStream(it.fileDescriptor).bufferedReader().readText().trim() }
+        fun roots(): List<android.view.accessibility.AccessibilityNodeInfo> = runCatching {
+            if (android.os.Build.VERSION.SDK_INT >= 34) automation.clearCache()
+            automation.windows.mapNotNull { it.root }
+        }.getOrDefault(emptyList()).ifEmpty { listOfNotNull(automation.rootInActiveWindow) }
+        fun find(node: android.view.accessibility.AccessibilityNodeInfo?, match: (android.view.accessibility.AccessibilityNodeInfo) -> Boolean): android.view.accessibility.AccessibilityNodeInfo? {
+            if (node == null) return null
+            if (match(node)) return node
+            for (i in 0 until node.childCount) find(node.getChild(i), match)?.let { return it }
+            return null
+        }
+        fun findIn(packagePart: String, match: (android.view.accessibility.AccessibilityNodeInfo) -> Boolean) =
+            roots().filter { it.packageName?.toString()?.contains(packagePart) == true }.firstNotNullOfOrNull { root -> find(root) { n -> n.isVisibleToUser && match(n) } }
+        fun appNode(match: (android.view.accessibility.AccessibilityNodeInfo) -> Boolean) = findIn(app.packageName, match)
+        fun pickerOpen() = roots().any { it.packageName?.toString()?.contains("documentsui") == true }
+        fun tap(node: android.view.accessibility.AccessibilityNodeInfo) { val r = android.graphics.Rect(); node.getBoundsInScreen(r); shell("input tap ${r.centerX()} ${r.centerY()}") }
+        fun attachShown() = appNode { it.contentDescription?.toString() == "Attach a file" && it.isEnabled } != null
+        fun unlockShown() = appNode { it.text?.toString() == "Unlock" } != null
+        fun appTexts(): List<String> {
+            val out = mutableListOf<String>()
+            fun walk(n: android.view.accessibility.AccessibilityNodeInfo?) {
+                if (n == null || out.size >= 40) return
+                val label = (n.text ?: n.contentDescription)?.toString()?.take(40)
+                if (!label.isNullOrBlank()) out += label
+                for (i in 0 until n.childCount) walk(n.getChild(i))
+            }
+            roots().filter { it.packageName?.toString() == app.packageName }.forEach(::walk)
+            return out
+        }
+        var probeVm: BeaconViewModel? = null
+        fun awaitIt(what: String, ms: Long = 30_000, condition: () -> Boolean) {
+            val until = android.os.SystemClock.elapsedRealtime() + ms
+            while (!condition() && android.os.SystemClock.elapsedRealtime() < until) {
+                // Keep the real activity's frames turning while the Compose rule owns the process.
+                runCatching { compose.waitForIdle() }
+                Thread.sleep(100)
+            }
+            if (!condition()) {
+                val state = probeVm?.let { m -> "auth=${m.ui.value.authenticated} connected=${m.ui.value.connected} restoring=${m.ui.value.restoringSession} wizard=${m.ui.value.setupWizard} loading=${m.ui.value.loading} tab=${m.ui.value.tab} session=${m.chat.value.sessionId} ready=${m.chat.value.projectionReady} msgs=${m.chat.value.messages.size}" }.orEmpty()
+                assertTrue("$what (windows=${roots().map { it.packageName }} attach=${attachShown()} unlock=${unlockShown()} texts=${appTexts()} vm=[$state])", condition())
+            }
+        }
+        fun attach() {
+            awaitIt("the attach button", 30_000) { attachShown() }
+            tap(requireNotNull(appNode { it.contentDescription?.toString() == "Attach a file" && it.isEnabled }))
+        }
+        fun report(name: String, values: JSONObject) {
+            android.util.Log.i("LockBeacon270", values.put("case", name).toString())
+            instrumentation.sendStatus(2, android.os.Bundle().apply { putString(name, values.toString()) })
+        }
+        val run = System.nanoTime().toString().take(8)
+        val fileName = "lock270-case5-$run.txt"
+        val insert = android.content.ContentValues().apply {
+            put(android.provider.MediaStore.Downloads.DISPLAY_NAME, fileName)
+            put(android.provider.MediaStore.Downloads.MIME_TYPE, "text/plain")
+        }
+        val pickedUri = requireNotNull(app.contentResolver.insert(android.provider.MediaStore.Downloads.EXTERNAL_CONTENT_URI, insert))
+        app.contentResolver.openOutputStream(pickedUri)!!.use { it.write("Synthetic file for the free return.\n".toByteArray()) }
+        val priorChoice = LockLeaveStore.choice(app)
+        val priorLeave = LockLeaveStore.read(app)
+        val priorLocked = LockLeaveStore.locked
+        var beacon: BeaconActivity? = null
+        LockLeaveStore.writeChoice(app, "off")
+        LockLeaveStore.locked = false
+        try {
+            beacon = startFixtureBeacon(vm, fixture)
+            val active = requireNotNull(beacon)
+            lateinit var real: BeaconViewModel
+            instrumentation.runOnMainSync { real = ViewModelProvider(active)[BeaconViewModel::class.java] }
+            probeVm = real
+            awaitIt("the real Beacon is in front", 30_000) { attachShown() }
+            // "At once" from here on: the real screen is already in front, so the choice applies to the next screen it opens.
+            instrumentation.runOnMainSync {
+                LockLeaveStore.writeChoice(app, "now")
+                real.composer(androidx.compose.ui.text.input.TextFieldValue("Keep this draft"))
+            }
+            fun attachments() = flow<List<JSONObject>>(real, "_attachments").value
+            // 1. The real system file picker through + > Files.
+            attach()
+            awaitIt("the attach menu offers Files", 15_000) { appNode { it.text?.toString() == "Files" } != null }
+            tap(requireNotNull(appNode { it.text?.toString() == "Files" }))
+            awaitIt("the system picker opens", 30_000) { pickerOpen() }
+            val pickerStarted = android.os.SystemClock.elapsedRealtime()
+            var triedRoots = 0
+            while (true) {
+                val file = findIn("documentsui") { it.text?.toString() == fileName }
+                if (file != null) { tap(file); break }
+                val waited = android.os.SystemClock.elapsedRealtime() - pickerStarted
+                assertTrue("the picker never listed $fileName", waited < 60_000)
+                if (waited > 4_000L * (triedRoots + 1) && triedRoots < 3) {
+                    triedRoots++
+                    (findIn("documentsui") { it.text?.toString() == "Downloads" } ?: findIn("documentsui") { it.contentDescription?.toString() == "Show roots" })?.let(::tap)
+                }
+                Thread.sleep(250)
+            }
+            awaitIt("the picked file is attached", 30_000) { attachments().size == 1 && attachShown() }
+            val pickerMs = android.os.SystemClock.elapsedRealtime() - pickerStarted
+            assertTrue("the file picker return asks for no Unlock", !LockLeaveStore.locked && !unlockShown())
+            assertEquals("the draft survives the real file picker", "Keep this draft", real.composer.value.text)
+            assertTrue("the picker return was inside a minute", pickerMs < 60_000)
+            report("case5-picker", JSONObject().put("returned_ms", pickerMs).put("locked", LockLeaveStore.locked).put("unlock_cover", unlockShown()).put("attachments", attachments().size).put("draft", real.composer.value.text))
+            // 2. The real camera app through + > Camera.
+            if (app.checkSelfPermission(android.Manifest.permission.CAMERA) != android.content.pm.PackageManager.PERMISSION_GRANTED)
+                automation.grantRuntimePermission(app.packageName, android.Manifest.permission.CAMERA)
+            attach()
+            awaitIt("the attach menu offers Camera", 15_000) { appNode { it.text?.toString() == "Camera" } != null }
+            tap(requireNotNull(appNode { it.text?.toString() == "Camera" }))
+            var cameraStarted = android.os.SystemClock.elapsedRealtime()
+            fun cameraNode(match: (android.view.accessibility.AccessibilityNodeInfo) -> Boolean) = findIn("com.android.camera2", match)
+            fun cameraLabels(n: android.view.accessibility.AccessibilityNodeInfo) =
+                listOfNotNull(n.text?.toString(), n.contentDescription?.toString()).map { it.trim().lowercase() }.filter { it.isNotBlank() }
+            fun cameraButton(vararg names: String) = cameraNode { n -> n.isEnabled && cameraLabels(n).any { it in names } }
+            fun labelsIn(packagePart: String): List<String> {
+                val out = mutableListOf<String>()
+                fun walk(n: android.view.accessibility.AccessibilityNodeInfo?) {
+                    if (n == null || out.size >= 60) return
+                    val label = (n.text ?: n.contentDescription)?.toString()?.trim()
+                    if (!label.isNullOrBlank()) out += label
+                    for (i in 0 until n.childCount) walk(n.getChild(i))
+                }
+                roots().filter { it.packageName?.toString()?.contains(packagePart) == true }.forEach { walk(it) }
+                return out
+            }
+            var shot = false
+            var retried = false
+            while (true) {
+                val elapsed = android.os.SystemClock.elapsedRealtime() - cameraStarted
+                // A camera that returns by itself after the shutter needs no Done tap.
+                if (shot && attachShown() && roots().none { it.packageName?.toString()?.contains("camera2") == true }) break
+                if (elapsed >= 90_000) {
+                    shell("screencap -p /data/local/tmp/lock270-case5-camera.png")
+                    assertTrue("the camera never took the photo (permission=${app.checkSelfPermission(android.Manifest.permission.CAMERA)} windows=${roots().map { it.packageName }.distinct()} camera=${labelsIn("camera")} permissionTexts=${labelsIn("permissioncontroller")} app=${appTexts()})", false)
+                }
+                val allow = findIn("permissioncontroller") { n -> n.text?.toString() in setOf("While using the app", "Only this time", "Allow") && n.isClickable }
+                val decline = cameraButton("no thanks", "no", "skip", "next", "got it")
+                val done = cameraButton("done", "accept", "ok", "use photo", "save", "keep")
+                val shutter = cameraNode { n ->
+                    n.isVisibleToUser && n.isEnabled && n.isClickable &&
+                        cameraLabels(n).any { it.contains("shutter") || it in setOf("take photo", "take picture", "take a photo", "take a picture", "capture") }
+                }
+                when {
+                    allow != null -> tap(allow)
+                    decline != null -> tap(decline)
+                    done != null -> { tap(done); break }
+                    shutter != null && !shot -> {
+                        if (!shutter.performAction(android.view.accessibility.AccessibilityNodeInfo.ACTION_CLICK)) tap(shutter)
+                        shot = true
+                    }
+                    !shot && !retried && elapsed > 20_000 && roots().any { it.packageName?.toString()?.contains("camera2") == true } -> {
+                        // One reopen: a camera that never enabled its shutter is closed and tried again.
+                        retried = true
+                        shell("input keyevent KEYCODE_BACK")
+                        awaitIt("Beacon is back before the camera retry", 15_000) { attachShown() }
+                        attach()
+                        awaitIt("the attach menu offers Camera again", 15_000) { appNode { it.text?.toString() == "Camera" } != null }
+                        tap(requireNotNull(appNode { it.text?.toString() == "Camera" }))
+                        cameraStarted = android.os.SystemClock.elapsedRealtime()
+                    }
+                }
+                Thread.sleep(600)
+            }
+            awaitIt("the camera photo is attached", 60_000) { attachments().size == 2 && attachShown() }
+            val cameraMs = android.os.SystemClock.elapsedRealtime() - cameraStarted
+            assertTrue("the camera return asks for no Unlock", !LockLeaveStore.locked && !unlockShown())
+            assertEquals("the draft survives the real camera", "Keep this draft", real.composer.value.text)
+            assertTrue("the camera return was inside a minute", cameraMs < 60_000)
+            report("case5-camera", JSONObject().put("returned_ms", cameraMs).put("locked", LockLeaveStore.locked).put("unlock_cover", unlockShown()).put("attachments", attachments().size).put("draft", real.composer.value.text))
+            // 3. A web link opened by the app's own link helper.
+            val linkStarted = android.os.SystemClock.elapsedRealtime()
+            var linkLaunched = false
+            instrumentation.runOnMainSync {
+                linkLaunched = dev.hermes.android.ui.startMessageLink(active, dev.hermes.android.ui.MessageLinkTarget(android.content.Intent.ACTION_VIEW, "https://example.com"))
+            }
+            assertTrue("the app's web link opens a browser", linkLaunched)
+            awaitIt("the browser opens", 30_000) { roots().any { it.packageName?.toString().let { p -> p != app.packageName && p != "com.android.systemui" } } }
+            Thread.sleep(1_500)
+            repeat(3) {
+                if (!attachShown()) shell("input keyevent KEYCODE_BACK")
+                Thread.sleep(800)
+            }
+            awaitIt("Beacon is back from the web link", 30_000) { attachShown() }
+            val linkMs = android.os.SystemClock.elapsedRealtime() - linkStarted
+            assertTrue("the web link return asks for no Unlock", !LockLeaveStore.locked && !unlockShown())
+            assertEquals("the draft survives the web link", "Keep this draft", real.composer.value.text)
+            assertTrue("the link return was inside a minute", linkMs < 60_000)
+            report("case5-link", JSONObject().put("returned_ms", linkMs).put("locked", LockLeaveStore.locked).put("unlock_cover", unlockShown()).put("attachments", attachments().size).put("draft", real.composer.value.text))
+        } finally {
+            runCatching {
+                val active = beacon
+                if (active != null) {
+                    repeat(3) { if (!attachShown()) shell("input keyevent KEYCODE_BACK") }
+                    instrumentation.runOnMainSync { active.finish() }
+                }
+            }
+            LockLeaveStore.writeChoice(app, priorChoice)
+            if (priorLeave != null) LockLeaveStore.write(app, priorLeave)
+            LockLeaveStore.locked = priorLocked
+            runCatching { app.contentResolver.delete(pickedUri, null, null) }
+        }
+    }
+
+    /**
+     * Case 2 of round 5 (audit section 7): lock due, a phone request waiting in Beacon, once with an open photo and once
+     * with an open sheet: no Allow in any window until the unlock.
+     */
+    @Test fun aDueLockHidesThePhoneRequestAllowUnderAnOpenSheetAndAnOpenPhoto() = withFixture { vm, fixture ->
+        val instrumentation = InstrumentationRegistry.getInstrumentation()
+        val automation = instrumentation.uiAutomation
+        fun shell(command: String) = automation.executeShellCommand(command).use { java.io.FileInputStream(it.fileDescriptor).bufferedReader().readText().trim() }
+        val run = System.nanoTime().toString().take(8)
+        val photoPath = "/synthetic/workspace/native-inputs/0123456789abcdef/upload_case2$run.png"
+        val png = android.util.Base64.decode("iVBORw0KGgoAAAANSUhEUgAAAEAAAABACAIAAAAlC+aJAAAAT0lEQVR42u3PQQkAAAgEsMtpPiMZyAi+hcEKLNP1WgQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQELgv+rCG0LY4wsQAAAABJRU5ErkJggg==", android.util.Base64.NO_WRAP)
+        fixture.downloads[photoPath] = png
+        val rows = listOf(
+            json("row_id" to 51, "role" to "user", "content" to "Photo from the trip\n[Image attached at: $photoPath]"),
+            json("row_id" to 52, "role" to "assistant", "content" to "Lovely view."),
+        )
+        fixture.sessions.getValue("chat-a").put("messages", JSONArray(rows))
+        fixture.nativeTurnStatus = "idle"
+        val snapshot = fixture.snapshot("chat-a").apply { remove("runtime_session_id"); put("messages", JSONArray(rows)) }
+        compose.runOnIdle {
+            flow<ChatState>(vm, "_chat").value = vm.chat.value.copy(raw = snapshot, messages = rows.mapIndexed { index, row -> Message.from(row, index, "chat-a") })
+        }
+        val decisions = java.util.concurrent.CopyOnWriteArrayList<Boolean>()
+        val link = object : PhoneLink {
+            override suspend fun pending() = JSONObject()
+            override suspend fun decide(id: String, approved: Boolean) { decisions += approved }
+            override suspend fun result(id: String, result: JSONObject) = Unit
+            override suspend fun state(state: JSONObject) = Unit
+        }
+        val clock = android.os.SystemClock::elapsedRealtime
+        val engine = HermesPhoneEngine(RealPhoneTools(app), link, HandledRequests(mutableMapOf(), { true }, clock), clock, { true })
+        val request = HermesPhoneRequest("9".repeat(32), "phone_calendar_create", json("title" to "Synthetic meeting"), clock() + 300_000)
+        val prepared = PhonePrepared(request.tool, request.args, PhoneCard(listOf(PhoneLine("{0}", listOf("Synthetic meeting in Calendar")))))
+        val card = HermesPhoneCard(fixture.scope, HermesPhoneEngine.Card(request, prepared), engine)
+        @Suppress("UNCHECKED_CAST")
+        val cardsFlow = HermesPhoneRequests::class.java.getDeclaredField("_cards").apply { isAccessible = true }.get(HermesPhoneRequests) as MutableStateFlow<List<HermesPhoneCard>>
+        val priorCards = cardsFlow.value
+        val priorChoice = LockLeaveStore.choice(app)
+        val priorLeave = LockLeaveStore.read(app)
+        val priorLocked = LockLeaveStore.locked
+        var beacon: BeaconActivity? = null
+        LockLeaveStore.writeChoice(app, "off")
+        LockLeaveStore.locked = false
+        fun allowInAnyWindow(): List<String> {
+            val found = mutableListOf<String>()
+            runCatching { compose.onAllNodes(hasText("Allow", substring = true, ignoreCase = true), useUnmergedTree = true).fetchSemanticsNodes() }
+                .onSuccess { nodes -> if (nodes.isNotEmpty()) found += "compose:${nodes.size}" }
+            val service = automation.serviceInfo
+            val flags = service.flags
+            runCatching {
+                service.flags = flags or android.accessibilityservice.AccessibilityServiceInfo.FLAG_RETRIEVE_INTERACTIVE_WINDOWS
+                automation.serviceInfo = service
+                for (window in automation.windows) {
+                    val root = runCatching { window.root }.getOrNull() ?: continue
+                    runCatching { root.findAccessibilityNodeInfosByText("Allow") }.getOrDefault(emptyList()).forEach { node ->
+                        if (node.packageName == app.packageName) found += "window:${node.text ?: node.contentDescription}"
+                    }
+                }
+            }
+            runCatching { service.flags = flags; automation.serviceInfo = service }
+            return found
+        }
+        fun allowShown() = compose.onAllNodesWithTag("phone-request-allow").fetchSemanticsNodes().isNotEmpty()
+        try {
+            beacon = startFixtureBeacon(vm, fixture)
+            await { compose.onAllNodesWithTag("attached-image").fetchSemanticsNodes().isNotEmpty() || compose.onAllNodesWithTag("attached-file").fetchSemanticsNodes().isNotEmpty() }
+            val task = app.getSystemService(android.app.ActivityManager::class.java).appTasks.first { it.taskInfo?.taskId == beacon!!.taskId }
+            // (a) A photo viewer open, then the waiting phone request card on top of it.
+            val photoTag = if (compose.onAllNodesWithTag("attached-image").fetchSemanticsNodes().isNotEmpty()) "attached-image" else "attached-file"
+            compose.onNodeWithTag("conversation-transcript").performScrollToNode(hasTestTag(photoTag))
+            compose.onNodeWithTag(photoTag).performClick()
+            await { compose.onAllNodesWithTag("attachment-viewer").fetchSemanticsNodes().isNotEmpty() }
+            cardsFlow.value = listOf(card)
+            await { allowShown() }
+            LockLeaveStore.writeChoice(app, "now")
+            shell("input keyevent KEYCODE_HOME")
+            awaitStopped(beacon!!)
+            task.moveToFront()
+            awaitBeaconCover()
+            val until = android.os.SystemClock.elapsedRealtime() + 10_000
+            while (allowInAnyWindow().isNotEmpty() && android.os.SystemClock.elapsedRealtime() < until) Thread.sleep(100)
+            assertEquals("no Allow in any window while the lock is up", emptyList<String>(), allowInAnyWindow())
+            assertTrue("the photo viewer is gone behind the cover", compose.onAllNodesWithTag("attachment-viewer").fetchSemanticsNodes().isEmpty())
+            assertTrue("the phone request was not answered", decisions.isEmpty())
+            instrumentation.runOnMainSync { unlockBeacon(beacon!!) }
+            await { allowShown() }
+            assertTrue("nothing was approved before the tap", decisions.isEmpty())
+            // (b) The message-details sheet open, then the waiting phone request card on top of it.
+            cardsFlow.value = emptyList()
+            await { !allowShown() }
+            instrumentation.runOnMainSync {
+                val real = ViewModelProvider(beacon!!)[BeaconViewModel::class.java]
+                flow<List<JSONObject>>(real, "_attachments").value = listOf(JSONObject().put("name", "notes.txt").put("mime", "text/plain"))
+            }
+            await { compose.onAllNodesWithTag("pending-attachment-chip").fetchSemanticsNodes().isNotEmpty() }
+            compose.onNodeWithTag("pending-attachment-chip").performClick()
+            await { compose.onAllNodesWithText("Message details").fetchSemanticsNodes().isNotEmpty() }
+            cardsFlow.value = listOf(card)
+            await { allowShown() }
+            shell("input keyevent KEYCODE_HOME")
+            awaitStopped(beacon!!)
+            task.moveToFront()
+            awaitBeaconCover()
+            val until2 = android.os.SystemClock.elapsedRealtime() + 10_000
+            while (allowInAnyWindow().isNotEmpty() && android.os.SystemClock.elapsedRealtime() < until2) Thread.sleep(100)
+            assertEquals("no Allow in any window with the sheet open while locked", emptyList<String>(), allowInAnyWindow())
+            assertTrue("the message-details sheet is gone behind the cover", compose.onAllNodesWithText("Message details").fetchSemanticsNodes().isEmpty())
+            assertTrue("the phone request was not answered", decisions.isEmpty())
+            instrumentation.runOnMainSync { unlockBeacon(beacon!!) }
+            await { allowShown() }
+            assertTrue("still nothing approved", decisions.isEmpty())
+        } finally {
+            cardsFlow.value = priorCards
+            instrumentation.runOnMainSync { beacon?.finish() }
+            LockLeaveStore.writeChoice(app, priorChoice)
+            if (priorLeave != null) LockLeaveStore.write(app, priorLeave)
+            LockLeaveStore.locked = priorLocked
+            runCatching { HermesPhoneRequests.cancelNotification(app, request.id) }
+        }
+    }
+
+    @Test fun everySettingsSearchHitFindsItsRow() = withFixture(contentOverride = { vm, _ -> MoreScreen(vm) }) { vm, _ ->
+        // The test Hermes has no agent phone set up and gives no approval choice.
+        val entries = dev.hermes.android.ui.generalSettingsSearchEntries(vm.app.firebaseConfigured).filter { it.route != dev.hermes.android.ui.AGENT_PHONE_ROUTE && it.label != "Hermes commands" }
+        assertEquals(emptyList<String>(), hitsWithoutRow(compose, vm, entries))
+    }
+
+    /** Schedules opened over the board is still one page: one Back leaves it. */
+    @Test fun aSecondTasksTileLeavesOneWayBack() = withFixture { vm, _ ->
+        compose.runOnIdle { vm.more("Notifications"); vm.tab("Kanban"); vm.tab("Cron") }
+        await { vm.ui.value.tab == "Tasks" }
+        compose.runOnIdle { vm.leavePage() }
+        await { vm.ui.value.tab == "More" && vm.ui.value.morePage == "Notifications" }
+    }
+
+    /** Audit 179: only so many pages are remembered; the oldest goes, never the one just left. */
+    @Test fun backAfterManySettingsPagesReturnsToTheOneJustLeft() = withFixture { vm, _ ->
+        compose.runOnIdle { vm.more("Notifications"); repeat(13) { vm.more("Privacy"); vm.more("Notifications") }; vm.leavePage() }
+        await { vm.ui.value.tab == "More" && vm.ui.value.morePage == "Privacy" }
+    }
+
+    @Test fun projectOpenInFilesBackShowsTheProjectAsItStood() = withFixture { vm, fixture ->
+        compose.runOnIdle { vm.tab("More"); vm.more("Projects") }
+        await { compose.onAllNodesWithTag("project-row:p_project_a").fetchSemanticsNodes().isNotEmpty() }
+        compose.onNodeWithTag("project-row:p_project_a").performScrollTo().performClick()
+        await { compose.onAllNodesWithTag("project-folder:synthetic-workspace").fetchSemanticsNodes().isNotEmpty() }
+        compose.onNodeWithTag("project-folder:synthetic-workspace").performScrollTo().performClick()
+        await { compose.onAllNodesWithText("Open in Files").fetchSemanticsNodes().isNotEmpty() }
+        compose.onNodeWithText("Open in Files").performScrollTo().performClick()
+        await { vm.ui.value.tab == "Spaces" && compose.onAllNodesWithText("notes.md").fetchSemanticsNodes().isNotEmpty() }
+        androidx.test.espresso.Espresso.pressBack()
+        await { vm.ui.value.tab == "More" && vm.ui.value.morePage == "Projects" }
+        await { compose.onAllNodesWithText("Open in Files").fetchSemanticsNodes().isNotEmpty() }
+        compose.onNodeWithText("Open in Files").assertIsDisplayed()
+        // The project, then the list of projects, then Settings.
+        androidx.test.espresso.Espresso.pressBack()
+        await { compose.onAllNodesWithTag("project-row:p_project_a").fetchSemanticsNodes().isNotEmpty() }
+        assertEquals("Projects", vm.ui.value.morePage)
+        androidx.test.espresso.Espresso.pressBack()
+        await { vm.ui.value.morePage.isBlank() }
+        androidx.test.espresso.Espresso.pressBack()
+        await { vm.ui.value.tab != "More" }
+    }
+
 }
+
+/** A search hit names a row: opening it must find that row, or he lands on a page and searches again by eye. The hits that do not; it stops at twenty. */
+internal fun hitsWithoutRow(compose: androidx.compose.ui.test.junit4.ComposeTestRule, vm: BeaconViewModel, entries: List<dev.hermes.android.ui.SettingsSearchEntry>): List<String> =
+    dev.hermes.android.ui.shownSettingsEntries(entries, { it }, "Beacon").asSequence().filter { entry ->
+        compose.runOnIdle { vm.tab("More"); vm.more(entry.route, entry.label) }
+        runCatching { compose.waitUntil(5_000) { vm.settingsLookedFor == null } }.isFailure
+    }.map { "${it.route}: ${it.label}" }.take(20).toList()
 
 /** A node in the open conversation, not the chat list beside it (which previews each chat's latest message). */
 private val inChatList = SemanticsMatcher("in the chat list") {

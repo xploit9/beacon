@@ -59,7 +59,11 @@ _now = time.monotonic
 # The agent that announces the prompt (the gateway process) and the relay that forwards it (the dashboard process) are different processes, so the
 # record is one small file per prompt in the plugin's own data folder, which both see; nothing else is shared and no secret is in it.
 SURFACE = 'vault-payment'
-SURFACE_SECONDS = 330  # a little past Hermes' own 300 s approval wait; the marker ends sooner when the prompt is answered
+# A marker outlives Hermes' own approval wait, so a prompt read again late (a replayed snapshot, a card that comes back after a restart)
+# is still known to be a card payment; it ends sooner when the prompt is answered. Hermes' default wait is 300 s, its setting is read
+# per marker.
+APPROVAL_WAIT_DEFAULT = 300
+SURFACE_EXTRA_SECONDS = 30
 MAX_SURFACES = 64
 _PROMPT_ID = re.compile(r'[0-9a-f]{32}')  # Hermes' request ids (uuid4 hex); nothing else may name a file here
 _wall = time.time  # not _now: the record is read by another process, so it needs a clock they share
@@ -119,6 +123,24 @@ def _prune(folder, now):
         _drop(folder, prompt_id)
 
 
+def approval_wait_seconds():
+    """Hermes' own wait for an approval answer (``approvals.timeout``), as observers.human_wait_seconds reads it, in seconds."""
+    try:
+        try:
+            from approval.context import _get_approval_timeout
+        except ImportError:
+            from tools.approval_context import _get_approval_timeout
+        seconds = int(_get_approval_timeout())
+    except Exception:
+        return APPROVAL_WAIT_DEFAULT
+    return seconds if seconds > 0 else APPROVAL_WAIT_DEFAULT
+
+
+def surface_seconds():
+    """How long one marker stands: Hermes' own approval wait plus a moment, never the fixed 330 a longer setting outgrew (272)."""
+    return approval_wait_seconds() + SURFACE_EXTRA_SECONDS
+
+
 def surface_for(prompt_id, markers=None):
     """The surface Hermes announced for this prompt id, or None. Read by the relay for every approval prompt it forwards."""
     if not isinstance(prompt_id, str) or not _PROMPT_ID.fullmatch(prompt_id):
@@ -145,10 +167,6 @@ def active_markers():
     return live
 
 
-def has_surfaces():
-    return bool(active_markers())
-
-
 def mark_payment_prompt(**announced):
     """pre_approval_request: remember which queued prompt is Hermes' card consent. Never raises: an approval must not depend on this."""
     try:
@@ -171,7 +189,7 @@ def mark_payment_prompt(**announced):
                 if prompt_id in taken and taken[prompt_id][2] > now:
                     continue
                 _atomic().write(folder / f'{prompt_id}.json',
-                                json.dumps({'surface': SURFACE, 'key': key, 'until': now + SURFACE_SECONDS}))
+                                json.dumps({'surface': SURFACE, 'key': key, 'until': now + surface_seconds()}))
                 _prune(folder, now)
                 return
     except Exception:

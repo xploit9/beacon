@@ -9,7 +9,7 @@ import pytest
 
 def test_random_slots_fixed_day_window_and_exact_minute(env,monkeypatch):
     _,m,n,cfg,_,_=env;ch=load('checkups');cfg['scheduled_callback_conversation_id']='owned'
-    monkeypatch.setattr(ch,'_profile_now',lambda profile:datetime(2026,10,16,12,tzinfo=ZoneInfo('America/Los_Angeles')),raising=False)
+    monkeypatch.setattr(sys.modules['beacon_proactive'],'profile_now',lambda profile:datetime(2026,10,16,12,tzinfo=ZoneInfo('America/Los_Angeles')),raising=False)
     slots=ch.slots('owner','default','2026-10-16')
     assert 3<=len(slots)<=4 and len(set(slots))==len(slots) and all(600<=v<1320 for v in slots)
     assert slots==ch.slots('owner','default','2026-10-16')
@@ -48,7 +48,7 @@ def test_checkup_tick_skips_profile_clock_import_when_no_slot_is_due(env,monkeyp
     now=datetime(2026,10,16,11,tzinfo=ZoneInfo('America/Los_Angeles'))
     monkeypatch.setattr(ch,'slots',lambda *args:[600])
     monkeypatch.setattr(ch,'_profile_timezone',lambda profile:pytest.fail('non-slot tick must not load profile clock'),raising=False)
-    monkeypatch.setattr(ch,'_profile_now',lambda profile:pytest.fail('non-slot tick must not load profile clock'),raising=False)
+    monkeypatch.setattr(sys.modules['beacon_proactive'],'profile_now',lambda profile:pytest.fail('non-slot tick must not load profile clock'),raising=False)
 
     assert ch.tick(m,n,cfg,'default',now)=={'state':'no_opportunity'}
 
@@ -57,7 +57,7 @@ def test_a_check_in_still_counts_minutes_after_its_time_but_only_once(env,monkey
     """Owner, 4 Nov 2026: no check-in ever came. Hermes runs the one-minute job about every two minutes, so an exact minute was missed."""
     _,m,n,cfg,_,_=env;ch=load('checkups');cfg['scheduled_callback_conversation_id']='owned'
     zone=ZoneInfo('America/Los_Angeles')
-    monkeypatch.setattr(ch,'_profile_now',lambda profile:datetime(2026,10,16,12,tzinfo=zone),raising=False)
+    monkeypatch.setattr(sys.modules['beacon_proactive'],'profile_now',lambda profile:datetime(2026,10,16,12,tzinfo=zone),raising=False)
     slot=ch.slots('owner','default','2026-10-16')[0]
     late=datetime(2026,10,16,(slot+3)//60,(slot+3)%60,tzinfo=zone)
     assert ch.tick(m,n,cfg,'default',late)['state']=='pending'
@@ -71,9 +71,9 @@ def test_unresolvable_stored_conversation_is_skipped_with_one_incident(env, monk
     """Owner, 7 Nov 2026: Hermes ran the check-up job every two minutes and it raised LookupError each time after the stored chat stopped resolving."""
     _,m,_,cfg,_,_=env;ch=load('checkups');cfg['scheduled_callback_conversation_id']='gone'
     zone=ZoneInfo('America/Los_Angeles')
-    monkeypatch.setattr(ch,'_profile_now',lambda profile:datetime(2026,10,16,12,tzinfo=zone),raising=False)
+    monkeypatch.setattr(sys.modules['beacon_proactive'],'profile_now',lambda profile:datetime(2026,10,16,12,tzinfo=zone),raising=False)
     def not_owned(*args): raise LookupError('Native stored conversation not owned')
-    native=SimpleNamespace(verify=not_owned)
+    native=SimpleNamespace(saved_destination=not_owned)
     slot=ch.slots('owner','default','2026-10-16')[0]
     first=datetime(2026,10,16,slot//60,slot%60,tzinfo=zone)
     later=datetime(2026,10,16,(slot+2)//60,(slot+2)%60,tzinfo=zone)
@@ -90,11 +90,11 @@ def test_unresolvable_stored_conversation_is_skipped_with_one_incident(env, monk
 def test_other_verification_failures_still_surface(env, monkeypatch):
     _,m,_,cfg,_,_=env;ch=load('checkups');cfg['scheduled_callback_conversation_id']='owned'
     zone=ZoneInfo('America/Los_Angeles')
-    monkeypatch.setattr(ch,'_profile_now',lambda profile:datetime(2026,10,16,12,tzinfo=zone),raising=False)
+    monkeypatch.setattr(sys.modules['beacon_proactive'],'profile_now',lambda profile:datetime(2026,10,16,12,tzinfo=zone),raising=False)
     def store_down(*args): raise RuntimeError('Native conversation store unavailable')
     slot=ch.slots('owner','default','2026-10-16')[0]
     due=datetime(2026,10,16,slot//60,slot%60,tzinfo=zone)
-    with pytest.raises(RuntimeError): ch.tick(m,SimpleNamespace(verify=store_down),cfg,'default',due)
+    with pytest.raises(RuntimeError): ch.tick(m,SimpleNamespace(saved_destination=store_down),cfg,'default',due)
 
 
 def test_each_frequency_has_its_times_inside_the_day_window(env):
@@ -134,7 +134,7 @@ def _stale_setup(env,monkeypatch):
     slot=ch.slots('owner','default','2026-10-16')[0]
     due=datetime(2026,10,16,slot//60,slot%60,tzinfo=zone)
     later=datetime(2026,10,16,(slot+2)//60,(slot+2)%60,tzinfo=zone)
-    return ch,m,cfg,SimpleNamespace(verify=not_owned),due,later
+    return ch,m,cfg,SimpleNamespace(saved_destination=not_owned),due,later
 
 
 def test_stale_binding_is_cleared_once_and_the_next_run_is_quiet(env,monkeypatch,caplog):
@@ -153,7 +153,7 @@ def test_cleared_binding_recovers_when_a_chat_is_saved_again(env,monkeypatch):
     ch,m,cfg,native,due,_=_stale_setup(env,monkeypatch)
     assert ch.tick(m,native,cfg,'default',due)=={'state':'stale_conversation_cleared'}
     cfg['scheduled_callback_conversation_id']='fresh';_write_claim(m,{'default':'fresh'})
-    assert ch.tick(m,SimpleNamespace(verify=lambda *args: {}),cfg,'default',due)['state']=='pending'
+    assert ch.tick(m,SimpleNamespace(saved_destination=lambda *args: (args[-1],None)),cfg,'default',due)['state']=='pending'
 
 
 def test_clear_only_forgets_the_matching_chat(env):

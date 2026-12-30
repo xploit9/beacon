@@ -79,6 +79,34 @@ class CompletedNativeInputTest {
             first.submissionId, fallback?.string("submission_id"))
     }
 
+    @Test fun incompleteSingleUserSettlementProvesOnlyItsCommittedInputRow() {
+        val turn = json("complete" to false, "user_row_id" to 15, "final_assistant_row_id" to 20,
+            "row_ids" to JSONArray(listOf(15, 16, 20)), "user_row_ids" to JSONArray(listOf(15)))
+        fun settled(item: QueuedMessage, value: JSONObject = turn) = receipt(item).apply { put("result", json("persisted_turn" to value)) }
+        val proof = nativeSettledInput(settled(first), first.submissionId)
+        assertEquals(first.submissionId, proof?.string("submission_id"))
+        assertEquals(15L, proof?.optLong("user_row_id"))
+        assertNull("the complete gate still rejects a partial turn", nativeSettledTurn(settled(first), first.submissionId))
+        assertNull("a steered turn needs its final reply before proving a turn",
+            nativeSettledInput(settled(first, turn.copy().put("user_row_ids", JSONArray(listOf(15, 16)))), first.submissionId))
+        assertNull("only the exact user row list proves the input",
+            nativeSettledInput(settled(first, turn.copy().put("user_row_ids", JSONArray(listOf(16)))), first.submissionId))
+        assertNull("duplicate rows are not exact",
+            nativeSettledInput(settled(first, turn.copy().put("row_ids", JSONArray(listOf(15, 20, 20)))), first.submissionId))
+        assertNull("row_ids is required",
+            nativeSettledInput(settled(first, turn.copy().apply { remove("row_ids") }), first.submissionId))
+        assertNull("a non-numeric row fails closed",
+            nativeSettledInput(settled(first, turn.copy().put("row_ids", JSONArray(listOf(15, "20")))), first.submissionId))
+        assertNull("another submission is refused",
+            nativeSettledInput(settled(first, turn.copy().put("submission_id", second.submissionId)), first.submissionId))
+        assertNull("only a terminal completed receipt proves the input",
+            nativeSettledInput(settled(first).apply { put("status", "started") }, first.submissionId))
+        assertNull("a failed outcome proves nothing",
+            nativeSettledInput(settled(first).apply { put("outcome", "failed") }, first.submissionId))
+        assertNull("the receipt input identity is enforced",
+            nativeSettledInput(settled(first).apply { put("input_id", second.submissionId) }, first.submissionId))
+    }
+
     @Test fun bothObservedTurnShapesResolveOnlyTheirOwnRows() {
         val replayData = replay(event(first, 19, 20, 19, 20), event(second, 21, 24, 21, 22, 23, 24))
         val history = rows(19 to "user", 20 to "assistant", 21 to "user", 22 to "assistant", 23 to "tool", 24 to "assistant")

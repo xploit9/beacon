@@ -21,6 +21,7 @@ import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
+import org.junit.Assert.assertSame
 import org.junit.Assert.assertThrows
 import org.junit.Assert.assertTrue
 import org.junit.Test
@@ -227,6 +228,20 @@ class NativeAuthTest {
         }
         assertEquals("Couldn't reach Hermes. Check your network or VPN, then try again.", error.message)
         assertFalse(error.message.orEmpty().contains("Broken pipe"))
+        assertTrue(error.retryable)
+    }
+
+    @Test fun serverFailureRefreshKeepsItsRetryableFlag() {
+        val old = NativeBearerRecord("access", "refresh", 0, "https://native.example", "owner", "work", "fixture")
+        val http = OkHttpClient.Builder().addInterceptor { chain ->
+            Response.Builder().request(chain.request()).protocol(Protocol.HTTP_1_1).code(503).message("Busy")
+                .body("{}".toResponseBody("application/json".toMediaType())).build()
+        }.build()
+        val error = assertThrows(NativeAuthException::class.java) {
+            runBlocking { NativeAuth(old.origin, http).refresh(old, { old }, { _, _ -> true }) }
+        }
+        assertFalse(error.sessionExpired)
+        assertTrue(error.retryable)
     }
 
     @Test fun activityResumeDoesNotCloseListenerBeforeCallbackOrTimeout() {
@@ -351,6 +366,7 @@ class NativeAuthTest {
         }
 
         assertEquals("Hermes sign-in timed out. Try again.", error.message)
+        assertTrue(error.retryable)
         assertTrue(requests.isEmpty())
     }
 
@@ -676,5 +692,23 @@ class NativeAuthTest {
         assertEquals(2, requests.count { it.url.encodedPath == "/auth/native/refresh" })
         assertEquals("fresh-access", client.auth.bearer?.accessToken)
         client.closeNative()
+    }
+
+    /**
+     * 267: the client that carries the code exchange and the refresh asks the tailnet-only DNS, so a `*.ts.net` name answering off the
+     * tailnet cannot hand the bearer and refresh token back over a public relay. Every other origin keeps the system's answers.
+     */
+    @Test fun theSignInExchangeAndRefreshCarryTheTailnetOnlyDnsRule() {
+        val tailnetV4 = InetAddress.getByName("100.101.102.103")
+        val publicV4 = InetAddress.getByName("203.0.113.9")
+        val dns = HermesDns(now = { 0L }, resolve = { listOf(publicV4, tailnetV4) })
+        val client = nativeSignInHttp(dns)
+
+        assertSame("the sign-in client resolves through Hermes' tailnet DNS, not the system's", dns, client.dns)
+        // S6: the default is the rule, not whatever the caller passed, so a sign-in the view model starts asks the tailnet too.
+        assertSame("the default client's DNS is Hermes' tailnet one", HERMES_DNS, nativeSignInHttp().dns)
+        assertEquals("a public answer never reaches the socket", listOf(tailnetV4), client.dns.lookup("hermes.tail1234.ts.net"))
+        assertEquals("a name that is not a tailnet keeps every answer", listOf(publicV4, tailnetV4), client.dns.lookup("hermes.example"))
+        assertEquals("no cookie of a browser session is carried", CookieJar.NO_COOKIES, client.cookieJar)
     }
 }

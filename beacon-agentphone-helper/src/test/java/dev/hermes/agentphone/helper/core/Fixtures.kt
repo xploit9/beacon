@@ -11,8 +11,8 @@ import java.security.MessageDigest
 
 /** L9's contract and vectors, copied byte for byte into the test resources; their sha256 is pinned here. */
 object Fixtures {
-    const val VECTORS_SHA256 = "71bbafebdd970ebcea9b94f262611a4f3459ab88f091a578ff79e31df0f58d97"
-    const val CONTRACT_SHA256 = "1208dbf4354157cb289837a9aba8eea0f52b74ade1c2ed13ec235ec9bdace32f"
+    const val VECTORS_SHA256 = "72fd54ebb464aa23ccd35b3611ea044d74388f6fdb3c0dd160c15f45d05d1874"
+    const val CONTRACT_SHA256 = "e563ddbd2877a69803fd405b36b0a2017be9b8a6d9cbce218a247f2a5c6b8a56"
 
     fun bytes(name: String): ByteArray =
         Fixtures::class.java.getResourceAsStream("/channel-v1/$name")!!.use { it.readBytes() }

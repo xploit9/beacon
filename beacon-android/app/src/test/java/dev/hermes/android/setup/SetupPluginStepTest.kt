@@ -16,7 +16,6 @@ import dev.hermes.android.ui.SetupSea
 import dev.hermes.android.ui.nativeContrast
 import dev.hermes.android.ui.setupColorScheme
 import dev.hermes.android.ui.setupPluginActions
-import dev.hermes.android.ui.setupPluginCanRetry
 import dev.hermes.android.ui.setupPluginPhase
 import dev.hermes.android.ui.setupPluginRows
 import dev.hermes.android.ui.setupPluginStepShown
@@ -126,15 +125,18 @@ class SetupPluginStepTest {
         assertEquals(listOf(i to SetupPluginRowState.Done, a to SetupPluginRowState.Done, r to SetupPluginRowState.Failed), rows(failed(PluginInstallFailure.GatewayDown)))
     }
 
+    private fun canRetry(install: PluginInstallUi) = setupPluginActions(install).primary == SetupPluginAction.TryAgain
+
     @Test fun tryAgainAppearsOnlyWhereTryingAgainCanChangeTheOutcome() {
         // Hermes refusing a non-owner and a sign-in that has ended fail the same way every time; a Hermes without the install route has only the computer route.
         // Hermes' security scan saying no does the same: forcing never overrides it, so asking again asks the same question.
-        val settled = setOf(PluginInstallFailure.Unsupported, PluginInstallFailure.Denied, PluginInstallFailure.SignIn, PluginInstallFailure.Blocked)
-        for (failure in settled) assertFalse("$failure", setupPluginCanRetry(failed(failure)))
-        for (failure in PluginInstallFailure.values().filter { it !in settled }) assertTrue("$failure", setupPluginCanRetry(failed(failure)))
-        assertTrue("a failure without a reason can still be tried again", setupPluginCanRetry(failed(null)))
-        assertFalse(setupPluginCanRetry(PluginInstallUi(PluginInstallStage.Installing)))
-        assertFalse(setupPluginCanRetry(done))
+        // 279: a release Beacon's key did not sign stays refused however often it is asked for, so asking again asks the same question.
+        val settled = setOf(PluginInstallFailure.Unsupported, PluginInstallFailure.Denied, PluginInstallFailure.SignIn, PluginInstallFailure.Blocked, PluginInstallFailure.NotSigned)
+        for (failure in settled) assertFalse("$failure", canRetry(failed(failure)))
+        for (failure in PluginInstallFailure.values().filter { it !in settled }) assertTrue("$failure", canRetry(failed(failure)))
+        assertTrue("a failure without a reason can still be tried again", canRetry(failed(null)))
+        assertFalse(canRetry(PluginInstallUi(PluginInstallStage.Installing)))
+        assertFalse(canRetry(done))
     }
 
     @Test fun eachStateOffersOnePrimaryAndAtMostTwoQuietActions() {
@@ -150,6 +152,7 @@ class SetupPluginStepTest {
         // SignIn: the primary signs in again, which is what makes the next try work.
         assertEquals(SetupPluginAction.SignInAgain to listOf(SetupPluginAction.Skip, SetupPluginAction.Computer), actions(failed(PluginInstallFailure.SignIn)))
         assertEquals(SetupPluginAction.Computer to listOf(SetupPluginAction.Skip), actions(failed(PluginInstallFailure.Unsupported)))
+        assertEquals("an unsigned release offers only Skip: the computer route installs without the check", SetupPluginAction.Skip to emptyList<SetupPluginAction>(), actions(failed(PluginInstallFailure.NotSigned)))
         assertEquals("the plugin answers and only the restart is late", SetupPluginAction.TryAgain to listOf(SetupPluginAction.ContinueAnyway), actions(failed(PluginInstallFailure.GatewayDown)))
         for (failure in listOf(PluginInstallFailure.Offline, PluginInstallFailure.Busy, PluginInstallFailure.Error, PluginInstallFailure.NotYet, null)) assertEquals("$failure", SetupPluginAction.TryAgain to listOf(SetupPluginAction.Skip, SetupPluginAction.Computer), actions(failed(failure)))
         // Whatever the state, the text actions are at most two and the primary is never repeated among them.
@@ -216,7 +219,7 @@ class SetupPluginStepTest {
             assertEquals("a failure never reads the plugin as installed", 0, finished)
             assertTrue("the page stays", shown("voice-provider", SetupPluginPhase.Absent, controller.state.value))
             assertEquals(listOf(SetupPluginRow.Install to SetupPluginRowState.Failed, SetupPluginRow.Answers to SetupPluginRowState.Waiting), setupPluginRows(controller.state.value, false))
-            if (!setupPluginCanRetry(controller.state.value)) {
+            if (!canRetry(controller.state.value)) {
                 assertTrue("$failure has no Try again", failure in setOf(PluginInstallFailure.Unsupported, PluginInstallFailure.Denied, PluginInstallFailure.SignIn))
                 continue
             }

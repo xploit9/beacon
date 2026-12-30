@@ -360,8 +360,10 @@ class NativeGatewayTest {
             withTimeout(5_000) { fixture.eventsReady.await() }
             val unsupported = listOf(
                 "sudo" to -32601, "display.install.sudo" to -32601,
-                // Hermes' own secret questions are taken, but one without its fields is refused as malformed.
-                "secret" to -32602, "vault.code" to -32602, "vault.save_login" to -32602, "vault.unlock_prompt" to -32602,
+                // Hermes' own secret questions are taken, but one the phone cannot show is left to the chat's other windows (-32601).
+                "secret" to -32601, "vault.code" to -32601, "vault.save_login" to -32601, "vault.unlock_prompt" to -32601,
+                // A malformed one the phone would show ends, or the reply would wait for nobody.
+                "approval" to -32602, "clarify" to -32602,
                 "theme.apply" to -32601, "theme.pick" to -32601, "setup_beat" to -32601,
                 "preview.act" to 4404, "preview.read" to 4404, "terminal.read" to 4404,
                 "window.read" to 4404, "tour" to 4404, "future.method" to -32601,
@@ -372,11 +374,15 @@ class NativeGatewayTest {
                 val response = fixture.serverResponses.single { it.optString("id") == "unsupported-$index" }
                 assertEquals(code, response.getJSONObject("error").getInt("code"))
             }
+            fixture.emitServerRequest("vault.code", "bad-deadline", json("session_id" to binding.runtimeSessionId, "site" to "example.com", "expires_at_ms" to "soon"))
+            assertNull(withTimeoutOrNull(50) { events.receive() })
+            assertEquals("bad-deadline" to -32601, fixture.serverResponses.last().let { it.getString("id") to it.getJSONObject("error").getInt("code") })
+            // A question of a chat he has left stays open for the window that shows that chat.
             fixture.emitServerRequest("clarify", "foreign-clarify", json("session_id" to "another-runtime", "questions" to JSONArray().put(json("qid" to "q", "question" to "No?"))))
             // A prompt waits in the event queue for its session binding, so the collector rejects it after this suspension.
             assertNull(withTimeoutOrNull(50) { events.receive() })
             assertEquals("foreign-clarify", fixture.serverResponses.last().getString("id"))
-            assertEquals(-32602, fixture.serverResponses.last().getJSONObject("error").getInt("code"))
+            assertEquals(-32601, fixture.serverResponses.last().getJSONObject("error").getInt("code"))
 
             fixture.emitServerRequest("clarify", "cancel-me", json("session_id" to binding.runtimeSessionId, "questions" to JSONArray().put(json("qid" to "q", "question" to "Continue?"))))
             assertEquals("clarify", withTimeout(5_000) { events.receive() }.string("method"))

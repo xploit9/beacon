@@ -26,6 +26,8 @@ internal class FakeCalendar : CalendarBackend {
     val inserted = mutableListOf<NewEvent>()
     val updated = mutableListOf<Pair<Long, EventPatch>>()
     val deleted = mutableListOf<Long>()
+    var beforeDelete: () -> Unit = {}
+    var deleteError: Exception? = null
     var listQueries = 0
     private var next = 100L
     override fun calendars() = calendars.toList()
@@ -42,16 +44,22 @@ internal class FakeCalendar : CalendarBackend {
         return id
     }
     override fun update(id: Long, patch: EventPatch) { updated += id to patch }
-    override fun delete(id: Long): Boolean { deleted += id; return events.remove(id) != null }
+    override fun delete(id: Long): Boolean {
+        beforeDelete()
+        deleteError?.let { throw it }
+        deleted += id
+        return events.remove(id) != null
+    }
 }
 
 internal class FakeContacts : ContactsBackend {
+    var searches = 0
     val people = mutableListOf(
         ContactInfo("7", "Mona Test", listOf(ContactPhone("Mobile", "+966 50 123 4567"), ContactPhone("Home", "011 555 0100"))),
         ContactInfo("8", "Sam Example", listOf(ContactPhone("Mobile", "+1 555 010 2000"))),
         ContactInfo("9", "No Number", emptyList()),
     )
-    override fun search(query: String, limit: Int) = people.filter { query.lowercase() in it.name.lowercase() }.take(limit)
+    override fun search(query: String, limit: Int): List<ContactInfo> { searches++; return people.filter { query.lowercase() in it.name.lowercase() }.take(limit) }
     override fun byId(id: Long) = people.firstOrNull { it.id == id.toString() }
     /** Like Android's lookup, looser than "the same number": two numbers match when their last seven digits agree. */
     override fun matches(number: String): List<ContactMatch> {
@@ -77,8 +85,12 @@ internal class FakeActions : ActionsBackend {
 }
 
 internal class FakeLog : PhoneLog {
-    val entries = mutableListOf<PhoneActivityEntry>()
-    override fun add(entry: PhoneActivityEntry) { entries += entry }
+    private val log = PhoneActivityLog(null)
+    val entries: List<PhoneActivityEntry> get() = log.recent().asReversed()
+    override fun add(entry: PhoneActivityEntry) = log.add(entry)
+    fun clear() = log.clear()
+    override fun claimUndo(entry: PhoneActivityEntry): Boolean = log.claimUndo(entry)
+    override fun releaseUndo(entry: PhoneActivityEntry): Boolean = log.releaseUndo(entry)
 }
 
 /** A whole executor on fakes, at a clock the test moves. 2025-11-04 12:00 UTC is a Tuesday. */
@@ -90,7 +102,7 @@ internal class Rig(zone: String = "UTC") {
     val log = FakeLog()
     var now = java.time.Instant.parse("2025-11-04T12:00:00Z").toEpochMilli()
     var locked = false
-    val engine = PhoneEngine(settings, calendar, contacts, actions, log, PhoneRateLimiter({ now }), { now }, { ZoneId.of(zone) }, { Locale.US }, Dispatchers.Unconfined) { locked }
+    val engine = PhoneEngine(settings, calendar, contacts, actions, log, PhoneRateLimiter({ now }), { now }, { ZoneId.of(zone) }, { Locale.US }, Dispatchers.Unconfined, locked = { locked })
 }
 
 internal val Approved = PhoneDecision(true)

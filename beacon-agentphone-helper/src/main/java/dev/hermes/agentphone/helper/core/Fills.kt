@@ -35,8 +35,13 @@ class Arm(
 
 /** One of Beacon's entries offered for one Android fill request: picking it sends a release_request with [req]. */
 class Offer(val req: String, val arm: Arm, val item: Item, val fields: List<FormField>, val context: Map<String, Any?>) {
-    /** The request's roles: the item's roles that this form has, in the item's order. */
-    val roles: List<String> = item.roles.filter { r -> fields.any { it.role == r } }
+    /**
+     * The request's roles: the item's roles that this form has, in the item's order; for Credential Manager's sheet, which asks for a
+     * login in an app and names no field, the item's own credential roles. The mark says which request it is (R2-254): an autofill
+     * request on a search box names no field either, so the field count cannot decide it.
+     */
+    val roles: List<String> = if (Fills.isSheet(context)) item.roles.filter { it in Fills.CREDENTIAL_ROLES }
+        else item.roles.filter { r -> fields.any { it.role == r } }
 }
 
 /** A fill context (contract §6.1) and the fields it covers. */
@@ -72,7 +77,7 @@ class Fills(private val clock: () -> Long, private val newId: () -> String) {
      */
     fun context(
         pkg: String, certs: List<String>, source: String, all: List<FormField>, outerDomain: String?, outerScheme: String?,
-        record: Boolean = true,
+        record: Boolean = true, via: String? = null,
     ): Context {
         val anchor = all.firstOrNull { it.focused } ?: all.firstOrNull()
         var domain = if (anchor != null) anchor.webDomain else outerDomain
@@ -90,6 +95,7 @@ class Fills(private val clock: () -> Long, private val newId: () -> String) {
             "at_ms" to clock(),
             "source" to source,
         )
+        if (via != null) map[VIA] = via
         if (record) lastContext = map
         return Context(map, domain, fields)
     }
@@ -98,6 +104,10 @@ class Fills(private val clock: () -> Long, private val newId: () -> String) {
     fun arm(a: Arm) {
         arm = a
     }
+
+    /** The current arm's id, or null: the sheet notes it before it asks the host, so only an arm that lands after the request answers. */
+    @Synchronized
+    fun armId(): String? = arm?.armId
 
     /** Drops the arm ([armId] null: any). False when a named arm isn't the current one. */
     @Synchronized
@@ -109,20 +119,56 @@ class Fills(private val clock: () -> Long, private val newId: () -> String) {
     }
 
     /**
-     * Beacon's entries for this fill request when the arm matches it: one per item, in the arm's order, for the fields
-     * whose role is in that item's roles; an item with no such field on the screen gets no entry.
+     * Beacon's entries for this fill request when the arm matches it: one per item, in the arm's order, for the fields whose role is
+     * in that item's roles; an item with no such field on the screen gets no entry. A request carrying the sheet's mark ([isSheet]:
+     * it names an app, not a field) gets one entry per item that carries a password.
      */
     @Synchronized
     fun offer(pkg: String, context: Context): List<Offer> {
         val a = arm ?: return emptyList()
         if (clock() > a.expiresAt || a.pkg != pkg || (a.webDomain != null && a.webDomain != context.webDomain)) return emptyList()
-        val out = a.items.mapNotNull { item ->
-            val target = context.fields.filter { it.role in item.roles }
-            if (target.isEmpty()) null else Offer(newId(), a, item, target, context.map)
-        }
+        val out = a.items.mapNotNull { item -> entry(a, item, context) }
         for (offer in out) offers[offer.req] = offer
         while (offers.size > MAX_OFFERS) offers.remove(offers.keys.first())
         return out
+    }
+
+    /**
+     * Beacon's entries for this request, waiting for an arm that lands after it: Credential Manager asks once, when the app opens
+     * its sheet, and the host arms on the fill_context that very request sends (R2-254). Polls every [step] ms for at most [wait]
+     * ms, and stops at once when [cancelled]. An empty list when no arm showed: an empty sheet, never a stale answer.
+     *
+     * [besides] is the arm the request saw before it went out: a form the owner had just used answers nothing here, because only
+     * the arm that lands for this request fills it (review, fix 2).
+     */
+    fun offerWithin(
+        pkg: String, context: Context, wait: Long, step: Long = POLL_MS, pause: (Long) -> Unit = { Thread.sleep(it) },
+        cancelled: () -> Boolean = { false }, besides: String? = null,
+    ): List<Offer> {
+        var waited = 0L
+        while (true) {
+            if (armedFor(pkg, context, besides)) return offer(pkg, context)
+            if (waited >= wait || cancelled()) return emptyList()
+            pause(step)
+            waited += step
+        }
+    }
+
+    /** Whether an unexpired arm other than [besides] would answer this request: the one [offer] would use. */
+    @Synchronized
+    fun armedFor(pkg: String, context: Context, besides: String? = null): Boolean {
+        val a = arm ?: return false
+        return a.armId != besides && clock() <= a.expiresAt && a.pkg == pkg && (a.webDomain == null || a.webDomain == context.webDomain)
+    }
+
+    /** One item's entry for this request, or null when nothing on the request takes it. */
+    private fun entry(a: Arm, item: Item, context: Context): Offer? {
+        if (isSheet(context.map)) {  // the sheet names an app: any item that carries a password is one login
+            return if ("password" in item.roles) Offer(newId(), a, item, emptyList(), context.map) else null
+        }
+        if (context.fields.isEmpty()) return null  // an autofill request with nothing to fill takes no entry
+        val target = context.fields.filter { it.role in item.roles }
+        return if (target.isEmpty()) null else Offer(newId(), a, item, target, context.map)
     }
 
     /** The picked entry: Ready (the arm is spent now, and a waiter is set for the host's answer) or Stale/Unknown. */
@@ -163,6 +209,29 @@ class Fills(private val clock: () -> Long, private val newId: () -> String) {
 
     companion object {
         private const val MAX_OFFERS = 64
+
+        /** How often [offerWithin] asks whether the host has armed this request yet (R2-254). */
+        const val POLL_MS = 50L
+
+        /** The context's mark (§6.1): which Android request made it. Set nowhere, it is an autofill request. */
+        const val VIA = "via"
+
+        /** Credential Manager's sheet asks for a login in an app, never for one of its fields (R2-254). */
+        const val VIA_CREDENTIAL_MANAGER = "credential_manager"
+
+        /** Whether this request is Credential Manager's sheet: its own mark, never the count of its fields. */
+        fun isSheet(context: Map<String, Any?>): Boolean = context[VIA] == VIA_CREDENTIAL_MANAGER
+
+        /** The roles a request that names no field can take: Credential Manager's entry is one login, never a card or a code. */
+        val CREDENTIAL_ROLES = listOf("username", "password")
+
+        /**
+         * The one credential a Credential Manager release hands Android (R2-254): the identifier and the password, or null when the
+         * host released no password for an item that offered one. A deny, a timeout and a release without the password are the same
+         * answer here — the sheet fills nothing.
+         */
+        fun credential(offer: Offer, values: Map<String, String>): Pair<String, String>? =
+            values["password"]?.takeIf { it.isNotEmpty() && "password" in offer.roles }?.let { (values["username"] ?: "") to it }
 
         /** The values to hand Android: only the request's roles; a year field of at most 2 characters gets the last two digits. */
         fun valuesFor(offer: Offer, values: Map<String, String>): List<Pair<FormField, String>> =

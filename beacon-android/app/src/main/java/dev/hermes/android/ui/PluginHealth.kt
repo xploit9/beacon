@@ -1,5 +1,7 @@
 package dev.hermes.android.ui
 
+import dev.hermes.android.phone.joinDots
+
 import android.os.SystemClock
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.relocation.BringIntoViewRequester
@@ -20,7 +22,6 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import dev.hermes.android.BeaconViewModel
 import dev.hermes.android.core.PLUGIN_VERSION_PATTERN
 import dev.hermes.android.data.ApiFailure
-import dev.hermes.android.data.VoiceKeyStore
 import dev.hermes.android.push.KeepConnectedService
 import dev.hermes.android.updates.HermesPluginInstaller
 import dev.hermes.android.updates.NEWER_THAN_RELEASE
@@ -83,7 +84,7 @@ private fun JSONObject.flag(name: String): Boolean? = opt(name) as? Boolean
 
 /**
  * Maps the plugin's answer to rows. Only what the answer says is shown: a missing part is null, never an assumed state.
- * [keepConnected] and [voiceKeySaved] are what this phone itself knows (notifications can arrive without push, calls need the phone's key).
+ * [keepConnected] and [voiceKeySaved] are what this phone knows (notifications can arrive without push; calls use a phone or Hermes key).
  */
 internal fun pluginHealthOf(answer: JSONObject?, keepConnected: Boolean, voiceKeySaved: Boolean? = null): PluginHealth? {
     val plugin = answer?.optJSONObject("plugin") ?: return null
@@ -159,7 +160,7 @@ internal fun pluginHealthOf(answer: JSONObject?, keepConnected: Boolean, voiceKe
         val cause = uiText(first)
         SettingsNavRow(uiText("Beacon plugin"), { scope.launch { problem.bringIntoView() } }, icon = if (largeText) null else Icons.Rounded.MonitorHeart,
             value = if (largeText) cause else "", valueMaxLines = 2, status = health.overall,
-            statusLabel = if (largeText) verdict else "$verdict · $cause", testTag = "plugin-health-status")
+            statusLabel = if (largeText) verdict else joinDots(verdict, cause), testTag = "plugin-health-status")
     }
     SettingsDivider()
     val version = health.version.ifEmpty { uiText("Unknown") }
@@ -170,10 +171,15 @@ internal fun pluginHealthOf(answer: JSONObject?, keepConnected: Boolean, voiceKe
     // The dashboard and the gateway only appear when one of them needs the owner; "Healthy" above already says they are fine.
     health.dashboard?.takeIf { it.needsAttention }?.let { SettingsDivider(); HealthRow(uiText("Hermes dashboard"), Icons.Rounded.Dashboard, it, "plugin-health-dashboard", onOpen, mark("Hermes dashboard")) }
     health.gateway?.takeIf { it.needsAttention }?.let { SettingsDivider(); HealthRow(uiText("Hermes gateway"), Icons.Rounded.Router, it, "plugin-health-gateway", onOpen, mark("Hermes gateway")) }
-    SettingsDivider()
-    HealthRow(uiText("Calls"), Icons.Rounded.Call, health.calls, "plugin-health-calls", onOpen, mark("Calls"))
-    SettingsDivider()
-    HealthRow(uiText("Notifications"), Icons.Rounded.NotificationsNone, health.notifications, "plugin-health-notifications", onOpen, mark("Notifications"))
+    // A row that asks nothing of the owner stays out (idea 78): the verdict above already says it is fine, and the hub carries both rows.
+    if (health.calls.needsAttention) {
+        SettingsDivider()
+        HealthRow(uiText("Calls"), Icons.Rounded.Call, health.calls, "plugin-health-calls", onOpen, mark("Calls"))
+    }
+    if (health.notifications.needsAttention) {
+        SettingsDivider()
+        HealthRow(uiText("Notifications"), Icons.Rounded.NotificationsNone, health.notifications, "plugin-health-notifications", onOpen, mark("Notifications"))
+    }
     SettingsDivider()
     SettingsActionRow(uiText("Check now"), onCheck, Modifier.bringIntoViewRequester(result), icon = Icons.Rounded.Refresh, value = roundTrip?.let { roundTripText(it) }.orEmpty(),
         busy = checking, busyLabel = uiText("Checking…"), testTag = "plugin-health-check")
@@ -238,8 +244,10 @@ private fun RepairFinding.line(): String? = when (this) {
         preferences.registerOnSharedPreferenceChangeListener(listener)
         onDispose { preferences.unregisterOnSharedPreferenceChangeListener(listener) }
     }
-    val voiceKeySaved by produceState<Boolean?>(null, context) {
-        value = withContext(Dispatchers.IO) { runCatching { VoiceKeyStore(context).let { it.hasKey(it.settings().provider) } }.getOrNull() }
+    // Calls can use the profile's Hermes key when this phone has no key of its own.
+    val voiceSettings = data["voice-settings"]
+    val voiceKeySaved by produceState<Boolean?>(null, context, voiceSettings, scopeKey) {
+        value = withContext(Dispatchers.IO) { phoneVoiceKey(context, vm.ui.value.profile, voiceSettings)?.second }
     }
     var checking by remember(scopeKey) { mutableStateOf(false) }
     var asked by remember(scopeKey) { mutableStateOf(false) }
@@ -308,12 +316,12 @@ private fun RepairFinding.line(): String? = when (this) {
     SettingsSection(uiText("Beacon plugin"), testTag = "settings-section:Plugin") {
         when {
             pluginAbsent && (found == RepairFinding.TurnedOff || found == RepairFinding.NotRunning || repair.stage != RepairStage.Idle) -> {
-                SettingsValueRow(uiText(found?.line() ?: "Beacon isn't installed on this Hermes"), icon = Icons.Rounded.Extension, testTag = "plugin-health-absent")
+                SettingsValueRow(uiText(found?.line() ?: "Beacon isn't installed on this Hermes"), mark = { SettingsIconTile { BeaconMark(size = SettingsKit.TileSize * .525f) } }, testTag = "plugin-health-absent")
                 SettingsDivider()
                 PluginRepairRow(vm)
             }
             pluginAbsent -> {
-                SettingsValueRow(uiText("Beacon isn't installed on this Hermes"), icon = Icons.Rounded.Extension, testTag = "plugin-health-absent")
+                SettingsValueRow(uiText("Beacon isn't installed on this Hermes"), mark = { SettingsIconTile { BeaconMark(size = SettingsKit.TileSize * .525f) } }, testTag = "plugin-health-absent")
                 SettingsDivider()
                 MissingBeaconPluginState(compact = true, illustration = false)
             }
@@ -323,7 +331,7 @@ private fun RepairFinding.line(): String? = when (this) {
                 PluginRepairRow(vm)
             }
             // A failed read shows no verdicts at all: the last answer may be out of date, and it is not shown as if it were current.
-            failed -> SettingsErrorRow(uiText("Can't reach Hermes"), { read(false) }, uiText("Retry"), retryTestTag = "plugin-health-retry")
+            failed -> ReadErrorRow("Can't reach Hermes", { read(false) }, "plugin-health-retry")
             health != null -> {
                 PluginHealthRows(health, roundTrip, checking && asked, open, finishedChecks) { read(true) }
                 SettingsDivider()

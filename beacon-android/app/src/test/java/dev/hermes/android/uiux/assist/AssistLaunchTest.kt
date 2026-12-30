@@ -1,12 +1,20 @@
 package dev.hermes.android.uiux.assist
 
 import dev.hermes.android.assist.ASSIST_WINDOW_MILLIS
+import dev.hermes.android.assist.ACTION_VOICE_COMMAND
+import dev.hermes.android.assist.ACTION_VOICE_SEARCH_HANDS_FREE
+import dev.hermes.android.assist.AssistAction
 import dev.hermes.android.assist.AssistGestures
+import dev.hermes.android.assist.AssistPurpose
 import dev.hermes.android.assist.AssistReadiness
 import dev.hermes.android.assist.AssistStep
+import dev.hermes.android.assist.AssistTarget
+import dev.hermes.android.assist.assistAction
+import dev.hermes.android.assist.assistEntryTarget
 import dev.hermes.android.assist.assistFresh
 import dev.hermes.android.assist.assistStep
 import dev.hermes.android.assist.assistantSettingsActions
+import dev.hermes.android.assist.isHeadsetVoiceAction
 import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNotEquals
@@ -114,6 +122,10 @@ class AssistLaunchTest {
         val factory = DocumentBuilderFactory.newInstance().apply { isNamespaceAware = true }
         return factory.newDocumentBuilder().parse(file).documentElement
     }
+    private fun source(path: String) = File(
+        listOf(".", "app", "beacon-android/app").map { File(it) }.first { File(it, "src/main/AndroidManifest.xml").isFile },
+        "src/main/java/dev/hermes/android/$path",
+    ).readText()
     private val androidNs = "http://schemas.android.com/apk/res/android"
     private fun Element.android(name: String) = getAttributeNS(androidNs, name)
     private fun Element.children(tag: String) = (0 until childNodes.length).mapNotNull { childNodes.item(it) as? Element }.filter { it.tagName == tag }
@@ -136,10 +148,12 @@ class AssistLaunchTest {
         assertEquals(listOf("android.intent.category.DEFAULT"), filter.children("category").map { it.android("name") })
     }
 
-    @Test fun nothingIsClaimedForTheHeadsetVoiceButtonAndOnlyAndroidCanBindTheAssistant() {
-        // VOICE_COMMAND would make Android ask which app to use for every headset button hold; the assistant is enough to be listed.
-        assertTrue(activities().none { "android.intent.action.VOICE_COMMAND" in it.actions() })
-        val services = manifest().children("application").single().children("service")
+    @Test fun theAssistEntryAnswersTheAssistAndHeadsetVoiceActionsWithoutAMediaReceiver() {
+        val application = manifest().children("application").single()
+        val entry = activities().single { it.android("name") == ".assist.AssistEntryActivity" }
+        assertEquals(setOf("android.intent.action.ASSIST", ACTION_VOICE_COMMAND, ACTION_VOICE_SEARCH_HANDS_FREE), entry.actions().toSet())
+        assertTrue(application.children("receiver").none { it.android("name") == ".assist.BeaconMediaButtonReceiver" })
+        val services = application.children("service")
         // Beacon's own overlay (lane assist-overlay): the voice interaction service and its session service only Android may bind.
         val assistant = services.filter { "android.service.voice.VoiceInteractionService" in it.actions() }
         assertEquals(listOf(".assist.BeaconVoiceInteractionService"), assistant.map { it.android("name") })
@@ -150,6 +164,42 @@ class AssistLaunchTest {
         val recognizer = services.single { it.android("name") == ".assist.BeaconRecognitionService" }
         assertEquals(listOf("android.speech.RecognitionService"), recognizer.actions())
         assertEquals("true", recognizer.android("exported"))
+    }
+
+    @Test fun theEntryClaimsBothHeadsetVoiceButtonsNeverWebSearchAndStartsACall() {
+        // Owner decision 19 Dec 2026 ("Beacon, ask once"): Android's own picker asks once; after the owner picks Beacon, the
+        // handler starts a call, not the panel. WEB_SEARCH is never claimed, and no media-button receiver is declared.
+        val entry = activities().single { it.android("name") == ".assist.AssistEntryActivity" }
+        assertTrue(ACTION_VOICE_COMMAND in entry.actions())
+        assertTrue(ACTION_VOICE_SEARCH_HANDS_FREE in entry.actions())
+        assertTrue(activities().none { "android.intent.action.WEB_SEARCH" in it.actions() })
+        val application = manifest().children("application").single()
+        assertTrue(application.children("receiver").none { it.android("name") == ".assist.BeaconMediaButtonReceiver" })
+        // A headset press starts a call only while a headset, Bluetooth or car route is connected; without one it opens the drawer ready to call.
+        assertTrue(isHeadsetVoiceAction(ACTION_VOICE_COMMAND))
+        assertTrue(isHeadsetVoiceAction(ACTION_VOICE_SEARCH_HANDS_FREE))
+        assertEquals(AssistTarget(AssistPurpose.ReadyToCall), assistEntryTarget(ACTION_VOICE_COMMAND, fromSystemAssist = false))
+        assertEquals(AssistTarget(AssistPurpose.ReadyToCall), assistEntryTarget(ACTION_VOICE_SEARCH_HANDS_FREE, fromSystemAssist = false))
+        assertEquals(AssistTarget(), assistEntryTarget(ACTION_VOICE_COMMAND, fromSystemAssist = false, headset = true))
+        assertEquals(AssistTarget(), assistEntryTarget(ACTION_VOICE_SEARCH_HANDS_FREE, fromSystemAssist = false, headset = true))
+        assertEquals(AssistTarget(AssistPurpose.ReadyToCall), assistEntryTarget(ACTION_VOICE_COMMAND, fromSystemAssist = true, headset = false))
+        // A plain ASSIST call from another app still opens the assistant panel; the system gesture starts a call.
+        assertEquals(AssistTarget(AssistPurpose.OpenAssistant), assistEntryTarget("android.intent.action.ASSIST", fromSystemAssist = false))
+        assertEquals(AssistTarget(), assistEntryTarget("android.intent.action.ASSIST", fromSystemAssist = true))
+        // The entry qualifies a headset button by the live audio route before passing it to the target decision.
+        val entrySource = source("assist/AssistEntryActivity.kt")
+        assertTrue(entrySource.contains("val headset = isHeadsetVoiceAction(intent?.action) && carReplyAudioRoute(this)"))
+        assertTrue(entrySource.contains("if (headset || target.purpose != AssistPurpose.Call) putExtra(EXTRA_ASSIST_PURPOSE, target.purpose.name)"))
+        assertTrue(entrySource.contains("assistEntryTarget(intent?.action, fromSystemAssist(), headset)"))
+    }
+
+    @Test fun theAssistantDrawerIsTheSharedReadyToCallSurface() {
+        assertEquals(AssistAction.ReadyToCall, assistAction(AssistStep.Call, AssistPurpose.ReadyToCall))
+        assertEquals(AssistAction.ReadyToCall, assistAction(AssistStep.OpenChat, AssistPurpose.ReadyToCall))
+        assertEquals(AssistAction.ShowCall, assistAction(AssistStep.ShowCall, AssistPurpose.ReadyToCall))
+        assertEquals(AssistAction.Expired, assistAction(AssistStep.Expired, AssistPurpose.ReadyToCall))
+        assertEquals(AssistAction.None, assistAction(AssistStep.SignIn, AssistPurpose.ReadyToCall))
+        assertTrue(source("assist/PhoneAssistant.kt").contains("AssistAction.ReadyToCall -> vm.toggleSessions(true)"))
     }
 
     @Test fun noNewPermissionIsRequestedForTheAssistantRole() {

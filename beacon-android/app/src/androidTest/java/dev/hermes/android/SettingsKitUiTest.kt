@@ -4,6 +4,7 @@ import androidx.activity.ComponentActivity
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
@@ -12,10 +13,13 @@ import androidx.compose.material.icons.rounded.*
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.Text
 import androidx.compose.material3.darkColorScheme
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
@@ -26,6 +30,8 @@ import androidx.compose.ui.test.*
 import androidx.compose.ui.test.junit4.createAndroidComposeRule
 import androidx.compose.ui.unit.dp
 import dev.hermes.android.ui.*
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
@@ -52,6 +58,13 @@ class SettingsKitUiTest {
         compose.onNodeWithTag("row").performClick().assertIsOff()
         assertFalse(checked)
         compose.onNodeWithTag("busy-row").assertIsOn().assertIsNotEnabled()
+    }
+
+    @Test fun aRowWithAValueKeepsItsPillBesideTheTitle() {
+        show { SettingsNavRow("Search", {}, value = "example.com", status = SettingsStatus.Ok, statusLabel = "Ready") }
+        fun bounds(text: String) = compose.onNodeWithText(text, useUnmergedTree = true).getUnclippedBoundsInRoot()
+        assertTrue("the pill starts above the title's foot", bounds("Ready").top < bounds("Search").bottom)
+        assertTrue("the value sits under the pill", bounds("example.com").top >= bounds("Ready").bottom)
     }
 
     @Test fun segmentedChoiceSelectsWithOneTapAndKeepsTheSelectTags() {
@@ -127,6 +140,17 @@ class SettingsKitUiTest {
         compose.runOnIdle { assertTrue(removed) }
     }
 
+    @Test fun destructiveRowBusySaysWhatItIsDoingAndTakesNoTap() {
+        var taps = 0
+        show { SettingsDestructiveRow("Remove", { taps++ }, testTag = "busy-remove", busy = true, busyLabel = "Removing") }
+        compose.onNodeWithTag("busy-remove")
+            .assert(role(Role.Button)).assertIsNotEnabled().assertTextContains("Removing")
+            .assert(SemanticsMatcher.expectValue(SemanticsProperties.StateDescription, "Removing"))
+        compose.onNodeWithTag("busy-remove").performClick()
+        compose.onAllNodesWithTag("working-core", useUnmergedTree = true).assertCountEquals(1)
+        compose.runOnIdle { assertEquals(0, taps) }
+    }
+
     @Test fun heroAnnouncesItsVerdictAsAHeadingAndPillsCarryTheirWord() {
         var connected by mutableStateOf(true)
         show {
@@ -144,6 +168,60 @@ class SettingsKitUiTest {
         compose.onNodeWithTag("hero-title").assertTextEquals("Can't reach Hermes")
         compose.onNodeWithTag("hero-reconnect").assertHeightIsAtLeast(48.dp).performClick()
         compose.onNodeWithTag("hero-title").assertTextEquals("Connected")
+    }
+
+    /** Row 295: under the app's bar only the same lost connection goes quiet; any other fault keeps its words and its button. */
+    @Test fun aReadErrorIsSaidOnceWhileTheAppsBarStands() {
+        val lost = dev.hermes.android.data.APP_CONNECTION_ERROR
+        val refused = dev.hermes.android.data.APP_OPERATION_ERROR
+        var bar by mutableStateOf(true)
+        var reads = 0
+        show {
+            CompositionLocalProvider(LocalOfflineBannerShown provides bar) {
+                ReadErrorRow(lost, { reads++ }, "with-rows", saved = true)
+                ReadErrorRow(lost, { reads++ }, "without-rows", saved = false)
+                ReadErrorRow(refused, { reads++ }, "refused", saved = true)
+                ReadErrorRow("Couldn't load models", { reads++ }, "unnamed")
+            }
+        }
+        compose.onAllNodesWithText(lost).assertCountEquals(0)
+        compose.onNodeWithText("Couldn't load").assertExists()
+        compose.onNodeWithText("Couldn't load models").assertExists()
+        compose.onNodeWithTag("refused").assertExists()
+        for (tag in listOf("with-rows", "without-rows", "unnamed")) compose.onAllNodesWithTag(tag).assertCountEquals(0)
+        assertEquals(0, reads)
+        compose.runOnIdle { bar = false }
+        compose.waitUntil(5_000) { reads == 2 }
+        compose.onNodeWithTag("unnamed").assertExists()
+        // The new reads brought nothing: the reason and its button are back.
+        compose.waitUntil(10_000) { compose.onAllNodesWithTag("without-rows").fetchSemanticsNodes().isNotEmpty() }
+        compose.onAllNodesWithText(lost).assertCountEquals(2)
+    }
+
+    /** A lazy row leaves while its page reads; back with the same fault it says so instead of reading again. */
+    @Test fun aLazyRowThatLeavesWhileItReadsAsksOnce() {
+        val lost = dev.hermes.android.data.APP_CONNECTION_ERROR
+        var bar by mutableStateOf(true)
+        var error by mutableStateOf(lost)
+        var reads = 0
+        compose.setContent {
+            val scope = rememberCoroutineScope()
+            MaterialTheme(colorScheme = darkColorScheme()) {
+                CompositionLocalProvider(LocalOfflineBannerShown provides bar) {
+                    LazyColumn(Modifier.fillMaxSize()) {
+                        if (error.isNotBlank()) item(key = "error") { ReadErrorRow(error, { reads++; error = ""; scope.launch { delay(200); error = lost } }, "retry", saved = true) }
+                        item(key = "row") { Text("Saved row") }
+                    }
+                }
+            }
+        }
+        compose.onAllNodesWithTag("retry").assertCountEquals(0)
+        compose.runOnIdle { bar = false }
+        compose.waitUntil(5_000) { reads > 0 }
+        compose.mainClock.advanceTimeBy(3_000)
+        compose.onNodeWithTag("retry").assertExists()
+        compose.onNodeWithText(lost).assertExists()
+        assertEquals(1, reads)
     }
 
     @Test fun everyInteractiveKitPartIsAtLeast48dp() {

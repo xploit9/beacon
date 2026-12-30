@@ -1,8 +1,12 @@
 package dev.hermes.android.updates
 
+import dev.hermes.android.phone.joinDots
+
 import android.app.ActivityManager
 import dev.hermes.android.core.PLUGIN_VERSION_PATTERN
 import dev.hermes.android.core.Release
+import java.math.RoundingMode
+import java.text.NumberFormat
 import java.util.Locale
 
 /** Validate trust even when the latest release is already installed. */
@@ -22,6 +26,19 @@ internal fun olderThanSeen(seenCode: Long, release: Release): Boolean = seenCode
 
 internal const val UPDATE_CHECK_INTERVAL_MS = 6 * 60 * 60_000L
 internal const val UPDATE_OFFER_REFRESH_MS = 30 * 60_000L
+internal fun keepPendingInstall(live: Boolean, pendingVersion: Long, latestVersion: Long, created: Long, now: Long,
+                                deferred: Boolean, progress: Float, previous: Float, observed: Long): Boolean =
+    live && pendingVersion > 0 && pendingVersion == latestVersion && created > 0 && now >= created && now - created <= 24 * 60 * 60_000L &&
+        (deferred || progress != previous || observed <= 0 || now < observed || now - observed < 10 * 60_000L)
+/** Only one caller may spend a staged approval, even if readiness and ON_STOP race. */
+internal class ApprovedInstallGate(private val commit: () -> Unit) {
+    private var waiting = false
+    @Synchronized fun restore(pending: Boolean) { waiting = pending }
+    @Synchronized fun ready(foreground: Boolean) { waiting = true; if (!foreground) spend() }
+    @Synchronized fun onStop() { spend() }
+    private fun spend() { if (waiting) { waiting = false; commit() } }
+}
+
 private const val UPDATE_RETRY_MS = 15 * 60_000L
 
 /** A check is due every [window] (6 hours); a failed attempt waits 15 minutes. A manual check is always due. */
@@ -70,33 +87,43 @@ internal fun olderVersion(current: String, target: String): Boolean {
     return false
 }
 
-private fun megabytes(bytes: Long, decimals: Boolean): String {
-    val mb = bytes / (1024.0 * 1024.0)
-    return if (decimals) String.format(Locale.ROOT, "%.1f", mb) else Math.round(mb).toString()
+/**
+ * 279: Add Beacon and Repair never install a signed release that is older than the app, so a release marked "latest" by someone else
+ * cannot take a newer Beacon backwards. A test build is newer than the public release by nature, so a debug build may install it.
+ */
+internal fun refusesOlderRelease(version: String, app: String, debug: Boolean): Boolean = !debug && olderVersion(version, app)
+
+private fun megabytes(bytes: Long, decimals: Boolean, locale: Locale): String {
+    val number = NumberFormat.getNumberInstance(locale).apply {
+        isGroupingUsed = false
+        minimumFractionDigits = if (decimals) 1 else 0
+        maximumFractionDigits = if (decimals) 1 else 0
+        roundingMode = RoundingMode.HALF_UP
+    }
+    return number.format(bytes / (1024.0 * 1024.0))
 }
 
 /** "31 MB"; one decimal under 10 MB. */
-internal fun formatSize(bytes: Long): String =
-    if (bytes < 1024 * 1024 * 95 / 100) "<1 MB" else "${megabytes(bytes, bytes < 10L * 1024 * 1024)} MB"
+internal fun formatSize(bytes: Long, locale: Locale): String =
+    if (bytes < 1024 * 1024 * 95 / 100) "<1 MB" else "${megabytes(bytes, bytes < 10L * 1024 * 1024, locale)} MB"
 
 internal fun progressPercent(done: Long, total: Long): Int = if (total <= 0) 0 else (done * 100 / total).toInt().coerceIn(0, 100)
 
+/** "42%" in English, with the shown language's digits, spacing and percent sign. */
+internal fun formatPercent(percent: Int, locale: Locale): String =
+    NumberFormat.getPercentInstance(locale).apply {
+        minimumFractionDigits = 0
+        maximumFractionDigits = 0
+        roundingMode = RoundingMode.HALF_UP
+    }.format(percent / 100.0)
+
 /** "13 of 31 MB": the figures alone, for a hero whose checklist already shows the percent on the download step. [of] is "{0} of {1}" in the phone's language. */
-internal fun progressSizeLine(done: Long, total: Long, of: String = "{0} of {1}"): String =
-    of.replace("{0}", megabytes(done, total < 10L * 1024 * 1024)).replace("{1}", formatSize(total))
+internal fun progressSizeLine(done: Long, total: Long, of: String = "{0} of {1}", locale: Locale): String =
+    of.replace("{0}", megabytes(done, total < 10L * 1024 * 1024, locale)).replace("{1}", formatSize(total, locale))
 
 /** "42% · 13 of 31 MB" */
-internal fun progressLine(done: Long, total: Long, of: String = "{0} of {1}"): String = "${progressPercent(done, total)}% · ${progressSizeLine(done, total, of)}"
+internal fun progressLine(done: Long, total: Long, of: String = "{0} of {1}", locale: Locale): String =
+    joinDots(formatPercent(progressPercent(done, total), locale), progressSizeLine(done, total, of, locale))
 
-/** "just now", "5 min ago", "3 h ago", "2 d ago"; blank when never checked. The screen passes the words in the phone's language. */
-internal fun checkedAgo(lastCheck: Long, now: Long, justNow: String = "just now", minutesAgo: String = "{0} min ago",
-                        hoursAgo: String = "{0} h ago", daysAgo: String = "{0} d ago"): String {
-    if (lastCheck <= 0) return ""
-    val minutes = ((now - lastCheck) / 60_000).coerceAtLeast(0)
-    return when {
-        minutes < 1 -> justNow
-        minutes < 60 -> minutesAgo.replace("{0}", "$minutes")
-        minutes < 24 * 60 -> hoursAgo.replace("{0}", "${minutes / 60}")
-        else -> daysAgo.replace("{0}", "${minutes / (24 * 60)}")
-    }
-}
+/** 279: an update tap starts once Hermes has answered or is known to be out of reach; a cold start says connected before that. */
+internal fun updateTapReady(ui: dev.hermes.android.AppState) = !ui.loading && !ui.restoringSession && (!ui.connected || ui.bootstrap.length() > 0)

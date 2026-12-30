@@ -63,13 +63,21 @@ internal sealed interface DictationEvent {
     data class Failed(val code: Int) : DictationEvent
 }
 
+/** The listening part a composer or overlay needs; the assistant stack and its test fake implement the same contract. */
+internal interface DictationEngine {
+    val active: Boolean
+    fun start(): Boolean
+    fun stop()
+    fun cancel()
+}
+
 /** The overlay's mic: one dictation at a time, written into the question; the reply comes back as text. Main thread only. */
-internal class AssistDictation(private val context: Context, private val onEvent: (DictationEvent) -> Unit) {
+internal class AssistDictation(private val context: Context, private val onEvent: (DictationEvent) -> Unit) : DictationEngine {
     private var recognizer: SpeechRecognizer? = null
-    val active get() = recognizer != null
+    override val active get() = recognizer != null
 
     /** False when the phone has no recognizer Beacon may use. */
-    fun start(): Boolean {
+    override fun start(): Boolean {
         cancel()
         val choice = recognizerChoice(context) ?: return false
         val created = createRecognizer(context, choice) ?: return false
@@ -94,10 +102,10 @@ internal class AssistDictation(private val context: Context, private val onEvent
     }
 
     /** Stops listening; the recognizer still delivers what it heard. */
-    fun stop() { runCatching { recognizer?.stopListening() } }
+    override fun stop() { runCatching { recognizer?.stopListening() } }
 
     /** Drops the dictation without a result. */
-    fun cancel() { recognizer?.let { runCatching { it.cancel() } }; release() }
+    override fun cancel() { recognizer?.let { runCatching { it.cancel() } }; release() }
 
     private fun release() { val r = recognizer; recognizer = null; r?.let { runCatching { it.destroy() } } }
 

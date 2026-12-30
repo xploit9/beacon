@@ -8,6 +8,7 @@ import dev.hermes.android.ui.SETUP_CALL_PAGES
 import dev.hermes.android.ui.callDirectionOf
 import dev.hermes.android.ui.callRowTitle
 import dev.hermes.android.ui.firstUserCallLine
+import dev.hermes.android.ui.firstUserCallLines
 import dev.hermes.android.ui.groupCallAttempts
 import dev.hermes.android.ui.isShortAttempt
 import dev.hermes.android.ui.setupProgress
@@ -66,6 +67,7 @@ class CallsSetupTest {
         assertNull(firstUserCallLine("call-3", lines))
         assertNull(firstUserCallLine("call-1", lines.filter { it.role == "assistant" }))
         assertNull(firstUserCallLine("call-1", listOf(CallTranscript("call-1:user:1", "user", "Cut off", interrupted = true))))
+        assertEquals(mapOf("call-1" to "First thing", "call-2" to "Another call"), firstUserCallLines(lines))
     }
 
     @Test fun repeatedShortAttemptsBecomeOneRowAndEverythingElseKeepsItsOwn() {
@@ -151,5 +153,13 @@ class CallsSetupTest {
         assertEquals("Your 3 pm is moved", incomingReasonFromHistory(history, "event-1"))
         assertEquals("", incomingReasonFromHistory(history, "event-2"))
         assertEquals("", incomingReasonFromHistory(JSONObject(), "event-1"))
+    }
+
+    @Test fun aRingOverTheLockScreenSaysNothingOfAPrivateChat() {
+        val history = JSONObject().put("calls", JSONArray()
+            .put(JSONObject().put("id", "event-1").put("direction", "incoming").put("conversation_id", "private-chat").put("reason", "Synthetic private work"))
+            .put(JSONObject().put("id", "event-2").put("direction", "incoming").put("conversation_id", "ordinary-chat").put("reason", "Synthetic work")))
+        assertEquals("", incomingReasonFromHistory(history, "event-1") { it == "private-chat" })
+        assertEquals("Synthetic work", incomingReasonFromHistory(history, "event-2") { it == "private-chat" })
     }
 }

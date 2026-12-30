@@ -15,6 +15,8 @@ import androidx.test.core.app.ApplicationProvider
 import dev.hermes.android.core.*
 import dev.hermes.android.data.ChatAttachmentStore
 import dev.hermes.android.data.changeBox
+import dev.hermes.android.data.forgetEmptyOutbox
+import dev.hermes.android.push.outboxWaitingChats
 import dev.hermes.android.ui.ChatScreen
 import dev.hermes.android.ui.NativeLocalization
 import kotlinx.coroutines.CoroutineScope
@@ -113,7 +115,7 @@ class AdmittedRowUiTest {
 
     /**
      * The open chat's box as the app saves it (queue-design-129 Part 3, item 4). Since outbox 736146da the saved queue is what a box write, the drain
-     * and a checkpoint read act on ([dev.hermes.android.data.checkpointBox] keeps it), so a row only drawn into the chat is one the app never acts on:
+     * and a checkpoint read act on ([dev.hermes.android.data.checkpointBoxes] keeps it), so a row only drawn into the chat is one the app never acts on:
      * Remove, Undo and Hermes' saved row all read the saved draft.
      */
     private fun saveTheBox(vm: BeaconViewModel, row: QueuedMessage) {
@@ -176,6 +178,97 @@ class AdmittedRowUiTest {
         assertEquals("One saved row for the message", 1, vm.chat.value.messages.count { it.id == "9101" })
         compose.onAllNodesWithTag("queued-message:${sent.id}").assertCountEquals(0)
         compose.onAllNodes(inTranscript("Synthetic admitted message"), useUnmergedTree = true).assertCountEquals(1)
+    }
+
+    /** He comes back to a chat while the outbox asks Hermes about its queued message. That message ends as usual, and the next one goes. */
+    @Test fun aMessageTheOutboxAsksAboutWhileItsChatOpensHoldsNothingBack() = withFixture { vm, fixture ->
+        val first = "Synthetic message left on its way"
+        val next = "Synthetic message after it"
+        backToAMessageHermesTook(vm, fixture, first) {
+            runBlocking { kotlinx.coroutines.withTimeout(15_000) { vm.awaitSelection() } }
+            assertEquals("Hermes took it and only has not answered yet", "", vm.chat.value.uncertain)
+        }
+        fun submitted(words: String) = fixture.requests.filter { it.string("method") == "prompt.submit" }.map { it.getJSONObject("params") }.filter { it.string("text") == words }
+        typeAndSend(next)
+        val sent = submitted(first).first().string("submission_id")
+        val admission = fixture.canonicalAdmissions.keys.first()
+        fixture.startCanonicalTurn(admission, live = true)
+        hermesSavesTheUserRow(fixture, 9101, first, sent)
+        savedRows(fixture).put(json("id" to 9102, "row_id" to 9102, "role" to "assistant", "content" to "Synthetic reply words"))
+        fixture.setCanonicalAdmission(admission, "terminal", "completed")
+        fixture.nativeTurnStatus = "idle"
+        fixture.emitNativeEvent("message.complete", json("text" to "Synthetic reply words", "admission_id" to admission, "status" to "completed"))
+        runCatching { compose.waitUntil(45_000) { submitted(next).isNotEmpty() } }
+        assertEquals("the next message goes once: record=${savedSendState(fixture)} uncertain=${vm.chat.value.uncertain} status=${vm.chat.value.status} notice=${vm.ui.value.notice}", 1, submitted(next).size)
+    }
+
+    /** Hermes answers that it does not know the message it once took: he is told, or his next message would wait behind it for no reason he can see. */
+    @Test fun aMessageHermesTookAndNoLongerKnowsIsNotConfirmed() = withFixture { vm, fixture ->
+        backToAMessageHermesTook(vm, fixture, "Synthetic message Hermes forgot", { fixture.canonicalAdmissions.clear(); fixture.receiptsOnlyForAdmissions = true; fixture.receiptGate = null }) {
+            compose.waitUntil(30_000) { vm.chat.value.uncertain.isNotBlank() }
+        }
+    }
+    private fun savedSendState(fixture: NativeExperienceFixture) =
+        runBlocking { app.cache.read(fixture.scope.session("chat-a"), "pending") }?.let { org.json.JSONObject(it).optString("state") }
+    /** Sends [words] in chat-a and leaves it; Hermes' yes comes too late, so the outbox asks about them, and Hermes' answers to that are held. Then [before], back into chat-a, and [there]. */
+    private fun backToAMessageHermesTook(vm: BeaconViewModel, fixture: NativeExperienceFixture, words: String, before: () -> Unit = {}, there: () -> Unit) {
+        val scope = fixture.scope.session("chat-a")
+        openWatchedChat(vm)
+        compose.runOnIdle { vm.setBusySendAction("queue") }
+        compose.waitUntil(15_000) { vm.preferences.value.busySendAction == "queue" && vm.preferences.value.busySendLoaded }
+        fixture.nativeTurnStatus = "working"
+        fixture.queueNextCanonicalSubmission.set(true)
+        fixture.holdPromptAcknowledgement = true
+        val receipt = java.util.concurrent.CountDownLatch(1)
+        // Only a yes that comes too late leaves the message to the outbox: one in time is read when he is back in the chat.
+        fun listed() = runBlocking { "chat-a" in outboxWaitingChats(app.cache, scope.copy(session = "")) }
+        runBlocking { app.cache.forgetEmptyOutbox(scope) }
+        assertFalse("nothing waits in the chat before", listed())
+        try {
+            typeAndSend(words)
+            compose.waitUntil(15_000) { fixture.hasHeldAcknowledgement() }
+            compose.runOnIdle { vm.selectSession("chat-b") }
+            compose.waitUntil(15_000) { vm.chat.value.sessionId == "chat-b" && vm.chat.value.projectionReady }
+            fixture.receiptGate = receipt
+            compose.waitUntil(15_000) { listed() }
+            fixture.releasePromptAcknowledgement()
+            compose.waitUntil(30_000) { savedSendState(fixture) == SEND_ADMITTED && fixture.receiptsHeld.get() > 0 }
+            before()
+            compose.runOnIdle { vm.selectSession("chat-a") }
+            compose.waitUntil(15_000) { vm.chat.value.sessionId == "chat-a" && vm.chat.value.projectionReady }
+            there()
+        } finally { fixture.holdPromptAcknowledgement = false; fixture.receiptGate = null; receipt.countDown() }
+    }
+
+    /** Row 238: Undo right after a reply, before the chat is read back: his own message is the last one the page shows, and Undo takes that turn. */
+    @Test fun undoRightAfterTheReplyTakesHisOwnMessage() = undoBeforeTheReplyIsReadBack(anotherDevice = false)
+
+    /** Row 238: another device added a turn in that moment, and he has not seen it: Undo takes nothing. */
+    @Test fun undoRightAfterTheReplyLeavesAnUnseenTurnAlone() = undoBeforeTheReplyIsReadBack(anotherDevice = true)
+
+    private fun undoBeforeTheReplyIsReadBack(anotherDevice: Boolean) = withFixture { vm, fixture ->
+        fun save(row: Int, role: String, words: String) { savedRows(fixture).put(json("id" to row, "row_id" to row, "role" to role, "content" to words)) }
+        fun kept() = fixture.sessions.getValue("chat-a").rows("messages").map { it.optInt("row_id") }.filter { it > 9100 }
+        openWatchedChat(vm)
+        fixture.messageMenuRevision = 4 // The fixture takes an Undo only with it.
+        val sent = sendHeld(vm, fixture, "Synthetic message to undo")
+        fixture.startCanonicalTurn(sent.admissionId, live = true)
+        savedRows(fixture).put(json("id" to 9101, "row_id" to 9101, "role" to "user", "content" to sent.text, "display_metadata" to json("submission_id" to sent.submissionId)))
+        compose.waitUntil(15_000) { vm.chat.value.messages.any { it.id == "9101" } }
+        fixture.holdMessagesOf = "chat-a"
+        try {
+            save(9102, "assistant", "Synthetic reply words")
+            if (anotherDevice) { save(9103, "user", "Written on another device"); save(9104, "assistant", "Answered there") }
+            fixture.setCanonicalAdmission(sent.admissionId, "terminal", "completed")
+            fixture.emitNativeEvent("message.complete", json("text" to "Synthetic reply words", "admission_id" to sent.admissionId, "status" to "completed"))
+            compose.waitUntil(15_000) { fixture.messagesHeld.count == 0L }
+            assertFalse("the reply is not read back yet", vm.chat.value.messages.any { it.id == "9102" })
+            compose.runOnIdle { vm.openUndoForm(); vm.submitForm() }
+            compose.waitUntil(8_000) { kept().isEmpty() || vm.ui.value.error.isNotBlank() }
+        } finally { fixture.holdMessagesOf = null; fixture.releaseMessages.countDown() }
+        assertEquals(if (anotherDevice) "The chat changed. Try again." else "", vm.ui.value.error)
+        assertEquals(if (anotherDevice) listOf(9101, 9102, 9103, 9104) else emptyList<Int>(), kept())
+        compose.waitUntil(15_000) { vm.form.value == null && vm.chat.value.messages.any { it.id == "9104" } == anotherDevice && vm.chat.value.messages.any { it.id == "9101" } == anotherDevice }
     }
 
     @Test fun aRowHermesSavedForAnotherSendIsNeverThisMessage() = withFixture { vm, fixture ->
@@ -329,5 +422,47 @@ class AdmittedRowUiTest {
             compose.waitUntil(15_000) { compose.onAllNodesWithTag("queued-message:${copy.id}").fetchSemanticsNodes().isEmpty() }
             compose.onAllNodesWithText("Attached Context", substring = true).assertCountEquals(0)
         } finally { kept.delete(); source.delete() }
+    }
+
+    /** A row Hermes saves after the third look costs one page read, not one for every look. */
+    @Test fun aRowThatComesAfterTheThirdLookCostsOnePageRead() = withFixture { vm, fixture ->
+        openWatchedChat(vm)
+        val sent = sendHeld(vm, fixture, "Synthetic row after three looks")
+        fun records() = fixture.requests.count { it.string("method") == "GET" && it.string("path") == "/api/sessions/chat-a" }
+        fun pages() = fixture.requests.count { it.string("method") == "GET" && it.string("path") == "/api/sessions/chat-a/messages" }
+        val recordStart = records()
+        val pageStart = pages()
+        fixture.startCanonicalTurn(sent.admissionId, live = true)
+        compose.waitUntil(15_000) { records() >= recordStart + 3 }
+        assertTrue("no page read while the record's stamp stayed: ${pages() - pageStart}", pages() == pageStart)
+        hermesSavesTheUserRow(fixture, 9501, "Synthetic row after three looks", sent.submissionId)
+        compose.waitUntil(15_000) { vm.chat.value.queued.singleOrNull()?.rowId == "9501" && vm.chat.value.messages.any { it.id == "9501" } }
+        assertTrue("one page per caller once the row saved, not one per look: ${pages() - pageStart}", pages() - pageStart in 1..2)
+    }
+
+    /** Hermes' record without message_count gives no stamp: the page is read as before. */
+    @Test fun aRecordWithoutMessageCountReadsThePageAsBefore() = withFixture { vm, fixture ->
+        openWatchedChat(vm)
+        fixture.recordWithoutMessageCount = true
+        val sent = sendHeld(vm, fixture, "Synthetic record with no count")
+        fun pages() = fixture.requests.count { it.string("method") == "GET" && it.string("path") == "/api/sessions/chat-a/messages" }
+        val pageStart = pages()
+        fixture.startCanonicalTurn(sent.admissionId, live = true)
+        compose.waitUntil(15_000) { pages() > pageStart }
+        hermesSavesTheUserRow(fixture, 9502, "Synthetic record with no count", sent.submissionId)
+        compose.waitUntil(15_000) { vm.chat.value.queued.singleOrNull()?.rowId == "9502" && vm.chat.value.messages.any { it.id == "9502" } }
+        assertTrue("the page is read while the record gives no stamp", pages() - pageStart >= 1)
+    }
+
+    /** A failed record read counts as unknown and reads the page. */
+    @Test fun aFailedRecordReadStillReadsThePage() = withFixture { vm, fixture ->
+        openWatchedChat(vm)
+        val sent = sendHeld(vm, fixture, "Synthetic record failure falls back")
+        fun pages() = fixture.requests.count { it.string("method") == "GET" && it.string("path") == "/api/sessions/chat-a/messages" }
+        val pageStart = pages()
+        fixture.failNextRecordRead = "chat-a"
+        fixture.startCanonicalTurn(sent.admissionId, live = true)
+        compose.waitUntil(15_000) { pages() > pageStart }
+        assertTrue("the failed record read falls back to the page", pages() - pageStart >= 1)
     }
 }

@@ -3,6 +3,7 @@ package dev.hermes.android
 import dev.hermes.android.core.*
 import org.junit.Assert.*
 import org.junit.Test
+import org.json.JSONArray
 
 /**
  * R2C (owner, 22 Nov 19:51, Root msg_70674261c439): in the main chat a user "done" from Tue 17 Nov 14:49 (Hermes row 55476, deep in the history) stayed at
@@ -43,6 +44,30 @@ class R2cStaleEchoTest {
         assertEquals(window.map { it.id }, chatTimelineMessages(window, listOf(notSent)).map { it.id })
         assertEquals(listOf(notSent), queueBoxItems(listOf(notSent)))
         assertTrue("its row says Not sent", queueBoxSaysNotSent(notSent))
+    }
+
+    private fun history(messages: List<Message>) = messages.map { json("row_id" to it.id.toLong(), "role" to it.role, "content" to it.text) }
+
+    @Test fun aCopyWhoseRowWasUndoneElsewhereGoesWithIt() {
+        val sent = QueuedMessage("Thanks, now book it", id = "copy", state = "settled", outcome = "completed", rowId = "60003")
+        val undone = window.take(2)
+        assertEquals(emptyList<QueuedMessage>(), withoutUndoneCopies(listOf(sent), window, history(undone)))
+        assertEquals(emptyList<QueuedMessage>(), withoutUndoneCopies(listOf(sent.copy(outcome = "interrupted")), window, emptyList()))
+        for (kept in listOf(sent.copy(state = "accepted"), sent.copy(state = "queued"), sent.copy(rowId = "")))
+            assertEquals(listOf(kept), withoutUndoneCopies(listOf(kept), window, history(undone)))
+        assertEquals("a row that never stood on screen may still be on its way", listOf(sent), withoutUndoneCopies(listOf(sent), undone, history(undone)))
+        assertEquals(listOf(sent), withoutUndoneCopies(listOf(sent), window, history(window)))
+    }
+
+    @Test fun aRenumberedOrOutOfWindowSendIsNotAnUndo() {
+        val sent = echo.copy(rowId = "60003")
+        val kept = listOf(sent)
+        val newer = history(window.take(2))
+        val renumbered = json("row_id" to 60005, "role" to "user", "content" to "Rewritten by Hermes")
+        assertEquals(kept, withoutUndoneCopies(kept, window, newer + renumbered.copy().put("platform_message_id", sent.admissionId)))
+        val joined = json("submission_ids" to JSONArray(listOf("joined-head", sent.submissionId)))
+        assertEquals(kept, withoutUndoneCopies(kept, window, newer + renumbered.copy().put("display_metadata", joined)))
+        assertEquals(kept, withoutUndoneCopies(kept, window, history(window.takeLast(1))))
     }
 
     @Test fun theCacheSavedBeforeTheFixHealsOnFirstLoad() {

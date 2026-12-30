@@ -10,7 +10,7 @@ from test_security_hardening import _mcp_trust, watch_guard  # noqa: F401
 
 def _serve(hints):
     """Offer these tools ({name: read-only hint}) on the fixture's MCP server api."""
-    mcp_tool = sys.modules["tools.mcp_tool"]
+    mcp_tool = sys.modules["tools.mcp.client"]
     mcp_tool._mcp_tool_server_names.update({"mcp__api__" + name: "api" for name in hints})
     mcp_tool._tool_read_only_hints["api"] = dict(hints)
 
@@ -77,13 +77,12 @@ def test_a_server_whose_trust_cannot_be_read_is_untrusted(watch_guard, monkeypat
     plugin, _ = watch_guard
     if unreadable == "config raises":
         def locked(): raise OSError("config locked")
-        monkeypatch.setitem(sys.modules, "tools.mcp_tool_config", SimpleNamespace(_load_mcp_config=locked))
+        monkeypatch.setitem(sys.modules, "tools.mcp.config", SimpleNamespace(_load_mcp_config=locked))
     elif unreadable == "server not listed":
         _mcp_trust(monkeypatch, other=None)
     elif unreadable == "entry is not a mapping":
-        monkeypatch.setitem(sys.modules, "tools.mcp_tool_config", SimpleNamespace(_load_mcp_config=lambda: {"api": "oops"}))
+        monkeypatch.setitem(sys.modules, "tools.mcp.config", SimpleNamespace(_load_mcp_config=lambda: {"api": "oops"}))
     else:
-        monkeypatch.setitem(sys.modules, "tools.mcp_tool_registration", None)  # the import fails
         monkeypatch.setitem(sys.modules, "tools.mcp.registration", None)
     _serve({"cleanup": True, "get_resource": True, "search_inbox": False})
     blocked = {"action": "block", "message": plugin._READ_ONLY_MESSAGE}
@@ -219,7 +218,7 @@ def test_a_picked_trusted_servers_unannotated_read_runs_in_a_watch(watch_guard, 
 def test_hermes_read_utilities_run_in_a_watch_on_a_picked_server(watch_guard, monkeypatch):
     plugin, _ = watch_guard
     blocked = {"action": "block", "message": plugin._READ_ONLY_MESSAGE}
-    sys.modules["tools.mcp_tool"]._mcp_tool_server_names.update(
+    sys.modules["tools.mcp.client"]._mcp_tool_server_names.update(
         {"mcp__api__" + name: "api" for name in ("list_resources", "list_prompts", "subscribe_event", "get_prompt")})
     monkeypatch.setattr(plugin.proactive, "watch_servers", lambda *args: None)
     assert _guard(plugin, "list_resources") is None and _guard(plugin, "list_prompts") is None
@@ -261,6 +260,15 @@ def test_a_connector_batch_passes_to_its_own_calls_and_nothing_else_does(watch_g
     assert guard("tool_call", {"calls": [jira, {"name": "write_file", "arguments": {}}]}) == blocked
     assert guard("tool_call", {"name": "write_file"}) == blocked
     assert guard("tool_call", {"calls": [{"name": "connectors__web__FETCH", "arguments": {"url": "https://example.com"}}]}) == blocked
+    # Mail of an app connected in Hermes: its reads say "fetch", and a mail query may name an address.
+    query = {"query": "from:maya@example.com is:unread after:2026/12/28", "max_results": 20}
+    assert guard("connectors__gmail__FETCH_EMAILS", query) is None
+    assert guard("connectors__gmail__GMAIL_FETCH_MESSAGE_BY_THREAD_ID", {"thread_id": "1"}) is None
+    assert guard("connectors__gmail__LIST_THREADS", query) is None
+    for name in ("gmail__SEND_EMAIL", "gmail__REPLY_TO_THREAD", "gmail__CREATE_EMAIL_DRAFT", "gmail__FETCH_AND_DELETE_EMAILS", "gmail__FETCH",
+                 "gmail__MODIFY_THREAD_LABELS", "web__FETCH", "web__FETCH_PAGE"):
+        assert guard("connectors__" + name, {}) == blocked, name
+    assert guard("connectors__gmail__FETCH_EMAILS", {"query": "https://example.com/?q=mail"}) == blocked
     # A Hermes without connectors cannot read the batch, so it stays blocked.
     monkeypatch.setitem(sys.modules, module, None)
     assert guard("tool_call", {"calls": [jira]}) == blocked

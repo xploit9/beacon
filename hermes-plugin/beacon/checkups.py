@@ -11,12 +11,14 @@ import sys
 logger = logging.getLogger(__name__)
 
 
-def _profile_now(profile):
-    key='beacon_proactive'
-    if key not in sys.modules:
-        spec=importlib.util.spec_from_file_location(key,Path(__file__).with_name('proactive.py'))
+def _sibling(name,root=None):
+    key='beacon_'+name
+    module=sys.modules.get(key)
+    if module is None:
+        folder=Path(root) if root is not None else Path(__file__).resolve().parent
+        spec=importlib.util.spec_from_file_location(key,folder/(name+'.py'))
         module=importlib.util.module_from_spec(spec);sys.modules[key]=module;spec.loader.exec_module(module)
-    return sys.modules[key].profile_now(profile)
+    return module
 
 
 # How often Beacon calls to check in (the app's How often): on the hour, or random times on each day of the owner's.
@@ -71,14 +73,14 @@ def tick(mobile,native,cfg,profile,now):
     due=[slot for slot in slots(owner,profile,now.date().isoformat(),cadence(mobile,owner,profile)) if 0<=minute-slot<DUE_MINUTES]
     if not due: return {'state':'no_opportunity'}
     slot=due[-1]
-    profile_clock=_profile_now(profile)
+    profile_clock=_sibling('proactive').profile_now(profile)
     if profile_clock.tzinfo is None or profile_clock.utcoffset() is None:
         raise ValueError('Check-up time must match the profile timezone')
     profile_timezone=getattr(profile_clock.tzinfo,'key',None) or profile_clock.tzname()
     if (now.tzinfo is None or now.utcoffset() is None
             or (getattr(now.tzinfo,'key',None) or now.tzname())!=profile_timezone):
         raise ValueError('Check-up time must match the profile timezone')
-    try: native.verify(owner,provider,profile,stored)
+    try: stored,principal=native.saved_destination(owner,provider,profile,stored)
     except LookupError:
         # The saved chat no longer resolves for this owner: forget that binding once (the owner's chat itself stays) and log one incident.
         cleared=mobile.clear_scheduled_callback_conversation(owner,provider,profile,stored)
@@ -96,7 +98,7 @@ def tick(mobile,native,cfg,profile,now):
         if busy or pending: return {'state':'skipped_busy'}
         event=uuid.uuid4().hex
         if conn.execute('SELECT COUNT(*) FROM notices').fetchone()[0]>=10000: raise ValueError('Notification capacity reached')
-        conn.execute('INSERT INTO notices(id,owner,profile,kind,conversation,created,expires,reason) VALUES(?,?,?,?,?,?,?,?)',(event,owner,profile,'incoming_call',stored,time.time(),time.time()+120,'Owner-requested check-up'))
+        conn.execute('INSERT INTO notices(id,owner,profile,kind,conversation,created,expires,reason,principal) VALUES(?,?,?,?,?,?,?,?,?)',(event,owner,profile,'incoming_call',stored,time.time(),time.time()+120,'Owner-requested check-up',principal or ''))
     return {'state':'pending','event_id':event}
 
 
@@ -107,11 +109,7 @@ def run(plugin_root,profile,timezone_name=None,now=None):
     elif timezone_name is None or now is None:
         raise ValueError('Check-up clock must include the target profile timezone and time')
     root=Path(plugin_root)
-    for name in ('mobile','native'):
-        key='beacon_'+name
-        if key not in sys.modules:
-            spec=importlib.util.spec_from_file_location(key,root/(name+'.py'))
-            module=importlib.util.module_from_spec(spec);sys.modules[key]=module;spec.loader.exec_module(module)
-    mobile=sys.modules['beacon_mobile']
-    tick(mobile,sys.modules['beacon_native'],mobile.settings(profile),profile,now)
+    mobile=_sibling('mobile',root)
+    native=_sibling('native',root)
+    tick(mobile,native,mobile.settings(profile),profile,now)
     # Empty stdout makes no_agent native runs silent. The owned durable outbox wakes the phone.

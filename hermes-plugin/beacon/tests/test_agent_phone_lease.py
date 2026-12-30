@@ -41,7 +41,6 @@ def test_agent_holds_a_fresh_phone(phone):
     current = lease.get()
     assert current.holder == lease_mod.AGENT and current.epoch == 0
     assert not (folder / 'run' / 'lease.json').exists()  # nothing written until something changes
-    assert lease.assert_agent_may_act().epoch == 0
     assert not lease.view_open()
 
 
@@ -73,19 +72,6 @@ def test_release_only_by_the_holder_and_only_for_the_epoch_judged(phone):
     assert lease.release().epoch == back.epoch
 
 
-def test_agent_is_refused_while_the_owner_holds_and_old_epochs_are_void(phone):
-    lease, _, _ = phone
-    admitted = lease.assert_agent_may_act()
-    lease.acquire('v-a')
-    with pytest.raises(lease_mod.OwnerHasPhone) as refused:
-        lease.assert_agent_may_act()
-    assert 'The owner is setting up your phone' in str(refused.value)
-    assert not lease.still(admitted.epoch)
-    lease.release('v-a')
-    assert not lease.still(admitted.epoch)  # control changed under the action, even though the agent holds again
-    assert lease.still(lease.assert_agent_may_act().epoch)
-
-
 @pytest.mark.parametrize('content', ['{not json', '{"holder": "robot", "epoch": 1}', '[1, 2]', '{"holder": "agent", "epoch": "1"}',
                                      '{"holder": "agent", "epoch": 1, "bogus": 2}'])
 def test_unreadable_or_corrupt_file_fails_closed(phone, content):
@@ -98,8 +84,6 @@ def test_unreadable_or_corrupt_file_fails_closed(phone, content):
         assert current.holder == lease_mod.AGENT
         return
     assert current.holder == lease_mod.HUMAN and current.viewer_id == 'unreadable-lease'
-    with pytest.raises(lease_mod.OwnerHasPhone):
-        lease.assert_agent_may_act()
     # a corrupt lease never times out on its own; a hand-back without a viewer repairs it
     assert lease.release().holder == lease_mod.AGENT
     assert json.loads((folder / 'run' / 'lease.json').read_text(encoding='utf-8'))['holder'] == 'agent'
@@ -154,21 +138,6 @@ def test_input_keeps_the_lease_and_is_written_at_most_every_ten_seconds(phone):
     clock.now += lease_mod.IDLE_SECONDS - 1
     assert lease.holds('v-a')
     assert lease.note_input('v-b') == (False, None)
-
-
-def test_listeners_hear_transitions_but_not_quiet_input_notes(phone):
-    lease, clock, _ = phone
-    heard = []
-    off = lease.on_change(lambda value: heard.append((value.holder, value.epoch)))
-    lease.acquire('v-a')
-    clock.now += 30
-    lease.note_input('v-a')
-    lease.went_away('v-a')
-    clock.now += lease_mod.AWAY_SECONDS + 1
-    lease.get()
-    off()
-    lease.acquire('v-b')
-    assert heard == [('human', 1), ('agent', 2)]
 
 
 def test_public_view_never_shows_the_viewer_id(phone):

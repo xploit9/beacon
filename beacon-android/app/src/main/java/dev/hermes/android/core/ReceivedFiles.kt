@@ -1,5 +1,7 @@
 package dev.hermes.android.core
 
+import dev.hermes.android.phone.joinDots
+
 import java.util.Locale
 
 /**
@@ -45,8 +47,10 @@ private const val TRAILING_PUNCTUATION = ".,;:!?"
 /** One `MEDIA:` tag in reply text: the path it names, and the characters it takes ([start], [end) exclusive). */
 internal data class MediaTag(val path: String, val start: Int, val end: Int)
 
+private val pathDot by lazy { Regex("\\.[^.]") }
+
 /** Whether a value can name a file: a separator, or a dot with something after it (parts.ts isPlausibleMediaPath). */
-private fun plausiblePath(value: String) = '/' in value || '\\' in value || Regex("\\.[^.]").containsMatchIn(value)
+private fun plausiblePath(value: String) = '/' in value || '\\' in value || pathDot.containsMatchIn(value)
 
 /** Every `MEDIA:` tag in [text], in order. A bare tag gives back the sentence punctuation after it; a quoted one keeps every character inside its quotes. */
 internal fun mediaTags(text: String): List<MediaTag> {
@@ -71,8 +75,7 @@ internal fun mediaTags(text: String): List<MediaTag> {
  */
 internal fun localFileLinkPath(destination: String): String? {
     val value = destination.trim()
-    val windows = Regex("^[A-Za-z]:[\\\\/]").containsMatchIn(value)
-    if (!windows && !value.startsWith("~/") && !(value.startsWith("/") && !value.startsWith("//"))) return null
+    if (!hasDriveRoot(value) && !value.startsWith("~/") && !(value.startsWith("/") && !value.startsWith("//"))) return null
     if (value.startsWith("/api/") || value.startsWith("/session/") || '?' in value || '#' in value || value.any { it.isISOControl() }) return null
     return value.takeIf { receivedFileExtension(receivedFileName(it)) in MEDIA_DELIVERY_EXTS }
 }
@@ -146,8 +149,9 @@ internal fun receivedFileCategory(name: String): FileCategory = when (receivedFi
 }
 
 /** The type as a person reads it on the card: the extension (PDF, DOCX, CSV), or File when it has none. */
-internal fun receivedFileType(name: String): String = receivedFileExtension(name).uppercase(Locale.ROOT).ifEmpty { "File" }
+internal fun receivedFileType(name: String, unknown: String = "File"): String = receivedFileExtension(name).uppercase(Locale.ROOT).ifEmpty { unknown }
 
+private val serverMediaType by lazy { Regex("[a-z0-9.+-]+/[a-z0-9.+-]+") }
 private val knownMime = mapOf(
     "pdf" to "application/pdf", "png" to "image/png", "jpg" to "image/jpeg", "jpeg" to "image/jpeg", "gif" to "image/gif", "webp" to "image/webp",
     "bmp" to "image/bmp", "tiff" to "image/tiff", "svg" to "image/svg+xml", "heic" to "image/heic", "avif" to "image/avif",
@@ -170,25 +174,34 @@ private val knownMime = mapOf(
 /** The type other apps are told: the name's own type first (Hermes may say application/octet-stream for anything it does not know), then Hermes' word, then a plain byte stream. */
 internal fun receivedFileMime(name: String, serverMime: String = ""): String =
     knownMime[receivedFileExtension(name)]
-        ?: serverMime.substringBefore(';').trim().lowercase(Locale.ROOT).takeIf { Regex("[a-z0-9.+-]+/[a-z0-9.+-]+").matches(it) && it != "application/octet-stream" }
+        ?: serverMime.substringBefore(';').trim().lowercase(Locale.ROOT).takeIf { serverMediaType.matches(it) && it != "application/octet-stream" }
         ?: "application/octet-stream"
 
 /** A package that would install an app is saved or shared, never opened from a chat with one tap. */
-internal fun receivedFileOpens(name: String): Boolean = receivedFileExtension(name) !in setOf("apk", "apks", "xapk", "aab")
+internal fun receivedFileOpens(name: String): Boolean = when (receivedFileExtension(name)) {
+    "apk", "apks", "xapk", "aab" -> false
+    else -> true
+}
 
-internal fun formatFileSize(bytes: Long): String {
+internal fun formatFileSize(bytes: Long, locale: Locale): String {
     if (bytes < 0) return ""
-    if (bytes < 1000) return "$bytes B"
+    val number = java.text.NumberFormat.getNumberInstance(locale).apply {
+        isGroupingUsed = false
+        roundingMode = java.math.RoundingMode.HALF_UP
+    }
+    if (bytes < 1000) return "${number.format(bytes)} B"
     val units = listOf("KB", "MB", "GB", "TB")
     var value = bytes / 1000.0
     var unit = 0
     while (value >= 1000 && unit < units.lastIndex) { value /= 1000; unit++ }
-    val shown = if (value >= 100 || unit == 0) String.format(Locale.ROOT, "%.0f", value) else String.format(Locale.ROOT, "%.1f", value).removeSuffix(".0")
+    number.maximumFractionDigits = if (value >= 100 || unit == 0) 0 else 1
+    val shown = number.format(java.math.BigDecimal.valueOf(value))
     return "$shown ${units[unit]}"
 }
 
 /** The card's second line: type and, once known, size ("PDF · 24 KB"). */
-internal fun receivedFileDetail(name: String, size: Long?): String = listOfNotNull(receivedFileType(name), size?.takeIf { it >= 0 }?.let(::formatFileSize)).joinToString(" · ")
+internal fun receivedFileDetail(name: String, size: Long?, locale: Locale, unknown: String = "File"): String =
+    listOfNotNull(receivedFileType(name, unknown), size?.takeIf { it >= 0 }?.let { formatFileSize(it, locale) }).joinDots()
 
 /**
  * Why a file could not be fetched, as the card says it. Hermes answers 404 for a file that is gone, 403 for one the profile may not read and
@@ -232,13 +245,15 @@ internal fun safeLocalFileName(name: String): String {
 }
 
 private const val LOCAL_NAME_BYTES = 200
+private val encodedFileName by lazy { Regex("filename\\*\\s*=\\s*([^;]+)", RegexOption.IGNORE_CASE) }
+private val plainFileName by lazy { Regex("filename\\s*=\\s*\"?([^\";]+)\"?", RegexOption.IGNORE_CASE) }
 
 /** The Content-Disposition filename Hermes sends (Starlette FileResponse: filename*=utf-8''… or filename="…"). */
 internal fun contentDispositionName(header: String?): String? {
     if (header.isNullOrBlank()) return null
-    Regex("filename\\*\\s*=\\s*([^;]+)", RegexOption.IGNORE_CASE).find(header)?.groupValues?.get(1)?.trim()?.let { value ->
+    encodedFileName.find(header)?.groupValues?.get(1)?.trim()?.let { value ->
         val encoded = value.substringAfter("''", value).trim('"')
         runCatching { java.net.URLDecoder.decode(encoded.replace("+", "%2B"), "UTF-8") }.getOrNull()?.takeIf(String::isNotBlank)?.let { return receivedFileName(it) }
     }
-    return Regex("filename\\s*=\\s*\"?([^\";]+)\"?", RegexOption.IGNORE_CASE).find(header)?.groupValues?.get(1)?.trim()?.takeIf(String::isNotBlank)?.let(::receivedFileName)
+    return plainFileName.find(header)?.groupValues?.get(1)?.trim()?.takeIf(String::isNotBlank)?.let(::receivedFileName)
 }

@@ -23,7 +23,7 @@ class AssistQueuedAskTest {
         assertFalse("another question", queuedInBox(listOf(QueuedMessage("Something else", state = "queued", outcome = OFFLINE_OUTCOME)), question))
         assertFalse(queuedInBox(emptyList(), question))
 
-        val asked = reduce(reduce(reduce(AssistOverlayState(), OverlayEvent.Show(fresh = true, callActive = false)), OverlayEvent.Summoned), OverlayEvent.Asked(question, false, ""))
+        val asked = reduce(reduce(reduce(AssistOverlayState(), OverlayEvent.Show(fresh = true, callActive = false)), OverlayEvent.Summoned), OverlayEvent.Asked(question, false))
         val queued = reduce(asked, OverlayEvent.NotSent).copy(line = OverlayLine.Queued)
         assertFalse("it stops thinking", queued.ask!!.streaming)
         assertEquals(LineAction.Open, lineAction(OverlayLine.Queued))
@@ -32,6 +32,6 @@ class AssistQueuedAskTest {
         val app = requireNotNull(listOf(".", "app", "beacon-android/app").map { File(it) }.firstOrNull { File(it, "src/main/assets/native-locales.json").isFile })
         val ask = File(app, "src/main/java/dev/hermes/android/assist/AssistOverlayController.kt").readText().replace("\r\n", "\n")
         assertTrue("ask() hands the question back (notSent) only when the box does not hold it",
-            ask.contains("if (accepted == null) { if (queuedInBox(model.chat.value.queued, question)) state = reduce(state, OverlayEvent.NotSent).copy(line = OverlayLine.Queued) else notSent() }"))
+            ask.contains("if (accepted == null) { if (queuedInBox(model.chat.value.queued, question)) state = reduce(state, OverlayEvent.NotSent).copy(line = OverlayLine.Queued) else back() }"))
     }
 }

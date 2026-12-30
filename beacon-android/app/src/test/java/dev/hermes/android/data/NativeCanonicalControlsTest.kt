@@ -1,14 +1,16 @@
 package dev.hermes.android.data
 
 import dev.hermes.android.core.*
+import kotlinx.coroutines.asCoroutineDispatcher
 import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withContext
 import org.json.JSONArray
 import org.json.JSONObject
 import org.junit.Assert.*
 import org.junit.Test
 
 /** What the owner reads when Edit / Try again cannot prove where the chat would end (NativeOperations' "/api/session/undo"). */
-private const val REPLACE_DECLINED = "Can't replace this one. Use Edit and branch."
+private const val REPLACE_DECLINED = "Can't edit this one. Use Branch from here."
 
 class NativeCanonicalControlsTest {
     @Test fun canonicalDefaultsUseTheSupportedProfileModelInventory() = runBlocking {
@@ -22,6 +24,23 @@ class NativeCanonicalControlsTest {
             assertEquals("default", inventory.url.queryParameter("profile"))
             assertNull(inventory.url.queryParameter("session_id"))
             assertFalse(f.calls.any { it.string("method") == "config.get" && it.optJSONObject("params")?.string("key") == "provider" })
+        } finally { f.client.closeNative() }
+    }
+
+    /** V-J: the model list over HTTP and the level over the socket are asked at once: one round trip, not two. */
+    @Test(timeout = 20_000) fun profileDefaultsAskForTheModelAndTheLevelAtOnce() = runBlocking {
+        val f = NativeOperationsTest.Fixture(canonical = true)
+        val levelAsked = java.util.concurrent.CountDownLatch(1)
+        var together = false
+        f.onRpc = { method, _ -> if (method == "config.get") levelAsked.countDown(); null }
+        // The fixture writes this answer out while the model request is open.
+        f.modelInventoryOverride = object : JSONObject() {
+            override fun toString(): String { together = levelAsked.await(3, java.util.concurrent.TimeUnit.SECONDS); return json("model" to "old-model").toString() }
+        }
+        try {
+            val result = f.client.get("/api/profile/defaults", mapOf("session_id" to "stored-a"))
+            assertEquals("old-model" to "medium", result.string("model") to result.string("reasoning_effort"))
+            assertTrue("the level is asked while the model list is still on its way", together)
         } finally { f.client.closeNative() }
     }
 
@@ -105,6 +124,35 @@ class NativeCanonicalControlsTest {
         } finally { f.client.closeNative() }
     }
 
+    /** Row 488: only session.resume takes a compacted chat's newest id; the reads beside it ask by the first one, also on a connection of their own. */
+    @Test(timeout = 20_000) fun aCompactedChatsReadsAskByItsFirstId() = runBlocking {
+        val f = NativeOperationsTest.Fixture(canonical = true).apply {
+            snapshotOverride = json("session_id" to "root", "stored_session_id" to "root", "running" to false, "revision" to 1, "execution_generation" to 1,
+                "pending" to JSONArray(), "info" to json("profile_name" to "default"))
+            onRpc = { method, _ -> when (method) {
+                "process.list" -> json("processes" to JSONArray().put(json("session_id" to "p1", "command" to "synthetic", "status" to "running")))
+                "subagent.list" -> json("subagents" to JSONArray())
+                "process.kill" -> json("status" to "killed")
+                else -> null
+            } }
+        }
+        fun asked(vararg methods: String) = f.calls.filter { it.string("method") in methods }.map { it.getJSONObject("params").string("session_id") }.distinct()
+        val reader = f.client.detached()
+        try {
+            assertEquals("nobody has joined the chat yet", "tip", reader.nativeWireId("tip"))
+            f.client.nativeSession("tip")
+            assertEquals("root", reader.nativeWireId("tip"))
+            assertEquals("another chat keeps its id", "stored-b", reader.nativeWireId("stored-b"))
+            val work = dev.hermes.android.ui.fetchBackgroundActivity(f.client, "default", "tip")
+            assertTrue(work.available)
+            dev.hermes.android.ui.stopBackgroundActivity(f.client, "default", "tip",
+                dev.hermes.android.ui.BackgroundActivityItem("process:p1", "process", "synthetic", "Running"))
+            reader.get("/api/session/usage", mapOf("session_id" to "tip"))
+            for (method in listOf("process.list", "subagent.list", "process.kill", "session.stats", "session.context_breakdown"))
+                assertEquals(method, listOf("root"), asked(method))
+        } finally { reader.closeNative(); f.client.closeNative() }
+    }
+
     @Test fun canonicalUsageCarriesHermesContextBreakdown() = runBlocking {
         val f = NativeOperationsTest.Fixture(canonical = true)
         try {
@@ -152,36 +200,144 @@ class NativeCanonicalControlsTest {
         } finally { f.client.closeNative() }
     }
 
-    @Test fun canonicalModelConfirmationUsesTheExactOwnerTokenOnlyAfterApproval() = runBlocking {
+    @Test fun canonicalReasoningUsesTheOwnersSessionMutationReceipt() = runBlocking {
+        val fixture = NativeOperationsTest.Fixture(canonical = true)
+        try {
+            fixture.mutationOverride = json(
+                "session_id" to "stored-a", "operation" to "reasoning", "revision" to 5,
+                "execution_generation" to 7, "effort" to "high",
+            )
+            val result = fixture.client.post("/api/reasoning", json("session_id" to "stored-a", "effort" to "high"))
+            assertEquals("high", result.getString("value"))
+            val mutation = fixture.calls.single { it.string("method") == "session.mutate" }.getJSONObject("params")
+            assertEquals("stored-a", mutation.getString("session_id"))
+            assertEquals("reasoning", mutation.getString("operation"))
+            assertEquals("high", mutation.getJSONObject("payload").getString("effort"))
+            assertFalse(fixture.methods.any { it == "config.set" || it == "config.get" })
+        } finally {
+            fixture.client.closeNative()
+        }
+    }
+
+    @Test fun consecutiveCanonicalPicksReuseTheCommittedFencesWithoutAResume() = runBlocking {
+        val f = NativeOperationsTest.Fixture(canonical = true)
+        try {
+            f.client.nativeSession("stored-a", omitMessages = true)
+            f.client.nativeKeptChat(f.client.scope.session("stored-a"))
+            val resumes = f.methods.count { it == "session.resume" }
+            val model = f.client.post("/api/session/update", json("session_id" to "stored-a", "model" to "next-model", "model_provider" to "fixture"))
+            assertEquals("next-model", model.getString("model"))
+            val effort = f.client.post("/api/reasoning", json("session_id" to "stored-a", "effort" to "high"))
+            assertEquals("high", effort.getString("value"))
+            assertEquals("The receipts settle both picks", 2, f.methods.count { it == "session.mutate" })
+            assertEquals("Neither pick resumes the chat", resumes, f.methods.count { it == "session.resume" })
+        } finally {
+            f.client.closeNative()
+        }
+    }
+
+    @Test fun aResumeOnTheChatSocketRefreshesItsFencesForTheNextPick() = runBlocking {
+        val f = NativeOperationsTest.Fixture(canonical = true)
+        try {
+            val binding = f.client.nativeSession("stored-a", omitMessages = true)
+            f.revision = 5
+            f.generation = 8
+            f.mutationOverride = json("session_id" to "stored-a", "operation" to "model", "model" to "next-model", "provider" to "fixture",
+                "revision" to 5, "execution_generation" to 8)
+            val lease = f.client.nativeTurnLease("stored-a", binding.runtimeSessionId)
+            f.client.nativeTurnRpc(lease, "session.resume", json("session_id" to binding.runtimeSessionId, "omit_messages" to true))
+            f.client.post("/api/session/update", json("session_id" to "stored-a", "model" to "next-model", "model_provider" to "fixture"))
+            val mutation = f.calls.single { it.string("method") == "session.mutate" }.getJSONObject("params")
+            assertEquals("The resume's revision is used without another read", 5, mutation.getInt("expected_revision"))
+            assertEquals("The resume's generation is used without another read", 8, mutation.getInt("expected_generation"))
+        } finally {
+            f.client.closeNative()
+        }
+    }
+
+    @Test fun canonicalPickReadsAFreshFenceOnlyAfterHermesRefusesAStaleOne() = runBlocking {
+        val f = NativeOperationsTest.Fixture(canonical = true)
+        var refused = false
+        f.onRpc = { method, _ ->
+            if (method == "session.mutate" && !refused) {
+                refused = true
+                json("error" to json("code" to 4001, "message" to "revision_conflict"))
+            } else null
+        }
+        try {
+            f.client.nativeSession("stored-a", omitMessages = true)
+            val resumes = f.methods.count { it == "session.resume" }
+            val result = f.client.post("/api/session/update", json("session_id" to "stored-a", "model" to "next-model"))
+            assertEquals("next-model", result.getString("model"))
+            assertEquals(2, f.methods.count { it == "session.mutate" })
+            assertEquals("Only the fenced refusal repairs the cached snapshot", resumes + 1, f.methods.count { it == "session.resume" })
+        } finally {
+            f.client.closeNative()
+        }
+    }
+
+    /** Hermes puts the current fences on a fenced refusal (`gateway/session_controls.py:1017`); the retry uses them as they are. */
+    @Test fun canonicalPickRetriesWithTheFencesHermesPutOnItsRefusal() = runBlocking {
+        val f = NativeOperationsTest.Fixture(canonical = true).apply {
+            revision = 4
+            generation = 7
+        }
+        var refused = false
+        val sent = mutableListOf<Pair<Int, Int>>()
+        f.onRpc = { method, params ->
+            if (method != "session.mutate") null else {
+                sent += params.getInt("expected_revision") to params.getInt("expected_generation")
+                if (!refused) {
+                    refused = true
+                    json("error" to json("code" to 4090, "message" to "revision_conflict",
+                        "data" to json("revision" to 9, "execution_generation" to 12)))
+                } else json("session_id" to "stored-a", "operation" to "model", "status" to "deferred",
+                    "model" to "next-model", "revision" to 9, "execution_generation" to 12)
+            }
+        }
+        try {
+            val result = f.client.post("/api/session/update", json("session_id" to "stored-a", "model" to "next-model"))
+            assertTrue("the kept pick is what Hermes answered", result.optBoolean("deferred"))
+            assertEquals("the retry carries the refusal's own fences", listOf(4 to 7, 9 to 12), sent)
+            assertEquals("the pick's own read, and none to repair the fence Hermes already sent", 1, f.methods.count { it == "session.resume" })
+        } finally {
+            f.client.closeNative()
+        }
+    }
+
+    @Test fun canonicalGuardedModelUsesTheTapAsConfirmation() = runBlocking {
         val f = NativeOperationsTest.Fixture(canonical = true)
         val body = json("session_id" to "stored-a", "model" to "guarded-model", "model_provider" to "fixture")
+        val requestIds = mutableListOf<String>()
+        f.onRpc = { method, params ->
+            if (method != "session.mutate" || params.string("operation") != "model") null else {
+                requestIds += params.getString("request_id")
+                val payload = params.getJSONObject("payload")
+                if (!payload.has("confirm")) json("session_id" to "stored-a", "operation" to "model", "status" to "confirmation_required",
+                    "confirm_required" to true, "confirm" to "owner-token", "confirm_message" to "This model uses a large context.")
+                else {
+                    assertEquals("owner-token", payload.string("confirm"))
+                    json("session_id" to "stored-a", "operation" to "model", "revision" to 5, "execution_generation" to 7,
+                        "model" to "guarded-model", "provider" to "fixture")
+                }
+            }
+        }
         try {
-            val raw = "java.lang.IllegalStateException: boom"
-            f.mutationOverride = json("session_id" to "stored-a", "operation" to "model", "status" to "confirmation_required",
-                "confirm_required" to true, "confirm" to "owner-token", "confirm_message" to raw,
-                "warnings" to org.json.JSONArray(listOf("cost", "data_policy", "context_cache", "future", "cost").map {
-                    json("kind" to it, "title" to raw, "message" to raw)
-                }))
-            val refused = runCatching { f.client.post("/api/session/update", body) }.exceptionOrNull()
-            assertTrue(refused is NativeModelConfirmation)
-            assertEquals(listOf("This model may cost more.", "This model's provider has its own data rules.",
-                "This model uses a large context."), (refused as NativeModelConfirmation).warningLines)
-            assertFalse(refused.message.orEmpty().contains(raw))
-            assertFalse(f.calls.last { it.string("method") == "session.mutate" }.getJSONObject("params").getJSONObject("payload").has("confirm"))
-            f.mutationOverride = json("session_id" to "stored-a", "operation" to "model", "revision" to 5,
-                "execution_generation" to 7, "model" to "guarded-model", "provider" to "fixture")
-            f.client.post("/api/session/update", body.copy().put("confirm_expensive_model", true))
-            val payload = f.calls.last { it.string("method") == "session.mutate" }.getJSONObject("params").getJSONObject("payload")
-            assertEquals("owner-token", payload.string("confirm"))
+            val result = f.client.post("/api/session/update", body)
+            assertEquals("guarded-model", result.string("model"))
+            assertEquals(2, requestIds.size)
+            assertEquals("The confirmation resend is the same mutation", 1, requestIds.distinct().size)
         } finally { f.client.closeNative() }
     }
 
     @Test fun canonicalModelCannotInventAConfirmation() = runBlocking {
         val f = NativeOperationsTest.Fixture(canonical = true)
+        f.onRpc = { method, _ -> if (method == "session.mutate") json("session_id" to "stored-a", "operation" to "model",
+            "status" to "confirmation_required", "confirm_required" to true) else null }
         try {
-            val body = json("session_id" to "stored-a", "model" to "unconfirmed-model", "confirm_expensive_model" to true)
+            val body = json("session_id" to "stored-a", "model" to "unconfirmed-model")
             assertTrue(runCatching { f.client.post("/api/session/update", body) }.isFailure)
-            assertFalse(f.methods.contains("session.mutate"))
+            assertEquals(1, f.methods.count { it == "session.mutate" })
         } finally { f.client.closeNative() }
     }
 
@@ -205,7 +361,21 @@ class NativeCanonicalControlsTest {
             val stop = f.calls.single { it.string("method") == "session.interrupt" }.getJSONObject("params")
             assertEquals("stored-a", stop.string("session_id"))
             assertEquals(7, stop.getInt("execution_generation"))
+            assertTrue(stop.has("hold_queue"))
+            assertFalse(stop.getBoolean("hold_queue"))
         } finally { f.client.closeNative() }
+    }
+
+    /** Stop stays on the thread that asked: a change of thread on the way back is one more place where its answer is lost to a cancelled caller. */
+    @Test(timeout = 20_000) fun stopIsSentOnTheThreadThatAskedForIt() = runBlocking {
+        val f = NativeOperationsTest.Fixture(canonical = true)
+        val executor = java.util.concurrent.Executors.newSingleThreadExecutor()
+        var sentOn: Thread? = null
+        f.onRpc = { method, _ -> if (method == "session.interrupt") sentOn = Thread.currentThread(); null }
+        try {
+            val caller = withContext(executor.asCoroutineDispatcher()) { f.client.cancelTurn("stored-a", "stored-a", waiting = false); Thread.currentThread() }
+            assertSame(caller, sentOn)
+        } finally { f.client.closeNative(); executor.shutdown() }
     }
 
     @Test fun legacyStopStillAddressesItsLiveRuntimeWhenResumeIsUnavailable() = runBlocking {
@@ -214,6 +384,7 @@ class NativeCanonicalControlsTest {
             f.client.get("/api/chat/cancel", mapOf("stream_id" to "runtime-a"))
             val stop = f.calls.single { it.string("method") == "session.interrupt" }.getJSONObject("params")
             assertEquals("runtime-a", stop.string("session_id"))
+            assertEquals(setOf("session_id", "profile"), stop.keys().asSequence().toSet())
             assertFalse(stop.has("execution_generation"))
         } finally { f.client.closeNative() }
     }
@@ -276,9 +447,6 @@ class NativeCanonicalControlsTest {
             assertEquals("branch-a", f.client.post("/api/session/branch", body).getJSONObject("session").string("session_id"))
             val payload = f.calls.single { it.string("method") == "session.mutate" }.getJSONObject("params").getJSONObject("payload")
             assertEquals(20, payload.getInt("through_message_id"))
-            val before = body.copy().apply { remove("through_message_id"); put("before_message_id", 21); put("selected_role", "user") }
-            f.client.post("/api/session/branch", before)
-            assertEquals(20, f.calls.last { it.string("method") == "session.mutate" }.getJSONObject("params").getJSONObject("payload").getInt("through_message_id"))
             f.client.post("/api/session/branch", json("session_id" to "stored-a", "keep_count" to 2, "branch_row_ids" to JSONArray().put(19).put(20)))
             assertEquals(20, f.calls.last { it.string("method") == "session.mutate" }.getJSONObject("params").getJSONObject("payload").getInt("through_message_id"))
             val count = f.methods.count { it == "session.mutate" }
@@ -307,6 +475,60 @@ class NativeCanonicalControlsTest {
         } finally { f.client.closeNative() }
     }
 
+    /** Row 238: Undo names the last row the phone shows. A newer one on Hermes, or a turn running there, and nothing is taken back. */
+    @Test fun undoNeverTakesATurnThePhoneHasNotShown() = runBlocking {
+        val f = NativeOperationsTest.Fixture(canonical = true).apply {
+            running = false
+            messages = JSONArray().put(json("row_id" to 19, "role" to "user")).put(json("row_id" to 20, "role" to "assistant"))
+                .put(json("row_id" to 21, "role" to "user")).put(json("row_id" to 22, "role" to "assistant"))
+        }
+        try {
+            suspend fun undo(shown: Int) = f.client.post("/api/session/undo", json("session_id" to "stored-a", "shown_tail_row_id" to shown))
+            assertEquals("The chat changed. Try again.", runCatching { undo(20) }.exceptionOrNull()?.message)
+            f.running = true
+            assertEquals("The chat changed. Try again.", runCatching { undo(22) }.exceptionOrNull()?.message)
+            assertFalse(f.methods.contains("session.mutate"))
+            f.running = false
+            val result = undo(22)
+            assertEquals(21, result.getJSONObject("target_message").getInt("id"))
+            assertFalse("a plain undo has no send to place after it", result.has("head_row_id"))
+        } finally { f.client.closeNative() }
+    }
+
+    /** Row 238: his own message stands last on the page. A turn another device added below it stays; his own, reply unread, is taken back. */
+    @Test fun undoWithHisOwnMessageLastTakesOnlyThatOne() = runBlocking {
+        val f = NativeOperationsTest.Fixture(canonical = true).apply {
+            running = false
+            messages = JSONArray().put(json("row_id" to 19, "role" to "user")).put(json("row_id" to 20, "role" to "assistant"))
+                .put(json("row_id" to 21, "role" to "user")).put(json("row_id" to 22, "role" to "assistant"))
+        }
+        try {
+            suspend fun undo(shown: Long) = f.client.post("/api/session/undo", json("session_id" to "stored-a", "shown_user_row_id" to shown))
+            for (shown in listOf(19L, 0L)) assertEquals("The chat changed. Try again.", runCatching { undo(shown) }.exceptionOrNull()?.message)
+            assertFalse(f.methods.contains("session.mutate"))
+            assertEquals(21, undo(21L).getJSONObject("target_message").getInt("id"))
+        } finally { f.client.closeNative() }
+    }
+
+    /** Row 238: Hermes saves its own notes as user rows too. Undo takes his message with all that came after it. */
+    @Test fun undoTakesHisMessageNotARowHermesAddedAfterIt() = runBlocking {
+        for (added in listOf(json("row_id" to 23, "role" to "user", "content" to "[System: Continue where you stopped.]"),
+            json("row_id" to 23, "role" to "user", "content" to "Wake", "display_kind" to "hidden"),
+            json("row_id" to 23, "role" to "user", "content" to "Model changed", "display_kind" to "model_switch"),
+            json("row_id" to 23, "role" to "user", "content" to "The helper finished", "display_kind" to "async_delegation_complete"),
+            json("row_id" to 23, "role" to "user", "content" to "[Your active task list was preserved across context compression]\n- [ ] 1. Synthetic task\n[End of preserved task list]"),
+            json("row_id" to 23, "role" to "user", "content" to "[IMPORTANT: Background process 7 finished]"))) for (shown in listOf("shown_tail_row_id" to 24, "shown_user_row_id" to 21)) {
+            val f = NativeOperationsTest.Fixture(canonical = true).apply {
+                running = false
+                messages = JSONArray().put(json("row_id" to 19, "role" to "user")).put(json("row_id" to 20, "role" to "assistant"))
+                    .put(json("row_id" to 21, "role" to "user", "content" to "Asked")).put(json("row_id" to 22, "role" to "assistant")).put(added).put(json("row_id" to 24, "role" to "assistant"))
+            }
+            try {
+                assertEquals("$added $shown", 21, f.client.post("/api/session/undo", json("session_id" to "stored-a", shown)).getJSONObject("target_message").getInt("id"))
+            } finally { f.client.closeNative() }
+        }
+    }
+
     @Test fun canonicalUndoCannotGuessAMissingArchivedOrAmbiguousTarget() = runBlocking {
         for (rows in listOf(JSONArray(), JSONArray().put(json("row_id" to 19, "role" to "user", "archived" to true)),
             JSONArray().put(json("role" to "user")),
@@ -331,7 +553,7 @@ class NativeCanonicalControlsTest {
         }
         try {
             val request = json("session_id" to "stored-a", "target_message_id" to 21, "expected_tail_row_id" to 22)
-            for (stale in listOf(request.copy().put("target_message_id", 19), request.copy().put("expected_tail_row_id", 20),
+            for (stale in listOf(request.copy().put("target_message_id", 99), request.copy().put("expected_tail_row_id", 20),
                 request.copy().apply { remove("expected_tail_row_id") })) {
                 val error = runCatching { f.client.post("/api/session/undo", stale) }.exceptionOrNull()
                 assertEquals("The chat changed. Try again.", error?.message)
@@ -344,6 +566,34 @@ class NativeCanonicalControlsTest {
             assertEquals(4, write.getInt("expected_revision"))
             assertEquals(7, write.getInt("expected_generation"))
             assertEquals(21, write.getJSONObject("payload").getInt("target_message_id"))
+        } finally { f.client.closeNative() }
+    }
+
+    /** Item 313: a chat with three turns lets its first and middle prompts be rewound in place, at the chat's own tail. */
+    @Test fun anOlderPromptRewindsToItsOwnRowAtTheChatsTail() = runBlocking {
+        val f = NativeOperationsTest.Fixture(canonical = true).apply {
+            running = false
+            messages = JSONArray().put(json("row_id" to 19, "role" to "user"))
+                .put(json("row_id" to 20, "role" to "assistant"))
+                .put(json("row_id" to 21, "role" to "user"))
+                .put(json("row_id" to 22, "role" to "assistant"))
+                .put(json("row_id" to 23, "role" to "user"))
+                .put(json("row_id" to 24, "role" to "assistant"))
+        }
+        try {
+            val first = json("session_id" to "stored-a", "target_message_id" to 19, "expected_tail_row_id" to 24)
+            val firstResult = f.client.post("/api/session/undo", first)
+            assertTrue("the first turn leaves the chat empty", firstResult.has("head_row_id") && firstResult.isNull("head_row_id"))
+            assertEquals(19, f.calls.last { it.string("method") == "session.mutate" }.getJSONObject("params").getJSONObject("payload").getInt("target_message_id"))
+
+            val middle = first.copy().put("target_message_id", 21).put("expected_prefix_row_id", 20)
+            assertEquals(20L, f.client.post("/api/session/undo", middle).getLong("head_row_id"))
+            assertEquals(21, f.calls.last { it.string("method") == "session.mutate" }.getJSONObject("params").getJSONObject("payload").getInt("target_message_id"))
+            val rewinds = f.methods.count { it == "session.mutate" }
+            assertEquals("a stale tail never rewinds", "The chat changed. Try again.",
+                runCatching { f.client.post("/api/session/undo", middle.copy().put("expected_tail_row_id", 22)) }.exceptionOrNull()?.message)
+            assertEquals(rewinds, f.methods.count { it == "session.mutate" })
+            assertFalse("no branch is asked for", f.methods.any { it == "session.branch" })
         } finally { f.client.closeNative() }
     }
 
@@ -448,7 +698,30 @@ class NativeCanonicalControlsTest {
                 val result = f.client.post("/api/session/undo", request)
                 if (earlier.isEmpty()) assertTrue("nothing older: the chat ends empty", result.isNull("head_row_id")) else assertEquals(11L, result.getLong("head_row_id"))
                 val reads = f.httpRequests.filter { it.url.encodedPath == "/api/sessions/stored-a/messages" }.map { it.url.queryParameter("offset") to it.url.queryParameter("limit") }
-                assertEquals(listOf("0" to "500", "500" to "1"), reads)
+                // A first-turn prompt is proved by the snapshot alone; an older one still names its row on Hermes' page.
+                assertEquals(if (earlier.isEmpty()) emptyList() else listOf("0" to "500", "500" to "1"), reads)
+            } finally { f.client.closeNative() }
+        }
+    }
+
+    @Test fun replacementProvesTheFirstLiveTurnWithOrWithoutCompactedHistory() = runBlocking {
+        val summary = json("row_id" to 20, "role" to "user", "content" to "[CONTEXT COMPACTION — REFERENCE ONLY] Earlier turns were compacted.", "_compressed_summary" to true)
+        val archived = json("row_id" to 10, "role" to "user", "content" to "Old prompt", "archived" to true)
+        val turn = listOf(json("row_id" to 21, "role" to "user", "content" to "Protected prompt"), json("row_id" to 22, "role" to "assistant", "content" to "Protected reply"))
+        val request = json("session_id" to "stored-a", "target_message_id" to 21, "expected_tail_row_id" to 22)
+        for (prefix in listOf(emptyList(), listOf(summary), listOf(archived, summary))) {
+            val rows = prefix + turn
+            val f = NativeOperationsTest.Fixture(canonical = true).apply {
+                running = false
+                messages = JSONArray(rows)
+                page = JSONArray(rows.filterNot { it.optBoolean("archived") }.map { it.copy().apply { put("id", remove("row_id")); if (optBoolean("_compressed_summary")) put("display_kind", "hidden") } })
+            }
+            try {
+                val chat = dev.hermes.android.ChatState(sessionId = "stored-a", raw = json("messages" to JSONArray(rows.map { if (it === summary) it.copy().put("display_kind", "hidden") else it })) )
+                val targets = dev.hermes.android.ui.savedTurnsForMessageMenu(chat)
+                assertEquals(listOf(21L, 21L), targets.values.map { it.userRowId })
+                val result = f.client.post("/api/session/undo", request)
+                assertTrue(result.has("head_row_id") && result.isNull("head_row_id"))
             } finally { f.client.closeNative() }
         }
     }
@@ -456,10 +729,6 @@ class NativeCanonicalControlsTest {
     @Test fun replacementDeclinesBeforeRewindingWhenTheTurnBeforeItIsUnproved() = runBlocking {
         val turn = listOf(json("row_id" to 21, "role" to "user"), json("row_id" to 22, "role" to "assistant"))
         val histories = listOf(
-            // Compacted rows or an older lineage before the first live prompt: Hermes may keep a handoff row there.
-            listOf(json("row_id" to 5, "role" to "user", "archived" to true), json("row_id" to 6, "role" to "assistant", "archived" to true)) + turn,
-            // The snapshot left older archived rows out.
-            listOf(turn[0].copy().put("archived_truncated", true), turn[1]),
             // The turn before has no durable identity, or not a unique one.
             listOf(json("role" to "assistant", "content" to "Earlier reply")) + turn,
             listOf(json("row_id" to 11, "role" to "user"), json("row_id" to 11, "role" to "assistant")) + turn,
@@ -527,16 +796,6 @@ class NativeCanonicalControlsTest {
         } finally { f.client.closeNative() }
     }
 
-    @Test fun canonicalReasoningKeepsItsSupportedSessionScope() = runBlocking {
-        val f = NativeOperationsTest.Fixture(canonical = true)
-        try {
-            assertEquals("high", f.client.post("/api/reasoning", json("session_id" to "stored-a", "effort" to "high")).string("value"))
-            val write = f.calls.single { it.string("method") == "config.set" }.getJSONObject("params")
-            assertEquals("session", write.string("scope"))
-            assertEquals("reasoning", write.string("key"))
-        } finally { f.client.closeNative() }
-    }
-
     @Test fun canonicalDeferredModelReceiptDoesNotInventAnAppliedSelection() = runBlocking {
         val f = NativeOperationsTest.Fixture(canonical = true).apply {
             mutationOverride = json("session_id" to "stored-a", "operation" to "model", "status" to "deferred", "model" to "next-model", "revision" to 4, "execution_generation" to 7)
@@ -544,7 +803,21 @@ class NativeCanonicalControlsTest {
         try {
             val result = f.client.post("/api/session/update", json("session_id" to "stored-a", "model" to "next-model"))
             assertTrue(result.getBoolean("deferred"))
-            assertEquals("old-model", result.getJSONObject("session").string("model"))
+            assertFalse(result.has("model") || result.has("session"))
+            assertEquals("old-model", f.model)
+            assertEquals(1, f.methods.count { it == "session.mutate" })
+            assertFalse(f.methods.contains("config.set"))
+        } finally { f.client.closeNative() }
+    }
+
+    @Test fun canonicalDeferredReasoningKeepsItsReceipt() = runBlocking {
+        val f = NativeOperationsTest.Fixture(canonical = true).apply {
+            mutationOverride = json("session_id" to "stored-a", "operation" to "reasoning", "status" to "deferred", "effort" to "high", "revision" to 4, "execution_generation" to 7)
+        }
+        try {
+            val result = f.client.post("/api/reasoning", json("session_id" to "stored-a", "effort" to "high"))
+            assertEquals("high", result.getString("value"))
+            assertTrue(result.getBoolean("deferred"))
             assertEquals(1, f.methods.count { it == "session.mutate" })
             assertFalse(f.methods.contains("config.set"))
         } finally { f.client.closeNative() }
@@ -573,17 +846,15 @@ class NativeCanonicalControlsTest {
         } finally { f.client.closeNative() }
     }
 
-    @Test fun canonicalBranchRefusesAnEmptyEditOrArchivedBoundaryBeforeMutation() = runBlocking {
-        for (archived in listOf(false, true)) {
-            val f = NativeOperationsTest.Fixture(canonical = true).apply {
-                messages = JSONArray().put(json("row_id" to 19, "role" to "user", "archived" to archived))
-            }
-            try {
-                val body = json("session_id" to "stored-a", "selected_role" to "user").put(if (archived) "through_message_id" else "before_message_id", 19)
-                assertTrue(runCatching { f.client.post("/api/session/branch", body) }.isFailure)
-                assertFalse(f.methods.contains("session.mutate"))
-            } finally { f.client.closeNative() }
+    @Test fun canonicalBranchRefusesAnArchivedBoundaryBeforeMutation() = runBlocking {
+        val f = NativeOperationsTest.Fixture(canonical = true).apply {
+            messages = JSONArray().put(json("row_id" to 19, "role" to "user", "archived" to true))
         }
+        try {
+            val body = json("session_id" to "stored-a", "selected_role" to "user", "through_message_id" to 19)
+            assertTrue(runCatching { f.client.post("/api/session/branch", body) }.isFailure)
+            assertFalse(f.methods.contains("session.mutate"))
+        } finally { f.client.closeNative() }
     }
 
     @Test fun canonicalPendingControlsUseTheObservedPromptAndGeneration() = runBlocking {

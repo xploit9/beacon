@@ -9,6 +9,8 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextDecoration
 import dev.hermes.android.core.mediaTags
 import dev.hermes.android.core.receivedFileName
+import org.commonmark.ext.gfm.tables.TableBlock
+import org.commonmark.ext.gfm.tables.TableRow
 import org.commonmark.ext.gfm.tables.TablesExtension
 import org.commonmark.node.*
 import org.commonmark.parser.Parser
@@ -71,7 +73,8 @@ private val fileAddress = Regex("file://[^\\s\\)\\]]+", RegexOption.IGNORE_CASE)
 /** The file references in one run of text, in order: Hermes' MEDIA: tags ([raw], the text as written, gives their paths when it holds the same tags) and bare file:// addresses. */
 internal fun inlineFileReferences(literal: String, raw: String? = null): List<Triple<Int, Int, NativeMediaNode>> {
     val tags = mediaTags(literal)
-    val written = raw?.takeIf { it != literal }?.let(::mediaTags)?.takeIf { it.size == tags.size }
+    if (tags.isEmpty() && "://" !in literal) return emptyList()
+    val written = raw?.takeIf { tags.isNotEmpty() && it != literal }?.let(::mediaTags)?.takeIf { it.size == tags.size }
     val media = tags.mapIndexed { i, tag -> Triple(tag.start, tag.end, NativeMediaNode(written?.get(i)?.path ?: tag.path, literal.substring(tag.start, tag.end), mediaTag = true)) }
     val files = fileAddress.findAll(literal).filter { found -> media.none { found.range.first < it.second && it.first <= found.range.last } }
         .map { Triple(it.range.first, it.range.last + 1, NativeMediaNode(it.value, it.value)) }
@@ -87,30 +90,49 @@ private val webAddress = Regex("(?<![\\p{L}\\p{N}_/])https?://[\\p{L}\\p{N}][^\\
 /** Bare web addresses in one run of text. As GFM: trailing sentence punctuation, and a ")" that closes nothing in the address, stay text. */
 internal fun webAddressRanges(literal: String): List<IntRange> = webAddress.findAll(literal).map { found ->
     var end = found.range.last + 1
+    var unmatched: Int? = null
     while (end > found.range.first) {
         val last = literal[end - 1]
-        val address = literal.substring(found.range.first, end)
-        if (last in "?!.,:;*_~'" || last == ')' && address.count { it == ')' } > address.count { it == '(' }) end-- else break
+        if (last == ')') {
+            val extra = unmatched ?: found.value.let { url -> url.count { it == ')' } - url.count { it == '(' } }
+            if (extra <= 0) break
+            unmatched = extra - 1
+        } else if (last !in "?!.,:;*_~'") break
+        end--
     }
+    // webAddress requires a letter or number after the scheme; trimming cannot consume it.
     found.range.first until end
-}.filter { range -> literal.substring(range).substringAfter("://").isNotEmpty() }.toList()
+}.toList()
 
 /**
  * Inspect text nodes after CommonMark has protected code and link destinations (Hermes masks code the same way before it lifts MEDIA: tags):
  * MEDIA: tags and file:// addresses become file references, then bare web addresses become links (D19).
  */
-fun parseNativeMarkdown(source: String): Node = nativeMarkdownParser.parse(source).also { document ->
+fun parseNativeMarkdown(source: String): Node = parseMarkdown(source, finishedReply = false)
+
+/** Finished assistant replies opt in to safe phone/email/address/date entities; every other caller keeps D19's parser. */
+fun parseFinishedReplyMarkdown(source: String): Node = parseFinishedReplyMarkdown(source, ::messageLinks)
+
+/** Must 1: each finished reply text node gets the caller's link pass, off the main thread; plain replies use the same classifier and LRU. */
+internal fun parseFinishedReplyMarkdown(source: String, linksFor: (String) -> List<MessageLink>): Node = parseMarkdown(source, finishedReply = true, linksFor)
+
+private fun parseMarkdown(source: String, finishedReply: Boolean, linksFor: (String) -> List<MessageLink> = ::messageLinks): Node = nativeMarkdownParser.parse(source).also { document ->
     document.descendants().filterIsInstance<Text>().toList().forEach { text ->
         var parent = text.parent
         var protected = false
-        while (parent != null) { if (parent is Link || parent is Image) protected = true; parent = parent.parent }
+        while (parent != null) { if (parent is Link || parent is Image || parent is Code) protected = true; parent = parent.parent }
         if (!protected) {
-            val raw = runCatching { text.sourceSpans.joinToString("") { source.substring(it.inputIndex, it.inputIndex + it.length) } }.getOrNull()
+            val raw = if (!text.literal.contains("MEDIA:", ignoreCase = true)) null else runCatching {
+                text.sourceSpans.joinToString("") { source.substring(it.inputIndex, it.inputIndex + it.length) }
+            }.getOrNull()
             var start = 0
             val files: List<Triple<Int, Int, Node>> = inlineFileReferences(text.literal, raw)
             val links = webAddressRanges(text.literal).filter { range -> files.none { range.first < it.second && it.first <= range.last } }
                 .map { range -> literalLink(text.literal.substring(range)).let { Triple(range.first, range.last + 1, it) } }
-            val matches = (files + links).sortedBy { it.first }
+            val entities: List<Triple<Int, Int, Node>> = if (!finishedReply) emptyList() else linksFor(text.literal).filter { link ->
+                files.none { link.start < it.second && it.first < link.end } && links.none { link.start < it.second && it.first < link.end }
+            }.map { link -> Triple(link.start, link.end, literalEntityLink(link)) }
+            val matches = (files + links + entities).sortedBy { it.first }
             matches.forEach { (from, to, node) ->
                 if (from > start) text.insertBefore(Text(text.literal.substring(start, from)))
                 text.insertBefore(node)
@@ -122,9 +144,13 @@ fun parseNativeMarkdown(source: String): Node = nativeMarkdownParser.parse(sourc
 }
 
 private fun literalLink(address: String): Link = Link(address, null).apply { appendChild(Text(address)) }
-
-/** Whether Markdown text holds a table, GFM or written with aligned spaces: such a reply takes the transcript's width (D20, D21). */
-internal fun holdsMarkdownTable(text: String): Boolean = holdsTableText(text)
+private fun literalEntityLink(link: MessageLink): Node {
+    // A tap reads only the address, so a date's address carries its end and its all-day mark too.
+    val target = link.target
+    val address = if (target.beginMs == null || target.endMs == null) target.uri
+        else classifiedDateTarget(MessageDateTime(target.beginMs, target.endMs, target.allDay), target.title)?.uri ?: target.uri
+    return Link(address, null).apply { appendChild(Text(link.text)) }
+}
 
 /** A paragraph that only delivers files (a MEDIA: line) shows its cards and no text of its own. */
 internal fun deliversOnlyFiles(node: Node): Boolean {
@@ -137,7 +163,10 @@ internal fun Node.plain(): String = when (this) { is Text -> literal; is Code ->
 internal fun Node.descendants(): Sequence<Node> = sequence { for (child in children()) { yield(child); yieldAll(child.descendants()) } }
 
 /** The same annotated path is used with bitmap placeholders and readable source fallback. [codeBackground] is the themed ground of inline code. */
-internal fun inlineAnnotations(node: Node, primary: Color, math: Map<MathNode, String> = emptyMap(), onLink: ((String) -> Unit)? = null, codeBackground: Color = Color.Gray.copy(alpha = .12f), fileNames: Boolean = true): AnnotatedString = buildAnnotatedString {
+internal fun inlineAnnotations(node: Node, primary: Color, math: Map<MathNode, String> = emptyMap(), onLink: ((String) -> Unit)? = null, codeBackground: Color = Color.Gray.copy(alpha = .12f), fileNames: Boolean = true, link: Color = primary): AnnotatedString = buildAnnotatedString {
+    val rightToLeft by lazy(LazyThreadSafetyMode.NONE) {
+        node.plain().any { it.directionality == CharDirectionality.RIGHT_TO_LEFT || it.directionality == CharDirectionality.RIGHT_TO_LEFT_ARABIC }
+    }
     fun appendNode(n: Node) {
         when (n) {
             is Text -> append(n.literal)
@@ -145,11 +174,12 @@ internal fun inlineAnnotations(node: Node, primary: Color, math: Map<MathNode, S
             // In a reply the card under the paragraph carries the file and the sentence keeps only its name, never the tag or the folders on
             // the computer; the owner's own message ([fileNames] false) keeps what was typed.
             is NativeMediaNode -> append(if (n.mediaTag && fileNames) receivedFileName(n.reference) else n.source)
-            is Code -> withStyle(SpanStyle(fontFamily = FontFamily.Monospace, background = codeBackground)) { append(n.literal) }
+            // Among right-to-left words "-v" would read "v-". The isolate keeps it in order; PrivacyClipboard leaves it out of a copy.
+            is Code -> withStyle(SpanStyle(fontFamily = FontFamily.Monospace, background = codeBackground)) { append(if (rightToLeft) "\u2066${n.literal}\u2069" else n.literal) }
             is StrongEmphasis -> withStyle(SpanStyle(fontWeight = FontWeight.SemiBold)) { n.children().forEach(::appendNode) }
             is Emphasis -> withStyle(SpanStyle(fontStyle = FontStyle.Italic)) { n.children().forEach(::appendNode) }
             is Link -> {
-                val styles = TextLinkStyles(style = SpanStyle(color = primary, textDecoration = TextDecoration.Underline))
+                val styles = TextLinkStyles(style = SpanStyle(color = link, textDecoration = TextDecoration.Underline))
                 if (onLink != null) withLink(LinkAnnotation.Clickable(n.destination, styles) { onLink(n.destination) }) { n.children().forEach(::appendNode) }
                 else if (n.destination.startsWith("https://") || n.destination.startsWith("http://")) withLink(LinkAnnotation.Url(n.destination, styles)) { n.children().forEach(::appendNode) }
                 else n.children().forEach(::appendNode)
@@ -162,6 +192,37 @@ internal fun inlineAnnotations(node: Node, primary: Color, math: Map<MathNode, S
         }
     }
     node.children().forEach(::appendNode)
+}
+
+/** [blocks] as one run of text, styled as the bubble is: no Markdown marks or fences, a picture as its name, HTML left out. */
+internal fun markdownWords(blocks: List<Node>, primary: Color, fileNames: Boolean = true, onLink: ((String) -> Unit)? = null): AnnotatedString = buildAnnotatedString {
+    fun newBlock() { if (length > 0) append('\n') }
+    fun words(node: Node) = inlineAnnotations(node, primary, onLink = onLink, fileNames = fileNames)
+    fun block(node: Node, bullet: String) {
+        when (node) {
+            is Heading -> { newBlock(); append(bullet); withStyle(SpanStyle(fontWeight = FontWeight.SemiBold)) { append(words(node)) } }
+            is org.commonmark.node.Paragraph -> { newBlock(); append(bullet); append(words(node)) }
+            is BulletList -> node.children().forEach { item ->
+                val checked = checklistChecked(item)
+                item.children().forEachIndexed { index, child ->
+                    // The box says what "[x] " said.
+                    if (index == 0 && checked != null) { newBlock(); append(if (checked) "☑ " else "☐ "); append(words(child).let { it.subSequence(4, it.length) }) }
+                    else block(child, if (index == 0) "• " else "")
+                }
+            }
+            is OrderedList -> node.children().forEachIndexed { number, item -> item.children().forEachIndexed { index, child -> block(child, if (index == 0) "${node.startNumber + number}. " else "") } }
+            is BlockQuote -> node.children().forEach { block(it, "") }
+            is FencedCodeBlock -> { newBlock(); withStyle(SpanStyle(fontFamily = FontFamily.Monospace)) { append(node.literal.trimEnd()) } }
+            is IndentedCodeBlock -> { newBlock(); withStyle(SpanStyle(fontFamily = FontFamily.Monospace)) { append(node.literal.trimEnd()) } }
+            is TableBlock -> node.descendants().filterIsInstance<TableRow>().forEach { row ->
+                newBlock()
+                row.children().forEachIndexed { index, cell -> if (index > 0) append("  "); append(words(cell)) }
+            }
+            is ThematicBreak -> Unit
+            else -> node.plain().takeIf { it.isNotBlank() }?.let { newBlock(); append(it.trim()) }
+        }
+    }
+    blocks.forEach { block(it, "") }
 }
 
 /** Escape embedded HTML and reject unsafe URL schemes; never infer tables from literal pipes. */

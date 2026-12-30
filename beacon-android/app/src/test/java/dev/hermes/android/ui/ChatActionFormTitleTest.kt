@@ -12,6 +12,8 @@ import java.io.File
  * as its title while the menu shows its mapped label. Every chat action that opens a form is titled with the menu's own words.
  */
 class ChatActionFormTitleTest {
+    /** The chat actions that open a confirm form from the chat's menu (ChatScreen `chatAction`). */
+    private val ChatActionFormKeys = listOf("Rename", "Branch", "Undo last turn", "Delete conversation")
     private val oldWords = listOf("conversation", "session", "turn", "retained", "steer")
 
     @Test fun everyChatActionFormIsTitledWithTheMenusLabel() {

@@ -20,7 +20,7 @@ class PendingFilesWiringTest {
         val writes = Regex("""app\.cache\.write\(scope, "attachments-pending:\$""").findAll(model).count() +
             Regex("""app\.cache\.write\(scope, legacyPendingAttachmentsKind""").findAll(model).count()
         assertEquals("no write under the chat stream", 0, writes)
-        assertEquals("three places save a send's files, each under its submission id", 3, Regex("""app\.cache\.write\(scope, pendingAttachmentsKind\(send\.submissionId\), payload\)""").findAll(model).count())
+        assertEquals("one place saves a send's files, under its submission id", 1, Regex("""app\.cache\.write\(scope, pendingAttachmentsKind\(send\.submissionId\), payload\)""").findAll(model).count())
     }
 
     @Test fun theLinkTakesTheSendsOwnRecordAndChecksTheRow() {
@@ -35,7 +35,6 @@ class PendingFilesWiringTest {
         for ((name, start, end) in listOf(
             Triple("Remove this copy", "    fun removePendingSend() = viewModelScope.launch {", "\n    }\n"),
             Triple("Remove from the box", "    fun removeQueued(id: String) = viewModelScope.launch {", "\n    }\n"),
-            Triple("Remove a local copy", "    fun removeUnresolvedLocalMessage(id: String) = viewModelScope.launch {", "\n    }\n"),
             Triple("Edit from the box", "    fun editQueued(id: String) = viewModelScope.launch {", "\n    }\n"),
             Triple("Hermes holds the send", "    private suspend fun forgetAnsweredCopy(", "\n    }\n"),
             Triple("a copy paired with Hermes' row", "    private suspend fun pairAcceptedCopies(", "\n    }\n"),

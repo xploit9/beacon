@@ -20,10 +20,8 @@ import dev.hermes.android.core.string
 import dev.hermes.android.data.CHAT_APPROVAL_PATH
 import dev.hermes.android.data.screenRequest
 import dev.hermes.android.ui.*
-import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.runBlocking
-import kotlinx.coroutines.withContext
 import org.json.JSONObject
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNotNull
@@ -112,10 +110,12 @@ class PerfConversationRowsUiTest {
         val before = indexOf(vm, "chat-a")
         compose.runOnIdle { vm.conversationAction("chat-a", "/api/session/rename", json("title" to "Refused at tap"), "Renamed") }
         await { row(vm, "chat-a")?.string("title") == "Refused at tap" }
-        await { vm.ui.value.error.isNotBlank() }
+        await { vm.conversationPending.value.isEmpty() }
         assertEquals("Travel planning", row(vm, "chat-a")?.string("title"))
         assertEquals(before, indexOf(vm, "chat-a"))
-        assertTrue(vm.ui.value.error.contains("Couldn't rename this chat", ignoreCase = true))
+        assertEquals("Refused at tap", vm.form.value?.values?.get("title"))
+        assertTrue(vm.form.value?.error.orEmpty().contains("Couldn't rename this chat", ignoreCase = true))
+        assertEquals("", vm.ui.value.error)
     }
 
     @Test(timeout = 120_000) fun aHeldArchiveLeavesTheListAndUnarchiveReturnsAtTheTap() = withFixture { vm, fixture ->
@@ -168,6 +168,25 @@ class PerfConversationRowsUiTest {
         assertTrue("Hermes still has the chat", fixture.sessions.containsKey("chat-b"))
         assertNotNull("The row is back where it was", row(vm, "chat-b"))
         assertEquals(before, indexOf(vm, "chat-b"))
+    }
+
+    @Test(timeout = 120_000) fun aDeleteWithALostAnswerChecksHermesOnTheActionsOwnProfile() = withFixture { vm, fixture ->
+        fixture.addProfileConversation("coder", "coder-chat", "Coder notes")
+        fixture.profileSessionIds = mapOf("default" to setOf("chat-a", "chat-b"), "coder" to setOf("coder-chat"))
+        compose.runOnIdle {
+            flow<AppState>(vm, "_ui").value = vm.ui.value.copy(sessions = vm.ui.value.sessions + fixture.snapshot("coder-chat").put("profile", "coder"))
+        }
+        fixture.loseNextRequestOf = "session.delete"
+        compose.runOnIdle { vm.conversationAction("coder-chat", "/api/session/delete", done = "Deleted", profile = "coder") }
+        await { row(vm, "coder-chat", "coder") == null }
+        await { fixture.requests.any { it.string("method") == "GET" && it.string("path") == "/api/sessions/coder-chat" } }
+        // Hermes still has the coder chat, so the lost-answer check must ask the action's own profile; the row comes back with an error.
+        await { vm.ui.value.error.isNotBlank() }
+        assertNotNull("The row is back where it was", row(vm, "coder-chat", "coder"))
+        assertTrue("Hermes still has the chat", fixture.sessions.containsKey("coder-chat"))
+        assertTrue("the check asked the coder profile", fixture.requests.any {
+            it.string("method") == "GET" && it.string("path") == "/api/sessions/coder-chat" && it.string("profile") == "coder"
+        })
     }
 
     @Test(timeout = 120_000) fun aLostAnswerForAnAppliedDeleteKeepsTheRowGone() = withFixture { vm, fixture ->

@@ -1,6 +1,5 @@
 package dev.hermes.android.voice
 
-import dev.hermes.android.data.currentAssistantName
 import org.json.JSONObject
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -23,9 +22,9 @@ class CallEndReportTest {
     }
 
     @Test fun callEndAndHandOffTextIsPlain() {
-        assertEquals("1 request wasn't sent before the call ended.", callEndNotSentText(1))
-        assertEquals("$currentAssistantName couldn't confirm 2 requests. Check the chat before asking again.", callEndUnknownText(2))
-        for (text in listOf(callEndNotSentText(3), callEndUnknownText(1)))
+        assertEquals("1 request wasn't sent before the call ended.", callEndNotSentText(1) { it })
+        assertEquals("Vega couldn't confirm 2 requests. Check the chat before asking again.", callEndUnknownText(2) { it.replace("{0}", "Vega") })
+        for (text in listOf(callEndNotSentText(3) { it }, callEndUnknownText(1) { it }))
             assertFalse(text, Regex("native|linkage|receipt|resubmit", RegexOption.IGNORE_CASE).containsMatchIn(text))
     }
 }

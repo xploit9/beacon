@@ -5,18 +5,23 @@ import dev.hermes.android.core.string
 import dev.hermes.android.data.InMemoryProjectionCache
 import dev.hermes.android.data.RecentTranscripts
 import dev.hermes.android.data.WarmConditions
+import dev.hermes.android.data.WarmReads
 import dev.hermes.android.data.WarmRow
 import dev.hermes.android.data.bearerRefreshDue
 import dev.hermes.android.data.returnedSessionRows
 import dev.hermes.android.data.startupWarmTargets
 import dev.hermes.android.data.warmAllowed
 import dev.hermes.android.data.warmChatLimit
+import dev.hermes.android.data.warmPlanHolds
 import dev.hermes.android.data.warmUnfailed
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withTimeout
 import org.json.JSONObject
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
+import org.junit.Assert.assertSame
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
@@ -50,6 +55,68 @@ class PerfGWarmTest {
         assertFalse("nothing loads in the background", warmAllowed(foreground = false, connected = true, callActive = false))
         assertFalse("offline there is nothing to read", warmAllowed(foreground = true, connected = false, callActive = false))
         assertFalse("a call owns the connection", warmAllowed(foreground = true, connected = true, callActive = true))
+    }
+
+    /** 1225: the top-N warm and the list tick's warm name the same chats; one read, and a press leaves with the read already on its way. */
+    @Test fun aChatIsNeverReadTwiceAndAPressLeavesWithTheReadOnItsWay() = runBlocking {
+        withTimeout(5_000L) {
+            val reads = WarmReads()
+            val owner = reads.start("chat-1", 1_000L)
+            assertTrue("the first caller owns the read", owner.owned)
+            assertSame("and it is the one on its way", owner.read, reads.start("chat-1", 1_000L).read)
+            // S2: one step, so the second caller leaves with the read itself and cannot lose it by asking a second time.
+            val joiner = reads.start("chat-1", 1_000L)
+            assertFalse("the second caller starts nothing of its own", joiner.owned)
+            assertSame("it leaves with the read already on its way", owner.read, joiner.read)
+            assertTrue("another chat is a read of its own", reads.start("chat-2", 0L).owned)
+            // The press on that chat takes the answer as it leaves, so the tap waits on the same read rather than on a second one.
+            val answer = CompletableDeferred<JSONObject>()
+            owner.read.complete(answer)
+            assertSame("the press waits on the answer already on its way", answer, joiner.read.await())
+            reads.end("chat-1", owner)
+            assertSame("a join keeps the answer it took after the owner has left", answer, joiner.read.await())
+            assertTrue("the key goes with its read", reads.start("chat-1", 1_000L).owned)
+            // A read that never leaves leaves no key behind either, and a caller that joined is not left waiting for it.
+            val neverLeft = reads.start("chat-3", 0L)
+            reads.end("chat-3", neverLeft)
+            assertNull("a caller that joined leaves with nothing", neverLeft.read.await())
+        }
+    }
+
+    /**
+     * S1 of audit 53: a read planned before the row this caller holds is not joined, because its copy can be older than that row — the tap would
+     * draw it and save it as current. A row with no activity stamp cannot be newer than a planned read, so it takes the one on its way.
+     */
+    @Test fun aChatThatMovedOnSinceItsReadWasPlannedIsReadAgain() = runBlocking {
+        withTimeout(5_000L) {
+            val reads = WarmReads()
+            val planned = reads.start("chat-1", 1_000L)
+            val moved = reads.start("chat-1", 2_000L)
+            assertTrue("the chat moved on since that read, so this caller reads for itself", moved.owned)
+            assertTrue("on a read of its own", moved.read !== planned.read)
+            val same = reads.start("chat-1", 1_000L)
+            assertFalse("a row as new as the read leaves with it", same.owned)
+            assertSame("which is that same read", planned.read, same.read)
+            val unstamped = reads.start("chat-1", 0L)
+            assertFalse("a row with no stamp cannot be newer than a planned read", unstamped.owned)
+            // 0 is unknown, not old: a read planned with no stamp has nothing to show for a caller whose row does carry one.
+            val unknown = WarmReads()
+            val plannedUnknown = unknown.start("chat-2", 0L)
+            assertTrue("an unknown plan is not trusted with a caller that does know its row", unknown.start("chat-2", 5_000L).owned)
+            assertSame("and an unknown row still leaves with the read on its way", plannedUnknown.read, unknown.start("chat-2", 0L).read)
+        }
+    }
+
+    /** The Beacon chat is read beside the list at sign-in, so its plan has no stamp: the list landing first must not cost it its saved copy. */
+    @Test fun aReadIsSavedUnlessItsChatMovedOnAndTheBeaconChatsEarlyReadIsKept() {
+        val returnedAt = 6_100L
+        val stamp = dev.hermes.android.data.warmReadStamp(readAt = 6_050L, plannedMs = 5_000L, shownMs = 6_000L)
+        assertFalse("a readable provisional copy never covers newer activity",
+            dev.hermes.android.data.transcriptFresh(stamp, 6_000L, returnedAt))
+        assertTrue("the list landed after the Beacon chat's read left", warmPlanHolds(plannedMs = 0L, shownMs = 5_000L, beaconChat = true))
+        assertTrue("the saved list's row was older than the one that landed", warmPlanHolds(plannedMs = 5_000L, shownMs = 6_000L, beaconChat = true))
+        assertTrue("the row is the one the read was planned at", warmPlanHolds(plannedMs = 5_000L, shownMs = 5_000L, beaconChat = false))
+        assertFalse("the chat moved on while the read was out", warmPlanHolds(plannedMs = 5_000L, shownMs = 6_000L, beaconChat = false))
     }
 
     @Test fun aReturnPaintsTheSavedListWithoutDroppingWhatIsShown() {

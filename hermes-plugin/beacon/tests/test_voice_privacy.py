@@ -51,10 +51,14 @@ def test_redacted_history_row_does_not_erase_earlier_usable_context(harness, mon
     from contextlib import contextmanager
     from types import SimpleNamespace
     api, _, _, _, _ = harness
-    rows = [{'role': 'user', 'content': 'remember the plan'}, {'role': 'assistant', 'content': 'private'}, {'role': 'user', 'content': 'continue'}]
+    rows = [{'id': 30153, 'role': 'assistant', 'active': 0, 'compacted': 1, 'content': 'remember the plan'},
+            {'id': 30178, 'role': 'user', 'active': 1, 'compacted': 0, 'content': 'continue'},
+            {'id': 30179, 'role': 'assistant', 'active': 1, 'compacted': 0, 'content': 'private'},
+            {'id': 30171, 'role': 'assistant', 'active': 1, 'compacted': 0, '_compressed_summary': True,
+             'content': '[CONTEXT COMPACTION — REFERENCE ONLY] synthetic summary'}]
     @contextmanager
     def db(params):
-        yield SimpleNamespace(get_messages=lambda *args, **kwargs: rows)
+        yield SimpleNamespace(get_messages=lambda *args, **kwargs: rows if kwargs.get('include_compacted') else [r for r in rows if r['active']])
     monkeypatch.setitem(sys.modules, 'tui_gateway', SimpleNamespace(server=SimpleNamespace(_profile_db=db)))
     monkeypatch.setattr(api.voice_context.native, 'verify', lambda *args: None)
     monkeypatch.setattr(api.voice_context, 'private_text', lambda text, limit: '' if text == 'private' else text)

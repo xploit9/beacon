@@ -9,9 +9,12 @@ import dev.hermes.android.ui.SettingsSnapshot
 import dev.hermes.android.ui.SettingsStatus
 import dev.hermes.android.ui.SettingsStrings
 import dev.hermes.android.ui.normalized
+import dev.hermes.android.ui.normalizeSettingsPage
 import dev.hermes.android.ui.pluginHealthOf
+import dev.hermes.android.ui.profileSettingRoute
 import dev.hermes.android.ui.settingsDescriptions
 import dev.hermes.android.ui.settingsHubRoutes
+import dev.hermes.android.ui.settingsHubSections
 import dev.hermes.android.ui.settingsKeywordsOf
 import dev.hermes.android.ui.settingsLabel
 import dev.hermes.android.ui.settingsPillIconSize
@@ -130,14 +133,18 @@ class UxSettingsTest {
 
     @Test fun theNavigationTargetsExistAsSettingsPages() {
         // The rows open Notifications, Voice & calls (route Beacon) and App updates through BeaconViewModel.more; each is a page the Settings router serves.
-        assertTrue(source("MoreScreen.kt").contains("page in setOf(\"Appearance\", \"Assistant\", \"Connection\", \"Beacon\", \"Notifications\", \"App updates\", \"Licenses\")"))
+        assertEquals(listOf("Assistant", "Knowledge", "Abilities", "Work", "This phone", "Server"), settingsHubSections.keys.toList())
+        assertEquals(listOf("Connection", "Who can message", "System", "Usage", "Logs", "Terminal"), settingsHubSections.getValue("Server"))
+        mapOf("Trust" to profileSettingRoute("approvals"), "Health" to "System", "Server updates" to "System", "category:Server" to "System").forEach { (old, current) ->
+            assertEquals(current, normalizeSettingsPage(old))
+        }
         val code = source("PluginHealth.kt")
         assertTrue(code.contains("HealthTarget.Notifications -> vm.more(\"Notifications\")"))
         assertTrue(code.contains("HealthTarget.VoiceCalls -> vm.more(\"Beacon\")"))
         assertTrue(code.contains("HealthTarget.AppUpdates -> vm.more(\"App updates\")"))
         assertTrue(code.contains("HealthTarget.CheckNow -> read(true)"))
         assertEquals("Voice & calls", settingsLabel("Beacon"))
-        assertEquals("Notifications", settingsLabel("Notifications"))
+        assertEquals("Notifications & Keep connected", settingsLabel("Notifications"))
     }
 
     // The words of the section
@@ -221,7 +228,7 @@ class UxSettingsTest {
     }
 
     @Test fun notificationsIsTheTitleAndKeepConnectedStaysSearchable() {
-        for (route in listOf("Notifications", "Notifications & Keep connected")) assertEquals("Notifications", settingsLabel(route))
+        for (route in listOf("Notifications", "Notifications & Keep connected")) assertEquals("Notifications & Keep connected", settingsLabel(route))
         assertTrue("Notifications & Keep connected" in settingsHubRoutes)
         // The hub row still tells the state, so Keep connected stays in its summary.
         val on = settingsSummary("Notifications & Keep connected", SettingsSnapshot(keepConnectedEnabled = true)).single()

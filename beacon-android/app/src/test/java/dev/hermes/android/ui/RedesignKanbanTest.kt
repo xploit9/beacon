@@ -11,11 +11,14 @@ import org.junit.Assert.*
 import org.junit.Test
 
 class RedesignKanbanTest {
-    @Test fun missingNewTaskRouteDoesNotDeleteTheTypedDraft() {
-        val missing = ApiFailure(404, "Not Found")
-        assertFalse(kanbanMissingSavedTask(json("id" to "", "title" to "Typed new task"), missing))
-        assertTrue(kanbanMissingSavedTask(json("id" to "saved-id", "title" to "Saved task"), missing))
-        assertFalse(kanbanMissingSavedTask(json("id" to "saved-id"), ApiFailure(503, "Offline")))
+    @Test fun hermesDistinguishesAnArchivedBoardFromADeletedTask() {
+        val task = json("id" to "t_1", "title" to "Saved task")
+        assertEquals("task", kanbanMissingTarget("work", task, ApiFailure(404, "task t_1 not found")))
+        assertEquals("task", kanbanMissingTarget("work", task, ApiFailure(404, "task not found")))
+        assertEquals("board", kanbanMissingTarget("work", task, ApiFailure(404, "board 'work' is archived")))
+        assertEquals("board", kanbanMissingTarget("work", json("title" to "New task"), ApiFailure(404, "board 'work' does not exist")))
+        assertNull(kanbanMissingTarget("work", task, ApiFailure(404, "Not Found", pluginBehind = true)))
+        assertNull(kanbanMissingTarget("work", task, ApiFailure(503, "Offline")))
     }
 
     private val card = """{"id":"t_1","title":"Native task","body":"Details","assignee":"work","status":"todo","priority":2}"""
@@ -70,6 +73,7 @@ class RedesignKanbanTest {
         assertTrue(runCatching { boardTaskFields("Task", "x".repeat(16_001), "") }.isFailure)
         assertTrue(runCatching { boardTaskFields("Task", "", "evil\nprofile") }.isFailure)
         assertFalse(boardTaskFields("Task", "Body", " ").has("assignee"))
+        assertEquals("Unassigned on a saved task takes its bot off", "", boardTaskFields("Task", "Body", "", assignedBefore = "work").getString("assignee"))
         assertEquals("Task", boardTaskFields(" Task ", "Body", "work").getString("title"))
         assertFalse(NativeOperationPolicy.direct("/api/plugins/kanban/tasks/t_1/force", "GET"))
         assertFalse(NativeOperationPolicy.direct("/api/plugins/kanban/../settings", "GET"))
@@ -100,6 +104,15 @@ class RedesignKanbanTest {
         assertEquals("Add a short result before marking this task done.", kanbanErrorMessage(IllegalStateException("completion blocked: t_internal has no result or summary evidence")))
         assertEquals("Couldn't update this task. Refresh the board and try again.", kanbanErrorMessage(IllegalStateException("task t_internal failed")))
     }
+    @Test fun aBoardReadsEachTaskInPlaceWithoutSerializingItsContents() {
+        val task = object : JSONObject(card) {
+            override fun toString(): String = error("The board needs fields, not a second document")
+        }
+        val board = json("columns" to org.json.JSONArray().put(json("name" to "review", "tasks" to org.json.JSONArray().put(task))))
+        assertEquals("review", nativeBoardCards(board).single().status)
+        assertEquals("todo", task.getString("status"))
+    }
+
     @Test fun boardParserPreservesRealStatusAndDeduplicates() {
         val rows = json("columns" to org.json.JSONArray().put(json("name" to "review", "tasks" to org.json.JSONArray().put(JSONObject(card)).put(JSONObject(card)))))
         assertEquals("review", nativeBoardCards(rows).single().status)

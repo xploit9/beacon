@@ -50,20 +50,61 @@ def _started_at(pid):
         return None
 
 
-def _gateway():
-    """Running and busy from Hermes' own liveness record, the same rule its /api/status uses; unknown when this Hermes lacks it."""
+def _gateway(profile):
+    """Running, busy, its mode and its platforms from Hermes' own liveness record, the same rule its /api/status uses; unknown when this Hermes lacks it."""
     try:
         from gateway import status as native
-        runtime = native.read_runtime_status() or {}
-        liveness = native.resolve_gateway_liveness(runtime=runtime)
+        from tui_gateway import server
+        profile_dir = server._profile_home(profile)
+        if profile_dir:
+            profile_dir = Path(profile_dir)
+            runtime = native.read_runtime_status(path=profile_dir / 'gateway_state.json') or {}
+            liveness = native.resolve_gateway_liveness(profile_dir=profile_dir, runtime=runtime)
+        else:
+            runtime = native.read_runtime_status() or {}
+            liveness = native.resolve_gateway_liveness(runtime=runtime)
+        multiplexed = getattr(liveness, 'runtime', None)
+        if multiplexed is not None:
+            runtime = {**multiplexed, 'platforms': native.profile_platforms_from_multiplexer(multiplexed, profile)}
         state = runtime.get('gateway_state')
         state = state if isinstance(state, str) else ''
         running = bool(liveness.running)
         busy = bool(native.derive_gateway_busy(gateway_running=running, gateway_state=state, active_agents=runtime.get('active_agents', 0)))
-        return {'known': True, 'running': running, 'busy': busy, 'state': state,
-                'started_at': _started_at(liveness.pid) if running and liveness.pid else None}
+        sessions_only = _sessions_only(profile_dir, liveness.pid)
+        platforms = runtime.get('platforms')
+        # A sessions-only gateway installs no platform at all, so its empty list proves nothing about a full one.
+        platforms = ({str(name): str(value.get('state') or '') for name, value in platforms.items() if isinstance(value, dict)}
+                     if isinstance(platforms, dict) else None) if running and sessions_only is not True else None
+        return {'known': True, 'running': running, 'busy': busy, 'state': state, 'sessions_only': sessions_only,
+                'started_at': _started_at(liveness.pid) if running and liveness.pid else None, 'platforms': platforms}
     except Exception:
-        return {'known': False, 'running': False, 'busy': False, 'state': '', 'started_at': None}
+        return {'known': False, 'running': False, 'busy': False, 'state': '', 'sessions_only': None,
+                'started_at': None, 'platforms': None}
+
+
+def _sessions_only(profile_dir, pid):
+    """`gateway run --sessions-only` (no messaging platform, no cron ticker), from the running gateway's own argv; None when this Hermes cannot say."""
+    try:
+        from gateway.run_sessions_only import owner_is_sessions_only
+        from hermes_constants import get_hermes_home
+    except ImportError:
+        return None  # an older Hermes has no such mode to report: the gateway is read as it always was
+    try:
+        return bool(owner_is_sessions_only(profile_dir or get_hermes_home(), expected_pid=pid))
+    except Exception:
+        return None
+
+
+def _delivery(gateway):
+    """Whether scheduled jobs and the phone link can run now: 'on', 'off' or 'unknown'. Only a definite 'off' is reported as one."""
+    sessions_only = gateway['sessions_only'] if gateway['running'] else None
+    if sessions_only is True:
+        # The mode's whole point: no cron ticker and no messaging platform, so the phone link is down with them.
+        return {'phone': 'off', 'cron': 'off'}
+    if gateway['platforms'] is None:
+        return {'phone': 'unknown', 'cron': 'on' if sessions_only is False else 'unknown'}
+    names = {name.split(':')[-1] for name in gateway['platforms']}
+    return {'phone': 'on' if 'phone' in names else 'off', 'cron': 'on' if sessions_only is False else 'unknown'}
 
 
 def _sender_configured(cfg):
@@ -110,7 +151,7 @@ async def _calls(cfg, owner, profile):
     admin = _sibling('admin_api')
     result = {'ready': False, 'provider': '', 'context_ms': None, 'reason': 'unavailable'}
     try:
-        result['provider'] = models.selected(mobile, owner, profile, cfg)['provider']
+        result['provider'] = (await asyncio.to_thread(models.selected, mobile, owner, profile, cfg))['provider']
     except Exception:
         return result
     if admin is not None and await asyncio.to_thread(admin.update_in_progress):
@@ -134,11 +175,30 @@ async def _calls(cfg, owner, profile):
     return {**result, 'ready': True, 'context_ms': ms, 'reason': 'slow' if ms > SLOW_CONTEXT_MS else ''}
 
 
+def _estop(profile):
+    """Hermes owns this state; an absent or unreadable API is unknown."""
+    try:
+        from agent.estop import get_state
+    except ImportError:
+        return None
+    try:
+        from hermes_cli.web_server_profiles import _config_profile_scope
+        with _config_profile_scope(profile):
+            state = get_state()
+        if state is None:
+            return {'engaged': False, 'reason': None, 'since': None}
+        if not isinstance(state, dict):
+            return None
+        return {'engaged': True, 'reason': state.get('reason'), 'since': state.get('engaged_at')}
+    except Exception:
+        return None
+
+
 def _observe(cfg, owner, profile):
     """Everything that is read from files and the database, in one pass off the event loop."""
     installed = _installed_version()
     gateway_version = _sibling('mobile').gateway_plugin_version()
-    gateway = _gateway()
+    gateway = _gateway(profile)
     dashboard_current = RUNNING_VERSION == installed if RUNNING_VERSION and installed else None
     gateway_current = gateway_version == installed if gateway_version and installed else None
     try:
@@ -147,11 +207,14 @@ def _observe(cfg, owner, profile):
         installed_at = None
     # The phone asks for a restart only when something loaded older code; nothing on disk records how an update ended.
     result = 'unknown' if dashboard_current is None else 'restart_needed' if dashboard_current is False or gateway_current is False else 'applied'
+    estop = _estop(profile)
     return {
+        **({'estop': estop} if estop is not None else {}),
         'observed_at': int(time.time()),
         'plugin': {'running': RUNNING_VERSION, 'installed': installed, 'gateway': gateway_version},
         'dashboard': {'current': dashboard_current, 'started_at': _started_at(os.getpid())},
         'gateway': {**gateway, 'current': gateway_current},
+        'delivery': _delivery(gateway),
         'compatibility': _sibling('compat').observed_status(),
         'update': {'at': installed_at, 'result': result},
         'push': _push(cfg, owner, profile),

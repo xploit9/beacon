@@ -2,6 +2,7 @@ package dev.hermes.android.slash
 
 import dev.hermes.android.core.json
 import dev.hermes.android.ui.commandBuildsMessage
+import dev.hermes.android.ui.commandRefusedWhileBusy
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
@@ -20,7 +21,28 @@ class CommandBuildsMessageTest {
         builtIn("undo"), builtIn("compress"), builtIn("retry"), own("standup"), own("work", skill = true))
 
     @Test fun hermesPromptBuildersAndTheQueueAndGoalAreMessages() {
-        for (name in listOf("plan", "learn", "init", "queue", "goal", "/plan", "PLAN")) assertTrue(name, commandBuildsMessage(name, catalog))
+        for (name in listOf("plan", "learn", "init", "queue", "goal", "/plan", "PLAN")) assertTrue(name, commandBuildsMessage(name, catalog, "Write"))
+    }
+
+    @Test fun onlyNewGoalsGetAnImmediateMessage() {
+        for (control in listOf("", "status", "show", "pause", "resume", "continue 4", "unpause", "clear", "stop", "done",
+            "unwait", "subgoals", "wait 10m", "gate add test", "add more", "remove 2", " PAUSE\tplease ")) {
+            assertFalse(control, commandBuildsMessage("goal", catalog, control))
+        }
+        for (title in listOf("Write", "clear the garden", "stop the job", "done by noon", "-- pause", "draft a letter"))
+            assertTrue(title, commandBuildsMessage("/goal", catalog, title))
+    }
+
+    @Test fun scheduledCommandsOnlyPrintTheirReport() {
+        for (name in listOf("loop", "heartbeat")) assertFalse(name, commandBuildsMessage(name, emptyList()))
+    }
+
+    @Test fun onlyTheCommandsBothGatewaysRefuseAreBlockedDuringAReply() {
+        for (name in listOf("plan", "learn", "init", "loop")) assertTrue(name, commandRefusedWhileBusy(name, "10m write"))
+        for (argument in listOf("", " STATUS ", "pause", "resume", "stop", "clear", "cancel", "off", "help", "--help", "-h"))
+            assertFalse(argument, commandRefusedWhileBusy("loop", argument))
+        assertFalse(commandRefusedWhileBusy("goal", "Write the outline"))
+        assertFalse(commandRefusedWhileBusy("work", "Write the outline"))
     }
 
     @Test fun skillsAndBundlesAreMessages() {
@@ -28,7 +50,7 @@ class CommandBuildsMessageTest {
         assertTrue(commandBuildsMessage("/work", catalog))
     }
 
-    @Test fun aCommandThatChangesTheRunningChatKeepsItsWait() {
+    @Test fun commandsThatChangeTheChatDoNotBuildMessages() {
         for (name in listOf("undo", "compress", "retry", "help", "model")) assertFalse(name, commandBuildsMessage(name, catalog))
     }
 
@@ -37,10 +59,15 @@ class CommandBuildsMessageTest {
         assertFalse(commandBuildsMessage("standup", catalog))
     }
 
-    /** Nothing is guessed from an unknown name or a catalog that has not loaded: the command keeps today's wait. */
+    /** The first command of a new chat, typed while the list could not be read: refused as "Wait for the reply" there, though no reply runs. */
+    @Test fun aBuiltInOneIsAMessageWhileTheListIsMissing() {
+        for (name in listOf("goal", "/goal", "PLAN")) assertTrue(name, commandBuildsMessage(name, emptyList(), "Write"))
+        for (name in listOf("undo", "standup")) assertFalse(name, commandBuildsMessage(name, emptyList()))
+    }
+
+    /** Nothing is guessed from an unknown name: the command keeps today's wait. */
     @Test fun anUnknownCommandIsNotAMessage() {
         assertFalse(commandBuildsMessage("", catalog))
-        assertFalse(commandBuildsMessage("plan", emptyList()))
         assertFalse(commandBuildsMessage("plan", listOf(json("name" to "plans", "description" to "not it"))))
     }
 }

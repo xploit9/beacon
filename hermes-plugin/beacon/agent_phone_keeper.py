@@ -118,7 +118,7 @@ def _alive(pid, birth):
 
 
 def decide(folder, now, conf, state):
-    """Why the keeper should act now: 'gone' (no phone to keep), a stop reason, or None. Pure, for tests."""
+    """Why the keeper should act now: 'gone' (no phone to keep), a stop or idle reason, or None. Pure, for tests."""
     run = Path(folder) / 'run'
     if not state or not state.get('running') or not _alive(state.get('pid'), state.get('create_time')):
         return 'gone'
@@ -128,6 +128,8 @@ def decide(folder, now, conf, state):
     heartbeat = _mtime(run / 'heartbeat')
     if now - max(heartbeat, float(state.get('started_at_epoch') or 0)) > float(conf.get('heartbeat_hours', 24)) * 3600:
         return 'hermes-silent'
+    if state.get('paused'):
+        return None
     last = max(_mtime(run / 'activity'), _mtime(run / 'lease.json'), float(state.get('started_at_epoch') or 0))
     if now - last >= float(conf.get('idle_minutes', 30)) * 60:
         return 'idle'
@@ -198,14 +200,25 @@ def stop(folder, conf, state, reason):
             return 'clean'
         except Exception:  # health: allow BLE001 -- a broken plugin must not keep the phone running
             pass
-    _end_processes(state)
+    _end_processes(state or {})
     for files in (mmap_frame_files(folder, state), (Path(folder) / 'run').glob('frames-*.bin')):
         for frame in files:
             try:
-                frame.unlink()  # keep the masks for the old Quick Boot snapshot
+                frame.unlink()  # the masks stay with the old Quick Boot snapshot
             except OSError:
                 pass
     return 'ended'
+
+
+def pause(folder, conf, state, reason):
+    """Keep an idle emulator resident in the VM's paused state; a broken host or plugin falls back to cleanup."""
+    plugin = conf.get('plugin_dir')
+    if plugin and Path(plugin).is_dir():
+        try:
+            return 'paused' if _load_host(plugin).PhoneHost(folder).pause(reason)['paused'] else 'awake'
+        except Exception:  # health: a phone that cannot pause safely is stopped instead
+            pass
+    return stop(folder, conf, state, reason)
 
 
 def _note(folder, text):
@@ -392,6 +405,15 @@ def _watch(folder, tick, clock, sleep, max_ticks, held, python):
         if why == 'gone':
             _note(folder, 'phone not running; keeper exits')
             return 'gone'
+        if why == 'idle':
+            how = pause(folder, conf, state, why)
+            if how in ('paused', 'awake'):
+                if how == 'paused':
+                    _note(folder, f'paused the phone ({why}, {how})')
+                sleep(tick)
+                continue
+            _note(folder, f'stopped the phone ({why}, {how}); keeper exits')
+            return why
         if why:
             how = stop(folder, conf, state, why)
             _note(folder, f'stopped the phone ({why}, {how}); keeper exits')

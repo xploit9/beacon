@@ -50,15 +50,20 @@ class Ux2GlyphTest {
 
     @Test fun everyWorkingPlaceDrawsTheDustCoreAtItsOldSize() {
         val places = mapOf(
-            "BeaconActivity.kt" to "if (ui.loading) BeaconDustCore(18.dp)",
-            "ui/Components.kt" to "BeaconDustCore(if (compact) 64.dp else 108.dp)",
-            "ui/NativeCatalog.kt" to "BeaconDustCore(28.dp)",
-            "ui/NativeProjects.kt" to "BeaconDustCore(56.dp)",
+            "BeaconActivity.kt" to "if (trying) BeaconDustCore(18.dp)",
             "ui/BeaconPresenceCard.kt" to "BeaconDustCore(size, halo)",
             "ui/SettingsKit.kt" to "BeaconDustCore(size, color = ink)",
             "updates/UpdateScreen.kt" to "StepState.Active -> BeaconDustCore(24.dp, color = gold)",
         )
         places.forEach { (file, call) -> assertTrue("$file draws the dust core as `$call`", call in source(file)) }
+        // Idea 322: these three turned where nothing was working, so they hold a still mark instead - and the loaded sheet
+        // that drew a core in its first skeleton row is the kit's one skeleton now (idea 332).
+        val stills = mapOf(
+            "ui/Components.kt" to "BeaconDustMark(if (compact) 64.dp else 108.dp)",
+            "ui/NativeProjects.kt" to "BeaconDustMark(56.dp)",
+        )
+        stills.forEach { (file, call) -> assertTrue("$file holds the dust still as `$call`", call in source(file)) }
+        assertTrue("the reasoning sheet is the kit's skeleton", "BeaconSkeletonRows(ReasoningSkeletonRows" in source("ui/NativeCatalog.kt"))
     }
 
     @Test fun theStepperKeepsNoDustOfItsOwn() {
@@ -132,24 +137,31 @@ class Ux2GlyphTest {
         "install beacon" to "Install Beacon",
     )
 
-    @Test fun theCardAndDialogSayBeaconPluginInTheOwnersTerms() {
+    @Test fun theCardAndTheSetupPageSayBeaconPluginInTheOwnersTerms() {
         val card = source("ui/Components.kt")
-        for (text in listOf("Beacon is ready on Hermes.", "Update Beacon on Hermes", "Add Beacon to Hermes", "Adds Beacon's calls and phone tools to Hermes.", "Install Beacon"))
+        // 433: the confirm dialog is gone (the install runs at the tap), and the one sentence it carried is the setup page's own detail.
+        for (text in listOf("Beacon is ready on Hermes.", "Update Beacon on Hermes", "Add Beacon to Hermes"))
             assertTrue("Components.kt says \"$text\"", "uiText(\"$text\")" in card)
+        // The button picks its word by state (update / the wizard's brief page / a fresh install): it keeps "Install Beacon".
+        assertTrue("the install button still says \"Install Beacon\"", "\"Install Beacon\"" in card)
+        assertTrue("ui/SetupPluginStep.kt says \"Adds Beacon's calls and phone tools to Hermes.\"",
+            "uiText(\"Adds Beacon's calls and phone tools to Hermes.\")" in source("ui/SetupPluginStep.kt"))
         for (old in listOf("Beacon is ready on your Hermes.", "Update Beacon on your Hermes", "Add Beacon to your Hermes", "Hermes will download Beacon", "The Beacon plugin is ready.", "Hermes downloads the Beacon plugin"))
             assertFalse("Components.kt no longer says \"$old\"", old in card)
         val settings = source("ui/BeaconSettings.kt")
         assertTrue("uiText(\"Finish setting up Beacon on Hermes, then retry.\")" in settings)
-        assertTrue("uiText(\"Update Beacon on Hermes\")" in settings)
         for (old in listOf("Finish setting up Beacon on your Hermes dashboard", "Update Beacon on your Hermes", "Finish setting up the Beacon plugin", "Update the Beacon plugin")) assertFalse(old, old in settings)
     }
 
-    @Test fun theDialogNamesNoAddress() {
-        val dialog = Regex("""text = \{ Text\(uiText\("([^"]*)"\)\) \}""").findAll(source("ui/Components.kt")).map { it.groupValues[1] }.filter { "Beacon" in it }.toList()
-        assertEquals(listOf("Adds Beacon's calls and phone tools to Hermes."), dialog)
-        dialog.forEach { text -> assertFalse(text, "github.com" in text || "http" in text || "xploit9" in text) }
+    @Test fun noBeaconCopyNamesAnAddress() {
+        // Every file that says the install in the owner's words: none of it names a repository, a host or the author.
+        val named = listOf("ui/Components.kt", "ui/SetupPluginStep.kt", "ui/BeaconSettings.kt").flatMap { path ->
+            Regex("""uiText\("([^"]*)"\)""").findAll(source(path)).map { it.groupValues[1] }.filter { "Beacon" in it }.toList()
+        }
+        assertTrue("Beacon's copy is still read here", named.isNotEmpty())
+        named.forEach { text -> assertFalse(text, "github.com" in text || "http" in text || "xploit9" in text) }
         // The button keeps its short word.
-        assertTrue("confirmButton" in source("ui/Components.kt") && "Text(uiText(\"Install Beacon\"))" in source("ui/Components.kt"))
+        assertTrue("the install button still says \"Install Beacon\"", "\"Install Beacon\"" in source("ui/Components.kt"))
     }
 
     @Test fun theCopyIsShort() {

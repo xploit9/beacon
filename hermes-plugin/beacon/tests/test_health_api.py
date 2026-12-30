@@ -1,9 +1,12 @@
 import importlib.machinery
 import importlib.util
+import inspect
 import json
 import sys
 import threading
 import time
+from contextlib import contextmanager, nullcontext
+from pathlib import Path
 from types import ModuleType, SimpleNamespace
 
 import pytest
@@ -26,14 +29,20 @@ def health(harness, monkeypatch, tmp_path):
     monkeypatch.setattr(module, '_started_at', lambda pid: 1_700_000_000 if pid else None)
     reads = []
     monkeypatch.setattr(module, '_context_read', lambda profile: reads.append(profile) or 12)
+    # The route reuses an answer for CACHE_SECONDS, keyed by (owner, profile); a cold cache keeps each test's read count its own.
+    monkeypatch.setattr(module, '_cache', {})
     gateway = ModuleType('gateway')
     status = ModuleType('gateway.status')
-    status.read_runtime_status = lambda: {'gateway_state': 'running', 'active_agents': 0}
-    status.resolve_gateway_liveness = lambda runtime=None: SimpleNamespace(running=True, pid=4242)
+    status.read_runtime_status = lambda path=None: {'gateway_state': 'running', 'active_agents': 0}
+    status.resolve_gateway_liveness = lambda runtime=None, profile_dir=None: SimpleNamespace(running=True, pid=4242)
     status.derive_gateway_busy = lambda *, gateway_running, gateway_state, active_agents: bool(gateway_running and active_agents)
     gateway.status = status
     monkeypatch.setitem(sys.modules, 'gateway', gateway)
     monkeypatch.setitem(sys.modules, 'gateway.status', status)
+    sessions = ModuleType('gateway.run_sessions_only')
+    sessions.owner_is_sessions_only = lambda home, expected_pid=None: False
+    gateway.run_sessions_only = sessions
+    monkeypatch.setitem(sys.modules, 'gateway.run_sessions_only', sessions)
     api.mobile.record_gateway_plugin_version('1.1.23', pid=4242)
     return SimpleNamespace(api=api, client=client, cfg=cfg, module=module, plugin=plugin, reads=reads, status=status)
 
@@ -61,13 +70,53 @@ def test_health_reports_what_the_plugin_observes(health):
     value = read(h, 'profile=work')
     assert value['plugin'] == {'running': '1.1.23', 'installed': '1.1.23', 'gateway': '1.1.23'}
     assert value['dashboard'] == {'current': True, 'started_at': 1_700_000_000}
-    assert value['gateway'] == {'known': True, 'running': True, 'busy': False, 'state': 'running', 'started_at': 1_700_000_000, 'current': True}
+    assert value['gateway'] == {'known': True, 'running': True, 'busy': False, 'state': 'running', 'sessions_only': False,
+                                'started_at': 1_700_000_000, 'platforms': None, 'current': True}
+    assert value['delivery'] == {'phone': 'unknown', 'cron': 'on'}
     assert value['update']['result'] == 'applied' and isinstance(value['update']['at'], int)
     assert value['calls'] == {'ready': True, 'provider': 'gemini', 'context_ms': 12, 'reason': ''}
     assert value['push']['reason'] == 'no_sender' and value['push']['ready'] is False
     assert value['cached'] is False and abs(value['observed_at'] - time.time()) < 5
     assert h.reads == ['work']
     assert 'token' not in json.dumps(value).lower() and 'key' not in json.dumps(value['calls']).lower()
+
+
+def test_health_reads_the_authorized_profiles_gateway(health, monkeypatch, tmp_path):
+    work = tmp_path / 'profiles' / 'work'
+    health.cfg['profiles'] = ['default', 'work']
+    server = sys.modules['tui_gateway'].server
+    monkeypatch.setattr(server, '_profile_home', lambda profile: work if profile == 'work' else tmp_path)
+    monkeypatch.setattr(health.status, 'read_runtime_status',
+                        lambda path=None: {'gateway_state': 'running' if path == work / 'gateway_state.json' else 'stopped'})
+    monkeypatch.setattr(health.status, 'resolve_gateway_liveness',
+                        lambda runtime=None, profile_dir=None: SimpleNamespace(running=profile_dir == work, pid=None))
+
+    assert not read(health, 'profile=default')['gateway']['running']
+    gateway = read(health, 'profile=work')['gateway']
+    assert gateway['running'] and gateway['state'] == 'running'
+
+
+def test_health_checks_sessions_only_using_the_scoped_gateway_pid(health, monkeypatch, tmp_path):
+    sessions = sys.modules['gateway.run_sessions_only']
+    observed = []
+
+    def owner_is_sessions_only(home, expected_pid=None):
+        observed.append((home, expected_pid))
+        return (home, expected_pid) == (tmp_path, 4242)
+
+    monkeypatch.setattr(sessions, 'owner_is_sessions_only', owner_is_sessions_only)
+    report = read(health)
+    assert observed == [(tmp_path, 4242)]
+    assert report['gateway']['sessions_only'] is True
+    assert report['delivery'] == {'phone': 'off', 'cron': 'off'}
+
+
+def test_real_hermes_sessions_only_signature_accepts_expected_pid():
+    try:
+        from gateway.run_sessions_only import owner_is_sessions_only
+    except (ModuleNotFoundError, ImportError):
+        pytest.skip('this Hermes source has no sessions-only module')
+    inspect.signature(owner_is_sessions_only).bind(Path('.'), expected_pid=1)
 
 
 def test_health_exposes_a_missing_hermes_dependency_to_the_owner(health, monkeypatch):
@@ -101,9 +150,9 @@ def test_health_says_which_process_runs_old_code(health):
 
 def test_health_reads_gateway_busy_and_stopped_from_hermes(health):
     h = health
-    h.status.read_runtime_status = lambda: {'gateway_state': 'running', 'active_agents': 2}
+    h.status.read_runtime_status = lambda path=None: {'gateway_state': 'running', 'active_agents': 2}
     assert read(h)['gateway']['busy'] is True
-    h.status.resolve_gateway_liveness = lambda runtime=None: SimpleNamespace(running=False, pid=None)
+    h.status.resolve_gateway_liveness = lambda runtime=None, profile_dir=None: SimpleNamespace(running=False, pid=None)
     value = read(h)['gateway']
     assert value['running'] is False and value['busy'] is False and value['started_at'] is None and value['known'] is True
 
@@ -236,3 +285,48 @@ def test_one_probe_at_a_time_across_concurrent_checks(health, monkeypatch):
     for thread in threads:
         thread.join(10)
     assert peak[0] == 1 and sorted(results).count('busy') >= 1
+
+
+def test_estop_is_observed_and_unknown_is_omitted(health, monkeypatch):
+    estop = ModuleType('agent.estop')
+    estop.get_state = lambda: {'reason': 'maintenance', 'engaged_at': '2026-12-16T00:00:00Z'}
+    monkeypatch.setitem(sys.modules, 'agent.estop', estop)
+    monkeypatch.setitem(sys.modules, 'hermes_cli.web_server_profiles',
+                        SimpleNamespace(_config_profile_scope=lambda profile: nullcontext()))
+    assert read(health)['estop'] == {'engaged': True, 'reason': 'maintenance', 'since': '2026-12-16T00:00:00Z'}
+    monkeypatch.setattr(estop, 'get_state', lambda: None)
+    assert read(health)['estop'] == {'engaged': False, 'reason': None, 'since': None}
+    def unavailable():
+        raise RuntimeError('unavailable')
+    monkeypatch.setattr(estop, 'get_state', unavailable)
+    assert 'estop' not in read(health)
+    monkeypatch.setitem(sys.modules, 'agent.estop', None)
+    assert 'estop' not in read(health)
+
+
+def test_estop_reads_the_requested_profile_home(health, monkeypatch, tmp_path):
+    module = health.module
+    home = tmp_path / 'hermes-home'
+    sentinel = home / 'profiles' / 'work' / 'ESTOP'
+    sentinel.parent.mkdir(parents=True)
+    (sentinel.parent / '.env').write_text('', encoding='utf-8')
+    sentinel.write_text(json.dumps({'reason': 'profile pause', 'engaged_at': '2026-12-16T00:00:00Z'}), encoding='utf-8')
+    monkeypatch.setenv('HERMES_HOME', str(home))
+    from hermes_constants import reset_hermes_home_override, set_hermes_home_override
+
+    @contextmanager
+    def profile_scope(profile):
+        profile_home = home / 'profiles' / profile if profile != 'default' else home
+        token = set_hermes_home_override(profile_home)
+        try:
+            yield profile_home
+        finally:
+            reset_hermes_home_override(token)
+
+    monkeypatch.setitem(sys.modules, 'hermes_cli.web_server_profiles',
+                        SimpleNamespace(_config_profile_scope=profile_scope))
+    monkeypatch.delitem(sys.modules, 'agent.estop', raising=False)
+    assert module._estop('work') == {
+        'engaged': True, 'reason': 'profile pause', 'since': '2026-12-16T00:00:00Z',
+    }
+    assert module._estop('default').get('engaged') is not True

@@ -33,6 +33,29 @@ class CacheInvalidationTest {
         } finally { jobs.cancel() }
     }
 
+    @Test fun aPreparedCopyIsStoredWithoutWritingItOutAgainAndNeverOverAChatMarkedPrivateMeanwhile() = runBlocking {
+        val jobs = CoroutineScope(SupervisorJob() + Dispatchers.Unconfined)
+        try {
+            val cache = cache(jobs).apply { open(scope) }
+            var writes = 0
+            // org.json writes an unknown value out through toString.
+            val counted = object { override fun toString(): String { writes++; return "row" } }
+            val answer = json("sessions" to org.json.JSONArray().put(json("session_id" to "public-1", "extra" to counted)))
+            val store = cache.prepare(scope, "history-filter", "/api/sessions&filter=a", 1_000, answer)
+            val prepared = writes
+            assertTrue(prepared > 0)
+            assertNull("nothing is stored before the second step", cache.exact(scope, "history-filter", "/api/sessions&filter=a"))
+            store()
+            assertEquals("the second step writes nothing out", prepared, writes)
+            assertNotNull(cache.exact(scope, "history-filter", "/api/sessions&filter=a"))
+            val late = cache.prepare(scope, "history-filter", "/api/sessions&filter=b", 2_000,
+                json("sessions" to org.json.JSONArray().put(json("session_id" to "private-1"))))
+            cache.removePrivateChat(scope, "private-1")
+            late()
+            assertNull(cache.exact(scope, "history-filter", "/api/sessions&filter=b"))
+        } finally { jobs.cancel() }
+    }
+
     @Test fun normalizedAliasesShareOneReadAndOneCancelledScreenCannotCancelAnother() = runBlocking {
         val jobs = CoroutineScope(SupervisorJob() + Dispatchers.Unconfined)
         val started = CompletableDeferred<Unit>(); val release = CompletableDeferred<Unit>(); val count = AtomicInteger()

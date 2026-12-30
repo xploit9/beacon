@@ -37,6 +37,16 @@ class ModelPickerProviderTest {
         assertEquals("The name beats Hermes' answer", "opencodex", currentPickerProvider(groups, "opencodex", "gpt-6-luna", hermesRow = "copilot"))
     }
 
+    @Test fun typedIdsAndCurrentProviderIncludeOnlyExactMatchesInBothLists() {
+        val extra = group("work", "one").put("extra_models", JSONArray().put(JSONObject.NULL).put(json("id" to "Extra")))
+        val listed = listOf(extra, group("also", "Extra"))
+        assertEquals("work", currentPickerProvider(listed, "", "Extra"))
+        assertEquals("", currentPickerProvider(listed, "unknown", "Extra"))
+        assertNull(typedModelId("  Extra ", listOf(extra)))
+        assertEquals("extra", typedModelId("extra", listed))
+        assertEquals("acme-llm", pickerGroupNamed(groups, "  ACME LLM "))
+    }
+
     @Test fun withNoProviderReportedTheGroupHoldingTheModelIsCurrent() {
         assertEquals("nous", currentPickerProvider(groups, "", "hermes-4"))
         assertEquals("", currentPickerProvider(groups, "", "unlisted-model"))

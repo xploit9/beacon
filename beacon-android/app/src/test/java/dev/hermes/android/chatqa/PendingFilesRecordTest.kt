@@ -5,7 +5,7 @@ import dev.hermes.android.attachmentRecordFitsRow
 import dev.hermes.android.legacyPendingAttachmentsKind
 import dev.hermes.android.pendingAttachmentsKind
 import dev.hermes.android.pendingRecordForRow
-import dev.hermes.android.rowSubmissionId
+import dev.hermes.android.rowSubmissionIds
 import dev.hermes.android.core.QueuedMessage
 import org.json.JSONArray
 import org.json.JSONObject
@@ -64,8 +64,8 @@ class PendingFilesRecordTest {
     }
 
     @Test fun theRowsSubmissionIsReadFromItsMetadataObjectOrString() {
-        assertEquals("send-a", rowSubmissionId(row("send-a")))
-        assertEquals("send-a", rowSubmissionId(JSONObject().put("display_metadata", JSONObject().put("submission_id", "send-a").toString())))
-        assertEquals("", rowSubmissionId(row(null)))
+        assertEquals(listOf("send-a"), rowSubmissionIds(row("send-a")))
+        assertEquals(listOf("send-a"), rowSubmissionIds(JSONObject().put("display_metadata", JSONObject().put("submission_id", "send-a").toString())))
+        assertTrue(rowSubmissionIds(row(null)).isEmpty())
     }
 }

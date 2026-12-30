@@ -29,6 +29,9 @@ class BeaconVoiceInteractionService : VoiceInteractionService() {
     companion object {
         @Volatile private var running: WeakReference<BeaconVoiceInteractionService>? = null
 
+        /** Opens a fresh untrusted conversation over the lock screen; false when Beacon is no longer the assistant. */
+        fun show(): Boolean = showWith(Bundle())
+
         /** Brings the overlay back with what it held, after an unlock. False when Beacon is no longer the assistant. */
         fun reshow(): Boolean = showWith(Bundle().apply { putBoolean(EXTRA_RESHOW, true) })
 

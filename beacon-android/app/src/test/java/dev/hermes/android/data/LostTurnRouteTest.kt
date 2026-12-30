@@ -34,6 +34,15 @@ class LostTurnRouteTest {
         assertEquals(mapOf("bot-a" to LostTurnChat(0, listOf(LostAdmission("x1", 3)), "bot-a-chat")), lostBotsFrom(answer, listOf("bot-a", "bot-b", "bot-c")))
     }
 
+    @Test fun theRouteAnswerCarriesARestoredQuestionForTheOpenCheck() {
+        val answer = json("lost" to json(
+            "chat-a" to json("waiting" to 0, "restored" to true, "unknown" to unknown("lost-a" to 8)),
+            "chat-b" to json("waiting" to 0, "unknown" to unknown("lost-b" to 3))))
+        assertEquals(mapOf(
+            "chat-a" to LostTurnChat(0, listOf(LostAdmission("lost-a", 8)), restored = true),
+            "chat-b" to LostTurnChat(0, listOf(LostAdmission("lost-b", 3)))), lostTurnsFrom(answer, listOf("chat-a", "chat-b")))
+    }
+
     @Test fun theReadAsksBeaconsRouteForThoseChatsAndResumesNothing() = runBlocking {
         val f = NativeOperationsTest.Fixture(canonical = true)
         try {

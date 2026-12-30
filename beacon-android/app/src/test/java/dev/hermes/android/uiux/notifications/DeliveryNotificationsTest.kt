@@ -14,6 +14,7 @@ import dev.hermes.android.push.KeepConnectedService
 import dev.hermes.android.push.OLD_ALERT_MILLIS
 import dev.hermes.android.push.STOP_REMEMBERED_MILLIS
 import dev.hermes.android.push.TEST_ARRIVAL_WAIT_MILLIS
+import dev.hermes.android.push.alertIsQuiet
 import dev.hermes.android.push.alertTimeMillis
 import dev.hermes.android.push.arrivesQuietly
 import dev.hermes.android.push.awaitTestArrival
@@ -21,13 +22,11 @@ import dev.hermes.android.push.explainingStop
 import dev.hermes.android.push.keepConnectedPushData
 import dev.hermes.android.push.processStopLabel
 import dev.hermes.android.ui.ARRIVAL_FRESH_MILLIS
-import dev.hermes.android.ui.Ago
 import dev.hermes.android.ui.DeliveryInputs
 import dev.hermes.android.ui.DeliveryState
 import dev.hermes.android.ui.SettingsStatus
 import dev.hermes.android.ui.alertChannelsMuted
 import dev.hermes.android.ui.arrivalConfirmed
-import dev.hermes.android.ui.deliveryAgo
 import dev.hermes.android.ui.deliveryState
 import dev.hermes.android.ui.deliveryStatus
 import kotlinx.coroutines.test.currentTime
@@ -116,15 +115,6 @@ class DeliveryNotificationsTest {
         assertFalse("a clock that moved back confirms nothing", arrivalConfirmed(now + 1_000, now))
     }
 
-    @Test fun agoNamesTheRightUnit() {
-        assertEquals(Ago.Never to 0L, deliveryAgo(now, 0))
-        assertEquals(Ago.Now to 0L, deliveryAgo(now, now - 59_000))
-        assertEquals(Ago.Minutes to 1L, deliveryAgo(now, now - 60_000))
-        assertEquals(Ago.Minutes to 59L, deliveryAgo(now, now - 3_599_000))
-        assertEquals(Ago.Hours to 5L, deliveryAgo(now, now - 5 * 3_600_000L))
-        assertEquals(Ago.Days to 2L, deliveryAgo(now, now - 49 * 3_600_000L))
-    }
-
     @Test fun aBlockedChannelMutesAlertsButALowOneDoesNot() {
         assertFalse(alertChannelsMuted(emptyList()))
         assertFalse(alertChannelsMuted(listOf(NotificationManager.IMPORTANCE_HIGH, NotificationManager.IMPORTANCE_LOW, null)))
@@ -173,6 +163,7 @@ class DeliveryNotificationsTest {
         assertNull("switched off", explainingStop(stop, false, down, now))
         assertNull("no stop", explainingStop(null, true, down, now))
         assertNull("too old", explainingStop("Stopped by Android" to now - STOP_REMEMBERED_MILLIS - 1, true, down, now))
+        assertNull("two days old reads no time", explainingStop("Stopped by Android" to now - 2 * 24 * 3_600_000L, true, down, now))
         assertNull("from the future", explainingStop("Stopped by Android" to now + 1, true, down, now))
     }
 
@@ -184,6 +175,8 @@ class DeliveryNotificationsTest {
         assertEquals("a Hermes without the field sends none", false, keepConnectedPushData(JSONObject().put("event_id", "e")).containsKey("created_at"))
         listOf(0.0, -5.0).forEach { assertFalse("created=$it", keepConnectedPushData(JSONObject().put("created", it)).containsKey("created_at")) }
         assertFalse(keepConnectedPushData(JSONObject().put("created", "later")).containsKey("created_at"))
+        val ending = JSONObject().put("event_id", "end").put("kind", "activity_end").put("outcome", "done")
+        assertEquals("Keep connected keeps the outcome for a single ending draw", "done", keepConnectedPushData(ending)["outcome"])
     }
 
     @Test fun anAlertShowsWhenItHappenedAndNeverInTheFuture() {
@@ -216,6 +209,39 @@ class DeliveryNotificationsTest {
             assertFalse("$kind with an expiry of 0", arrivesQuietly(kind, hoursAgo, 0, now, BURST_ALERTS))
             assertTrue("$kind past its expiry cannot be answered", arrivesQuietly(kind, hoursAgo, now / 1_000 - 1, now, 0))
         }
+    }
+
+    /**
+     * 483, owner 14 Dec 2026: an alert's `created_at` and a question's `expires_at` are the sending Hermes' seconds. Read on one wrong
+     * clock, a reply Hermes had just posted arrived silently and an open question showed as closed. Synthetic times only.
+     */
+    @Test fun anAlertIsOldAndAQuestionClosedOnlyWhenBothClocksSaySo() {
+        fun quiet(kind: String, createdAt: Long, expiresAt: Long?, hermesNow: Long, phoneNow: Long) =
+            alertIsQuiet(kind, alertTimeMillis((createdAt / 1_000).toString(), hermesNow), expiresAt?.div(1_000), hermesNow, phoneNow)
+        // Hermes posted the alert at `now` and the question stays open for a minute.
+        for ((label, hermesNow, phoneNow) in listOf(
+            Triple("both right", now, now),
+            Triple("the phone three minutes fast", now, now + 180_000),
+            Triple("the phone three minutes slow", now, now - 180_000),
+            Triple("a Hermes time learned before its PC was put right", now + 180_000, now),
+        )) {
+            assertFalse("$label: a new reply sounds", quiet("completion", now, null, hermesNow, phoneNow))
+            assertFalse("$label: an open question sounds", quiet("approval", now, now + 60_000, hermesNow, phoneNow))
+        }
+        assertTrue("old on both clocks", quiet("completion", now - 180_000, null, now, now + 60_000))
+        assertTrue("closed on both clocks", quiet("approval", now - 180_000, now - 60_000, now, now + 60_000))
+    }
+
+    /** Loud alerts noted before the phone's clock was put back lay in the future, never aged, and silenced one alert after the other. */
+    @Test fun aPhoneClockPutRightNeverSilencesTheNextAlerts() {
+        val start = now + 100 * BURST_WINDOW_MILLIS
+        val quiet = (0..7).map { i ->
+            val hermesNow = start + i * 30_000L
+            val phoneNow = if (i == 0) hermesNow + 180_000 else hermesNow // three minutes fast, put right after the first alert
+            alertIsQuiet("completion", hermesNow, null, hermesNow, phoneNow).also { if (!it) AlertBurst.note(phoneNow) }
+        }
+        assertEquals("one alert every thirty seconds is no burst", List(8) { false }, quiet)
+        assertEquals(0, AlertBurst.recent(start + 100 * BURST_WINDOW_MILLIS))
     }
 
     @Test fun theBurstWindowForgetsAlertsOlderThanTenSeconds() {

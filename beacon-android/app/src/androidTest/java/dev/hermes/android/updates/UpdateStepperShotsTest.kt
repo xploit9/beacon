@@ -137,7 +137,7 @@ class UpdateStepperShotsTest {
                 } } }
             }
         }
-        if (look.language != "en") compose.waitUntil(10_000) { (compose.activity.application as BeaconApplication).cachedTranslations != null }
+        if (look.language != "en") compose.waitUntil(10_000) { (compose.activity.application as BeaconApplication).cachedTranslations(look.language) != null }
         shots.forEach { shot ->
             installed.value = shot.installed
             ui.value = shot.state

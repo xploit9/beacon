@@ -8,6 +8,7 @@ import androidx.compose.runtime.*
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalLayoutDirection
+import androidx.compose.ui.semantics.SemanticsProperties
 import androidx.compose.ui.unit.Density
 import androidx.compose.ui.unit.LayoutDirection
 import androidx.compose.ui.unit.dp
@@ -206,12 +207,14 @@ class Usability19Test {
             }
             compose.onNodeWithText("This preview can't be shown.").assertIsDisplayed()
             compose.onNodeWithText("Source").assertIsDisplayed()
-            compose.onNodeWithText("Fullscreen diagram").assertIsNotEnabled()
+            compose.onNodeWithText("Full screen").assertIsNotEnabled()
             compose.onNodeWithText("mermaid").assertIsDisplayed(); capture("diagram-fallback")
             println("RICH15_ACTUAL_RESET_TREE_SOURCE_CLOSE_OVERSIZED_DIAGRAM_FALLBACK_VISIBLE_OK")
         } finally { file.delete() }
     }
-    @Test fun choiceLabelsPreserveBlankSaveAndRequiredValidation() = fixture { vm, _ ->
+    @Test fun choiceLabelsPreserveBlankSaveAndRequiredValidation() = fixture { vm, fixture ->
+        // A run that broke off leaves its draft on the phone, and the form would open with it.
+        runBlocking { ApplicationProvider.getApplicationContext<BeaconApplication>().cache.delete(fixture.scope, formDraftKey(ActionForm("Choice proof", "", emptyList()))) }
         val args = InstrumentationRegistry.getArguments()
         var saved: org.json.JSONObject? = null
         var generic by mutableStateOf("")
@@ -253,6 +256,7 @@ class Usability19Test {
         selectBlank()
         assertEquals("", vm.form.value!!.values[field.key]); compose.onNode(hasText("Service tier") and hasText("Use profile default")).performScrollTo().assertIsDisplayed()
         compose.onNodeWithText("Cancel").performClick()
+        compose.onNodeWithTag("form-discard").performClick() // Row 288: a changed form asks first.
         await("Choice form closed after cancel", 25_000, { formState() }) { vm.form.value == null }
         assertNull(saved)
         open(); compose.onNode(hasText("Service tier") and hasText("Priority tier")).performClick()
@@ -263,10 +267,14 @@ class Usability19Test {
         saved = null; open(required = true); compose.onNode(hasText("Service tier") and hasText("Priority tier")).performClick()
         selectBlank(); assertEquals("", vm.form.value!!.values[field.key]); compose.onNodeWithText("Save").performClick()
         await("Required choice validation appeared", 25_000, { formState() }) {
-            vm.form.value?.error == "Enter Service tier."
+            compose.onAllNodesWithTag("form-error:" + field.key).fetchSemanticsNodes().isNotEmpty()
         }
-        compose.onNodeWithText("Enter Service tier.").assertIsDisplayed(); assertNull(saved); capture("blank-required-error")
+        compose.onNodeWithTag("form-error:" + field.key).assertTextEquals("Required").assertIsDisplayed(); assertNull(saved); capture("blank-required-error")
+        // The field itself carries the sentence, where a screen reader lands on it; the line below only shows the words, so it must not announce them again.
+        compose.onNodeWithTag("form-choice:" + field.key).assert(SemanticsMatcher.expectValue(SemanticsProperties.Error, "Required"))
+        compose.onNodeWithTag("form-error:" + field.key).assert(SemanticsMatcher.keyNotDefined(SemanticsProperties.LiveRegion))
         compose.onNodeWithText("Cancel").performClick()
+        compose.onNodeWithTag("form-discard").performClick()
         await("Required choice form closed after cancel", 25_000, { formState() }) { vm.form.value == null }
         println("LABELS18_ACTUAL_BLANK_SAVE_CANCEL_REQUIRED_VALIDATION_OK")
     }

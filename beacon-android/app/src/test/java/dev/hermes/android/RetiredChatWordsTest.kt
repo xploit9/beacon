@@ -57,6 +57,6 @@ class RetiredChatWordsTest {
 
     @Test fun theEmptyChatSphereLeavesRoomForItsWordsWhenTheKeyboardIsOpen() {
         val chat = source("ui/ChatScreen.kt")
-        assertTrue(Regex("""heightIn\(max = \(viewportHeight - [0-9]+\.dp\)[^\n]*chat-sphere-empty""").containsMatchIn(chat))
+        assertTrue(Regex("""emptyBall\(Modifier\.heightIn\(max = \(viewportHeight - [0-9]+\.dp\)""").containsMatchIn(chat))
     }
 }

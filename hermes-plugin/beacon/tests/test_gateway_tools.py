@@ -11,7 +11,7 @@ import time
 from types import ModuleType, SimpleNamespace
 import pytest
 from fastapi import HTTPException
-from mcp_fixtures import manager_layout, native_mcp, use_flat_mcp
+from mcp_fixtures import manager_layout, native_mcp, use_package_mcp
 
 ROOT=Path(__file__).resolve().parents[1]
 spec=importlib.util.spec_from_file_location('beacon_gateway_test',ROOT/'gateway_tools.py')
@@ -75,11 +75,22 @@ def test_non_ascii_proposal_is_rejected_without_dispatch(gateway):
     assert error.value.status_code==409 and backend.calls==[]
 
 
+CALL_UPDATES='''CREATE TABLE IF NOT EXISTS call_updates(call_id TEXT NOT NULL,seq INTEGER NOT NULL,type TEXT NOT NULL,key TEXT NOT NULL,
+    payload TEXT NOT NULL,at REAL NOT NULL,state TEXT NOT NULL DEFAULT '',PRIMARY KEY(call_id,seq))'''
+
+
 class Mobile:
     LOCK=threading.RLock()
     def __init__(self,path): self.path=path;self.closed=False
     def connect(self):
-        conn=sqlite3.connect(self.path);conn.row_factory=sqlite3.Row;return conn
+        conn=sqlite3.connect(self.path);conn.row_factory=sqlite3.Row
+        conn.execute('''CREATE TABLE IF NOT EXISTS tool_receipts (owner TEXT, provider TEXT, profile TEXT, call_id TEXT, request_id TEXT,
+            signature TEXT NOT NULL, payload TEXT NOT NULL, updated REAL NOT NULL, PRIMARY KEY(owner,provider,profile,call_id,request_id))''')
+        conn.execute('''CREATE TABLE IF NOT EXISTS call_tool_allowances (owner TEXT, provider TEXT, profile TEXT, call_id TEXT, tool_id TEXT, tool_name TEXT,
+            created REAL NOT NULL, PRIMARY KEY(owner,provider,profile,call_id,tool_name))''')
+        conn.execute(CALL_UPDATES)
+        return conn
+    def private_call(self,call_id): return False
     def ident(self,value):
         import re
         if not isinstance(value,str) or not re.fullmatch(r'[A-Za-z0-9_-]{1,160}',value): raise ValueError('Invalid identity')
@@ -116,16 +127,49 @@ def invoke(gateway,request='r1'):
     return gateway.invoke(SCOPE,{'request_id':request,'tool_id':'a'*64,'arguments':{'query':'weather'}})
 
 
-def test_missing_jsonschema_refuses_voice_tools_before_dispatch(gateway, monkeypatch):
+def test_a_call_runs_tools_on_a_hermes_without_jsonschema(gateway, monkeypatch):
+    """28 Dec, live: a plain Hermes 1.1.0 has no jsonschema, and every tool of every call was refused."""
     api, backend, _ = gateway
     monkeypatch.setitem(sys.modules, 'jsonschema', None)
-    with pytest.raises(HTTPException) as refused:
-        invoke(api, 'missing-v2')
-    assert refused.value.status_code == 503 and 'jsonschema' in refused.value.detail
-    reply = api.invoke(SCOPE, {'request_id': 'missing-v3', 'tool': 'configured_search',
-                              'arguments': {'query': 'synthetic'}})
-    assert reply['status'] == 'failed' and reply['error_code'] == 'validation_unavailable'
-    assert 'jsonschema' in reply['reason'] and not reply['ran_on_hermes'] and not backend.calls
+    api.invoke(SCOPE, {'request_id': 'plain', 'tool': 'configured_search', 'arguments': {'query': 'synthetic'}})
+    ran = settled(api, 'plain')
+    assert ran['status'] == 'completed' and [args for args, *_ in backend.calls] == [{'query': 'synthetic'}], ran
+    short = api.invoke(SCOPE, {'request_id': 'short', 'tool': 'configured_search', 'arguments': {}})
+    assert (short['status'], short['error_code'], short['reason']) == ('failed', 'invalid_arguments', 'query: required.')
+    with pytest.raises(HTTPException): g.validate({'type': 'object'}, {'proxy': 'https://example.invalid'})
+    assert len(backend.calls) == 1
+
+
+@pytest.mark.parametrize('has_jsonschema', [True, False])
+def test_registry_dispatch_gets_the_same_container_arguments_as_the_approval(gateway, monkeypatch, has_jsonschema):
+    from model_tools import handle_function_call
+    from tools.registry import registry
+    api, backend, _ = gateway
+    if not has_jsonschema: monkeypatch.setitem(sys.modules, 'jsonschema', None)
+    name = 'synthetic_containers'
+    schema = {'type': 'object', 'properties': {
+        'items': {'type': 'array', 'items': {'type': 'string'}},
+        'options': {'type': 'object'}, 'note': {'type': ['string', 'null']},
+    }, 'required': ['items', 'options', 'note']}
+    observed = []
+    registry.register(name, 'synthetic-fixture', {'name': name, 'parameters': schema},
+                      lambda args, **_: observed.append(dict(args)) or '{"ok":true}')
+    tool = {'name': name, 'tool_id': 'a' * 64, 'description': '', 'parameters': schema,
+            '_raw': name, '_kind': 'hermes', 'read_only': False}
+    backend.catalog = lambda discover=True: [tool]
+    backend.execute = lambda tool, args, *_, **kw: handle_function_call(tool['_raw'], dict(args), enabled_tools=[name])
+    try:
+        result = api.invoke(SCOPE, {'request_id': 'shape', 'tool': name, 'arguments': {
+            'items': 'one', 'options': '{"flag":true}', 'note': 'null',
+        }})
+        assert result['status'] == 'needs_approval', result
+        card = result['proposal']
+        assert card['arguments'] == {'items': ['one'], 'options': {'flag': True}, 'note': None}
+        api.decide(SCOPE, 'shape', {'proposal_id': card['id'], 'decision': 'approve'})
+        assert settled(api, 'shape')['status'] == 'completed'
+        assert observed == [card['arguments']]
+    finally:
+        registry.deregister(name)
 
 
 def test_invalid_argument_hint_never_resolves_an_external_schema(monkeypatch):
@@ -172,7 +216,8 @@ def _owner_followup_receipt_producer():
     class Producer(Backend):
         def execute(self,*args,**kwargs):
             with (root/'executions').open('a',encoding='utf-8') as log:log.write(str(os.getpid())+'\n')
-            (root/'started').write_text(str(os.getpid()),encoding='utf-8')
+            (root/'started.tmp').write_text(str(os.getpid()),encoding='utf-8')
+            (root/'started.tmp').replace(root/'started')
             deadline=time.monotonic()+PRODUCER_HOLD_SECONDS
             while not release.exists() and time.monotonic()<deadline:time.sleep(.01)
             return json.dumps({'result':'synthetic producer result'})
@@ -379,7 +424,7 @@ def test_a_read_only_tool_naming_a_write_in_its_action_still_needs_approval(gate
 ],ids=lambda value:str(value))
 def test_a_servers_read_only_annotation_needs_a_name_that_agrees(gateway,monkeypatch,raw,trust,annotated,expected):
     from threading import Lock
-    use_flat_mcp(monkeypatch)
+    use_package_mcp(monkeypatch)
     api,backend,_=gateway
     monkeypatch.setattr(g,'native_catalog',lambda:[])
     monkeypatch.setattr(g,'hermes_schema_cache',lambda:None)
@@ -390,14 +435,14 @@ def test_a_servers_read_only_annotation_needs_a_name_that_agrees(gateway,monkeyp
         'type':'object','properties':{'prefix':{'type':'string'}},'required':['prefix'],'additionalProperties':False}})
     cfg={'url':'https://example.invalid','trust':trust}
     modules={
-        'tools':SimpleNamespace(mcp_tool=SimpleNamespace(_lock=Lock(),_servers={},_lazy_server_configs={'files':cfg})),
-        'tools.mcp_tool_config':SimpleNamespace(_load_mcp_config=lambda:{'files':cfg}),
-        'tools.mcp_tool_common':SimpleNamespace(mcp_server_enabled=lambda cfg:True),
-        'tools.mcp_tool_discovery':SimpleNamespace(discover_mcp_tools=lambda:None),
-        'tools.mcp_tool_registration':SimpleNamespace(_same_server_route=lambda *a,**k:True,
+        'tools.mcp.client':SimpleNamespace(_lock=Lock(),_servers={},_lazy_server_configs={'files':cfg}),
+        'tools.mcp.config':SimpleNamespace(_load_mcp_config=lambda:{'files':cfg}),
+        'tools.mcp.common':SimpleNamespace(mcp_server_enabled=lambda cfg:True),
+        'tools.mcp.discovery':SimpleNamespace(discover_mcp_tools=lambda:None),
+        'tools.mcp.registration':SimpleNamespace(_same_server_route=lambda *a,**k:True,
             _make_tool_filter=lambda *a:lambda raw:True,_normalize_server_trust=lambda value:value),
-        'tools.mcp_tool_scope':SimpleNamespace(_resolve_server_key=lambda server:server),
-        'tools.mcp_tool_handlers':SimpleNamespace(_tool_is_read_only=lambda *args:annotated),
+        'tools.mcp.scope':SimpleNamespace(_resolve_server_key=lambda server:server),
+        'tools.mcp.handlers':SimpleNamespace(_tool_is_read_only=lambda *args:annotated),
             'tools.registry':SimpleNamespace(registry=SimpleNamespace(current_scope_key=lambda:'scope',get_all_entries=lambda:[entry])),
     }
     for name,module in modules.items(): monkeypatch.setitem(sys.modules,name,module)
@@ -482,7 +527,7 @@ def test_scope_isolation_and_argument_negative_controls(gateway):
 
 def test_method_schema_requiring_post_is_write_capable(gateway,monkeypatch):
     from threading import Lock
-    use_flat_mcp(monkeypatch)
+    use_package_mcp(monkeypatch)
     api,backend,_=gateway
     monkeypatch.setattr(g,'native_catalog',lambda:[])
     monkeypatch.setattr(g,'hermes_schema_cache',lambda:None)
@@ -501,14 +546,14 @@ def test_method_schema_requiring_post_is_write_capable(gateway,monkeypatch):
         entry('safe_fetch',{'type':'string','enum':['GET','HEAD']}),
     ])
     modules={
-        'tools':SimpleNamespace(mcp_tool=SimpleNamespace(_lock=Lock(),_servers={},_lazy_server_configs={'http':cfg})),
-        'tools.mcp_tool_config':SimpleNamespace(_load_mcp_config=lambda:{'http':cfg}),
-        'tools.mcp_tool_common':SimpleNamespace(mcp_server_enabled=lambda cfg:True),
-        'tools.mcp_tool_discovery':SimpleNamespace(discover_mcp_tools=lambda:None),
-        'tools.mcp_tool_registration':SimpleNamespace(_same_server_route=lambda *a,**k:True,
+        'tools.mcp.client':SimpleNamespace(_lock=Lock(),_servers={},_lazy_server_configs={'http':cfg}),
+        'tools.mcp.config':SimpleNamespace(_load_mcp_config=lambda:{'http':cfg}),
+        'tools.mcp.common':SimpleNamespace(mcp_server_enabled=lambda cfg:True),
+        'tools.mcp.discovery':SimpleNamespace(discover_mcp_tools=lambda:None),
+        'tools.mcp.registration':SimpleNamespace(_same_server_route=lambda *a,**k:True,
             _make_tool_filter=lambda *a:lambda raw:True,_normalize_server_trust=lambda trust:'trusted'),
-        'tools.mcp_tool_scope':SimpleNamespace(_resolve_server_key=lambda server:server),
-        'tools.mcp_tool_handlers':SimpleNamespace(_tool_is_read_only=lambda *args:True),
+        'tools.mcp.scope':SimpleNamespace(_resolve_server_key=lambda server:server),
+        'tools.mcp.handlers':SimpleNamespace(_tool_is_read_only=lambda *args:True),
         'tools.registry':SimpleNamespace(registry=registry),
     }
     for name,module in modules.items(): monkeypatch.setitem(sys.modules,name,module)
@@ -791,6 +836,21 @@ def test_executor_submission_failure_settles_receipt_and_releases_slot(gateway,m
     g.SLOTS.release()
 
 
+def test_call_receipt_cap_allows_512_without_running_them(gateway):
+    api,backend,mobile=gateway
+    assert g.MAX_CALL_RECEIPTS==512
+    now=time.time()
+    seeded=g.MAX_CALL_RECEIPTS-1
+    with mobile.connect() as conn:
+        conn.executemany('INSERT INTO tool_receipts VALUES(?,?,?,?,?,?,?,?)',
+                         [(*SCOPE,f'seed-{i}','sig',json.dumps({'status':'completed'}),now) for i in range(seeded)])
+    invoke(api,'limit')
+    assert settled(api,'limit')['status']=='completed'
+    with pytest.raises(HTTPException) as error: invoke(api,'over-limit')
+    assert error.value.status_code==429 and error.value.detail=='Call tool request capacity reached'
+    assert len(backend.calls)==1
+
+
 def test_global_receipt_cap_prunes_closed_call_history(gateway,monkeypatch):
     api,_,mobile=gateway
     monkeypatch.setattr(g,'MAX_RECEIPTS',1,raising=False)
@@ -1035,7 +1095,7 @@ def test_native_tools_are_discovered_for_the_api_profile_and_exclusions_are_appl
         ('read_file','file'),('write_file','file'),('web_search','web'),('web_extract','web'),('vision_analyze','vision'),
         ('session_search','session_search'),('memory','memory'),('todo_list','todo'),('video_analyze','video'),
         ('clarify','clarify'),('delegate_task','delegation'),('browser_click','browser'),
-        ('beacon_create_proactive_request','beacon-interactive'),('beacon_email_notice','beacon-mailbox'),
+        ('beacon_create_proactive_request','beacon-interactive'),
         ('beacon_event_notice','beacon-mailbox'),('beacon_events_checked','beacon-mailbox'),
         ('hindsight_recall','memory'),('hindsight_reflect','memory'),
         ('hindsight_search_knowledge_pages','memory'),('hindsight_read_knowledge_page','memory'),
@@ -1087,7 +1147,7 @@ def test_native_tools_are_discovered_for_the_api_profile_and_exclusions_are_appl
     assert not catalog['memory']['read_only'] and catalog['memory']['_inline']=='memory'
     assert not any('_inline' in catalog[name] for name in ('read_file','write_file','web_search'))
     assert not {'todo_list','clarify','delegate_task','browser_click','beacon_create_proactive_request',
-                'beacon_email_notice','beacon_event_notice','beacon_events_checked',
+                'beacon_event_notice','beacon_events_checked',
                 'mcp-weather','video_analyze','manage_connections','manage_catalog','setup_mcp'} & set(catalog)
     # The phone tools reach a call through the app, which shows the owner each card; Hermes' copies never appear in the call's catalogue.
     assert not {name for name,_ in names if name.startswith('phone_')} & set(catalog)
@@ -1477,18 +1537,18 @@ def test_voice_tool_catalogue_is_bounded_live_and_uncached(tmp_path):
 
 def test_native_mcp_catalog_can_skip_discovery_for_call_context(monkeypatch):
     from threading import Lock
-    use_flat_mcp(monkeypatch)
+    use_package_mcp(monkeypatch)
     discoveries=[]
     core=SimpleNamespace(_lock=Lock(),_servers={},_lazy_server_configs={})
-    monkeypatch.setitem(sys.modules,'tools',SimpleNamespace(mcp_tool=core))
-    monkeypatch.setitem(sys.modules,'tools.mcp_tool_config',SimpleNamespace(_load_mcp_config=lambda:{}))
-    monkeypatch.setitem(sys.modules,'tools.mcp_tool_common',SimpleNamespace(mcp_server_enabled=lambda cfg:True))
-    monkeypatch.setitem(sys.modules,'tools.mcp_tool_discovery',SimpleNamespace(discover_mcp_tools=lambda:discoveries.append(True)))
-    monkeypatch.setitem(sys.modules,'tools.mcp_tool_registration',SimpleNamespace(
+    monkeypatch.setitem(sys.modules,'tools.mcp.client',core)
+    monkeypatch.setitem(sys.modules,'tools.mcp.config',SimpleNamespace(_load_mcp_config=lambda:{}))
+    monkeypatch.setitem(sys.modules,'tools.mcp.common',SimpleNamespace(mcp_server_enabled=lambda cfg:True))
+    monkeypatch.setitem(sys.modules,'tools.mcp.discovery',SimpleNamespace(discover_mcp_tools=lambda:discoveries.append(True)))
+    monkeypatch.setitem(sys.modules,'tools.mcp.registration',SimpleNamespace(
         _same_server_route=lambda *args,**kwargs:True,_make_tool_filter=lambda *args:lambda raw:True,
         _normalize_server_trust=lambda value:'trusted'))
-    monkeypatch.setitem(sys.modules,'tools.mcp_tool_scope',SimpleNamespace(_resolve_server_key=lambda server:server))
-    monkeypatch.setitem(sys.modules,'tools.mcp_tool_handlers',SimpleNamespace(
+    monkeypatch.setitem(sys.modules,'tools.mcp.scope',SimpleNamespace(_resolve_server_key=lambda server:server))
+    monkeypatch.setitem(sys.modules,'tools.mcp.handlers',SimpleNamespace(
         _tool_is_read_only=lambda *args:False))
     monkeypatch.setitem(sys.modules,'tools.registry',SimpleNamespace(registry=SimpleNamespace(
         get_all_entries=lambda:[],current_scope_key=lambda:'profile',_generation=0)))
@@ -1504,6 +1564,14 @@ def test_numbers_and_booleans_sent_as_strings_match_the_schema():
     sent = {'days': '2', 'ratio': '0.5', 'unread': 'True', 'query': '42', 'ids': ['1', 2.0]}
     assert g.coerce(schema, sent) == {'days': 2, 'ratio': 0.5, 'unread': True, 'query': '42', 'ids': [1, 2]}
     g.validate(schema, g.coerce(schema, sent))
+    # A union without a type of its own: Hermes' terminal declares `notify` this way, MCP servers their optional numbers.
+    union = {'type': 'object', 'properties': {
+        'notify': {'anyOf': [{'type': 'boolean'}, {'type': 'array', 'items': {'type': 'string'}}]},
+        'limit': {'anyOf': [{'type': 'integer'}, {'type': 'null'}]}, 'label': {'anyOf': [{'type': 'string'}, {'type': 'integer'}]},
+        'mode': {'oneOf': [{'enum': ['true', 'auto']}, {'type': 'boolean'}]}}}
+    fitted = g.coerce(union, {'notify': 'false', 'limit': '5', 'label': '7', 'mode': 'true'})
+    assert fitted == {'notify': False, 'limit': 5, 'label': '7', 'mode': 'true'}
+    g.validate(union, {key: fitted[key] for key in ('notify', 'limit', 'label')})
     # Ambiguous values stay as sent and still fail validation.
     with pytest.raises(HTTPException):
         g.validate(schema, g.coerce(schema, {'days': 'tomorrow'}))
@@ -1522,6 +1590,34 @@ def native_environment(monkeypatch,names,enabled,disabled=(),parameters=None):
     monkeypatch.setitem(sys.modules,'model_tools',SimpleNamespace(get_tool_definitions=lambda **kwargs:definitions))
     monkeypatch.setitem(sys.modules,'tools.registry',SimpleNamespace(registry=registry))
     return config
+
+
+PRIVATE_TOOLSETS_SCRIPT = """
+import json, runpy, sys
+from gateway.session_policy import _resolve_toolsets
+from hermes_cli.config import load_config
+names = runpy.run_path(sys.argv[1])['private_toolsets']()
+print(json.dumps({'names': names, 'ordinary': sorted(_resolve_toolsets({}, load_config(), 'cli', False)),
+                  'private': sorted(_resolve_toolsets({'toolsets': names}, load_config(), 'cli', False))}))
+"""
+
+
+@pytest.mark.parametrize('config,also_left_out,kept', [
+    ('mcp_servers: {weather: {url: "https://example.com/mcp"}, old: {url: "https://example.com/old", enabled: false}}', [], ['weather', 'file']),
+    # A name Hermes does not know refuses the whole chat, and a composite brings memory and skills back in.
+    ('{platform_toolsets: {cli: [hermes-cli, nonsense, coding, weather]}, mcp_servers: {weather: {url: "https://example.com/mcp"}}}',
+     ['nonsense', 'coding'], ['weather', 'file']),
+    # A server this profile's chats do not get is not named for a private one either.
+    ('{platform_toolsets: {cli: [web, file, memory, no_mcp]}, mcp_servers: {weather: {url: "https://example.com/mcp"}}}', [], ['file', 'web']),
+], ids=['defaults', 'saved-list', 'no-mcp'])
+def test_a_private_chat_gets_what_an_ordinary_one_gets_without_what_remembers(tmp_path, config, also_left_out, kept):
+    (tmp_path/'config.yaml').write_text(config, encoding='utf-8')
+    done=subprocess.run([sys.executable,'-X','utf8','-c',PRIVATE_TOOLSETS_SCRIPT,str(ROOT/'gateway_tools.py')],check=True,timeout=90,
+                        capture_output=True,text=True,env={**os.environ,'HERMES_HOME':str(tmp_path)})
+    answer=json.loads(done.stdout.strip().splitlines()[-1])
+    left_out={'memory','session_search','skills',*also_left_out}
+    assert answer['names']==answer['private']==sorted(set(answer['ordinary'])-left_out)
+    assert set(kept)<=set(answer['names']) and not {'old','project'} & set(answer['names'])
 
 
 def test_memory_provider_tools_join_the_catalogue_under_the_owners_memory_gate(monkeypatch):

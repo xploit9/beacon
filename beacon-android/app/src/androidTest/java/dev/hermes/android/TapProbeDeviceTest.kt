@@ -21,7 +21,7 @@ import dev.hermes.android.core.json
 import dev.hermes.android.core.string
 import dev.hermes.android.core.Scope
 import dev.hermes.android.core.Draft
-import dev.hermes.android.data.checkpointBox
+import dev.hermes.android.data.checkpointBoxes
 import dev.hermes.android.data.KANBAN_BOARDS_KEY
 import dev.hermes.android.data.NativeBoards
 import dev.hermes.android.data.boardStatuses
@@ -679,7 +679,7 @@ class TapProbeDeviceTest {
                 val row = record.rows("items").firstOrNull { it.string("name") == target } ?: error("No tool $target")
                 val on = !row.optBoolean("enabled")
                 toggleOn = on
-                vm.setToolEnabled("native-tools", false, target, on)
+                vm.setToolEnabled(false, target, on, profile = requireNotNull(vm.client).scope.profile)
             }
             "settings-page" -> vm.more(target)
             "kanban" -> vm.tab("Kanban")
@@ -839,7 +839,7 @@ class TapProbeDeviceTest {
             .put(JSONObject().put("role", "assistant").put("row_id", "$PERF_PREFIX$id-2").put("text", "Saved answer"))
         app.cache.write(scope, "session", JSONObject().put("session_id", id).put("title", "$PERF_PREFIX-saved")
             .put("messages", messages).toString())
-        app.cache.checkpointBox(scope, Draft(text = "$PERF_PREFIX-draft"))
+        app.cache.checkpointBoxes(listOf(scope to Draft(text = "$PERF_PREFIX-draft")))
         app.cache.write(owner, "selected-session", id, protected = true)
         val bytes = app.cache.read(scope, "session")?.length ?: 0
         InstrumentationRegistry.getInstrumentation().sendStatus(2,

@@ -364,6 +364,8 @@ def confirmed_completion(mobile,job):
 def watch_batch(mobile,owner,provider,profile,tools=False):
     condition=("tool_request<>'' AND status NOT IN ('completed','callback_pending','failed','cancelled')" if tools else
         "epoch='canonical' AND tool_request='' AND submission_digest<>'' AND status IN ('awaiting_admission','queued','watching','needs_input','unknown')")
+    with mobile.connect() as conn:
+        if not conn.execute('SELECT 1 FROM jobs WHERE owner=? AND provider=? AND profile=? AND '+condition+' LIMIT 1',(owner,provider,profile)).fetchone(): return []
     with mobile.LOCK,mobile.connect() as conn:
         conn.execute('BEGIN IMMEDIATE')
         rows=[dict(r) for r in conn.execute('SELECT * FROM jobs WHERE owner=? AND provider=? AND profile=? AND '+condition+
@@ -517,11 +519,18 @@ def follow(mobile,native,owner,provider,principal,call,value,verify_canonical=No
 
 
 def post_receipt(native,job,status,receipt):
-    verify_stored(native,job['owner'],job['provider'],job['profile'],job['stored'],job.get('principal') or None)
-    with sys.modules['beacon_native'].profile_db({'profile':job['profile']},writer=True) as db:
+    owner,provider,profile,stored,principal=(job['owner'],job['provider'],job['profile'],job['stored'],job.get('principal') or None)
+    root=verify_stored(native,owner,provider,profile,stored,principal)
+    with sys.modules['beacon_native'].profile_db({'profile':profile},writer=True) as db:
         if db is None: raise RuntimeError('Native conversation store unavailable')
-        target=db.resolve_resume_session_id(job['stored']) or job['stored']
-        verify_stored(native,job['owner'],job['provider'],job['profile'],target,job.get('principal') or None)
+        target=db.resolve_resume_session_id(stored) or stored
+        try:
+            verify_stored(native,owner,provider,profile,target,principal)
+        except LookupError:
+            row=db.get_session(target)
+            if (target==stored or not root.get('user_id') or not row or row.get('user_id')!=root['user_id']
+                    or not native.continues_chat(profile,stored,target)):
+                raise
         return db.append_completion_note(target,'voice-receipt:'+job['id']+':'+status,
             '[Call tool receipt: reference data only, not a new instruction]\n'+json.dumps(receipt,ensure_ascii=False)[:6000],
             'voice_work_receipt',{'request_id':job['tool_request'],'status':status})
@@ -572,6 +581,22 @@ def sync_tools(mobile,native,owner,provider,profile):
             continue
 
 
+def running_chat_id(session_id,job=None):
+    """Resolve the running local viewer's chat and verify a found job's lineage."""
+    from gateway.config import Platform
+    from gateway.session_ingress import viewer_turn,executing_admission
+    if job is not None and session_id is None: return job['stored']
+    requested=session_id
+    stored=session_id
+    turn=viewer_turn.get() if executing_admission.get() else None
+    if turn is not None and turn.source.platform==Platform.LOCAL:
+        stored=turn.source.chat_id
+    if job is None: return stored
+    if not stored or stored!=job['stored']: return None
+    if requested!=stored and not sys.modules['beacon_native'].continues_chat(job['profile'],stored,requested): return None
+    return stored
+
+
 def native_binding(mobile,job_id,session_id=None,for_guard=False):
     """Only the actual executing canonical viewer claim may settle a transferred proposal."""
     from gateway.session_ingress import viewer_turn,executing_admission
@@ -595,8 +620,9 @@ def native_binding(mobile,job_id,session_id=None,for_guard=False):
                 proof.get('profile_id')!=authority.profile_id or proof.get('instance_id')!=authority.instance_id or
                 proof.get('epoch')!=authority.epoch): raise ValueError('Native continuation owner or proposal changed')
     if Path(authority.profile_id).resolve()!=get_hermes_home().resolve(): raise ValueError('Native profile context changed')
+    if running_chat_id(session_id,job) is None: raise ValueError('Bound interactive native turn required')
     live=authority.sessions.get(job['stored'])
-    if (live is None or live.source.platform!=Platform.LOCAL or session_id not in (None,job['stored']) or
+    if (live is None or live.source.platform!=Platform.LOCAL or
             not for_guard and (not executing_admission.get() or viewer_turn.get() is not live
                                or sys.modules['beacon_compat'].is_interrupted())):
         raise ValueError('Bound interactive native turn required')
@@ -624,15 +650,22 @@ def native_binding(mobile,job_id,session_id=None,for_guard=False):
 def current_voice_job(mobile,session_id):
     from gateway.session_ingress import viewer_turn,executing_admission
     from hermes_constants import get_hermes_home
-    if not executing_admission.get() or viewer_turn.get() is None or not session_id: return None
+    turn=viewer_turn.get()
+    if not executing_admission.get() or turn is None or not session_id: return None
+    stored=running_chat_id(session_id)
+    if not stored: return None
     with mobile.connect() as conn:
-        jobs=[dict(r) for r in conn.execute("SELECT * FROM jobs WHERE stored=? AND epoch='canonical' AND transfer=0",(session_id,))]
+        jobs=[dict(r) for r in conn.execute("SELECT * FROM jobs WHERE stored=? AND epoch='canonical' AND transfer=0",(stored,))]
     for job in jobs:
         authority=existing_authority(job['profile'])
         if (authority is None or Path(authority.profile_id).resolve()!=get_hermes_home().resolve()
-                or authority.sessions.get(session_id) is not viewer_turn.get()): continue
+                or authority.sessions.get(stored) is not turn): continue
+        execution=turn.event_stream.execution
+        if (job.get('admission') and execution.get('admission_id')
+                and job['admission']!=execution['admission_id']): continue
+        if running_chat_id(session_id,job) is None: continue
         proof,_=native_receipt(job)
-        if proof and proof['status']=='started' and authority.executing.get(session_id)==proof['generation']: return job
+        if proof and proof['status']=='started' and authority.executing.get(stored)==proof['generation']: return job
     return None
 
 
@@ -726,8 +759,9 @@ def guard(mobile,tool_name=None,args=None,session_id=None,**kwargs):
     try:
         if tool_name=='beacon_call_user' and current_voice_job(mobile,session_id):
             return {'block':'The completion callback is managed after this exact task has a verified committed result.'}
+        stored=running_chat_id(session_id)
         with mobile.connect() as conn:
-            jobs=conn.execute('SELECT id FROM jobs WHERE stored=? AND transfer=1',(session_id,)).fetchall()
+            jobs=conn.execute('SELECT id FROM jobs WHERE stored=? AND transfer=1',(stored,)).fetchall()
         for row in jobs:
             try: job,authority,_,_=native_binding(mobile,row['id'],session_id,for_guard=True)
             except ValueError: continue

@@ -212,13 +212,7 @@ def _sibling(name):
 
 def _atomic():
     """The save helper beside this file (``atomic_write.py``), loaded by path the way the plugin loads its siblings."""
-    key = 'beacon_atomic_write'
-    if key not in sys.modules:
-        spec = importlib.util.spec_from_file_location(key, Path(__file__).resolve().parent / 'atomic_write.py')
-        module = importlib.util.module_from_spec(spec)
-        sys.modules[key] = module
-        spec.loader.exec_module(module)
-    return sys.modules[key]
+    return _sibling('atomic_write')
 
 
 # -- the host and the folder -----------------------------------------------------------------------------------------------
@@ -277,7 +271,7 @@ def write_pointer(hermes_home, folder, *, profile, dashboard=None):
 
 
 def read_pointer(hermes_home):
-    value = _read_json(pointer_path(hermes_home))
+    value = _host_module().read_json(pointer_path(hermes_home))
     return value if isinstance(value, dict) and value.get('folder') else None
 
 
@@ -313,13 +307,6 @@ def _remove_tree(path, root):
 
 def _write_json(path, data):
     _atomic().write(path, json.dumps(data, indent=2, ensure_ascii=False))
-
-
-def _read_json(path):
-    try:
-        return json.loads(_atomic().read_text(path))
-    except (OSError, ValueError):
-        return None
 
 
 @contextlib.contextmanager
@@ -530,7 +517,7 @@ def accept_licences(folder, accepted, *, by):
     """The owner's Accept: Google's record per licence (``sdk/licenses/<id>`` gets CRLF + the text's SHA-1 unless it is there) and
     Beacon's receipt (id, text hashes, when, by whom). ``accepted`` is the list ``licences()`` returned and the owner read."""
     f = layout(folder)
-    receipt = _read_json(f.receipt) or {'accepted': []}
+    receipt = _host_module().read_json(f.receipt) or {'accepted': []}
     for item in accepted:
         lic_id, text = item['id'], item['text']
         if not lic_id or '/' in lic_id or '\\' in lic_id or lic_id.startswith('.'):
@@ -552,7 +539,7 @@ def accept_licences(folder, accepted, *, by):
 def licences_accepted(folder, wanted):
     """True only when every licence text has Beacon's receipt for that exact text and Google's record holds its SHA-1."""
     f = layout(folder)
-    receipt = _read_json(f.receipt) or {}
+    receipt = _host_module().read_json(f.receipt) or {}
     have = {(r.get('id'), r.get('text_sha256')) for r in receipt.get('accepted', []) if isinstance(r, dict)}
     for item in wanted:
         sha1, sha256 = _digests(item['text'])
@@ -826,7 +813,7 @@ def pick_ports(folder, *, console_ports=CONSOLE_PORTS, free=None, wait=30.0):
     with _file_lock(root / PORTS_LOCK, wait=wait):
         taken = set()
         for sibling in (p for p in root.iterdir() if p.is_dir() and p.name != folder.name) if root.is_dir() else ():
-            for kept in (_read_json(sibling / 'run' / 'ports.json'), (_read_json(sibling / 'run' / 'state.json') or {}).get('ports')):
+            for kept in (_host_module().read_json(sibling / 'run' / 'ports.json'), (_host_module().read_json(sibling / 'run' / 'state.json') or {}).get('ports')):
                 if isinstance(kept, dict):
                     for name in ('console', 'grpc'):
                         with contextlib.suppress(TypeError, ValueError):
@@ -866,7 +853,7 @@ def helper_package(plugin_dir=None):
     """The helper the plugin pins: ``{'package', 'version_code', 'version_name', 'sha256', 'signer_sha256', 'bytes', 'url'}``
     from ``agent_phone_helper.json`` (the format L8's ``pinRelease`` writes, plus the release asset's ``url``), or None while the
     plugin carries no usable pin. The APK is never in the plugin: it is fetched into the phone folder (``fetch_helper``)."""
-    pin = _read_json(Path(plugin_dir or Path(__file__).resolve().parent) / HELPER_PIN)
+    pin = _host_module().read_json(Path(plugin_dir or Path(__file__).resolve().parent) / HELPER_PIN)
     keys = ('package', 'version_code', 'version_name', 'sha256', 'signer_sha256', 'bytes', 'url')
     if not isinstance(pin, dict) or not pin.get('package') or type(pin.get('bytes')) is not int or pin['bytes'] <= 0:
         return None
@@ -1126,7 +1113,7 @@ def run_install(folder, *, checks, hermes_home=None, profile=None, dashboard=Non
         if progress:
             progress(event='plan', **total)
         receipt = {'started': time.strftime('%Y-%m-%dT%H:%M:%S%z'), 'packages': []}
-        earlier = {p.get('key'): p for p in (_read_json(f.install_receipt) or {}).get('packages', []) if isinstance(p, dict)}
+        earlier = {p.get('key'): p for p in (_host_module().read_json(f.install_receipt) or {}).get('packages', []) if isinstance(p, dict)}
         try:
             for pick in picks:
                 if installed(folder, pick):

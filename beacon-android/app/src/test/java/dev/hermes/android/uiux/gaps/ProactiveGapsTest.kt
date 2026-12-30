@@ -37,7 +37,7 @@ class ProactiveGapsTest {
         for (bad in listOf("24:00", "7:05", "07:5", "07:60", "", "0705", "07-05", "12:00 PM")) {
             val failure = runCatching { body(bad, "07:00") }.exceptionOrNull()
             assertTrue("\"$bad\" as a start must be refused", failure is IllegalArgumentException)
-            assertEquals("Choose a valid delivery, check interval, and quiet-hours time.", failure?.message)
+            assertEquals("Couldn't save this setting. Try again.", failure?.message)
             assertTrue("\"$bad\" as an end must be refused", runCatching { body("22:00", bad) }.exceptionOrNull() is IllegalArgumentException)
         }
     }

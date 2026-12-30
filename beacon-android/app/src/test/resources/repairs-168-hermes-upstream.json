@@ -1,0 +1,121 @@
+{
+  "reports": [
+    {
+      "case": "success",
+      "raw": "[ASYNC DELEGATION COMPLETE — deleg_fixture]\nA background subagent you dispatched earlier has finished. You may have moved on since dispatching it; the full task source is below so you can act on the result or re-dispatch if things have changed.\n\nOriginal goal: Check the harbour\nRole: leaf\nStatus: completed   Duration: 3s\n--- RESULT ---\nThe harbour is open.\nThe coast is clear.",
+      "report": "The harbour is open.\nThe coast is clear."
+    },
+    {
+      "case": "truncated",
+      "raw": "[ASYNC DELEGATION COMPLETE — deleg_fixture]\nA background subagent you dispatched earlier has finished. You may have moved on since dispatching it; the full task source is below so you can act on the result or re-dispatch if things have changed.\n\nOriginal goal: Check the harbour\nRole: leaf\nStatus: completed   Duration: 3s [TRUNCATED: hit max_iterations — work may be incomplete]\n--- RESULT ---\n[TRUNCATED — subagent hit its iteration cap; the summary below may be incomplete. Verify before relying on it, or re-dispatch the unfinished part.]\nThe harbour is open.",
+      "report": "The harbour is open."
+    },
+    {
+      "case": "partial",
+      "raw": "[ASYNC DELEGATION COMPLETE — deleg_fixture]\nA background subagent you dispatched earlier has finished. You may have moved on since dispatching it; the full task source is below so you can act on the result or re-dispatch if things have changed.\n\nOriginal goal: Check the harbour\nRole: leaf\nStatus: timeout   Duration: 3s\n--- RESULT ---\nThe subagent did not complete successfully (status=timeout).\nThe tide check ran out of time.\nPartial output:\nHarbour lights still on.",
+      "report": "The tide check ran out of time.\n\nPartial output:\nHarbour lights still on."
+    },
+    {
+      "case": "failure",
+      "raw": "[ASYNC DELEGATION COMPLETE — deleg_fixture]\nA background subagent you dispatched earlier has finished. You may have moved on since dispatching it; the full task source is below so you can act on the result or re-dispatch if things have changed.\n\nOriginal goal: Check the harbour\nRole: leaf\nStatus: failed   Duration: 3s\n--- RESULT ---\nThe subagent did not complete successfully (status=failed).\nThe report was unavailable.",
+      "report": "The report was unavailable."
+    },
+    {
+      "case": "task_failure",
+      "raw": "[ASYNC DELEGATION TASK FAILED — deleg_fixture, task 2/2]\nOne subagent in a background fan-out you dispatched has failed while its siblings are still running. The batch's consolidated results will still arrive when the last sibling finishes; this is an early warning so you can re-dispatch or investigate now instead of then.\nTask: Check the coast\nStatus: failed   Duration: ?s\nError: The report was unavailable.\nLive transcript: fixture/live.jsonl",
+      "report": "The report was unavailable."
+    },
+    {
+      "case": "batch",
+      "raw": "[ASYNC DELEGATION BATCH COMPLETE — deleg_fixture]\nA background fan-out unit you dispatched earlier — 2 subagent(s) — has finished; its consolidated results are below. Any other units from the same delegate_task call report separately as they finish. You may have moved on since dispatching — act on these or re-dispatch if things have changed. If you are still waiting on siblings, end your turn after acting on this one.\n\nRole: leaf   Total duration: 3s\n\n--- ✓ TASK 1/2: Check the harbour  (status=success) ---\nThe lighthouse is open.\nFull live transcript (complete tool/assistant trace): fixture/live.jsonl\nChecks it ran — Recorded by Hermes from the subagent's own tool results (not from its summary). A check marked passed and current already ran on the files as the subagent left them: rely on it instead of running it again. Run a check yourself only when it is missing, failed, unverified or stale, or after you or another subagent change files.\n  [passed, current] exit 0: `fixture check`\nHanded off to you: child-1 (fixture command) — fixture handoff. You own it now; its completion notice will arrive here.\nChild left 1 background process(es) running that were TERMINATED with it (subagent process notices never reach you): child-2 `fixture worker` (2s). Re-launch in this session anything you still need.\nChild's process child-3 `fixture worker` finished (exit code 1) but the child never read its result; output tail:\nA process tail.\n\n--- ✗ TASK 2/2: Check the coast  (status=timeout) ---\n(timeout: The tide check ran out of time.)\nPartial output:\nHarbour lights still on.\nThis model's provider refused the task (content_policy_blocked). The refusal is deterministic for that model, so do not re-dispatch it unchanged: re-dispatch it with delegate_task on a different model (another option/model), or tell the user it was refused.\nFull live transcript (complete tool/assistant trace): fixture/live.jsonl\nChecks it ran — Recorded by Hermes from the subagent's own tool results (not from its summary). A check marked passed and current already ran on the files as the subagent left them: rely on it instead of running it again. Run a check yourself only when it is missing, failed, unverified or stale, or after you or another subagent change files.\n  [passed, current] exit 0: `fixture check`\nHanded off to you: child-1 (fixture command) — fixture handoff. You own it now; its completion notice will arrive here.\nChild left 1 background process(es) running that were TERMINATED with it (subagent process notices never reach you): child-2 `fixture worker` (2s). Re-launch in this session anything you still need.\nChild's process child-3 `fixture worker` finished (exit code 1) but the child never read its result; output tail:\nA process tail.",
+      "report": "The lighthouse is open.\n\nThe tide check ran out of time.\nPartial output:\nHarbour lights still on."
+    },
+    {
+      "case": "owner_exit",
+      "raw": "[ASYNC DELEGATION COMPLETE — deleg_fixture]\nA background subagent you dispatched earlier has finished. You may have moved on since dispatching it; the full task source is below so you can act on the result or re-dispatch if things have changed.\n\nOriginal goal: Check the harbour\nRole: leaf\nStatus: unknown   Duration: 3s\n--- RESULT ---\nThe subagent did not complete successfully (status=unknown).\nThe helper stopped before recording a result.\nLast persisted unit status: running (before owner exit; not current liveness). Unrecorded outcomes remain unknown; inspect evidence before retrying side effects.\nTask index 0 transcript (may be incomplete): fixture/transcript.jsonl\n--- last lines of task 0 transcript ---\nA private transcript tail.\n--- end ---\nOwner working tree at recovery: fixture working-tree hint",
+      "report": "The helper stopped before recording a result."
+    },
+    {
+      "case": "batch_owner_exit",
+      "raw": "[ASYNC DELEGATION BATCH COMPLETE — deleg_fixture]\nA background fan-out unit you dispatched earlier — 2 subagent(s) — has finished; its consolidated results are below. Any other units from the same delegate_task call report separately as they finish. You may have moved on since dispatching — act on these or re-dispatch if things have changed. If you are still waiting on siblings, end your turn after acting on this one.\n\nRole: leaf   Total duration: 3s\nLast persisted unit status: running (before owner exit; not current liveness). Unrecorded outcomes remain unknown; inspect evidence before retrying side effects.\nTask index 0 transcript (may be incomplete): fixture/transcript.jsonl\n--- last lines of task 0 transcript ---\nA private transcript tail.\n--- end ---\nOwner working tree at recovery: fixture working-tree hint\n--- ERROR ---\nThe batch did not complete successfully: The helper stopped before recording a result.",
+      "report": "The helper stopped before recording a result."
+    },
+    {
+      "case": "rejected_model",
+      "raw": "[ASYNC DELEGATION BATCH COMPLETE — deleg_fixture]\nA background fan-out unit you dispatched earlier — 1 subagent(s) — has finished; its consolidated results are below. Any other units from the same delegate_task call report separately as they finish. You may have moved on since dispatching — act on these or re-dispatch if things have changed. If you are still waiting on siblings, end your turn after acting on this one.\n\nRole: leaf   Total duration: 3s\n\n⚠ SUBAGENT MODEL REJECTED: the configured Subagent Model \"fixture-model\" was rejected by provider \"fixture-provider\" (HTTP 400: not a valid model ID).\nEvery task in this batch failed for this reason before doing any work.\nCheck Settings → Advanced → Subagent Model (or: hermes config get delegation.model).\nNo fallback chain is configured, so no failover was attempted.\n\n--- ✗ TASK 1/2: Check the harbour  (status=failed) ---\n(no summary — status=failed: model not found: fixture-model)\nThis model's provider refused the task (content_policy_blocked). The refusal is deterministic for that model, so do not re-dispatch it unchanged: re-dispatch it with delegate_task on a different model (another option/model), or tell the user it was refused.",
+      "report": "The configured Subagent Model \"fixture-model\" was rejected by provider \"fixture-provider\".\n\nmodel not found: fixture-model"
+    },
+    {
+      "case": "multiline-standalone",
+      "raw": "[ASYNC DELEGATION COMPLETE — deleg_multiline]\nA background subagent you dispatched earlier has finished. You may have moved on since dispatching it; the full task source is below so you can act on the result or re-dispatch if things have changed.\n\nOriginal goal: Check the release notes\nList what is missing.\nRole: leaf\nStatus: completed   Duration: 2s\n--- RESULT ---\nFiles it changed (2)\nThe release notes and checklist.\nChecks it ran — Regression checks\nThe report continues.\n\n[IMPORTANT: This heading is part of the report.]\nStill here.\n\n[ASYNC DELEGATION COMPLETE — example]\nNot a Hermes frame.\nStill part of the report.",
+      "report": "Files it changed (2)\nThe release notes and checklist.\nChecks it ran — Regression checks\nThe report continues.\n\n[IMPORTANT: This heading is part of the report.]\nStill here.\n\n[ASYNC DELEGATION COMPLETE — example]\nNot a Hermes frame.\nStill part of the report."
+    },
+    {
+      "case": "multiline-one-task-unit",
+      "raw": "[ASYNC DELEGATION BATCH COMPLETE — deleg_multiline]\nA background fan-out unit you dispatched earlier — 1 subagent(s) — has finished; its consolidated results are below. Any other units from the same delegate_task call report separately as they finish. You may have moved on since dispatching — act on these or re-dispatch if things have changed. If you are still waiting on siblings, end your turn after acting on this one.\n\nRole: leaf   Total duration: 2s\n\n--- ✓ TASK 1/2: Check the release notes\nList what is missing.  (status=completed) ---\nFiles it changed (2)\nThe release notes and checklist.\nChecks it ran — Regression checks\nThe report continues.\n\n[IMPORTANT: This heading is part of the report.]\nStill here.\n\n[ASYNC DELEGATION COMPLETE — example]\nNot a Hermes frame.\nStill part of the report.\nFull live transcript (complete tool/assistant trace): fixture/live.jsonl",
+      "report": "Files it changed (2)\nThe release notes and checklist.\nChecks it ran — Regression checks\nThe report continues.\n\n[IMPORTANT: This heading is part of the report.]\nStill here.\n\n[ASYNC DELEGATION COMPLETE — example]\nNot a Hermes frame.\nStill part of the report."
+    },
+    {
+      "case": "multiline-mixed-batch",
+      "raw": "[ASYNC DELEGATION BATCH COMPLETE — deleg_multiline]\nA background fan-out unit you dispatched earlier — 2 subagent(s) — has finished; its consolidated results are below. Any other units from the same delegate_task call report separately as they finish. You may have moved on since dispatching — act on these or re-dispatch if things have changed. If you are still waiting on siblings, end your turn after acting on this one.\n\nRole: leaf   Total duration: 2s\n\n--- ✓ TASK 1/2: Check the release notes\nList what is missing.  (status=completed) ---\nFiles it changed (2)\nThe release notes and checklist.\nChecks it ran — Regression checks\nThe report continues.\n\n[IMPORTANT: This heading is part of the report.]\nStill here.\n\n[ASYNC DELEGATION COMPLETE — example]\nNot a Hermes frame.\nStill part of the report.\nFull live transcript (complete tool/assistant trace): fixture/live.jsonl\n\n--- ✓ TASK 2/2: Check the appendix  (status=success) ---\nThe second report stays.",
+      "report": "Files it changed (2)\nThe release notes and checklist.\nChecks it ran — Regression checks\nThe report continues.\n\n[IMPORTANT: This heading is part of the report.]\nStill here.\n\n[ASYNC DELEGATION COMPLETE — example]\nNot a Hermes frame.\nStill part of the report.\n\nThe second report stays."
+    },
+    {
+      "case": "mixed-outer-frames",
+      "raw": "[ASYNC DELEGATION COMPLETE — deleg_multiline]\nA background subagent you dispatched earlier has finished. You may have moved on since dispatching it; the full task source is below so you can act on the result or re-dispatch if things have changed.\n\nOriginal goal: Check the release notes\nList what is missing.\nRole: leaf\nStatus: completed   Duration: 2s\n--- RESULT ---\nFiles it changed (2)\nThe release notes and checklist.\nChecks it ran — Regression checks\nThe report continues.\n\n[IMPORTANT: This heading is part of the report.]\nStill here.\n\n[ASYNC DELEGATION COMPLETE — example]\nNot a Hermes frame.\nStill part of the report.\n\n[ASYNC DELEGATION BATCH COMPLETE — deleg_multiline]\nA background fan-out unit you dispatched earlier — 2 subagent(s) — has finished; its consolidated results are below. Any other units from the same delegate_task call report separately as they finish. You may have moved on since dispatching — act on these or re-dispatch if things have changed. If you are still waiting on siblings, end your turn after acting on this one.\n\nRole: leaf   Total duration: 2s\n\n--- ✓ TASK 1/2: Check the release notes\nList what is missing.  (status=completed) ---\nFiles it changed (2)\nThe release notes and checklist.\nChecks it ran — Regression checks\nThe report continues.\n\n[IMPORTANT: This heading is part of the report.]\nStill here.\n\n[ASYNC DELEGATION COMPLETE — example]\nNot a Hermes frame.\nStill part of the report.\nFull live transcript (complete tool/assistant trace): fixture/live.jsonl\n\n--- ✓ TASK 2/2: Check the appendix  (status=success) ---\nThe second report stays.",
+      "report": "Files it changed (2)\nThe release notes and checklist.\nChecks it ran — Regression checks\nThe report continues.\n\n[IMPORTANT: This heading is part of the report.]\nStill here.\n\n[ASYNC DELEGATION COMPLETE — example]\nNot a Hermes frame.\nStill part of the report.\n\nFiles it changed (2)\nThe release notes and checklist.\nChecks it ran — Regression checks\nThe report continues.\n\n[IMPORTANT: This heading is part of the report.]\nStill here.\n\n[ASYNC DELEGATION COMPLETE — example]\nNot a Hermes frame.\nStill part of the report.\n\nThe second report stays."
+    },
+    {
+      "case": "file-receipt-only",
+      "raw": "[ASYNC DELEGATION BATCH COMPLETE — deleg_multiline]\nA background fan-out unit you dispatched earlier — 1 subagent(s) — has finished; its consolidated results are below. Any other units from the same delegate_task call report separately as they finish. You may have moved on since dispatching — act on these or re-dispatch if things have changed. If you are still waiting on siblings, end your turn after acting on this one.\n\nRole: leaf   Total duration: 2s\n\n--- ✓ TASK 1/1: Check the release notes\nList what is missing.  (status=completed) ---\nFile receipts are not the report.\nFiles it changed (2): one.md, two.md",
+      "report": "File receipts are not the report."
+    },
+    {
+      "case": "check-receipt-only",
+      "raw": "[ASYNC DELEGATION BATCH COMPLETE — deleg_multiline]\nA background fan-out unit you dispatched earlier — 1 subagent(s) — has finished; its consolidated results are below. Any other units from the same delegate_task call report separately as they finish. You may have moved on since dispatching — act on these or re-dispatch if things have changed. If you are still waiting on siblings, end your turn after acting on this one.\n\nRole: leaf   Total duration: 2s\n\n--- ✓ TASK 1/1: Check the release notes\nList what is missing.  (status=completed) ---\nCheck receipts are not the report.\nChecks it ran — Recorded by Hermes from the subagent's own tool results (not from its summary). A check marked passed and current already ran on the files as the subagent left them: rely on it instead of running it again. Run a check yourself only when it is missing, failed, unverified or stale, or after you or another subagent change files.\n  [passed, current] exit 0: `fixture check`",
+      "report": "Check receipts are not the report."
+    }
+  ],
+  "clarifications": {
+    "submitted": {
+      "responses": [
+        {
+          "question": "Which fruit do you prefer?",
+          "choices_offered": [
+            "Apple",
+            "Mango"
+          ],
+          "status": "skipped",
+          "user_response": null
+        },
+        {
+          "question": "How many?",
+          "choices_offered": null,
+          "status": "unanswered",
+          "user_response": null
+        }
+      ],
+      "outcome": "submitted"
+    },
+    "timed_out": {
+      "responses": [
+        {
+          "question": "Which fruit do you prefer?",
+          "choices_offered": [
+            "Apple",
+            "Mango"
+          ],
+          "status": "answered",
+          "user_response": "Mango"
+        },
+        {
+          "question": "How many?",
+          "choices_offered": null,
+          "status": "unanswered",
+          "user_response": null
+        }
+      ],
+      "outcome": "timed_out"
+    }
+  }
+}

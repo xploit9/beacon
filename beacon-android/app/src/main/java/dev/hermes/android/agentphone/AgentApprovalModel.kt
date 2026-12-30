@@ -58,6 +58,12 @@ internal data class AgentApproval(
         (risk == ApprovalRisk.Payment || risk == ApprovalRisk.Unlabeled && amount.isNotBlank())
 }
 
+internal fun approvalChanges(record: AgentApproval): Boolean = when (record.kind) {
+    ApprovalKind.NewLogin, ApprovalKind.Save, ApprovalKind.Update -> true
+    ApprovalKind.Action -> record.risk != null && record.risk != ApprovalRisk.Other
+    ApprovalKind.Code, ApprovalKind.NeedsYou -> false
+}
+
 internal val APPROVAL_ID = Regex("[0-9a-f]{32}")
 
 /** approvals-v1 §4: each field's longest length. A longer one means a server this app does not understand, so the record is not shown. */
@@ -120,6 +126,7 @@ private const val CHANGE_PASSWORD_TITLE = "{name} wants to change the password"
 internal val AgentPhoneServerLines: List<String> = listOf(
     "Enter the code for {0}.",
     "Sign in to {0} on the phone.",
+    "{0} isn't in the apps it may use.",
     "The {0} login didn't work.",
     "Replace the saved {0} login?",
     "Save the new {0} login?",

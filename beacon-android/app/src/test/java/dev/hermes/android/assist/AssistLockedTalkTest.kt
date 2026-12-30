@@ -48,7 +48,7 @@ class AssistLockedTalkTest {
     @Test fun lockedWritingAndDictatingStillWaitForTheUnlockButTalkingNever() {
         // A written question goes into the assistant's chat, with its memory and history; dictation ends in one. Both are private.
         listOf(OverlayAction.Ask, OverlayAction.Dictate).forEach { assertTrue("$it waits for the unlock", needsUnlock(it, locked = true)) }
-        listOf(OverlayAction.Live, OverlayAction.EndCall, OverlayAction.Type, OverlayAction.CloseCard, OverlayAction.Dismiss, OverlayAction.AttachScreen)
+        listOf(OverlayAction.Live, OverlayAction.Type, OverlayAction.CloseCard, OverlayAction.Dismiss)
             .forEach { assertFalse("$it works locked", needsUnlock(it, locked = true)) }
         OverlayAction.entries.forEach { assertFalse("$it unlocked", needsUnlock(it, locked = false)) }
         // The text box is inert locked with no conversation running; the orb beside it talks. A running one takes typed turns.
@@ -62,7 +62,7 @@ class AssistLockedTalkTest {
     @Test fun theLockedFirstFrameStartsAtOnceAndWarmsNothing() {
         val controller = source("AssistOverlayController.kt")
         val settle = controller.substringAfter("private fun settle()").substringBefore("private fun warm()")
-        assertTrue(settle.contains("firstFrame(overlayLocked(locked, keyguardLocked()), app.calls.state.value.active, talks)"))
+        assertTrue(settle.contains("firstFrame(shut(), app.calls.state.value.active, talks)"))
         val talkLocked = settle.substringAfter("FirstFrame.TalkLocked ->").substringBefore("FirstFrame.Hold ->")
         assertTrue(talkLocked.contains("ensureVm().foreground(true)"))
         assertTrue(talkLocked.contains("startLive()"))
@@ -86,14 +86,13 @@ class AssistLockedTalkTest {
         assertEquals(1, Regex("""app\.calls\.start\(""").findAll(controller).count())
         // The orb and the line's Call again reach the same start.
         val overlay = source("AssistOverlay.kt")
-        assertTrue(overlay.contains("onOrb = { if (live) c.endCall() else c.startLive() }"))
+        assertTrue(overlay.contains("onOrb = { if (live) c.end() else c.startLive() }"))
         assertTrue(overlay.contains("LineAction.CallAgain -> c::startLive"))
     }
 
     @Test fun lockingWhileTheOverlayIsOpenNeverEndsTheConversationItStarts() {
         val controller = source("AssistOverlayController.kt")
         assertTrue(controller.contains("if (locked) lockedWhileOpen() else unlockedWhileOpen()"))
-        assertTrue(controller.contains("locked = intent.action == Intent.ACTION_SCREEN_OFF || keyguardLocked()"))
         val locking = controller.substringAfter("private fun lockedWhileOpen()").substringBefore("The phone unlocked with the overlay open")
         // Only what is heard for a written answer stops (dictation ends in the private chat); a start on its way, or a call, carries on.
         assertTrue(locking.contains("dictation.cancel()"))
@@ -141,73 +140,100 @@ class AssistLockedTalkTest {
         val controller = source("AssistOverlayController.kt")
         assertTrue(controller.contains("CallTrust.lockedAsks.collect"))
         val watch = controller.substringAfter("private fun askedToUnlock(").substringBefore("fun summoned()")
-        assertTrue(watch.contains("unlockAsked(asks, asksSeen, overlayLocked(locked, keyguardLocked()), state.surface == OverlaySurface.Live)"))
-        assertTrue(watch.contains("OverlayEvent.Line(OverlayLine.Unlock)"))
+        assertTrue(watch.contains("unlockAsked(asks, asksSeen, shut(), state.surface == OverlaySurface.Live)"))
+        assertTrue(watch.contains("sayUnlock()") && controller.contains("private fun sayUnlock() { state = reduce(state, OverlayEvent.Line(OverlayLine.Unlock)) }"))
         // Each show counts from the refusals it finds, so an old one is never shown again.
         assertTrue(controller.substringAfter("fun shown(args: Bundle?)").substringBefore("fun drawn()").contains("asksSeen = CallTrust.lockedAsks.value"))
     }
 
     // --- the unlock, and what it brings back ---
 
-    @Test fun theUnlockLineAsksAndTheConversationCarriesOnAfterIt() {
+    @Test fun keyguardIsRequestedOnlyAfterTheActivityHasWindowFocus() {
         val activity = source("AssistUnlockActivity.kt")
-        assertTrue(activity.contains("private const val THEN_CARRY_ON = \"carry_on\""))
-        assertTrue(activity.contains("internal fun carryOn(context: Context) = start(context, THEN_CARRY_ON) {}"))
-        // The conversation is the same one: the overlay comes back with what it held (no fresh show, no second start).
-        assertTrue(activity.contains("THEN_CARRY_ON -> carryOn()"))
-        val carry = activity.substringAfter("private fun carryOn()").substringBefore("companion object")
-        // The overlay is usually still up under the unlock, so it is only told; the broadcasts are not what it relies on.
-        assertTrue(carry.contains("BeaconAssistSession.current?.get()?.controller?.unlockSeen() == true"))
-        assertTrue(carry.indexOf("unlockSeen()") < carry.indexOf("BeaconVoiceInteractionService.reshow()"))
-        val seen = source("AssistOverlayController.kt").substringAfter("fun unlockSeen(): Boolean").substringBefore("/** The live conversation turned something private away")
-        assertTrue(seen.contains("if (state.phase == OverlayPhase.Hidden) return false"))
-        assertTrue(seen.contains("locked = keyguardLocked()"))
-        assertTrue(seen.contains("unlockedWhileOpen()"))
-        assertTrue(carry.contains("BeaconVoiceInteractionService.reshow()"))
-        // Never left with nothing after the PIN: when the overlay can't come back, the app shows the conversation.
-        assertTrue(carry.contains("openBeacon(this, AssistTarget(AssistPurpose.ShowCall))"))
-        assertFalse(activity.contains("THEN_TALK"))
-        assertEquals("the controller asks Android in one place", 1, Regex("""AssistUnlockActivity\.carryOn\(""").findAll(source("AssistOverlayController.kt")).count())
-        assertTrue(source("AssistOverlayController.kt").substringAfter("fun unlock()").substringBefore("\n").contains("AssistUnlockActivity.carryOn(app)"))
+        val create = activity.substringAfter("override fun onCreate").substringBefore("override fun onWindowFocusChanged")
+        assertFalse("onCreate can race SystemUI's switch to occluded", create.contains("requestDismissKeyguard("))
+        assertTrue(activity.contains("override fun onWindowFocusChanged(hasFocus: Boolean)"))
+    }
+
+    @Test fun theUnlockRestoresTheSameOverlayAndOnlyFallsBackWhenItIsGone() {
+        val activity = source("AssistUnlockActivity.kt")
+        val session = source("BeaconAssistSession.kt")
+        val yielding = session.substringAfter("internal fun releaseKeys()").substringBefore("internal fun restoreUnlockUi(")
+        assertTrue(yielding.indexOf("hide(WindowInsetsCompat.Type.ime())") in 0 until yielding.indexOf("setUiEnabled(false)"))
+        val destroy = activity.substringAfter("override fun onDestroy()").substringBefore("private fun proceed()")
+        assertTrue(destroy.contains("restoreUnlockUi(succeeded)"))
+        assertTrue(session.substringAfter("internal fun restoreUnlockUi(").contains("setUiEnabled(true)"))
+        val success = activity.substringAfter("private fun proceed()").substringBefore("companion object")
+        assertTrue(success.contains("if (!showing && !BeaconVoiceInteractionService.reshow()"))
+        assertTrue(success.contains("openBeacon(this, AssistTarget(AssistPurpose.ShowCall))"))
         assertTrue(source("AssistOverlay.kt").contains("LineAction.Unlock -> c::unlock"))
-        // A reshow starts nothing and keeps the running conversation as the surface.
         assertFalse(talksOnShow(reshow = true))
         assertEquals(OverlaySurface.Live, shown(fresh = false, callActive = true).surface)
-        assertEquals(FirstFrame.WarmAndTalk, firstFrame(locked = false, callActive = true, talks = talksOnShow(reshow = false)))
-        assertEquals(FirstFrame.Warm, firstFrame(locked = false, callActive = true, talks = talksOnShow(reshow = true)))
     }
 
-    @Test fun aCancelledOrFailedUnlockLeavesTheLineAndItsActionAsksAgain() {
+    @Test fun aDeferredLockedCloseIsAppliedBeforeRestoringTheUnlockWindow() {
+        val controller = source("AssistOverlayController.kt")
+        val close = controller.substringAfter("private fun closeLocked()").substringBefore("fun endCall()")
+        assertTrue("The clean close has to survive the unlock prompt", close.contains("closeOnUnlockReturn = true"))
+        val restore = source("BeaconAssistSession.kt").substringAfter("internal fun restoreUnlockUi(").substringBefore("override fun onDestroy")
+        assertTrue("The pending close is checked with a fresh lock read before the window is enabled",
+            restore.indexOf("controller.unlockSeen()") in 0 until restore.indexOf("controller.takeDeferredLockedClose(") &&
+                restore.indexOf("controller.takeDeferredLockedClose(") in 0 until restore.indexOf("setUiEnabled(true)"))
+        val consume = controller.substringAfter("fun takeDeferredLockedClose(").substringBefore("private fun closeLocked()")
+        assertTrue("A successful unlock or a new live call retains the overlay", "!succeeded && locked" in consume &&
+            "!app.calls.state.value.active" in consume && "state.line == null" in consume)
+    }
+
+    @Test fun lockedOpenAndResumeUseEarlyInputReleaseWithoutChangingIntentFactories() {
         val activity = source("AssistUnlockActivity.kt")
-        assertEquals("= finish()", activity.substringAfter("override fun onDismissCancelled()").substringBefore("\n").trim())
-        assertEquals("= finish()", activity.substringAfter("override fun onDismissError()").substringBefore("\n").trim())
-        val waiting = reduce(reduce(reduce(shown(), OverlayEvent.Summoned), OverlayEvent.LiveStarted), OverlayEvent.Line(OverlayLine.Unlock))
-        assertEquals(OverlayLine.Unlock, waiting.line)
-        assertEquals(OverlayPhase.Open, waiting.phase)
-        // The overlay stays up while Android is asked, and nothing but an unlock, the end of the conversation or a new show clears the line.
-        assertFalse(source("AssistOverlayController.kt").substringAfter("fun unlock()").substringBefore("\n").contains("hide()"))
-        assertEquals(OverlayLine.Unlock, reduce(waiting, OverlayEvent.Summoned).line)
-        assertEquals(OverlayLine.Unlock, reduce(waiting, OverlayEvent.Hidden).line)
+        assertTrue("Opening a destination goes through the shared launch", activity.contains("= start(context, intent(context, target))"))
+        assertTrue("Resuming the overlay goes through the shared launch", activity.contains("= start(context, resume(context))"))
+        assertTrue("The shared launch releases focus before starting Android's activity", activity.indexOf("releaseKeys()") in 0 until activity.indexOf("context.startActivity(request)"))
+        assertTrue("Resume PendingIntents remain plain", activity.contains("fun resume(context: Context): Intent = intentOf(context, THEN_RESUME)"))
+        assertTrue(source("AssistOverlayController.kt").contains("if (keyguardLocked()) AssistUnlockActivity.resumeFromOverlay(app)"))
     }
 
-    @Test fun anUnlockActivityThatIsRecreatedAfterTheUnlockStillFinishesItsWork() {
+    @Test fun onlyAnEarlyFailureCanRetryAndOnlyOnce() {
+        for (result in listOf(UnlockResult.Cancelled, UnlockResult.Error)) {
+            assertEquals(UnlockDecision.Retry, unlockDecision(result, attempts = 1, yieldedFocus = false))
+            assertEquals(UnlockDecision.Restore, unlockDecision(result, attempts = 2, yieldedFocus = false))
+            assertEquals(UnlockDecision.Restore, unlockDecision(result, attempts = 1, yieldedFocus = true))
+        }
+        assertEquals(UnlockDecision.Proceed, unlockDecision(UnlockResult.Succeeded, attempts = 1, yieldedFocus = true))
+        assertEquals(UnlockDecision.Proceed, unlockDecision(UnlockResult.Succeeded, attempts = 2, yieldedFocus = true))
+    }
+
+    @Test fun systemUnlockAndScreenOffBothReleaseARequestWithNoCallback() {
         val activity = source("AssistUnlockActivity.kt")
-        val create = activity.substringAfter("override fun onCreate").substringBefore("private fun proceed()")
-        // The phone's process was killed while the PIN was typed (or the screen turned): the unlock was done, so the work is, once.
-        assertTrue(create.contains("if (savedInstanceState != null)"))
-        val recreated = create.substringAfter("if (savedInstanceState != null)").substringBefore("setShowWhenLocked(true)")
-        assertTrue(recreated.contains("proceed()"))
-        assertTrue("only when the phone is unlocked now: a recreation never asks again", recreated.contains("isKeyguardLocked"))
+        val receiver = activity.substringAfter("private val lockEvents").substringBefore("override fun onCreate")
+        assertTrue(receiver.contains("intent.action == Intent.ACTION_SCREEN_OFF) finish()"))
+        assertTrue(receiver.contains("intent.action == Intent.ACTION_USER_PRESENT && !isFinishing && keyguard?.isKeyguardLocked == false) proceed()"))
     }
 
-    // --- the fallback entry keeps its unlock-first route (phones without the voice-interaction overlay) ---
+    @Test fun aFocusReturnAloneDoesNotCancelTheNativePrompt() {
+        val activity = source("AssistUnlockActivity.kt")
+        val focus = activity.substringAfter("override fun onWindowFocusChanged").substringBefore("override fun dispatchTouchEvent")
+        assertFalse(focus.contains("finishFromReturnedInput()"))
+        val input = activity.substringAfter("override fun dispatchTouchEvent").substringBefore("private fun requestIfFocused()")
+        assertTrue(input.contains("MotionEvent.ACTION_DOWN && finishFromReturnedInput()"))
+        val keys = input.substringAfter("override fun dispatchKeyEvent", "").substringBefore("private fun finishFromReturnedInput")
+        assertTrue("system keys such as volume must bypass the returned-focus dismissal",
+            keys.indexOf("!event.isSystem &&") in 0 until keys.indexOf("finishFromReturnedInput()"))
+        assertTrue(keys.contains("KeyEvent.ACTION_DOWN && event.repeatCount == 0 && finishFromReturnedInput()"))
+        assertTrue(keys.contains("super.dispatchKeyEvent(event)"))
+        assertTrue(input.contains("!inFlight || !yieldedFocus || !hasWindowFocus()"))
+    }
 
-    @Test fun theFullAppEntryStillAsksForTheUnlockFirst() {
+    // --- the locked entry uses the untrusted overlay, and falls back to the unlock route when the overlay is unavailable ---
+
+    @Test fun theLockedEntryShowsTheUntrustedOverlayAndKeepsTheUnlockFallback() {
         val entry = source("AssistEntryActivity.kt")
         assertTrue(entry.contains("deviceLockedNow(this)"))
+        assertTrue(entry.contains("BeaconVoiceInteractionService.show()"))
         assertTrue(entry.contains("AssistUnlockActivity.open(this, target)"))
         assertTrue(entry.contains("assistCallerTrusted(caller, home, packageName)"))
-        assertTrue(source("PhoneAssistant.kt").contains("AssistAction.StartCall -> if (dev.hermes.android.phone.deviceLockedNow(context)) AssistUnlockActivity.open(context, target) else vm.callBeacon()"))
+        assertTrue(entry.contains("assistEntryTarget(intent?.action, fromSystemAssist(), headset)"))
+        assertTrue(source("PhoneAssistant.kt").contains("AssistAction.StartCall -> vm.callBeacon()"))
     }
 
     // --- words ---

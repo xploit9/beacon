@@ -38,6 +38,7 @@ class ViewProtocolTest {
         for (bare in listOf(ClientMessage.refresh(), ClientMessage.background(), ClientMessage.foreground(), ClientMessage.done())) assertEquals(setOf("t"), keys(bare))
         assertEquals("low", JSONObject(ClientMessage.quality(true)).getString("level"))
         assertEquals("normal", JSONObject(ClientMessage.quality(false)).getString("level"))
+        assertEquals("small", JSONObject(ClientMessage.quality(true, small = true)).getString("level"))
         assertEquals(listOf("done", "background", "foreground", "refresh"), listOf(ClientMessage.done(), ClientMessage.background(), ClientMessage.foreground(), ClientMessage.refresh()).map { JSONObject(it).getString("t") })
     }
 

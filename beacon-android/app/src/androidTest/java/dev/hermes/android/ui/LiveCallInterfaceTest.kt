@@ -22,10 +22,28 @@ import dev.hermes.android.CallToolApprovalDialog
 import dev.hermes.android.voice.CallToolApproval
 import dev.hermes.android.voice.CallToolReceipt
 import dev.hermes.android.voice.CallTranscript
+import dev.hermes.android.BeaconApplication
+import dev.hermes.android.preferences
+import androidx.datastore.preferences.core.Preferences
+import androidx.datastore.preferences.core.edit
+import androidx.datastore.preferences.core.stringPreferencesKey
+import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.runBlocking
+import org.junit.rules.ExternalResource
 
 @RunWith(AndroidJUnit4::class)
 class LiveCallInterfaceTest {
-    @get:Rule val rule=createAndroidComposeRule<LiveCallShowcaseActivity>()
+    /** The call screen names whoever the saved profile and name say; here nobody chose any, whatever ran before. */
+    @get:Rule(order = 0) val names = object : ExternalResource() {
+        private val saved get() = androidx.test.core.app.ApplicationProvider.getApplicationContext<BeaconApplication>().preferences
+        private lateinit var before: Preferences
+        override fun before() = runBlocking<Unit> {
+            before = saved.data.first()
+            saved.edit { it.remove(stringPreferencesKey("assistant_profile")); it.remove(stringPreferencesKey("assistant_name")) }
+        }
+        override fun after() { runBlocking { saved.updateData { before } } }
+    }
+    @get:Rule(order = 1) val rule=createAndroidComposeRule<LiveCallShowcaseActivity>()
     private val device=object {
         private val instrumentation get()=InstrumentationRegistry.getInstrumentation()
         fun executeShellCommand(command: String): String = ParcelFileDescriptor.AutoCloseInputStream(instrumentation.uiAutomation.executeShellCommand(command)).bufferedReader().use{it.readText()}
@@ -75,7 +93,7 @@ class LiveCallInterfaceTest {
         device.waitForIdle();Thread.sleep(800);capture("compact")
         rule.onNodeWithTag("mock-open-menu").performClick();rule.waitForIdle();capture("compact-menu")
         device.pressBack();rule.waitForIdle()
-        shell("wm size 1800x1600");shell("wm density 320")
+        shell("wm size 1920x1600");shell("wm density 320")
         device.waitForIdle();Thread.sleep(800)
         rule.onNodeWithTag("beacon-persistent-navigation").assertExists();capture("expanded")
         assertEquals(id,LiveCallShowcaseActivity.source.value.callId);assertEquals(scope,LiveCallShowcaseActivity.source.value.conversationScope)
@@ -230,15 +248,16 @@ class LiveCallInterfaceTest {
     @Test fun approvalDialogShowsReadableFileDetailsAndSendsAllThreeChoices() {
         val decisions = mutableListOf<String>()
         val args = org.json.JSONObject().put("path", "C:\\Users\\Owner\\Documents\\Notes\\plan.md")
-            .put("content", "Use the current branch and keep the rollback note.")
+            .put("content", "Use the current branch and keep the rollback note.").put("encoding", "utf-8")
         val approval = CallToolApproval("request-1", "p".repeat(32), "write_file", args.toString(2))
         rule.runOnUiThread { rule.activity.setContent { MaterialTheme { CallToolApprovalDialog(approval) { decisions += it } } } }
 
         rule.onNodeWithText("Write a file").assertIsDisplayed()
-        rule.onNodeWithText("plan.md · Notes").assertIsDisplayed()
-        rule.onNodeWithText("Use the current branch and keep the rollback note.").assertIsDisplayed()
-        rule.onNodeWithText("Details").performClick()
+        // The whole path is the file line, isolated so a right-to-left phone cannot reorder it.
+        rule.onNodeWithText("\u2068C:\\Users\\Owner\\Documents\\Notes\\plan.md\u2069").assertIsDisplayed()
+        rule.onNodeWithText("\u2068Use the current branch and keep the rollback note.\u2069").assertIsDisplayed()
         rule.onNodeWithText(args.toString(2)).assertIsDisplayed()
+        awaitCallCardStill()
         rule.onNodeWithTag("beacon-tool-deny").performClick()
         rule.onNodeWithTag("beacon-tool-allow").performClick()
         rule.onNodeWithTag("beacon-tool-allow-call").performClick()
@@ -252,6 +271,7 @@ class LiveCallInterfaceTest {
         rule.runOnUiThread { rule.activity.setContent { MaterialTheme { CallToolApprovalDialog(approval) { decisions += it } } } }
 
         rule.onNodeWithTag("beacon-tool-allow-call").assertDoesNotExist()
+        awaitCallCardStill()
         rule.onNodeWithTag("beacon-tool-deny").performClick()
         rule.onNodeWithTag("beacon-tool-allow").performClick()
         assertEquals(listOf("deny", "approve"), decisions)
@@ -263,22 +283,10 @@ class LiveCallInterfaceTest {
             .put("status", "running").put("approved_by", "chat_yolo")))
         rule.runOnUiThread { rule.activity.setContent { MaterialTheme { CallToolChip(receipt) } } }
 
-        rule.onNodeWithText("Using Gmail…").assertIsDisplayed()
+        rule.onNodeWithText("Search messages · Gmail").assertIsDisplayed()
         rule.onNodeWithText("Approvals skipped in this chat").assertDoesNotExist()
         rule.onNodeWithTag("beacon-tool-approval-caption").assertDoesNotExist()
         rule.onNodeWithText("Allow this action?").assertDoesNotExist()
-    }
-
-    @Test fun callCardGroupsLinesAndExpandsTheLastFourLinePreview() {
-        val lines = (1..6).map { CallTranscript("call-1:assistant:$it", "assistant", "Transcript line $it", turnId = it.toString()) }
-        rule.runOnUiThread { rule.activity.setContent { MaterialTheme { CallTranscriptCard("call-1", lines, durationSeconds = 240, provider = "gemini", assistantName = "Beacon") } } }
-
-        rule.onNodeWithText("Call · 4 min · Gemini").assertIsDisplayed()
-        rule.onNodeWithContentDescription("Call transcript").assertExists()
-        rule.onNodeWithText("Transcript line 2").assertDoesNotExist()
-        rule.onNodeWithText("Transcript line 3").assertIsDisplayed()
-        rule.onNodeWithText("Show all").performClick()
-        rule.onNodeWithText("Transcript line 1").assertIsDisplayed()
     }
 
     @Test fun callSurfaceFitsUnfoldedAndLandscapeAt130PercentText() {

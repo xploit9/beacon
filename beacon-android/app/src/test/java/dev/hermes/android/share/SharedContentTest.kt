@@ -2,7 +2,12 @@ package dev.hermes.android.share
 
 import dev.hermes.android.AppState
 import dev.hermes.android.ChatState
+import dev.hermes.android.core.Draft
+import dev.hermes.android.core.Scope
 import dev.hermes.android.core.json
+import dev.hermes.android.core.string
+import dev.hermes.android.data.ChatAttachmentStore
+import kotlinx.coroutines.runBlocking
 import org.json.JSONArray
 import org.json.JSONObject
 import org.junit.Assert.assertEquals
@@ -13,6 +18,17 @@ import org.junit.Test
 
 /** Share into Beacon (4 Nov): what the chooser accepts from other apps, which is untrusted, and when the chosen chat may take it. */
 class SharedContentTest {
+    private val chatScope = Scope("https://native.example", "owner", "default", "s-a")
+    @Test fun aShortcutMustBelongToTheCurrentChatIndex() {
+        val index = JSONObject().put("sessions", JSONArray()
+            .put(JSONObject().put("session_id", "own-chat"))
+            .put(JSONObject().put("session_id", "archived-chat").put("archived", true)))
+        assertEquals("own-chat", shortcutChatInIndex("own-chat", index, "assistant"))
+        assertEquals("assistant", shortcutChatInIndex("assistant", index, "assistant"))
+        assertNull(shortcutChatInIndex("foreign-chat", index, "assistant"))
+        assertNull(shortcutChatInIndex("archived-chat", index, "assistant"))
+        assertNull(shortcutChatInIndex("own-chat", null, "assistant"))
+    }
     private val pkg = "dev.hermes.android"
     private val image = "content://media/external/images/media/42"
     private fun content(text: CharSequence? = null, subject: CharSequence? = null, streams: List<String> = emptyList(), type: (String) -> String? = { "image/jpeg" }) =
@@ -40,11 +56,14 @@ class SharedContentTest {
         assertTrue(content("\u0000\u0001").isEmpty)
     }
 
-    @Test fun textOverTheLimitIsRefusedNotCut() {
-        val atLimit = content("x".repeat(SHARE_TEXT_LIMIT))
-        assertEquals(SHARE_TEXT_LIMIT, atLimit.text.length)
+    @Test fun textAtTheComposerLimitIsKeptAndOnlyLongerTextIsRefused() {
+        val overTheOldLimit = content("x".repeat(40_001))
+        assertEquals(40_001, overTheOldLimit.text.length)
+        assertFalse(overTheOldLimit.tooLong)
+        val atLimit = content("x".repeat(50_000))
+        assertEquals(50_000, atLimit.text.length)
         assertFalse(atLimit.tooLong)
-        val over = content("x".repeat(SHARE_TEXT_LIMIT + 1))
+        val over = content("x".repeat(50_001))
         assertTrue(over.tooLong)
         assertEquals("", over.text)
     }
@@ -100,29 +119,48 @@ class SharedContentTest {
     private fun row(id: String, title: String = "Chat $id", vararg extra: Pair<String, Any>) = json("session_id" to id, "title" to title).apply { extra.forEach { put(it.first, it.second) } }
     private fun index(vararg rows: JSONObject) = JSONObject().put("sessions", JSONArray(rows.toList()))
 
+    @Test fun aShareIntoTheAssistantChatIsTheBeaconShare() {
+        // Item 434, Root review pass 4, Must 1: the assistant's own chat opens on the Beacon tab, where Picking it from the recents
+        // used to run the chat target instead: the open check never came true and the shared text and files were dropped. It is the
+        // Beacon destination's share now, and its own row stays out of the recents while this phone knows the handle — the sheet
+        // already offers that chat at the top, under its own name.
+        assertEquals(ShareTarget.Beacon, shareTargetFor(ShareTarget.Chat("s-a"), assistantChat = true))
+        assertEquals("a chat of its own stays that chat", ShareTarget.Chat("s-b"), shareTargetFor(ShareTarget.Chat("s-b"), assistantChat = false))
+        assertEquals("the two fixed destinations are untouched", ShareTarget.Beacon, shareTargetFor(ShareTarget.Beacon, assistantChat = true))
+        assertEquals(ShareTarget.NewChat, shareTargetFor(ShareTarget.NewChat, assistantChat = true))
+        val saved = index(row("a"), row("s-a", "hi"), row("s-lineage", "hi", "_lineage_ids" to JSONArray(listOf("s-a"))), row("s-b", "Dinner"))
+        assertEquals(listOf("a" to "Chat a", "s-b" to "Dinner"), recentChats(saved, assistantChat = "s-a"))
+        assertEquals("without a handle nothing is known to leave out", 4, recentChats(saved).size)
+    }
+
     @Test fun recentChatsAreTheSavedOnesBeaconCanOpenAsTheyAre() {
         val saved = index(
             row("a"), row("b", "  Dinner  "), row("a", "duplicate"), row("c", "", "source" to "telegram"), row("d", "Pulled in", "is_cli_session" to true),
             row("e", "Old", "archived" to true), row("f", "Read only", "read_only" to true), row("../g"), row("h", "Web", "source" to "webui", "is_cli_session" to true),
         )
-        assertEquals(listOf("a" to "Chat a", "b" to "Dinner", "h" to "Web"), recentChats(saved))
+        // Messaging-source chats open and send like any other chat, so they stay in the share list.
+        assertEquals(listOf("a" to "Chat a", "b" to "Dinner", "c" to "", "d" to "Pulled in", "h" to "Web"), recentChats(saved))
+        assertEquals(listOf(SharedRecent("a", "Chat a", ""), SharedRecent("b", "Dinner", ""), SharedRecent("c", "", "telegram"),
+            SharedRecent("d", "Pulled in", ""), SharedRecent("h", "Web", "webui")), recentShareChats(saved))
         assertEquals(2, recentChats(index(row("1"), row("2"), row("3")), limit = 2).size)
         assertTrue(recentChats(null).isEmpty())
         assertTrue(recentChats(JSONObject()).isEmpty())
         assertEquals(SHARE_RECENT_LIMIT, recentChats(index(*(1..20).map { row("s$it") }.toTypedArray())).size)
     }
 
-    @Test fun aShareIsTakenOnceAndOnlyWhileFresh() {
-        val share = PendingShare(ShareTarget.Beacon, SharedContent("hi", emptyList()), offeredAt = 1_000)
-        SharedIntake.offer(share)
-        assertEquals(share, SharedIntake.pending.value)
-        assertFalse("too late: the app never opened", SharedIntake.claim(share, 1_000 + SHARE_VALID_MILLIS + 1))
-        assertNull("a stale share is gone, not kept for a later session", SharedIntake.pending.value)
-        SharedIntake.offer(share)
-        assertTrue(SharedIntake.claim(share, 1_000 + SHARE_VALID_MILLIS))
-        assertFalse("the second taker gets nothing", SharedIntake.claim(share, 2_000))
-        SharedIntake.offer(share.copy(offeredAt = 5_000))
-        assertFalse("a clock that went backwards is not fresh", SharedIntake.claim(share.copy(offeredAt = 5_000), 4_000))
+    @Test fun aWaitingShareKeepsItsTargetItsWordsAndItsFilesThroughARoundTrip() {
+        val file = JSONObject().put("id", "0b5e0c6a-1e6a-4c56-9a2e-1a2b3c4d5e6f").put("name", "Synthetic summary 2026.pdf").put("staged_file", true)
+        val share = SharedDraft("share-1", ShareTarget.Chat("s-a"), "work", Draft("remember the milk", 4, 9, listOf(file)), at = 1_700_000_000_000)
+        val back = requireNotNull(SharedDraft.decode(share.encode()))
+        assertEquals("the row reads back as it was written", share.encode(), back.encode())
+        assertEquals("the time it was shared", 1_700_000_000_000, back.at)
+        assertEquals("a chat's own id", ShareTarget.Chat("s-a"), back.target)
+        assertEquals(ShareTarget.Beacon, requireNotNull(SharedDraft.decode(SharedDraft("s", ShareTarget.Beacon, "", Draft()).encode())).target)
+        assertEquals(ShareTarget.NewChat, requireNotNull(SharedDraft.decode(SharedDraft("s", ShareTarget.NewChat, "", Draft()).encode())).target)
+        assertNull("a row with no id is not a share", SharedDraft.decode(JSONObject().put("target", "new").toString()))
+        assertNull("nor is one naming no destination", SharedDraft.decode(JSONObject().put("id", "s").toString()))
+        assertNull("nor one naming a path", SharedDraft.decode(JSONObject().put("id", "s").put("target", "chat:../x").toString()))
+        assertNull("nor a row that is not JSON at all", SharedDraft.decode("not json"))
     }
 
     @Test fun theChosenChatTakesTheShareOnlyOnceItIsOpenWithItsDraftRestored() {
@@ -142,10 +180,50 @@ class SharedContentTest {
         assertFalse(shareChatOpen(ShareTarget.Beacon, open, beaconTab.copy(beaconError = "x"), beaconOpen = true))
     }
 
-    @Test fun theAppIsReadyOnceSignedInAndPastItsStart() {
-        assertTrue(appReadyForShare(AppState(authenticated = true, restoringSession = false, setupWizard = false)))
-        assertFalse(appReadyForShare(AppState(authenticated = false, restoringSession = false)))
-        assertFalse(appReadyForShare(AppState(authenticated = true, restoringSession = true)))
-        assertFalse(appReadyForShare(AppState(authenticated = true, restoringSession = false, setupWizard = true)))
+    @Test fun twoSharesAFullPhoneHoldsBothArriveInOrderEachOnce() {
+        fun share(id: String, words: String) = PendingShared(chatScope, SharedDraft(id, ShareTarget.NewChat, "default", Draft(words), 1L))
+        try {
+            holdShare(share("one", "first")); holdShare(share("two", "second")); holdShare(share("two", "second"))
+            val box = pendingShares.fold(Draft()) { box, held -> requireNotNull(placeShared(box, held.share.draft, chatScope) { true }.draft) }
+            assertEquals("first\n\nsecond", box.text)
+        } finally { pendingShares.clear() }
     }
+    // S3: a waiting share, saved or held in memory, stays for its own account through a sign-out; Erase and a removed phone delete it.
+    @Test fun aSignOutKeepsTheWaitingSharesAndEraseDeletesOnlyThatAccounts() = runBlocking<Unit> {
+        val account = chatScope.copy(profile = "", session = "")
+        val other = chatScope.copy(owner = "someone-else")
+        for (signedOut in listOf(true, false)) try {
+            val phone = dev.hermes.android.data.InMemoryProjectionCache()
+            phone.write(account, sharedDraftKind("saved"), "{}", protected = true)
+            phone.write(account, SHARED_DRAFTS_KIND, JSONArray().put("saved").toString(), protected = true)
+            holdShare(PendingShared(chatScope, SharedDraft("held", ShareTarget.NewChat, "default", Draft("mine"), 1L)))
+            holdShare(PendingShared(other, SharedDraft("theirs", ShareTarget.NewChat, "default", Draft("theirs"), 1L)))
+            val removal = dev.hermes.android.data.DeviceRemovalAuthority(account) { remove -> remove(); true }.also { it.signedOut = signedOut }
+            dev.hermes.android.forgetAccountChats(phone.cache, account, listOf(account), removal)
+            assertEquals("the saved share", signedOut, phone.read(account, sharedDraftKind("saved")) != null)
+            assertEquals("its list", signedOut, phone.read(account, SHARED_DRAFTS_KIND) != null)
+            assertEquals("the held shares", if (signedOut) listOf("held", "theirs") else listOf("theirs"), pendingShares.map { it.share.id })
+        } finally { pendingShares.clear() }
+    }
+    @Test fun aShareNeverComparesItsTextWithTheBox() {
+        // Must 4: the same characters already in the box are no reason to drop a share; only its own id stops a double.
+        val base = Draft("https://example.com/abc")
+        val placed = requireNotNull(placeShared(base, Draft("https://example.com/a"), chatScope) { true }.draft)
+        assertEquals("https://example.com/abc" + "\n\n" + "https://example.com/a", placed.text)
+    }
+    @Test fun aKeptFileIsFoundUnderTheChatItLandsIn() {
+        // The copy is kept under the account and claimed for the chat at delivery; a send then looks it up by the chat's key.
+        val folder = kotlin.io.path.createTempDirectory("shared-claim").toFile()
+        val account = chatScope.copy(session = "")
+        val id = "0b5e0c6a-1e6a-4c56-9a2e-1a2b3c4d5e6f"
+        try {
+            ChatAttachmentStore.dir = folder
+            ChatAttachmentStore.adopt(java.io.File(folder, "picked").apply { writeText("%PDF-1.4 synthetic") }, id, account)
+            val item = JSONObject().put("id", id).put("name", "Synthetic summary 2026.pdf").put("staged_file", true).put("scope_key", account.key)
+            val placed = requireNotNull(placeShared(Draft("hi"), Draft("", 0, 0, listOf(item)), chatScope) { ChatAttachmentStore.file(it, chatScope) != null }.draft)
+            assertEquals("the kept copy is found", 1, placed.attachments.size)
+            assertEquals(chatScope.key, placed.attachments.single().string("scope_key"))
+        } finally { ChatAttachmentStore.dir = null; folder.deleteRecursively() }
+    }
+
 }

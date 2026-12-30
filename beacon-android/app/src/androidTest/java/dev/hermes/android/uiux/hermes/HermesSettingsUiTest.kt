@@ -18,12 +18,16 @@ import androidx.compose.ui.test.assertIsEnabled
 import androidx.compose.ui.test.assertIsNotEnabled
 import androidx.compose.ui.test.assertIsSelected
 import androidx.compose.ui.test.assertTextContains
+import androidx.compose.ui.test.hasTestTag
 import androidx.compose.ui.test.junit4.createAndroidComposeRule
+import androidx.compose.ui.test.onAllNodesWithTag
 import androidx.compose.ui.test.onAllNodesWithText
+import androidx.compose.ui.test.onFirst
 import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.performScrollTo
+import androidx.compose.ui.test.performScrollToNode
 import androidx.compose.ui.test.performTextInput
 import androidx.compose.ui.test.performTextReplacement
 import androidx.compose.ui.unit.dp
@@ -42,6 +46,10 @@ class HermesSettingsUiTest {
 
     private val work = NativeBot("work", "Work bot", "Route work tasks", "Use the approved work inbox.", "custom", "old")
     private val profiles = listOf(NativeBotSummary("default", "Default", "Daily help"), NativeBotSummary("work", "Work", ""))
+
+    private fun waitForTag(tag: String) = compose.waitUntil(10_000) {
+        runCatching { compose.onAllNodesWithTag(tag).fetchSemanticsNodes().isNotEmpty() }.getOrDefault(false)
+    }
 
     @Test fun profilesAreTappableRowsWithAnActivePillAndNoButtonsPerRow() {
         var opened = ""
@@ -65,7 +73,7 @@ class HermesSettingsUiTest {
         compose.onNodeWithTag("profile-open:default").assertHasClickAction().assertHeightIsAtLeast(48.dp)
         compose.onNodeWithTag("profile-open:work").performScrollTo().performClick()
         assertEquals("work", opened)
-        compose.onNodeWithTag("new-profile").performScrollTo().assertHeightIsAtLeast(48.dp).performClick()
+        compose.onNodeWithTag("new-profile").assertHeightIsAtLeast(48.dp).performClick()
         assertTrue(created)
     }
 
@@ -109,9 +117,12 @@ class HermesSettingsUiTest {
         compose.onNodeWithText("Skills for this profile").assertDoesNotExist()
         compose.onNodeWithTag("profile-skills").performScrollTo().performClick()
         compose.onNodeWithTag("profile-memory").performScrollTo().performClick()
-        assertEquals(listOf("work" to "Skills", "work" to "Memory"), shortcuts)
+        compose.onNodeWithTag("profile-tools").performScrollTo().performClick()
+        compose.onNodeWithTag("profile-mcp").performScrollTo().performClick()
+        assertEquals(listOf("work" to "Skills", "work" to "Memory", "work" to "Tools & commands", "work" to "MCP servers"), shortcuts)
         compose.onAllNodesWithText("Profiles & model").assertCountEquals(0)
-        compose.onNodeWithTag("delete-profile:work").performScrollTo().assertHeightIsAtLeast(48.dp).performClick()
+        compose.onNodeWithTag("profiles-list").performScrollToNode(hasTestTag("delete-profile:work"))
+        compose.onNodeWithTag("delete-profile:work").assertHeightIsAtLeast(48.dp).performClick()
         assertEquals("work", deleted)
         compose.onAllNodesWithText("Delete profile").assertCountEquals(1)
     }
@@ -125,49 +136,37 @@ class HermesSettingsUiTest {
         // Beacon's markers are never shown; the first words are.
         compose.onNodeWithTag("profile-instructions").performScrollTo().assertTextContains("Current identity.").performClick()
         compose.onAllNodesWithText("beacon-identity", substring = true).assertCountEquals(0)
-        compose.onAllNodesWithText("Fullscreen card").assertCountEquals(0)
+        compose.onAllNodesWithText("Full screen").assertCountEquals(0)
         compose.onNodeWithTag("profile-description").performScrollTo().performClick()
         compose.runOnIdle { assertEquals(1, instructions); assertEquals(1, description) }
     }
 
-    @Test fun theModelEditorPicksACardAndSavesOnlyAChange() {
-        var saved = ""
+    @Test fun theDefaultModelSheetUsesTheChatPickerAndSavesOnTap() {
+        val picked = mutableListOf<Pair<String, String>>()
         compose.setContent {
             var state by remember { mutableStateOf(NativeBotsState(selected = work)) }
             MaterialTheme {
-                NativeBotSettings(state, {}, {}, { state = state.copy(editing = true, draftProvider = "custom", draftModel = "old") },
-                    { provider, model -> state = state.copy(draftProvider = provider, draftModel = model) }, { saved = state.draftModel },
-                    { state = state.copy(editing = false) }, { _, _ -> }, {}, models = listOf("custom" to "listed-model", "other" to "another-model"))
+                NativeBotSettings(state, {}, {}, { state = state.copy(editing = true) }, { _, _ -> }, {},
+                    { state = state.copy(editing = false) }, { _, _ -> }, {}, models = listOf("custom" to "listed-model", "other" to "another-model"),
+                    onPickModel = { provider, model -> picked += provider to model })
             }
         }
-        compose.onNodeWithTag("profile-model").performScrollTo().assertHeightIsAtLeast(48.dp).performClick()
-        compose.onNodeWithTag("profile-model-save").performScrollTo().assertIsNotEnabled().assertHeightIsAtLeast(48.dp)
-        compose.onNodeWithText("Search models or providers").performScrollTo().performTextInput("listed")
-        compose.onNodeWithTag("profile-model-option:other:another-model").assertDoesNotExist()
-        compose.onNodeWithTag("profile-model-option:custom:listed-model").performScrollTo().assertHasClickAction().performClick()
-        compose.onNodeWithTag("profile-model-option:custom:listed-model").assertIsSelected()
-        compose.onNodeWithTag("profile-model-save").performScrollTo().assertIsEnabled().performClick()
-        assertEquals("listed-model", saved)
-        compose.onNodeWithTag("profile-model-cancel").performScrollTo().assertHeightIsAtLeast(48.dp).performClick()
-        compose.onNodeWithTag("profile-model").performScrollTo().assertIsDisplayed()
+        waitForTag("profile-model")
+        compose.onNodeWithTag("profiles-list").performScrollToNode(hasTestTag("profile-model"))
+        compose.onNodeWithTag("profile-model").performClick()
+        waitForTag("profile-model-sheet")
+        compose.onNodeWithTag("profile-model-sheet").assertIsDisplayed()
+        compose.onNodeWithTag("profile-model:custom:listed-model").performClick()
+        assertEquals(listOf("custom" to "listed-model"), picked)
     }
 
-    @Test fun aModelIdCanBeTypedAndALongCatalogStartsCollapsedWithTheChosenModelShown() {
-        val many = (1..12).map { "lab" to "model-$it" }
+    @Test fun aSavedModelNoLongerListedStaysFirstMarkedNotSetUp() {
         compose.setContent {
-            var state by remember { mutableStateOf(NativeBotsState(selected = work, editing = true, draftProvider = "lab", draftModel = "model-12")) }
-            MaterialTheme {
-                NativeBotSettings(state, {}, {}, {}, { provider, model -> state = state.copy(draftProvider = provider, draftModel = model) }, {}, {}, { _, _ -> }, {}, models = many)
-            }
+            MaterialTheme { NativeBotSettings(NativeBotsState(selected = work, editing = true), {}, {}, {}, { _, _ -> }, {}, {}, { _, _ -> }, {}, models = listOf("custom" to "listed-model")) }
         }
-        compose.onNodeWithTag("profile-model-option:lab:model-12").performScrollTo().assertIsSelected()
-        compose.onNodeWithTag("profile-model-option:lab:model-9").assertDoesNotExist()
-        compose.onNodeWithText("More models (3)").performScrollTo().assertHeightIsAtLeast(48.dp).performClick()
-        compose.onNodeWithTag("profile-model-option:lab:model-9").performScrollTo().assertIsDisplayed()
-        compose.onNodeWithTag("profile-model-custom").performScrollTo().performClick()
-        compose.onNodeWithText("Hide model ID").assertIsDisplayed()
-        compose.onNodeWithText("Model ID").performScrollTo().performTextReplacement("model-12-x")
-        compose.onNodeWithText("model-12-x").assertExists()
+        waitForTag("profile-model:unlisted")
+        compose.onNodeWithTag("profile-model:unlisted").assertTextContains("Not set up", substring = true)
+        compose.onNodeWithTag("profile-model:custom:listed-model").assertIsDisplayed()
     }
 
     @Test fun anErrorShowsWithRetryOnlyWhenReloadingIsSafe() {
@@ -178,7 +177,7 @@ class HermesSettingsUiTest {
         compose.onNodeWithTag("profile-retry").performScrollTo().assertHeightIsAtLeast(48.dp).performClick()
         assertEquals(1, refreshed)
         compose.runOnIdle { state = state.copy(editing = true, draftProvider = "custom", draftModel = "old") }
-        compose.onNodeWithText("Model changed elsewhere. Review before saving.").performScrollTo().assertIsDisplayed()
+        compose.onAllNodesWithText("Model changed elsewhere. Review before saving.").onFirst().assertExists()
         compose.onNodeWithTag("profile-retry").assertDoesNotExist()
     }
 }

@@ -1,5 +1,6 @@
 package dev.hermes.android.ui
 
+import androidx.compose.ui.graphics.compositeOver
 import androidx.compose.ui.unit.dp
 import org.json.JSONObject
 import org.junit.Assert.assertEquals
@@ -19,24 +20,31 @@ class SettingsKitTest {
     }
 
     @Test fun everyStatusInkReadsOnEverySurfaceGlassAndItsOwnPillInEverySkin() {
-        assertEquals(21, NativeSkins.size)
-        NativeSkins.forEach { skin -> listOf(false, true).forEach { dark ->
+        assertEquals(21, NativeSkins.count { it != "wallpaper" })
+        NativeSkins.filter { it != "wallpaper" }.forEach { skin -> listOf(false, true).forEach { dark ->
             val scheme = nativeSkinColorScheme(palettes.getJSONObject(skin).getJSONObject(if (dark) "dark" else "light"), dark)
             val palette = settingsStatusPalette(scheme)
+            // A dot, ring or thread is a graphic, so it owes 3:1 (Root review, 15 Dec); the word a pill draws beside it owes 4.5:1.
+            val words = settingsStatusWords(scheme)
             SettingsStatus.entries.forEach { status ->
                 val ink = palette.ink(status)
-                val backdrops = settingsStatusBackdrops(scheme, ink)
+                val backdrops = beaconStateBackdrops(scheme, ink)
                 assertTrue("$skin dark=$dark has too few backdrops", backdrops.size >= 100)
                 backdrops.forEach { background ->
                     val ratio = nativeContrast(ink, background)
-                    assertTrue("$skin dark=$dark $status ink=$ink background=$background ratio=$ratio", ratio >= 4.5f)
+                    assertTrue("$skin dark=$dark $status graphic ink=$ink background=$background ratio=$ratio", ratio >= 3f)
+                }
+                val word = words.word(status)
+                beaconStateBackdrops(scheme, word).forEach { background ->
+                    val ratio = nativeContrast(word, background)
+                    assertTrue("$skin dark=$dark $status word=$word background=$background ratio=$ratio", ratio >= 4.5f)
                 }
             }
         } }
     }
 
     @Test fun okAttentionAndErrorStayDistinctInks() {
-        NativeSkins.forEach { skin -> listOf(false, true).forEach { dark ->
+        NativeSkins.filter { it != "wallpaper" }.forEach { skin -> listOf(false, true).forEach { dark ->
             val palette = settingsStatusPalette(nativeSkinColorScheme(palettes.getJSONObject(skin).getJSONObject(if (dark) "dark" else "light"), dark))
             assertNotEquals("$skin dark=$dark ok vs attention", palette.ok, palette.attention)
             assertNotEquals("$skin dark=$dark ok vs error", palette.ok, palette.error)
@@ -46,7 +54,7 @@ class SettingsKitTest {
 
     @Test fun okStaysGreenAndAttentionStaysAmberAfterContrastAdjustment() {
         // The solver only moves an ink toward white or black, which keeps the order of its channels, so the hue family survives.
-        NativeSkins.forEach { skin -> listOf(false, true).forEach { dark ->
+        NativeSkins.filter { it != "wallpaper" }.forEach { skin -> listOf(false, true).forEach { dark ->
             val palette = settingsStatusPalette(nativeSkinColorScheme(palettes.getJSONObject(skin).getJSONObject(if (dark) "dark" else "light"), dark))
             with(palette.ok) { assertTrue("$skin dark=$dark ok=$this is not green", green >= red && green >= blue) }
             with(palette.attention) { assertTrue("$skin dark=$dark attention=$this is not amber", red >= green && green >= blue) }
@@ -115,5 +123,21 @@ class SettingsKitTest {
         assertEquals(72.dp, SettingsKit.DividerStart)
         assertTrue(SettingsKit.RowMinHeight >= SettingsKit.TouchMin)
         assertEquals(48.dp, SettingsKit.TouchMin)
+    }
+
+    @Test fun everyPillWordReadsOnItsPillInBothGlassThemes() {
+        val weak = listOf(DarkGlassTokens, LightGlassTokens).flatMap { tokens ->
+            val scheme = glassColorScheme(tokens)
+            val words = settingsStatusWords(scheme)
+            val palette = settingsStatusPalette(scheme)
+            val surfaces = listOf(scheme.background, scheme.surface, scheme.surfaceContainerLow, scheme.surfaceContainer,
+                scheme.surfaceContainerHigh, scheme.surfaceContainerHighest)
+            SettingsStatus.entries.flatMap { status -> surfaces.mapNotNull { surface ->
+                val pill = palette.ink(status).copy(alpha = SettingsStatusTint).compositeOver(surface.compositeOver(scheme.background))
+                val ratio = nativeContrast(words.word(status), pill)
+                if (ratio >= 4.5f) null else "dark=${tokens === DarkGlassTokens} $status on $surface: $ratio"
+            } }
+        }
+        assertTrue(weak.joinToString("\n"), weak.isEmpty())
     }
 }

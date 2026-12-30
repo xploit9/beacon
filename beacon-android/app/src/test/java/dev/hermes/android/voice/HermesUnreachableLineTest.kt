@@ -20,7 +20,7 @@ class HermesUnreachableLineTest {
             assertEquals(status, HERMES_UNREACHABLE_LINE, receipt(status).chipText(unreachable = true))
             assertEquals(status, receipt(status).chipLabel(), receipt(status).chipText(unreachable = false))
         }
-        assertEquals("Using {0}…", receipt("running").activityTemplate())
+        assertEquals("Search · Notes", receipt("running").statusLabel())
         // A tool that already finished keeps its own line.
         assertEquals(receipt("failed").chipLabel(), receipt("failed").chipText(unreachable = true))
         assertTrue("translated with the other call tool lines", HERMES_UNREACHABLE_LINE in CallToolStrings)

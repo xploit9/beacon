@@ -10,6 +10,8 @@ Native static SVG previews use `com.caverock:androidsvg-aar:1.4`, Copyright Paul
 
 jsoup, Mermaid, KaTeX and core-js use the MIT License; their licenses are bundled at `app/src/main/assets/rich`. Mermaid's offline bundle includes KaTeX 0.18.2, Copyright (c) 2013-2020 Khan Academy and other contributors; its full notice is `KATEX-LICENSE`. The hermes-mobile-app reference design (MIT) license is at `app/src/main/assets/licenses`. All of them are shown with the other notices in Settings > Licenses.
 
+The terminal page uses `@xterm/xterm` 5.5.0 and `@xterm/addon-fit` 0.10.0 under the MIT License; their licenses and origin are bundled at `app/src/main/assets/licenses/xterm-LICENSE.txt`, `xterm-addon-fit-LICENSE.txt` and `xterm-PROVENANCE.txt`.
+
 Build dependencies and their versions are listed in `app/build.gradle.kts`. No upstream brand assets or proprietary system font are copied into this app.
 
 The direct Gemini wire patterns are adapted from [Hermes Conduit](https://github.com/kaishi00/hermes-conduit), revision `c13e234ff597756fc4511381ebbb1c998dd5ab66`, Copyright (c) 2026 kaishi00, under the MIT License. Its complete license is bundled at `app/src/main/assets/licenses/conduit-LICENSE.txt` and retained in this corresponding source. The Android transport, native dashboard extension and device media lifecycle are implemented in this project.

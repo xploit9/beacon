@@ -22,6 +22,7 @@ class LostReplyHelpersTest {
         assertTrue(lostChoiceShown(ChatState(lostWaiting = true)))
         assertFalse("A running reply is followed instead", lostChoiceShown(ChatState(lostWaiting = true, streamId = "stored-a")))
         assertFalse(lostChoiceShown(ChatState()))
+        assertFalse("A restored question stands alone", lostChoiceShown(ChatState(lostWaiting = true, clarification = json("restored" to true))))
     }
 
     /** Follow-up 2 (WF-P3-1): a chat's own box, open or saved, keeps a look from closing its lost reply while a message of the owner's waits in it. */

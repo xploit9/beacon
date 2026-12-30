@@ -1,7 +1,6 @@
 package dev.hermes.android.ui
 
 import dev.hermes.android.AppState
-import dev.hermes.android.ChatState
 import dev.hermes.android.InitialChatStep
 import dev.hermes.android.initialChatStep
 import org.junit.Assert.*
@@ -16,17 +15,17 @@ class NewChatOpensTest {
     private val waiting = AppState(authenticated = true, tab = "Chat", initialChatReady = true)
 
     @Test fun aNewChatWithNoConversationAndNothingOpeningOneIsAskedToOpen() {
-        assertTrue(initialChatNeedsOpening(waiting, ChatState()))
+        assertTrue(initialChatNeedsOpening(waiting, ""))
     }
 
     @Test fun itIsNotAskedWhenAnotherStepOwnsTheMoment() {
-        assertFalse("setup still showing", initialChatNeedsOpening(waiting.copy(setupWizard = true), ChatState()))
-        assertFalse("already opening", initialChatNeedsOpening(waiting.copy(newChatOpening = true), ChatState()))
-        assertFalse("an opening that failed waits for its Retry", initialChatNeedsOpening(waiting.copy(newChatError = "Tap Retry"), ChatState()))
-        assertFalse("not on the chat tab", initialChatNeedsOpening(waiting.copy(tab = "More"), ChatState()))
-        assertFalse("the draft is not restored yet", initialChatNeedsOpening(waiting.copy(initialChatReady = false), ChatState()))
-        assertFalse("signed out", initialChatNeedsOpening(waiting.copy(authenticated = false), ChatState()))
-        assertFalse("a conversation is open", initialChatNeedsOpening(waiting, ChatState(sessionId = "chat-1")))
+        assertFalse("setup still showing", initialChatNeedsOpening(waiting.copy(setupWizard = true), ""))
+        assertFalse("already opening", initialChatNeedsOpening(waiting.copy(newChatOpening = true), ""))
+        assertFalse("an opening that failed waits for its Retry", initialChatNeedsOpening(waiting.copy(newChatError = "Tap Retry"), ""))
+        assertFalse("not on the chat tab", initialChatNeedsOpening(waiting.copy(tab = "More"), ""))
+        assertFalse("the draft is not restored yet", initialChatNeedsOpening(waiting.copy(initialChatReady = false), ""))
+        assertFalse("signed out", initialChatNeedsOpening(waiting.copy(authenticated = false), ""))
+        assertFalse("a conversation is open", initialChatNeedsOpening(waiting, "chat-1"))
     }
 
     @Test fun attachIsOnForAChatThatCanBeWrittenToEvenBeforeItsConversationExists() {

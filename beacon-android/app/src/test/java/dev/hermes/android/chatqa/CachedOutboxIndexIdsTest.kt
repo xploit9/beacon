@@ -5,6 +5,7 @@ import dev.hermes.android.core.QueuedMessage
 import dev.hermes.android.core.Scope
 import dev.hermes.android.core.json
 import dev.hermes.android.data.savedChatIds
+import kotlinx.coroutines.runBlocking
 import org.json.JSONArray
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertTrue
@@ -18,7 +19,7 @@ import org.junit.Test
 class CachedOutboxIndexIdsTest {
     private val owner = Scope("https://index-fixture.invalid", "synthetic-owner", "default")
 
-    @Test fun theSavedListThePointersAndThePreviewRowAreTheIdsTheMigrationIndexes() {
+    @Test fun theSavedListThePointersAndThePreviewRowAreTheIdsTheMigrationIndexes() = runBlocking {
         val savedList = json("sessions" to JSONArray().put(json("session_id" to "listed-chat", "title" to "Old chat"))).toString()
         // A hidden chat that no list names: only the profile's own preview row knows it.
         val previews = json("rows" to org.json.JSONObject().put("default:hidden-chat", json("s" to 1L, "p" to "An older line"))).toString()
@@ -26,7 +27,7 @@ class CachedOutboxIndexIdsTest {
         assertEquals("the list, the non-blank pointer and the preview's chat", setOf("listed-chat", "pointer-chat", "hidden-chat"), named)
     }
 
-    @Test fun aDraftRowSavedForAHiddenChatIsFoundWithoutAnyTranscriptRowAtTheAccountScope() {
+    @Test fun aDraftRowSavedForAHiddenChatIsFoundWithoutAnyTranscriptRowAtTheAccountScope() = runBlocking {
         // The account holds only the preview row (the real writer's shape). Nothing at the account scope is a transcript.
         val previews = json("rows" to org.json.JSONObject().put("default:hidden-chat", json("s" to 1L, "p" to "An older line"))).toString()
         assertTrue("the preview names the hidden chat", dev.hermes.android.glanceChatIds(previews) == setOf("hidden-chat"))
@@ -48,7 +49,7 @@ class CachedOutboxIndexIdsTest {
         assertTrue("the dead account-scope transcript helper is gone", !vm.contains("transcriptChatIds"))
         assertTrue("no dead previews kind is read", !migration.contains("listOf(\"chat-glances\", \"chat-previews\")"))
         assertTrue("the isolated draft rows still migrate by the ids the list, pointers and previews name",
-            migration.contains("savedChatIds(saved[\"conversation-index\"], pointers.map(saved::get)) + glanceChatIds(savedChats[\"chat-glances\"])"))
+            migration.contains("savedChatIds(saved[\"conversation-index\"], pointers.map(saved::get)) + savedChatIds(saved[UNSENT_CHATS_KIND], emptyList()) + glanceChatIds(savedChats[\"chat-glances\"])"))
         assertTrue("and the migration still writes the waiting drafts it found", migration.contains("indexOldOutboxDrafts(owner, named)"))
     }
 

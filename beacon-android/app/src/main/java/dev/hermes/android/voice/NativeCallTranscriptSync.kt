@@ -53,9 +53,11 @@ internal fun timelineToolReceipt(value: JSONObject, withCause: Boolean = false):
     val requestId = value.optString("request_id")
     val tool = value.optString("tool_name")
     if (status !in TIMELINE_TOOL_STATUSES || !TIMELINE_IDENT.matches(requestId) || tool.isEmpty() || tool.length > 200) return null
+    val resultArrived = value.has("result") && !value.isNull("result") || value.opt("result_present") == true
     return JSONObject().put("type", "tool_receipt").put("request_id", requestId).put("tool_name", tool).put("status", status)
         .apply {
             code?.takeIf(TIMELINE_TOOL_CODE::matches)?.let { put("error_code", it) }
+            if (status == "completed") put("result_present", resultArrived)
             if (withCause) timelineCause(value.optString("cause_class"))?.let { put("cause_class", it) }
         }
 }
@@ -64,14 +66,19 @@ internal fun timelineToolReceipt(value: JSONObject, withCause: Boolean = false):
 internal class NativeCallTranscriptSync(private val request:suspend (String,String,JSONObject?)->JSONObject,private val callId:String,scope:CoroutineScope,private val status:(String)->Unit) {
     private val path="/api/plugins/beacon/mobile/calls/$callId"
     private val pending=Channel<Pair<String,JSONObject>>(48)
-    private val important=Channel<Pair<String,JSONObject>>(16)
+    private val important=Channel<Pair<String,JSONObject>>(Channel.UNLIMITED)
     private val networks=Channel<JSONObject>(48)
     private val partialTranscripts=linkedMapOf<String,JSONObject>()
     private val identitySuffix=Regex("[A-Za-z0-9_-]{1,160}")
     private val statuses=Channel<String>(Channel.CONFLATED)
     private val backgroundJob=SupervisorJob(scope.coroutineContext[Job])
     private val background=CoroutineScope(scope.coroutineContext+backgroundJob+Dispatchers.IO)
+    private val deliveryNamespace=java.util.UUID.randomUUID().toString()
     private val eventSequence=AtomicLong()
+    private val unconfirmedFinals=linkedMapOf<String,JSONObject>()
+    @Synchronized fun unconfirmedCaptions(): List<JSONObject> = unconfirmedFinals.values.toList()
+    private val confirmedFinals=linkedSetOf<String>()
+    @Synchronized fun confirmedCaptions(): Set<String> = confirmedFinals.toSet()
     private val finalized=CompletableDeferred<Boolean>()
     private var accepting=true
     @Volatile private var gap=false
@@ -115,6 +122,12 @@ internal class NativeCallTranscriptSync(private val request:suspend (String,Stri
                         report("syncing");delay(500)
                         receipt=requestReceipt(route,body,8000)
                     }
+                    val id = body.optJSONArray("events")?.optJSONObject(0)?.optString("event_id")
+                    synchronized(this@NativeCallTranscriptSync) {
+                        if (id != null && unconfirmedFinals.remove(id) != null) {
+                            confirmedFinals += id
+                        }
+                    }
                     report(if(gap) "partial" else "syncing")
                 }
             }
@@ -139,7 +152,8 @@ internal class NativeCallTranscriptSync(private val request:suspend (String,Stri
     }
     @Synchronized fun event(value:JSONObject) {
         if(!accepting) return
-        val eventId=java.util.UUID.nameUUIDFromBytes((value.optString("event_id")+":"+eventSequence.incrementAndGet()).toByteArray(Charsets.UTF_8)).toString()
+        val sequence=eventSequence.incrementAndGet()
+        val eventId="$deliveryNamespace-$sequence"
         val copy=JSONObject(value.toString()).put("event_id",eventId)
         copy.remove("display_event_id")
         if(copy.optString("type")=="interrupted") copy.put("type","interruption")
@@ -160,13 +174,19 @@ internal class NativeCallTranscriptSync(private val request:suspend (String,Stri
             // for it, and no line without a final to save the call "partial" (REVIEW-E7 P2-2; live captions wait here until their final).
             if(copy.optBoolean(WITHDRAWN)) { partialTranscripts.remove(key);return }
             // Coalesced snapshots keep the time of the first caption that was held back.
-            partialTranscripts[key]?.opt("at_ms")?.let { copy.put("at_ms",it) }
+            copy.put("caption_sequence",sequence)
+            partialTranscripts[key]?.let { first ->
+                for (field in listOf("at_ms","caption_at_ms","caption_sequence")) copy.put(field,first.opt(field))
+            }
             if(!copy.optBoolean("final")&&!copy.optBoolean("interrupted")) {
                 partialTranscripts[key]=copy
                 if(partialTranscripts.size>16) { partialTranscripts.remove(partialTranscripts.keys.first());gap=true;report("partial") }
                 return
             }
             partialTranscripts.remove(key)
+            if (copy.optBoolean("final") && text.isNotBlank() && copy.has("display_event_id")) {
+                unconfirmedFinals[eventId]=copy
+            }
         }
         if (copy.optString("type")=="media_diagnostic" && copy.optString("stage")==NETWORK_SAMPLE_STAGE) {
             networks.trySend(JSONObject().put("events",JSONArray().put(copy)))

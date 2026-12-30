@@ -9,6 +9,7 @@ import dev.hermes.android.data.AppPreferences
 import dev.hermes.android.data.DEFAULT_ASSISTANT_PROFILE
 import dev.hermes.android.data.ScreenCache
 import dev.hermes.android.data.assistantNameOf
+import dev.hermes.android.data.currentAssistantName
 import dev.hermes.android.preferences
 import dev.hermes.android.ui.LocalAssistantName
 import dev.hermes.android.ui.profileTitle
@@ -16,6 +17,9 @@ import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.flow.first
 
 internal val LocalCallAssistantProfile = staticCompositionLocalOf { DEFAULT_ASSISTANT_PROFILE }
+
+/** The name of the assistant on this call: its profile's, or the app's own until the call has one. */
+internal val CallState.assistant: String get() = callerName.ifBlank { currentAssistantName }
 
 /** The assistant's chosen name for its own profile, and the signed-in account's cached profile title for another caller. */
 internal suspend fun callerDisplayName(app: BeaconApplication, scope: Scope): String {

@@ -8,6 +8,7 @@ Also here, because the tool and the vault bridge share them in one process: the 
 purchase grants of a vault card (one combined yes covers that card fill and one order input at that amount, 5 minutes), the
 policy ("Let {name} use its phone", "Ask before") and the activity list ("What {name} did on its phone").
 """
+import hashlib
 import json
 import logging
 import os
@@ -38,9 +39,13 @@ ACTIVITY_KEEP = 500
 ACTIVITY_DAYS = 30
 NOTICE_KIND = 'agent_phone_approval'
 DONE_KIND = 'agent_phone_done'  # §5.5: the line after an approved payment or send; no content in the push
-DONE_REASONS = ('payment', 'send', '')  # '': an approved step that paid nothing (Q2 R5-F2)
+TASK_DONE_KIND = 'agent_phone_task_done'  # a finished phone task; the push carries only its refs
+TASK_DONE_SECONDS = 3600
 DONE_SECONDS = 3600
 ASK_LEVELS = ('payments_and_sends', 'every_action')
+APP_MODES = ('any', 'only')
+APP_PACKAGE = re.compile(r'[A-Za-z][A-Za-z0-9_]*(?:\.[A-Za-z][A-Za-z0-9_]*)+')
+APP_LIMIT = 64
 ID = re.compile(r'[0-9a-f]{32}')
 CODE = re.compile(r'[A-Za-z0-9]{4,10}')
 # Labels only: each field the app may show, and its longest length. Nothing else is stored or sent.
@@ -137,7 +142,10 @@ def sweep():
     """The dashboard watcher's pass (beside mobile.phone_requests_sweep), so records end even when nobody asks about them."""
     mobile = _mobile()
     with mobile.LOCK, mobile.connect() as conn:
-        _expire(conn, _now())
+        now = _now()
+        if conn.execute('SELECT EXISTS(SELECT 1 FROM agent_phone_approvals) OR EXISTS(SELECT 1 FROM agent_phone_activity WHERE at<?)',
+                        (now - ACTIVITY_DAYS * 86400,)).fetchone()[0]:
+            _expire(conn, now)
 
 
 def create(owner, profile, session, kind, payload, bind=None):
@@ -179,6 +187,17 @@ def _shown(row, now):
     payload = {k: v for k, v in payload.items() if k in FIELDS or k in FLAGS}
     return dict(payload, id=row['id'], kind=row['kind'], created_at=int(row['created']), expires_at=int(row['expires']),
                 expires_in_seconds=max(0, int(row['expires'] - now)))
+
+
+def pending_app_policy(owner, label):
+    """Whether a pending app.policy question for this app label already waits (B5 review fix 6: ask once, not per retry)."""
+    mobile = _mobile()
+    with mobile.LOCK, mobile.connect() as conn:
+        _expire(conn, _now())
+        row = conn.execute("SELECT 1 FROM agent_phone_approvals WHERE owner=? AND status='pending' AND kind='needs_you' "
+                           "AND json_extract(payload,'$.reason')='app.policy' AND json_extract(payload,'$.label')=? LIMIT 1",
+                           (owner, label)).fetchone()
+    return row is not None
 
 
 def open_records(owner):
@@ -293,7 +312,7 @@ def ask_owner_code(owner, profile, session, app, label, note=None, sleep=time.sl
 
 # -- vault records raised through L9's notify ------------------------------------------------------------------------------
 
-def vault_notifier(owner, profile, session, vault, spawn=None, sleep=time.sleep):
+def vault_notifier(owner, profile, session, vault, spawn=None, sleep=time.sleep, task=''):
     """notify(kind, payload) for PhoneVault: vault_save / vault_update become records that this process applies with
     vault().decide_save(held, yes) when the owner answers (the held credential lives only here); needs_you becomes a record
     with no decision; saved becomes an activity line. vault is a callable returning the PhoneVault (it is built after this)."""
@@ -305,7 +324,8 @@ def vault_notifier(owner, profile, session, vault, spawn=None, sleep=time.sleep)
             if kind == 'saved':
                 # The row's words come from its action and outcome (L6); its label is the login's identifier, never an English
                 # line (contract revision 5 §11.1).
-                add_activity(owner, profile, payload.get('label') or '', 'save', payload.get('identifier') or '', True, 'saved')
+                add_activity(owner, profile, payload.get('label') or '', 'save', payload.get('identifier') or '', True, 'saved',
+                             session=session or '', task=task or '')
             elif kind == 'needs_you':
                 create(owner, profile, session, 'needs_you', {'app': payload.get('app'), 'label': payload.get('label'),
                                                                'site': payload.get('site'), 'line': payload.get('line'),
@@ -545,8 +565,19 @@ def _policy_key(owner):
     return 'agent_phone_policy:' + owner
 
 
-def policy(owner):
-    """{'enabled': bool, 'ask': 'payments_and_sends' | 'every_action'}; the defaults until the owner changes them."""
+def _packages(value):
+    if not isinstance(value, list) or len(value) > APP_LIMIT:
+        raise ValueError('invalid')
+    out = []
+    for item in value:
+        if not isinstance(item, str) or len(item) > 150 or not APP_PACKAGE.fullmatch(item):
+            raise ValueError('invalid')
+        if item not in out:
+            out.append(item)
+    return out
+
+
+def _policy(owner):
     mobile = _mobile()
     with mobile.connect() as conn:
         row = conn.execute('SELECT value FROM meta WHERE key=?', (_policy_key(owner),)).fetchone()
@@ -558,50 +589,93 @@ def policy(owner):
             value = {}
     enabled = value.get('enabled') if isinstance(value, dict) else None
     level = value.get('ask') if isinstance(value, dict) else None
-    return {'enabled': enabled if isinstance(enabled, bool) else True, 'ask': level if level in ASK_LEVELS else ASK_LEVELS[0]}
+    app_mode = value.get('app_mode') if isinstance(value, dict) else None
+    try:
+        apps = _packages(value.get('apps', [])) if isinstance(value, dict) else []
+    except ValueError:
+        apps = []  # a damaged list under 'only' allows no app, never every app
+    if app_mode not in APP_MODES:
+        # Only a row with no mode key at all means any app (older rows); a present but unknown, empty or null mode fails closed.
+        app_mode, apps = ('only', []) if isinstance(value, dict) and 'app_mode' in value else ('any', [])
+    return {'enabled': enabled if isinstance(enabled, bool) else True, 'ask': level if level in ASK_LEVELS else ASK_LEVELS[0],
+            'app_mode': app_mode, 'apps': apps}
 
 
-def set_policy(owner, enabled=None, ask=None):
-    if enabled is not None and type(enabled) is not bool or ask is not None and ask not in ASK_LEVELS:
+def _public_policy(value):
+    # Older plugins and clients only know these two fields; omitting the app policy means any app.
+    return value if value['app_mode'] == 'only' else {'enabled': value['enabled'], 'ask': value['ask']}
+
+
+def policy(owner):
+    """{'enabled', 'ask'}, plus {'app_mode': 'only', 'apps': [...]} when apps are restricted."""
+    return _public_policy(_policy(owner))
+
+
+def set_policy(owner, enabled=None, ask=None, app_mode=None, apps=None):
+    if (enabled is not None and type(enabled) is not bool or ask is not None and ask not in ASK_LEVELS
+            or app_mode is not None and app_mode not in APP_MODES):
         raise ValueError('invalid')
-    current = policy(owner)
+    if apps is not None:
+        apps = _packages(apps)
+    current = _policy(owner)
     if enabled is not None:
         current['enabled'] = enabled
     if ask is not None:
         current['ask'] = ask
+    if app_mode is not None:
+        current['app_mode'] = app_mode
+    if apps is not None:
+        current['apps'] = apps
+    if current['app_mode'] == 'any':
+        current['apps'] = []
     mobile = _mobile()
     with mobile.LOCK, mobile.connect() as conn:
         conn.execute('INSERT OR REPLACE INTO meta(key,value) VALUES(?,?)', (_policy_key(owner), json.dumps(current)))
-    return current
+    return _public_policy(current)
 
 
-def add_activity(owner, profile, app, action, label, approved, outcome):
+def add_activity(owner, profile, app, action, label, approved, outcome, session='', task=''):
     """One line of "What {name} did on its phone": labels only. Returns its number (`seq`)."""
     mobile = _mobile()
     with mobile.LOCK, mobile.connect() as conn:
-        seq = conn.execute('INSERT INTO agent_phone_activity(owner,profile,at,app,action,label,approved,outcome) VALUES(?,?,?,?,?,?,?,?)',
+        seq = conn.execute('INSERT INTO agent_phone_activity(owner,profile,at,app,action,label,approved,outcome,session,task) VALUES(?,?,?,?,?,?,?,?,?,?)',
                            (owner, profile, _now(), _clean(app, 80) or '', _clean(action, 20) or '', _clean(label, 120) or '',
-                            1 if approved else 0, _clean(outcome, 40) or '')).lastrowid
+                            1 if approved else 0, _clean(outcome, 40) or '', _clean(session, 256) or '', _clean(task, 100) or '')).lastrowid
         conn.execute('DELETE FROM agent_phone_activity WHERE owner=? AND seq NOT IN (SELECT seq FROM agent_phone_activity WHERE owner=? '
                      'ORDER BY seq DESC LIMIT ?)', (owner, owner, ACTIVITY_KEEP))
     return seq
 
 
-def notify_done(owner, profile, reason, seq):
-    """The push after an approved payment or send (§5.5): notice kind agent_phone_done, `reason` 'payment' | 'send' | '' (an
-    approved step that paid nothing: the notice says only that it ran, never "Payment done"), `activity_key`
-    'agent_phone_activity:<seq>' naming the activity row the app shows. Nothing else, so the push carries no content.
-    Returns the notice id."""
-    if reason not in DONE_REASONS or not isinstance(seq, int):
-        raise ValueError('invalid')
+def notify_done(owner, profile, seq):
+    """Notice for an approved input, naming its activity row without claiming a receipt (§5.5)."""
     notice_id, now = uuid.uuid4().hex, _now()
     mobile = _mobile()
     with mobile.LOCK, mobile.connect() as conn:
         if conn.execute('SELECT COUNT(*) FROM notices').fetchone()[0] >= 10000:
             raise RuntimeError('Notification outbox capacity reached')
         conn.execute('INSERT INTO notices(id,owner,profile,kind,conversation,created,expires,reason,activity_key) VALUES(?,?,?,?,?,?,?,?,?)',
-                     (notice_id, owner, profile, DONE_KIND, 'agent-phone-done-' + notice_id, now, now + DONE_SECONDS, reason,
+                     (notice_id, owner, profile, DONE_KIND, 'agent-phone-done-' + notice_id, now, now + DONE_SECONDS, '',
                       f'agent_phone_activity:{seq}'))
+    return notice_id
+
+
+def notify_task_done(owner, profile, task_id, state, steps):
+    """One notice per id for a task that ended, or for a phone that finished installing ('ready'); writing it again is a no-op."""
+    if (not isinstance(task_id, str) or not re.fullmatch(r'[A-Za-z0-9_-]{1,100}', task_id)
+            or state not in ('completed', 'failed', 'ready') or type(steps) is not int or not 0 <= steps <= 1_000_000):
+        raise ValueError('invalid')
+    notice_id = hashlib.sha256(('agent-phone-task\x00' + owner + '\x00' + profile + '\x00' + task_id).encode()).hexdigest()[:32]
+    mobile = _mobile()
+    now = _now()
+    with mobile.LOCK, mobile.connect() as conn:
+        if conn.execute('SELECT 1 FROM notices WHERE id=?', (notice_id,)).fetchone():
+            return notice_id
+        if conn.execute('SELECT COUNT(*) FROM notices').fetchone()[0] >= 10000:
+            raise RuntimeError('Notification outbox capacity reached')
+        conn.execute('INSERT INTO notices(id,owner,profile,kind,conversation,created,expires,reason,activity_key) '
+                     'VALUES(?,?,?,?,?,?,?,?,?)', (notice_id, owner, profile, TASK_DONE_KIND, 'agent-phone-task-' + task_id,
+                                                   now, now + (LIVES['needs_you'] if state == 'ready' else TASK_DONE_SECONDS), state,
+                                                   'agent_phone_task:' + task_id))
     return notice_id
 
 
@@ -609,7 +683,7 @@ def activity(owner, limit=50):
     limit = max(1, min(int(limit), 200))
     mobile = _mobile()
     with mobile.connect() as conn:
-        rows = conn.execute('SELECT seq,at,app,action,label,approved,outcome FROM agent_phone_activity WHERE owner=? ORDER BY seq DESC LIMIT ?',
+        rows = conn.execute('SELECT seq,at,app,action,label,approved,outcome,session,task FROM agent_phone_activity WHERE owner=? ORDER BY seq DESC LIMIT ?',
                             (owner, limit)).fetchall()
     return [{'seq': r['seq'], 'at': int(r['at']), 'app': r['app'], 'action': r['action'], 'label': r['label'],
-             'approved': bool(r['approved']), 'outcome': r['outcome']} for r in rows]
+             'approved': bool(r['approved']), 'outcome': r['outcome'], 'session': r['session'] or '', 'task': r['task'] or ''} for r in rows]

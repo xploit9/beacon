@@ -22,6 +22,7 @@ import dev.hermes.android.voice.DemoCallSignIn
 import kotlinx.coroutines.*
 import org.json.JSONObject
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Assume.assumeTrue
 import org.junit.Rule
@@ -127,7 +128,7 @@ class FileLinkLiveDeviceTest {
     }.getOrNull()
     /** The setup a warm-up would send for [held] (no key in it): sha256 (12), bytes, and the instruction's and the tool declarations' bytes. */
     private fun setupLine(held: dev.hermes.android.voice.PrefetchedContext): String? = runCatching {
-        val credentials = VoiceKeyStore(app).session() ?: return null
+        val credentials = VoiceKeyStore(app).session(liveTestProfile) ?: return null
         val setup = dev.hermes.android.voice.liveSetup(credentials, held.value).getJSONObject("setup")
         val whole = JSONObject().put("setup", setup).toString().toByteArray()
         val instruction = setup.optJSONObject("systemInstruction")?.toString()?.toByteArray()?.size ?: 0
@@ -396,11 +397,11 @@ class FileLinkLiveDeviceTest {
     }
 
     /**
-     * c, bounded) A link that cannot carry a file at all (the proxy ends any connection that sends over 32 KB in 10 s): a queued message with a file tries three
-     * times, each on a new socket of its own, then stays in the box as "Not sent" with its Send, and nothing sends it again by itself; the chat keeps its one
-     * socket. Once the link carries it, Send sends it.
+     * c, cut) A link that ends every connection after 32 KB (the proxy's cut): a queued message with a 256 KB file goes on from the last byte the plugin took, on a
+     * new socket each time, and arrives by itself after more than three cuts (row 215); the chat keeps its one socket. "Not sent" and its Send tap are
+     * tested without a live Hermes in NativeGatewayBindingTest and QueueBoxUiTest.
      */
-    @Test(timeout = 900_000) fun aFileThatCannotGetThroughEndsAsNotSentAndWaitsForTheSendTap() = live { vm, tag, made, chats ->
+    @Test(timeout = 900_000) fun aFileOverALinkThatKeepsBreakingArrivesByItself() = live { vm, tag, made, chats ->
         val id = newChat(vm, "Link check cut $tag").also(chats::add)
         // A reply runs, so the message with the file waits in the box and goes when the reply ends, as a queued message does.
         withContext(Dispatchers.Main.immediate) { vm.composer(TextFieldValue("Write about 300 words on how clouds form, in plain sentences. $tag")) }
@@ -424,35 +425,22 @@ class FileLinkLiveDeviceTest {
         val createdWhenItGoes = withTimeoutOrNull(120_000) { while (vm.chat.value.streamId.isNotBlank()) delay(100); createdHere() }
         status("link_check_cut_client", "created_here_at_tap=$createdAtTap created_here_when_it_goes=$createdWhenItGoes")
         val began = SystemClock.elapsedRealtime()
-        withTimeout(300_000) { while (vm.chat.value.queued.firstOrNull { it.id == queued.id }?.fileNotSent() != true) delay(250) }
-        val stoppedMs = SystemClock.elapsedRealtime() - began
-        val atStop = proxyStats()
-        // Nothing sends it again by itself: 45 s later no other connection was cut, and it still waits.
-        delay(45_000)
-        val later = proxyStats()
-        val item = vm.chat.value.queued.first { it.id == queued.id }
-        rule.waitForIdle()
-        val label = runCatching { rule.onNodeWithTag("queue-not-sent:${item.id}").assertExists(); true }.getOrDefault(false)
-        val sendButton = runCatching { rule.onNodeWithTag("queue-send:${item.id}").assertExists(); true }.getOrDefault(false)
-        status("link_check_cut", "stopped_ms=$stoppedMs label=$label send_button=$sendButton not_sent=${item.fileNotSent()} notice='${vm.ui.value.notice.take(100)}' " +
-            "${seen.line()} at_stop: ${tunnels(atStop, 32768, since)} after_45s: ${tunnels(later, 32768, since)}")
-        assertTrue("it says Not sent, with its Send", item.fileNotSent() && label && sendButton)
-        assertEquals("three tries, then nothing more", 3, hermesTunnels(later, since).count { it.optBoolean("cut") })
-        // CHAT-121 follow-up 11: what the chat held through the cut is checked after the Send tap, so a failed check never leaves the tap untried.
-        val socketsAtStop = seen.sockets.size
-        val bannerAtStop = seen.banner
-        val reconnectingAtStop = seen.reconnecting  // chat-121-11's check, kept (Chat join)
-        val lineAtStop = seen.line()
-        // The link carries files again: Send sends it.
-        link("cut 0"); link("rate 0")
-        runCatching { rule.onNodeWithTag("queue-send:${item.id}").performClick() }.onFailure { withContext(Dispatchers.Main.immediate) { vm.retryQueued(item.id) } }
-        val content = stored(vm, id, "cut.", 180_000)
+        var notSent = false
+        withTimeout(300_000) { while (true) {
+            val row = vm.chat.value.queued.firstOrNull { it.id == queued.id } ?: break
+            if (row.fileNotSent()) { notSent = true; break }
+            delay(250)
+        } }
+        val stats = proxyStats()
+        val content = if (notSent) "" else stored(vm, id, "cut.", 180_000)
         watcher.cancel()
-        status("link_check_cut_after_send", "content='${content.take(300).replace('\n', '|')}' ${seen.line()}")
-        assertTrue("sent on the tap: $content", content.contains("attachments/$name"))
-        assertEquals("the chat kept one socket through the cut: $lineAtStop", 1, socketsAtStop)
-        assertEquals("no offline banner through the cut: $lineAtStop", 0, bannerAtStop)
-        assertEquals("the chat never said Reconnecting through the cut: $lineAtStop", 0, reconnectingAtStop)
+        status("link_check_cut", "took_ms=${SystemClock.elapsedRealtime() - began} not_sent=$notSent content='${content.take(300).replace('\n', '|')}' ${seen.line()} ${tunnels(stats, 32768, since)}")
+        assertFalse("it never waits for a tap while each try gets further", notSent)
+        assertTrue("more tries than the three that may fail in a row", hermesTunnels(stats, since).count { it.optBoolean("cut") } > 3)
+        assertTrue("Hermes holds the message with the file: $content", content.contains("attachments/$name"))
+        assertEquals("the chat kept one socket through the cuts: ${seen.line()}", 1, seen.sockets.size)
+        assertEquals("no offline banner through the cuts: ${seen.line()}", 0, seen.banner)
+        assertEquals("the chat never said Reconnecting through the cuts: ${seen.line()}", 0, seen.reconnecting)
     }
 
     /** A real PNG of [side]×[side] noise (it barely compresses), so Hermes takes it as the image it says it is. */
@@ -504,12 +492,12 @@ class FileLinkLiveDeviceTest {
     /** The call's warm-up runs with Gemini Live: chosen for the case, the earlier choice put back after it. */
     private suspend fun <T> withGemini(body: suspend () -> T): T {
         val voice = VoiceKeyStore(app)
-        val previous = voice.settings()
-        voice.setSelection(voice.settings("gemini"))
+        val previous = voice.settings(liveTestProfile)
+        voice.setSelection(liveTestProfile, voice.settings(liveTestProfile, "gemini"))
         try {
-            check(voice.session()?.provider == "gemini") { "This phone holds no Gemini key for the call's warm-up" }
+            check(voice.session(liveTestProfile)?.provider == "gemini") { "This phone holds no Gemini key for the call's warm-up" }
             return body()
-        } finally { withContext(NonCancellable) { runCatching { voice.setSelection(previous) } } }
+        } finally { withContext(NonCancellable) { runCatching { voice.setSelection(liveTestProfile, previous) } } }
     }
 
     private suspend fun say(vm: BeaconViewModel, text: String) {

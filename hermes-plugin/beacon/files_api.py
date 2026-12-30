@@ -5,29 +5,7 @@ import os
 import sys
 from pathlib import Path
 import tempfile
-from contextlib import asynccontextmanager
 from fastapi import APIRouter, HTTPException, Request
-
-
-class _KeyedLocks:
-    """One lock per key; a key's lock goes away once nobody holds or waits for it."""
-
-    def __init__(self):
-        self._entries = {}
-
-    @asynccontextmanager
-    async def hold(self, key):
-        entry = self._entries.get(key)
-        if entry is None:
-            entry = self._entries[key] = [asyncio.Lock(), 0]
-        entry[1] += 1
-        try:
-            async with entry[0]:
-                yield
-        finally:
-            entry[1] -= 1
-            if entry[1] == 0:
-                self._entries.pop(key, None)
 
 
 def _atomic():
@@ -120,7 +98,7 @@ def save_text(path, content, expected):
 def build_router(identity, read_body, native):
     router = APIRouter()
     # Saves to different files never wait for each other; only the same file's save is serialized (CHAT-121 P5).
-    edit_locks = _KeyedLocks()
+    edit_locks = sys.modules['beacon_bot_mode_api']._KeyedLocks()
 
     def managed_path(request, path, *, write=False):
         from hermes_cli.web_server_files import _resolve_managed_path

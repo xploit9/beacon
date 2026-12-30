@@ -5,7 +5,7 @@ import dev.hermes.android.ui.HistoryOrder
 import dev.hermes.android.ui.HistoryView
 import dev.hermes.android.ui.chatPreviewLine
 import dev.hermes.android.ui.chatPreviewText
-import dev.hermes.android.ui.cronDeliveryLabel
+import dev.hermes.android.splitSchedulePost
 import dev.hermes.android.ui.historyRows
 import dev.hermes.android.ui.isAssistantSessionRow
 import org.junit.Assert.assertEquals
@@ -35,8 +35,8 @@ class HistoryPreviewDrawerTest {
 
     @Test fun theBubbleKeepsItsStrictLabelPattern() {
         // The list pattern is looser on purpose; the bubble still needs the label alone on its line.
-        assertNull(cronDeliveryLabel.find("[Cron delivery: Morning security brief] - Patch PHP urgently"))
-        assertEquals("[Cron delivery: News]\n", cronDeliveryLabel.find("[Cron delivery: News]\nBody")?.value)
+        assertNull(splitSchedulePost("[Cron delivery: Morning security brief] - Patch PHP urgently"))
+        assertEquals("News", splitSchedulePost("[Cron delivery: News]\nBody")?.job)
     }
 
     @Test fun theChatListLineShowsThePostNotTheLabel() {

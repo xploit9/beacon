@@ -15,8 +15,11 @@ android {
     targetProjectPath = ":app"
     experimentalProperties["android.experimental.self-instrumenting"] = true
     buildTypes {
+        // A test APK Android will install: unsigned here, and the run never starts. It drives the app's own benchmark build type,
+        // which is release resources on the debug signature, so both APKs carry the same certificate.
         create("benchmark") {
             isDebuggable = false
+            signingConfig = signingConfigs.getByName("debug")
         }
     }
     compileOptions { sourceCompatibility = JavaVersion.VERSION_17; targetCompatibility = JavaVersion.VERSION_17 }

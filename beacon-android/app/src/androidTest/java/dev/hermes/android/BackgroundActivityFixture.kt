@@ -8,20 +8,29 @@ import android.content.Context
 import android.content.pm.PackageManager
 import android.os.Build
 import androidx.core.app.NotificationCompat
+import androidx.datastore.preferences.core.edit
+import androidx.datastore.preferences.core.stringPreferencesKey
 import androidx.test.platform.app.InstrumentationRegistry
 import dev.hermes.android.core.Scope
 import dev.hermes.android.core.digest
 import dev.hermes.android.core.json
+import dev.hermes.android.data.ALERT_MESSAGE_TEXT
 import dev.hermes.android.data.AuthContext
 import dev.hermes.android.data.NativeBearerRecord
 import dev.hermes.android.push.persistPushBindings
 import dev.hermes.android.push.DeliveryLog
+import dev.hermes.android.push.TICK_NOTICE_ID
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.runBlocking
 import java.util.UUID
+import javax.crypto.Mac
+import javax.crypto.spec.SecretKeySpec
 
 /** Installs only a fresh synthetic origin/source and restores the test's permission and visibility changes. */
-internal class BackgroundActivityFixture(val app: BeaconApplication) : AutoCloseable {
-    val scope = Scope("https://activity-notice-fixture.invalid", "synthetic-owner", "default", nativeProvider = "fixture")
+internal class BackgroundActivityFixture(val app: BeaconApplication, origin: String = "https://activity-notice-fixture.invalid") : AutoCloseable {
+    val scope = Scope(origin, "synthetic-owner", "default", nativeProvider = "fixture")
+    val chat = scope.session("synthetic-conversation")
+    val conversationRef = hmac("synthetic-reference-key", "conversation:${scope.owner}:${scope.profile}:${chat.session}")
     val source = "activity-" + UUID.randomUUID().toString().replace("-", "")
     val manager = app.getSystemService(NotificationManager::class.java)
     val activity = "work-" + UUID.randomUUID().toString().replace("-", "")
@@ -29,16 +38,21 @@ internal class BackgroundActivityFixture(val app: BeaconApplication) : AutoClose
     val nativeTag get() = "native:${("$source\u0000$activity").digest()}"
     private val originalAuth = app.auth.read(scope.origin)
     private val originalVisible = app.calls.uiVisible
+    private val workingChannelExisted = manager.getNotificationChannel("hermes-working") != null
     private val originalQuietSummary = manager.activeNotifications.firstOrNull { it.tag == "beacon-quiet-summary" && it.id == 5 }?.notification
     private val prefs = app.getSharedPreferences("push-binding", Context.MODE_PRIVATE)
     private val bindingKey = "source:${source.digest()}"
     private val originalBinding = prefs.getString(bindingKey, null)
     private val permission = Build.VERSION.SDK_INT < 33 || app.checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) == PackageManager.PERMISSION_GRANTED
-    private val events = mutableListOf<String>()
+    private val events = mutableMapOf<String, String>()
+    private val activityTags = mutableSetOf<String>()
+    fun rememberActivity(activity: String) { activityTags += "native:${("$source\u0000$activity").digest()}" }
     private val fixtureChannel = "activity-fixture-" + UUID.randomUUID().toString()
     private val deliveryPrefs = DeliveryLog.accountPreferences(app)
-    private val deliveryKeys = setOf("last_alert_at", "heard_at", "test_event", "test_at", "dropped_at")
+    private val deliveryKeys = setOf("last_alert_at", "heard_at", "test_event", "test_at", "dropped_at", "heard_strip_v1")
     private val originalDelivery = deliveryPrefs.all.filterKeys { it in deliveryKeys }
+    private val alertTextKey = stringPreferencesKey(ALERT_MESSAGE_TEXT)
+    private val originalAlertMessageText = runBlocking { app.preferences.data.first()[alertTextKey] }
 
     init {
         if (Build.VERSION.SDK_INT >= 33 && !permission) InstrumentationRegistry.getInstrumentation().uiAutomation.grantRuntimePermission(app.packageName, Manifest.permission.POST_NOTIFICATIONS)
@@ -50,9 +64,15 @@ internal class BackgroundActivityFixture(val app: BeaconApplication) : AutoClose
     }
 
     fun data(kind: String, id: String = event): Map<String, String> {
-        events += id
-        return mapOf("source_ref" to source, "event_id" to id, "conversation_ref" to "synthetic-conversation", "activity_ref" to activity,
+        events[id] = kind
+        return mapOf("source_ref" to source, "event_id" to id, "conversation_ref" to conversationRef, "activity_ref" to activity,
             "kind" to kind, "expires_at" to (System.currentTimeMillis() / 1000 + 300).toString(), "created_at" to (System.currentTimeMillis() / 1000).toString())
+    }
+
+    private fun hmac(key: String, value: String): String {
+        val mac = Mac.getInstance("HmacSHA256")
+        mac.init(SecretKeySpec(key.toByteArray(), "HmacSHA256"))
+        return mac.doFinal(value.toByteArray()).joinToString("") { "%02x".format(it) }
     }
 
     fun postLegacyWorkingCard() {
@@ -63,11 +83,21 @@ internal class BackgroundActivityFixture(val app: BeaconApplication) : AutoClose
         await { manager.activeNotifications.any { it.tag == nativeTag && it.id == 3 } }
     }
 
+    fun setRunningTurn(submission: String = "synthetic-phone-send") {
+        runBlocking { app.cache.write(chat, "running-turn", submission) }
+    }
+
+    fun setAlertMessageText(show: Boolean) {
+        runBlocking { app.preferences.edit { values ->
+            if (show) values.remove(alertTextKey) else values[alertTextKey] = "off"
+        } }
+    }
+
     fun channelSettings() = manager.notificationChannels.associate { channel ->
         channel.id to listOf(channel.importance, channel.sound?.toString(), channel.shouldVibrate(), channel.vibrationPattern?.toList(), channel.hasUserSetImportance())
     }
 
-    fun card(id: String) = manager.activeNotifications.firstOrNull { it.tag == ("$source\u0000$id").digest() && it.id == 1 }?.notification
+    fun card(id: String) = manager.activeNotifications.firstOrNull { it.tag == dev.hermes.android.push.pushNoticeTag(source, id, conversationRef, events[id].orEmpty()) && it.id == 1 }?.notification
 
     fun await(condition: () -> Boolean) {
         val deadline = System.currentTimeMillis() + 3_000
@@ -77,14 +107,27 @@ internal class BackgroundActivityFixture(val app: BeaconApplication) : AutoClose
 
     override fun close() {
         try {
-            manager.activeNotifications.filter { it.notification.extras.getString("native_source") == source }.forEach { manager.cancel(it.tag, it.id) }
-            events.forEach { manager.cancel(("$source\u0000$it").digest(), 1) }
+            runBlocking { app.cache.delete(chat, "running-turn") }
+            manager.cancel(nativeTag, TICK_NOTICE_ID)
+            val owned = manager.activeNotifications.filter { it.notification.extras.getString("native_source") == source }
+            owned.forEach { manager.cancel(it.tag, it.id) }
+            events.forEach { (id, kind) -> manager.cancel(dev.hermes.android.push.pushNoticeTag(source, id, conversationRef, kind), 1) }
             if (originalQuietSummary == null) manager.cancel("beacon-quiet-summary", 5)
             else manager.notify("beacon-quiet-summary", 5, NotificationCompat.Builder(app, originalQuietSummary).setOnlyAlertOnce(true).setSilent(true).build())
             manager.deleteNotificationChannel(fixtureChannel)
-            app.getSharedPreferences("activity-dismissals", Context.MODE_PRIVATE).edit().remove(nativeTag).commit()
+            if (!workingChannelExisted) manager.deleteNotificationChannel("hermes-working")
+            val dismissals = app.getSharedPreferences("activity-dismissals", Context.MODE_PRIVATE)
+            val edit = dismissals.edit().remove(nativeTag)
+            activityTags.forEach { tag ->
+                edit.remove(tag)
+                dismissals.all.keys.filter { it.startsWith("end:$tag:") }.forEach { edit.remove(it) }
+            }
+            edit.commit()
             persistPushBindings(prefs, mapOf(bindingKey to originalBinding))
             if (originalAuth.owner.isBlank() && originalAuth.bearer == null && originalAuth.cookies.isEmpty()) runBlocking { app.auth.remove(scope.origin) } else app.auth.write(originalAuth)
+            runBlocking { app.preferences.edit { values ->
+                if (originalAlertMessageText == null) values.remove(alertTextKey) else values[alertTextKey] = originalAlertMessageText
+            } }
         } finally {
             app.calls.uiVisible = originalVisible
             try {

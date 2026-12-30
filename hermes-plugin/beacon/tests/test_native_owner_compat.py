@@ -24,6 +24,7 @@ def bound(harness,monkeypatch,tmp_path):
     monkeypatch.setitem(sys.modules,'beacon_native',native)
     monkeypatch.setattr(api,'native',native)
     monkeypatch.setattr(api.voice_context,'native',native)
+    monkeypatch.setattr(api.activity,'private_chats',api._beacon_original_private_chats)
     db=open_db(tmp_path/'state.db')
     @contextmanager
     def profile_db(params,**kwargs):
@@ -47,6 +48,434 @@ def test_host_stamp_without_beacon_provenance_is_unresolved(bound):
     else:
         with pytest.raises(LookupError): b.native.verify('owner','basic','default','historical',principal=b.login)
     with pytest.raises(LookupError): b.native.verify('owner','basic','default','historical')
+
+
+def desktop_admission(b, principal=None, stored='desktop', request='phone-message', operator=None):
+    from store_fixtures import admit_session_input, begin_runtime_epoch
+    principal = principal or b.login
+    if not b.db.get_session(stored):
+        b.db.create_session(stored, 'desktop', user_id=b.execution)
+    if not hasattr(b, 'desktop_epoch'):
+        b.desktop_epoch = begin_runtime_epoch(b.db, instance_id='desktop-receipt')
+    epoch = b.desktop_epoch
+    payload = {'text': 'Synthetic phone message'}
+    row = admit_session_input(b.db, epoch=epoch, principal_id=b.native.execution_subject('owner', 'basic', principal),
+                              session_id=stored, request_id=request,
+                              payload=payload if operator is None else dict(payload, local_operator_v1=operator))
+    pending = {'owner': 'owner', 'provider': 'basic', 'profile': 'default', 'principal': principal,
+               'home': b.native.home_fingerprint(b.home), 'session': stored, 'request': request,
+               'payload_digest': b.native._payload_fingerprint(payload), 'wire_digest': 'a' * 64}
+    receipt = {'ref': {'profile_id': str(b.home), 'session_id': stored}, 'admission_id': row['admission_id'],
+               'authority_epoch': epoch, 'status': 'queued'}
+    return pending, receipt
+
+
+async def filed_inbox(db, home, monkeypatch, authority):
+    from cron import inbox, jobs, scheduler
+    from gateway import session_cron
+    from gateway.config import GatewayConfig
+    from gateway.session import SessionStore
+    from gateway.session_contract import SessionRef
+    from hermes_constants import reset_hermes_home_override, set_hermes_home_override
+
+    job = {'id': 'synthetic-job', 'workdir': str(home), 'execution_id': 'fire-one'}
+    monkeypatch.setattr(jobs, 'get_job', lambda _: job)
+    monkeypatch.setattr(scheduler, '_load_cron_job_config', lambda *a: SimpleNamespace(model='synthetic'))
+    monkeypatch.setitem(sys.modules, 'gateway.run', SimpleNamespace(
+        _load_gateway_config=lambda *a: {}, _gateway_config_home=lambda: home,
+        _resolve_gateway_model=lambda _: 'synthetic'))
+    authority.runner.adapters = {}
+    authority.runner.session_store = SessionStore(home / 'sessions', GatewayConfig())
+    authority.runner._evict_cached_agent = lambda _: None
+    from gateway import session_local
+    monkeypatch.setattr(session_local, 'publish_local_session_info', lambda *a: None)
+    monkeypatch.setattr(authority, '_schedule', lambda *a: None)
+    monkeypatch.setattr(authority, '_schedule_admitted', lambda *a: None)
+    fire = await session_cron.operation(authority, 'submit', {
+        'job_id': job['id'], 'request_id': job['execution_id'], 'extra_prompt': None})
+    sid = fire['session_id']
+    from store_fixtures import claim_session_input, settle_session_input
+    started = claim_session_input(db, epoch=authority.epoch, session_id=sid)
+    settle_session_input(db, epoch=authority.epoch, admission_id=fire['admission_id'],
+                         generation=started['generation'], outcome='completed')
+    db.end_session(sid, 'cron_complete')
+    token = set_hermes_home_override(str(home))
+    try:
+        assert inbox.file_run(job, 'Synthetic result') is None
+    finally:
+        reset_hermes_home_override(token)
+    return SessionRef(authority.profile_id, sid), fire['admission_id']
+
+
+@pytest.mark.asyncio
+async def test_real_inbox_links_only_after_its_interactive_policy_and_exact_reply(bound):
+    from gateway.session_inbox import _clear_prompt_snapshot
+    b = bound
+    authority, connection, _, _ = native_creation(b, beacon=False)
+    ref, fire = await filed_inbox(b.db, b.home, b.monkeypatch, authority)
+    sid = ref.session_id
+    connection.subscriptions[sid] = 'synthetic-phone'
+    args = ('owner', 'basic', 'default', sid)
+    mobile = b.api.mobile
+    assert b.db.get_session(sid)['source'] == 'cron'
+    assert not b.native.adopt_host_stamped(*args, b.login)
+
+    # The marker goes on disk before the compare-and-swap of the policy. A marker alone cannot link.
+    _clear_prompt_snapshot(b.db.raw, sid)
+    operator = {'profile_id': authority.profile_id, 'session_id': sid, 'principal_id': b.execution}
+    b.desktop_epoch = authority.epoch
+    pending, premature = desktop_admission(b, stored=sid, request='premature', operator=operator)
+    assert not b.native.confirm_remote_receipt(mobile, pending, dict(premature, admission_id=fire))
+    assert not b.native.confirm_remote_receipt(mobile, pending, premature)
+    # Settle the synthetic premature row so the real continuation can refresh its policy.
+    from store_fixtures import claim_session_input, settle_session_input
+    started = claim_session_input(b.db, epoch=authority.epoch, session_id=sid)
+    settle_session_input(b.db, epoch=authority.epoch, admission_id=premature['admission_id'],
+                         generation=started['generation'], outcome='completed')
+    receipt = await connection.submit(ref, {'submission_id': 'phone-message', 'text': 'Synthetic phone message'})
+    pending['request'] = 'phone-message'
+    row = b.db.get_session(sid)
+    assert row['source'] == 'cron'
+    assert b.db.raw.bindings.receipt(sid).policy['source'] == 'gui'
+    assert not b.native.owns_row(*args, row, b.login)
+    assert b.native.confirm_remote_receipt(mobile, pending, receipt)
+    assert b.native.verify_saved(*args) == b.login
+    page, token, _ = b.native.fresh_principal_page(*args[:3], False, 20, b.login)
+    assert sid in {row['id'] for row in page} and token
+
+
+def test_matching_remote_input_links_an_unrecorded_host_chat(bound):
+    b = bound
+    pending, receipt = desktop_admission(b)
+    mobile = b.api.mobile
+    assert mobile.native_conversation('owner', 'basic', 'default', pending['home'], 'desktop', b.login) is None
+    page, token, _ = b.native.fresh_principal_page('owner', 'basic', 'default', False, 20, b.login)
+    assert page == [] and token
+    assert b.native.confirm_remote_receipt(mobile, pending, receipt)
+    changed = b.native.session_token('default', 'basic:owner', False, 20, b.login, page)
+    assert changed and changed != token
+    page, _, _ = b.native.fresh_principal_page('owner', 'basic', 'default', False, 20, b.login)
+    assert [row['id'] for row in page] == ['desktop']
+    assert b.native.verify_saved('owner', 'basic', 'default', 'desktop') == b.login
+    assert mobile.remote_admission(receipt['admission_id'])['principal'] == b.login
+    assert b.api._beacon_original_private_chat(b.native, 'default', 'desktop') is False
+    assert b.api.activity.private_chats(b.native, 'default', ['desktop'], 'owner', 'basic', b.login) == []
+
+
+@pytest.mark.parametrize('field', ['ref', 'admission_id', 'authority_epoch', 'status', 'request', 'payload_digest', 'wire_digest'])
+def test_nonmatching_remote_receipt_does_not_adopt(bound, field):
+    b = bound
+    pending, receipt = desktop_admission(b)
+    if field in receipt:
+        receipt[field] = {'ref': dict(receipt['ref'], session_id='elsewhere'), 'admission_id': 'different',
+                          'authority_epoch': receipt['authority_epoch'] + 1, 'status': 'cancelled'}[field]
+    else:
+        pending[field] = 'different'
+    assert not b.native.confirm_remote_receipt(b.api.mobile, pending, receipt)
+    with pytest.raises(LookupError):
+        b.native.verify_saved('owner', 'basic', 'default', 'desktop')
+
+
+@pytest.mark.parametrize('prior', ['first-phone', 'earlier-admission', 'call', 'old-call', 'call-at-tip'])
+def test_host_chat_adoption_never_claims_another_logins_chat(bound, prior):
+    from gateway.session_identity import authenticated_subject
+    b = bound
+    mobile = b.api.mobile
+    other = authenticated_subject({'provider': 'basic', 'issuer': 'https://two.synthetic', 'user_id': 'owner'})
+    first, receipt = desktop_admission(b, request='first')
+    if prior == 'first-phone':
+        assert b.native.confirm_remote_receipt(mobile, first, receipt)
+    elif prior == 'earlier-admission':
+        assert mobile.confirm_remote_admission({**first, 'admission_id': receipt['admission_id'],
+                                               'epoch': receipt['authority_epoch'], 'execution': b.execution})
+    else:
+        called = 'desktop'
+        if prior == 'call-at-tip':
+            called = 'desktop-tip'
+            b.db.end_session('desktop', 'compression')
+            b.db.create_session(called, 'desktop', user_id=b.execution, parent_session_id='desktop')
+        stamped = prior != 'old-call'
+        mobile.reserve('owner', 'default', called, principal=b.login,
+                       native_home=first['home'] if stamped else '', execution=b.execution if stamped else '')
+    second, reply = desktop_admission(b, other, request='second')
+    assert not b.native.confirm_remote_receipt(mobile, second, reply)
+    assert mobile.remote_admission(reply['admission_id']) is None
+    assert not b.native.adopt_host_stamped('owner', 'basic', 'default', 'desktop', other)
+    with pytest.raises(LookupError):
+        b.native.verify('owner', 'basic', 'default', 'desktop', principal=other)
+    if prior not in ('old-call', 'call-at-tip'):
+        assert b.native.verify('owner', 'basic', 'default', 'desktop', principal=b.login)
+
+
+def test_first_phone_input_enables_call_and_history_for_that_login(bound, monkeypatch):
+    from gateway.session_identity import authenticated_subject
+    b = bound
+    pending, receipt = desktop_admission(b)
+    client = migration_client(b)
+    call = {'profile': 'default', 'voice_provider': 'gemini', 'client_key': True, 'conversation_id': 'desktop'}
+    assert client.post('/api/plugins/beacon/mobile/calls', json=call).status_code == 404
+    assert b.native.confirm_remote_receipt(b.api.mobile, pending, receipt)
+    other = authenticated_subject({'provider': 'basic', 'issuer': 'https://two.synthetic', 'user_id': 'owner'})
+    with pytest.raises(LookupError):
+        b.api.voice_context.history('owner', 'basic', 'default', 'desktop', other)
+    assert b.api.voice_context.history('owner', 'basic', 'default', 'desktop', b.login) == []
+    def session_search(db=None, persistence=None, **kwargs):
+        get = persistence.sessions.get if persistence is not None else db.get_session
+        return {'visible': bool(get('desktop'))}
+    monkeypatch.setitem(sys.modules, 'tools.session_search_tool', SimpleNamespace(session_search=session_search))
+    assert b.api.voice_context.session_search_call('owner', 'basic', 'default', {'query': 'synthetic'}, b.login)['visible']
+    assert not b.api.voice_context.session_search_call('owner', 'basic', 'default', {'query': 'synthetic'}, other)['visible']
+    response = client.post('/api/plugins/beacon/mobile/calls', json=call)
+    assert response.status_code == 200, response.text
+    rows = client.get('/api/plugins/beacon/mobile/calls?profile=default').json()
+    assert any(row['id'] == response.json()['call_id'] and row['conversation_id'] == 'desktop' for row in rows['calls'])
+
+
+def test_recorded_chat_has_no_extra_adoption_read_or_write(bound, monkeypatch):
+    b = bound
+    mobile = b.api.mobile
+    pending, receipt = desktop_admission(b)
+    assert b.native.confirm_remote_receipt(mobile, pending, receipt)
+    pending, receipt = desktop_admission(b, request='second-message')
+    monkeypatch.setattr(mobile, 'native_conversation_logins', lambda *a, **kw: pytest.fail('Read adoption evidence again'))
+    monkeypatch.setattr(mobile, 'bind_native_conversation', lambda *a, **kw: pytest.fail('Wrote binding again'))
+    assert b.native.confirm_remote_receipt(mobile, pending, receipt)
+    assert mobile.remote_admission(receipt['admission_id'])['request'] == 'second-message'
+
+
+def test_failed_adoption_does_not_modify_the_native_input(bound, monkeypatch):
+    import sqlite3
+    from store_fixtures import get_session_admission
+    b = bound
+    mobile = b.api.mobile
+    pending, receipt = desktop_admission(b)
+    admission_id = receipt['admission_id']
+    held = get_session_admission(b.db, admission_id=admission_id)
+    def unavailable(*args, **kwargs):
+        raise sqlite3.OperationalError('Synthetic write refusal')
+    monkeypatch.setattr(mobile, 'bind_native_conversation', unavailable)
+    assert not b.native.confirm_remote_receipt(mobile, pending, receipt)
+    assert mobile.remote_admission(admission_id) is None
+    assert get_session_admission(b.db, admission_id=admission_id) == held
+
+
+def test_admission_storage_failure_does_not_leave_a_login_link(bound):
+    from store_fixtures import get_session_admission
+    b = bound
+    pending, receipt = desktop_admission(b)
+    admission = receipt['admission_id']
+    native_row = get_session_admission(b.db, admission_id=admission)
+    with b.api.mobile.connect() as conn:
+        conn.execute("CREATE TRIGGER refuse_admission BEFORE INSERT ON remote_admissions "
+                     "BEGIN SELECT RAISE(ABORT, 'synthetic storage refusal'); END")
+    assert not b.native.confirm_remote_receipt(b.api.mobile, pending, receipt)
+    assert get_session_admission(b.db, admission_id=admission) == native_row
+    assert b.api.mobile.remote_admission(admission) is None
+    with pytest.raises(LookupError):
+        b.native.verify_saved('owner', 'basic', 'default', 'desktop')
+
+
+@pytest.mark.parametrize('before_link', [False, True])
+def test_linked_compressed_page_and_threads_use_the_verified_root(bound, before_link):
+    from persistence.conversation.lineage import CompressionChild
+    from persistence.conversation.messages import NewMessage
+    from persistence.conversation.sessions import SessionId
+    from gateway.session_identity import authenticated_subject
+
+    b = bound
+    args = ('owner', 'basic', 'default')
+    b.db.create_session('desktop', 'android_thread', user_id=b.execution)
+    pending, receipt = desktop_admission(b) if before_link else (None, None)
+    if before_link:
+        assert b.native.confirm_remote_receipt(b.api.mobile, pending, receipt)
+    b.db.raw.lineage.publish_compression_child('desktop', CompressionChild(session_id=SessionId('tip'), source='android_thread'),
+        [NewMessage(role='user', content='Kept after compression')], require_compression_lease=False)
+    b.db.set_session_title('tip', 'Title at the tip')
+    b.db.create_session('branch', 'android_thread', user_id=b.execution, parent_session_id='desktop',
+                        model_config={'_branched_from': 'desktop'})
+    if not before_link:
+        pending, receipt = desktop_admission(b)
+        assert b.native.confirm_remote_receipt(b.api.mobile, pending, receipt)
+    page, token, _ = b.native.fresh_principal_page(*args, False, 20, b.login)
+    assert [(row['id'], row['_lineage_root_id'], row['title']) for row in page] == [('tip', 'desktop', 'Title at the tip')]
+    assert b.native.session_token('default', 'basic:owner', False, 20, b.login, page) == token
+    assert [row['id'] for row in b.native.principal_rows(*args, False, 20, b.login)] == ['tip']
+    assert b.native.thread_page(*args, {'desktop'}, b.login) == [{'id': 'tip', 'title': 'Title at the tip'}]
+    b.db.set_session_title('tip', 'Renamed tip')
+    assert b.native.session_token('default', 'basic:owner', False, 20, b.login, page) != token
+    other = authenticated_subject({'provider': 'basic', 'issuer': 'https://two.synthetic', 'user_id': 'owner'})
+    assert b.native.fresh_principal_page(*args, False, 20, other)[0] == []
+    assert b.native.thread_page(*args, {'desktop'}, other) == []
+
+
+@pytest.mark.parametrize('entry', ['listed', 'rotated-after-save', 'held', 'assistant'])
+def test_scheduled_destination_delivers_to_live_segment_for_the_linked_login(bound, entry):
+    import asyncio
+    from persistence.conversation.lineage import CompressionChild
+    from persistence.conversation.messages import NewMessage
+    from test_mobile import load_private
+
+    b = bound
+    b.db.create_session('desktop', 'android_thread', user_id=b.execution)
+    pending, receipt = desktop_admission(b)
+    assert b.native.confirm_remote_receipt(b.api.mobile, pending, receipt)
+    client = migration_client(b)
+
+    def listed():
+        response = client.get('/api/plugins/beacon/mobile/threads')
+        assert response.status_code == 200, response.text
+        thread, = response.json()['threads']
+        return thread['id']
+
+    def rotate(parent, child):
+        b.db.raw.lineage.publish_compression_child(parent, CompressionChild(session_id=child, source='android_thread'),
+            [NewMessage(role='user', content='Kept after compression')], require_compression_lease=False)
+
+    assert listed() == 'desktop'
+    rotate('desktop', 'tip')
+    destination = listed()
+    assert destination == 'tip'
+    if entry == 'rotated-after-save':
+        rotate('tip', 'live')
+        assert listed() == 'live'
+    body = 'Synthetic schedule result'
+    if entry == 'held':
+        b.api.mobile.hold_post('owner', 'basic', 'default', destination, 'phone-cron-held', body, 'Schedule', 'job-one')
+        b.api.flush_held_posts('owner', 'basic', 'default')
+        assert not b.api.mobile.held_posts('owner', 'default')
+    else:
+        phone = load_private('phone_delivery')
+        b.monkeypatch.setattr(phone, '_profile_state', lambda: (b.api.mobile, b.cfg, 'default'))
+        if entry == 'assistant':
+            b.cfg['scheduled_callback_conversation_id'] = destination
+            destination = 'phone'
+        sent = asyncio.run(phone.standalone_send({}, destination, f'Cronjob Response: Schedule\n(job_id: job-one)\n---\n{body}'))
+        assert sent.get('success'), sent
+    live = 'live' if entry == 'rotated-after-save' else 'tip'
+    assert [r['content'] for r in b.db.get_messages(live) if r['display_kind'] == 'cron_delivery'] == [f'[Cron delivery: Schedule]\n{body}']
+    assert not any(r['display_kind'] == 'cron_delivery' for r in b.db.get_messages('desktop'))
+    with b.api.mobile.connect() as conn:
+        rows = [dict(row) for row in conn.execute("SELECT * FROM notices WHERE kind='task_result'")]
+    row, = rows
+    assert (row['conversation'], row['principal']) == ('desktop', b.login)
+    assert b.api._visible_notice(row, 'owner', 'basic', 'default', b.login)
+    assert not b.api._visible_notice(row, 'owner', 'basic', 'default', 'other-login')
+
+
+def test_cron_callback_rings_the_linked_chat_saved_under_its_tip(bound, monkeypatch):
+    import json
+    from persistence.conversation.lineage import CompressionChild
+    from persistence.conversation.messages import NewMessage
+
+    b = bound
+    pending, receipt = desktop_admission(b)
+    assert b.native.confirm_remote_receipt(b.api.mobile, pending, receipt)
+    b.db.raw.lineage.publish_compression_child('desktop', CompressionChild(session_id='tip', source='desktop'),
+        [NewMessage(role='user', content='Kept after compression')], require_compression_lease=False)
+    b.db.create_session('cron-run', 'cron', user_id=b.native.session_store().CRON_PRINCIPAL_ID)
+    b.cfg.update(callback_tool_enabled=True, scheduled_callbacks_enabled=True, scheduled_callback_conversation_id='tip')
+    monkeypatch.setattr(b.api.proactive, 'current_profile', lambda _: 'default')
+    spec = importlib.util.spec_from_file_location('compat_callback', Path(b.api.__file__).parents[1] / '__init__.py')
+    plugin = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(plugin)
+    result = json.loads(plugin.call_user({'reason': 'Synthetic schedule callback'}, session_id='cron-run'))
+    assert result.get('status') == 'ringing', result
+    with b.api.mobile.connect() as conn:
+        row = dict(conn.execute("SELECT * FROM notices WHERE kind='incoming_call'").fetchone())
+    assert (row['conversation'], row['principal']) == ('desktop', b.login)
+    assert b.api._visible_notice(row, 'owner', 'basic', 'default', b.login)
+
+
+def test_a_saved_legacy_tip_keeps_its_registration_login_without_a_root_binding(bound, monkeypatch):
+    from test_mobile import load_private
+    from persistence.conversation.lineage import CompressionChild
+    from persistence.conversation.messages import NewMessage
+
+    b = bound
+    b.db.create_session('desktop', 'desktop', user_id='basic:owner')
+    b.db.raw.lineage.publish_compression_child('desktop', CompressionChild(session_id='tip', source='desktop'),
+        [NewMessage(role='user', content='Synthetic compression')], require_compression_lease=False)
+    mobile = b.api.mobile
+    (mobile.home() / 'config.yaml').write_text('plugins: {enabled: [beacon]}', encoding='utf-8')
+    assert mobile.register_assistant_conversation('owner', 'basic', 'default', 'tip', b.native.verify_saved,
+                                                  principal=b.login) == 'tip'
+    assert mobile.scheduled_callback_principal('owner', 'basic', 'default', 'tip') == b.login
+    assert b.native.saved_destination('owner', 'basic', 'default', 'tip') == ('desktop', b.login)
+    assert b.native.saved_destination('owner', 'basic', 'default', 'desktop') == ('desktop', None)
+    b.cfg['scheduled_callback_conversation_id'] = 'tip'
+    phone = load_private('phone_delivery')
+    monkeypatch.setattr(phone, '_profile_state', lambda: (mobile, b.cfg, 'default'))
+    leases = b.db.raw.coordination
+    assert leases.try_acquire_turn_lease(session_id='tip', holder='synthetic-turn')
+    key = phone._queue_standalone_result('Synthetic result', 'job-one', 'Schedule', 'phone', session_id='cron-run')
+    deferred, = mobile.held_posts('owner', 'default')
+    assert key == 'held-' + deferred['key']
+    key = deferred['key']
+    assert not any(r['display_kind'] == 'cron_delivery' for r in b.db.get_messages('tip'))
+    leases.release_turn_lease(session_id='tip', holder='synthetic-turn')
+    fresh_mobile = load_private('mobile')
+    monkeypatch.setattr(fresh_mobile, 'home', mobile.home)
+    monkeypatch.setattr(fresh_mobile, 'protect', mobile.protect)
+    monkeypatch.setattr(fresh_mobile, 'settings', mobile.settings)
+    monkeypatch.setitem(sys.modules, 'beacon_mobile', fresh_mobile)
+    spec = importlib.util.spec_from_file_location('fresh_held_api', b.api.__file__)
+    fresh = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(fresh)
+    assert fresh.mobile is fresh_mobile
+    fresh.flush_held_posts('owner', 'basic', 'default')
+    assert not fresh_mobile.held_posts('owner', 'default')
+    with mobile.connect() as conn:
+        notice, = [dict(row) for row in conn.execute("SELECT * FROM notices WHERE kind='task_result'")]
+    assert (notice['conversation'], notice['principal'], notice['job_id'], notice['native_job_id']) == ('desktop', b.login, key, 'job-one')
+    assert not b.api._visible_notice(notice, 'owner', 'basic', 'default', 'other-login')
+    post, = [r for r in b.db.get_messages('tip') if r['display_kind'] == 'cron_delivery']
+    assert post['display_metadata']['completion_admission'] == key
+
+
+def test_a_closed_call_accepts_the_displayed_continuation_captions(bound):
+    from persistence.conversation.lineage import CompressionChild
+    from persistence.conversation.messages import NewMessage
+    from test_call_rejoin import close, transcript
+    from test_mobile import grant
+
+    b = bound
+    _, _, pending, response = native_creation(b)
+    stored = response['session_id']
+    assert b.native.confirm_created(b.api.mobile, pending, response)
+    b.db.raw.lineage.publish_compression_child(stored, CompressionChild(session_id='tip', source='local'),
+        [NewMessage(role='user', content='Synthetic compression')], require_compression_lease=False)
+    client = migration_client(b)
+    first = grant(client, 'b' * 32, 'tip')
+    assert first.status_code == 200, first.text
+    assert first.json()['conversation_id'] == 'tip'
+    call_id = first.json()['call_id']
+    close(client, call_id, False)
+    with b.api.mobile.connect() as conn:
+        assert b.api.mobile.owned(conn, call_id, 'owner')['conversation'] == stored
+    path = f'/api/plugins/beacon/mobile/calls/{call_id}/events'
+    body = {'events': [transcript(call_id)], 'late_transcript': True, 'conversation_id': 'tip'}
+    assert client.post(path, json=dict(body, conversation_id='unrelated')).status_code == 409
+    answer = client.post(path, json=body)
+    assert answer.status_code == 200 and answer.json()['stored'], answer.text
+
+
+def test_a_saved_post_never_crosses_another_stamp_after_compression(bound):
+    import asyncio
+    from persistence.conversation.lineage import CompressionChild
+    from persistence.conversation.messages import NewMessage
+    from test_mobile import load_private
+
+    b = bound
+    pending, receipt = desktop_admission(b)
+    assert b.native.confirm_remote_receipt(b.api.mobile, pending, receipt)
+    b.db.raw.lineage.publish_compression_child('desktop', CompressionChild(session_id='tip', source='desktop'),
+        [NewMessage(role='user', content='Kept after compression')], require_compression_lease=False)
+    b.db._execute_write(lambda conn: conn.execute("UPDATE sessions SET user_id='basic:other' WHERE id='tip'"))
+    phone = load_private('phone_delivery')
+    b.monkeypatch.setattr(phone, '_profile_state', lambda: (b.api.mobile, b.cfg, 'default'))
+    sent = asyncio.run(phone.standalone_send({}, 'desktop', 'Cronjob Response: Schedule\n(job_id: job-one)\n---\nSynthetic result'))
+    assert 'error' in sent, sent
+    assert not any(r['display_kind'] == 'cron_delivery' for r in b.db.get_messages('tip'))
 
 
 def test_native_binding_keeps_login_and_execution_separate_and_immutable(bound):
@@ -205,6 +634,79 @@ def test_relay_creation_requires_original_create_response(bound,mode):
     if saved: assert saved['request']==seen[0]['params']['request_id'] and saved['kind']=='canonical'
 
 
+@pytest.mark.asyncio
+async def test_busy_link_does_not_hold_frames_and_the_next_call_can_use_it(bound, monkeypatch):
+    import asyncio
+    import json
+
+    b = bound
+    _, receipt = desktop_admission(b)
+    release, writing = threading.Event(), threading.Event()
+    real = b.native.confirm_remote_receipt
+    def held(*args):
+        writing.set()
+        if not release.wait(5): return False
+        return real(*args)
+
+    start_seen = threading.Event()
+    def start(mobile, admission, *args):
+        if mobile.remote_admission(admission): start_seen.set()
+
+    monkeypatch.setattr(b.native, 'confirm_remote_receipt', held)
+    monkeypatch.setattr(b.native, 'confirm_remote_start', start)
+    incoming, outgoing, received = asyncio.Queue(), asyncio.Queue(), asyncio.Queue()
+    reply = {'jsonrpc': '2.0', 'id': 1, 'result': receipt}
+    frames = [reply, {'jsonrpc': '2.0', 'method': 'event', 'params': {
+        'type': 'message.start', 'session_id': 'desktop', 'admission_id': receipt['admission_id']}},
+        {'jsonrpc': '2.0', 'method': 'event', 'params': {'type': 'message.delta', 'session_id': 'desktop'}}]
+
+    async def submit(raw):
+        assert json.loads(raw)['method'] == 'prompt.submit'
+        for frame in frames: incoming.put_nowait(json.dumps(frame))
+
+    async def received_frame(raw):
+        received.put_nowait(json.loads(raw))
+
+    transport = sys.modules['beacon_canonical_transport']
+    client = migration_client(b)
+    binding = {'owner': 'owner', 'provider': 'basic', 'principal': b.login, 'home': b.native.home_fingerprint(b.home)}
+    relay = asyncio.create_task(transport.relay_sockets(
+        SimpleNamespace(receive=outgoing.get, send_text=received_frame),
+        SimpleNamespace(recv=incoming.get, send=submit), 'default', b.api.mobile, binding))
+    call = None
+    try:
+        outgoing.put_nowait({'type': 'websocket.receive', 'text': json.dumps({'jsonrpc': '2.0', 'id': 1,
+            'method': 'prompt.submit', 'params': {'profile': 'default', 'session_id': 'desktop',
+                'submission_id': 'phone-message', 'text': 'Synthetic phone message'}})})
+        assert await asyncio.to_thread(writing.wait, 2)
+        for frame in frames:
+            assert await asyncio.wait_for(received.get(), 0.75) == frame
+        assert not b.api.mobile.remote_admission(receipt['admission_id'])
+        assert not start_seen.is_set()
+        # The next phone request is on HTTP, not the chat socket. Make sure it reaches the ownership path before releasing the write.
+        checking = threading.Event()
+        check = b.api.voice_models.provider_selection
+        def selecting(*args):
+            checking.set()
+            return check(*args)
+        monkeypatch.setattr(b.api.voice_models, 'provider_selection', selecting)
+        call = asyncio.create_task(asyncio.to_thread(client.post, '/api/plugins/beacon/mobile/calls', json={
+            'profile': 'default', 'voice_provider': 'gemini', 'client_key': True, 'conversation_id': 'desktop'}))
+        assert await asyncio.to_thread(checking.wait, 2)
+        if b.execution != b.login:
+            done, _ = await asyncio.wait([call], timeout=0.15)
+            assert not done, call.result().text if call.done() else ''
+        release.set()
+        assert (await asyncio.wait_for(call, 3)).status_code == 200
+        assert await asyncio.to_thread(start_seen.wait, 2)
+        assert received.empty()
+    finally:
+        release.set()
+        outgoing.put_nowait({'type': 'websocket.disconnect'})
+        await asyncio.wait_for(relay, 3)
+        if call is not None: await call
+
+
 def test_host_context_history_and_search_share_passive_provenance(bound):
     b=bound
     for sid,subject in (('owned',b.execution),('unbound',b.execution),('legacy','basic:owner'),('foreign','basic:other')):
@@ -358,9 +860,9 @@ def test_callback_hook_does_not_reuse_ownership_after_a_row_changes(bound):
     spec=importlib.util.spec_from_file_location('compat_changing_callback',Path(b.api.__file__).parents[1]/'__init__.py')
     callback=importlib.util.module_from_spec(spec);spec.loader.exec_module(callback)
     b.monkeypatch.setattr(b.native,'current_principal',lambda *args:None)
-    callback._verify_owned('owner','basic','default','changing')
+    callback.media_delivery.verify_owned(callback.native,'owner','basic','default','changing')
     b.db._execute_write(lambda conn:conn.execute("UPDATE sessions SET user_id='basic:other' WHERE id='changing'"))
-    with pytest.raises(LookupError): callback._verify_owned('owner','basic','default','changing')
+    with pytest.raises(LookupError): callback.media_delivery.verify_owned(callback.native,'owner','basic','default','changing')
 
 
 def test_historical_native_create_retry_never_acquires_a_beacon_binding(bound):

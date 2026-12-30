@@ -31,6 +31,8 @@ import androidx.compose.ui.test.getUnclippedBoundsInRoot
 import androidx.compose.ui.test.junit4.createAndroidComposeRule
 import androidx.compose.ui.test.onAllNodesWithTag
 import androidx.compose.ui.test.onNodeWithTag
+import androidx.compose.ui.test.onNodeWithText
+import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.performScrollToIndex
 import androidx.compose.ui.test.performTextInput
 import androidx.compose.ui.text.TextLayoutResult
@@ -41,6 +43,7 @@ import androidx.test.ext.junit.runners.AndroidJUnit4
 import androidx.test.platform.app.InstrumentationRegistry
 import dev.hermes.android.BeaconTheme
 import dev.hermes.android.data.AgentPhoneActivity
+import dev.hermes.android.data.AgentPhoneRecentTask
 import dev.hermes.android.ui.LocalAssistantName
 import dev.hermes.android.ui.NativeLocalization
 import dev.hermes.android.ui.chatBeaconBackground
@@ -54,6 +57,7 @@ import java.io.File
 import java.time.LocalDate
 import java.time.ZoneId
 import java.time.ZonedDateTime
+import org.json.JSONObject
 
 /**
  * Every kind and state of the agent phone's question card, over Beacon, and of "What {name} did on its phone": dark and light, 1.5x and
@@ -116,6 +120,7 @@ class AgentApprovalShotsTest {
 
     private var shown by mutableStateOf(cases.first())
     private var showList by mutableStateOf<LogState?>(null)
+    private var retried = 0
     private var highlight by mutableStateOf<Long?>(null)
 
     private val zone = ZoneId.of("Europe/London")
@@ -170,7 +175,7 @@ class AgentApprovalShotsTest {
                         NativeLocalization(language) { BeaconTheme(dark = dark) {
                             val list = showList
                             if (list != null) Box(Modifier.fillMaxSize().background(androidx.compose.material3.MaterialTheme.colorScheme.background).chatBeaconBackground()) {
-                                AgentPhoneLogScreen(list, highlight, onBack = {}, onRetry = {}, zone = zone, today = today)
+                                AgentPhoneLogScreen(list, highlight, onBack = {}, onRetry = { retried++ }, zone = zone, today = today)
                             } else Box(Modifier.fillMaxSize().chatBeaconBackground()) {
                                 val case = shown
                                 key(case.name) { ApprovalDialogScreen(case.ui, onAnswer = { _, _ -> }, onClose = {}) }
@@ -263,6 +268,18 @@ class AgentApprovalShotsTest {
         captureNoticeRow("light")
     }
 
+    @Test fun aFailedReadSaysSoAboveTheRowsThisPhoneKept() {
+        show("en", dark = false, fontScale = 1f, widthDp = 411, heightDp = 891)
+        compose.runOnUiThread { showList = LogState(rows, loading = false, failed = true) }
+        compose.onNodeWithTag("agent-phone-log-summary").assertIsDisplayed()
+        compose.onNodeWithTag("agent-phone-log-error").assertIsDisplayed()
+        compose.onNodeWithTag("agent-phone-log-retry").performClick()
+        compose.runOnIdle { assertEquals(1, retried) }
+        compose.runOnUiThread { showList = LogState(emptyList(), loading = false, failed = true) }
+        compose.onNodeWithTag("agent-phone-log-error").assertIsDisplayed()
+        compose.onNodeWithTag("agent-phone-log-empty").assertDoesNotExist()
+    }
+
     @Test fun activityNoticeAtTwiceTextOnANarrowPhone() {
         show("en", dark = false, fontScale = 2f, widthDp = 360, heightDp = 760)
         captureNoticeRow("large2-narrow")
@@ -286,6 +303,28 @@ class AgentApprovalShotsTest {
         compose.onNodeWithTag("agent-phone-log-summary").assertIsDisplayed()
         target.assertIsNotDisplayed()
     }
+
+    /** Row 250: a group reads as its chat or its task, and an opened one offers the chat. */
+    private fun namedGroups(variant: String, language: String = "en", dark: Boolean = true, widthDp: Int = 411, heightDp: Int = 891) {
+        show(language, dark, fontScale = 1f, widthDp, heightDp)
+        compose.runOnUiThread {
+            showList = LogState(rows.take(4).map { it.copy(session = "chat-a") } + rows.drop(4).take(2).map { it.copy(task = "mobile-phone-task-1") }, loading = false,
+                names = ActivityNames(JSONObject("""{"sessions": [{"id": "chat-a", "title": "Dinner for Friday"}]}"""),
+                    listOf(AgentPhoneRecentTask("Tell Sam I am late", listOf("task-1")))))
+        }
+        compose.onNodeWithText("Tell Sam I am late").assertIsDisplayed()
+        compose.onNodeWithText("Dinner for Friday").assertIsDisplayed()
+        shot("$variant-36-list-named")
+        check("$variant/36-list-named")
+        compose.onNodeWithText("Dinner for Friday").performClick()
+        compose.onNodeWithTag("agent-phone-log-open-chat").assertIsDisplayed()
+        shot("$variant-36-list-named-open")
+        check("$variant/36-list-named-open")
+    }
+
+    @Test fun aNamedGroupOffersItsChat() = namedGroups("dark")
+    @Test fun aNamedGroupOffersItsChatOnTheUnfoldedPhone() = namedGroups("unfolded-light", dark = false, widthDp = 840, heightDp = 900)
+    @Test fun aNamedGroupOffersItsChatInArabic() = namedGroups("ar", language = "ar")
 
     /** UX P1-8: the tap Beacon can't read says what Allow lets it do, verb first, and keeps the checkout's amount line. */
     private fun unreadableTap(variant: String, language: String, fontScale: Float, says: String) {

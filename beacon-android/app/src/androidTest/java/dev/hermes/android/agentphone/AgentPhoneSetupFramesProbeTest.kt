@@ -36,7 +36,7 @@ class AgentPhoneSetupFramesProbeTest {
         assumeTrue("opt-in probe", args.getString("setup_frames") == "1")
         val kb = args.getString("licence_kb")?.toIntOrNull() ?: 6
         val licence = buildString { var n = 0; while (length < kb * 1024) append("Section ${n++}. The licensor grants the licensee a limited, non-exclusive right to use the software. ") }
-        state = AgentPhoneSetupState(stage = AgentPhoneStage.Terms, terms = AgentPhoneTerms(listOf(AgentPhoneLicence("synthetic", licence)), 1_000_000_000L, null, null))
+        state = AgentPhoneSetupState(stage = AgentPhoneStage.Terms, terms = AgentPhoneTerms(listOf(AgentPhoneLicence("synthetic", licence)), 1_000_000_000L))
         val instrumentation = InstrumentationRegistry.getInstrumentation()
         val pkg = instrumentation.targetContext.packageName
         ActivityScenario.launch(ComponentActivity::class.java).use { scenario ->

@@ -15,7 +15,7 @@ import java.io.IOException
 class ReleaseReviewDataTest {
     @Test fun offlineConversationActionsKeepTheOriginalNetworkFailure() {
         val offline = IOException("Synthetic offline")
-        for (path in listOf("/api/session/pin", "/api/session/archive", "/api/session/rename", "/api/session/branch", "/api/approval/mode", "/api/sessions")) {
+        for (path in listOf("/api/session/pin", "/api/session/archive", "/api/session/rename", "/api/session/branch", "/api/approval/mode")) {
             assertSame(offline, conversationActionFailure(path, offline))
             val api = conversationActionFailure(path, ApiFailure(403, "Private server detail"))
             assertTrue(api is ApiFailure)

@@ -50,6 +50,68 @@ def test_every_call_start_skips_external_secret_resolution_and_reuses_bound_cloc
     assert result['greeting'].startswith('Good evening, Maya.')
 
 
+def test_voice_context_observes_a_managed_memory_policy_change(harness, monkeypatch):
+    from hermes_cli import config
+    from tools.memory_tool import get_builtin_memory_store_flags
+    api, client, _, root, _ = harness
+    voice = api.voice_context
+    call_id = reserve(client)
+    work = root / 'managed-work'
+    (work / 'memories').mkdir(parents=True)
+    note = work / 'memories' / 'USER.md'
+    note.write_text('Synthetic owner notes', encoding='utf-8')
+    (work / 'config.yaml').write_text('memory: {}\n', encoding='utf-8')
+    policy = {'memory_enabled': True, 'user_profile_enabled': True}
+    monkeypatch.setattr(config, 'load_config_readonly', lambda: {'memory': dict(policy)})
+    monkeypatch.setattr(voice, 'scoped', lambda profile, fn, **kwargs: fn(work))
+
+    def builtin(path, settings):
+        return note.read_text(encoding='utf-8') if any(get_builtin_memory_store_flags(settings)) else ''
+
+    monkeypatch.setattr(voice, 'builtin_memory', builtin)
+    assert voice.context('owner', 'basic', 'work', 'native-stored', call_id)['context']['memory'] == 'Synthetic owner notes'
+    policy.update(memory_enabled=False, user_profile_enabled=False)
+    changed = voice.context('owner', 'basic', 'work', 'native-stored', call_id)
+    assert changed['context']['memory'] == ''
+    assert changed['capabilities']['memory_recall'] is False
+
+
+def test_voice_context_reads_memory_policy_in_each_native_profile_home(harness, monkeypatch):
+    from hermes_constants import reset_hermes_home_override, set_hermes_home_override
+
+    api, client, _, root, _ = harness
+    voice = api.voice_context
+    call_id = reserve(client)
+    work = root / 'profiles' / 'work'
+    for home, enabled, note in ((root, 'true', 'Default fixture memory'), (work, 'false', 'Work fixture memory')):
+        (home / 'memories').mkdir(parents=True, exist_ok=True)
+        (home / 'memories' / 'USER.md').write_text(note, encoding='utf-8')
+        (home / 'config.yaml').write_text(
+            f'memory:\n  memory_enabled: {enabled}\n  user_profile_enabled: {enabled}\n', encoding='utf-8')
+
+    @contextmanager
+    def runtime_scope(record, *, hydrate_secrets):
+        assert not hydrate_secrets
+        token = set_hermes_home_override(record['profile_home'] or root)
+        try:
+            yield
+        finally:
+            reset_hermes_home_override(token)
+
+    server = SimpleNamespace(_hermes_home=root, _profile_home=lambda profile: work if profile == 'work' else None,
+                             _session_profile_runtime_scope=runtime_scope)
+    monkeypatch.setitem(sys.modules, 'tui_gateway', SimpleNamespace(server=server))
+
+    def context_for(profile):
+        return voice.context('owner', 'basic', profile, 'native-stored', call_id)
+
+    assert 'Default fixture memory' in context_for('default')['context']['memory']
+    disabled = context_for('work')
+    assert disabled['context']['memory'] == ''
+    assert disabled['capabilities']['memory_recall'] is False
+    assert 'Default fixture memory' in context_for('default')['context']['memory']
+
+
 @pytest.mark.parametrize('memory_provider', ['builtin', 'profile-memory'])
 def test_native_backend_context_leaves_tools_and_memory_to_the_hermes_agent(harness, monkeypatch, memory_provider):
     api, client, _, root, _ = harness
@@ -132,6 +194,26 @@ def test_admission_defers_optional_discovery_and_keeps_authoritative_context(har
     assert result['capability_details']['memory_recall']['reason'] == 'verify_on_use'
 
 
+@pytest.mark.parametrize('toolsets, search, skills', [
+    (['file'], False, False), (['web', 'skills'], True, True), (['skills'], False, True), (None, True, True)])
+def test_a_call_offers_search_and_skills_only_when_the_profiles_built_list_has_them(harness, monkeypatch, toolsets, search, skills):
+    api, client, _, root, _ = harness
+    call_id = reserve(client)
+    voice, tools = api.voice_context, sys.modules['beacon_gateway_tools']
+    monkeypatch.setattr(voice, 'scoped', lambda profile, fn, **kwargs: fn(root))
+    monkeypatch.setattr(voice, 'config', lambda root: {})
+    monkeypatch.setattr(voice, 'history', lambda *args: [])
+    # Only Hermes' own tools count, not a connected server's.
+    rows = [{'_kind': 'mcp', '_toolset': 'web'}] + [{'_kind': 'hermes', '_toolset': name} for name in toolsets or []]
+    monkeypatch.setitem(tools.LAST_CATALOG, 'default', rows)
+    if toolsets is not None: monkeypatch.setitem(voice.TOOLS_READY, 'default', (voice._clock(), 'Hermes: file (1)'))
+    value = voice.context('owner', 'basic', 'default', 'native-stored', call_id)
+    assert (value['capabilities']['web_search'], value['capabilities']['skills']) == (search, skills)
+    assert value['capability_details']['web_search']['available'] is (None if search else False)
+    told = voice.profile_context('owner', 'basic', 'default', 'native-stored', call_id)
+    assert ('hermes_skills' in told['summary']) is skills and told['capabilities']['skills'] is skills
+
+
 def test_current_future_tool_parity_brief_preserves_native_state_and_result_truth(harness, monkeypatch):
     api, client, _, root, _ = harness
     call_id = reserve(client)
@@ -141,7 +223,7 @@ def test_current_future_tool_parity_brief_preserves_native_state_and_result_trut
     monkeypatch.setattr(voice, 'personality', lambda root: '')
     monkeypatch.setattr(voice, 'builtin_memory', lambda *args: '')
     monkeypatch.setattr(voice, 'owner_name_in_memory', lambda *args: '')
-    monkeypatch.setattr(voice, 'ready_tools', lambda profile: 'Synthetic current catalogue')
+    monkeypatch.setattr(voice, 'ready_tools', lambda profile, *_: 'Synthetic current catalogue')
     result = voice.context('owner', 'basic', 'default', 'native-stored', call_id)
     brief = result['system_instruction']
     assert 'discover_tools' in brief and 'current schema' in brief
@@ -162,7 +244,7 @@ def test_the_brief_sends_long_or_tool_heavy_requests_to_hermes_work_without_disc
     monkeypatch.setattr(voice, 'personality', lambda root: '')
     monkeypatch.setattr(voice, 'builtin_memory', lambda *args: '')
     monkeypatch.setattr(voice, 'owner_name_in_memory', lambda *args: '')
-    monkeypatch.setattr(voice, 'ready_tools', lambda profile: '')
+    monkeypatch.setattr(voice, 'ready_tools', lambda profile, *_: '')
     brief = voice.context('owner', 'basic', 'default', 'native-stored', call_id)['system_instruction']
     assert 'hermes_work is always available' in brief and 'without discover_tools first' in brief
     assert 'Never say you are routing' in brief and 'unless you call hermes_work in that same turn' in brief

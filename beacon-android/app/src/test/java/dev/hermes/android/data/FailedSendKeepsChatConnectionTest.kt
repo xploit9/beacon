@@ -1,10 +1,30 @@
 package dev.hermes.android.data
 
+import dev.hermes.android.FILE_NOT_SENT_OUTCOME
 import dev.hermes.android.LINK_RETRY_PAUSES_MS
+import dev.hermes.android.OFFLINE_OUTBOX_KIND
+import dev.hermes.android.OFFLINE_OUTCOME
+import dev.hermes.android.QUEUED_OUTBOX_KIND
+import dev.hermes.android.QueueBoxAction
+import dev.hermes.android.core.Draft
+import dev.hermes.android.core.QueuedMessage
+import dev.hermes.android.core.Scope
 import dev.hermes.android.core.json
 import dev.hermes.android.linkCouldNotCarry
 import dev.hermes.android.nextLinkTryPause
+import dev.hermes.android.nextOutboxToSend
+import dev.hermes.android.nextRefusedSocketPause
+import dev.hermes.android.push.outboxJobRow
+import dev.hermes.android.queueBoxSaysNotSent
+import dev.hermes.android.refusalOver
 import dev.hermes.android.refusedWithItsOwnWords
+import dev.hermes.android.ui.QueueRowLook
+import dev.hermes.android.ui.SOCKET_REFUSED_LINE
+import dev.hermes.android.ui.queueRowAction
+import dev.hermes.android.ui.queueRowLook
+import dev.hermes.android.ui.queueRowNote
+import dev.hermes.android.waitingForConnection
+import dev.hermes.android.WaitingTries
 import kotlinx.coroutines.runBlocking
 import okhttp3.*
 import okhttp3.MediaType.Companion.toMediaType
@@ -113,5 +133,149 @@ class FailedSendKeepsChatConnectionTest {
         assertEquals(LINK_RETRY_PAUSES_MS[1], nextLinkTryPause(2))
         assertNull("three tries in all, as a file's", nextLinkTryPause(3))
         assertNull(nextLinkTryPause(4))
+    }
+
+    /** Row 512: Hermes answers everything but refuses the chat's socket for good; the message waits it out instead of becoming "Not sent". */
+    @Test fun aChatSocketRefusedAtTheDoorIsWaitedOutAMinuteAtMostAndNeverGivenUp() {
+        val refused = NativeTurnNotSent("Couldn't open the chat. Your message is kept.",
+            NativeAdmissionRefused(403, java.net.ProtocolException("Expected HTTP 101 response but was '403'"), 20))
+        assertTrue("the refusal is a send the link could not carry", linkCouldNotCarry(refused))
+        assertTrue(socketRefusedAtTheDoor(refused))
+        assertTrue("a 503 at the door reads the same", socketRefusedAtTheDoor(NativeAdmissionRefused(503, java.io.IOException("upgrade"), 40)))
+        // J7: the sign decides, not a list of statuses. What stands in front of a Hermes that is not running (502), one that gave up (504) and one that
+        // answered an error (500) turned this socket away before any frame was sent, exactly as a 403 does, so the message waits those out too.
+        for (status in listOf(500, 502, 504)) assertTrue("$status at the door", socketRefusedAtTheDoor(NativeAdmissionRefused(status, java.io.IOException("upgrade"), 4_000)))
+        assertFalse("429 is Hermes up and busy, which has its own words", socketRefusedAtTheDoor(NativeAdmissionRefused(429, java.io.IOException("upgrade"), 30)))
+        assertFalse("401 is the sign-in's own answer", socketRefusedAtTheDoor(NativeAdmissionRefused(401, java.io.IOException("upgrade"), 30)))
+        assertFalse("nothing was refused at the door", socketRefusedAtTheDoor(java.io.IOException("Native connection admission timed out")))
+        assertEquals("the pauses grow to a minute", listOf(5_000L, 15_000L, 30_000L, 60_000L, 60_000L),
+            (1..5).map { nextRefusedSocketPause(it) })
+        assertEquals("and stay there: a refusal that lasts is waited out", 60_000L, nextRefusedSocketPause(99))
+        assertNull("the link's own tries still stop at three", nextLinkTryPause(3))
+    }
+
+    /**
+     * J1 (25 Dec), J7 (25 Dec): a socket Hermes turned away at the door is no unreachable Hermes, so the line says the status it answered - the same line a
+     * ticket answered that status says - and sends nobody to look at his own Wi-Fi. Only a 403 (the plugin itself refusing this profile) keeps the door's
+     * words: a 502 from what stands in front of a Hermes that is not running reads "Hermes is reconnecting", never "Hermes refuses the connection".
+     */
+    @Test fun aSocketRefusedAtTheDoorSaysItsStatusAndNoLongerHowLongItTook() {
+        assertEquals(APP_REFUSED_ERROR, appErrorText(java.io.IOException("Native connection interrupted",
+            NativeAdmissionRefused(403, java.net.ProtocolException("Expected HTTP 101 response but was '403'"), 20))))
+        assertEquals("Hermes is reconnecting. Try again in a moment.", appErrorText(java.io.IOException("Native connection interrupted",
+            NativeAdmissionRefused(502, java.io.IOException("upgrade"), 4_000))))
+        for (status in listOf(500, 503, 504)) assertEquals("$status reads as a ticket answered it", apiFailureText(status, ""),
+            appErrorText(java.io.IOException("Native connection interrupted", NativeAdmissionRefused(status, java.io.IOException("upgrade"), 40))))
+        assertEquals("a quick 503 and a lasting one are one answer now", apiFailureText(503, ""),
+            appErrorText(java.io.IOException("Native connection interrupted", NativeAdmissionRefused(503, java.io.IOException("upgrade"), 4_000))))
+        assertEquals("Hermes up and busy keeps its own words", apiFailureText(429, ""),
+            appErrorText(NativeAdmissionRefused(429, java.io.IOException("upgrade"), 20)))
+    }
+
+    /**
+     * Row 512 repair2 (point 1): refused at the door three times, then a try the link did not carry (a Hermes restart, read as the link's own failure),
+     * then three ordinary link failures: always a pause, never "Not sent". The uncarried try used to take the id out of the memory, so the next failure
+     * found the link's tries spent and the message was given up.
+     */
+    @Test fun aRefusedMessageIsWaitedOutAfterATryTheLinkCouldNotCarry() {
+        val tries = WaitingTries()
+        assertEquals("refused three times", listOf(5_000L, 15_000L, 30_000L), (1..3).map { tries.count("s", 403) })
+        assertTrue(tries.refused("s"))
+        assertNull("a try the link did not carry plans no pause", tries.count("s", null, carried = false))
+        assertFalse("and takes the reason away", tries.refused("s"))
+        assertEquals("the memory stays: three link failures are each waited out", listOf<Long?>(60_000L, 60_000L, 60_000L),
+            (1..3).map { tries.count("s", null) })
+        assertFalse("a link failure is no refusal, so no row says it refuses", tries.refused("s"))
+    }
+
+    /** Row 512 repair2 (point 1): a message that was never refused keeps the link's own three tries, as a file's. */
+    @Test fun aMessageNeverRefusedKeepsTheLinksThreeTries() {
+        val tries = WaitingTries()
+        assertEquals(LINK_RETRY_PAUSES_MS[0], tries.count("plain", null))
+        assertEquals(LINK_RETRY_PAUSES_MS[1], tries.count("plain", null))
+        assertNull("three tries in all, as before", tries.count("plain", null))
+        assertNull(tries.count("plain", null))
+        assertFalse(tries.refused("plain"))
+    }
+
+    /** Row 512 repair2 (point 1): forgetting a message begins its count anew, and dropping the reason still waits the message out. */
+    @Test fun forgettingAMessageBeginsAnewAndDroppingTheReasonKeepsTheWait() {
+        val tries = WaitingTries()
+        repeat(3) { tries.count("s", 403) }
+        assertTrue(tries.counted("s"))
+        tries.forget("s")
+        assertFalse("it went: no reason", tries.refused("s"))
+        assertFalse("and no count", tries.counted("s"))
+        assertEquals("sent again, it begins its own count", LINK_RETRY_PAUSES_MS[0], tries.count("s", null))
+        repeat(2) { tries.count("s", 403) }
+        tries.dropReasons()
+        assertFalse("Hermes answered: no row says it refuses", tries.refused("s"))
+        assertEquals("and the message is still waited out", 60_000L, tries.count("s", null))
+    }
+
+    /**
+     * J7's words (25 Dec): only the plugin's own 403, refusing this profile, leaves the row saying Hermes refuses the connection with Check connection beside it.
+     * A 500, 502, 503 or 504 at the upgrade is Hermes not running, so the row says Offline and offers no button. Both are waited out by the door's own pauses -
+     * 5 s, 15 s, 30 s, then a minute and a minute on - so neither is ever given up as "Not sent".
+     */
+    @Test fun onlyA403AtTheDoorSaysHermesRefusesAndBothAreWaitedOutByTheDoorsPauses() {
+        val waiting = QueuedMessage("Synthetic one into a shut door", model = "synthetic-model", provider = "fixture", id = "q1", createdAt = 1L,
+            state = "queued", submissionId = "submission-q1", outcome = OFFLINE_OUTCOME)
+        val refused = WaitingTries()
+        assertEquals("a 403 is waited out by the door's pauses", listOf(5_000L, 15_000L, 30_000L, 60_000L, 60_000L),
+            (1..5).map { refused.count("refused", 403) })
+        assertTrue("and its row says why: the plugin itself refused this profile", refused.refused("refused"))
+        assertEquals("the door's own line", listOf(SOCKET_REFUSED_LINE), queueRowNote(waiting, refused = refused.refused("refused")))
+        assertEquals("with Check connection beside it", QueueBoxAction.CheckConnection,
+            queueRowAction(waiting, replying = false, question = false, refused = refused.refused("refused")))
+        val down = WaitingTries()
+        assertEquals("a 502 at the upgrade keeps the same pauses", listOf(5_000L, 15_000L, 30_000L, 60_000L, 60_000L),
+            (1..5).map { down.count("down", 502) })
+        assertFalse("but that is Hermes not running, not Hermes refusing", down.refused("down"))
+        assertEquals("so its row says Offline", listOf("Offline"), queueRowNote(waiting, refused = down.refused("down")))
+        assertEquals("and offers no button", QueueBoxAction.None,
+            queueRowAction(waiting, replying = false, question = false, refused = down.refused("down")))
+        for (status in listOf(500, 503, 504)) {
+            val other = WaitingTries()
+            repeat(4) { other.count("$status", status) }
+            assertFalse("$status is Hermes not running too", other.refused("$status"))
+        }
+        val lasting403 = WaitingTries()
+        assertTrue("a refusal that lasts is never Not sent: twenty tries, twenty pauses", (1..20).all { lasting403.count("lasting403", 403) != null })
+        val lasting502 = WaitingTries()
+        assertTrue("and a Hermes that stays down is waited out the same", (1..20).all { lasting502.count("lasting502", 502) != null })
+    }
+
+    /**
+     * Row 512's last point: the look answers that a turn runs, so the message Hermes once refused is an ordinary one waiting behind it — and on the real
+     * store that stands the chat in the queued list, where the phone's own sender still takes it if Beacon is left or ended while the turn runs.
+     */
+    @Test fun aRefusalTheLookEndedWaitsBehindTheTurnAndThePhonesOwnSenderStillTakesIt() = runBlocking<Unit> {
+        val words = "Synthetic refused upgrade"
+        val refused = QueuedMessage(words, model = "synthetic-model", provider = "fixture", id = "q1", createdAt = 1L,
+            state = "queued", submissionId = "submission-q1", outcome = OFFLINE_OUTCOME)
+        assertEquals("while it waits for the link, its row says so", listOf(SOCKET_REFUSED_LINE), queueRowNote(refused, refused = true))
+        val ended = refused.refusalOver()
+        assertFalse("the look reached Hermes, so the row no longer waits for the link", ended.waitingForConnection())
+        assertEquals("it is an ordinary waiting row", QueueRowLook.Waiting, queueRowLook(ended))
+        assertEquals("with its words and no line at all", emptyList<String>(), queueRowNote(ended, refused = true))
+        assertFalse("and nothing says Not sent", queueBoxSaysNotSent(ended))
+        assertEquals("its Steer is back", QueueBoxAction.Steer, queueRowAction(ended, replying = true, question = false))
+        // A row on its way, and a file that could not get through, are no message waiting for the link and keep what they are.
+        assertEquals(refused.copy(state = "sending"), refused.copy(state = "sending").refusalOver())
+        assertEquals(refused.copy(outcome = FILE_NOT_SENT_OUTCOME), refused.copy(outcome = FILE_NOT_SENT_OUTCOME).refusalOver())
+
+        val store = InMemoryProjectionCache()
+        val owner = Scope("https://cache.example", "owner-row-512", "default", nativeProvider = "fixture")
+        val chat = owner.session("chat-a")
+        store.cache.changeBox(chat) { Draft(queued = listOf(refused)) }
+        assertTrue("the refusal stands in the offline list the job scans", chat.session in store.cache.outboxChats(owner, OFFLINE_OUTBOX_KIND))
+        assertFalse("and not yet in the queued one", chat.session in store.cache.outboxChats(owner, QUEUED_OUTBOX_KIND))
+        // The drain's own write: BeaconViewModel.drainQueued → updateQueued → changeBox with the row the look ended the refusal for.
+        store.cache.changeBox(chat) { box -> box?.copy(queued = box.queued.map(QueuedMessage::refusalOver)) }
+        val saved = Draft.decodeStored(store.read(chat, "draft")!!)
+        assertTrue("the chat now stands in the queued list", chat.session in store.cache.outboxChats(owner, QUEUED_OUTBOX_KIND))
+        assertEquals("the phone's own sender takes it", "q1", outboxJobRow(saved)?.id)
+        assertEquals("and so does the open chat's own head", "q1", nextOutboxToSend(saved)?.id)
     }
 }

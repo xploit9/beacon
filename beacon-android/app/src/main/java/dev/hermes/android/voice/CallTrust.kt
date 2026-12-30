@@ -6,6 +6,8 @@ import android.content.Intent
 import android.content.IntentFilter
 import androidx.core.content.ContextCompat
 import dev.hermes.android.phone.deviceLockedNow
+import dev.hermes.android.ui.BeaconDue
+import dev.hermes.android.ui.LockLeaveStore
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.update
@@ -19,8 +21,9 @@ import org.json.JSONObject
  * brief carries no memory, history or profile ([withholdPersonal]); approvals still need the unlocked screen to tap. The side button
  * starts a conversation on a locked phone all the same ("talk now, unlock for private"): what it asks for that is private is refused
  * ([refused]), the model says to unlock, and the unlock makes the conversation trusted ([whenTrusted] lets it carry on with the whole brief).
+ * Lock Beacon due as it starts ([beaconLocked]) counts as a locked phone, until Beacon itself is unlocked.
  */
-internal class CallTrust(private val locked: () -> Boolean) {
+internal class CallTrust(private val beaconLocked: () -> Boolean = { false }, private val locked: () -> Boolean) {
     @Volatile private var unlockedSinceStart = !locked()
     @Volatile private var asked = false
     @Volatile private var onTrusted: (() -> Unit)? = null
@@ -51,13 +54,16 @@ internal class CallTrust(private val locked: () -> Boolean) {
         asks.update { it + 1 }
     }
 
+    /** What a refused tool answers the model: it sends him to the lock that is there. */
+    val refusal get() = if (beaconLocked()) BEACON_LOCKED_TOOL_MESSAGE else LOCKED_TOOL_MESSAGE
+
     /** Whether anything private was refused in this conversation, so the unlock has a request to carry out. */
     fun wasRefused(): Boolean = asked
 
     /** Listens for the unlock broadcast until [close]: an unlock between two tool calls, then a lock again, is still seen. */
     @Synchronized fun watch(context: Context) {
         if (receiver != null || unlockedSinceStart) return
-        val listener = object : BroadcastReceiver() { override fun onReceive(context: Context, intent: Intent) = unlocked() }
+        val listener = object : BroadcastReceiver() { override fun onReceive(context: Context, intent: Intent) { if (!beaconLocked()) unlocked() } }
         receiver = listener
         runCatching { ContextCompat.registerReceiver(context.applicationContext, listener, IntentFilter(Intent.ACTION_USER_PRESENT), ContextCompat.RECEIVER_NOT_EXPORTED) }
             .onFailure { receiver = null }
@@ -74,21 +80,23 @@ internal class CallTrust(private val locked: () -> Boolean) {
         /** How many times, in this process, a locked conversation refused something private; only ever grows. The overlay watches it. */
         val lockedAsks: StateFlow<Int> get() = asks
 
-        /** A conversation that starts now, on this phone's lock screen as it is, and the owner's lock-screen choice. */
-        fun forPhone(context: Context) = CallTrust { heldBackWhileLocked(deviceLockedNow(context), LockScreenAccess.allowed(context)) }
+        /** A conversation that starts now, on this phone's lock screen and Beacon's own lock as they are, and the owner's lock-screen choice. */
+        fun forPhone(context: Context) = BeaconDue { LockLeaveStore.dueNow(context) }.let { beacon ->
+            CallTrust(beacon::held) { heldBackWhileLocked(deviceLockedNow(context) || beacon.held, LockScreenAccess.allowed(context)) }
+        }
         /** Never held back; for tests and conversations that have no phone to lock. */
         fun open() = CallTrust { false }
     }
 }
 
-/** Held back: the phone is locked and the owner has not let the assistant use their memory and tools while it is. */
+/** Held back: the phone, or Beacon itself, is locked and the owner has not let the assistant use their memory and tools while it is. */
 internal fun heldBackWhileLocked(locked: Boolean, allowedWhileLocked: Boolean): Boolean = locked && !allowedWhileLocked
 
 /**
  * Settings › Assistant › "Personal info when locked" (owner, 4 Nov 2026). Off, the default: on a locked phone the assistant talks at once
  * and anything personal waits for the unlock. On (owner, 4 Nov 2026: control even on the lock screen): the owner's memory, chats and
- * tools work there too, the phone's own actions run (PhoneEngine) and an approval can be given on the lock screen; a phone call still
- * waits for its tap or countdown.
+ * tools work there too, the phone's own actions run (PhoneEngine) and an approval can be given on the lock screen; a phone call there
+ * always waits for its tap.
  */
 internal object LockScreenAccess {
     private const val FILE = "beacon_lock_screen"
@@ -102,32 +110,40 @@ internal object LockScreenAccess {
  * What a Hermes tool answers while the conversation is not trusted: nothing was read or done, and the model asks the owner to unlock.
  * The wording is the model's instruction, so it says what to tell the owner and that the conversation goes on after the unlock.
  */
-internal fun lockedToolResult(): JSONObject = JSONObject().put("status", "unavailable").put("error_code", "locked").put("message", LOCKED_TOOL_MESSAGE)
+internal fun lockedToolResult(refusal: String): JSONObject = JSONObject().put("status", "unavailable").put("error_code", "locked").put("message", refusal)
+
+/** For the model, which does not know whether the phone or only Beacon is locked: Android dials an emergency number from the lock screen itself, without the unlock. While a call runs, that button says "Return to call" instead. */
+internal const val LOCKED_EMERGENCY = "For an emergency number while the phone or Beacon is locked, do not wait for the unlock: tell the owner at once, in one short sentence, " +
+    "to dial it in the Phone app, or, when the phone's own lock screen is up, to end this conversation and then press Emergency call there. " +
+    "That button needs no unlock, and it is there only once the conversation has ended."
 
 /** The words of a locked refusal, Hermes' tools and the phone's alike. */
 internal const val LOCKED_TOOL_MESSAGE = "Unlock your phone first. Nothing was read or done; ask the owner to unlock the phone, in one short sentence in their language, " +
-    "and say you will do it as soon as they have. The screen shows an Unlock button, and this conversation carries on after it. Do not try this again until then."
+    "and say you will do it as soon as they have. The screen shows an Unlock button, and this conversation carries on after it. Do not try this again until then. $LOCKED_EMERGENCY"
+
+/** The same while Lock Beacon holds back, on an open phone too. */
+internal val BEACON_LOCKED_TOOL_MESSAGE = LOCKED_TOOL_MESSAGE.replace("Unlock your phone first", "Unlock Beacon first").replace("unlock the phone,", "unlock Beacon,")
 
 /**
- * The parts of the plugin's call context that say nothing about the owner: which profile and chat it is, the time zone, what the
- * profile can do and which call contract the plugin speaks. The profile's declared tools are not among them (contract v3, section 1).
+ * The parts of the call context that say nothing about the owner: which profile and chat it is, the assistant's name on this call, the
+ * time zone, what the profile can do and which call contract the plugin speaks. The profile's declared tools are not among them (contract v3, section 1).
  */
-private val CONTEXT_KEPT = setOf("backend", "profile", "selected_session_id", "zone", "capabilities", "call_contract", "call_capabilities")
+private val CONTEXT_KEPT = setOf("backend", "profile", "selected_session_id", "zone", "capabilities", "call_contract", "call_capabilities", CallInstruction.ASSISTANT)
 
 /** Marks a context [withholdPersonal] made: the call instruction then carries [LOCKED_BRIEF] as the app's own words, not as a persona. */
 internal const val PHONE_LOCKED = "phone_locked"
 
 /**
- * What a conversation that is not trusted is told about itself, in the place of the profile's persona: the phone is locked, so it talks
+ * What a conversation that is not trusted is told about itself, in the place of the profile's persona: the phone, or Beacon on it, is locked, so it talks
  * normally and answers what it can. For anything private it tries the tool it would use, which is refused before anything is read and
  * puts the Unlock button on the owner's screen ([CallTrust.refused]), and then asks the owner to unlock.
  */
-internal const val LOCKED_BRIEF = "The owner's phone is locked. You know nothing private about the owner, and nothing of their memory, mail, calendar, " +
+internal const val LOCKED_BRIEF = "The owner's phone, or Beacon on it, is locked. You know nothing private about the owner, and nothing of their memory, mail, calendar, " +
     "contacts, messages, calls, the phone or Hermes' tools is available until they unlock it. Talk with them naturally and answer what you can yourself. " +
     "When they ask for anything personal or for an action, call the tool you would normally use for it (hermes_memory for what you know about them, " +
-    "otherwise discover_tools): while the phone is locked it only answers that the owner must unlock, which also puts an Unlock button on their screen. " +
-    "Then tell them in one short sentence, in the language they speak, to unlock their phone first and that you will do it as soon as they have. " +
-    "The conversation carries on after the unlock."
+    "otherwise discover_tools): until then it only answers what the owner must unlock, which also puts an Unlock button on their screen. " +
+    "Then tell them in one short sentence, in the language they speak, to unlock what that answer names and that you will do it as soon as they have. " +
+    "The conversation carries on after the unlock. $LOCKED_EMERGENCY"
 
 /**
  * [context] as a conversation that is not trusted may be told: no memory, history, earlier voice dialogue, profile persona, name,

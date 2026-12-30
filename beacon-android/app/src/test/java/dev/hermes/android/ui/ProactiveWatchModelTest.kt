@@ -56,27 +56,31 @@ class ProactiveWatchModelTest {
         .put(json("id" to "synthetic-model", "label" to "synthetic-model")).put(json("id" to "other-model", "label" to "other-model"))))
 
     @Test fun theRowReadsTheSavedModelByItsProviderAndNameAndSameAsAssistantWhenNoneIsChosen() {
-        val listed = proactiveModelLabels(listedGroups)
         val assistantKey = proactiveModelKey(assistant.assistantModel, assistant.assistantProvider)
         val saved = body("fixture\tother-model")
         // The row re-reads the plugin's answer, so the label is looked up under the key built from the saved pair.
         val choice = proactiveWatchModelChoice(proactiveModelKey(saved.getString("watch_model"), saved.getString("watch_provider")), assistantKey)
-        val labels = proactiveWatchModelLabels("Same as assistant", listed, choice)
-        assertEquals("Configured provider · Other Model", labels.getValue(choice))
-        assertEquals("Same as assistant", labels.getValue(""))
-        assertEquals("Configured provider · Synthetic Model", labels.getValue("fixture\tsynthetic-model"))
+        fun label(key: String) = proactiveWatchModelLabel("Same as assistant", listedGroups, key)
+        assertEquals("Configured provider · Other Model", label(choice))
+        assertEquals("Same as assistant", label(""))
+        assertEquals("Configured provider · Synthetic Model", label("fixture\tsynthetic-model"))
     }
 
     @Test fun aSavedPickTheListDoesNotHoldYetReadsAsItsNameNeverAsAnId() {
-        val labels = proactiveWatchModelLabels("Same as assistant", emptyMap(), "fixture\tother-model")
-        assertEquals("Other Model", labels.getValue("fixture\tother-model"))
-        // A blank choice adds nothing beside Same as assistant.
-        assertEquals(mapOf("" to "Same as assistant"), proactiveWatchModelLabels("Same as assistant", emptyMap(), ""))
+        assertEquals("Other Model", proactiveWatchModelLabel("Same as assistant", emptyList(), "fixture\tother-model"))
+        assertEquals("Same as assistant", proactiveWatchModelLabel("Same as assistant", emptyList(), ""))
     }
 
     @Test fun theModelChoicesReadAsNamesWithTheirProvider() {
         val group = json("provider_id" to "claude-cli", "provider" to "Claude CLI",
             "models" to JSONArray().put(json("id" to "claude-cli/claude-opus-5-5", "label" to "claude-cli/claude-opus-5-5")))
-        assertEquals("Claude CLI · Claude Opus 5.5", proactiveModelLabels(listOf(group))["claude-cli\tclaude-cli/claude-opus-5-5"])
+        assertEquals("Claude CLI · Claude Opus 5.5", proactiveWatchModelLabel("Same", listOf(group), "claude-cli\tclaude-cli/claude-opus-5-5"))
+    }
+
+    @Test fun theLastListedLabelWinsEvenForABlankId() {
+        val last = json("provider_id" to "fixture", "label" to "Here (test)", "models" to JSONArray()
+            .put(json("id" to "other-model", "label" to "Earlier")).put(json("id" to "other-model", "label" to "Latest")).put(json("label" to "Default")))
+        assertEquals("Here · Latest", proactiveWatchModelLabel("Same", listedGroups + last, "fixture\tother-model"))
+        assertEquals("Here · Default", proactiveWatchModelLabel("Same", listedGroups + last, ""))
     }
 }

@@ -6,7 +6,6 @@ import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.combinedClickable
-import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.selection.toggleable
@@ -17,6 +16,7 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.Add
 import androidx.compose.material.icons.rounded.Check
 import androidx.compose.material.icons.rounded.Groups
+import androidx.compose.material.icons.rounded.Schedule
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.runtime.saveable.rememberSaveable
@@ -25,9 +25,9 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
-import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.heading
 import androidx.compose.ui.semantics.role
 import androidx.compose.ui.semantics.selected
@@ -43,10 +43,9 @@ import dev.hermes.android.data.BotModeMember
 import dev.hermes.android.data.BotModeSpace
 import dev.hermes.android.data.NativeBotModeState
 import dev.hermes.android.data.botModeChosen
-import dev.hermes.android.tasks.scheduleEnded
 import dev.hermes.android.tasks.scheduleIsCallback
 import dev.hermes.android.tasks.scheduleNameOnly
-import dev.hermes.android.tasks.schedulePaused
+import dev.hermes.android.tasks.scheduleNextRunAt
 import dev.hermes.android.tasks.scheduleTitle
 import org.json.JSONObject
 
@@ -56,11 +55,14 @@ import org.json.JSONObject
 
 /** A bot's name: the profile's display name from Hermes, else the plugin's title, else the profile id. */
 internal fun botName(bot: BotModeBot, profiles: List<JSONObject>): String =
-    profileDisplayName(bot.profile, profiles).takeIf { it != bot.profile } ?: bot.title.ifBlank { bot.profile }
+    profileDisplayName(bot.profile, profiles).takeIf { it != bot.profile } ?: bot.title.takeIf { it.isNotBlank() && it != bot.profile } ?: readableProfileId(bot.profile)
 
 /** The one line under a bot's name: its role (the profile description Hermes keeps), else the model it runs, else nothing. */
 internal fun botRole(bot: BotModeBot, profiles: List<JSONObject>): String =
-    bot.description.trim().ifBlank { profiles.firstOrNull { it.string("name") == bot.profile }?.string("model").orEmpty().trim() }
+    bot.description.trim().ifBlank {
+        profiles.firstOrNull { it.string("name") == bot.profile }?.string("model").orEmpty().trim()
+            .takeIf(String::isNotBlank)?.let(::readableModelName).orEmpty()
+    }
 
 /**
  * A group's second line: its newest message with the sender in front, else its bots' names until the group has been opened on this phone.
@@ -85,21 +87,50 @@ internal fun botsReplying(typing: List<String>, roster: List<BotModeMember>): Se
 /** How many of [spaces] each bot is in. */
 internal fun botSpaceCounts(spaces: List<BotModeSpace>): Map<String, Int> = spaces.flatMap { it.members.distinct() }.groupingBy { it }.eachCount()
 
-/** A bot row's status: typing now, else the shared spaces it is in ([spacesText] is the translated "In {0} spaces", [oneSpaceText] "In 1 space"), else nothing. */
-internal fun botStatus(replying: Boolean, spaces: Int, typingText: String, spacesText: String, oneSpaceText: String = spacesText.replace("{0}", "1")): String =
-    if (replying) typingText else if (spaces == 1) oneSpaceText else if (spaces > 0) spacesText.replace("{0}", "$spaces") else ""
+/**
+ * What a bot row shows instead of a sentence (round 3, row 370): the writing ring while it is typing, the shared spaces it is in as
+ * a glyph and a number, and the clock of its next run today. A row with none of them shows nothing.
+ */
+internal class BotRowMarks(val typing: Boolean = false, val spaces: Int = 0, val runAt: String = "")
+
+/** One bot row's marks from the facts behind them: the live ring, the spaces it shares, and today's next run. */
+internal fun botRowMarks(typing: Boolean, spaces: Int, runAt: String): BotRowMarks =
+    BotRowMarks(typing = typing, spaces = spaces.coerceAtLeast(0), runAt = runAt)
 
 /**
- * What each bot row says on its right, for the drawer and the home screen alike: typing now (in the open space), else the shared spaces
- * it is in. The spaces list is cut at the recent ones, so with more behind it a count would be too low and is left out.
+ * Each bot's soonest next run that falls today, as the clock time it runs at ([clock] is the phone's own hour format). A run further
+ * out has no chip: the row says what happens today, and Schedules says the rest.
  */
-@Composable internal fun rememberBotStatus(state: NativeBotModeState): (String) -> String {
+internal fun botRunsToday(
+    runs: List<UpNextRun>, now: java.time.Instant, zone: java.time.ZoneId = java.time.ZoneId.systemDefault(),
+    clock: (Int, Int) -> String = { hour, minute -> "%d:%02d".format(java.util.Locale.ROOT, hour, minute) },
+): Map<String, String> {
+    val today = now.atZone(zone).toLocalDate()
+    return runs.mapNotNull { run -> run.at.atZone(zone).let { at -> Triple(run.profile, at, run) } }
+        .filter { (_, at) -> at.toLocalDate() == today }
+        .sortedBy { (_, at) -> at.toLocalTime() }
+        .groupBy { it.first }
+        .mapValues { (_, group) -> group.first().let { (_, at) -> clock(at.hour, at.minute) } }
+}
+
+/** The marks every bot row reads, for the drawer and the home screen alike, from the lists both already hold. */
+@Composable internal fun rememberBotRowMarks(
+    state: NativeBotModeState, crons: JSONObject?, profile: String, is24Hour: Boolean, zone: java.time.ZoneId = java.time.ZoneId.systemDefault(),
+): (String) -> BotRowMarks {
     val replying = botsReplying(state.typing, state.roster)
     val inSpaces = remember(state.spaces, state.moreSpaces) { if (state.moreSpaces) emptyMap() else botSpaceCounts(state.spaces) }
-    val typingText = uiText("Typing…")
-    val spacesText = uiText("In {0} spaces")
-    val oneSpaceText = uiText("In 1 space")
-    return { profile -> botStatus(profile in replying, inSpaces[profile] ?: 0, typingText, spacesText, oneSpaceText) }
+    val untitled = uiText("Untitled schedule")
+    val runs = remember(crons, profile, untitled) {
+        if (crons == null || crons.optBoolean("cron_unavailable")) emptyList()
+        else upNextRuns(crons.rows("jobs"), profile, untitled, limit = Int.MAX_VALUE)
+    }
+    val now = remember(runs) { java.time.Instant.now() }
+    val locale = uiLocale()
+    val clock = remember(is24Hour, locale) { { hour: Int, minute: Int ->
+        java.text.SimpleDateFormat(if (is24Hour) "HH:mm" else "h:mm", locale).format(java.util.Calendar.getInstance().apply { set(2026, 0, 1, hour, minute) }.time)
+    } }
+    val today = remember(runs, now, zone, clock) { botRunsToday(runs, now, zone, clock) }
+    return { bot -> botRowMarks(typing = bot in replying, spaces = inSpaces[bot] ?: 0, runAt = today[bot].orEmpty()) }
 }
 
 /** One scheduled run for "Up next": whose it is ([profile]), what it is called and when it runs next ([nextRunAt], Hermes' own timestamp). */
@@ -116,9 +147,9 @@ internal const val UP_NEXT_LIMIT = 3
  */
 internal fun upNextRuns(jobs: List<JSONObject>, defaultProfile: String, untitled: String, limit: Int = UP_NEXT_LIMIT): List<UpNextRun> =
     jobs.mapNotNull { job ->
-        if (scheduleIsCallback(job) || scheduleNameOnly(job) || schedulePaused(job) || scheduleEnded(job)) return@mapNotNull null
-        val next = job.string("next_run_at")
-        val at = runCatching { java.time.OffsetDateTime.parse(next).toInstant() }.getOrNull() ?: return@mapNotNull null
+        if (scheduleIsCallback(job) || scheduleNameOnly(job)) return@mapNotNull null
+        val next = scheduleNextRunAt(job)
+        val at = scheduleInstant(next) ?: return@mapNotNull null
         UpNextRun(job.string("id"), scheduleTitle(job, untitled, ""), job.string("profile").ifBlank { defaultProfile }, next, at)
     }.sortedBy { it.at }.take(limit)
 
@@ -140,7 +171,7 @@ internal const val SUGGESTED_ROLES_BELOW = 4
 internal fun suggestedRolesOffered(catalog: List<SuggestedRole>, taken: Collection<String>, bots: Int): List<SuggestedRole> =
     if (bots >= SUGGESTED_ROLES_BELOW) emptyList() else catalog.filter { it.id !in taken }
 
-/** "Suggested roles": a chip per role, in the drawer and on the home screen alike; a tap opens New bot with that name and role filled in. */
+/** "Suggested roles": a chip per role, on the Bot Mode home screen; a tap opens New bot with that name and role filled in. */
 @Composable internal fun SuggestedRolesRow(roles: List<SuggestedRole>, onPick: (String) -> Unit) {
     val scheme = MaterialTheme.colorScheme
     Column(Modifier.fillMaxWidth().testTag("bot-mode-suggested-roles")) {
@@ -161,45 +192,6 @@ internal fun suggestedRolesOffered(catalog: List<SuggestedRole>, taken: Collecti
     }
 }
 
-/**
- * A scheduled run in "Up next": the bot's avatar and the schedule's name on the full width, then the bot's name with when it runs next
- * ([whenText], in the phone's clock) beside it, so a long name is not cut by the time. A tap opens Schedules ([onOpen]).
- */
-@Composable internal fun UpNextRow(title: String, bot: String, profile: String, whenText: String, tag: String, onOpen: () -> Unit) {
-    val scheme = MaterialTheme.colorScheme
-    Row(Modifier.fillMaxWidth().heightIn(min = 64.dp).clickable(onClickLabel = uiText("Schedules"), role = Role.Button, onClick = onOpen).semantics(mergeDescendants = true) {}
-        .padding(horizontal = 12.dp, vertical = 8.dp).testTag(tag), verticalAlignment = Alignment.CenterVertically) {
-        ChatAvatar(bot, profile, size = 40.dp)
-        Spacer(Modifier.width(12.dp))
-        Column(Modifier.weight(1f)) {
-            Text(title, Modifier.fillMaxWidth(), style = MaterialTheme.typography.titleMedium.copy(fontWeight = androidx.compose.ui.text.font.FontWeight.Medium).rowStart(), maxLines = 1, overflow = TextOverflow.Ellipsis)
-            Row(verticalAlignment = Alignment.CenterVertically) {
-                Text(bot, Modifier.weight(1f), style = MaterialTheme.typography.bodyMedium.rowStart(), color = scheme.onSurfaceVariant, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                Text(whenText, Modifier.padding(start = 8.dp), style = nativeMetadataStyle(), color = scheme.primary, maxLines = 1)
-            }
-        }
-    }
-}
-
-/**
- * New bot (filled) and New space (tonal) side by side, one size and shape; at large text they stack full width so neither wraps.
- * The drawer's top buttons look the same, so the two places read as one pattern.
- */
-@Composable internal fun BotModeActions(onNewBot: () -> Unit, onNewSpace: () -> Unit, newBotTag: String, newSpaceTag: String, modifier: Modifier = Modifier, enabled: Boolean = true) {
-    val shape = RoundedCornerShape(14.dp)
-    val newBot: @Composable (Modifier) -> Unit = { at ->
-        Button(onClick = onNewBot, modifier = at.heightIn(min = 48.dp).testTag(newBotTag), shape = shape, enabled = enabled) {
-            Icon(Icons.Rounded.Add, null); Spacer(Modifier.width(8.dp)); Text(uiText("New bot"), maxLines = 1, overflow = TextOverflow.Ellipsis)
-        }
-    }
-    val newSpace: @Composable (Modifier) -> Unit = { at ->
-        FilledTonalButton(onClick = onNewSpace, modifier = at.heightIn(min = 48.dp).testTag(newSpaceTag), shape = shape, enabled = enabled) {
-            Icon(Icons.Rounded.Groups, null); Spacer(Modifier.width(8.dp)); Text(uiText("New space"), maxLines = 1, overflow = TextOverflow.Ellipsis)
-        }
-    }
-    if (isLargeText(LocalDensity.current.fontScale)) Column(modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(8.dp)) { newBot(Modifier.fillMaxWidth()); newSpace(Modifier.fillMaxWidth()) }
-    else Row(modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) { newBot(Modifier.weight(1f)); newSpace(Modifier.weight(1f)) }
-}
 
 /** One entry of a row's long-press menu. */
 internal class RowAction(val label: String, val tag: String, val danger: Boolean = false, val divider: Boolean = false, val enabled: Boolean = true, val onClick: () -> Unit)
@@ -217,20 +209,69 @@ internal class RowAction(val label: String, val tag: String, val danger: Boolean
 internal class RowQuick(val icon: ImageVector, val label: String, val tag: String, val onClick: () -> Unit)
 
 /**
- * A bot as a chat-list row: its avatar in the colour it has in the group chat, its name and its role, and on the right its [status] (blank for none).
+ * A bot as a row: its avatar in the colour it has in the group chat (with the writing ring while it types), its name and its role, and
+ * on its right the marks it has (row 370): the spaces it is in as a glyph and a number, and its next run today as a time chip.
  * A tap opens its chat; a long press opens [actions]; [quick] adds one more button at the end of the row.
  */
-@Composable internal fun TeammateRow(name: String, profile: String, role: String, isOpen: Boolean, actions: List<RowAction>, tag: String, status: String = "", quick: RowQuick? = null, cutOff: Boolean = false, onOpen: () -> Unit) {
+@Composable internal fun TeammateRow(
+    name: String, profile: String, role: String, isOpen: Boolean, actions: List<RowAction>, tag: String, marks: BotRowMarks = BotRowMarks(),
+    quick: RowQuick? = null, cutOff: Boolean = false, onOpen: () -> Unit,
+) {
     var menu by remember { mutableStateOf(false) }
+    val scheme = MaterialTheme.colorScheme
+    val spaces = spacesLabel(marks.spaces)
+    val typing = uiText("Typing…")
     Box {
         Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
-            ChatListRow(
-                id = profile, title = name, preview = role, time = status, selected = isOpen, cutOff = cutOff,
-                modifier = Modifier.weight(1f).semantics { selected = isOpen }.combinedClickable(onLongClickLabel = uiText("Bot actions"), onLongClick = { menu = true }, onClick = onOpen).testTag(tag),
-            )
+            Row(
+                Modifier.weight(1f).background(if (isOpen) scheme.secondaryContainer else Color.Transparent).heightIn(min = 72.dp)
+                    .semantics { if (isOpen) selected = true }.rowAccessibilityActions(actions.map { RowAccessibilityAction(it.label, it.enabled, it.onClick) })
+                    .combinedClickable(onLongClickLabel = uiText("Bot actions"), onLongClick = { menu = true }, onClick = onOpen)
+                    .padding(horizontal = 12.dp, vertical = 8.dp).testTag(tag),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                // The avatar keeps the 48 dp every row already gives it; the live ring is drawn over it, so a typing bot's name starts
+                // exactly where a quiet bot's and a group's do.
+                Box(Modifier.size(48.dp), contentAlignment = Alignment.Center) {
+                    ChatAvatar(name, profile, size = 48.dp)
+                    if (marks.typing) BeaconWorkingRing(54.dp, working = true, label = typing)
+                }
+                Spacer(Modifier.width(12.dp))
+                Column(Modifier.weight(1f)) {
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Text(name, Modifier.weight(1f), style = MaterialTheme.typography.titleMedium.copy(fontWeight = androidx.compose.ui.text.font.FontWeight.Medium).rowStart(), maxLines = 1, overflow = TextOverflow.Ellipsis)
+                        if (marks.spaces > 0) Row(Modifier.padding(start = 8.dp),
+                            verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(3.dp)) {
+                            Icon(Icons.Rounded.Groups, null, Modifier.size(14.dp), tint = scheme.onSurfaceVariant)
+                            Text("${marks.spaces}", Modifier.semantics { contentDescription = spaces }, style = beaconLiveNumbers(nativeMetadataStyle()), color = scheme.onSurfaceVariant, maxLines = 1)
+                        }
+                        if (marks.runAt.isNotBlank()) BotRunChip(marks.runAt, Modifier.padding(start = 8.dp))
+                    }
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Text(role, Modifier.weight(1f), style = MaterialTheme.typography.bodyMedium.rowStart(), color = scheme.onSurfaceVariant, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                        if (cutOff) Text(uiText("Reply cut off"), Modifier.padding(start = 8.dp).testTag("lost-turn-marker"), style = nativeMetadataStyle(), color = scheme.error, maxLines = 1)
+                    }
+                }
+            }
             quick?.let { IconButton(onClick = it.onClick, modifier = Modifier.size(48.dp).testTag(it.tag)) { Icon(it.icon, it.label) } }
         }
         RowMenu(menu, { menu = false }, actions, "$tag-menu")
+    }
+}
+
+/** The TalkBack name of a spaces mark: the catalog's own one-space line, else its count line, so a count of one never reads "1 spaces". */
+@Composable private fun spacesLabel(count: Int): String =
+    if (count == 1) uiText("In 1 space") else uiText("In {0} spaces").replace("{0}", "$count")
+
+/** A bot's next run today: a schedule glyph and the clock, in the accent, one tap away from Schedules. */
+@Composable private fun BotRunChip(clock: String, modifier: Modifier = Modifier) {
+    Row(
+        modifier.clip(RoundedCornerShape(50)).background(MaterialTheme.colorScheme.primary.copy(alpha = BeaconStateFill))
+            .padding(start = 6.dp, end = 8.dp, top = 2.dp, bottom = 2.dp).testTag("bot-run-today"),
+        verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(3.dp),
+    ) {
+        Icon(Icons.Rounded.Schedule, null, Modifier.size(12.dp), tint = MaterialTheme.colorScheme.primary)
+        Text(clock, style = beaconLiveNumbers(nativeMetadataStyle()), color = MaterialTheme.colorScheme.primary, maxLines = 1)
     }
 }
 
@@ -241,7 +282,8 @@ internal class RowQuick(val icon: ImageVector, val label: String, val tag: Strin
     Box {
         Row(
             Modifier.fillMaxWidth().background(if (isOpen) scheme.secondaryContainer else Color.Transparent).heightIn(min = 72.dp)
-                .semantics { selected = isOpen }.combinedClickable(onLongClickLabel = uiText("Group actions"), onLongClick = { menu = true }, onClick = onOpen).testTag(tag)
+                .semantics { if (isOpen) selected = true }.rowAccessibilityActions(actions.map { RowAccessibilityAction(it.label, it.enabled, it.onClick) })
+                .combinedClickable(onLongClickLabel = uiText("Group actions"), onLongClick = { menu = true }, onClick = onOpen).testTag(tag)
                 .padding(horizontal = 12.dp, vertical = 8.dp),
             verticalAlignment = Alignment.CenterVertically,
         ) {
@@ -333,6 +375,7 @@ private val GroupRowAvatarSize = 48.dp / groupAvatarsWidth(2)
     val suggested = newChatName(bots, selected, using)
     val ready = botModeChosen(selected, using) != null && !loading
     ModalBottomSheet(onDismissRequest = { if (!loading) onDismiss() }, sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)) {
+        DialogEscapeHandler(onDismiss = { if (!loading) onDismiss() })
         Column(Modifier.testTag("new-chat-sheet").imePadding().verticalScroll(rememberScrollState()).padding(horizontal = 20.dp).padding(bottom = 24.dp), verticalArrangement = Arrangement.spacedBy(16.dp)) {
             Text(uiText("New space"), Modifier.semantics { heading() }, style = MaterialTheme.typography.titleLarge)
             Text(uiText("Choose two to six bots."), color = MaterialTheme.colorScheme.onSurfaceVariant)
@@ -374,7 +417,7 @@ private val GroupRowAvatarSize = 48.dp / groupAvatarsWidth(2)
     val state by controller.state.collectAsState()
     val admin by vm.profileAdmin.state.collectAsState()
     val data by vm.data.collectAsState()
-    val profileRows = data["navigation-profiles"]?.rows("profiles").orEmpty()
+    val profileRows = namedProfiles(vm, data["navigation-profiles"]?.rows("profiles").orEmpty())
     val kind = dialog.value.substringBefore(':')
     val id = dialog.value.substringAfter(':', "")
     val close = { dialog.value = "" }

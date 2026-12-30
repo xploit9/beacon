@@ -10,6 +10,7 @@ import androidx.test.platform.app.InstrumentationRegistry
 import dev.hermes.android.*
 import dev.hermes.android.core.*
 import dev.hermes.android.data.*
+import dev.hermes.android.liveTestProfile
 import kotlinx.coroutines.*
 import kotlinx.coroutines.flow.first
 import org.json.JSONArray
@@ -74,7 +75,7 @@ class CallsFaultDeviceTest {
     private fun stage(name: String): Long? = app.calls.stageLog.firstOrNull { it.optString("stage") == name }?.optLong("elapsed_ms")
 
     private suspend fun spoken(phrase: String, rate: Int): ByteArray {
-        val credentials = requireNotNull(VoiceKeyStore(app).session("gemini")) { "A Gemini key on the test phone is required" }
+        val credentials = requireNotNull(VoiceKeyStore(app).session(liveTestProfile, "gemini")) { "A Gemini key on the test phone is required" }
         val http = okhttp3.OkHttpClient.Builder().cookieJar(okhttp3.CookieJar.NO_COOKIES).followRedirects(false).followSslRedirects(false)
             .callTimeout(30, java.util.concurrent.TimeUnit.SECONDS).build()
         try {
@@ -99,13 +100,13 @@ class CallsFaultDeviceTest {
         out.put("scenario", name)
         val store = File(app.noBackupFilesDir, "call-start-diagnostics.json")
         val storeBefore = store.takeIf { it.isFile }?.readBytes()
-        val voiceStore = VoiceKeyStore(app); val previousVoice = voiceStore.settings()
+        val voiceStore = VoiceKeyStore(app); val previousVoice = voiceStore.settings(liveTestProfile)
         lateinit var vm: BeaconViewModel
         rule.runOnIdle { vm = ViewModelProvider(rule.activity)[BeaconViewModel::class.java] }
         suspend fun await(ms: Long = 90_000, condition: suspend () -> Boolean): Boolean = withTimeoutOrNull(ms) { while (!condition()) delay(100); true } == true
         var client: BeaconClient? = null; var session = ""; var call = ""
         try {
-            voiceStore.setSelection(voiceStore.settings("gemini"))
+            voiceStore.setSelection(liveTestProfile, voiceStore.settings(liveTestProfile, "gemini"))
             check(await { vm.ui.value.connected && vm.client != null && !vm.ui.value.restoringSession }) { "The staged demo sign-in did not connect" }
             check(!vm.ui.value.setupWizard) { "The setup wizard opened over the chat" }
             val active = requireNotNull(vm.client).detached().also { client = it }
@@ -171,7 +172,7 @@ class CallsFaultDeviceTest {
             File(app.filesDir, "calls-fault-$name.json").writeText(out.toString(), Charsets.UTF_8)
             app.calls.hangup(); withTimeoutOrNull(60_000) { while (app.calls.service != null) delay(100) }
             if (call.isBlank()) call = connectedId
-            runCatching { voiceStore.setSelection(previousVoice) }
+            runCatching { voiceStore.setSelection(liveTestProfile, previousVoice) }
             if (call.isNotBlank()) runCatching { withTimeoutOrNull(20_000) { client?.nativeRequest("/api/plugins/beacon/mobile/calls/$call", "DELETE") } }
             if (session.isNotBlank()) runCatching { withTimeoutOrNull(20_000) { client?.nativeRpc("session.set_hidden", json("session_id" to session, "hidden" to true)) } }
             // The rows this run's starts left on the phone go with it.

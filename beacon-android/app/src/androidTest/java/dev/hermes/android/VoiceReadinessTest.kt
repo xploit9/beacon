@@ -8,6 +8,7 @@ import android.app.NotificationManager
 import androidx.test.core.app.ApplicationProvider
 import dev.hermes.android.core.*
 import dev.hermes.android.data.AuthContext
+import dev.hermes.android.push.isQuiet
 import dev.hermes.android.push.receivePush
 import dev.hermes.android.voice.IncomingRingtoneService
 import org.junit.Assert.*
@@ -37,7 +38,7 @@ class VoiceReadinessTest {
         val manager = app.getSystemService(NotificationManager::class.java)
         try {
             assertTrue(manager.activeNotifications.none { it.id == 42 })
-            receivePush(app, mapOf("source_ref" to source, "event_id" to event, "conversation_ref" to "fixture-beacon", "kind" to "incoming_call", "expires_at" to (System.currentTimeMillis() / 1000 + 60).toString()))
+            receivePush(app, mapOf("source_ref" to source, "event_id" to event, "conversation_ref" to "fixture-beacon", "kind" to "incoming_call", "expires_at" to (System.currentTimeMillis() / 1000 + 60).toString()), null)
             waitFor { manager.activeNotifications.any { it.id == 42 } }
             val firstCard = manager.activeNotifications.single { it.id == 42 }.notification
             val channel = manager.getNotificationChannel(firstCard.channelId)
@@ -45,8 +46,7 @@ class VoiceReadinessTest {
                 true, false, manager.areNotificationsEnabled(), channel?.importance ?: NotificationManager.IMPORTANCE_NONE,
                 channel?.sound != null, audio.ringerMode, audio.getStreamVolume(AudioManager.STREAM_RING))
             assertEquals(Notification.CATEGORY_CALL, firstCard.category)
-            // setSilent() marks GROUP_ALERT_SUMMARY; Android 15+ swaps its "silent" group for a hidden flag on the posted card.
-            assertEquals(alerting, firstCard.groupAlertBehavior != Notification.GROUP_ALERT_SUMMARY)
+            assertEquals(alerting, !firstCard.isQuiet)
             assertEquals(alerting, (firstCard.flags and Notification.FLAG_INSISTENT) != 0)
             assertNull("The user-configured call channel is the ringtone source", firstCard.sound)
             assertFalse("Ringing does not start an active microphone call", app.calls.state.value.active)
@@ -60,7 +60,7 @@ class VoiceReadinessTest {
             val stops = List(8) { Thread { IncomingRingtoneService.silence(source, event) } }
             stops.forEach { it.start() }; stops.forEach { it.join() }
             waitFor { manager.activeNotifications.none { it.id == 42 } }
-            receivePush(app, mapOf("source_ref" to source, "event_id" to "$event-again", "conversation_ref" to "fixture-beacon", "kind" to "incoming_call", "expires_at" to (System.currentTimeMillis() / 1000 + 60).toString()))
+            receivePush(app, mapOf("source_ref" to source, "event_id" to "$event-again", "conversation_ref" to "fixture-beacon", "kind" to "incoming_call", "expires_at" to (System.currentTimeMillis() / 1000 + 60).toString()), null)
             waitFor { manager.activeNotifications.any { it.id == 42 } }
             assertFalse("Incoming ringing never starts the microphone service", app.calls.state.value.active)
             prefs.edit().remove(key).commit()

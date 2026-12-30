@@ -9,6 +9,7 @@ class UpdateCheckJob : JobService() {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private var running: Job? = null
     override fun onStartJob(params: JobParameters): Boolean {
+        dev.hermes.android.data.PhoneMetrics.jobRan()
         running = scope.launch {
             try { (application as BeaconApplication).updates.backgroundCheck() }
             catch (e: CancellationException) { throw e }

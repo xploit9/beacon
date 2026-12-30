@@ -2,7 +2,10 @@
 timed out after 10s"). register() scanned every process on the PC for a stale dashboard, which took 10.9 s there (704 processes), so
 the gateway ran without Beacon's tools and hooks until its next restart. The scan now runs beside the load and reads only the
 processes that can be a dashboard."""
+import asyncio
+import builtins
 import importlib.util
+import threading
 import time
 from pathlib import Path
 from types import SimpleNamespace
@@ -31,6 +34,37 @@ def test_register_returns_at_once_while_the_after_load_steps_still_run(harness, 
     assert 'beacon_call_user' in tools
     plugin._after_load_thread.join(10)
     assert slow == ['version', 'dashboard']
+
+
+def test_dashboard_preloads_native_tools_without_waiting_or_scanning_mcp(harness, monkeypatch):
+    api, *_ = harness
+    started, release, checked = threading.Event(), threading.Event(), threading.Event()
+    scans = []
+
+    def load(name, globals=None, locals=None, fromlist=(), level=0):
+        if name != 'model_tools' or fromlist != ('get_tool_definitions',):
+            return import_module(name, globals, locals, fromlist, level)
+        started.set()
+        assert release.wait(5), 'startup waited for native tool imports'
+        return SimpleNamespace(get_tool_definitions=None)
+
+    import_module = builtins.__import__
+    monkeypatch.setattr(builtins, '__import__', load)
+    monkeypatch.setattr(api, 'check_hermes', checked.set)
+    monkeypatch.setattr(api, '_watch_scope', lambda: ({}, None))
+    monkeypatch.setattr(api.voice_context, 'prefetch_tools', lambda profile: scans.append(profile))
+
+    async def run():
+        async with api.lifespan(SimpleNamespace(state=SimpleNamespace())):
+            try:
+                assert await asyncio.to_thread(started.wait, 2), 'dashboard startup did not preload the native tool catalogue'
+                assert not checked.is_set(), 'the compatibility scan competes with native tool imports'
+            finally:
+                release.set()
+        assert await asyncio.to_thread(checked.wait, 2)
+        assert scans == []
+
+    asyncio.run(run())
 
 
 def test_the_process_scan_reads_details_only_for_python_and_hermes_processes():

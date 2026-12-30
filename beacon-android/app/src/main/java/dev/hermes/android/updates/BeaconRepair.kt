@@ -72,6 +72,7 @@ internal enum class RepairProblem(val text: String) {
     Refused("Hermes couldn't do that. Try again."),
     /** Hermes' own security scan said no; forcing the install does not change that, so trying again would not either. */
     Blocked("Hermes' security scan blocked it."),
+    NotSigned("This release isn't signed by Beacon's key."),
     Busy("Hermes is busy. Try again later."),
     Call("End your call before repairing Beacon."),
     NotAnswering("Hermes isn't answering yet. Try again in a moment."),
@@ -88,6 +89,7 @@ internal fun repairProblemOf(failure: PluginInstallFailure): RepairProblem = whe
     PluginInstallFailure.NoRelease -> RepairProblem.NoRelease
     PluginInstallFailure.GitHubBusy -> RepairProblem.GitHubBusy
     PluginInstallFailure.Blocked -> RepairProblem.Blocked
+    PluginInstallFailure.NotSigned -> RepairProblem.NotSigned
     PluginInstallFailure.Busy -> RepairProblem.Busy
     PluginInstallFailure.NotYet, PluginInstallFailure.GatewayDown -> RepairProblem.NotAnswering
     PluginInstallFailure.Error -> RepairProblem.Refused

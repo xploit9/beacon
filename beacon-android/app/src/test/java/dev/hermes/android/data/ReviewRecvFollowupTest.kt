@@ -88,6 +88,13 @@ class ReviewRecvFollowupTest {
         assertTrue(store.check(chat, NativeReference.LocalMedia(path, chat.session, null), c))
     }
 
+    @Test fun anAddressKeepsItsBalancedParenthesesAndStopsBeforeTheRest() {
+        val first = "https://example.com/report_(one)"
+        val second = "https://example.com/again"
+        val text = "($first)!,) $second" + ").".repeat(500)
+        assertEquals(listOf(first, second), webAddressRanges(text).map { text.substring(it) })
+    }
+
     /** FU2-P3-2, inverted: a bare link ends at CJK punctuation. */
     @Test fun aBareLinkStopsAtCjkPunctuation() {
         val text = "请看 https://example.com/report，然后打开。"

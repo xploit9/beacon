@@ -1,7 +1,7 @@
 @file:OptIn(androidx.compose.material3.ExperimentalMaterial3Api::class)
 package dev.hermes.android.share
 
-import android.content.ClipData
+import android.content.ActivityNotFoundException
 import android.content.Intent
 import android.net.Uri
 import android.os.Bundle
@@ -26,27 +26,31 @@ import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.core.content.IntentCompat
-import androidx.datastore.preferences.core.booleanPreferencesKey
-import androidx.datastore.preferences.core.stringPreferencesKey
 import dev.hermes.android.BeaconActivity
 import dev.hermes.android.BeaconApplication
 import dev.hermes.android.BeaconTheme
-import dev.hermes.android.BuildConfig
 import dev.hermes.android.R
 import dev.hermes.android.data.AppPreferences
-import dev.hermes.android.data.cachedScopeFor
 import dev.hermes.android.preferences
 import dev.hermes.android.ui.LocalAssistantName
+import dev.hermes.android.ui.DialogEscapeHandler
 import dev.hermes.android.ui.NativeLocalization
+import dev.hermes.android.ui.historySourceLabel
+import dev.hermes.android.ui.isMessengerSource
 import dev.hermes.android.ui.nativeLanguageFor
 import dev.hermes.android.ui.uiText
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import org.json.JSONObject
 
 /** What the chooser shows once it has read the saved account: all of it from this phone, so it opens filled. */
-internal data class ShareState(val content: SharedContent, val ready: Boolean, val assistant: String, val recents: List<Pair<String, String>>, val theme: String, val skin: String)
+internal data class ShareState(val content: SharedContent, val ready: Boolean, val assistant: String, val recents: List<SharedRecent>, val theme: String, val skin: String, val direct: ShareTarget? = null, val unavailable: Boolean = false)
 
 /**
  * Beacon in Android's share sheet for text, links, images and documents. It draws a small chooser over the sharing app: the Beacon chat, a new chat
@@ -54,37 +58,110 @@ internal data class ShareState(val content: SharedContent, val ready: Boolean, v
  * nothing is sent until the owner taps send.
  */
 class ShareActivity : ComponentActivity() {
+    private var shareId = ""
+    private var copying by mutableStateOf<ShareTarget?>(null)
+    private var failed by mutableStateOf(false)
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         enableEdgeToEdge()
+        shareId = savedInstanceState?.getString(SHARE_ID_EXTRA) ?: java.util.UUID.randomUUID().toString()
+        live[shareId] = this
+        copying = synchronized(handOffJobs) { handOffJobs[shareId]?.target }
         val shared = intent
         setContent {
-            val state by produceState<ShareState?>(null) { value = withContext(Dispatchers.IO) { loadShareState(this@ShareActivity, shared) } }
+            androidx.activity.compose.BackHandler { finish() }
+            var back by remember { mutableIntStateOf(0) }
+            var showRecents by remember { mutableStateOf(false) }
+            val state by produceState<ShareState?>(null, back) {
+                value = withContext(Dispatchers.IO) {
+                    dev.hermes.android.recoverStorage { loadShareState(this@ShareActivity, shared) }
+                        ?: ShareState(readShareIntent(this@ShareActivity, shared), false, dev.hermes.android.data.DEFAULT_ASSISTANT_NAME, emptyList(), "system", "default", unavailable = true)
+                }
+            }
+            // Signed out, the sheet stays under Beacon's sign-in; coming back to it reads the new sign-in and offers the chats.
+            androidx.lifecycle.compose.LifecycleResumeEffect(Unit) {
+                showRecents = !dev.hermes.android.ui.LockLeaveStore.dueNow(this@ShareActivity)
+                if (state?.ready == false) back++
+                onPauseOrDispose { showRecents = false }
+            }
             val language = nativeLanguageFor(LocalConfiguration.current.locales[0])
             val loaded = state
             val dark = when (loaded?.theme) { "dark" -> true; "light" -> false; else -> isSystemInDarkTheme() }
             CompositionLocalProvider(LocalAssistantName provides (loaded?.assistant ?: dev.hermes.android.data.DEFAULT_ASSISTANT_NAME)) {
                 NativeLocalization(language) { BeaconTheme(dark, loaded?.skin ?: "default") {
-                    if (loaded != null) ShareChooser(loaded, ::pick, ::finish)
+                    if (loaded != null) {
+                        // 55: the share sheet's own chat took the share; anything it cannot take (nothing shared, too long, signed out)
+                        // falls through to the chooser, which says why.
+                        val direct = loaded.direct?.takeIf { !failed && loaded.ready && !loaded.content.isEmpty && !loaded.content.tooLong }
+                        if (direct == null) ShareChooser(loaded, showRecents, copying, failed, ::pick, ::finish) {
+                            if (loaded.unavailable) back++
+                            else failed = runCatching {
+                                startActivity(Intent(this, BeaconActivity::class.java).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP or Intent.FLAG_ACTIVITY_SINGLE_TOP))
+                            }.isFailure
+                        }
+                        else LaunchedEffect(direct) { pick(loaded.content, direct) }
+                    }
                 } }
             }
         }
     }
 
+    override fun onSaveInstanceState(outState: Bundle) { super.onSaveInstanceState(outState); outState.putString(SHARE_ID_EXTRA, shareId) }
+
+    override fun onDestroy() { super.onDestroy(); live.remove(shareId, this) }
+
+    override fun finish() {
+        synchronized(handOffJobs) { if (live[shareId] === this) handOffJobs[shareId]?.job?.cancel() }
+        super.finish()
+    }
+
+    private fun finishDelivered() = super.finish()
+
     private fun pick(content: SharedContent, target: ShareTarget) {
-        SharedIntake.offer(PendingShare(target, content, System.currentTimeMillis()))
-        val open = Intent(this, BeaconActivity::class.java).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP or Intent.FLAG_ACTIVITY_SINGLE_TOP)
-        // Android lets the sharing app's access to its files follow them into Beacon only with the files named in the intent.
-        val uris = content.files.map(Uri::parse)
-        val withFiles = Intent(open).apply {
-            if (uris.isNotEmpty()) {
-                clipData = ClipData.newRawUri("", uris.first()).also { clip -> uris.drop(1).forEach { clip.addItem(ClipData.Item(it)) } }
-                addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+        val app = application as BeaconApplication
+        val id = shareId
+        synchronized(handOffJobs) {
+            if (copying != null || id in handOffJobs) return
+            failed = false
+            copying = target
+            val job = handOff.launch(start = CoroutineStart.LAZY) {
+                val attempt = coroutineContext[Job]
+                try {
+                    dev.hermes.android.recoverStorage { withContext(Dispatchers.IO) {
+                        saveShare(app, content, target, id) {
+                            app.startActivity(beaconIntent(app, id))
+                            synchronized(handOffJobs) { if (handOffJobs[id]?.job === attempt) handOffJobs.remove(id) }
+                            runCatching { live[id]?.finishDelivered() }
+                        }
+                    } }
+                } catch (error: ActivityNotFoundException) {
+                    dev.hermes.android.reportLocalFailure(error, announce = false)
+                } catch (error: SecurityException) {
+                    dev.hermes.android.reportLocalFailure(error, announce = false)
+                } finally {
+                    synchronized(handOffJobs) {
+                        if (handOffJobs[id]?.job === attempt) {
+                            handOffJobs.remove(id)
+                            live[id]?.takeUnless { it.isFinishing }?.apply { copying = null; failed = true }
+                        }
+                    }
+                }
             }
+            handOffJobs[id] = HandOff(target, job)
+            job.start()
         }
-        // If Android refuses to pass the files on, the chat still opens and shows which file could not be attached.
-        try { startActivity(withFiles) } catch (_: SecurityException) { startActivity(open) }
-        finish()
+    }
+
+    companion object {
+        private val handOff = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate + dev.hermes.android.storageFailures)
+        private data class HandOff(val target: ShareTarget, val job: Job)
+        private val handOffJobs = mutableMapOf<String, HandOff>()
+        internal fun staging(id: String): Boolean = synchronized(handOffJobs) { id in handOffJobs }
+        // By share: a slow one that ends closes its own sheet, also after a recreation, never another share's chooser.
+        private val live = java.util.concurrent.ConcurrentHashMap<String, ShareActivity>()
+        private fun beaconIntent(context: android.content.Context, shareId: String) =
+            Intent(context, BeaconActivity::class.java).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP or Intent.FLAG_ACTIVITY_SINGLE_TOP).putExtra(SHARE_ID_EXTRA, shareId)
     }
 }
 
@@ -92,11 +169,17 @@ private suspend fun loadShareState(activity: ShareActivity, intent: Intent): Sha
     val app = activity.application as BeaconApplication
     val prefs = app.preferences.data.first()
     val settings = AppPreferences.read(prefs)
-    val origin = prefs[stringPreferencesKey("origin")] ?: BuildConfig.DEFAULT_ORIGIN
-    val scope = if (origin.isBlank()) null else runCatching { app.auth.read(origin).cachedScopeFor(origin, replacingAccount = false) }.getOrNull()
-    val ready = scope != null && prefs[booleanPreferencesKey("setup_complete")] == true && prefs[booleanPreferencesKey("setup_active")] != true
+    val scope = shareScope(app)
+    val ready = scope != null
     val index = if (ready && scope != null) runCatching { app.cache.read(scope, "conversation-index")?.let(::JSONObject) }.getOrNull() else null
-    return ShareState(readShareIntent(activity, intent), ready, settings.assistantName, recentChats(index), settings.theme, settings.skin)
+    // The chat the sheet offers at the top opens here: its own row is left out of the recents, not drawn twice under another name.
+    val assistantChat = if (ready && scope != null) app.cache.beaconChat(scope.copy(profile = settings.assistantProfile)).orEmpty() else ""
+    // 55: a chat shortcut is also a share target; Android names the one that was picked, so that chat takes the share and no second
+    // chooser is drawn. The assistant's own chat is Beacon's destination, as it is in the list below.
+    val direct = shortcutChatInIndex(dev.hermes.android.shortcuts.sessionOfShortcut(intent.getStringExtra(Intent.EXTRA_SHORTCUT_ID)), index, assistantChat)
+        ?.let { if (it == assistantChat) ShareTarget.Beacon else ShareTarget.Chat(it) }
+    val recents = recentShareChats(index, assistantChat = assistantChat, assistantProfile = settings.assistantProfile, currentProfile = scope?.profile.orEmpty())
+    return ShareState(readShareIntent(activity, intent), ready, settings.assistantName, recents, settings.theme, settings.skin, direct)
 }
 
 /** The shared text, link and files of an ACTION_SEND or ACTION_SEND_MULTIPLE intent; any malformed extra reads as nothing. */
@@ -114,9 +197,10 @@ private fun readShareIntent(activity: ShareActivity, intent: Intent): SharedCont
 }
 
 @Composable
-private fun ShareChooser(state: ShareState, onPick: (SharedContent, ShareTarget) -> Unit, onClose: () -> Unit) {
+private fun ShareChooser(state: ShareState, showRecents: Boolean, copying: ShareTarget?, failed: Boolean, onPick: (SharedContent, ShareTarget) -> Unit, onClose: () -> Unit, onSignIn: () -> Unit) {
     val content = state.content
     ModalBottomSheet(onDismissRequest = onClose, sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true), modifier = Modifier.testTag("beacon-share-sheet")) {
+        DialogEscapeHandler(onDismiss = onClose)
         Column(Modifier.fillMaxWidth().padding(horizontal = 24.dp).padding(bottom = 24.dp)) {
             Text(uiText(ShareStrings.TITLE), style = MaterialTheme.typography.titleLarge)
             val snippet = shareSnippet(content.text)
@@ -131,20 +215,26 @@ private fun ShareChooser(state: ShareState, onPick: (SharedContent, ShareTarget)
             if (content.skippedFiles > 0) Text(uiText(ShareStrings.FILE_CAP).replace("{0}", SHARE_FILE_LIMIT.toString()), Modifier.padding(top = 4.dp), style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
             Spacer(Modifier.height(12.dp))
             val line = when {
+                state.unavailable -> "Couldn't finish. Try again."
                 !state.ready -> ShareStrings.SIGN_IN
                 content.tooLong -> ShareStrings.TOO_LONG
                 content.isEmpty -> ShareStrings.UNSUPPORTED
                 else -> ""
             }
+            if (failed && !state.unavailable) Text(uiText("Couldn't finish. Try again."), Modifier.padding(vertical = 8.dp), style = MaterialTheme.typography.bodyLarge)
             if (line.isNotEmpty()) {
                 Text(uiText(line), Modifier.padding(vertical = 8.dp).testTag("beacon-share-note"), style = MaterialTheme.typography.bodyLarge)
+                if (!state.ready) Button(onSignIn, Modifier.fillMaxWidth().heightIn(min = 48.dp).testTag("beacon-share-sign-in")) {
+                    Text(uiText(if (state.unavailable) "Retry" else "Sign in"))
+                }
             } else {
-                Destination(state.assistant, { Icon(painterResource(R.drawable.ic_beacon_logo), null, Modifier.size(24.dp), tint = Color.Unspecified) }, "beacon-share-beacon") { onPick(content, ShareTarget.Beacon) }
-                Destination(uiText(ShareStrings.NEW_CHAT), { Icon(Icons.Rounded.Add, null) }, "beacon-share-new") { onPick(content, ShareTarget.NewChat) }
-                if (state.recents.isNotEmpty()) {
+                Destination(state.assistant, { Icon(painterResource(R.drawable.ic_beacon_logo), null, Modifier.size(24.dp), tint = Color.Unspecified) }, "beacon-share-beacon", busy = copying == ShareTarget.Beacon) { if (copying == null) onPick(content, ShareTarget.Beacon) }
+                Destination(uiText(ShareStrings.NEW_CHAT), { Icon(Icons.Rounded.Add, null) }, "beacon-share-new", busy = copying == ShareTarget.NewChat) { if (copying == null) onPick(content, ShareTarget.NewChat) }
+                if (showRecents && state.recents.isNotEmpty()) {
                     Text(uiText(ShareStrings.RECENT), Modifier.padding(top = 16.dp, bottom = 4.dp), style = MaterialTheme.typography.labelLarge, color = MaterialTheme.colorScheme.onSurfaceVariant)
-                    state.recents.forEach { (id, title) ->
-                        Destination(title.ifBlank { uiText(ShareStrings.NEW_CHAT) }, { Icon(Icons.Rounded.ChatBubbleOutline, null) }, "beacon-share-chat-$id") { onPick(content, ShareTarget.Chat(id)) }
+                    state.recents.forEach { chat ->
+                        val source = chat.source.takeIf(::isMessengerSource)?.let { uiText(historySourceLabel(it)) }.orEmpty()
+                        Destination(chat.title.ifBlank { uiText(ShareStrings.NEW_CHAT) }, { Icon(Icons.Rounded.ChatBubbleOutline, null) }, "beacon-share-chat-${chat.id}", source, busy = copying == ShareTarget.Chat(chat.id)) { if (copying == null) onPick(content, ShareTarget.Chat(chat.id)) }
                     }
                 }
             }
@@ -153,11 +243,16 @@ private fun ShareChooser(state: ShareState, onPick: (SharedContent, ShareTarget)
 }
 
 @Composable
-private fun Destination(title: String, icon: @Composable () -> Unit, tag: String, onClick: () -> Unit) {
+private fun Destination(title: String, icon: @Composable () -> Unit, tag: String, supporting: String = "", busy: Boolean = false, onClick: () -> Unit) {
+    val progress: (@Composable () -> Unit)? = if (busy) {
+        { dev.hermes.android.ui.BeaconWorkingCore(18.dp, Modifier.testTag("beacon-share-progress")) }
+    } else null
     ListItem(
         headlineContent = { Text(title, maxLines = 1, overflow = TextOverflow.Ellipsis) },
+        supportingContent = if (supporting.isBlank()) null else { { Text(supporting, maxLines = 1, overflow = TextOverflow.Ellipsis) } },
         leadingContent = icon,
+        trailingContent = progress,
         colors = ListItemDefaults.colors(containerColor = Color.Transparent),
-        modifier = Modifier.clickable(onClick = onClick).testTag(tag),
+        modifier = Modifier.clickable(enabled = !busy, onClick = onClick).testTag(tag),
     )
 }

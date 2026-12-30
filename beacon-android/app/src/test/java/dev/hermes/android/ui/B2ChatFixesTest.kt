@@ -6,16 +6,8 @@ import dev.hermes.android.voice.interleaveCallMessages
 import org.junit.Assert.*
 import org.junit.Test
 
-/** Release 1.2.3 lane B2: Edit and branch on the first message, the attachment preview identity and the call-merge fast path. */
+/** Release 1.2.3 lane B2: the attachment preview identity and the call-merge fast path. */
 class B2ChatFixesTest {
-    @Test fun editingTheFirstMessageStartsANewChatInsteadOfAnEmptyBranch() {
-        val rows = listOf(json("row_id" to 1, "role" to "user"), json("row_id" to 2, "role" to "assistant"), json("row_id" to 3, "role" to "user"))
-        assertTrue(editStartsNewChat(0, rows))
-        assertFalse(editStartsNewChat(2, rows))
-        assertTrue("Only an archived row before it: nothing to branch from", editStartsNewChat(1, listOf(json("row_id" to 1, "role" to "user", "archived" to true), json("row_id" to 2, "role" to "user"))))
-        assertFalse("Unknown rows keep the branch request", editStartsNewChat(0, emptyList()))
-    }
-
     @Test fun aReplacedAttachmentNeverShowsThePreviousPicture() {
         val a = PreparedContent("scope", listOf<Any?>("ref-a", "thumb-a"), "picture A")
         assertEquals("picture A", attachedPreview(a, "scope", "ref-a", "thumb-a"))

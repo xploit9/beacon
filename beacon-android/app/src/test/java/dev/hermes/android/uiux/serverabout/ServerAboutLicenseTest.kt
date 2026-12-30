@@ -11,7 +11,10 @@ class ServerAboutLicenseTest {
     @Test fun everyBundledWorkIsListedOnce() {
         val names = openSourceWorks.map { it.name }
         assertEquals(names.distinct(), names)
-        assertEquals(10, names.size)
+        // 178 and the lanes after it added what the APK ships; the page lists every one of them once.
+        assertEquals(23, names.size)
+        assertTrue(names.contains("xterm.js 5.5.0"))
+        assertTrue(names.contains("xterm addon-fit 0.10.0"))
     }
 
     @Test fun everyNoticeNamesItsLicenseAndKeepsTheLegalLines() {
@@ -23,9 +26,11 @@ class ServerAboutLicenseTest {
     }
 
     @Test fun licenseDocumentsIncludeThePinnedPhoneDriverLicense() {
-        assertEquals(13, licenseDocuments.size)
+        assertEquals(15, licenseDocuments.size)
         assertTrue(licenseDocuments.contains("hermes-relay-LICENSE.txt"))
         assertTrue(licenseDocuments.contains("PhoneDriver-LICENSE.txt"))
+        assertTrue(licenseDocuments.contains("xterm-LICENSE.txt"))
+        assertTrue(licenseDocuments.contains("xterm-addon-fit-LICENSE.txt"))
         val driver = openSourceWorks.single { it.name == "PhoneDriver" }
         assertEquals("Apache-2.0", driver.license)
         assertTrue(driver.notice.endsWith("OminousIndustries/PhoneDriver/tree/a89b1044bb551693e458f5e2a8c19395291d75f8"))

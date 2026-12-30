@@ -234,7 +234,7 @@ class S6ChatUiTest {
         compose.onNodeWithTag("message-send").performClick()
         compose.waitUntil(15_000) { vm.chat.value.queued.any { it.text == "Follow-up after the reply" && it.state == "queued" } && vm.composer.value.text.isBlank() }
         val queued = vm.chat.value.queued.single { it.text == "Follow-up after the reply" }
-        compose.onNodeWithTag("queue-text:${queued.id}").assertIsDisplayed()
+        compose.onNodeWithTag("queue-text:${queued.id}", useUnmergedTree = true).assertIsDisplayed()
         runCatching { compose.waitUntil(2_500) { submits(fixture) > 1 } }
         assertEquals("Nothing is sent while the reply runs", 1, submits(fixture))
 
@@ -252,7 +252,7 @@ class S6ChatUiTest {
         assertEquals("The queued message was sent by itself, exactly once", 2, submits(fixture))
         val sent = fixture.requests.filter { it.string("method") == "prompt.submit" }.last().getJSONObject("params")
         assertEquals("Follow-up after the reply", sent.string("text")); assertEquals("runtime-chat-a", sent.string("session_id")); assertEquals("default", sent.string("profile"))
-        compose.waitUntil(15_000) { compose.onAllNodesWithTag("queue-text:${queued.id}").fetchSemanticsNodes().isEmpty() }
+        compose.waitUntil(15_000) { compose.onAllNodesWithTag("queue-text:${queued.id}", useUnmergedTree = true).fetchSemanticsNodes().isEmpty() }
         assertEquals("Still exactly one send after the box emptied", 2, submits(fixture))
     }
 }

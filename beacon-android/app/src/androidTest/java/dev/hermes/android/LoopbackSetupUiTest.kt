@@ -27,6 +27,7 @@ import java.util.UUID
 import kotlinx.coroutines.runBlocking
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Rule
@@ -152,24 +153,24 @@ class LoopbackSetupUiTest {
         try {
             store.write(saved)
             val fresh = saved.copy(bearer = bearer("fresh", 0, 200))
-            assertTrue(store.persistIfUnchanged(fresh, store.authorityEpoch.readVersion()))
+            assertNotNull(store.persistWithAdmissionIfUnchanged(fresh, store.authorityEpoch.readVersion()))
             assertEquals("fresh", store.read(origin).bearer?.accessToken)
             assertEquals(200L, requireNotNull(store.read(origin).bearer).issuedAt)
 
             val newestStored = saved.copy(bearer = bearer("newest-stored", 0, 300))
             store.write(newestStored)
-            assertTrue(store.persistIfUnchanged(fresh, store.authorityEpoch.readVersion()))
+            assertNotNull(store.persistWithAdmissionIfUnchanged(fresh, store.authorityEpoch.readVersion()))
             assertEquals("newest-stored", store.read(origin).bearer?.accessToken)
 
             val tiedIncoming = saved.copy(bearer = bearer("tied-incoming", 0, 300))
-            assertTrue(store.persistIfUnchanged(tiedIncoming, store.authorityEpoch.readVersion()))
+            assertNotNull(store.persistWithAdmissionIfUnchanged(tiedIncoming, store.authorityEpoch.readVersion()))
             assertEquals("tied-incoming", store.read(origin).bearer?.accessToken)
 
             // write() keeps a newer stored sign-in, so start this legacy case from an empty record.
             store.clear(origin)
             store.write(saved.copy(bearer = bearer("legacy-newest", 250)))
             val legacyRestore = saved.copy(bearer = bearer("legacy-restore", 200))
-            assertTrue(store.persistIfUnchanged(legacyRestore, store.authorityEpoch.readVersion()))
+            assertNotNull(store.persistWithAdmissionIfUnchanged(legacyRestore, store.authorityEpoch.readVersion()))
             assertEquals("legacy-newest", store.read(origin).bearer?.accessToken)
         } finally {
             store.clear(origin)

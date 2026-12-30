@@ -23,12 +23,14 @@ import androidx.compose.ui.semantics.SemanticsNode
 import androidx.compose.ui.semantics.SemanticsProperties
 import androidx.compose.ui.semantics.getOrNull
 import androidx.compose.ui.test.SemanticsMatcher
+import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.captureToImage
 import androidx.compose.ui.test.isDialog
 import androidx.compose.ui.test.junit4.createAndroidComposeRule
 import androidx.compose.ui.test.onAllNodesWithTag
 import androidx.compose.ui.test.onAllNodesWithText
 import androidx.compose.ui.test.onNodeWithTag
+import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.onRoot
 import androidx.compose.ui.test.hasAnyAncestor
 import androidx.compose.ui.test.hasTestTag
@@ -76,6 +78,9 @@ class AgentPhoneTourUiTest {
         "install": {"state": "idle"}, "setup": {"google": true, "chrome": 136, "chrome_autofill": true, "logins": 3}, "storage_bytes": 10522669875,
         "helper": "update", "in_use": false}"""
     private val inUse = on.replace(""""in_use": false""", """"in_use": true""").replace(""""helper": "update"""", """"helper": "off"""")
+    /** A task this phone sent has ended, and the computer can give the phone more memory (rows 248 and 252). */
+    private val taskEnded = on.replace(""""in_use": false""", """"in_use": false, "control_driver": "phonedriver",
+        "driver_task": {"id": "task-1", "state": "completed", "steps": 1}, "memory_mb": 6144, "memory_choices_mb": [4096, 6144, 8192]""")
     private val starting = """{"installed": true, "profile": "default", "yours": true, "phone": "starting", "install": {"state": "idle"}}"""
     private val failedStart = """{"installed": true, "profile": "default", "yours": true, "phone": "off", "install": {"state": "idle"},
         "error": "The phone's process could not start outside Hermes' job.", "helper": "missing"}"""
@@ -114,7 +119,7 @@ class AgentPhoneTourUiTest {
     private val terms = AgentPhoneTerms(listOf(AgentPhoneLicence("android-sdk-license",
         "Terms and Conditions\n\nThis is the Android Software Development Kit License Agreement\n\n1. Introduction\n\n1.1 The Android Software Development Kit " +
             "(referred to in the License Agreement as the \"SDK\" and specifically including the Android system files, packaged APIs, and Google APIs add-ons) " +
-            "is licensed to you subject to the terms of the License Agreement.")), 2_576_980_377L, 3_650_722_201L, 5_905_580_032L)
+            "is licensed to you subject to the terms of the License Agreement.")), 2_576_980_377L)
 
     private fun cases(): List<Case> {
         val setup = AgentPhoneSetupState()
@@ -128,6 +133,8 @@ class AgentPhoneTourUiTest {
             Case("page-off-warning", Page(AgentPhoneUi(status = status(off), loaded = true, policy = policy, activity = emptyList(),
                 setup = setup.copy(ticks = setOf("shops"))))),
             Case("page-on", Page(AgentPhoneUi(status = status(on), loaded = true, policy = policy, activity = activity))),
+            Case("page-task-ended", Page(AgentPhoneUi(status = status(taskEnded), loaded = true, policy = policy, activity = activity),
+                AgentPhonePageActions(giveTask = { _, _ -> error("No task is sent here") }, recentTasks = listOf(AgentPhoneRecentTask("Open the weekly shop list", listOf("task-1")))))),
             // Several profiles: Saved logins names the vault instead of "In your vault".
             Case("page-on-profiles", Page(AgentPhoneUi(status = status(on), loaded = true, policy = policy, activity = activity),
                 AgentPhonePageActions(vaultName = { "Work" }))),
@@ -176,7 +183,7 @@ class AgentPhoneTourUiTest {
     @Volatile private var closes = 0
 
     /** [widthDp]: the window is drawn this many dp wide (the unfolded Magic V5 is about 720-900 dp), by lowering the density. */
-    private fun look(name: String, language: String, dark: Boolean, fontScale: Float, widthDp: Int? = null) {
+    private fun look(name: String, language: String, dark: Boolean, fontScale: Float, widthDp: Int? = null, only: String? = null) {
         compose.setContent {
             val density = LocalDensity.current
             val widthPx = compose.activity.resources.displayMetrics.widthPixels
@@ -209,7 +216,7 @@ class AgentPhoneTourUiTest {
             }
         }
         val problems = mutableListOf<String>()
-        for (case in cases()) {
+        for (case in cases().filter { only == null || it.name == only }) {
             // The welcome's dust gathers over about two and a half seconds: shoot the phone it becomes. The clock goes manual before
             // the welcome is composed (a test cancels an infinite animation that starts while its clock auto-advances), then steps
             // frame by frame (the dust's clock, frameSeconds, reads one 4 s jump as a pause and would not move at all).
@@ -221,7 +228,7 @@ class AgentPhoneTourUiTest {
             } else compose.runOnUiThread { shown = case }
             compose.waitForIdle()
             check("$name ${case.name}", case, problems)
-            firstView("$name ${case.name}", case, problems)
+            firstView("$name ${case.name}", case, fontScale, problems)
             shot("$name-${case.name}", dialog = case.removeDialog)
             // The developer-tools line is short; its whole reason (a protected line) is one tap away under Details: opened, read, shown.
             val details = mapOf("page-off-warning" to "agent-phone-problem-details", "setup-checks-warn" to "agent-phone-details:developer_tools")[case.name]
@@ -243,6 +250,12 @@ class AgentPhoneTourUiTest {
                     if (compose.onAllNodesWithText(line, substring = true).fetchSemanticsNodes().isEmpty()) problems += "$name ${case.name}: no \"$line\" under Ask before"
                 check("$name ${case.name} (use)", case, problems)
                 shot("$name-${case.name}-use")
+                if (case.name == "page-task-ended") for (tag in listOf("agent-phone-run-again", "agent-phone-memory")) {
+                    compose.onNodeWithTag("agent-phone-page").performScrollToNode(hasTestTag(tag))
+                    compose.onNodeWithTag(tag).performScrollTo().assertIsDisplayed()
+                    check("$name ${case.name} ($tag)", case, problems)
+                    shot("$name-${case.name}-$tag")
+                }
                 compose.onNodeWithTag("agent-phone-page").performScrollToNode(hasTestTag("agent-phone-remove-section"))
                 compose.waitForIdle()
                 check("$name ${case.name} (end)", case, problems)
@@ -304,9 +317,9 @@ class AgentPhoneTourUiTest {
     /**
      * REVIEW-FIX-UI-121, on each case as it first shows: the hero's pill is its own heading and the phone's merged node is neither a
      * heading nor a live region (the line under it is), with room between the pill and the app tile; Ready's list can't be ticked
-     * before the phone was opened; Before you start's protected loopback line is whole and clear of the scroll fade.
+     * before the phone was opened; Before you start's protected loopback line is whole and clear of the scroll fade below 1.5 times the text.
      */
-    private fun firstView(where: String, case: Case, problems: MutableList<String>) {
+    private fun firstView(where: String, case: Case, fontScale: Float, problems: MutableList<String>) {
         val d = lookDensity
         if (nodes(hasTestTag("agent-phone-hero-phone")).isNotEmpty()) {
             val phone = compose.onAllNodesWithTag("agent-phone-hero-phone").fetchSemanticsNodes().single().config
@@ -336,7 +349,8 @@ class AgentPhoneTourUiTest {
                 // area's edge, so a line cut by the fold would look as if it ended there.
                 for ((what, node) in listOf("the prerequisites" to nodes(hasTestTag("agent-phone-needs")).firstOrNull(), "the loopback line" to line)) {
                     val end = node?.let { it.positionInRoot.y + it.size.height } ?: Float.MAX_VALUE
-                    if (end > scroller.boundsInRoot.bottom - fade + 1f)
+                    // From one and a half times the text the page is longer than the phone (German first): it scrolls, with its fade.
+                    if (fontScale < 1.5f && end > scroller.boundsInRoot.bottom - fade + 1f)
                         problems += "$where: $what end ${(end - scroller.boundsInRoot.bottom + fade) / d} dp into the fade or below the fold"
                 }
             }
@@ -407,6 +421,15 @@ class AgentPhoneTourUiTest {
         }
         assertTrue(problems.joinToString("; "), problems.isEmpty())
     }
+
+    private fun endedTaskPage(name: String, widthDp: Int? = null) {
+        look(name, "en", dark = widthDp == null, fontScale = 1f, widthDp = widthDp, only = "page-task-ended")
+        compose.onNodeWithTag("agent-phone-page").performScrollToNode(hasTestTag("agent-phone-memory"))
+        for (size in listOf("4 GB", "6 GB", "8 GB")) compose.onNodeWithText(size).performScrollTo().assertIsDisplayed()
+    }
+
+    @Test fun runAgainAndTheMemorySizesAreOnThePage() = endedTaskPage("ended-dark")
+    @Test fun runAgainAndTheMemorySizesAreOnTheUnfoldedPage() = endedTaskPage("ended-unfolded-light", widthDp = 900)
 
     @Test fun everyStateInDark() = look("dark", "en", dark = true, fontScale = 1f)
     @Test fun everyStateInLight() = look("light", "en", dark = false, fontScale = 1f)

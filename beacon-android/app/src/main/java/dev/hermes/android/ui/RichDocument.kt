@@ -3,21 +3,29 @@ package dev.hermes.android.ui
 import org.commonmark.node.*
 import dev.hermes.android.core.digest
 
+private val checklistMarker = Regex("^\\[[ xX]\\]\\s")
+internal fun checklistChecked(node: Node): Boolean? {
+    if (node !is ListItem) return null
+    val text = ((node.firstChild as? Paragraph)?.firstChild as? Text)?.literal ?: return null
+    return if (checklistMarker.containsMatchIn(text)) text[1] != ' ' else null
+}
 internal data class ChecklistItem(val key: String, val checked: Boolean, val label: String)
-internal fun checklistItem(node: Node): ChecklistItem? {
-    if(node !is ListItem) return null
-    val text = (node.firstChild as? Paragraph)?.firstChild as? Text ?: return null
-    val match = Regex("^\\[([ xX])\\]\\s+(.*)", RegexOption.DOT_MATCHES_ALL).find(text.literal) ?: return null
-    val items = generateSequence(node.parent) { it.parent }.last().descendants().filterIsInstance<ListItem>().toList()
-    return ChecklistItem("${items.indexOf(node)}:${node.plain().substring(4).digest()}", match.groupValues[1] != " ", node.plain().substring(4).trim())
+internal fun checklistItem(node: Node, plain: String? = null): ChecklistItem? {
+    val checked = checklistChecked(node) ?: return null
+    val index = generateSequence(node.parent) { it.parent }.last().descendants().filterIsInstance<ListItem>().indexOf(node)
+    val label = (plain ?: node.plain()).substring(4)
+    return ChecklistItem("$index:${label.digest()}", checked, label.trim())
 }
 internal fun tableRowOrder(rows: List<List<String>>, column: Int?, descending: Boolean): List<Int> {
     if(rows.size < 2 || column == null) return rows.indices.toList()
-    val numeric = rows.drop(1).all { it.getOrNull(column)?.toDoubleOrNull()?.isFinite() == true }
+    val numbers = DoubleArray(rows.size)
+    val numeric = (1 until rows.size).all { i ->
+        numbers[i] = rows[i].getOrNull(column)?.toDoubleOrNull() ?: return@all false
+        numbers[i].isFinite()
+    }
     val body = (1 until rows.size).sortedWith { a,b ->
-        val left=rows[a].getOrNull(column).orEmpty(); val right=rows[b].getOrNull(column).orEmpty()
-        val x=left.toDoubleOrNull(); val y=right.toDoubleOrNull()
-        val result=if(numeric) x!!.compareTo(y!!) else left.compareTo(right, ignoreCase=true)
+        val result = if (numeric) numbers[a].compareTo(numbers[b])
+            else rows[a].getOrNull(column).orEmpty().compareTo(rows[b].getOrNull(column).orEmpty(), ignoreCase = true)
         if(descending) -result else result
     }
     return listOf(0) + body
@@ -30,6 +38,57 @@ private val tableRuleCell = Regex("^:?-+:?$")
 /** Two or more spaces: how a reply keeps a table's columns apart, as against one space inside a cell ("1 (4pt)", a name). */
 private val tableColumnGap = Regex(" {2,}")
 private val tableWord = Regex("\\S+")
+
+/** Column bars and border/rule strokes of a box-drawing table, as Hermes sometimes renders one in plain text. */
+private val boxVerticalBars = setOf('│', '┃', '║')
+private val boxHorizontalRules = setOf('─', '━', '═')
+private val boxRuleChars = boxHorizontalRules + setOf(
+    '┌', '┐', '└', '┘', '├', '┤', '┬', '┴', '┼', '┿', '╋',
+    '╔', '╗', '╚', '╝', '╠', '╣', '╦', '╩', '╬',
+    '╒', '╕', '╘', '╛', '╞', '╡', '╤', '╧', '╪',
+    '┍', '┎', '┏', '┑', '┒', '┓', '┕', '┖', '┗', '┙', '┚', '┛',
+    '┝', '┞', '┟', '┠', '┡', '┢', '┣', '┥', '┦', '┧', '┨', '┩', '┪', '┫',
+    '┭', '┮', '┯', '┰', '┱', '┲', '┳', '┵', '┶', '┷', '┸', '┹', '┺', '┻',
+    '┽', '┾', '╀', '╁', '╂', '╃', '╄', '╅', '╆', '╇', '╈', '╉', '╊',
+)
+
+private fun boxRuleLine(line: String): Boolean {
+    val trimmed = line.trim()
+    return trimmed.isNotEmpty() && trimmed.all { it in boxRuleChars } && trimmed.any { it in boxHorizontalRules }
+}
+
+private fun boxBounded(line: String): Boolean =
+    line.firstOrNull()?.let(boxVerticalBars::contains) == true && line.lastOrNull()?.let(boxVerticalBars::contains) == true
+
+/** A row inside box-drawing bars; the outer pair is a border, the inner pairs split cells. */
+private fun boxCells(line: String): List<String>? {
+    val trimmed = line.trim()
+    if (trimmed.none { it in boxVerticalBars }) return null
+    val body = if (boxBounded(trimmed)) trimmed.substring(1, trimmed.lastIndex) else trimmed
+    val cells = body.map { if (it in boxVerticalBars) '|' else it }.joinToString("").split('|').map(String::trim)
+    return cells.takeIf { it.size in 2..12 && it.none(String::isEmpty) }
+}
+
+/** Rows of a table drawn with box-drawing bars and rules, with pure border lines dropped. */
+private fun boxTableRows(lines: List<String>): List<List<String>>? {
+    var hasRule = false
+    var allBounded = true
+    val rows = mutableListOf<List<String>>()
+    for (line in lines) {
+        if (boxRuleLine(line)) {
+            hasRule = true
+            continue
+        }
+        val trimmed = line.trim()
+        if (!boxBounded(trimmed)) allBounded = false
+        rows += boxCells(line) ?: return null
+    }
+    val columns = rows.firstOrNull()?.size ?: return null
+    if (rows.size < 2 || rows.any { it.size != columns }) return null
+    // Like an unbounded pipe table, a bar-only block needs a rule, outer bars, or three columns to be explicit.
+    if (!hasRule && !allBounded && columns < 3) return null
+    return rows
+}
 
 /** One line's cells when the line is a pipe table's row (GFM allows the outer pipes to be left off); null when it is not one. */
 private fun pipeCells(line: String): List<String>? {
@@ -76,9 +135,9 @@ private fun alignedCells(line: String, starts: List<Int>): List<String>? {
 }
 
 /**
- * The rows of a table a reply wrote without GFM syntax, or null for ordinary prose. Hermes' own replies use two shapes: pipes with no
- * delimiter row (a table GFM refuses), and columns kept apart by two or more spaces (25 Nov 2026: "Final state in Overleaf"). Every line
- * must fill every column, so a wrapped sentence, a paragraph or a two-column list stays words.
+ * The rows of a table a reply wrote without GFM syntax, or null for ordinary prose. Hermes' own replies use pipes with no delimiter row
+ * (a table GFM refuses), columns kept apart by two or more spaces (25 Nov 2026: "Final state in Overleaf"), and box-drawing tables.
+ * Every line must fill every column, so a wrapped sentence, a paragraph or a two-column list stays words.
  *
  * shortcut: a space-aligned table whose first column is right-aligned, or aligned with tabs, stays text; add it when a reply shows one.
  */
@@ -87,11 +146,12 @@ internal fun tableRowsFromText(text: String): List<List<String>>? {
     val lines = text.lines().map(String::trim).filter(String::isNotBlank)
     if (lines.size !in 2..200 || lines.any { it.length > 2000 }) return null
     val piped = if (lines.any { '|' in it }) pipeTableRows(lines) else null
-    val aligned = if (piped == null) alignedTableRows(lines) else null
-    val rows = (piped ?: aligned)?.filterNot { row -> row.all(tableRuleCell::matches) } ?: return null
+    val boxed = if (piped == null) boxTableRows(lines) else null
+    val aligned = if (piped == null && boxed == null) alignedTableRows(lines) else null
+    val rows = (piped ?: boxed ?: aligned)?.filterNot { row -> row.all(tableRuleCell::matches) } ?: return null
     val columns = rows.first().size
-    // Pipes are an explicit table (a header and its one row is enough); aligned spaces need two rows, as a sentence's wrap cannot fill them.
-    if (rows.size < if (piped != null) 2 else 3) return null
+    // Pipes and box bars are an explicit table (a header and its one row is enough); aligned spaces need two rows, as a sentence's wrap cannot fill them.
+    if (rows.size < if (piped != null || boxed != null) 2 else 3) return null
     if (rows.any { it.size != columns || it.first().isEmpty() || it.any(String::isEmpty) }) return null
     return rows
 }
@@ -121,16 +181,20 @@ private fun alignedTableRows(lines: List<String>): List<List<String>>? {
 /** A GFM delimiter row: "---", ":--:" cells, which only a table writes under its header. */
 private val tableRule = Regex("\\|?[ \\t]*:?-+:?[ \\t]*(?:\\|[ \\t]*:?-+:?[ \\t]*)*\\|?")
 
+private val paragraphGap = Regex("\\n[ \\t]*\\n")
+
 /** Whether [text] holds a table to lay out wider than prose: a GFM table, or a block of rows a reply wrote without one. */
 internal fun holdsTableText(text: String): Boolean {
+    if ('\n' !in text && '\r' !in text) return false
     val lines = text.lines()
     // A delimiter row under a piped row is GFM's own table, however few columns it names.
     if ((1 until lines.size).any { i -> '|' in lines[i] && '|' in lines[i - 1] && tableRule.matches(lines[i].trim()) }) return true
-    return text.split(Regex("\\n[ \\t]*\\n")).any { paragraph -> tableRowsFromText(paragraph) != null }
+    return text.splitToSequence(paragraphGap).any { paragraph -> tableRowsFromText(paragraph) != null }
 }
 
 /** The paragraph's words with their line breaks, when it holds no link, math or file (a cell may be bold or code): a table's shape. */
 internal fun tableText(node: Node): String? = if (node is Paragraph && node.descendants().all {
     it is Text || it is SoftLineBreak || it is HardLineBreak || it is StrongEmphasis || it is Emphasis || it is Code
 }) node.plain() else null
-internal fun calloutLabel(node: BlockQuote): String? = Regex("^\\[!(NOTE|TIP|IMPORTANT|WARNING|CAUTION)\\]", RegexOption.IGNORE_CASE).find(node.plain())?.groupValues?.get(1)?.uppercase()
+private val calloutMarker by lazy { Regex("^\\[!(NOTE|TIP|IMPORTANT|WARNING|CAUTION)\\]", RegexOption.IGNORE_CASE) }
+internal fun calloutLabel(node: BlockQuote): String? = calloutMarker.find(node.plain())?.groupValues?.get(1)?.uppercase()

@@ -654,7 +654,9 @@ def test_http_task_uses_the_same_masked_loop_and_replays_only_the_summary(driver
     answers.extend([CLICK, OK, OK])
     response = api.post(root+'/task'+q, json=body)
     assert response.status_code == 202, response.text
-    assert response.json() == {'id': key, 'state': 'running', 'steps': 0}
+    initial = response.json()
+    assert initial == {'id': key, 'state': 'running', 'steps': 0, 'started_at': initial.get('started_at')}
+    assert isinstance(initial['started_at'], int)
     assert response.headers['cache-control'] == 'no-store'
     until = time.monotonic()+6
     while time.monotonic() < until:
@@ -662,7 +664,7 @@ def test_http_task_uses_the_same_masked_loop_and_replays_only_the_summary(driver
         if summary['state'] != 'running':
             break
         threading.Event().wait(.02)
-    assert summary == {'id': key, 'state': 'completed', 'steps': 1}
+    assert summary == {'id': key, 'state': 'completed', 'steps': 1, 'started_at': initial['started_at']}
     assert api.post(root+'/task'+q, json=body).json() == summary and len(world.inputs) == 1
     assert api.post(root+'/task'+q, json=dict(body, task='Different')).status_code == 409
     assert api.post(root+'/task/'+key+'/cancel'+q, json={}).json() == summary
@@ -670,6 +672,23 @@ def test_http_task_uses_the_same_masked_loop_and_replays_only_the_summary(driver
     assert api.post(root+'/task/'+key+'/cancel?beacon_profile=other', json={}).status_code == 403
     receipt = (phone_api.folder/'run/phonedriver-mobile.sqlite').read_bytes()
     assert goal.encode() not in receipt and b'data:image' not in receipt
+
+
+def test_a_task_that_reaches_its_limit_says_so_and_never_interrupted(driver, phone_api, monkeypatch):
+    """The driver's clock starts after the request's. A page or watcher that read in between wrote a living task off and said so."""
+    _, _, _, mod, answers, _, _ = driver
+    monkeypatch.setattr(mod, 'TASK_SECONDS', 1)
+    release, run = threading.Event(), mod.run
+    monkeypatch.setattr(mod, 'run', lambda *a, **k: (threading.Event().wait(.5), run(*a, **k))[1])
+    answers.append(lambda: release.wait(6))
+    url, q = PREFIX + '/mobile/agent-phone', '?beacon_profile=default'
+    task = phone_api.client.post(url+'/task'+q, json={'request_id': request_id(), 'task': 'Open Notes'}).json()
+    until = time.monotonic()+6
+    while task['state'] == 'running' and time.monotonic() < until:
+        threading.Event().wait(.02)
+        task = phone_api.client.get(url+q).json()['driver_task']
+    release.set()
+    assert (task['state'], task.get('message')) == ('failed', 'The phone task timed out.')
 
 
 def test_http_cancel_during_model_request_and_reject_late_effects(driver, phone_api):

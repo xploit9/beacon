@@ -23,10 +23,12 @@ class AuditR8aPollingTest {
                 peerPolls++
                 KeepConnectedPage(emptyList(), after)
             }, onEvent = { _, _ -> })
-        repeat(8) {
+        repeat(8) { index ->
             assertEquals(KeepConnectedCycle.Reconnecting(KEEP_CONNECTED_MIN_CYCLE_MILLIS), poller.pollOnce())
             assertTrue(poller.lastFailureReason.contains("refused"))
-            testScheduler.advanceTimeBy(60_000)
+            // 191: the retry comes after the profile's own wait, which is minutes once five tries have failed (the owner's 5/15-minute rule).
+            // A fixed minute would leave the profile skipped after the fifth failure, which is the ladder working, not the peer being delayed.
+            testScheduler.advanceTimeBy(keepConnectedBackoffMs(index + 1))
         }
         assertEquals(8, attempts)
         assertTrue(peerPolls >= 8)
@@ -42,7 +44,7 @@ class AuditR8aPollingTest {
             assertEquals(keepConnectedBackoffMs(index + 1), delay)
             now += delay
         }
-        assertEquals(60_000, keepConnectedBackoffMs(100).toInt())
+        assertEquals(900_000, keepConnectedBackoffMs(100).toInt())
     }
 
     @Test fun removedOrReplacedDeviceCannotUseOldPushAuthority() {

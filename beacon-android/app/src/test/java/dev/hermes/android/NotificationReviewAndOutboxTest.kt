@@ -29,6 +29,8 @@ class NotificationReviewAndOutboxTest {
         assertNull(current.reviewPrompt(kind, noticeReviewId(json("request_id" to "B")), 30))
         assertTrue(noticeReviewEnded(json("request_id" to "A", "state" to "pending"), "B"))
         assertTrue(noticeReviewEnded(json("request_id" to "B", "state" to "settled"), null))
+        assertTrue(noticeReviewEnded(json("state" to "answered"), null))
+        assertFalse(noticeReviewEnded(json("state" to "pending"), null))
         assertFalse(noticeReviewEnded(json("request_id" to "B", "state" to "pending"), "B"))
         assertEquals("A", current.approval?.string("approval_id"))
     }

@@ -361,8 +361,9 @@ def phone(harness, monkeypatch):
     pointer = tmp / 'plugin-data' / 'beacon' / 'agent-phone.json'
     pointer.parent.mkdir(parents=True, exist_ok=True)
     pointer.write_text(json.dumps({'folder': str(tmp / 'phone'), 'profile': 'default'}), encoding='utf-8')
-    for name in ('_views', '_pending', '_masks', '_vaults', '_labels'):
+    for name in ('_views', '_pending', '_masks', '_vaults', '_labels', '_foreground'):
         getattr(tools, name).clear()
+    getattr(tools, '_PAID', {}).clear()  # the payment signs earlier tests in this process left (R2-1)
     world.lease, world.vault, world.redact, world.started = lease_state, vault, redact, started
     yield tools, approvals, world, api
     sys.modules.pop('beacon_agent_phone_tools', None)
@@ -525,14 +526,17 @@ def test_d2c_a_shop_home_with_prices_is_no_payment_screen_and_searching_or_openi
     assert tools.assess(home, 'tap', home.hit(*_centre(home, eggs)), coordinate=True)[0] is None
     picture = _rid(home, 'product_image')
     assert tools.assess(home, 'tap', home.hit(*_centre(home, picture)), coordinate=True)[0] is None  # lands on the tile the tree knows
-    # Where the tree is blind a coordinate tap still asks: the list between tiles, a web page.
-    assert tools.assess(home, 'tap', home.hit(540, 2000), coordinate=True)[0] == 'unlabeled'
+    # Where the tree is blind a coordinate tap is unlabeled, and it asks under "Every action" only: the lower level asks before a
+    # payment, so the owner's own cookie-banner taps run (R2 #436).
+    assert tools.assess(home, 'tap', home.hit(540, 2000), coordinate=True)[0] is None
+    assert tools.assess(home, 'tap', home.hit(540, 2000), coordinate=True, ask_level='every_action')[0] == 'unlabeled'
     web = screen_of(tools, WEB_PAGE)
-    assert tools.assess(web, 'tap', web.hit(540, 1200), coordinate=True)[0] == 'unlabeled'
+    assert tools.assess(web, 'tap', web.hit(540, 1200), coordinate=True)[0] is None
+    assert tools.assess(web, 'tap', web.hit(540, 1200), coordinate=True, ask_level='every_action')[0] == 'unlabeled'
     # A control the tree knows nothing of (no words, no id: a canvas or a surface) is blind too; an icon with an id is known.
     canvas = screen_of(tools, screen_xml(node('android.view.SurfaceView', bounds=(0, 600, 1080, 1800)),
                                          node('android.widget.ImageButton', bounds=(900, 400, 1040, 540), rid='favorite')))
-    assert tools.assess(canvas, 'tap', canvas.hit(540, 1200), coordinate=True)[0] == 'unlabeled'
+    assert tools.assess(canvas, 'tap', canvas.hit(540, 1200), coordinate=True, ask_level='every_action')[0] == 'unlabeled'
     assert tools.assess(canvas, 'tap', canvas.hit(970, 470), coordinate=True)[0] is None
 
 
@@ -602,8 +606,9 @@ def test_d2c_an_add_to_cart_button_with_a_price_places_no_order_but_a_lone_unkno
 
 
 def test_d2c_the_owners_product_tap_runs_without_a_question_and_an_unreadable_tap_off_checkout_carries_no_amount(phone, monkeypatch):
-    """The owner's card: "Cypher wants to tap on a payment screen ... For: Open the Golden Eggs product page". It now just taps; and an
-    ask off a checkout (a blind web page) carries no amount and sends no payment notice, so the card can't read as a payment."""
+    """The owner's card: "Cypher wants to tap on a payment screen ... For: Open the Golden Eggs product page". It now just taps; and
+    where a blind tap off a checkout does ask (under "Every action", R2 #436) it carries no amount and sends no payment notice, so
+    the card can't read as a payment."""
     tools, approvals, world, api = phone
     world.xml = SHOP_HOME
     asked = []
@@ -616,6 +621,9 @@ def test_d2c_the_owners_product_tap_runs_without_a_question_and_an_unreadable_ta
     world.xml = WEB_PAGE.replace('content-desc="Kanto Foods"', 'content-desc="Kanto Foods · Golden Eggs AED 12.50"')
     notices = []
     monkeypatch.setattr(approvals, 'notify_done', lambda *a: notices.append(a))
+    blind = run(tools, action='tap', coordinate=[360, 800], purpose='Open the Golden Eggs product page')
+    assert blind['success'] and blind['approved_by_owner'] is False and asked == []  # R2 #436: no payment on it, no question
+    approvals.set_policy('owner', ask='every_action')  # where the blind tap is a question, the card still can't read it as a payment
     result = run(tools, action='tap', coordinate=[360, 800], purpose='Open the Golden Eggs product page')
     assert result['success'] and asked[0]['risk'] == 'unlabeled' and asked[0]['amount'] is None and notices == []
 
@@ -769,11 +777,141 @@ def test_enter_and_submit_on_a_payment_screen_ask(phone):
 
 
 @pytest.mark.parametrize('label,risk', [('Send', 'send'), ('إرسال', 'send'), ('Delete', 'delete'), ('حذف', 'delete'), ('Install', 'install'),
-                                        ('Sign out', 'account'), ('تسجيل الخروج', 'account'), ('Browse the menu', None)])
-def test_send_delete_install_account_ask_by_default(phone, label, risk):
+                                        ('Sign out', 'account'), ('تسجيل الخروج', 'account'), ('Browse the menu', 'other')])
+def test_send_delete_install_and_account_are_recognised_under_every_action(phone, label, risk):
+    """The classifier's own answer, read where every risk asks (R2 #436: at the lower level only a payment and a send ask)."""
     tools, approvals, world, api = phone
     screen = screen_of(tools, screen_xml(node(text=label)))
-    assert tools.assess(screen, 'tap', index_of(screen, label))[0] == risk
+    assert tools.assess(screen, 'tap', index_of(screen, label), ask_level='every_action')[0] == risk
+
+
+# ---- R2 #436: what each level asks -------------------------------------------------------------------------------------
+# The owner, 15 Dec: "yes there is ask everytime toggle, but when i have it on payment only it actually asks me on payment only,
+# not on everything." Every row below is one input the tool can make, measured under both levels: "Every action" asks before every
+# step; "Payments and sends" asks only before a payment and a send, and everything else runs (the activity list still records it).
+# The fixtures are the phone's own UI trees (fixtures/agent_phone) and synthetic pages drawn as those are.
+
+PLAY = 'com.android.vending'
+
+
+def level_case(tools, case):
+    """(screen, action, target, kwargs) for one row of the table below. A coordinate row names its point too: that is what the risk
+    check reads for a page surface that exposes nothing (R2-1)."""
+    if case == 'a cookie banner in a web page':  # Chrome's tree, the banner drawn inside the WebView: no control in the tree
+        screen = screen_of(tools, fixture('chrome_example_com.xml'), package=CHROME)
+        return screen, 'tap', screen.hit(540, 900), {'coordinate': True, 'point': (540, 900)}
+    if case == 'a blind page surface that shows nothing':  # R2-1's measured tree: Chrome after a scroll, the placeholder alone
+        screen = screen_of(tools, fixture('chrome_scrolled_page.xml'), package=CHROME)
+        return screen, 'tap', screen.hit(540, 2000), {'coordinate': True, 'point': (540, 2000)}
+    if case == 'an Install tap on a Play page':
+        screen = screen_of(tools, screen_xml(node(text='Install', package=PLAY), package=PLAY), package=PLAY)
+        return screen, 'tap', index_of(screen, 'Install'), {}
+    if case == 'a blind tap off a checkout':  # the orders page's own picture, between controls
+        screen = screen_of(tools, fixture('shop_signed_in.xml'))
+        return screen, 'tap', screen.hit(540, 2000), {'coordinate': True, 'point': (540, 2000)}
+    if case == 'Enter in a search field':
+        screen = screen_of(tools, screen_xml(node('android.widget.EditText', hint='Search for any product', focused=True,
+                                                  bounds=(40, 380, 1040, 480), rid='search_field')))
+        return screen, 'key', index_of(screen, 'Search for any product'), {'key': 'enter'}
+    if case == 'a Delete tap':
+        screen = screen_of(tools, screen_xml(node(text='Delete', bounds=(63, 1300, 1017, 1400))))
+        return screen, 'tap', index_of(screen, 'Delete'), {}
+    if case == 'a Sign in tap':  # signing in is not an account change (agent_phone_tools' own words)
+        screen = screen_of(tools, screen_xml(node(text='Sign in')))
+        return screen, 'tap', index_of(screen, 'Sign in'), {}
+    if case == 'a Sign out tap':
+        screen = screen_of(tools, screen_xml(node(text='Sign out')))
+        return screen, 'tap', index_of(screen, 'Sign out'), {}
+    if case == 'a Send tap':
+        screen = screen_of(tools, screen_xml(node(text='Send')))
+        return screen, 'tap', index_of(screen, 'Send'), {}
+    if case == 'a checkout order button':
+        screen = screen_of(tools, fixture('shop_checkout.xml'))
+        return screen, 'tap', index_of(screen, 'Pay £12.40'), {}
+    if case == 'a slide-to-pay':
+        screen = screen_of(tools, screen_xml(node(text='Slide to pay', bounds=(63, 2000, 1017, 2126))))
+        return screen, 'swipe', index_of(screen, 'Slide to pay'), {'direction': 'right'}
+    if case == 'a priced lone control off a checkout':
+        screen = screen_of(tools, screen_xml(node(text='١٢٫٤٠ ر.س')))
+        return screen, 'tap', index_of(screen, '١٢٫٤٠ ر.س'), {}
+    if case == 'a blind tap on a checkout':
+        screen = screen_of(tools, CHECKOUT)
+        icon = [i for i, n in enumerate(screen.nodes) if n.get('class') == 'android.widget.ImageButton'][0]
+        return screen, 'tap', screen.hit(*_centre(screen, icon)), {'coordinate': True, 'point': _centre(screen, icon)}
+    if case == 'a screen with no words at all':
+        screen = screen_of(tools, '<hierarchy><node class="android.view.View" bounds="[0,0][1080,2400]" clickable="true"/></hierarchy>')
+        return screen, 'tap', 0, {}
+    raise AssertionError(case)
+
+
+LEVELS = [
+    # case, what it asks under "Payments and sends", what it asks under "Every action"
+    ('a cookie banner in a web page', None, 'unlabeled'),
+    ('a blind page surface that shows nothing', 'unlabeled', 'unlabeled'),
+    ('an Install tap on a Play page', None, 'install'),
+    ('a blind tap off a checkout', None, 'unlabeled'),
+    ('Enter in a search field', None, 'other'),
+    ('a Delete tap', None, 'delete'),
+    ('a Sign in tap', None, 'other'),
+    ('a Sign out tap', None, 'account'),
+    ('a Send tap', 'send', 'send'),
+    ('a checkout order button', 'payment', 'payment'),
+    ('a slide-to-pay', 'payment', 'payment'),
+    ('a priced lone control off a checkout', 'payment', 'payment'),
+    ('a blind tap on a checkout', 'unlabeled', 'unlabeled'),
+    ('a screen with no words at all', 'unlabeled', 'unlabeled'),
+]
+
+
+@pytest.mark.parametrize('case,at_payments_and_sends,at_every_action', LEVELS, ids=[row[0].replace(' ', '-') for row in LEVELS])
+def test_every_risk_asks_by_the_owners_level(phone, case, at_payments_and_sends, at_every_action):
+    tools, approvals, world, api = phone
+    screen, action, target, kwargs = level_case(tools, case)
+    kwargs = dict(kwargs)
+    key, direction, coordinate = kwargs.get('key'), kwargs.get('direction'), kwargs.pop('coordinate', False)
+    point = kwargs.pop('point', None)
+    assert tools.assess(screen, action, target, coordinate=coordinate, key=key, submit=False, direction=direction, point=point,
+                        ask_level='payments_and_sends')[0] == at_payments_and_sends, case
+    assert tools.assess(screen, action, target, coordinate=coordinate, key=key, submit=False, direction=direction, point=point,
+                        ask_level='every_action')[0] == at_every_action, case
+
+
+def test_the_owners_lower_level_asks_before_no_install_delete_or_account_tap_end_to_end(phone):
+    """The owner's own case: "I ask him to install something" on his phone. Under "Payments and sends" the tap runs, and the row in
+    "What {name} did on its phone" still records it; under "Every action" the same tap asks first."""
+    tools, approvals, world, api = phone
+    world.xml = screen_xml(node(text='Install', bounds=(63, 1300, 1017, 1400), package=PLAY), package=PLAY, title='Golden Eggs')
+    world.package = PLAY
+    summary = capture(tools)
+    assert run(tools, action='tap', element=element(summary, 'Install'), purpose='install it')['approved_by_owner'] is False
+    assert len(taps(world)) == 1
+    row = approvals.activity('owner')[0]
+    assert row['action'] == 'tap' and row['approved'] is False and row['outcome'] == 'done', row
+    approvals.set_policy('owner', ask='every_action')
+    summary = capture(tools)
+    thread, seen = owner_answers(approvals, True)
+    assert run(tools, action='tap', element=element(summary, 'Install'), purpose='install it')['approved_by_owner'] is True
+    thread.join()
+    assert seen[0]['risk'] == 'install'
+
+
+def test_the_tool_description_says_beacon_asks_itself_and_never_names_a_level(phone):
+    """Hermes registers the schema once, so the text can't name the owner's level: Beacon asks by their setting, and the agent
+    finishes the routine steps itself instead of asking in chat (R2 #436)."""
+    tools, approvals, world, api = phone
+    text = tools.DESCRIPTION
+    assert 'Payments, sends, deletes, installs and account changes ask' not in text
+    assert 'deletes, installs' not in text and 'account changes ask' not in text
+    assert 'Stop on refusal or uncertainty' not in text  # the model asked in chat before routine steps
+    assert 'Beacon itself asks the owner on their phone whenever their setting needs it' in text
+    assert 'Every action' not in text and 'Payments and sends' not in text  # the level is the owner's, never the text's
+    for routine in ('cookie banners', 'permission prompts', 'onboarding', 'an install or sign-in the owner asked for'):
+        assert routine in text, routine
+    assert 'Never ask them in chat for those' in text
+    assert 'do not retry or ask again this turn' in text  # a declined or unanswered question still stops the task
+    # The vault lines stay exactly as they were.
+    assert 'Never type passwords, PINs or card numbers' in text and "action='vault_list'" in text and "action='new_login'" in text
+    assert tools.SCHEMA['description'] == text
 
 
 def test_every_action_asks_for_everything_and_declared_risk_only_raises(phone):
@@ -1017,6 +1155,22 @@ def test_app_label_is_the_apps_own_string_checked_against_its_label_resource(pho
     assert tools.app_label(phone_now, 'x; reboot') == 'x; reboot' and len(world.calls) == calls  # never put in a script
 
 
+def test_an_apps_name_is_read_once_and_reused_by_live_elements_and_other_processes(phone, tmp_path):
+    tools, approvals, world, api = phone
+    world.shell_answers += [(r'query-activities -a android.intent.action.MAIN .* ' + CLOCK, CLOCK_ENTRY),
+                            (r'^sh -c for n in app_label .*case " 0x7f1401ec " in', 'LABEL:Clock\n')]
+    phone_now = tools.Phone(FakeHost(world), {})
+    before = len(world.calls)
+    assert tools.cached_app_label(phone_now, tmp_path, CLOCK) == 'Clock'
+    reads = len(world.calls) - before
+    assert reads > 0
+    assert tools.cached_app_label(phone_now, tmp_path, CLOCK) == 'Clock'
+    assert len(world.calls) - before == reads  # live elements polls never ask the phone again
+    assert tools.cached_app_label(phone_now, tmp_path, '') == ''
+    kept = json.loads((tmp_path / 'run' / tools.LABELS_FILE).read_text(encoding='utf-8'))
+    assert kept == {CLOCK: 'Clock'}
+
+
 LAUNCHER = 'com.google.android.apps.nexuslauncher'
 
 
@@ -1034,10 +1188,12 @@ def test_r3_f3_the_home_screen_app_is_named_home_screen_never_its_package(phone)
 
 
 def test_the_approval_and_its_activity_row_name_the_app_not_its_package(phone, monkeypatch):
-    """R2-F12: "Clock: Delete", not "com.google.android.deskclock: Delete"; the declined row says Clock too (labels only)."""
+    """R2-F12: "Clock: Delete", not "com.google.android.deskclock: Delete"; the declined row says Clock too (labels only). Read
+    under "Every action", where a delete asks (R2 #436)."""
     tools, approvals, world, api = phone
     world.xml = screen_xml(node(text='Delete', package=CLOCK, bounds=(63, 1300, 1017, 1400)), package=CLOCK, title='Alarms')
     world.package, world.activity = CLOCK, 'DeskClock'
+    approvals.set_policy('owner', ask='every_action')
     world.shell_answers += [(r'query-activities -a android.intent.action.MAIN .* ' + CLOCK, CLOCK_ENTRY),
                             (r'^sh -c for n in app_label ', 'LABEL:Clock\n')]
     payloads = []
@@ -1459,6 +1615,62 @@ def _label_of(screen):
     return screen.nodes[0].get('text')
 
 
+# ---- the screen as an accessibility service reads it (R2 #298) -------------------------------------------------------------
+
+def test_the_accessibility_elements_are_the_labelled_elements_the_agent_can_act_on(phone):
+    tools, approvals, world, api = phone
+    xml = ('<hierarchy>'
+           '<node class="android.widget.FrameLayout" package="dev.beacon.fixture.shop" bounds="[0,0][1080,2400]"/>'
+           '<node class="android.widget.TextView" package="dev.beacon.fixture.shop" text="Order summary" bounds="[0,100][1080,200]"/>'
+           '<node class="android.widget.Button" package="dev.beacon.fixture.shop" text="Place order" clickable="true" bounds="[40,900][1040,1000]"/>'
+           '<node class="android.widget.CheckBox" package="dev.beacon.fixture.shop" text="Remember me" checkable="true" checked="false" clickable="true" bounds="[40,1100][300,1180]"/>'
+           '<node class="android.widget.EditText" package="dev.beacon.fixture.shop" text="agent.kanto" focusable="true" bounds="[40,300][1040,380]"/>'
+           '</hierarchy>')
+    screen = tools.Screen(xml, package=PKG)
+    listed = screen.accessibility_elements()
+    assert listed['w'] == 1080 and listed['h'] == 2400
+    assert [(i['label'], i['role'], i['class']) for i in listed['items']] == [
+        ('Place order', 'button', 'android.widget.Button'),
+        ('Remember me', 'checkbox', 'android.widget.CheckBox'),
+        ('agent.kanto', 'edit', 'android.widget.EditText')]
+    assert listed['items'][0]['bounds'] == [40, 900, 1040, 1000]
+    assert 'Order summary' not in [i['label'] for i in listed['items']]  # text nobody can act on is not a node
+
+
+def test_a_value_the_agents_own_view_hides_is_masked_in_the_accessibility_elements(phone):
+    tools, approvals, world, api = phone
+    masks = tools._masks_for('default')
+    masks.filled_packages.add(PKG)
+    xml = '<hierarchy><node class="android.widget.Button" package="dev.beacon.fixture.shop" text="hunter2-secret" clickable="true" bounds="[0,0][500,200]"/></hierarchy>'
+    screen = tools.Screen(xml, package=PKG, masks=masks, redact=world.redact)
+    assert screen.accessibility_elements()['items'] == []  # the guard refused the screen: no label at all leaves
+
+
+def test_an_unreadable_screen_is_an_empty_list_and_never_an_error(phone):
+    tools, approvals, world, api = phone
+    assert tools.Screen('', package=PKG).accessibility_elements()['items'] == []
+    assert tools.Screen('<hierarchy/>', package=PKG).accessibility_elements()['items'] == []
+
+
+@pytest.mark.parametrize('cls, flags, role', [
+    ('android.widget.Button', {}, 'button'),
+    ('android.widget.ImageButton', {}, 'button'),
+    ('android.widget.TextView', {'long-clickable': 'true'}, 'button'),
+    ('android.widget.TextView', {}, ''),
+    ('android.widget.CheckBox', {'checkable': 'true'}, 'checkbox'),
+    ('android.widget.Switch', {'checkable': 'true'}, 'switch'),
+    ('android.widget.RadioButton', {'checkable': 'true'}, 'radio'),
+    ('android.widget.EditText', {'focusable': 'true'}, 'edit'),
+    ('android.widget.Spinner', {}, 'dropdown'),
+    ('android.webkit.WebView', {'scrollable': 'true'}, ''),
+])
+def test_each_element_class_names_its_role(phone, cls, flags, role):
+    tools, approvals, world, api = phone
+    import xml.etree.ElementTree as ET
+    node = ET.Element('node', dict({'class': cls, 'bounds': '[0,0][10,10]'}, **flags))
+    assert tools.element_role(node) == role
+
+
 # Texts of the real "Security & privacy" screen on the agent phone (android-36 Play image, L3 live run, 17 Nov).
 SECURITY_HUB = ['Security & privacy', 'Navigate up', 'Device may be at risk', 'Device unlock', 'Dismiss', 'Set a screen lock',
                 'Set screen lock', 'More alerts', 'Security', 'App security', 'Play Protect scanning is on', 'Account security']
@@ -1878,15 +2090,18 @@ def done_notices(api):
         return [dict(r) for r in conn.execute("SELECT kind,reason,activity_key,state FROM notices WHERE kind='agent_phone_done'")]
 
 
-def test_an_approved_payment_raises_a_done_notice_naming_its_activity_row(phone):
+@pytest.mark.parametrize('outcome', ['Card declined', 'Payment pending'])
+def test_an_approved_payment_raises_a_neutral_notice_naming_its_activity_row(phone, outcome):
     tools, approvals, world, api = phone
     summary = capture(tools)
+    world.tap_hooks.append(lambda *_: setattr(world, 'xml', screen_xml(node(text=outcome), title='Checkout')))
     thread, _ = owner_answers(approvals, True)
     assert run(tools, action='tap', element=element(summary, 'Pay £12.40'), purpose='dinner')['success'] is True
     thread.join()
+    assert outcome in world.xml
     notices = done_notices(api)
     row = approvals.activity('owner')[0]
-    assert notices == [{'kind': 'agent_phone_done', 'reason': 'payment', 'activity_key': f"agent_phone_activity:{row['seq']}", 'state': 'pending'}]
+    assert notices == [{'kind': 'agent_phone_done', 'reason': '', 'activity_key': f"agent_phone_activity:{row['seq']}", 'state': 'pending'}]
     assert row['label'] == 'Pay £12.40' and row['approved'] is True
 
 
@@ -1909,7 +2124,7 @@ def test_an_approved_send_raises_a_done_notice(phone):
     thread, _ = owner_answers(approvals, True)
     run(tools, action='tap', element=element(summary, 'Send'), purpose='reply')
     thread.join()
-    assert [n['reason'] for n in done_notices(api)] == ['send']
+    assert [n['reason'] for n in done_notices(api)] == ['']
 
 
 def test_the_vault_card_order_raises_a_done_notice(phone):
@@ -1917,12 +2132,11 @@ def test_the_vault_card_order_raises_a_done_notice(phone):
     approvals.on_card_approved(package=PKG, handle='vault_card', amount='£12.40', task='task-1', session='chat')
     summary = capture(tools)
     assert run(tools, action='tap', element=element(summary, 'Pay £12.40'), purpose='dinner')['approved_by_owner'] is True
-    assert [n['reason'] for n in done_notices(api)] == ['payment']
+    assert [n['reason'] for n in done_notices(api)] == ['']
 
 
 def test_a_step_that_paid_nothing_raises_a_done_notice_that_claims_no_payment(phone):
-    """Q2 R5-F2: on the shop checkout a scroll and the terms ticked box were both approved, and each posted "Payment done".
-    Neither step paid; each notice says only that it ran. A tap on the pay button still says payment."""
+    """A scroll, checkbox and Pay tap all report only the action that ran."""
     tools, approvals, world, api = phone
     terms = node('android.widget.CheckBox', text='I agree with the terms of service', bounds=(63, 1300, 1017, 1400))
     world.xml = screen_xml(node('android.widget.TextView', text='Total £12.40', clickable=False, bounds=(63, 500, 1017, 600)), terms,
@@ -1937,7 +2151,7 @@ def test_a_step_that_paid_nothing_raises_a_done_notice_that_claims_no_payment(ph
     thread, _ = owner_answers(approvals, True)
     assert run(tools, action='tap', element=element(summary, 'Pay £12.40'), purpose='dinner')['success'] is True
     thread.join()
-    assert [n['reason'] for n in done_notices(api)] == ['', '', 'payment']
+    assert [n['reason'] for n in done_notices(api)] == ['', '', '']
 
 
 def test_a_submit_with_no_prompt_does_not_cover_a_later_one(phone):
@@ -2021,7 +2235,7 @@ def test_a_prompt_that_stays_after_a_tap_keeps_the_result(phone):
     result = run(tools, action='tap', element=element(summary, 'Pay £12.40'), purpose='dinner')
     thread.join()
     assert result['success'] is True and result['debugging_prompt'] == 'still up' and len(taps(world)) == 1
-    assert [n['reason'] for n in done_notices(api)] == ['payment']  # the payment ran; its line still goes to the owner
+    assert [n['reason'] for n in done_notices(api)] == ['']  # the approved tap still goes to the owner
 
 
 def test_the_driver_never_taps_a_field_that_moved_away(phone):
@@ -2042,7 +2256,7 @@ def test_the_drivers_taps_go_through_the_guarded_tap(phone):
     assert driver.pick_entry({}, 'Kanto Foods') is True and guarded == [(540, 407), (123, 650)]
 
 
-# ---- L9 follow-up 1 wired (EMU-JOIN): a code, link or temporary password counts only after the agent's own submit ------------
+# ---- L9 follow-up 1 wired (EMU-JOIN): a code or sign-in link counts only after the agent's own submit ------------
 
 def test_the_agents_submit_tap_is_the_vaults_since_for_the_next_code(phone):
     """Root (17 Nov): L3 passes since=time.monotonic() taken right before its submit tap; without it, a sign-in the agent typed
@@ -2236,9 +2450,9 @@ def test_p3_3_every_tap_checks_the_lease_so_a_fill_stops_when_the_owner_opens_th
     assert [t[1:3] for t in taps(world)] == [(100, 100)]
 
 
-def test_p3_3_a_new_lease_epoch_stops_the_taps_too(phone):
+def test_p3_3_a_new_lease_epoch_stops_the_taps_too(phone, tmp_path):
     tools, approvals, world, api = phone
-    call = tools.Call({'action': 'tap'}, 'owner', 'default', 'default', Path('unused'), 'chat', 'task-1')
+    call = tools.Call({'action': 'tap'}, 'owner', 'default', 'default', tmp_path, 'chat', 'task-1')
     call.phone = tools.Phone(FakeHost(world), {})
     call._tap(10, 10)  # the first check takes the epoch
     world.lease['epoch'] += 1  # the owner took the phone and gave it back: another epoch
@@ -3077,7 +3291,9 @@ def test_f5_an_address_bar_being_typed_into_is_not_the_page_host(phone):
 
 def test_r2_1_a_coordinate_tap_on_a_scrolled_chrome_page_asks(phone):
     """The measured tree of a scrolled Chrome page (13 nodes, the only name is the "Web View" placeholder, no page content, no address
-    bar) was "readable" to the risk check and no payment screen, so a coordinate tap on the page's order button had no risk at all."""
+    bar) was "readable" to the risk check and no payment screen, so a coordinate tap on the page's order button had no risk at all.
+    R2-1's Must 1: the surface under the finger exposes nothing, so the tap asks at the owner's lower level too, and what the owner
+    sees is the order it might place."""
     tools, approvals, world, api = phone
     owner = Owner(approvals)  # answers No to any question
     world.package = CHROME
@@ -3085,6 +3301,7 @@ def test_r2_1_a_coordinate_tap_on_a_scrolled_chrome_page_asks(phone):
     result = run(tools, action='tap', coordinate=[540, 2000], purpose='place the order')  # the order button, from the picture
     seen = owner.stop()
     assert result.get('error') == 'denied' and taps(world) == [] and len(seen) == 1, 'the order tap ran with no question'
+    assert seen[0]['risk'] == 'unlabeled'
 
 
 def test_r2_1_a_coordinate_tap_that_lands_on_no_labeled_control_asks_as_unlabeled(phone):
@@ -3092,6 +3309,7 @@ def test_r2_1_a_coordinate_tap_that_lands_on_no_labeled_control_asks_as_unlabele
     owner = Owner(approvals)
     world.xml = screen_xml(node('android.widget.TextView', text='Menu', clickable=False, bounds=(63, 500, 1017, 600)),
                            node(text='Browse', bounds=(63, 2000, 1017, 2126)))  # readable, and no payment screen
+    approvals.set_policy('owner', ask='every_action')  # R2 #436: unlabeled off a checkout asks at this level only
     nowhere = run(tools, action='tap', coordinate=[540, 1200], purpose='open the menu')
     seen = owner.stop()
     assert nowhere.get('error') == 'denied' and taps(world) == [] and len(seen) == 1 and seen[0]['risk'] == 'unlabeled'
@@ -3460,16 +3678,71 @@ def test_fu6_one_yes_pays_for_at_most_two_orders_even_when_a_step_button_orders(
 # I4, asking: an input whose target or effect the tool can't read asks, except a vertical scroll
 
 def test_r2_1_a_scrolled_back_chrome_page_with_only_the_bar_asks_by_coordinate_and_enter_but_not_a_named_button(phone):
+    """R2-1's Must 1: both blind inputs of this page (a coordinate tap where its order button is drawn, and Enter with no focused node)
+    ask at the owner's lower level and under "Every action"; a named toolbar button is no blind surface, so it asks at neither."""
     tools, approvals, world, api = phone
     owner = Owner(approvals)
     world.package = CHROME
     world.xml = fixture('chrome_scrolled_back_bar_only.xml')
     assert run(tools, action='tap', coordinate=[540, 2000], purpose='place the order').get('error') == 'denied'
     assert run(tools, task='task-2', action='key', key='enter', purpose='send it').get('error') == 'denied'  # no focused node to read
+    approvals.set_policy('owner', ask='every_action')
+    assert run(tools, task='task-3', action='tap', coordinate=[540, 2000], purpose='place the order').get('error') == 'denied'
+    assert run(tools, task='task-4', action='key', key='enter', purpose='send it').get('error') == 'denied'
+    approvals.set_policy('owner', ask='payments_and_sends')
     summary = capture(tools)
-    button = run(tools, task='task-3', action='tap', element=element(summary, 'New tab'), purpose='open a tab')
+    button = run(tools, task='task-5', action='tap', element=element(summary, 'New tab'), purpose='open a tab')
     seen = owner.stop()
-    assert button.get('success') is True and len(seen) == 2  # a named toolbar button is no question
+    assert button.get('success') is True and len(seen) == 4 and seen[0]['risk'] == 'unlabeled'  # a named toolbar button asks nothing
+
+
+def test_r2_1_a_page_that_exposes_its_content_still_runs_blind_taps_at_the_lower_level(phone):
+    """The other half of Must 1: where the tree carries the page's content and nothing on it is a payment, its blind spots still run
+    at "Payments and sends" (a cookie banner's margin), so the owner's "asks me on payment only" holds."""
+    tools, approvals, world, api = phone
+    owner = Owner(approvals)  # answers No to any question
+    world.package = CHROME
+    world.xml = fixture('chrome_example_com.xml')
+    result = run(tools, action='tap', coordinate=[540, 1600], purpose='dismiss the cookie banner')
+    owner.stop()
+    assert result.get('success') is True and result['approved_by_owner'] is False and len(taps(world)) == 1, \
+        'a tap on a page that shows its content asked the owner'
+
+
+def test_r2_1_a_payment_sign_this_task_saw_makes_the_next_blind_tap_ask(phone, monkeypatch):
+    """R2-1 (b): nothing on a blind page says whether the order went through, so a tap on a page that shows no sign itself asks once
+    this task saw a payment sign in the same app (a checkout screen), and stops asking when that sign is older than the window."""
+    tools, approvals, world, api = phone
+    owner = Owner(approvals)
+    checkout = screen_of(tools, _web_review('shop-a.example'), package=CHROME)
+    # What assess reads while the task is on a checkout: the sign is kept for this call's own task and session (self.key, task,
+    # session), and the checkout's own blind tap asks as it always did.
+    assert tools.assess(checkout, 'tap', None, coordinate=True, point=(540, 1600), signs=('chat', 'task-1', 'chat'))[0] == 'unlabeled'
+    assert tools._PAID, 'a checkout screen left no sign'
+    world.package = CHROME
+    world.xml = fixture('chrome_example_com.xml')
+    assert run(tools, action='tap', coordinate=[540, 1600], purpose='dismiss the cookie banner').get('error') == 'denied'
+    monkeypatch.setattr(tools, 'PAID_SECONDS', 0)  # ten minutes later: the page's own content is the only evidence again
+    again = run(tools, task='task-2', action='tap', coordinate=[540, 1600], purpose='dismiss the cookie banner')
+    seen = owner.stop()
+    assert again.get('approved_by_owner') is False and len(seen) == 1 and seen[0]['risk'] == 'unlabeled'
+
+
+def test_r2_1_a_blind_order_tap_spends_the_cards_one_yes_so_the_readable_order_asks_again(phone):
+    """R2-1 (b)'s second order: the blind order tap asked for no question and so never spent the card's grant, and a readable Place
+    order at the same amount then placed a second order on the owner's one yes. The blind tap now asks, and that yes is the order:
+    the grant is used up, so the same order on a readable page asks again."""
+    tools, approvals, world, api = phone
+    thread, seen = owner_answers(approvals, [True, False], times=2)
+    _web_card_filled(tools, world)  # the owner's one yes for the vault card: a grant for £12.40 in Chrome, this task and session
+    world.xml = fixture('chrome_scrolled_page.xml')  # the same shop, scrolled: the placeholder alone, no content to read
+    blind = run(tools, action='tap', coordinate=[540, 2000], purpose='place the order')
+    world.xml = _web_review('shop-a.example')  # the review page again, the same amount, nothing new from the owner
+    again = press(tools, world, 'Place order')
+    thread.join()
+    assert blind.get('approved_by_owner') is True and len(taps(world)) == 1
+    assert again.get('error') == 'denied' and len(taps(world)) == 1, "a second order was placed on the card's one yes"
+    assert len(seen) == 2 and seen[0]['risk'] == 'unlabeled' and seen[1]['risk'] == 'payment'
 
 
 def test_r2_1_the_empty_page_does_not_make_the_screen_unreadable(phone):
@@ -3492,13 +3765,18 @@ def test_r3_4_an_empty_webview_beside_ordinary_controls_does_not_make_add_to_car
     assert result.get('success') is True and result['approved_by_owner'] is False, 'an ordinary tap asked the owner'
 
 
-def test_i4_enter_with_no_readable_focused_node_asks_on_any_screen(phone):
+def test_i4_enter_with_no_readable_focused_node_asks_only_under_every_action(phone):
+    """R2 #436: Enter with no readable focused node is unlabeled, which asks under "Every action" only. Under the lower level it
+    runs, and the row in "What {name} did on its phone" records it."""
     tools, approvals, world, api = phone
     owner = Owner(approvals)
     world.xml = screen_xml(node('android.widget.TextView', text='Menu', clickable=False, bounds=(63, 500, 1017, 600)))  # no focus, no payment
-    assert run(tools, action='key', key='enter', purpose='go').get('error') == 'denied'
+    assert run(tools, action='key', key='enter', purpose='go')['success'] is True
+    assert len(world.inputs) == 1  # it ran, and the activity list holds it
+    approvals.set_policy('owner', ask='every_action')
+    assert run(tools, task='task-2', action='key', key='enter', purpose='go').get('error') == 'denied'
     seen = owner.stop()
-    assert len(seen) == 1 and seen[0]['risk'] == 'unlabeled' and 'enter' not in json.dumps(taps(world)) and not world.inputs
+    assert len(seen) == 1 and seen[0]['risk'] == 'unlabeled' and 'enter' not in json.dumps(taps(world)) and len(world.inputs) == 1
 
 
 def test_i4_enter_in_a_labeled_field_does_not_ask(phone):
@@ -3530,11 +3808,14 @@ def test_i4_a_sideways_swipe_on_a_labeled_control_does_not_ask(phone):
 
 
 def test_i4_a_coordinate_tap_that_lands_on_a_scrollable_container_counts_as_no_labeled_control(phone):
-    """A WebView named by its page title, or a list, holds the finger: what is under it may be an order button the tree does not expose."""
+    """A WebView named by its page title, or a list, holds the finger: what is under it may be an order button the tree does not expose.
+    It is unlabeled, so it asks under "Every action" (R2 #436: the lower level asks before a payment, and this page shows no sign of
+    one, so the owner's own cookie-banner taps run)."""
     tools, approvals, world, api = phone
     owner = Owner(approvals)
     page = node('android.webkit.WebView', text='Kanto Foods menu', clickable=True, bounds=(0, 210, 1080, 2339), scrollable=True)
     world.xml = screen_xml(page)
+    approvals.set_policy('owner', ask='every_action')
     assert run(tools, action='tap', coordinate=[540, 2000], purpose='place the order').get('error') == 'denied'
     seen = owner.stop()
     assert len(seen) == 1 and seen[0]['risk'] == 'unlabeled' and taps(world) == []

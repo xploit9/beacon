@@ -12,8 +12,6 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.ui.platform.LocalConfiguration
-import androidx.compose.ui.text.font.FontStyle
-import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.*
@@ -29,7 +27,6 @@ import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.*
 import androidx.savedstate.*
-import dev.hermes.android.BuildConfig
 import dev.hermes.android.ui.*
 import kotlinx.coroutines.*
 import kotlin.math.roundToInt
@@ -42,17 +39,18 @@ private class BubbleOwner : LifecycleOwner, SavedStateRegistryOwner, ViewModelSt
     override val viewModelStore=ViewModelStore()
     init { saved.performAttach();saved.performRestore(null);registry.currentState=Lifecycle.State.CREATED }
 }
-/** The bubble lives in its own window, so it carries the app's language and the assistant's name itself. Nothing of the app is
+/** The bubble lives in its own window, so it carries the app's language and the call's assistant name itself. Nothing of the app is
  * behind this small clear window for glass to sample, so it keeps the palette's solid default. */
-@Composable private fun BubbleTheme(content: @Composable () -> Unit) = NativePaletteTheme(dark=true,skin="default") {
+@Composable private fun BubbleTheme(assistant: String, content: @Composable () -> Unit) = NativePaletteTheme(dark=true,skin="default") {
     NativeLocalization(nativeLanguageFor(LocalConfiguration.current.locales[0])) {
-        CompositionLocalProvider(LocalAssistantName provides dev.hermes.android.data.currentAssistantName,content=content)
+        CompositionLocalProvider(LocalAssistantName provides assistant,content=content)
     }
 }
-/** One window belongs to one admitted call. No additional service or media client. */
+/** One window belongs to one admitted call. No additional service or media client. 315: the bubble may be captured, and is blocked
+ *  again only while the call shares the screen, so the small window never carries the phone into the call's model. */
 internal class CallOverlayWindow(private val context: Context, private val read: () -> CallState, private val eligible: () -> Boolean,
     private val mute: () -> Unit, private val end: () -> Unit, private val returnToCall: () -> Unit,
-    private val reducedMotion: () -> Boolean, secure: Boolean = true) {
+    private val reducedMotion: () -> Boolean) {
     private val manager=context.getSystemService(WindowManager::class.java)
     private val scope=CoroutineScope(SupervisorJob()+Dispatchers.Main.immediate)
     private val owner=BubbleOwner()
@@ -64,13 +62,14 @@ internal class CallOverlayWindow(private val context: Context, private val read:
     private var dragging=false
     private var dismissAttached=false
     private var overDismiss by mutableStateOf(false)
+    private var currentSecure: Boolean?=null
     private var bubbleX=0f
     private var bubbleY=0f
     private var bubbleOffset by mutableFloatStateOf(0f)
     private var dragRawX=0f;private var dragRawY=0f;private var dragOriginX=0f;private var dragOriginY=0f
     private val params=WindowManager.LayoutParams(WindowManager.LayoutParams.WRAP_CONTENT,WindowManager.LayoutParams.WRAP_CONTENT,
         WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY,WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or WindowManager.LayoutParams.FLAG_NOT_TOUCH_MODAL or WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN or
-            if(secure||!BuildConfig.DEBUG) WindowManager.LayoutParams.FLAG_SECURE else 0,PixelFormat.TRANSLUCENT).apply {
+            if(dev.hermes.android.agentphone.phoneSecure(read().screenSharing)) WindowManager.LayoutParams.FLAG_SECURE else 0,PixelFormat.TRANSLUCENT).apply {
         gravity=Gravity.TOP or Gravity.LEFT
         // Drag events are screen-relative; clamp() applies the safe-area inset exactly once.
         if(Build.VERSION.SDK_INT>=30) setFitInsetsTypes(0)
@@ -81,7 +80,7 @@ internal class CallOverlayWindow(private val context: Context, private val read:
     }
     private val dismissView=ComposeView(context).apply {
         setViewTreeLifecycleOwner(owner);setViewTreeSavedStateRegistryOwner(owner);setViewTreeViewModelStoreOwner(owner)
-        setContent { BubbleTheme {
+        setContent { BubbleTheme(current.assistant) {
             Column(Modifier.width(220.dp).padding(8.dp).testTag("beacon-bubble-dismiss-target"),horizontalAlignment=Alignment.CenterHorizontally) {
                 // Hiding is not destructive and the call stays on, so the target highlights calmly instead of turning red.
                 Surface(shape=CircleShape,color=if(overDismiss) MaterialTheme.colorScheme.secondaryContainer else MaterialTheme.colorScheme.surfaceContainerHigh,
@@ -96,29 +95,30 @@ internal class CallOverlayWindow(private val context: Context, private val read:
     }
     private val view: ComposeView=ComposeView(context).apply {
         setViewTreeLifecycleOwner(owner);setViewTreeSavedStateRegistryOwner(owner);setViewTreeViewModelStoreOwner(owner)
-        setContent { BubbleTheme {
+        setContent { BubbleTheme(current.assistant) {
             val call=current
+            // Should 1: the bubble floats over any app, so a lock that came due hides the call's words; the controls stay.
+            val captionsHidden by produceState(LockLeaveStore.dueNow(context), call.callId) {
+                while (true) { value = LockLeaveStore.dueNow(context); delay(1_000) }
+            }
             val mutedState=if(call.muted) uiText("Microphone muted") else uiText("Microphone active")
             val controlsLabel=uiText("Floating call controls")
             val hideLabel=uiText("Hide bubble and keep call")
             val cardWidth=(LocalConfiguration.current.screenWidthDp-16).coerceIn(48,232).dp
-            val user=call.latestCaption("user")
+            val userLine=call.latestCaptionLine("user")
+            val user=userLine?.text?.take(1400).orEmpty()
             val assistant=call.latestCaption("assistant")
             Column(Modifier.width(if(user.isNotBlank()||assistant.isNotBlank()||expanded) cardWidth+16.dp else 64.dp).padding(8.dp),horizontalAlignment=BiasAbsoluteAlignment.Horizontal(-1f)) {
-                if(call.active&&(user.isNotBlank()||assistant.isNotBlank())) Surface(
+                if(call.active&&!captionsHidden&&(user.isNotBlank()||assistant.isNotBlank())) Surface(
                     shape=MaterialTheme.shapes.large,color=MaterialTheme.colorScheme.surfaceContainer,
                     modifier=Modifier.width(cardWidth).testTag("beacon-live-captions")) {
-                    Column(Modifier.padding(horizontal=12.dp,vertical=8.dp).semantics {
-                        if(call.transcripts.lastOrNull()?.final==true) liveRegion=LiveRegionMode.Polite
-                    },verticalArrangement=Arrangement.spacedBy(4.dp)) {
-                        if(user.isNotBlank()) Text(user,style=MaterialTheme.typography.bodySmall,fontStyle=FontStyle.Italic,
-                            maxLines=2,overflow=TextOverflow.Ellipsis,modifier=Modifier.testTag("beacon-user-caption"))
-                        if(assistant.isNotBlank()) Text(assistant,style=MaterialTheme.typography.bodySmall,
-                            maxLines=2,overflow=TextOverflow.Ellipsis,modifier=Modifier.testTag("beacon-assistant-caption"))
+                    Column(Modifier.padding(horizontal=12.dp,vertical=8.dp),verticalArrangement=Arrangement.spacedBy(4.dp)) {
+                        if(user.isNotBlank()) BubbleCaption(userLine,user,italic=true,modifier=Modifier.testTag("beacon-user-caption"))
+                        if(assistant.isNotBlank()) BubbleCaption(null,assistant,modifier=Modifier.testTag("beacon-assistant-caption"))
                     }
                 }
-                if(expanded) Surface(shape=MaterialTheme.shapes.large,color=MaterialTheme.colorScheme.surfaceContainer,
-                    modifier=Modifier.padding(top=8.dp).width(cardWidth).testTag("beacon-bubble-menu")) {
+                if(expanded) GlassPanel(Modifier.padding(top=8.dp).width(cardWidth).testTag("beacon-bubble-menu"),
+                    GlassMaterial.Thick, MaterialTheme.shapes.large) {
                     Row(Modifier.horizontalScroll(rememberScrollState()).padding(horizontal=4.dp),
                         verticalAlignment=Alignment.CenterVertically,horizontalArrangement=Arrangement.spacedBy(8.dp)) {
                         IconButton({if(eligible()) mute()},modifier=Modifier.size(48.dp).testTag("beacon-bubble-mute").semantics {
@@ -130,7 +130,7 @@ internal class CallOverlayWindow(private val context: Context, private val read:
                     }
                 }
                 Surface(shape=CircleShape,color=androidx.compose.ui.graphics.Color.Transparent,border=BorderStroke(1.dp,CallGold.copy(alpha=.52f)),
-                    modifier=Modifier.padding(top=8.dp).absoluteOffset(x=bubbleOffset.dp).size(48.dp).testTag("beacon-call-bubble").semantics {
+                    modifier=Modifier.padding(top=8.dp).absoluteOffset(x=bubbleOffset.dp).size(48.dp).testTag("beacon-call-bubble").semantics(mergeDescendants = true) {
                         role=Role.Button;contentDescription=controlsLabel
                         onClick { if(eligible()) { expanded=!expanded;view.post{clamp()};true } else false }
                         customActions=listOf(CustomAccessibilityAction(hideLabel) { dismissBubble();true })
@@ -184,6 +184,13 @@ internal class CallOverlayWindow(private val context: Context, private val read:
         val allowed=runCatching { !dismissed&&eligible()&&Settings.canDrawOverlays(context) }.getOrDefault(false)
         if(!allowed) { hide();return }
         current=read()
+        // 315: sharing the screen mid-call blocks the bubble; stopping the share lets it be captured again, without a reopen.
+        val secure=dev.hermes.android.agentphone.phoneSecure(read().screenSharing)
+        if(secure!=currentSecure) {
+            currentSecure=secure
+            params.flags=if(secure) params.flags or WindowManager.LayoutParams.FLAG_SECURE else params.flags and WindowManager.LayoutParams.FLAG_SECURE.inv()
+            if(attached) runCatching { manager.updateViewLayout(view,params) }
+        }
         if(!attached) try {
             owner.registry.currentState=Lifecycle.State.RESUMED
             manager.addView(view,params);attached=true;view.post{clamp()}

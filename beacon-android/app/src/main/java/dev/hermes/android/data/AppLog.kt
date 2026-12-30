@@ -97,12 +97,7 @@ object AppLog {
         scheduleSave()
     }
 
-    /** A stable per-phone id for the rows, so one phone's lines stay together; Hermes labels them with the linked device. */
     internal fun sendWithResult(send: suspend (List<Row>) -> SendResult) { sender = send }
-    /** Kept for tests that say whether a send was accepted; false is the plugin's refusal and drops the batch. */
-    internal fun sendWith(send: suspend (List<Row>) -> Boolean) {
-        sender = { rows -> if (send(rows)) SendResult.Accepted else SendResult.Refused }
-    }
     internal fun detachSender() { sender = null }
 
     /** Send now: the marker is a real row, then the newest waiting rows go at once, without the routine gap. */
@@ -285,9 +280,6 @@ object AppLog {
         rows.removeAll { it.id in ids }
     }.also { scheduleSave() }
 
-    /** True when at least one waiting row would reach Hermes; the sender asks before it calls. */
-    internal fun wantsSend(): Boolean = synchronized(lock) { rows.isNotEmpty() }
-
     internal fun waiting(): Int = synchronized(lock) { rows.size }
 
     /** What the buffer holds right now, oldest first. */
@@ -394,7 +386,8 @@ object AppLog {
     internal fun path(path: String): String {
         val withoutQuery = path.substringBefore('?').substringBefore('#')
         PATH_VALUES.firstOrNull { withoutQuery.startsWith(it.first) }?.let { (prefix, value) ->
-            val rest = withoutQuery.removePrefix(prefix).substringAfter('/', "")
+            val tail = withoutQuery.removePrefix(prefix).substringAfter('/', "")
+            val rest = if (prefix == "/api/providers/oauth/" && tail.startsWith("poll/")) "poll/:flow" else tail
             return (prefix + value + if (rest.isEmpty()) "" else "/" + segments(rest)).take(80)
         }
         return segments(withoutQuery).take(80)
@@ -435,6 +428,11 @@ object AppLog {
         "/api/plugins/beacon/mobile/phone/requests/" to ":request",
         "/api/plugins/beacon/devices/" to ":device",
         "/api/cron/jobs/" to ":job",
+        "/api/mcp/servers/" to ":server",
+        "/api/mcp/oauth/flows/" to ":flow",
+        "/api/providers/oauth/" to ":provider",
+        "/api/providers/custom-endpoints/" to ":endpoint",
+        "/api/actions/" to ":action",
         "/api/plugins/kanban/" to ":board",
     )
 
@@ -443,7 +441,7 @@ object AppLog {
 
     internal fun timeOfDay(at: Long): String {
         val time = java.time.Instant.ofEpochMilli(at).atZone(java.time.ZoneId.systemDefault())
-        return "%02d:%02d".format(time.hour, time.minute)
+        return "%02d:%02d".format(java.util.Locale.ROOT, time.hour, time.minute)
     }
 
     private val URL = Regex("""(?i)([a-z][a-z0-9+.-]*://|www\.)\S*""")
@@ -455,4 +453,25 @@ object AppLog {
     private val ID_SEGMENT = Regex("""[A-Za-z0-9_-]{16,}""")
     private val PATH_SEGMENTS = Regex("""/[^/]+""")
     private val WHITESPACE = Regex("""\s+""")
+}
+
+/**
+ * What a release warning may say about a failure: the exception classes down the cause chain and nothing else. An exception's
+ * message can carry Hermes' own text, an address or a host name (OkHttp names the host), and logcat outlives the app in bug
+ * reports. Debug, verbose and info calls are stripped from release builds by proguard-rules.pro.
+ */
+internal fun releaseLogCause(error: Throwable): String =
+    generateSequence(error) { it.cause }.take(4).joinToString(" <- ") { it.javaClass.simpleName }
+
+/** A message that is nothing but a provider's own error code, as Firebase spells them (`SERVICE_NOT_AVAILABLE`). */
+private val PROVIDER_CODE = Regex("[A-Z][A-Z0-9_]{2,}")
+
+/**
+ * [releaseLogCause] plus the one honest detail a message may carry: a provider's error code. A code is fixed text from the
+ * library, not something a server or a person wrote, so it cannot bring an address, a host name or Hermes' own words into a bug
+ * report. Anything longer or shaped differently than a bare code is still dropped.
+ */
+internal fun releaseLogCauseAndCode(error: Throwable): String {
+    val code = generateSequence(error) { it.cause }.take(8).mapNotNull { it.message?.trim() }.firstOrNull { it.matches(PROVIDER_CODE) }
+    return releaseLogCause(error) + if (code == null) "" else " ($code)"
 }

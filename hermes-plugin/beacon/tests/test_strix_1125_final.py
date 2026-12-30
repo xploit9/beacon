@@ -89,7 +89,7 @@ def test_the_read_list_is_broad_enough_to_mean_something():
 
 
 def _serve(hints):
-    mcp_tool = sys.modules['tools.mcp_tool']
+    mcp_tool = sys.modules['tools.mcp.client']
     mcp_tool._mcp_tool_server_names.update({'mcp__api__' + name: 'api' for name in hints})
     mcp_tool._tool_read_only_hints['api'] = dict(hints)
 

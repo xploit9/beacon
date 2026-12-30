@@ -9,6 +9,8 @@ import dev.hermes.android.data.defaultVoiceModel
 import dev.hermes.android.data.defaultVoiceName
 import dev.hermes.android.voice.CALL_HERMES_NO_ANSWER
 import dev.hermes.android.voice.CALL_SIGN_IN_EXPIRED
+import dev.hermes.android.voice.CallTrust
+import dev.hermes.android.voice.MicrophoneIntentGate
 import dev.hermes.android.voice.DirectVoice
 import dev.hermes.android.voice.LiveSession
 import dev.hermes.android.voice.NativeCallTranscriptSync
@@ -24,10 +26,15 @@ import kotlinx.coroutines.test.StandardTestDispatcher
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.Protocol
 import okhttp3.Response
+import okhttp3.ResponseBody
 import okhttp3.ResponseBody.Companion.toResponseBody
 import okhttp3.WebSocket
 import okhttp3.WebSocketListener
+import okio.BufferedSource
 import okio.ByteString
+import okio.Source
+import okio.Timeout
+import okio.buffer
 import org.json.JSONArray
 import org.json.JSONObject
 import org.junit.Assert.*
@@ -57,8 +64,10 @@ class VoiceConnectTest {
      * A Gemini Live double: records every frame, answers setup unless held, or ends the session at its setup ([refuse]: the provider closes it;
      * [dropAtSetup]: the connection is lost), or never opens ([failOpen]). With [echoClose] a socket closed or cancelled here reports its own end, as OkHttp's does.
      */
-    private class Provider(val holdSetup: Boolean = false, val refuse: Boolean = false, val echoClose: Boolean = false,
-        val dropAtSetup: Boolean = false, val failOpen: Boolean = false) : WebSocket.Factory {
+    private class Provider(var holdSetup: Boolean = false, val refuse: Boolean = false, val echoClose: Boolean = false,
+        val dropAtSetup: Boolean = false, val failOpen: Boolean = false, val httpFailure: Int? = null,
+        val httpBody: String = "", val httpUnreadable: Boolean = false) : WebSocket.Factory {
+        var onPacket: () -> Unit = {}
         val frames = CopyOnWriteArrayList<JSONObject>()
         val sockets = CopyOnWriteArrayList<Pair<WebSocket, WebSocketListener>>()
         override fun newWebSocket(request: okhttp3.Request, listener: WebSocketListener): WebSocket {
@@ -70,13 +79,23 @@ class VoiceConnectTest {
                 override fun cancel() { if (echoClose) listener.onFailure(this, java.io.IOException("Canceled"), null) }
                 override fun send(text: String): Boolean {
                     val frame = JSONObject(text); frames += frame
+                    if (frame.has("realtimeInput")) onPacket()
                     if (frame.has("setup") && refuse) { listener.onClosing(this, 1008, "Synthetic refusal"); return true }
                     if (frame.has("setup") && dropAtSetup) { listener.onFailure(this, java.io.IOException("Synthetic: connection lost"), null); return true }
-                    if (frame.has("setup") && !holdSetup) listener.onMessage(this, json("setupComplete" to json()).toString())
+                    if (!holdSetup) when {
+                        frame.has("setup") -> listener.onMessage(this, json("setupComplete" to json()).toString())
+                        frame.optString("type") == "session.update" -> listener.onMessage(this, json("type" to "session.updated").toString())
+                    }
                     return true
                 }
             }
             sockets += socket to listener
+            if (httpFailure != null) {
+                val body = if (httpUnreadable) unreadableBody() else httpBody.toResponseBody("application/json".toMediaType())
+                val response = Response.Builder().request(request).protocol(Protocol.HTTP_1_1).code(httpFailure).message("Fixture").body(body).build()
+                listener.onFailure(socket, java.io.IOException("Synthetic HTTP failure"), response)
+                return socket
+            }
             if (failOpen) { listener.onFailure(socket, java.io.IOException("Synthetic: no network"), null); return socket }
             listener.onOpen(socket, Response.Builder().request(request).protocol(Protocol.HTTP_1_1).code(101).message("Fixture").build())
             return socket
@@ -84,10 +103,23 @@ class VoiceConnectTest {
         fun receive(frame: JSONObject, index: Int = sockets.lastIndex) { val (socket, listener) = sockets[index]; listener.onMessage(socket, frame.toString()) }
         fun cues() = frames.filter { it.has("clientContent") }
         fun setups() = frames.filter { it.has("setup") }
+        private fun unreadableBody(): ResponseBody {
+            val source = object : Source {
+                override fun read(sink: okio.Buffer, byteCount: Long): Long =
+                    throw java.io.IOException("Synthetic unreadable refusal body")
+                override fun timeout(): Timeout = Timeout.NONE
+                override fun close() = Unit
+            }.buffer()
+            return object : ResponseBody() {
+                override fun contentType() = "application/json".toMediaType()
+                override fun contentLength() = -1L
+                override fun source(): BufferedSource = source
+            }
+        }
     }
 
     private fun client(contextStatus: Int = 200, callContextReads: AtomicInteger = AtomicInteger(), sessionReads: AtomicInteger = AtomicInteger(),
-        requests: AtomicInteger = AtomicInteger()) =
+        requests: AtomicInteger = AtomicInteger(), contextReply: () -> Int = { contextStatus }) =
         BeaconClient(AuthContext("https://voice-fixture.invalid", emptyList(), "owner", "default", backend = "hermes-dashboard"), null) { builder ->
             builder.addInterceptor { chain ->
                 requests.incrementAndGet()
@@ -95,7 +127,8 @@ class VoiceConnectTest {
                 val path = request.url.encodedPath
                 val (code, body) = when {
                     path == "/api/plugins/beacon/mobile/voice/context" -> { sessionReads.incrementAndGet()
-                        if (contextStatus == 200) 200 to context else contextStatus to json("detail" to if (contextStatus == 404) "Not Found" else "Synthetic failure") }
+                        val status = contextReply()
+                        if (status == 200) 200 to context else status to json("detail" to if (status == 404) "Not Found" else "Synthetic failure") }
                     path.endsWith("/context") -> { callContextReads.incrementAndGet(); 200 to context }
                     else -> 200 to json("jobs" to JSONArray())
                 }
@@ -106,8 +139,9 @@ class VoiceConnectTest {
 
     private inner class Call(val provider: Provider = Provider(), admission: Deferred<JSONObject>? = null, prefetched: JSONObject? = null,
         warm: LiveSession? = null, val client: BeaconClient = client(), streamsMicrophone: Boolean = true, now: () -> Long = { 50_400L },
-        microphoneMuted: () -> Boolean = { false }, dispatcher: CoroutineDispatcher = Dispatchers.Default,
-        conversation: String = "stored", onEvent: (JSONObject) -> Unit = {}) {
+        microphoneMuted: () -> Boolean = { false }, held: () -> Boolean = { false }, dispatcher: CoroutineDispatcher = Dispatchers.Default,
+        conversation: String = "stored", val trust: CallTrust = CallTrust.open(),
+        refresh: (suspend () -> JSONObject?)? = null, credentials: VoiceSessionCredentials = gemini, onEvent: (JSONObject) -> Unit = {}) {
         val scope = CoroutineScope(SupervisorJob() + dispatcher)
         val events = CopyOnWriteArrayList<JSONObject>()
         val audio = CopyOnWriteArrayList<ByteArray>()
@@ -115,9 +149,10 @@ class VoiceConnectTest {
         lateinit var voice: DirectVoice
         init {
             voice = DirectVoice(client, if (admission == null) "call" else "", conversation, scope, { bytes -> audio += bytes; voice.played(bytes.size) },
-                { events += it; onEvent(it) }, { failure.complete(it) }, gemini, providerSocketFactory = provider, clock = now, tappedAt = 50_000L,
+                { events += it; onEvent(it) }, { failure.complete(it) }, if (refresh == null) credentials else credentials.copy(apiKey = ""),
+                refreshGrant = refresh, providerSocketFactory = provider, clock = now, tappedAt = 50_000L,
                 warm = warm, prefetched = prefetched, admission = admission, streamsMicrophone = streamsMicrophone,
-                microphoneMuted = microphoneMuted)
+                microphoneMuted = microphoneMuted, held = held, trust = trust)
         }
         fun states() = events.filter { it.optString("type") == "state" }.map { it.getString("state") }
         fun stage(name: String) = events.filter { it.optString("type") == "media_diagnostic" && it.optString("stage") == name }
@@ -133,6 +168,533 @@ class VoiceConnectTest {
 
     private suspend fun waitFor(predicate: () -> Boolean): Boolean = withTimeoutOrNull(3000) { while (!predicate()) delay(10); true } == true
 
+    @OptIn(ExperimentalCoroutinesApi::class)
+    @Test fun droppedMicrophonePacketsCannotChangeListeningOrMaskARealLoss() = runBlocking {
+        val dispatcher = StandardTestDispatcher()
+        val scheduler = dispatcher.scheduler
+        val c = Call(dispatcher = dispatcher, streamsMicrophone = false)
+        val gate = MicrophoneIntentGate()
+        val closed = java.util.concurrent.atomic.AtomicBoolean()
+        try {
+            c.voice.start()
+            assertTrue(waitFor { scheduler.runCurrent(); c.states().lastOrNull() == "listening" })
+            repeat(22) { c.voice.capture(ByteArray(640), gate, closed) }
+            assertFalse(c.voice.pcm(ByteArray(640)) { true })
+            assertEquals("listening", c.states().last())
+            gate.request(muted = true)
+            c.voice.capture(ByteArray(640), gate, closed)
+            assertEquals("listening", c.states().last())
+            c.provider.receive(json("goAway" to json()))
+            scheduler.runCurrent()
+            gate.request(muted = false)
+            c.voice.capture(ByteArray(640), gate, closed)
+            assertEquals("reconnecting", c.states().last())
+            scheduler.advanceTimeBy(500)
+            assertTrue(waitFor { scheduler.runCurrent(); c.states().last() == "listening" })
+            assertTrue(c.provider.frames.none { it.has("realtimeInput") })
+        } finally { c.close() }
+    }
+
+    @OptIn(ExperimentalCoroutinesApi::class)
+    private fun unlockedCall(contextReply: () -> Int = { 200 }, providerName: String = "gemini", microphoneMuted: () -> Boolean = { false },
+        beforeUnlock: Call.() -> Unit = {}, check: suspend Call.(kotlinx.coroutines.test.TestCoroutineScheduler) -> Unit) = runBlocking {
+        val dispatcher = StandardTestDispatcher()
+        val scheduler = dispatcher.scheduler
+        val c = Call(prefetched = context, client = client(contextReply = contextReply), trust = CallTrust { true },
+            dispatcher = dispatcher, streamsMicrophone = false, now = { 50_400L + scheduler.currentTime }, microphoneMuted = microphoneMuted,
+            credentials = gemini.copy(provider = providerName, model = defaultVoiceModel(providerName), voice = defaultVoiceName(providerName)))
+        try {
+            c.voice.start()
+            assertTrue(waitFor { scheduler.runCurrent(); c.states().lastOrNull() == "listening" })
+            c.provider.holdSetup = true
+            c.beforeUnlock()
+            c.trust.unlocked()
+            scheduler.runCurrent()
+            c.check(scheduler)
+        } finally { c.close() }
+    }
+
+    @OptIn(ExperimentalCoroutinesApi::class)
+    @Test fun unlockingBetweenAttemptsForgetsOnlyTheRestrictedHandleAndFollowsUpOnce() = runBlocking {
+        val dispatcher = StandardTestDispatcher()
+        val scheduler = dispatcher.scheduler
+        val c = Call(dispatcher = dispatcher, trust = CallTrust { true }, streamsMicrophone = false)
+        try {
+            c.voice.start()
+            assertTrue(waitFor { scheduler.runCurrent(); "listening" in c.states() })
+            c.trust.refused()
+            fun drop(handle: String) {
+                c.provider.receive(json("sessionResumptionUpdate" to json("resumable" to true, "newHandle" to handle)))
+                c.provider.receive(json("goAway" to json()))
+                scheduler.runCurrent()
+            }
+            drop("restricted")
+            c.trust.unlocked()
+            scheduler.advanceTimeBy(500)
+            assertTrue(waitFor { scheduler.runCurrent(); c.stage("provider_ready").size == 2 })
+            fun resumption() = c.provider.setups().last().getJSONObject("setup").getJSONObject("sessionResumption")
+            assertFalse(resumption().has("handle"))
+            fun followUps() = c.provider.cues().count { it.toString().contains("owner unlocked the phone") }
+            assertEquals(1, followUps())
+            drop("trusted")
+            c.trust.unlocked()
+            scheduler.advanceTimeBy(1000)
+            assertTrue(waitFor { scheduler.runCurrent(); c.stage("provider_ready").size == 3 })
+            assertEquals("trusted", resumption().getString("handle"))
+            assertEquals(1, followUps())
+        } finally { c.close() }
+    }
+
+    @OptIn(ExperimentalCoroutinesApi::class)
+    @Test fun aMissingOrExpiredUnlockGrantKeepsTheOldSessionUntilTheNewTokenWorks() = runBlocking {
+        val dispatcher = StandardTestDispatcher()
+        val scheduler = dispatcher.scheduler
+        val first = CompletableDeferred<JSONObject?>()
+        var tries = 0
+        val c = Call(dispatcher = dispatcher, trust = CallTrust { true }, streamsMicrophone = false,
+            admission = CompletableDeferred(json("call_id" to "call", "conversation_id" to "stored", "voice_token" to "original")),
+            refresh = { when (++tries) {
+                1 -> first.await()
+                2 -> json("voice_token" to "expired", "voice_token_expires_at" to 1L)
+                else -> json("voice_token" to "replacement")
+            } })
+        try {
+            c.voice.start()
+            assertTrue(waitFor { scheduler.runCurrent(); "listening" in c.states() })
+            c.trust.unlocked()
+            assertTrue(waitFor { scheduler.runCurrent(); tries == 1 })
+            assertTrue(c.voice.sendText("still here"))
+            c.provider.receive(greetingDone())
+            first.complete(null)
+            scheduler.runCurrent()
+            assertFalse(c.failure.isCompleted)
+            assertTrue(waitFor { scheduler.advanceTimeBy(100); scheduler.runCurrent(); tries == 2 })
+            assertEquals(1, c.provider.sockets.size)
+            assertTrue(c.voice.pcm(ByteArray(640)) { true })
+            assertTrue(waitFor { scheduler.advanceTimeBy(100); scheduler.runCurrent(); c.stage("provider_ready").size == 2 })
+            assertEquals(3, tries)
+            assertEquals("Token replacement", c.provider.sockets.last().first.request().header("Authorization"))
+            assertFalse("reconnecting" in c.states())
+        } finally { c.close() }
+    }
+
+    @OptIn(ExperimentalCoroutinesApi::class)
+    @Test fun aTokenThatExpiresDuringPlaybackIsRecheckedBeforeTheCut() = runBlocking {
+        val dispatcher = StandardTestDispatcher()
+        val scheduler = dispatcher.scheduler
+        val expiring = json("voice_token" to "short-lived")
+        val replacement = CompletableDeferred<JSONObject?>()
+        var tries = 0
+        val c = Call(dispatcher = dispatcher, trust = CallTrust { true }, streamsMicrophone = false,
+            now = { 50_400L + scheduler.currentTime },
+            admission = CompletableDeferred(json("call_id" to "call", "conversation_id" to "stored", "voice_token" to "original")),
+            refresh = { if (++tries == 1) expiring else replacement.await() })
+        try {
+            c.voice.start()
+            assertTrue(waitFor { scheduler.runCurrent(); "listening" in c.states() })
+            c.provider.receive(greetingAudio())
+            var verified = false
+            c.voice.onVerifiedContext = { verified = true }
+            c.trust.unlocked()
+            assertTrue(waitFor { scheduler.runCurrent(); verified && tries == 1 })
+            expiring.put("voice_token_expires_at", 1L)
+            c.provider.receive(greetingDone())
+            scheduler.advanceTimeBy(300)
+            scheduler.runCurrent()
+            assertEquals(2, tries)
+            assertEquals(1, c.provider.sockets.size)
+            assertTrue(c.voice.sendText("old link"))
+            c.provider.receive(greetingDone())
+            replacement.complete(json("voice_token" to "replacement"))
+            assertTrue(waitFor { scheduler.runCurrent(); c.stage("provider_ready").size == 2 })
+        } finally { c.close() }
+    }
+
+    @Test fun aRetiringWriterCannotTakeTypedWordsAfterThePlannedCut() = runBlocking {
+        val writing = CountDownLatch(1)
+        val release = CountDownLatch(1)
+        val c = Call(trust = CallTrust { true }, streamsMicrophone = false)
+        try {
+            c.provider.onPacket = { writing.countDown(); release.await(10, TimeUnit.SECONDS) }
+            c.voice.start()
+            assertTrue(waitFor { "listening" in c.states() })
+            fun packet() = c.voice.pcm(ByteArray(640)) { true }
+            assertTrue(packet())
+            assertTrue(writing.await(3, TimeUnit.SECONDS))
+            repeat(20) { assertTrue(packet()) }
+            assertFalse(packet())
+            c.trust.unlocked()
+            assertTrue("the gap now takes speech", waitFor { packet() })
+            assertEquals(1, c.provider.sockets.size)
+            assertFalse(c.voice.sendText("keep this draft"))
+        } finally { release.countDown(); c.close() }
+    }
+
+    @OptIn(ExperimentalCoroutinesApi::class)
+    @Test fun unlockWaitsForTheOldModelsAnswerToATool() = runBlocking {
+        val dispatcher = StandardTestDispatcher()
+        val scheduler = dispatcher.scheduler
+        val c = Call(dispatcher = dispatcher, trust = CallTrust { true }, streamsMicrophone = false,
+            now = { 50_400L + scheduler.currentTime })
+        try {
+            c.voice.start()
+            assertTrue(waitFor { scheduler.runCurrent(); "listening" in c.states() })
+            c.provider.receive(json("toolCall" to json("functionCalls" to JSONArray().put(
+                json("id" to "ask", "name" to "hermes_memory", "args" to json())))))
+            assertTrue(waitFor { scheduler.runCurrent(); c.provider.frames.any { it.has("toolResponse") } })
+            var verified = false
+            c.voice.onVerifiedContext = { verified = true }
+            c.trust.unlocked()
+            assertTrue(waitFor { scheduler.runCurrent(); verified })
+            scheduler.advanceTimeBy(7900)
+            assertEquals(1, c.provider.sockets.size)
+            c.provider.receive(greetingDone())
+            scheduler.runCurrent()
+            assertEquals(2, c.provider.sockets.size)
+        } finally { c.close() }
+    }
+
+    private val typedQuestion = "What's the next stop?"
+
+    private fun Call.typedRequests() = provider.cues().count { frame ->
+        frame.getJSONObject("clientContent").optBoolean("turnComplete") && frame.toString().contains(typedQuestion)
+    }
+
+    @OptIn(ExperimentalCoroutinesApi::class)
+    @Test fun unlockKeepsTheTypedTurnOnTheOldSocketUntilAnAnswerBegins() {
+        val verified = java.util.concurrent.atomic.AtomicBoolean()
+        unlockedCall(beforeUnlock = {
+            assertTrue(voice.sendText(typedQuestion))
+            voice.onVerifiedContext = { verified.set(true) }
+        }) { scheduler ->
+            assertTrue(waitFor { scheduler.runCurrent(); verified.get() })
+            scheduler.advanceTimeBy(1000)
+            assertEquals(1, provider.sockets.size)
+            provider.receive(greetingWords("Next stop is the station."))
+            assertTrue(waitFor { scheduler.advanceTimeBy(100); provider.sockets.size == 2 })
+            provider.receive(json("setupComplete" to json()))
+            scheduler.runCurrent()
+            assertEquals(1, typedRequests())
+        }
+    }
+
+    @OptIn(ExperimentalCoroutinesApi::class)
+    @Test fun anUnansweredTypedTurnReachesTheReplacementOnceAtTheDeadline() {
+        val verified = java.util.concurrent.atomic.AtomicBoolean()
+        unlockedCall(beforeUnlock = {
+            assertTrue(voice.sendText(typedQuestion))
+            val typed = events.single { it.optString("type") == "transcript" && it.optString("text") == typedQuestion }
+            val row = dev.hermes.android.voice.providerTranscript(typed, "call", "stored", 0)
+            assertEquals("The local final row exists before the session is replaced", typedQuestion, row?.optString("text"))
+            voice.onVerifiedContext = { verified.set(true) }
+        }) { scheduler ->
+            assertTrue(waitFor { scheduler.runCurrent(); verified.get() })
+            scheduler.advanceTimeBy(7900)
+            assertEquals(1, provider.sockets.size)
+            assertEquals(1, typedRequests())
+            assertTrue(waitFor { scheduler.advanceTimeBy(100); provider.sockets.size == 2 })
+            provider.receive(json("setupComplete" to json()))
+            scheduler.runCurrent()
+            assertEquals(2, typedRequests())
+            assertEquals(1, events.count { it.optString("type") == "transcript" && it.optString("text") == typedQuestion })
+        }
+    }
+
+    @OptIn(ExperimentalCoroutinesApi::class)
+    @Test fun anAnswerAlreadyPlayingIsNotReplayedWhenTheCutDeadlineArrives() {
+        val verified = java.util.concurrent.atomic.AtomicBoolean()
+        unlockedCall(beforeUnlock = {
+            assertTrue(voice.sendText(typedQuestion))
+            provider.receive(greetingAudio())
+            voice.onVerifiedContext = { verified.set(true) }
+        }) { scheduler ->
+            assertTrue(waitFor { scheduler.runCurrent(); verified.get() })
+            scheduler.advanceTimeBy(7900)
+            assertEquals(1, provider.sockets.size)
+            assertTrue(waitFor { scheduler.advanceTimeBy(100); provider.sockets.size == 2 })
+            provider.receive(json("setupComplete" to json()))
+            scheduler.runCurrent()
+            assertEquals(1, typedRequests())
+        }
+    }
+
+    @OptIn(ExperimentalCoroutinesApi::class)
+    @Test fun unlockWaitsForOwnerSpeechButCutsAsSoonAsEachProviderReportsSilence() {
+        for (name in listOf("gemini", "grok", "openai")) {
+            val verified = java.util.concurrent.atomic.AtomicBoolean()
+            val start = if (name == "gemini") json("voiceActivity" to json("type" to "ACTIVITY_START"))
+                else json("type" to "input_audio_buffer.speech_started")
+            val stop = if (name == "gemini") json("voiceActivity" to json("type" to "ACTIVITY_END"))
+                else json("type" to "input_audio_buffer.speech_stopped")
+            unlockedCall(providerName = name, beforeUnlock = {
+                provider.receive(start)
+                voice.onVerifiedContext = { verified.set(true) }
+            }) { scheduler ->
+                assertTrue(waitFor { scheduler.runCurrent(); verified.get() })
+                scheduler.advanceTimeBy(1000)
+                assertEquals(name, 1, provider.sockets.size)
+                provider.receive(if (name == "gemini") greetingDone()
+                    else json("type" to "response.done", "response" to json("status" to "cancelled")))
+                scheduler.advanceTimeBy(101)
+                assertEquals(name, 1, provider.sockets.size)
+                provider.receive(stop)
+                scheduler.advanceTimeBy(101)
+                assertEquals(name, 2, provider.sockets.size)
+            }
+        }
+    }
+
+    @OptIn(ExperimentalCoroutinesApi::class)
+    @Test fun mutingOwnerSpeechLetsUnlockCutWithoutWaitingForAProviderEnd() {
+        val muted = java.util.concurrent.atomic.AtomicBoolean()
+        val verified = java.util.concurrent.atomic.AtomicBoolean()
+        unlockedCall(microphoneMuted = muted::get, beforeUnlock = {
+            provider.receive(json("voiceActivity" to json("type" to "ACTIVITY_START")))
+            voice.onVerifiedContext = { verified.set(true) }
+        }) { scheduler ->
+            assertTrue(waitFor { scheduler.runCurrent(); verified.get() })
+            scheduler.advanceTimeBy(1000)
+            assertEquals(1, provider.sockets.size)
+            muted.set(true)
+            voice.microphoneModeChanged()
+            scheduler.advanceTimeBy(101)
+            assertEquals(2, provider.sockets.size)
+        }
+    }
+
+    @OptIn(ExperimentalCoroutinesApi::class)
+    @Test fun ordinaryLossDoesNotReplayAnAcceptedTypedTurn() {
+        val verified = java.util.concurrent.atomic.AtomicBoolean()
+        unlockedCall(beforeUnlock = {
+            assertTrue(voice.sendText(typedQuestion))
+            voice.onVerifiedContext = { verified.set(true) }
+        }) { scheduler ->
+            assertTrue(waitFor { scheduler.runCurrent(); verified.get() })
+            assertEquals(1, provider.sockets.size)
+            provider.receive(json("goAway" to json()))
+            assertTrue(waitFor { scheduler.advanceTimeBy(100); provider.sockets.size == 2 })
+            provider.receive(json("setupComplete" to json()))
+            scheduler.runCurrent()
+            assertEquals(1, typedRequests())
+        }
+    }
+
+    @OptIn(ExperimentalCoroutinesApi::class)
+    @Test fun typedQuestionBehindAnEarlierAnswerSurvivesThatAnswerEndAndIsReplayedOnce() {
+        val verified = java.util.concurrent.atomic.AtomicBoolean()
+        unlockedCall(beforeUnlock = {
+            provider.receive(greetingAudio())
+            assertTrue(voice.sendText(typedQuestion))
+            provider.receive(greetingWords("The earlier answer is finishing."))
+            provider.receive(json("serverContent" to json("interrupted" to true)))
+            provider.receive(json("serverContent" to json("turnComplete" to true)))
+            voice.onVerifiedContext = { verified.set(true) }
+        }) { scheduler ->
+            assertTrue(waitFor { scheduler.runCurrent(); verified.get() })
+            scheduler.advanceTimeBy(7900)
+            assertEquals(1, provider.sockets.size)
+            assertTrue(waitFor { scheduler.advanceTimeBy(101); provider.sockets.size == 2 })
+            provider.receive(json("setupComplete" to json()))
+            scheduler.runCurrent()
+            assertEquals(2, typedRequests())
+            assertEquals(1, events.count { it.optString("type") == "transcript" && it.optString("text") == typedQuestion })
+        }
+    }
+
+    @OptIn(ExperimentalCoroutinesApi::class)
+    @Test fun ordinaryLossForgetsTypedTurnBeforeALaterUnlock() = runBlocking {
+        val dispatcher = StandardTestDispatcher()
+        val scheduler = dispatcher.scheduler
+        val verified = java.util.concurrent.atomic.AtomicBoolean()
+        val c = Call(dispatcher = dispatcher, trust = CallTrust { true }, streamsMicrophone = false,
+            now = { 50_400L + scheduler.currentTime })
+        try {
+            c.voice.start()
+            assertTrue(waitFor { scheduler.runCurrent(); c.states().lastOrNull() == "listening" })
+            c.provider.holdSetup = true
+            assertTrue(c.voice.sendText(typedQuestion))
+            assertEquals(1, c.typedRequests())
+            c.provider.receive(json("goAway" to json()))
+            assertTrue(waitFor { scheduler.advanceTimeBy(100); c.provider.sockets.size == 2 })
+            c.provider.receive(json("setupComplete" to json()))
+            assertTrue(waitFor { scheduler.runCurrent(); c.stage("provider_ready").size == 2 })
+            c.voice.onVerifiedContext = { verified.set(true) }
+            c.trust.unlocked()
+            assertTrue(waitFor { scheduler.runCurrent(); verified.get() })
+            scheduler.advanceTimeBy(8100)
+            scheduler.runCurrent()
+            assertTrue(waitFor { scheduler.runCurrent(); c.provider.sockets.size == 3 })
+            c.provider.receive(json("setupComplete" to json()))
+            scheduler.runCurrent()
+            assertEquals(1, c.typedRequests())
+        } finally { c.close() }
+    }
+
+    @Test fun grokInBandVoiceRefusalBeforeSetupTriesTheFallbackVoice() = runBlocking {
+        val provider = Provider(holdSetup = true)
+        val primary = defaultVoiceName("grok")
+        val fallback = "ara"
+        val credentials = VoiceSessionCredentials("grok", "fixture-provider-key", defaultVoiceModel("grok"), primary, "balanced", fallbackVoice = fallback)
+        val c = Call(provider = provider, streamsMicrophone = false, credentials = credentials)
+        fun setups() = provider.frames.filter { it.optString("type") == "session.update" }
+        try {
+            c.voice.start()
+            assertTrue(waitFor { setups().size == 1 })
+            provider.receive(json("type" to "error", "error" to json("message" to "No matching speaker voice found for name: $primary")))
+            assertTrue(waitFor { setups().size == 2 })
+            assertEquals(fallback, setups().last().getJSONObject("session").getString("voice"))
+            assertFalse(c.failure.isCompleted)
+        } finally { c.close() }
+    }
+
+    @Test fun grokUnknownInBandErrorBeforeSetupReconnectsWithTheSameVoice() = runBlocking {
+        val provider = Provider(holdSetup = true)
+        val primary = defaultVoiceName("grok")
+        val credentials = VoiceSessionCredentials("grok", "fixture-provider-key", defaultVoiceModel("grok"), primary, "balanced", fallbackVoice = "ara")
+        val c = Call(provider = provider, streamsMicrophone = false, credentials = credentials)
+        fun setups() = provider.frames.filter { it.optString("type") == "session.update" }
+        try {
+            c.voice.start()
+            assertTrue(waitFor { setups().size == 1 })
+            provider.receive(json("type" to "error", "error" to json("message" to "Synthetic realtime failure")))
+            assertTrue(waitFor { setups().size == 2 })
+            assertTrue(setups().all { it.getJSONObject("session").getString("voice") == primary })
+            assertFalse(c.failure.isCompleted)
+        } finally { c.close() }
+    }
+
+    @Test fun http400VoiceMessageUsesTheVoiceLineAndAnUnreadableBodyStaysModel() = runBlocking {
+        val primary = defaultVoiceName("grok")
+        val credentials = VoiceSessionCredentials("grok", "fixture-provider-key", defaultVoiceModel("grok"), primary, "balanced")
+        val voice = Call(provider = Provider(httpFailure = 400, httpBody = "No matching speaker voice found for name: $primary"),
+            streamsMicrophone = false, credentials = credentials)
+        try {
+            voice.voice.start()
+            val message = withTimeout(3000) { voice.failure.await() }
+            assertTrue(message, "Choose another voice" in message)
+            assertFalse(message, "model" in message)
+        } finally { voice.close() }
+
+        val unreadable = Call(provider = Provider(httpFailure = 400, httpUnreadable = true),
+            streamsMicrophone = false, credentials = credentials)
+        try {
+            unreadable.voice.start()
+            val message = withTimeout(3000) { unreadable.failure.await() }
+            assertTrue(message, "Choose another model" in message)
+        } finally { unreadable.close() }
+    }
+
+    private fun Provider.packets() = frames.mapNotNull { it.optJSONObject("realtimeInput")?.optJSONObject("audio")?.let { audio ->
+        java.util.Base64.getDecoder().decode(audio.getString("data")).first().toInt()
+    } }
+
+    @OptIn(ExperimentalCoroutinesApi::class)
+    @Test fun oldSessionStillHearsWhileUnlockReadsAndRetriesContext() {
+        val reads = AtomicInteger()
+        val release = CountDownLatch(1)
+        unlockedCall({ if (reads.incrementAndGet() == 1) { release.await(5, TimeUnit.SECONDS); 503 } else 200 }) { scheduler ->
+            try {
+                assertTrue(waitFor { scheduler.runCurrent(); reads.get() == 1 })
+                assertTrue(voice.pcm(ByteArray(640) { 7 }) { true })
+                scheduler.runCurrent()
+                assertEquals(listOf(7), provider.packets())
+            } finally { release.countDown() }
+            assertEquals("listening", states().last())
+            assertEquals(1, provider.sockets.size)
+            assertTrue(waitFor { scheduler.advanceTimeBy(100); scheduler.runCurrent(); provider.setups().size == 2 })
+            assertEquals(2, reads.get())
+            assertFalse("reconnecting" in states())
+        }
+    }
+
+    @Test fun unlockSkipsBackoffAndReplaysOnlyTheLastTwoSecondsOnceInOrder() = unlockedCall { scheduler ->
+        assertTrue(waitFor { scheduler.runCurrent(); provider.setups().size == 2 })
+        assertEquals(0, stage("provider_setup_sent").last().getInt("attempt"))
+        repeat(102) { n -> assertTrue(voice.pcm(ByteArray(640) { n.toByte() }) { true }) }
+        assertTrue(provider.packets().isEmpty())
+        provider.receive(json("setupComplete" to json()))
+        scheduler.runCurrent()
+        assertTrue(voice.pcm(ByteArray(640) { 102 }) { true })
+        scheduler.runCurrent()
+        assertEquals((2..102).toList(), provider.packets())
+        assertFalse("reconnecting" in states())
+        assertEquals("listening", states().last())
+    }
+
+    @OptIn(ExperimentalCoroutinesApi::class)
+    @Test fun refusedReplacementBecomesAnOrdinaryLossAndForgetsTheGap() = unlockedCall { scheduler ->
+        assertTrue(waitFor { scheduler.runCurrent(); provider.setups().size == 2 })
+        assertTrue(voice.pcm(ByteArray(640)) { true })
+        val (socket, listener) = provider.sockets.last()
+        listener.onClosing(socket, 1008, "Synthetic refusal")
+        scheduler.runCurrent()
+        assertEquals("reconnecting", states().last())
+        assertFalse(voice.pcm(ByteArray(640)) { true })
+        provider.holdSetup = false
+        scheduler.advanceTimeBy(499)
+        scheduler.runCurrent()
+        assertEquals(2, provider.sockets.size)
+        scheduler.advanceTimeBy(1)
+        assertTrue(waitFor { scheduler.runCurrent(); stage("provider_ready").size == 2 })
+        assertEquals(1, stage("provider_ready").last().getInt("attempt"))
+        assertEquals("listening", states().last())
+        assertTrue(provider.packets().isEmpty())
+    }
+
+    @OptIn(ExperimentalCoroutinesApi::class)
+    @Test fun slowUnlockShowsLossAndRechecksMuteAndHoldBeforeSending() = unlockedCall { scheduler ->
+        assertTrue(waitFor { scheduler.runCurrent(); provider.setups().size == 2 })
+        val gate = MicrophoneIntentGate()
+        val closed = java.util.concurrent.atomic.AtomicBoolean()
+        voice.capture(ByteArray(640) { 1 }, gate, closed)
+        gate.request(muted = true)
+        gate.request(muted = false)
+        voice.capture(ByteArray(640) { 2 }, gate, closed)
+        gate.request(held = true)
+        gate.request(held = false)
+        voice.capture(ByteArray(640) { 3 }, gate, closed)
+        scheduler.advanceTimeBy(999)
+        assertEquals("listening", states().last())
+        scheduler.advanceTimeBy(1)
+        scheduler.runCurrent()
+        assertEquals("reconnecting", states().last())
+        provider.receive(json("setupComplete" to json()))
+        scheduler.runCurrent()
+        assertEquals(listOf(3), provider.packets())
+        assertEquals("listening", states().last())
+    }
+
+    @OptIn(ExperimentalCoroutinesApi::class)
+    @Test fun goAwayWhileUnlockWaitsForSpeechWinsTheOnlyRetry() = unlockedCall { scheduler ->
+        provider.receive(greetingAudio())
+        assertTrue(waitFor { scheduler.runCurrent(); audio.isNotEmpty() })
+        assertEquals(1, provider.sockets.size)
+        provider.receive(json("goAway" to json()))
+        provider.holdSetup = false
+        scheduler.advanceTimeBy(200)
+        assertEquals("reconnecting", states().last())
+        assertFalse(voice.pcm(ByteArray(640)) { true })
+        scheduler.advanceTimeBy(500)
+        assertTrue(waitFor { scheduler.runCurrent(); stage("provider_ready").size == 2 })
+        assertEquals(1, stage("provider_ready").last().getInt("attempt"))
+        assertEquals(2, provider.sockets.size)
+    }
+
+    @OptIn(ExperimentalCoroutinesApi::class)
+    @Test fun hangupDuringUnlockReadNeverOpensAnotherSocket() {
+        val started = CountDownLatch(1)
+        val release = CountDownLatch(1)
+        unlockedCall({ started.countDown(); release.await(5, TimeUnit.SECONDS); 200 }) { scheduler ->
+            try {
+                assertTrue(started.await(2, TimeUnit.SECONDS))
+                voice.close()
+            } finally { release.countDown() }
+            scheduler.advanceTimeBy(10_000)
+            scheduler.runCurrent()
+            assertEquals(1, provider.sockets.size)
+        }
+    }
+
     @Test fun aCallMutedBeforeSetupConnectsWithoutPretendingItsMicrophoneStreamed() = runBlocking {
         val c = Call(microphoneMuted = { true })
         try {
@@ -142,6 +704,22 @@ class VoiceConnectTest {
             assertTrue(c.provider.frames.none { it.optJSONObject("realtimeInput")?.has("audio") == true })
             c.provider.receive(greetingAudio())
             assertTrue(waitFor { c.audio.size == 1 })
+            assertFalse(c.failure.isCompleted)
+        } finally { c.close() }
+    }
+
+    /** Row 497: a call rang while the talk was connecting. Held, it sent no frame and ended with "The microphone didn't start". */
+    @Test fun aCallHeldBeforeSetupConnectsSilently() = runBlocking {
+        val held = java.util.concurrent.atomic.AtomicBoolean(true)
+        val c = Call(held = held::get)
+        try {
+            c.voice.start()
+            assertTrue(waitFor { "listening" in c.states() })
+            c.provider.receive(greetingAudio())
+            held.set(false); c.voice.microphoneModeChanged()
+            c.provider.receive(greetingAudio())
+            assertTrue("No greeting from its middle", c.audio.isEmpty())
+            c.microphone()
             assertFalse(c.failure.isCompleted)
         } finally { c.close() }
     }
@@ -696,6 +1274,9 @@ class VoiceConnectTest {
             assertTrue(turn.getBoolean("turnComplete"))
             assertEquals("What's on my calendar?", turn.getJSONArray("turns").getJSONObject(0).getJSONArray("parts").getJSONObject(0).getString("text"))
             assertTrue("The owner's typed words show in the captions", c.events.any { it.optString("type") == "transcript" && it.optString("role") == "user" && it.optString("text") == "What's on my calendar?" })
+            val beforeLong = c.provider.cues().size
+            assertFalse("Text over 4000 characters is rejected whole instead of shortened", c.voice.sendText("a".repeat(4001)))
+            assertEquals("The refused long text never reaches the live session", beforeLong, c.provider.cues().size)
             assertFalse("Blank text is not a turn", c.voice.sendText("   "))
         } finally { c.close() }
     }
@@ -1016,6 +1597,20 @@ class VoiceConnectTest {
         assertFalse("The session the call did not take is closed at its claim", prewarm.ready(chat))
     }
 
+    @Test fun theWarmSessionAfterAProfileSwitchSpeaksWithTheNewProfilesVoice() {
+        val provider = Provider()
+        val prewarm = dev.hermes.android.voice.CallPrewarm(dev.hermes.android.BeaconApplication(), { null }, { false }, clock = { 0L })
+        val store = dev.hermes.android.data.VoiceKeyStore(linkedMapOf(), { bytes, _ -> bytes }, { bytes, _ -> bytes })
+        store.saveKey("gemini", "fixture-key")
+        store.setSelection("default", dev.hermes.android.data.VoicePreferences(voice = "Kore"))
+        store.setSelection("work", dev.hermes.android.data.VoicePreferences(voice = "Puck"))
+        for ((profile, voice) in listOf("default" to "Kore", "work" to "Puck")) {
+            val chat = Scope("https://voice-fixture.invalid", "owner", profile, session = "chat-e")
+            prewarm.prepare(chat, store.session(chat.profile)!!, prefetchedFor(chat), provider)
+            assertEquals("the call takes the warm session with its profile's voice", voice, prewarm.claim(chat, store.callSession(profile))?.credentials?.voice)
+        }
+    }
+
     @Test fun heldFramesAreNeverPresentedByAWarmSessionNobodyTook() = runBlocking {
         val provider = Provider()
         val warm = LiveSession(Scope("https://voice-fixture.invalid", "owner", "default", session = "stored"), gemini, context, provider) { 0L }
@@ -1237,5 +1832,70 @@ class VoiceConnectTest {
         prewarm.prepare(chat, gemini, contextFor(chat, "A newer message"), provider)
         assertEquals("no second setup after the slow one", 1, provider.setups().size)
         assertEquals("resting: slow link", prewarm.status)
+    }
+
+    /**
+     * 194: with Battery Saver or Data Saver on, an open chat kept a call connection warm. Now the button showing warms nothing, a press on Call still
+     * warms at once, a press that becomes no call keeps nothing, and with the saver off again the same entry warms as before.
+     */
+    @Test fun withASaverOnOnlyAPressOnCallWarms() = runBlocking {
+        val provider = Provider(echoClose = true)
+        var now = 0L
+        var saver = true
+        val prewarm = dev.hermes.android.voice.CallPrewarm(dev.hermes.android.BeaconApplication(), { null }, { false }, clock = { now }, saving = { saver })
+        val chat = Scope("https://voice-fixture.invalid", "owner", "default", session = "chat-p")
+        fun look() = prewarm.prepare(chat, gemini, contextFor(chat), provider)
+        look()
+        // The entry coming back is no press.
+        prewarm.pressed(arm = false); look()
+        assertEquals("the button only shows: nothing is warmed", 0, provider.sockets.size)
+        prewarm.pressed(arm = true); look()
+        assertEquals("a press warms at once", 1, provider.sockets.size)
+        assertTrue(prewarm.ready(chat))
+        now += dev.hermes.android.voice.SAVER_PRESS_MS + 1; look()
+        assertFalse("no call came of the press", prewarm.ready(chat))
+        assertEquals("nothing is renewed", 1, provider.sockets.size)
+        saver = false; look()
+        assertTrue("the saver off: warm again", prewarm.ready(chat))
+        saver = true; look()
+        assertFalse("switched on while warm: closed at the next look", prewarm.ready(chat))
+        saver = false; look()
+        assertTrue(prewarm.ready(chat))
+        assertEquals(3, provider.sockets.size)
+        prewarm.claim(null, gemini)
+        Unit
+    }
+
+    /** 195: a warm-up rested after two renewals nobody touched woke only for a Call press or the entry returning; a finger on the chat wakes it too. */
+    @Test fun aFingerOnTheChatWakesARestedWarmUp() = runBlocking {
+        val provider = Provider(echoClose = true)
+        var now = 0L
+        val prewarm = dev.hermes.android.voice.CallPrewarm(dev.hermes.android.BeaconApplication(), { null }, { false }, clock = { now })
+        val chat = Scope("https://voice-fixture.invalid", "owner", "default", session = "chat-t")
+        fun look() = prewarm.prepare(chat, gemini, contextFor(chat), provider)
+        fun idleLimit() { now += warmIdleLimitMs("gemini"); look() }
+        look(); idleLimit(); idleLimit()
+        assertEquals(3, provider.sockets.size)
+        prewarm.touched(); look()
+        assertEquals("a finger on a warm chat costs nothing", 3, provider.sockets.size)
+        idleLimit(); idleLimit()
+        assertEquals("and the idle count starts again", 5, provider.sockets.size)
+        idleLimit(); look()
+        assertFalse("two renewals with no touch: it rests", prewarm.ready(chat))
+        assertEquals(5, provider.sockets.size)
+        prewarm.touched(); look()
+        assertTrue("a finger on the chat warms it again", prewarm.ready(chat))
+        assertEquals(6, provider.sockets.size)
+        prewarm.claim(null, gemini)
+        // Grok bills every open minute: a finger leaves its rested warm-up alone.
+        val grok = VoiceSessionCredentials("grok", "fixture-provider-key")
+        val xai = Provider(echoClose = true)
+        fun grokLook() = prewarm.prepare(chat, grok, contextFor(chat), xai)
+        grokLook(); xai.receive(json("type" to "session.updated"), 0)
+        now += warmIdleLimitMs("grok"); grokLook()
+        prewarm.touched(); grokLook()
+        assertEquals("no new Grok session for a finger", 1, xai.sockets.size)
+        prewarm.claim(null, grok)
+        Unit
     }
 }

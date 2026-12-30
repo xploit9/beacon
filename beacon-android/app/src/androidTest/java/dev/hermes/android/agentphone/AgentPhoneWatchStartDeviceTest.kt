@@ -97,13 +97,13 @@ class AgentPhoneWatchStartDeviceTest {
             while (status().optString("phone") != want) delay(1_000)
         }
         val voice = VoiceKeyStore(app)
-        val previousVoice = voice.settings()
+        val previousVoice = voice.settings(vm.ui.value.profile)
         var callId = ""
         try {
             if (voice.key(previousVoice.provider) == null) {
                 val withKey = listOf("gemini", "grok", "openai").firstOrNull { voice.key(it) != null }
                 checkNotNull(withKey) { "No voice provider key on this phone" }
-                voice.setSelection(voice.settings(withKey))
+                voice.setSelection(vm.ui.value.profile, voice.settings(vm.ui.value.profile, withKey))
             }
             if (status().optString("phone") != "on") {
                 client.nativeRequest("$path/start", "POST", JSONObject())
@@ -127,7 +127,7 @@ class AgentPhoneWatchStartDeviceTest {
             withContext(NonCancellable) {
                 runCatching { app.calls.hangup() }
                 delay(3_000)
-                runCatching { voice.setSelection(previousVoice) }
+                runCatching { voice.setSelection(vm.ui.value.profile, previousVoice) }
                 runCatching { client.nativeRequest("$path/stop", "POST", JSONObject()) }
             }
         }

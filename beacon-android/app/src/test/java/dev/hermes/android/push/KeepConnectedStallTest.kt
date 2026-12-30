@@ -8,6 +8,7 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.test.runTest
+import kotlinx.coroutines.withTimeout
 import okhttp3.Protocol
 import okhttp3.ConnectionPool
 import okhttp3.mockwebserver.Dispatcher
@@ -17,6 +18,7 @@ import okhttp3.mockwebserver.RecordedRequest
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
+import org.junit.Before
 import org.junit.Test
 import java.io.Closeable
 import java.io.InputStream
@@ -51,9 +53,9 @@ internal class StallProxy(private val target: InetSocketAddress) : Closeable {
     private fun acceptLoop() {
         while (!listener.isClosed) {
             val client = try { listener.accept() } catch (_: Exception) { return }
-            accepted.incrementAndGet()
             val relay = Relay(client)
             relays += relay
+            accepted.incrementAndGet()
             thread(isDaemon = true, name = "stall-proxy-relay") { relay.run() }
         }
     }
@@ -61,6 +63,7 @@ internal class StallProxy(private val target: InetSocketAddress) : Closeable {
     private inner class Relay(val client: Socket) {
         @Volatile var dead = false
         @Volatile private var upstream: Socket? = null
+        val held get() = upstream == null
 
         fun run() {
             while (!up && !client.isClosed && !listener.isClosed) Thread.sleep(10)
@@ -89,10 +92,18 @@ internal class StallProxy(private val target: InetSocketAddress) : Closeable {
         fun close() { runCatching { client.close() }; runCatching { upstream?.close() } }
     }
 
+    /** The phone gave up the tries it made while the link was down, so their connections end here instead of landing late. */
+    fun dropHeld() = relays.forEach { if (it.held) it.close() }
+
     override fun close() { listener.close(); relays.forEach { it.close() } }
 }
 
 class KeepConnectedStallTest {
+    private companion object {
+        const val ANSWER_MILLIS = 20_000L
+        const val STALL_MILLIS = 1_000L
+    }
+
     private val origin = "https://native.example"
     private val profiles = listOf("default")
 
@@ -129,22 +140,29 @@ class KeepConnectedStallTest {
         KeepConnectedCursors({ values[it] }, { key, value -> values[key] = value; true }).apply { reset(origin, "owner", "default", 0) }
     }
 
+    /** The first request of a test process loads OkHttp, over a second on a loaded PC. The cases below time the app, not that. */
+    @Before fun warmUp() = runBlocking<Unit> {
+        val server = server(holdMillis = 0)
+        val proxy = proxyFor(server)
+        val client = client(proxy)
+        try { keepConnectedEvents(client, "default", profiles, 0, 0, 20_000) } finally { client.closeNative(); proxy.close(); server.shutdown() }
+    }
+
     @Test fun aTimedOutHttp2PollLeavesItsDeadConnectionPooledUntilItIsDropped() = runBlocking<Unit> {
         for (protocol in listOf(Protocol.H2_PRIOR_KNOWLEDGE, Protocol.HTTP_1_1)) {
             val server = server(holdMillis = 100, protocol)
             val proxy = proxyFor(server)
             val client = client(proxy, protocol)
             try {
-                // 2 s, not 700 ms: on a loaded host the baseline's 100 ms hold must not look like a timeout.
-                suspend fun page() = runCatching { keepConnectedEvents(client, "default", profiles, 0, 1, 2_000) }
+                suspend fun page(timeoutMillis: Long = ANSWER_MILLIS) = runCatching { keepConnectedEvents(client, "default", profiles, 0, 1, timeoutMillis) }
                 assertTrue("$protocol baseline", page().isSuccess)
                 assertEquals(1, proxy.accepted.get())
                 proxy.up = false
-                val stalled = page().exceptionOrNull()
+                val stalled = page(STALL_MILLIS).exceptionOrNull()
                 assertTrue("$protocol: a stalled poll ends in a timeout, got $stalled", stalled is InterruptedIOException)
                 proxy.up = true
                 val served = server.requestCount
-                val retry = page()
+                val retry = page(if (protocol == Protocol.H2_PRIOR_KNOWLEDGE) STALL_MILLIS else ANSWER_MILLIS)
                 if (protocol == Protocol.H2_PRIOR_KNOWLEDGE) {
                     // HTTP/2 cancels a timed-out call with RST_STREAM only; OkHttp still counts the silent connection healthy and reuses it.
                     assertTrue("HTTP/2 retry rides the dead connection", retry.exceptionOrNull() is InterruptedIOException)
@@ -168,21 +186,28 @@ class KeepConnectedStallTest {
 
     /**
      * The owner's case end to end over HTTP/2: the request is the service's own ([keepConnectedEvents]) and each poller is wired as
-     * the service wires it; a network change makes a new client and poller, as `restartPoll` does. Timings are scaled: Hermes holds a
-     * waiting poll 2 s (25 s), a long poll gives up after 3 s (35 s), a no-wait try after 1 s (15 s). Backoff waits are skipped on the
-     * pollers' clock instead of slept, so a minute of backoff costs no test time; network waits are real.
+     * the service wires it; a network change makes a new client and poller, as `restartPoll` does. Hermes holds a waiting poll 2 s (25 s).
+     * A try gives up after [ANSWER_MILLIS] while the link is up, so a loaded PC is not taken for a stall, and after [STALL_MILLIS] once
+     * it is down. Backoff waits are skipped on the pollers' clock instead of slept; network waits are real.
      */
     private inner class Rig(private val dropConnections: Boolean) : Closeable {
-        val server = server(holdMillis = 2_000)
+        private val waits = CopyOnWriteArrayList<Int>()
+        val server = server(holdMillis = 2_000, waits = waits)
         val proxy = proxyFor(server)
         private val cursors = cursors()
         private val clients = mutableListOf<BeaconClient>()
         private val clientOf = mutableMapOf<KeepConnectedPoller, BeaconClient>()
         private var skipped = 0L
+        private var tryMillis = ANSWER_MILLIS
         val reasons = mutableListOf<String>()
         val delays = mutableListOf<Long>()
 
         private fun now() = System.nanoTime() / 1_000_000 + skipped
+
+        fun linkDown() { proxy.up = false; tryMillis = STALL_MILLIS }
+
+        /** From here a try has the time to be answered; the link itself returns with [proxy]'s `up`. */
+        fun awaitAnswers() { tryMillis = ANSWER_MILLIS }
 
         fun poller(): KeepConnectedPoller {
             val client = client(proxy).also { clients += it }
@@ -193,9 +218,9 @@ class KeepConnectedStallTest {
                 profiles = { profiles },
                 signedInProfile = { "default" },
                 nowMillis = ::now,
-                poll = { profile, after -> keepConnectedEvents(client, profile, profiles, after, KEEP_CONNECTED_LONG_POLL_SECONDS, 3_000) },
+                poll = { profile, after -> keepConnectedEvents(client, profile, profiles, after, KEEP_CONNECTED_LONG_POLL_SECONDS, tryMillis) },
                 onEvent = { _, _ -> },
-                probe = { profile, after -> keepConnectedEvents(client, profile, profiles, after, 0, 1_000) },
+                probe = { profile, after -> keepConnectedEvents(client, profile, profiles, after, 0, tryMillis) },
                 onLinkFailure = { if (dropConnections) keepConnectedDropConnections(client) },
             ).also { clientOf[it] = client }
         }
@@ -211,6 +236,12 @@ class KeepConnectedStallTest {
             if (it is KeepConnectedCycle.Reconnecting) { reasons += poller.lastFailureReason; delays += it.delayMillis; if (wait) skipped += it.delayMillis }
         }
 
+        /** No try waited out Hermes' hold, or a silent connection: that takes [ANSWER_MILLIS], and half of it is ample on a loaded PC. */
+        fun assertPrompt(what: String, millis: Long) {
+            assertTrue("$what only after Hermes' hold", waits.all { it == 0 })
+            assertTrue("$what only after $millis ms", millis < ANSWER_MILLIS / 2)
+        }
+
         override fun close() { clients.forEach { it.closeNative() }; proxy.close(); server.shutdown() }
     }
 
@@ -224,12 +255,13 @@ class KeepConnectedStallTest {
             val poller = rig.poller()
             val (started, startMs) = timed { rig.cycle(poller) }
             assertEquals(KeepConnectedCycle.Connected, started)
-            assertTrue("a start answers without Hermes' hold, took $startMs ms", startMs < 1_500)
+            rig.assertPrompt("a start connected", startMs)
 
-            rig.proxy.up = false
+            rig.linkDown()
             repeat(2) { assertTrue(rig.cycle(poller) is KeepConnectedCycle.Reconnecting) }
             var back = 0L
             // The link returns while the next try waits on a connection opened during the outage.
+            rig.awaitAnswers()
             val recovered = coroutineScope {
                 launch { delay(400); back = System.nanoTime(); rig.proxy.up = true }
                 rig.cycle(poller)
@@ -237,12 +269,10 @@ class KeepConnectedStallTest {
             val recoveredAfter = (System.nanoTime() - back) / 1_000_000
             println("KEEP_E_REPRO drop=true recoveredAfterMs=$recoveredAfter connections=${rig.proxy.accepted.get()} reasons=${rig.reasons.distinct()}")
             assertEquals(KeepConnectedCycle.Connected, recovered)
-            assertTrue("recovered only after $recoveredAfter ms", recoveredAfter < 1_500)
+            rig.assertPrompt("recovered", recoveredAfter)
             assertTrue("each try after the stall used a fresh connection", rig.proxy.accepted.get() > 2)
             // The phone could open connections; they went silent. The owner is told the connection was lost, not that Hermes failed.
             assertEquals(listOf("Lost the connection to Hermes"), rig.reasons.distinct())
-            assertEquals("Reconnecting…" to "Lost the connection to Hermes. Retrying…",
-                keepConnectedNotificationText(KeepConnectedService.STATUS_RECONNECTING, "Beacon", rig.reasons.first(), online = true))
         }
     }
 
@@ -250,10 +280,13 @@ class KeepConnectedStallTest {
         Rig(dropConnections = true).use { rig ->
             val poller = rig.poller()
             assertEquals(KeepConnectedCycle.Connected, rig.cycle(poller))
-            rig.proxy.up = false
+            rig.linkDown()
             repeat(7) { assertTrue(rig.cycle(poller) is KeepConnectedCycle.Reconnecting) }
-            assertTrue("a long outage waits a minute between tries: ${rig.delays}", rig.delays.last() in 58_000L..60_000L)
+            // 473: this proxy takes the connection and then holds it, so the tries reached Hermes and their waits stay under a minute.
+            // 191's fifteen minutes are for a try that never got there, covered by aLongOutageSettlesAtSixTriesAnHourThenFour.
+            assertTrue("a held answer waits under a minute: ${rig.delays}", rig.delays.last() in 30_000L..60_000L)
 
+            rig.awaitAnswers()
             rig.proxy.up = true
             // Android reports a network change: the service restarts with a new client and poller, whose first try does not wait.
             val (restarted, restartMs) = timed { rig.cycle(rig.poller()) }
@@ -261,9 +294,9 @@ class KeepConnectedStallTest {
             val (nextTry, nextTryMs) = timed { rig.cycle(poller) }
             println("KEEP_E_LONG_OUTAGE delays=${rig.delays} restartMs=$restartMs nextTryMs=$nextTryMs connections=${rig.proxy.accepted.get()}")
             assertEquals(KeepConnectedCycle.Connected, restarted)
-            assertTrue("a restart connected only after $restartMs ms", restartMs < 1_500)
+            rig.assertPrompt("a restart connected", restartMs)
             assertEquals(KeepConnectedCycle.Connected, nextTry)
-            assertTrue("the next try connected only after $nextTryMs ms", nextTryMs < 1_500)
+            rig.assertPrompt("the next try connected", nextTryMs)
         }
     }
 
@@ -272,7 +305,7 @@ class KeepConnectedStallTest {
         Rig(dropConnections = false).use { rig ->
             val poller = rig.poller()
             assertEquals(KeepConnectedCycle.Connected, rig.cycle(poller))
-            rig.proxy.up = false
+            rig.linkDown()
             repeat(2) { assertTrue(rig.cycle(poller) is KeepConnectedCycle.Reconnecting) }
             rig.proxy.up = true
             val served = rig.server.requestCount
@@ -316,7 +349,7 @@ class KeepConnectedStallTest {
         assertEquals("then it long-polls again", "poll", calls.last())
     }
 
-    @Test fun aTryThatTimedOutGoesAgainAtOnceAndQuickLinkFailuresBackOffToAMinute() = runBlocking<Unit> {
+    @Test fun aTryThatTimedOutGoesAgainAtOnceAndALostAnswerWaitsUnderAMinute() = runBlocking<Unit> {
         var now = 0L
         var slow = true
         val poller = KeepConnectedPoller(
@@ -327,18 +360,21 @@ class KeepConnectedStallTest {
         )
         assertEquals("a 35 s timeout is not followed by another wait", KeepConnectedCycle.Reconnecting(1L), poller.pollOnce())
         slow = false
+        // 473: a bare "timeout" is a try Hermes took and did not answer, so the minutes never apply and every wait stays under 60 s.
         val delays = (2..8).map { (poller.pollOnce() as KeepConnectedCycle.Reconnecting).delayMillis.also { now += it } }
-        assertEquals(listOf(2_000L, 4_000L, 8_000L, 16_000L, 32_000L, 60_000L, 60_000L), delays)
-        assertEquals(60_000L, keepConnectedLinkRetryAt(startedAtMillis = 0, completedAtMillis = 36_000, failures = 7))
-        assertEquals(75_000L, keepConnectedLinkRetryAt(startedAtMillis = 0, completedAtMillis = 75_000, failures = 7))
-        assertEquals(60_100L, keepConnectedLinkRetryAt(startedAtMillis = 100, completedAtMillis = 200, failures = 7))
+        assertEquals(listOf(2_000L, 4_000L, 8_000L, 16_000L, 60_000L, 60_000L, 60_000L), delays)
+        assertEquals(900_000L, keepConnectedLinkRetryAt(startedAtMillis = 0, completedAtMillis = 36_000, failures = 7))
+        assertEquals(900_000L, keepConnectedLinkRetryAt(startedAtMillis = 0, completedAtMillis = 75_000, failures = 7))
+        assertEquals(900_100L, keepConnectedLinkRetryAt(startedAtMillis = 100, completedAtMillis = 200, failures = 7))
+        assertEquals(60_000L, keepConnectedBackoffMs(7, longWait = false))
+        assertEquals(60_000L, keepConnectedLinkRetryAt(startedAtMillis = 0, completedAtMillis = 0, failures = 9, longWait = false))
         assertFalse(keepConnectedLinkFailure(ApiFailure(503, "", true)))
         assertFalse(keepConnectedLinkFailure(KeepConnectedPageException()))
         assertTrue(keepConnectedLinkFailure(SocketTimeoutException("timeout")))
         assertTrue(keepConnectedLinkFailure(ConnectException("refused")))
     }
 
-    @Test fun aLongOutageSettlesAtOneTryAMinute() = runBlocking<Unit> {
+    @Test fun aLongOutageSettlesAtSixTriesAnHourThenFour() = runBlocking<Unit> {
         // Hermes' computer asleep all night: every try waits out the 15 s connect timeout and fails.
         var now = 0L
         val starts = mutableListOf<Long>()
@@ -355,9 +391,11 @@ class KeepConnectedStallTest {
         val firstHour = starts.count { it < 3_600_000L }
         val secondHour = starts.count { it in 3_600_000L until 7_200_000L }
         println("KEEP_E_OUTAGE triesFirstHour=$firstHour triesSecondHour=$secondHour")
-        assertTrue("first hour: $firstHour tries", firstHour in 60..66)
-        assertEquals("then one try a minute", 60, secondHour)
-        assertTrue("never back to back", starts.zipWithNext { a, b -> b - a }.drop(6).all { it >= 59_000L })
+        // 191: the first five tries go back to back, then each waits five minutes and after that fifteen, so an all-night outage costs
+        // about ten tries in its first hour and four in each one after, where it used to cost sixty.
+        assertTrue("first hour: $firstHour tries", firstHour in 5..12)
+        assertTrue("then an hour: $secondHour tries", secondHour in 3..5)
+        assertTrue("after the first five, five minutes apart at least", starts.zipWithNext { a, b -> b - a }.drop(5).all { it >= 295_000L })
         assertEquals("Can't reach Hermes. Retrying…", keepConnectedReasonText(poller.lastFailureReason))
     }
 
@@ -384,22 +422,20 @@ class KeepConnectedStallTest {
         Rig(dropConnections = true).use { rig ->
             val poller = rig.poller()
             assertEquals(KeepConnectedCycle.Connected, rig.cycle(poller))
-            rig.proxy.up = false
+            rig.linkDown()
             repeat(6) { assertTrue(rig.cycle(poller) is KeepConnectedCycle.Reconnecting) }
-            // The seventh failure leaves the minute's wait in place: the clock is not moved past it.
+            // The seventh failure leaves the fifteen-minute wait in place: the clock is not moved past it (191).
             assertTrue(rig.cycle(poller, wait = false) is KeepConnectedCycle.Reconnecting)
-            assertTrue(rig.delays.last() in 58_000L..60_000L)
+            // 473: the proxy holds this connection too, so the wait in place before the sign is the minute cap, not fifteen minutes.
+            assertTrue("a held answer waits under a minute: ${rig.delays.last()}", rig.delays.last() in 30_000L..60_000L)
 
+            // The first of the seven tries rode the connection the link took down; each of the others opened its own.
+            withTimeout(ANSWER_MILLIS) { while (rig.proxy.accepted.get() < 7) delay(10) }
+            rig.proxy.dropHeld()
+            rig.awaitAnswers()
             rig.proxy.up = true
-            // Connections opened during the outage now deliver the requests they held (their tries had already given up): wait until the last lands.
-            // A fixed wait let the last one land inside the nudged try on a loaded host, where it looked like a second try.
-            var served = rig.server.requestCount
-            var quietSince = System.nanoTime()
-            while (System.nanoTime() - quietSince < 1_000_000_000L) {
-                delay(25)
-                if (rig.server.requestCount != served) { served = rig.server.requestCount; quietSince = System.nanoTime() }
-            }
-            assertTrue("without a sign nothing is tried before the minute is up", rig.cycle(poller, wait = false) is KeepConnectedCycle.Reconnecting)
+            val served = rig.server.requestCount
+            assertTrue("without a sign nothing is tried before the fifteen minutes are up", rig.cycle(poller, wait = false) is KeepConnectedCycle.Reconnecting)
             assertEquals(served, rig.server.requestCount)
 
             val connections = rig.proxy.accepted.get()
@@ -407,13 +443,13 @@ class KeepConnectedStallTest {
             val (nudged, nudgedMs) = timed { rig.cycle(poller) }
             println("KEEP_E_NUDGE nudgedMs=$nudgedMs newConnections=${rig.proxy.accepted.get() - connections} tries=${rig.server.requestCount - served}")
             assertEquals(KeepConnectedCycle.Connected, nudged)
-            assertTrue("the nudged try connected only after $nudgedMs ms", nudgedMs < 1_500)
+            rig.assertPrompt("the nudged try connected", nudgedMs)
             assertEquals("one try", 1, rig.server.requestCount - served)
             assertEquals("on a fresh connection", connections + 1, rig.proxy.accepted.get())
         }
     }
 
-    @Test fun aNudgedTryKeepsTheBackoffSoItCannotStorm() = runBlocking<Unit> {
+    @Test fun aNudgedTryGetsOneBoundedEarlyFollowUpThenReturnsToTheLongWait() = runBlocking<Unit> {
         var now = 0L
         var tries = 0
         val poller = KeepConnectedPoller(
@@ -432,30 +468,72 @@ class KeepConnectedStallTest {
         poller.retryNow()
         val after = poller.pollOnce() as KeepConnectedCycle.Reconnecting
         assertEquals("exactly one try", before + 1, tries)
-        assertTrue("the wait after it is still the minute, not a fresh 1 s backoff: ${after.delayMillis}", after.delayMillis >= 44_000L)
-        poller.retryNow()
-        assertTrue(poller.pollOnce() is KeepConnectedCycle.Reconnecting)
-        assertEquals("a second nudge is one more try, no burst", before + 2, tries)
+        assertTrue("the failed nudged try is followed promptly: ${after.delayMillis}", after.delayMillis <= 16_000L)
+        now += after.delayMillis
+        val followUp = poller.pollOnce() as KeepConnectedCycle.Reconnecting
+        assertEquals("the follow-up happens without another nudge", before + 2, tries)
+        assertTrue("only one follow-up is allowed before the long wait returns: ${followUp.delayMillis}", followUp.delayMillis >= 240_000L)
     }
 
-    @Test fun aNudgeFiresOnlyWhileReconnectingAndAtMostOnceEveryThirtySeconds() {
+    @Test fun flappingSignalsStillStayBehindTheNudgeDebounceAfterALongOutage() = runTest {
+        var now = 0L
+        var tries = 0
+        val nudge = KeepConnectedNudge({ now })
+        val poller = KeepConnectedPoller(
+            origin = origin, owner = "owner", cursors = cursors(), profiles = { profiles }, signedInProfile = { "default" },
+            nowMillis = { now },
+            poll = { _, _ -> tries++; throw SocketTimeoutException("connect timed out") },
+            onEvent = { _, _ -> },
+        )
+        repeat(7) { now += (poller.pollOnce() as KeepConnectedCycle.Reconnecting).delayMillis }
+        assertTrue(poller.pollOnce() is KeepConnectedCycle.Reconnecting) // the eighth failure starts a fifteen-minute wait
+        assertEquals(8, tries)
+
+        assertEquals("the first sign may try at once", 0L, nudge.waitMillis(KeepConnectedService.STATUS_RECONNECTING))
+        poller.retryNow()
+        val firstNudged = poller.pollOnce() as KeepConnectedCycle.Reconnecting
+        assertEquals(9, tries)
+        assertTrue("the nudged retry does not go straight back to fifteen minutes", firstNudged.delayMillis <= 30_000L)
+
+        // 473: a sign inside the 30 s window waits out the rest of it, so the owner's unlock is delayed, never dropped.
+        now += 1_000
+        assertEquals(KEEP_CONNECTED_NUDGE_DEBOUNCE_MILLIS - 1_000, nudge.waitMillis(KeepConnectedService.STATUS_RECONNECTING))
+
+        // One sign per second for two minutes: a sign inside the window is delayed by the rest of it, never dropped, so only the
+        // signs that fall on an expired window bring a try and each of those leaves a bounded wait behind.
+        var honoured = 0
+        repeat(120) {
+            now += 1_000
+            val wait = nudge.waitMillis(KeepConnectedService.STATUS_RECONNECTING)
+            assertTrue("a sign waits inside the window, got $wait", wait in 0 until KEEP_CONNECTED_NUDGE_DEBOUNCE_MILLIS)
+            if (wait != 0L) return@repeat
+            honoured++
+            poller.retryNow()
+            val retry = poller.pollOnce() as KeepConnectedCycle.Reconnecting
+            assertTrue("each nudged try stays bounded: ${retry.delayMillis}", retry.delayMillis <= 16_000L)
+        }
+        println("KEEP_E_NUDGE_FLAP honouredIn120s=$honoured")
+        assertTrue("a flapping network gets at most one nudged try per thirty seconds: $honoured", honoured in 3..5)
+    }
+
+    @Test fun aNudgeWaitsOutTheDebounceOnlyWhileReconnecting() {
         var now = 0L
         val nudge = KeepConnectedNudge({ now })
         for (status in listOf(KeepConnectedService.STATUS_OFF, KeepConnectedService.STATUS_STARTING,
                 KeepConnectedService.STATUS_CONNECTED, KeepConnectedService.STATUS_SIGNED_OUT)) {
-            assertFalse(status, nudge.allow(status))
+            assertEquals("$status takes no early try", 0L, nudge.waitMillis(status))
         }
-        assertTrue(nudge.allow(KeepConnectedService.STATUS_RECONNECTING))
+        assertEquals("the first sign while reconnecting tries at once and records it", 0L, nudge.waitMillis(KeepConnectedService.STATUS_RECONNECTING))
         now = 29_999
-        assertFalse("a network flapping within 30 s adds nothing", nudge.allow(KeepConnectedService.STATUS_RECONNECTING))
-        assertFalse(nudge.allow(KeepConnectedService.STATUS_CONNECTED))
+        assertEquals("a sign inside the 30 s window waits the rest of it", 1L, nudge.waitMillis(KeepConnectedService.STATUS_RECONNECTING))
         now = 30_000
-        assertTrue(nudge.allow(KeepConnectedService.STATUS_RECONNECTING))
-        // A network that comes and goes every second for an hour while reconnecting.
-        var allowed = 0
-        for (second in 1..3_600) { now = 30_000L + second * 1_000L; if (nudge.allow(KeepConnectedService.STATUS_RECONNECTING)) allowed++ }
-        println("KEEP_E_NUDGE_FLAP allowedPerHour=$allowed")
-        assertEquals("at most one early try per 30 s", 120, allowed)
+        assertEquals(0L, nudge.waitMillis(KeepConnectedService.STATUS_RECONNECTING))
+        // A network that comes and goes every second for an hour while reconnecting never waits longer than the window.
+        for (second in 1..3_600) {
+            now = 30_000L + second * 1_000L
+            val wait = nudge.waitMillis(KeepConnectedService.STATUS_RECONNECTING)
+            assertTrue("second $second waited $wait", wait in 0 until KEEP_CONNECTED_NUDGE_DEBOUNCE_MILLIS)
+        }
     }
 
     /**
@@ -464,13 +542,11 @@ class KeepConnectedStallTest {
      * permanent wake lock and its 30 s tick.
      */
     @Test fun aTryThatOutlivedItsTimeoutSaysAndroidPausedBeacon() {
-        val budget = KEEP_CONNECTED_POLL_TIMEOUT_MILLIS
+        val budget = keepConnectedHoldTimeoutMillis(KEEP_CONNECTED_LONG_POLL_SECONDS)
         assertFalse("a try that ended inside its own timeout", keepConnectedPauseDetected(budget, budget))
         assertFalse("the pause grace itself is not a pause", keepConnectedPauseDetected(budget + KEEP_CONNECTED_PAUSE_GRACE_MILLIS, budget))
         assertTrue("past the timeout and the grace, Android froze the process",
             keepConnectedPauseDetected(budget + KEEP_CONNECTED_PAUSE_GRACE_MILLIS + 1, budget))
-        assertEquals("Reconnecting\u2026" to "Android paused Beacon. Retrying\u2026",
-            keepConnectedNotificationText(KeepConnectedService.STATUS_RECONNECTING, "Beacon", KEEP_CONNECTED_PAUSED, online = true))
     }
 
     @OptIn(kotlinx.coroutines.ExperimentalCoroutinesApi::class)

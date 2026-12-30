@@ -184,6 +184,7 @@ def test_the_sign_in_tap_after_an_approved_fill_asks_nothing_more_even_declared_
 
 def test_any_submit_of_the_filled_form_is_covered_but_not_in_another_app_after_the_window_or_in_another_task(phone):  # noqa: F811
     tools, approvals, world, api = phone
+    approvals.set_policy('owner', ask='every_action')  # R2 #436: an account submit asks at this level only
     from test_agent_phone_tools import PKG
     world.xml = login_page('Continue')
     assert run(tools, action='fill', handle='vault_login')['success'] is True
@@ -201,11 +202,14 @@ def test_any_submit_of_the_filled_form_is_covered_but_not_in_another_app_after_t
     assert run(tools, action='fill', handle='vault_login')['success'] is True
     world.after_input, world.outcome = screen_xml(node(text='Signed in')), 'success'
     tapped, seen = submit_after_fill(tools, approvals, world, 'Continue')
-    assert seen == [] and tapped['approved_by_owner'] is False  # this task, this app, inside the window
+    # This task, this app, inside the window: the cover drops the agent's own account word, so the question names "Every action"'s
+    # plain step instead (R2 #436).
+    assert len(seen) == 1 and seen[0]['risk'] == 'other' and tapped['success']
 
 
 def test_a_real_account_change_still_asks_after_a_fill(phone):  # noqa: F811
     tools, approvals, world, api = phone
+    approvals.set_policy('owner', ask='every_action')  # R2 #436: an account submit asks at this level only
     world.xml = login_page('Confirm sign out')
     assert run(tools, action='fill', handle='vault_login')['success'] is True
     tapped, seen = submit_after_fill(tools, approvals, world, 'Confirm sign out', risk=None)
@@ -219,10 +223,11 @@ def test_the_fill_covers_one_submit_never_a_later_save_on_another_page(phone):  
     """An identifier-first fill is not settled by its Next (no password field), so it still waits when the agent goes on to a
     profile page: that page's Save, said to change the account, asks."""
     tools, approvals, world, api = phone
+    approvals.set_policy('owner', ask='every_action')  # R2 #436: an account submit asks at this level only
     world.xml = identifier_page('')
     assert run(tools, action='fill', handle='vault_login')['success'] is True
     tapped, seen = submit_after_fill(tools, approvals, world, 'Next')
-    assert seen == [] and tapped['approved_by_owner'] is False  # the fill's own submit
+    assert len(seen) == 1 and seen[0]['risk'] == 'other'  # the fill's own submit: no account word, only the level's step
     world.xml = screen_xml(node('android.widget.EditText', desc='display name', bounds=FIELD), node(text='Save', bounds=(63, 700, 1017, 826)))
     tapped, seen = submit_after_fill(tools, approvals, world, 'Save')
     assert len(seen) == 1 and seen[0]['risk'] == 'account'
@@ -232,10 +237,11 @@ def test_a_next_that_declares_nothing_still_spends_the_cover(phone):  # noqa: F8
     """The tool-driven Next of blocks 11-12 declared nothing; it is still the fill's one covered submit, so a later Save that
     says it changes the account asks, even on a page with the same email field."""
     tools, approvals, world, api = phone
+    approvals.set_policy('owner', ask='every_action')  # R2 #436: an account submit asks at this level only
     world.xml = identifier_page('')
     assert run(tools, action='fill', handle='vault_login')['success'] is True
     tapped, seen = submit_after_fill(tools, approvals, world, 'Next', risk=None)
-    assert seen == []
+    assert len(seen) == 1 and seen[0]['risk'] == 'other'  # the covered submit: the level's plain step
     world.xml = screen_xml(node('android.widget.EditText', desc='email', bounds=FIELD), node(text='Save', bounds=(63, 700, 1017, 826)))
     tapped, seen = submit_after_fill(tools, approvals, world, 'Save')
     assert len(seen) == 1 and seen[0]['risk'] == 'account'
@@ -244,6 +250,7 @@ def test_a_next_that_declares_nothing_still_spends_the_cover(phone):  # noqa: F8
 def test_the_cover_is_for_the_form_the_fill_filled(phone):  # noqa: F811
     """A fill never submitted (the app signed in by itself, or the agent moved on) covers no other page's submit."""
     tools, approvals, world, api = phone
+    approvals.set_policy('owner', ask='every_action')  # R2 #436: an account submit asks at this level only
     world.xml = login_page()
     assert run(tools, action='fill', handle='vault_login')['success'] is True
     world.xml = screen_xml(node('android.widget.EditText', desc='display name', bounds=FIELD), node(text='Save', bounds=(63, 700, 1017, 826)))
@@ -262,11 +269,12 @@ def test_the_fill_covers_only_the_agents_word_every_action_still_asks(phone):  #
 
 def test_the_fill_covers_its_submit_in_the_classifiers_other_languages(phone):  # noqa: F811
     tools, approvals, world, api = phone
+    approvals.set_policy('owner', ask='every_action')  # R2 #436: an account submit asks at this level only
     for label in ('Weiter', '次へ', 'ادامه'):
         world.xml = login_page(label)
         assert run(tools, action='fill', handle='vault_login')['success'] is True
         tapped, seen = submit_after_fill(tools, approvals, world, label)
-        assert seen == [] and tapped['approved_by_owner'] is False, label
+        assert len(seen) == 1 and seen[0]['risk'] == 'other', label  # the cover, not the agent's account word
 
 
 SIGN_INS = ('Sign in', 'Sign-in', 'Sign in.', 'Log in', 'Login', 'تسجيل الدخول', 'Se connecter', 'Connexion', 'Iniciar sesión',
@@ -280,24 +288,27 @@ ACCOUNT_CHANGES = ('Sign out', 'Log out', 'Change password', 'Delete account', '
 
 def test_a_sign_in_after_an_approved_fill_asks_nothing_in_any_language_the_classifier_reads(phone):  # noqa: F811
     """One mechanism (PHONEFIX-121 P3-5): the fill's own cover. A sign-in label alone no longer drops the agent's `account`, so
-    each sign-in word is proven where the cover applies: the submit of the form an approved fill filled."""
+    each sign-in word is proven where the cover applies: the submit of the form an approved fill filled. Read under "Every
+    action", where an account submit asks (R2 #436)."""
     tools, approvals, world, api = phone
+    approvals.set_policy('owner', ask='every_action')
     from test_agent_phone_tools import index_of, screen_of
+    every = 'every_action'
     for label in SIGN_INS:
         world.xml = login_page(label)
         assert run(tools, action='fill', handle='vault_login')['success'] is True, label
         tapped, seen = submit_after_fill(tools, approvals, world, label)
-        assert seen == [] and tapped['approved_by_owner'] is False, label
+        assert len(seen) == 1 and seen[0]['risk'] == 'other', label  # the cover, not the agent's account word
     for label in SIGN_INS:  # with no fill behind it, the agent's own word stands
         screen = screen_of(tools, screen_xml(node(text=label)))
-        assert tools.assess(screen, 'tap', index_of(screen, label), declared='account')[0] == 'account', label
+        assert tools.assess(screen, 'tap', index_of(screen, label), declared='account', ask_level=every)[0] == 'account', label
     for label in ACCOUNT_CHANGES:
         screen = screen_of(tools, screen_xml(node(text=label)))
         target = index_of(screen, label)
-        assert tools.assess(screen, 'tap', target, declared='account')[0] in ('account', 'delete'), label
+        assert tools.assess(screen, 'tap', target, declared='account', ask_level=every)[0] in ('account', 'delete'), label
     for label in NOT_SIGN_INS + ('Edit profile',):
         screen = screen_of(tools, screen_xml(node(text=label)))
-        assert tools.assess(screen, 'tap', index_of(screen, label), declared='account')[0] is not None, label  # it still asks
+        assert tools.assess(screen, 'tap', index_of(screen, label), declared='account', ask_level=every)[0] in ('account', 'delete', 'install'), label
 
 
 def tools_host(world):

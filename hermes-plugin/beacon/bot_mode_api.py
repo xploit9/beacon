@@ -4,8 +4,9 @@ import hashlib
 import json
 import math
 import re
+import sqlite3
 import unicodedata
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, suppress
 from fastapi import APIRouter, HTTPException, Request
 
 CANONICAL_TITLE = 'Bot Chat'
@@ -232,11 +233,6 @@ def build_router(identity, body, native, principal_for):
                 raise HTTPException(503, 'The new name was not confirmed. Refresh before retrying.')
             return result
 
-    @router.post('/space/{rid}/members')
-    async def set_members(rid: str, request: Request):
-        await room(request, rid)
-        raise HTTPException(409, 'This Hermes version cannot change bots in an existing space. Create another space with the bots you need; this space and its history are kept.')
-
     @router.post('/space/{rid}/delete')
     async def delete_space(rid: str, request: Request):
         owner, provider, profile, cfg = await asyncio.to_thread(identity, request)
@@ -313,6 +309,7 @@ def build_router(identity, body, native, principal_for):
             raise HTTPException(409, 'This native action is no longer pending; refresh')
         if not (await capabilities(owner, provider, profile))['approval']:
             raise HTTPException(409, 'Native shared-space approval is unavailable; refresh')
+        # On this route Hermes reads a card with several jobs without a list as every job; it also keeps the room's Stop check.
         result = await rpc(owner, provider, profile, 'groups.approve', room_id=rid, task_id=value['task_id'],
                            member_id=value['member_id'], request_id=value['request_id'],
                            execution_generation=value['execution_generation'], choice=value['choice'])
@@ -332,17 +329,18 @@ def build_router(identity, body, native, principal_for):
             return native.verify(owner, provider, bot, stored, principal=principal) if principal else native.verify(owner, provider, bot, stored)
         def owned(stored):
             """The host stamps a chat made through any login with its owner subject; Beacon's own record of it names this login.
-            A chat left empty by an open that stopped before that record is given it here; one with history, or another's, is not."""
-            try:
-                return verified(stored)
-            except LookupError:
-                if not (principal and native.adopt_unused(owner, provider, bot, stored, principal)):
-                    raise
-                return verified(stored)
+            The chat Hermes itself listed for this login under the exact title is given that record here, at every open, so an
+            adoption made before this Hermes' kind was known heals; another subject's stamp, or one already recorded for
+            another login, is not."""
+            if principal:
+                with suppress(sqlite3.Error):  # a store held by another writer for a moment does not close a chat already recorded
+                    native.adopt_host_stamped(owner, provider, bot, stored, principal)
+            return verified(stored)
         # Native exact-title registry is the authority; no saved chat-pointer mirror.
         def canonical():
             def lookup():
-                rows = native.rpc(owner, provider, 'session.list', {'profile': bot, 'title': CANONICAL_TITLE, 'include_hidden': True, 'limit': 200}).get('sessions', [])
+                # Asked as this login, so the row Hermes answers is the row this login may open.
+                rows = native.rpc(owner, provider, 'session.list', {'profile': bot, 'title': CANONICAL_TITLE, 'include_hidden': True, 'limit': 200}, *((principal,) if principal else ())).get('sessions', [])
                 match = next((r for r in rows if (r.get('root_title') or r.get('title')) == CANONICAL_TITLE), None)
                 if match:
                     stored = match.get('resolved_id') or match['id']

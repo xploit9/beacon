@@ -1,24 +1,24 @@
 package dev.hermes.android.uiux.chat
 
 import dev.hermes.android.PREVIEW_PREFETCH_ROWS
+import dev.hermes.android.data.SearchQuery
+import dev.hermes.android.data.SearchText
 import dev.hermes.android.previewPrefetchTargets
 import dev.hermes.android.ui.ChatGlance
 import dev.hermes.android.ui.ChatGlances
 import dev.hermes.android.ui.ChatStrings
 import dev.hermes.android.ui.chatPreviewLine
 import dev.hermes.android.ui.conversationMenuGroups
-import dev.hermes.android.ui.findRanges
-import dev.hermes.android.ui.friendlyToolNames
 import dev.hermes.android.ui.historySourceFilterShown
 import dev.hermes.android.ui.savedConversation
-import dev.hermes.android.ui.toolCardName
 import dev.hermes.android.ui.toolDetails
-import dev.hermes.android.ui.toolDisplayName
+import dev.hermes.android.ui.toolCardName
+import dev.hermes.android.ui.toolPlainNames
 import dev.hermes.android.ui.toolFieldLabel
 import dev.hermes.android.ui.toolFields
 import dev.hermes.android.ui.toolStepsSummary
 import dev.hermes.android.ui.transcriptStatusShown
-import dev.hermes.android.withPrefetchedPreview
+import dev.hermes.android.ui.withPrefetchedPreview
 import org.json.JSONArray
 import org.json.JSONObject
 import org.junit.Assert.assertEquals
@@ -33,10 +33,10 @@ class ChatLaneTest {
     private fun tool(name: String, args: Any? = null) = JSONObject().put("name", name).apply { args?.let { put("arguments", it) } }
 
     @Test fun findMarksEveryMatchIgnoringCaseWithoutOverlap() {
-        assertEquals(listOf(0..3, 11..14), findRanges("Fact and a fact", "FACT"))
-        assertEquals(listOf(0..1, 2..3), findRanges("aaaa", "aa"))
-        assertEquals(emptyList<IntRange>(), findRanges("anything", "  "))
-        assertEquals(emptyList<IntRange>(), findRanges("short", "longer than the text"))
+        assertEquals(listOf(0..3, 11..14), SearchQuery("FACT").ranges(SearchText("Fact and a fact")))
+        assertEquals(listOf(0..1, 2..3), SearchQuery("aa").ranges(SearchText("aaaa")))
+        assertEquals(emptyList<IntRange>(), SearchQuery("").ranges(SearchText("anything")))
+        assertEquals(emptyList<IntRange>(), SearchQuery("longer than the text").ranges(SearchText("short")))
     }
 
     @Test fun theSourceFilterOnlyOffersAChoice() {
@@ -56,9 +56,11 @@ class ChatLaneTest {
     @Test fun offlineTheBannerAloneSaysTheChatIsSaved() {
         assertFalse(transcriptStatusShown("Saved copy · reconnect to update", streaming = false, connected = false))
         assertFalse(transcriptStatusShown("Saved copy · reconnecting", streaming = false, connected = false))
+        assertFalse("Connected, the chat is about to be read: nothing to reconnect", transcriptStatusShown("Saved copy · reconnect to update", streaming = false, connected = true))
         assertTrue("Online, a failed refresh still shows", transcriptStatusShown("Saved copy · couldn't refresh", streaming = false, connected = true))
         assertTrue(transcriptStatusShown("Couldn't load this chat · retry", streaming = false, connected = false))
         assertFalse("A running turn speaks in its live row", transcriptStatusShown("Sending", streaming = true, connected = true))
+        assertFalse("Only the live row speaks during send", transcriptStatusShown("Sending", streaming = false, connected = true))
         assertFalse(transcriptStatusShown("", streaming = false, connected = true))
     }
 
@@ -111,10 +113,10 @@ class ChatLaneTest {
         assertEquals("Ti chiama", toolCardName(tool("beacon_call_user"), translate = { if (it == "Call you") "Ti chiama" else it }))
         assertEquals("Hermes' meta-tool names the tool it ran", "Call you", toolCardName(tool("tool_call", JSONObject().put("name", "beacon_call_user"))))
         assertEquals("Web search", toolCardName(tool("web_search")))
-        assertEquals("Search inbox · Personal e altri 1", toolDisplayName(tool("tool_call", JSONObject().put("calls", JSONArray()
+        assertEquals("Search inbox · Personal e altri 1", toolCardName(tool("tool_call", JSONObject().put("calls", JSONArray()
             .put(JSONObject().put("name", "mcp__personal__search_inbox")).put(JSONObject().put("name", "mcp__personal__list_tasks")))), andMore = "e altri {0}"))
         assertEquals("1 step · Call you", toolStepsSummary(listOf(tool("beacon_call_user"))))
-        assertTrue("Every plain name is checked for translations", ChatStrings.containsAll(friendlyToolNames.values))
+        assertTrue("Every plain name is checked for translations", ChatStrings.containsAll(toolPlainNames.values))
     }
 
     private val profile = "personal"

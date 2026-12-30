@@ -36,7 +36,6 @@ class CommandsPageGapsUiTest {
         compose.onNodeWithTag("settings-skeleton").assertIsDisplayed()
         compose.onNodeWithText("No matching commands").assertDoesNotExist()
         compose.onNodeWithText("Retry").assertDoesNotExist()
-        compose.onNodeWithTag("commands-list").assertDoesNotExist()
     }
 
     @Test fun aFailedReadSaysWhyAndRetryReadsAgainWithoutShowingAnEmptyList() = withClientlessVm(compose) { vm ->
@@ -54,7 +53,7 @@ class CommandsPageGapsUiTest {
     @Test fun theListHidesTerminalOnlyCommandsAndSearchNarrowsIt() = withClientlessVm(compose) { vm ->
         show(vm)
         serve(vm, catalog)
-        compose.onNodeWithTag("commands-list").assertIsDisplayed()
+        compose.onNodeWithTag("commands-section:other").assertIsDisplayed()
         compose.onNodeWithText("/tide").assertIsDisplayed()
         compose.onNodeWithText("Show the moon phase").assertIsDisplayed()
         compose.onNodeWithText("/redraw").assertDoesNotExist()
@@ -71,7 +70,7 @@ class CommandsPageGapsUiTest {
         serve(vm, catalog)
         search().performTextReplacement("zzz")
         compose.onNodeWithText("No matching commands").assertIsDisplayed()
-        compose.onNodeWithTag("commands-list").assertDoesNotExist()
+        compose.onNodeWithTag("commands-section:other").assertDoesNotExist()
         compose.onNodeWithText("Clear search").performClick()
         compose.onNodeWithText("No matching commands").assertDoesNotExist()
         compose.onNodeWithText("/tide").assertIsDisplayed()
@@ -100,12 +99,11 @@ class CommandsPageGapsUiTest {
         compose.onNodeWithContentDescription("Refresh commands").assertIsEnabled()
     }
 
-    @Test fun aTappedCommandIsPreparedInChatAndNeverSent() = withClientlessVm(compose) { vm ->
+    @Test fun aTappedCommandIsPickedForChatAndOpensIt() = withClientlessVm(compose) { vm ->
         show(vm)
         serve(vm, catalog)
         compose.onNode(hasClickAction() and hasText("/tide")).performClick()
-        compose.waitUntil(5_000) { vm.composer.value.text == "/tide " }
-        assertEquals("/tide ", vm.composer.value.text)
+        compose.waitUntil(5_000) { vm.pickedCommand == "tide" }
         assertEquals("Chat", vm.ui.value.tab)
     }
 }

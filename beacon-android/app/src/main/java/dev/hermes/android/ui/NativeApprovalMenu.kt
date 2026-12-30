@@ -18,13 +18,16 @@ import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.semantics.selected
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.semantics.stateDescription
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import dev.hermes.android.BeaconViewModel
+import dev.hermes.android.ChatState
 import dev.hermes.android.core.*
 import dev.hermes.android.data.nativeApprovalModes
 import dev.hermes.android.data.appErrorText
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.flow.distinctUntilChangedBy
 import kotlin.coroutines.ContinuationInterceptor
 import kotlin.coroutines.CoroutineContext
 import kotlinx.coroutines.launch
@@ -68,18 +71,26 @@ internal fun approvalFromProjection(raw: JSONObject, setting: JSONObject?, chat:
         "session_status_known" to true, "session_bypass" to raw.getBoolean("yolo"), "_stale" to true)
 }
 
+/** Everything the shield and its menu read of the chat, and the plain fields read beside it, which tell nobody when they change. */
+private fun shieldFacts(vm: BeaconViewModel, chat: ChatState): List<Any?> = listOf(chat.sessionId, chat.raw, chat.messages.isEmpty(),
+    chat.streamId.isBlank(), chat.projectionReady, vm.client, vm.authenticatedScope(), vm.restoredScope())
+
 /** Composer shield adapts Hermes Relay's session-info approval-bypass indicator. */
 @Composable internal fun NativeApprovalMenu(vm: BeaconViewModel, enabled: Boolean) {
     val data by vm.data.collectAsStateWithLifecycle()
     val refreshing by vm.refreshing.collectAsStateWithLifecycle()
     val ui by vm.ui.collectAsStateWithLifecycle()
-    val chat by vm.chat.collectAsStateWithLifecycle()
+    // S1: this read is not one of [BeaconViewModel.load]'s page reads, so a door that refused it asks again only when this says so.
+    val doorEpoch by vm.doorTakenEpoch.collectAsStateWithLifecycle()
+    // A streamed word changes the reply, not one fact read here, so the shield is not redrawn for it.
+    val chat by remember(vm) { vm.chat.distinctUntilChangedBy { shieldFacts(vm, it) } }.collectAsStateWithLifecycle(remember(vm) { vm.chat.value })
     val pending by vm.conversationPending.collectAsStateWithLifecycle()
     val capturedClient = vm.client
     val capturedScope = vm.authenticatedScope()?.takeIf { it.origin == ui.origin && it.owner == ui.owner && it.profile == ui.profile && it.session == chat.sessionId }
+    val haptics = rememberBeaconHaptics()
     val scope = rememberCoroutineScope { MainUiDispatcher }
     var open by remember(capturedClient, capturedScope) { mutableStateOf(false) }
-    var confirmYolo by remember(capturedClient, capturedScope) { mutableStateOf(false) }
+    var saveError by remember(capturedClient, capturedScope) { mutableStateOf("") }
     var saving by remember(capturedClient, capturedScope) { mutableStateOf(false) }
     val busy = saving || "${capturedScope?.key}|/api/approval/mode" in pending || "${capturedClient?.scope?.key}|/api/profile/approval-mode" in pending
     val key = "picker:approvals"
@@ -100,72 +111,97 @@ internal fun approvalFromProjection(raw: JSONObject, setting: JSONObject?, chat:
     val selection = shownApprovalSelection(chatApprovalSelection(record, displayOwner?.key, capturedScope?.session, newChat, chosenYolo), loading || busy, askedSelection)
     val runtimeSession = chat.raw.string("runtime_session_id")
     val reloadNotice = uiText("Refresh Approvals in this chat before changing it.")
-    val skippedNotice = uiText("Approvals skipped for this chat")
-    val restoredNotice = uiText("Approvals back on for this chat")
-    LaunchedEffect(capturedClient, capturedScope, ui.connected, chat.projectionReady, runtimeSession, busy) {
+    LaunchedEffect(capturedClient, capturedScope, ui.connected, chat.projectionReady, runtimeSession, busy, doorEpoch) {
         // A passive REST history has no runtime; painting its shield must not resume one.
         if (ui.connected && capturedScope != null && chat.projectionReady && !busy) vm.loadChatApprovals(passive = runtimeSession.isBlank())
     }
     fun applyYolo(turnOn: Boolean) {
-        if (saving || "${capturedScope?.key}|/api/approval/mode" in vm.conversationPending.value) return
-        // The last read is enough to choose from: the action below reads the live mode again and refuses a change that no longer matches.
-        if (!enabled || record == null || profileMode !in nativeApprovalModes || profileMode == "off" || capturedClient == null || capturedScope == null || vm.client !== capturedClient || vm.authenticatedScope() != capturedScope) {
-            vm.notice(reloadNotice); return
+        if (!enabled || record == null || profileMode !in nativeApprovalModes || profileMode == "off" ||
+            capturedClient == null || capturedScope == null || vm.client !== capturedClient || vm.authenticatedScope() != capturedScope) {
+            saveError = reloadNotice
+            return
         }
-        saving = true
         askedYolo = turnOn
-        // The shield already shows the choice; the menu closes at the tap and the action's refusal puts the old one back.
+        saveError = ""
         open = false
+        if (saving) return
+        saving = true
         vm.storeData(triedKey, JSONObject())
-        val job = vm.action("/api/approval/mode", json("yolo" to turnOn, "session_id" to capturedScope.session, "scope_key" to capturedScope.key), refresh = false,
-            successNotice = if (turnOn) skippedNotice else restoredNotice) { _, result -> vm.storeData(chosenKey, json("yolo" to turnOn)); vm.storeData(key, result) }
-        scope.launch { try { job.join() } finally { saving = false; askedYolo = null } }
+        scope.launch {
+            fun current() = vm.client === capturedClient && vm.authenticatedScope() == capturedScope
+            try {
+                var next = turnOn
+                while (current()) {
+                    val job = vm.action("/api/approval/mode",
+                        json("yolo" to next, "session_id" to capturedScope.session, "scope_key" to capturedScope.key),
+                        refresh = false, showFailure = false,
+                        onFailure = {
+                            if (current() && askedYolo == next) {
+                                saveError = appErrorText(it)
+                                open = true
+                            }
+                        },
+                    ) { _, result ->
+                        vm.storeData(chosenKey, json("yolo" to next))
+                        vm.storeData(key, result)
+                    }
+                    job.join()
+                    val latest = askedYolo
+                    if (latest == null || latest == next) break
+                    next = latest
+                }
+            } finally {
+                saving = false
+                askedYolo = null
+            }
+        }
     }
     Box {
         val description = shieldDescription(selection, uiText("Approvals"), uiText(approvalChoiceLabel(selection)))
         // The menu opens on the answer already on screen; the quiet effect above and the action's fresh check keep it honest.
         IconButton(onClick = { open = true },
-            enabled = enabled && capturedClient != null && capturedScope != null && !busy,
-            modifier = Modifier.size(48.dp).testTag("composer-approvals").semantics { contentDescription = description }) {
+            enabled = enabled && capturedClient != null && capturedScope != null,
+            modifier = Modifier.size(48.dp).testTag("composer-approvals").semantics {
+                contentDescription = description
+                if (saveError.isNotBlank()) stateDescription = saveError
+            }) {
             ApprovalShield(selection)
         }
-        GlassDropdownMenu(open, { open = false }, modifier = Modifier.heightIn(max = 360.dp).testTag("approvals-menu")) {
-            DropdownMenuItem({ Text(uiText("Approvals in this chat")) }, {}, enabled = false)
-            if (loading || busy) DropdownMenuItem({ Text(uiText(if (busy) "Saving…" else "Checking…")) }, {}, enabled = false)
-            if (record == null && !loading) DropdownMenuItem({ Text(uiText("Couldn't load approvals")) }, { vm.loadChatApprovals(passive = false, force = true) })
+        GlassDropdownMenu(open, { open = false }, modifier = Modifier.heightIn(max = 360.dp).width(MENU_WIDTH).testTag("approvals-menu")) {
+            // The title says what is under way or failed: a row of its own would push the choices from under the finger.
+            val failed = record == null && !loading && !busy
+            DropdownMenuItem({ Text(uiText(if (busy) "Saving…" else if (loading && record == null) "Checking…" else if (failed) "Couldn't load approvals" else "Approvals in this chat"), maxLines = 1, overflow = androidx.compose.ui.text.style.TextOverflow.Ellipsis) }, { vm.loadChatApprovals(passive = false, force = true) }, enabled = failed)
             if (profileMode == "off") DropdownMenuItem({ Text(uiText("Approvals are off")) }, {}, enabled = false)
             // A saved answer is the first frame. A write re-reads Hermes before it changes anything (BeaconViewModel.action).
-            val choicesEnabled = enabled && !busy && record != null && profileMode in nativeApprovalModes && profileMode != "off"
+            if (saveError.isNotBlank()) Text(uiText(saveError), Modifier.widthIn(max = 268.dp).padding(horizontal = 14.dp, vertical = 6.dp)
+                .testTag("composer-approval-error"), color = MaterialTheme.colorScheme.error, style = MaterialTheme.typography.bodySmall)
+            val choicesEnabled = enabled && (!busy || saving) && record != null && profileMode in nativeApprovalModes && profileMode != "off"
             // Hermes keeps only YOLO per chat; Manual or Auto is the profile's mode and is changed in Profiles.
             if (profileMode != "off") listOf("ask", "yolo").forEach { choice ->
                 val isSelected = if (choice == "ask") selection in setOf("manual", "smart") else selection == "yolo"
                 DropdownMenuItem(
-                    text = { Column {
-                        Text(uiText(approvalChoiceLabel(if (choice == "ask") profileMode else "yolo")))
-                    } },
+                    text = { Text(uiText(approvalChoiceLabel(if (choice == "ask") profileMode else "yolo"))) },
                     leadingIcon = { ApprovalShield(if (choice == "ask") profileMode else "yolo") },
                     trailingIcon = { if (isSelected) Icon(Icons.Rounded.Check, uiText("Selected")) },
                     enabled = choicesEnabled,
                     modifier = Modifier.testTag("approval-$choice").semantics { selected = isSelected },
                     onClick = { when {
                         isSelected -> open = false
-                        choice == "yolo" -> { open = false; confirmYolo = true }
-                        else -> applyYolo(false)
+                        else -> { haptics.toggled(choice == "yolo"); applyYolo(choice == "yolo") }
                     } },
                 )
             }
         }
     }
-    if (confirmYolo) AlertDialog(onDismissRequest = { confirmYolo = false }, title = { Text(uiText("Skip approvals for this chat?")) },
-        text = { Text(assistantText("Beacon won’t ask before acting in this chat until you switch this off.")) },
-        confirmButton = { TextButton({ confirmYolo = false; applyYolo(true) }) { Text(uiText("Skip approvals")) } },
-        dismissButton = { TextButton({ confirmYolo = false }) { Text(uiText("Cancel")) } })
+
 }
 
 /** Profile-only policy lives in Settings; the chat menu can only toggle its own bypass. */
 @Composable internal fun ProfileApprovalSettings(vm: BeaconViewModel) {
     val ui by vm.ui.collectAsStateWithLifecycle()
     val data by vm.data.collectAsStateWithLifecycle()
+    // S1: this read is not one of [BeaconViewModel.load]'s page reads, so a door that refused it asks again only when this says so.
+    val doorEpoch by vm.doorTakenEpoch.collectAsStateWithLifecycle()
     val target by vm.settingsProfile.collectAsStateWithLifecycle()
     val selecting by vm.settingsProfileSelecting.collectAsStateWithLifecycle()
     val active = vm.settingsProfileClient()
@@ -182,7 +218,6 @@ internal fun approvalFromProjection(raw: JSONObject, setting: JSONObject?, chat:
     // Before the client exists (a cold start, or offline) the saved answer of the signed-in profile shows; its saving waits for the client.
     val shownScope = active?.scope ?: if (target.isBlank()) vm.restoredScope() else null
     val value = data[key]?.takeIf { it.string("scope_key") == shownScope?.key }
-    val updatedNotice = uiText("Profile approvals updated")
     fun refresh() {
         val captured = active ?: return
         val generation = ++readGeneration
@@ -203,7 +238,7 @@ internal fun approvalFromProjection(raw: JSONObject, setting: JSONObject?, chat:
             }
         }
     }
-    LaunchedEffect(active, version, target, ui.connected) { if (ui.connected) refresh() }
+    LaunchedEffect(active, version, target, ui.connected, doorEpoch) { if (ui.connected) refresh() }
     fun save(mode: String) {
         if (active != null && vm.settingsProfileCurrent(active, version) && !saving) {
             saving = true
@@ -214,13 +249,6 @@ internal fun approvalFromProjection(raw: JSONObject, setting: JSONObject?, chat:
                 try {
                     vm.authorizeSettingsProfile(active, active.scope.profile)
                     if (!vm.settingsProfileCurrent(active, version)) return@launch
-                    val fresh = c.get("/api/profile/approval-mode")
-                    if (!vm.settingsProfileCurrent(active, version)) return@launch
-                    if (fresh.string("scope_key") != active.scope.key || fresh.string("value") != value?.string("value")) {
-                        if (fresh.string("scope_key") == active.scope.key) vm.storeData(key, fresh)
-                        failed = true
-                        return@launch
-                    }
                     val result = c.post("/api/profile/approval-mode", json("mode" to mode, "scope_key" to active.scope.key))
                     if (vm.settingsProfileCurrent(active, version)) {
                         vm.screens.invalidate(active.scope, "/api/profile/approval-mode")
@@ -228,7 +256,6 @@ internal fun approvalFromProjection(raw: JSONObject, setting: JSONObject?, chat:
                         vm.screens.set(active.scope, key, result, "/api/profile/approval-mode")
                         vm.storeData(key, result)
                         if (vm.client?.scope == active.scope) vm.loadChatApprovals(force = true)
-                        vm.notice(updatedNotice)
                     }
                 } catch (e: Exception) {
                     if (e is CancellationException) throw e
@@ -244,11 +271,11 @@ internal fun approvalFromProjection(raw: JSONObject, setting: JSONObject?, chat:
     SettingsSection(title = uiText("Approvals"), testTag = "profile-approvals") {
         when {
             // Nothing read yet for this profile: Retry replaces the choice; the first read shows a placeholder, never a bare spinner.
-            value == null && failed -> SettingsErrorRow(uiText("Couldn't load approvals"), { refresh() }, uiText("Retry"), retryTestTag = "profile-approvals-retry")
+            value == null && failed -> ReadErrorRow("Couldn't load approvals", { refresh() }, "profile-approvals-retry")
             value == null -> SettingsSkeletonRows(1)
             else -> {
-                if (busy || loading) LinearProgressIndicator(Modifier.fillMaxWidth().height(2.dp).testTag("profile-approvals-loading"))
-                if (failed) { SettingsErrorRow(uiText("Couldn't load approvals"), { refresh() }, uiText("Retry"), retryTestTag = "profile-approvals-retry"); SettingsDivider() }
+                if (busy || loading) GoldThread(true, Modifier.fillMaxWidth(), testTag = "profile-approvals-loading")
+                if (failed) { ReadErrorRow("Couldn't load approvals", { refresh() }, "profile-approvals-retry"); SettingsDivider() }
                 // "Off" is not a segment, so neither shows selected; choosing Manual or Auto turns approvals back on.
                 if (profileApprovalsOff(mode)) Row(Modifier.fillMaxWidth().padding(start = 16.dp, top = 12.dp, end = 16.dp)) { SettingsStatusPill(SettingsStatus.Error, uiText("Approvals off"), testTag = "profile-approvals-off") }
                 SettingsChoiceRow(uiText("Hermes commands"), mode, ProfileApprovalChoices, ::save, icon = Icons.Rounded.FrontHand,

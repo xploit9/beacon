@@ -13,6 +13,7 @@ from test_mobile import harness, load_private  # noqa: F401  (fixture)
 
 THREAD = '20261026_083012_abcdef'
 GONE = 'That thread is no longer available'
+UNCHECKED = "That thread couldn't be checked"
 BASE = '/api/plugins/beacon/mobile/threads'
 
 
@@ -45,9 +46,10 @@ def test_a_job_posts_into_its_thread_and_the_phone_opens_it(poster):
     sent = asyncio.run(poster.phone.standalone_send({}, THREAD, envelope()))
 
     assert sent['success'] is True
-    (owner, provider, profile, stored, key, text, name), = poster.posts
+    (owner, provider, profile, stored, key, text, name, native_job_id), = poster.posts
     assert (owner, provider, profile, stored, text, name) == (
         'owner', 'basic', 'default', THREAD, 'Three new advisories.', 'Cybersecurity news')
+    assert native_job_id == 'news'
     assert notices(poster.api) == [{'conversation': THREAD, 'kind': 'task_result', 'reason': 'Three new advisories.', 'job_id': key}]
 
 
@@ -60,11 +62,30 @@ def test_a_retry_keeps_one_key_and_one_notice(poster):
     assert len(notices(poster.api)) == 1
 
 
+def test_two_runs_inside_one_time_window_keep_their_own_post_and_notice(poster, monkeypatch):
+    monkeypatch.setattr(poster.phone, 'time', SimpleNamespace(time=lambda: 1_700_000_000))
+
+    def send(run):
+        return asyncio.run(poster.phone.BeaconPhoneAdapter({}).send(
+            THREAD, envelope(), metadata={'job_id': 'news', 'session_id': run}))
+
+    first = send('run-1')
+    again = send('run-1')
+    second = send('run-2')
+
+    assert first.success and again.success and second.success
+    assert first.message_id == again.message_id != second.message_id
+    assert len(poster.posts) == 3 and len({post[4] for post in poster.posts}) == 2
+    assert len(notices(poster.api)) == 2 and len({row['job_id'] for row in notices(poster.api)}) == 2
+
+
 @pytest.mark.parametrize('chat_id', ['phone', '', ' phone ', None])
-def test_the_home_channel_stays_the_beacon_chat(poster, chat_id):
+def test_the_home_channel_posts_into_the_beacon_chat(poster, chat_id):
+    """Its notice was the only copy of the words: a tap opened a chat that did not hold them."""
     sent = asyncio.run(poster.phone.standalone_send({}, chat_id, envelope()))
 
-    assert sent['success'] is True and poster.posts == []
+    assert sent['success'] is True and [(row[3], row[5], row[6]) for row in poster.posts] == [
+        ('assistant-chat', 'Three new advisories.', 'Cybersecurity news')]
     assert [row['conversation'] for row in notices(poster.api)] == ['assistant-chat']
 
 
@@ -76,7 +97,7 @@ def test_a_thread_the_owner_does_not_hold_gets_nothing(poster, monkeypatch):
     monkeypatch.setattr(poster.api.native, 'verify', verify)
 
     for target in ('foreign', '../etc', 'x' * 161):
-        assert asyncio.run(poster.phone.standalone_send({}, target, envelope())) == {'error': GONE}
+        assert asyncio.run(poster.phone.standalone_send({}, target, envelope())) == {'error': UNCHECKED}
     assert poster.posts == [] and notices(poster.api) == []
 
 
@@ -110,6 +131,18 @@ def test_a_post_that_arrives_mid_turn_waits_and_lands_with_its_notice_after_the_
     assert poster.api.mobile.held_posts('owner', 'default') == []
 
 
+def test_a_quiet_post_that_waited_for_its_thread_is_still_quiet(poster, monkeypatch):
+    """cron.delivery.notify: false rides beside a held post (held_post_quiet), so a busy thread does not cost it its quiet."""
+    busy = mid_turn(poster, monkeypatch)
+    sent = asyncio.run(poster.phone.standalone_send({}, THREAD, envelope(), notify=False))
+    assert sent['success'] is True and sent['message_id'].startswith('held-')
+    busy[0] = False
+    monkeypatch.setattr(poster.api, '_posts_until', {})
+    poster.api.flush_held_posts('owner', 'basic', 'default')
+    with poster.api.mobile.connect() as conn:
+        assert [row['quiet'] for row in conn.execute('SELECT quiet FROM notices')] == [1]
+
+
 def mid_turn(poster, monkeypatch):
     """Every thread is mid-turn until the returned flag is cleared."""
     busy = [True]
@@ -134,12 +167,39 @@ def test_one_run_delivering_to_two_threads_holds_a_post_for_each(poster, monkeyp
     mid_turn(poster, monkeypatch)
     other = '20261026_083012_fedcba'
 
-    sent = [asyncio.run(poster.phone.standalone_send({}, thread, envelope())) for thread in (THREAD, other)]
+    def send(thread):
+        return asyncio.run(poster.phone.BeaconPhoneAdapter({}).send(
+            thread, envelope(), metadata={'job_id': 'news', 'session_id': 'run-1'}))
 
-    assert all(result['success'] for result in sent) and sent[0]['message_id'] != sent[1]['message_id']
+    sent = [send(THREAD), send(other)]
+
+    assert all(result.success for result in sent) and sent[0].message_id != sent[1].message_id
     assert held(poster.api) == [('default', THREAD), ('default', other)]
-    asyncio.run(poster.phone.standalone_send({}, THREAD, envelope()))  # a retry of one delivery still lands on its row
+    send(THREAD)  # a retry of one delivery still lands on its row
     assert held(poster.api) == [('default', THREAD), ('default', other)]
+
+
+def test_two_runs_wait_on_their_own_held_posts(poster, monkeypatch):
+    busy = mid_turn(poster, monkeypatch)
+    monkeypatch.setattr(poster.phone, 'time', SimpleNamespace(time=lambda: 1_700_000_000))
+
+    def send(run):
+        return asyncio.run(poster.phone.BeaconPhoneAdapter({}).send(
+            THREAD, envelope(), metadata={'job_id': 'news', 'session_id': run}))
+
+    first = send('run-1')
+    again = send('run-1')
+    second = send('run-2')
+
+    assert first.success and again.success and second.success
+    assert first.message_id == again.message_id != second.message_id
+    assert len(poster.api.mobile.held_posts('owner', 'default')) == 2
+    busy[0] = False
+    monkeypatch.setattr(poster.api, '_posts_until', {})
+    poster.api.flush_held_posts('owner', 'basic', 'default')
+
+    rows = notices(poster.api)
+    assert len(poster.posts) == 2 and len(rows) == 2 and len({row['job_id'] for row in rows}) == 2
 
 
 def test_one_job_in_two_profiles_holds_a_post_for_each_and_a_flush_keeps_the_other(poster, monkeypatch):
@@ -149,7 +209,9 @@ def test_one_job_in_two_profiles_holds_a_post_for_each_and_a_flush_keeps_the_oth
 
     for name in ('default', 'work'):
         profile[0] = name
-        assert asyncio.run(poster.phone.standalone_send({}, THREAD, envelope()))['success'] is True
+        sent = asyncio.run(poster.phone.BeaconPhoneAdapter({}).send(
+            THREAD, envelope(), metadata={'job_id': 'news', 'session_id': 'run-1'}))
+        assert sent.success is True
 
     assert held(poster.api) == [('default', THREAD), ('work', THREAD)]
     busy[0] = False
@@ -270,15 +332,25 @@ def test_post_records_one_labelled_user_row_for_the_key(store):
     assert opened == [('work', True)]
 
 
-def test_post_lands_on_the_continuation_of_a_compressed_thread(store):
+def test_post_records_the_native_job_id_when_hermes_sends_one(store):
+    native, notes, _, _ = store
+
+    native.post('owner', 'basic', 'work', THREAD, 'phone-cron-k', 'Three new advisories.', 'Cybersecurity news', 'job-42')
+    assert notes[-1][4] == {'job': 'Cybersecurity news', 'job_id': 'job-42'}
+    native.post('owner', 'basic', 'work', THREAD, 'phone-cron-k', 'Three new advisories.', 'Cybersecurity news')
+    assert notes[-1][4] == {'job': 'Cybersecurity news'}
+
+
+def test_post_does_not_follow_an_unproved_redirect(store):
     native, notes, _, state = store
     state.db.resolve_resume_session_id = lambda stored: 'continued-' + stored
 
-    native.post('owner', 'basic', 'work', THREAD, 'phone-cron-k', 'text', 'name')
+    with pytest.raises(LookupError, match='lineage not owned'):
+        native.post('owner', 'basic', 'work', THREAD, 'phone-cron-k', 'text', 'name')
     state.db.resolve_resume_session_id = lambda stored: 1 / 0  # a failed lookup keeps the thread's own id
     native.post('owner', 'basic', 'work', THREAD, 'phone-cron-k', 'text', 'name')
 
-    assert [note[0] for note in notes] == ['continued-' + THREAD, THREAD]
+    assert [note[0] for note in notes] == [THREAD]
 
 
 def test_post_fails_closed_without_a_store_or_the_native_row_writer(store):
@@ -343,6 +415,7 @@ def app_thread(poster, monkeypatch, tmp_path):
     real = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(real)
     monkeypatch.setattr(api.native, 'verify', real.verify)
+    monkeypatch.setattr(api.native, 'StoredConversationMissing', real.StoredConversationMissing)
     monkeypatch.setattr(api.native, 'post', lambda *args: poster.posts.append(args) or real.post(*args))
     db = open_db(tmp_path / 'state.db')
 
@@ -370,6 +443,89 @@ def thread_posts(db, thread):
     return [m['content'] for m in db.get_messages(thread) if m.get('display_kind') == 'cron_delivery']
 
 
+@pytest.mark.parametrize('live_first', [False, True])
+def test_hermes_scheduler_keeps_one_receipt_per_execution(app_thread, monkeypatch, live_first):
+    from cron import scheduler_delivery
+    from cron.execution_identity import enter_cron_execution, exit_cron_execution
+    from gateway.config import GatewayConfig, Platform
+    from gateway.outbound import send as outbound
+    from hermes_cli import plugins, profiles
+
+    phone = app_thread.phone
+    monkeypatch.setattr(phone, 'time', SimpleNamespace(time=lambda: 1_700_000_000))
+    monkeypatch.setattr(outbound, '_live_adapter', lambda *args, **kwargs: (None, None))
+    monkeypatch.setattr(plugins, 'discover_plugins', lambda: None)
+    monkeypatch.setattr(profiles, 'current_profile_name', lambda default=None: 'default')
+    adapter = phone.BeaconPhoneAdapter(SimpleNamespace(extra={}))
+    real_send = adapter.send
+
+    async def lose_live_receipt(*args, **kwargs):
+        assert (await real_send(*args, **kwargs)).success
+        raise RuntimeError('Synthetic lost live receipt')
+
+    monkeypatch.setattr(adapter, 'send', lose_live_receipt)
+    job, platform = {'id': 'news'}, Platform('phone')
+
+    async def deliver():
+        target = scheduler_delivery._TargetDelivery(
+            job=job, platform=platform, platform_name='phone', chat_id=THREAD, thread_id=None,
+            transport=None, pconfig=None, runtime_adapter=adapter, target_adapters={platform: adapter},
+            config=GatewayConfig(), loop=asyncio.get_running_loop(), notify_delivery=True,
+            origin={}, origin_target=False, origin_user_id=None, is_dm_target=True, mirror_text='',
+            mirror_this_target=False, in_channel_surface=False, inchannel_continuable=False,
+            opened_thread_id=None)
+        for number in (1, 2):
+            token = enter_cron_execution(job, f'execution-{number}', {})
+            try:
+                if live_first:
+                    with pytest.raises(RuntimeError, match='Synthetic lost live receipt'):
+                        await asyncio.to_thread(
+                            scheduler_delivery._live_send_text, target, envelope(), None,
+                            {'job_id': 'news', 'session_id': f'live-session-{number}'},
+                            target_errors=[], delivery_errors=[], unverified_targets=[])
+                sent, error = scheduler_delivery._standalone_send(target, envelope(), [])
+                assert error is None and sent['success']
+                assert len(thread_posts(app_thread.db, THREAD)) == len(notices(app_thread.api)) == number
+            finally:
+                exit_cron_execution(token)
+
+    asyncio.run(deliver())
+
+
+@pytest.mark.parametrize('permanent', [False, True])
+def test_refused_held_notice_does_not_block_the_next_result(app_thread, monkeypatch, permanent):
+    api = app_thread.api
+    api.mobile.hold_post('owner', 'basic', 'default', THREAD, 'first', 'First report', 'First')
+    api.mobile.hold_post('owner', 'basic', 'default', THREAD, 'second', 'Second report', 'Second')
+    enqueue = api.mobile.enqueue_task_result
+
+    def enqueue_notice(*args, **kwargs):
+        if args[3] == 'first':
+            raise (ValueError if permanent else OSError)('Synthetic notice refusal')
+        return enqueue(*args, **kwargs)
+
+    monkeypatch.setattr(api, '_posts_until', {})
+    monkeypatch.setattr(api.mobile, 'enqueue_task_result', enqueue_notice)
+    api.flush_held_posts('owner', 'basic', 'default')
+
+    assert thread_posts(app_thread.db, THREAD) == [
+        '[Cron delivery: First]\nFirst report', '[Cron delivery: Second]\nSecond report']
+    assert [row['job_id'] for row in notices(api)] == ['second']
+    assert [row['key'] for row in api.mobile.held_posts('owner', 'default')] == ([] if permanent else ['first'])
+
+
+def test_held_result_title_is_valid_for_its_notice(poster, monkeypatch):
+    busy = mid_turn(poster, monkeypatch)
+    sent = asyncio.run(poster.phone.standalone_send({}, THREAD, envelope(name='News\x00 today')))
+    assert sent['success']
+    busy[0] = False
+    poster.api.flush_held_posts('owner', 'basic', 'default')
+
+    assert poster.posts[0][6] == 'News today'
+    with poster.api.mobile.connect() as conn:
+        assert conn.execute('SELECT job_name FROM notices').fetchone()[0] == 'News today'
+
+
 def test_a_post_lands_in_a_thread_made_in_the_app(app_thread):
     sent = asyncio.run(app_thread.phone.standalone_send({}, THREAD, envelope()))
 
@@ -382,6 +538,48 @@ def test_a_post_lands_in_a_thread_made_in_the_app(app_thread):
     assert app_thread.api._visible_notice(row, 'owner', 'basic', 'default', app_thread.principal)
     other = app_thread.principal.replace('issuer.example', 'other.example')
     assert not app_thread.api._visible_notice(row, 'owner', 'basic', 'default', other)
+
+
+@pytest.mark.parametrize('target,notify,muted,hold_fails', [
+    ('phone', None, False, False),
+    (THREAD, False, False, False),
+    (THREAD, None, True, False),
+    ('phone', None, False, True),
+])
+def test_notice_storage_failure_keeps_the_committed_result(
+        app_thread, monkeypatch, target, notify, muted, hold_fails):
+    api = app_thread.api
+    chat = 'assistant-chat' if target == 'phone' else THREAD
+    if target == 'phone':
+        app_thread.make(chat)
+    if muted:
+        api.mobile.chat_mutes().set_mute(api.mobile, 'owner', 'default', chat, None)
+
+    def full(*args, **kwargs):
+        raise RuntimeError('Synthetic queue full')
+
+    metadata = {'job_id': 'news', 'session_id': 'run-1', 'notify': notify}
+    with monkeypatch.context() as patch:
+        patch.setattr(api.mobile, 'enqueue_task_result', full)
+        if hold_fails:
+            patch.setattr(api.mobile, 'hold_post', full)
+        sent = asyncio.run(app_thread.phone.BeaconPhoneAdapter({}).send(target, envelope(), metadata=metadata))
+        if not sent.success:  # Hermes falls through to the standalone lane without the run session.
+            asyncio.run(app_thread.phone.standalone_send({}, target, envelope(), notify=notify))
+
+    expected = ['[Cron delivery: Cybersecurity news]\nThree new advisories.']
+    assert thread_posts(app_thread.db, chat) == expected
+    assert sent.success, sent.error
+    assert notices(api) == []
+    monkeypatch.setattr(api, '_posts_until', {})
+    api.flush_held_posts('owner', 'basic', 'default')
+    assert thread_posts(app_thread.db, chat) == expected
+    assert not api.mobile.held_posts('owner', 'default')
+    with api.mobile.connect() as conn:
+        rows = [tuple(row) for row in conn.execute('SELECT conversation,quiet,push FROM notices')]
+    assert rows == ([] if hold_fails else [(chat, int(notify is False), 'none' if muted else 'pending')])
+    if not hold_fails:
+        assert len(app_thread.posts) == 2 and app_thread.posts[0][4] == app_thread.posts[1][4]
 
 
 def test_a_held_post_lands_in_a_thread_made_in_the_app_after_its_turn(app_thread, monkeypatch):
@@ -407,6 +605,26 @@ def test_a_held_post_lands_in_a_thread_made_in_the_app_after_its_turn(app_thread
         assert conn.execute('SELECT principal FROM notices').fetchone()[0] == app_thread.principal
 
 
+def test_a_long_held_result_matches_the_direct_transcript_and_preview(app_thread, monkeypatch):
+    api = app_thread.api
+    body = 'x' * 50_000 + '\nEnd of the brief.'
+    message = envelope().replace('Three new advisories.', body)
+    send = app_thread.phone.BeaconPhoneAdapter({}).send
+
+    assert asyncio.run(send(THREAD, message, metadata={'session_id': 'direct'})).success
+    with monkeypatch.context() as patch:
+        def busy(*args):
+            raise SessionTurnLeaseLostError('Session has an active turn lease')
+        patch.setattr(api.native, 'post', busy)
+        held = asyncio.run(send(THREAD, message, metadata={'session_id': 'held'}))
+    assert held.success and held.message_id.startswith('held-')
+    monkeypatch.setattr(api, '_posts_until', {})
+    api.flush_held_posts('owner', 'basic', 'default')
+
+    assert thread_posts(app_thread.db, THREAD) == ['[Cron delivery: Cybersecurity news]\n' + body] * 2
+    assert [row['reason'] for row in notices(api)] == [body[:4000]] * 2
+
+
 def test_a_deleted_app_thread_gets_nothing(app_thread):
     app_thread.db.delete_session(THREAD)
 
@@ -419,5 +637,47 @@ def test_an_app_thread_of_another_owner_or_profile_gets_nothing(app_thread, owne
     other = '20261026_083012_0th3r0'
     app_thread.make(other, owner=owner, profile=profile)
 
-    assert asyncio.run(app_thread.phone.standalone_send({}, other, envelope())) == {'error': GONE}
+    assert asyncio.run(app_thread.phone.standalone_send({}, other, envelope())) == {'error': UNCHECKED}
     assert app_thread.posts == [] and notices(app_thread.api) == [] and thread_posts(app_thread.db, other) == []
+def test_schedule_result_keeps_native_job_id_and_name(poster):
+    sent = asyncio.run(poster.phone.standalone_send({}, THREAD, envelope('native-job-123', 'Fixture schedule')))
+    assert sent['success'] is True
+    detail = poster.client.get('/api/plugins/beacon/mobile/notifications/events/' + sent['message_id'])
+    assert detail.status_code == 200
+    assert detail.json()['native_job_id'] == 'native-job-123'
+    assert detail.json()['job_name'] == 'Fixture schedule'
+    assert poster.posts[0][7] == 'native-job-123'
+    assert notices(poster.api)[0]['job_id'].startswith('phone-cron-')
+
+
+def test_a_held_schedule_keeps_its_native_job_id_when_it_lands(poster, monkeypatch):
+    busy = [True]
+    def post(*args):
+        if busy[0]:
+            raise SessionTurnLeaseLostError('Session has an active turn lease')
+        poster.posts.append(args)
+    monkeypatch.setattr(poster.api.native, 'post', post)
+    monkeypatch.setattr(poster.api, '_posts_until', {})
+    sent = asyncio.run(poster.phone.standalone_send({}, THREAD, envelope('native-held-123', 'Held schedule')))
+    assert sent['success'] and sent['message_id'].startswith('held-')
+    busy[0] = False
+    poster.api.flush_held_posts('owner', 'basic', 'default')
+    with poster.api.mobile.connect() as conn:
+        notice = dict(conn.execute("SELECT * FROM notices WHERE kind='task_result'").fetchone())
+    assert notice['native_job_id'] == 'native-held-123'
+    assert notice['job_name'] == 'Held schedule'
+    assert poster.posts[0][7] == 'native-held-123'
+
+
+def test_held_schedule_keeps_old_positional_insert_compatible(poster):
+    mobile = poster.api.mobile
+    key = 'phone-cron-' + 'd' * 32
+    mobile.hold_post('owner', 'basic', 'default', THREAD, key, 'Saved', 'News', 'native-job')
+    with mobile.connect() as conn:
+        columns = [row[1] for row in conn.execute('PRAGMA table_info(held_posts)')]
+        assert columns == ['key', 'owner', 'provider', 'profile', 'conversation', 'name', 'text', 'created']
+        conn.execute('INSERT INTO held_posts VALUES(?,?,?,?,?,?,?,?)',
+                     ('phone-cron-' + 'e' * 32, 'owner', 'basic', 'default', THREAD, 'Old', 'Legacy', time.time()))
+    rows = mobile.held_posts('owner', 'default')
+    assert next(row for row in rows if row['key'] == key)['native_job_id'] == 'native-job'
+    assert next(row for row in rows if row['text'] == 'Legacy')['native_job_id'] == ''

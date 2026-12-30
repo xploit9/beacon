@@ -114,15 +114,6 @@ class ReopenedPhotoTurnTest {
         assertEquals(mapOf("local-1" to "11"), acceptedRowPairs(listOf(copy(text = "Please summarise this", attachments = listOf(file))), listOf(earlier(), saved(text = "$doc\n\nPlease summarise this"))))
     }
 
-    @Test fun theLiveCheckSourceLabelNeverNamesTheCommandLineForAChatThisPhoneMade() {
-        // Hermes' own core stores "cli" for a chat the app opened (it drops the app's source there), so that source says nothing about where the chat came from.
-        assertFalse(dev.hermes.android.ui.showsSourceCaption("cli", thread = false))
-        assertFalse(dev.hermes.android.ui.showsSourceCaption("CLI ", thread = false))
-        assertFalse(dev.hermes.android.ui.showsSourceCaption("android", thread = false))
-        assertTrue(dev.hermes.android.ui.showsSourceCaption("telegram", thread = false))
-        assertTrue(dev.hermes.android.ui.showsSourceCaption("tui", thread = false))
-    }
-
     // ---- review round 5
 
     private fun receipt(user: Long, final: Long, item: QueuedMessage) = json("status" to "terminal", "outcome" to "completed", "admission_id" to item.admissionId,

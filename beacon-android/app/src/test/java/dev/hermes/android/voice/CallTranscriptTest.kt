@@ -8,6 +8,34 @@ import org.junit.Assert.*
 import org.junit.Test
 
 class CallTranscriptTest {
+    @Test fun aRejoinUsesTheHigherTurnFromThePhoneOrHermesAndAFreshCallStartsAtZero() {
+        val seed = listOf(CallTranscript("call:assistant:8", "assistant", "cut", interrupted = true, turnId = "8"),
+            CallTranscript("another:user:30", "user", "not this call", turnId = "30"))
+        assertEquals(9L, nextTranscriptTurn("call", seed, 2))
+        assertEquals(13L, nextTranscriptTurn("call", seed, 13))
+        assertEquals(0L, nextTranscriptTurn("fresh", seed, 0))
+    }
+
+    @Test fun metersDoNotChangeTheProjectionButCaptionsAndHangupDo() {
+        val call = CallState(true, callId = "call", conversationScope = Scope("https://voice.example", "owner", "default", "chat"))
+        repeat(75) { assertTrue(call.sameTranscriptProjection(call.copy(localAudioLevel = it / 75f, remoteAudioLevel = 1 - it / 75f))) }
+        val caption = call.withTranscript(json("event_id" to "call:assistant:1", "session_id" to "chat", "role" to "assistant",
+            "text" to "A final caption", "turn_id" to "1", "final" to true), "chat", "call")
+        assertFalse(call.sameTranscriptProjection(caption))
+        assertFalse(caption.sameTranscriptProjection(caption.copy(active = false)))
+        assertFalse(call.sameTranscriptProjection(call.copy(callId = "another")))
+        assertFalse(call.sameTranscriptProjection(call.copy(conversationScope = call.conversationScope?.session("another"))))
+    }
+    @Test fun callCaptionKeepsWordsThatLookLikeLoopMarkers() {
+        val words = "The marker is:\nLOOP_COMPLETE"
+        val old = json("role" to "assistant", "text" to words)
+        val current = json("role" to "assistant", "text" to words, "event_id" to "call:assistant:1", "session_id" to "session")
+        assertEquals(words, CallState().withTranscript(old, "session", "call").transcript)
+        assertEquals(words, CallState().withTranscript(current, "session", "call").transcripts.single().text)
+        current.put("final", false).put("text", "The marker is:\nLOOP_COM")
+        assertEquals("The marker is:\nLOOP_COM", CallTranscript.from(current, "session", "call")?.text)
+    }
+
     @Test fun speechDiagnosticsKeepOnlyCodeControlledAssistantIdentities() {
         for (kind in speechDiagnosticTurns) {
             assertEquals(kind, directDiagnosticTurnId(json("turn_id" to kind, "stream" to "assistant")))
@@ -23,7 +51,9 @@ class CallTranscriptTest {
 
     @Test fun lateProviderInputTranscriptionStaysBeforeItsReplyByTurnId() {
         val answer = CallTranscript("call:assistant:7", "assistant", "Here is the answer", turnId = "7")
-        val question = CallTranscript("call:user:provider-item", "user", "What is the question?", turnId = "7")
+        val input = requireNotNull(providerTranscript(json("role" to "user", "provider_item" to "input",
+            "text" to "What is the question?", "turn_id" to "7"), "call", "session", 7))
+        val question = requireNotNull(CallTranscript.from(input, "session", "call"))
 
         val ordered = emptyList<CallTranscript>().acceptTranscript(answer).acceptTranscript(question)
 
@@ -173,10 +203,10 @@ class CallTranscriptTest {
             CallTranscript("call:user:1", "user", "  Could you check my calendar?  ", at = 10, turnId = "1"),
         )
 
-        assertEquals("Could you check my calendar?", deriveCallEndTitle("New conversation", transcript, "Beacon"))
-        assertEquals("Call with Beacon", deriveCallEndTitle("", emptyList(), "Beacon"))
+        assertEquals("Could you check my calendar?", deriveCallEndTitle("New conversation", transcript, "Beacon", locale = java.util.Locale.US))
+        assertEquals("Call with Beacon", deriveCallEndTitle("", emptyList(), "Beacon", locale = java.util.Locale.US))
         // (From the second call on, the same words repeat: aCallWithNoSpokenRequestGetsATitleNoListedChatHolds.)
-        assertNull(deriveCallEndTitle("Owner's title", transcript, "Beacon"))
+        assertNull(deriveCallEndTitle("Owner's title", transcript, "Beacon", locale = java.util.Locale.US))
     }
 
     /** 47/66: Hermes refuses a repeat title (its rename raises and the gateway logs a dispatch crash), so a call's title never repeats one the phone lists. */
@@ -190,14 +220,14 @@ class CallTranscriptTest {
         val sameMinute = requireNotNull(deriveCallEndTitle("New conversation", emptyList(), "Beacon", listOf(first), startedAt = 1_794_936_730_000, zone = zone, locale = locale))
         assertEquals("$first #2", sameMinute)
         // Without a start time the plain name still never repeats.
-        assertEquals("Call with Beacon #2", deriveCallEndTitle("", emptyList(), "Beacon", listOf("Call with Beacon")))
+        assertEquals("Call with Beacon #2", deriveCallEndTitle("", emptyList(), "Beacon", listOf("Call with Beacon"), locale = java.util.Locale.US))
     }
 
     @Test fun aFirstSpokenRequestThatAChatAlreadyHoldsIsNumberedTheWayHermesNumbersItsOwnTitles() {
         val transcript = listOf(CallTranscript("call:user:1", "user", "What is the weather", turnId = "1"))
-        assertEquals("What is the weather #2", deriveCallEndTitle("New conversation", transcript, "Beacon", listOf("what is the weather")))
-        assertEquals("What is the weather #3", deriveCallEndTitle("New conversation", transcript, "Beacon", listOf("What is the weather", "What is the weather #2")))
-        assertEquals("What is the weather", deriveCallEndTitle("New conversation", transcript, "Beacon", listOf("Another chat")))
+        assertEquals("What is the weather #2", deriveCallEndTitle("New conversation", transcript, "Beacon", listOf("what is the weather"), locale = java.util.Locale.US))
+        assertEquals("What is the weather #3", deriveCallEndTitle("New conversation", transcript, "Beacon", listOf("What is the weather", "What is the weather #2"), locale = java.util.Locale.US))
+        assertEquals("What is the weather", deriveCallEndTitle("New conversation", transcript, "Beacon", listOf("Another chat"), locale = java.util.Locale.US))
     }
 
     /** Root, 17 Nov: the title is in the phone's language with the assistant's current name, then the call's start in the phone's own date and clock style. */
@@ -205,12 +235,12 @@ class CallTranscriptTest {
         val german = dev.hermes.android.ui.assistantName("Anruf mit Beacon", "Mira")
         assertEquals("Anruf mit Mira", german)
         val label: (Long) -> String = { "17. Nov., 17:32" }
-        assertEquals("Anruf mit Mira, 17. Nov., 17:32", deriveCallEndTitle("New conversation", emptyList(), "Mira", startedAt = 1_794_936_720_000, callWith = german, startedLabel = label))
+        assertEquals("Anruf mit Mira, 17. Nov., 17:32", deriveCallEndTitle("New conversation", emptyList(), "Mira", startedAt = 1_794_936_720_000, locale = java.util.Locale.US, callWith = german, startedLabel = label))
         // Renamed again later: the next call's title uses the new name, the older chat keeps its own.
         val later = dev.hermes.android.ui.assistantName("Anruf mit Beacon", "Nova")
-        assertEquals("Anruf mit Nova, 17. Nov., 17:32", deriveCallEndTitle("", emptyList(), "Nova", startedAt = 1_794_936_720_000, callWith = later, startedLabel = label))
+        assertEquals("Anruf mit Nova, 17. Nov., 17:32", deriveCallEndTitle("", emptyList(), "Nova", startedAt = 1_794_936_720_000, locale = java.util.Locale.US, callWith = later, startedLabel = label))
         // English with no phrase given still follows the name, and a blank stamp leaves no trailing comma.
-        assertEquals("Call with Mira", deriveCallEndTitle("", emptyList(), "Mira", startedAt = 1_794_936_720_000, startedLabel = { " " }))
+        assertEquals("Call with Mira", deriveCallEndTitle("", emptyList(), "Mira", startedAt = 1_794_936_720_000, locale = java.util.Locale.US, startedLabel = { " " }))
     }
 
     @Test fun everyLanguageHasTheCallPhraseWithTheNamePlaceholderInIt() {
@@ -256,9 +286,9 @@ class CallTranscriptTest {
 
     @Test fun aTitleStaysWithinHermesLimitOfOneHundredCharactersEvenNumbered() {
         val long = "Call with " + "A".repeat(120)
-        val title = requireNotNull(deriveCallEndTitle("", emptyList(), "A".repeat(120)))
+        val title = requireNotNull(deriveCallEndTitle("", emptyList(), "A".repeat(120), locale = java.util.Locale.US))
         assertTrue(title.length <= 100)
-        val numbered = requireNotNull(deriveCallEndTitle("", emptyList(), "A".repeat(120), listOf(title)))
+        val numbered = requireNotNull(deriveCallEndTitle("", emptyList(), "A".repeat(120), listOf(title), locale = java.util.Locale.US))
         assertTrue("$numbered", numbered.length <= 100 && numbered.endsWith(" #2") && numbered != title)
         assertTrue(long.length > 100)
         // A surrogate pair is never cut in half.
@@ -286,18 +316,10 @@ class CallTranscriptTest {
         val speech = "a".repeat(39) + "😀" + "b"
         val title = requireNotNull(deriveCallEndTitle("New conversation", listOf(CallTranscript(
             "call:user:1", "user", speech, turnId = "1",
-        )), "Beacon"))
+        )), "Beacon", locale = java.util.Locale.US))
 
         assertEquals(40, title.codePointCount(0, title.length))
         assertFalse(title.last().isHighSurrogate())
-    }
-
-    @Test fun collapsedCallCardKeepsOnlyTheLastFourLinesButPreservesEverySearchableLine() {
-        val lines = (1..6).map { CallTranscript("call:assistant:$it", "assistant", "Transcript line $it", turnId = it.toString()) }
-
-        assertEquals(listOf("Transcript line 3", "Transcript line 4", "Transcript line 5", "Transcript line 6"),
-            visibleCallTranscriptLines(lines, expanded = false).map { it.text })
-        assertEquals(lines.map { it.text }, visibleCallTranscriptLines(lines, expanded = true).map { it.text })
     }
 
     @Test fun transcriptEventsGroupByTheirCallIdentity() {

@@ -11,6 +11,14 @@ import org.junit.Test
 
 /** The records of approvals-v1 rev 3 §4 and the words of its table, without Android. */
 class AgentApprovalModelTest {
+    @Test fun theRetrySurvivesAnUnansweredReadButNotExpiryOrAnAuthoritativeRemoval() {
+        val retry = CardPhase.Problem("Couldn't send the answer.", retry = true)
+        val over = CardPhase.Problem("Already answered or ended.", retry = false)
+        assertEquals(retry, retry.afterApprovalRead(50, 49, listed = false, authoritative = false))
+        assertEquals(retry, retry.afterApprovalRead(50, 49, listed = true, authoritative = true))
+        assertEquals(over, retry.afterApprovalRead(50, 49, listed = false, authoritative = true))
+        assertEquals(over, retry.afterApprovalRead(50, 50, listed = true, authoritative = false))
+    }
     private val now = 1_000_000L
     private fun id(n: Int) = n.toString(16).padStart(32, '0')
     private fun record(kind: String, n: Int = 1, left: Any? = 100, vararg fields: Pair<String, Any?>) = JSONObject().apply {

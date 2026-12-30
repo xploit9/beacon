@@ -33,14 +33,6 @@ class SteerQueuePresentationTest {
         assertFalse(busyIntentFlips(slash = true, hasFiles = false, explicitQueue = true))
     }
 
-    @Test fun theIntentAndItsChipAgreeWithTheExistingCaption() {
-        for (slash in listOf(false, true)) for (files in listOf(false, true)) for (action in listOf("steer", "queue")) for (explicit in listOf(false, true)) {
-            val caption = busyComposerCaption(slash, files, action, explicit)
-            val intent = busyIntent(slash, files, action, explicit)
-            assertEquals("$slash $files $action $explicit", caption, when (intent) { BusyIntent.Steer -> "Steer"; BusyIntent.Queue -> "Queue"; BusyIntent.Command -> "Run command" })
-        }
-    }
-
     @Test fun whileHermesAsksAQuestionTheComposerQueuesAndTheBoxOffersNoSteer() {
         assertEquals(BusyIntent.Queue, busyIntent(slash = false, hasFiles = false, busyAction = "steer", explicitQueue = false, question = true))
         assertEquals("a command is still a command", BusyIntent.Command, busyIntent(slash = true, hasFiles = false, busyAction = "steer", explicitQueue = false, question = true))
@@ -49,6 +41,12 @@ class SteerQueuePresentationTest {
         assertEquals(dev.hermes.android.QueueBoxAction.Steer, queueRowAction(waiting, replying = true, question = false))
         assertEquals(dev.hermes.android.QueueBoxAction.None, queueRowAction(waiting, replying = true, question = true))
         assertEquals("Retry stays", dev.hermes.android.QueueBoxAction.Retry, queueRowAction(QueuedMessage("x", state = "settled", outcome = "cancelled"), replying = true, question = true))
+    }
+
+    @Test fun anIneligibleRunningTurnDoesNotOfferSteerOrSend() {
+        val item = QueuedMessage("Waiting in the box", state = "queued")
+        assertEquals(dev.hermes.android.QueueBoxAction.None, queueRowAction(item, replying = true, question = false, maySteer = false))
+        assertEquals(dev.hermes.android.QueueBoxAction.Steer, queueRowAction(item, replying = true, question = false, maySteer = true))
     }
 
     @Test fun aRowThatJustLeftTheBoxStaysInTheTrayUntilItsFlight() {
@@ -61,7 +59,7 @@ class SteerQueuePresentationTest {
         // fixrev-queue2: the box's Send on a Hermes that stamps its row at once: the chat shows Hermes' saved row, no bubble takes a flight, so the
         // tray does not keep it (the green run drew it there and in the tray for 140 frames).
         val sent = QueuedMessage("Book the window seat", state = "sent")
-        val saved = Message("41", "user", "Book the window seat", submission = sent.submissionId)
+        val saved = Message("41", "user", "Book the window seat", submissions = listOf(sent.submissionId))
         val copies = localCopies(listOf(saved), listOf(steering, drained, waiting, refused, sent)).mapTo(HashSet()) { it.id }
         assertEquals("the phone draws its own copy of these two only", setOf(steering.id, drained.id), copies)
         assertEquals(listOf(steering.id, drained.id), departingRows(listOf(steering.id, drained.id, removed.id, waiting.id, refused.id, sent.id), setOf(waiting.id, refused.id), copies))
@@ -76,7 +74,9 @@ class SteerQueuePresentationTest {
 
     @Test fun aRowSaysNotSentOnlyWhenThatIsProven_andOfflineJustSaysOffline() {
         assertEquals(listOf("Not sent"), queueRowNote(QueuedMessage("x", state = "settled", outcome = "cancelled")))
-        assertEquals(listOf("Not sent", "Upload failed"), queueRowNote(QueuedMessage("x", state = "queued", outcome = FILE_NOT_SENT_OUTCOME)))
+        // 214: only a row with a file can blame an upload; QueueRowNoteTest holds the text-only case.
+        assertEquals(listOf("Not sent", "Upload failed"), queueRowNote(QueuedMessage("x",
+            listOf(dev.hermes.android.core.json("name" to "Synthetic report.pdf")), state = "queued", outcome = FILE_NOT_SENT_OUTCOME)))
         assertEquals(listOf("Not sent", "Its chat was deleted"), queueRowNote(QueuedMessage("x", state = "settled", outcome = CHAT_GONE_OUTCOME)))
         assertEquals(listOf("Offline"), queueRowNote(QueuedMessage("x", state = "queued", outcome = OFFLINE_OUTCOME)))
         assertEquals("waiting says nothing", emptyList<String>(), queueRowNote(QueuedMessage("x")))
@@ -93,6 +93,18 @@ class SteerQueuePresentationTest {
         assertEquals(QueueRowLook.NotSent, queueRowLook(QueuedMessage("Compare hotels", state = "settled", outcome = CHAT_GONE_OUTCOME)))
         assertEquals(QueueRowLook.NotSent, queueRowLook(QueuedMessage("Report", state = "queued", outcome = FILE_NOT_SENT_OUTCOME)))
         assertEquals(QueueRowLook.Offline, queueRowLook(QueuedMessage("Running late", state = "queued", outcome = OFFLINE_OUTCOME)))
+    }
+
+    @Test fun aScheduledSendIsHeldWithoutAnActionUntilItsResetThenWaitsForTheDrain() {
+        val scheduled = QueuedMessage("Later prompt", sendAtMs = 5_000L)
+        assertEquals(QueueRowLook.Held, queueRowLook(scheduled, nowMs = 4_999L))
+        assertTrue(dev.hermes.android.passiveDrainSkips(scheduled, explicit = true, nowMs = 4_999L))
+        assertEquals(dev.hermes.android.QueueBoxAction.None, queueRowAction(scheduled, replying = false, question = false))
+        assertEquals(dev.hermes.android.QueueBoxAction.None, queueRowAction(scheduled, replying = true, question = false))
+        assertEquals(QueueRowLook.Waiting, queueRowLook(scheduled, nowMs = 5_000L))
+        assertFalse(dev.hermes.android.passiveDrainSkips(scheduled, explicit = false, nowMs = 5_000L))
+        assertEquals("the drain sends it; the row offers no duplicate Send", dev.hermes.android.QueueBoxAction.None,
+            queueRowAction(scheduled, replying = false, question = false))
     }
 
     /** fixrev-queue2 (UX-REVIEW-FINAL-129 P0-1): a row on its way to the chat is the owner's message going, never "Not sent" (only proof is red). */

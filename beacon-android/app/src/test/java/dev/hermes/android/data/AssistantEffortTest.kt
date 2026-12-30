@@ -5,6 +5,10 @@ import org.junit.Assert.assertNull
 import org.junit.Test
 
 class AssistantEffortTest {
+    @Test fun persistentUsesTheSameCallCapAsUltra() {
+        assertEquals("high", assistantEffortCap("persistent"))
+    }
+
     @Test fun assistantChatStartsAtHighOnlyWhenTheProfileDefaultIsSlower() {
         assertEquals("high", assistantEffortCap("max"))
         assertEquals("high", assistantEffortCap("xhigh"))

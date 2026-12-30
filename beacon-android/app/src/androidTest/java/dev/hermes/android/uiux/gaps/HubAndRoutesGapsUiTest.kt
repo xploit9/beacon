@@ -33,10 +33,10 @@ class HubAndRoutesGapsUiTest {
         compose.showPage { SettingsOverview(emptyMap(), {}) }
         compose.onNodeWithTag("settings-search").performTextReplacement("conn")
         compose.onNodeWithTag("settings-results").assertIsDisplayed()
-        compose.onNodeWithTag("settings-group:Assistant").assertDoesNotExist()
+        compose.onNodeWithTag("settings-group:Knowledge").assertDoesNotExist()
         compose.onNodeWithContentDescription("Clear search").performClick()
         compose.onNodeWithTag("settings-results").assertDoesNotExist()
-        compose.onNodeWithTag("settings-group:Assistant").assertExists()
+        compose.onNodeWithTag("settings-group:Knowledge").assertExists()
     }
 
     @Test fun aSearchWithNoMatchOffersClearSearchWhichBringsTheHubBack() {
@@ -45,37 +45,15 @@ class HubAndRoutesGapsUiTest {
         compose.onNodeWithText("No matching settings").assertIsDisplayed()
         compose.onNodeWithText("Clear search").performClick()
         compose.onNodeWithText("No matching settings").assertDoesNotExist()
-        compose.onNodeWithTag("settings-group:Assistant").assertExists()
-    }
-
-    @Test fun theToolsAndServicesListOpensEachCategory() {
-        val opened = mutableListOf<String>()
-        compose.showPage { SettingsOverview(emptyMap(), { opened += it }, category = "Advanced") }
-        compose.onNodeWithTag("settings-group:Tools and services").assertIsDisplayed()
-        compose.onNodeWithTag("settings-row:Profiles").performClick()
-        compose.onNodeWithTag("settings-row:Tools & MCP").performClick()
-        compose.onNodeWithTag("settings-row:Server").performClick()
-        compose.runOnIdle { assertEquals(listOf("category:Profiles & model", "category:Tools & MCP", "category:Server"), opened) }
-    }
-
-    @Test fun theServerCategoryShowsTheHealthPillAndTheCheckpointSize() {
-        val opened = mutableListOf<String>()
-        compose.showPage {
-            SettingsOverview(localizedSettingsSummaries(SettingsSnapshot(serverHealthy = false, checkpointSize = "12 MB")), { opened += it }, category = "Server")
-        }
-        compose.onNodeWithTag("settings-category:Server").assertIsDisplayed()
-        compose.onNodeWithTag("settings-row:Health").assertTextContains("Needs attention")
-        compose.onNodeWithTag("settings-row:Session checkpoints").assertTextContains("12 MB").performClick()
-        compose.runOnIdle { assertEquals(listOf("Session checkpoints"), opened) }
+        compose.onNodeWithTag("settings-group:Knowledge").assertExists()
     }
 
     // The child rows read the saved lists
 
     @Test fun theToolsAndMcpChildRowsCountWhatIsSavedAndFallBackWhenTheListFailed() = withClientlessVm(compose) { vm ->
-        compose.runOnIdle { vm.tab("More"); vm.more("category:Tools & MCP") }
-        compose.waitUntil(5_000) { vm.ui.value.morePage == "category:Tools & MCP" }
+        compose.runOnIdle { vm.tab("More") }
         compose.showPage { MoreScreen(vm) }
-        compose.onNodeWithTag("settings-row:Tools & commands").assertIsDisplayed().assertTextContains("Tools and commands")
+        compose.onNodeWithTag("settings-row:Tools & commands").performScrollTo().assertIsDisplayed().assertTextContains("Tools and commands")
         compose.runOnIdle {
             vm.storeData("native-tools", json("items" to JSONArray().put(json("enabled" to true)).put(json("enabled" to false)).put(json("enabled" to true))))
             vm.storeData("native-mcp", json("servers" to JSONArray().put(json("name" to "synthetic_server", "enabled" to true))))
@@ -88,8 +66,8 @@ class HubAndRoutesGapsUiTest {
     }
 
     @Test fun theWideLayoutAsksForASettingUntilOneIsChosen() = withClientlessVm(compose) { vm ->
-        // 900dp is wider than the 840dp the layout needs, whatever the phone is.
-        compose.showPage { Box(Modifier.requiredWidth(900.dp)) { MoreScreen(vm) } }
+        // 900dp is wider than the 720dp the layout needs, whatever the phone is.
+        compose.showPage { androidx.compose.runtime.CompositionLocalProvider(androidx.compose.ui.platform.LocalWindowInfo provides dev.hermes.android.ui.testWindowInfo(900f, 900f)) { Box(Modifier.requiredWidth(900.dp)) { MoreScreen(vm) } } }
         compose.onNodeWithTag("settings-wide-list").assertExists()
         compose.onNodeWithTag("settings-wide-detail").assertExists()
         compose.onNodeWithText("Choose a setting").assertExists()

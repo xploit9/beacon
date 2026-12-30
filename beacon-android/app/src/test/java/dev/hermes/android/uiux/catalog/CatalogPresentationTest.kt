@@ -4,7 +4,7 @@ import dev.hermes.android.core.json
 import dev.hermes.android.data.NativeSkill
 import dev.hermes.android.ui.formatTokenCount
 import dev.hermes.android.ui.memoryCounterVisible
-import dev.hermes.android.ui.memoryEntries
+import dev.hermes.android.data.memoryEntries
 import dev.hermes.android.ui.pinSelectedModel
 import dev.hermes.android.ui.sessionUsageFigures
 import dev.hermes.android.ui.shortProviderLabel

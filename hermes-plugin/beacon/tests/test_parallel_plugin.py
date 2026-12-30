@@ -3,6 +3,7 @@
 Each case fails on the base of the lane: the store's one RLock serialized every connect(), register_assistant_conversation
 ran inline on the event loop, feature() refused the fifth lookup at once, and bot rooms/files shared one lock."""
 import asyncio
+import importlib.util
 import os
 from pathlib import Path
 import sqlite3
@@ -94,7 +95,7 @@ def test_a_thread_reuses_its_store_connection_and_another_thread_gets_its_own(ha
 def test_registering_a_conversation_runs_off_the_event_loop(harness, monkeypatch):
     api, _, _, _, app = harness
 
-    def slow(*args):
+    def slow(*args, **kwargs):
         time.sleep(0.5)
         return 'assistant-chat'
 
@@ -183,10 +184,14 @@ def test_bot_room_locks_are_per_room():
 
 
 def test_file_save_locks_are_per_path():
-    api = sys.modules['beacon_files_api']
-
+    if 'beacon_bot_mode_api' not in sys.modules:
+        spec = importlib.util.spec_from_file_location('beacon_bot_mode_api', Path(__file__).parents[1] / 'bot_mode_api.py')
+        module = importlib.util.module_from_spec(spec)
+        sys.modules['beacon_bot_mode_api'] = module
+        spec.loader.exec_module(module)
     async def run():
-        first, second = api._KeyedLocks(), api._KeyedLocks()
+        locks = sys.modules['beacon_bot_mode_api']._KeyedLocks
+        first, second = locks(), locks()
         async with first.hold('a.txt'):
             entered = asyncio.Event()
 
@@ -204,14 +209,27 @@ def test_file_save_locks_are_per_path():
     asyncio.run(run())
 
 
-def _state_db(home):
+def _state_db(home, *sessions):
+    """A profile's session index as Hermes writes it (persistence/sqlite/_schema_ddl.py:189), of the columns the watcher reads."""
     database = home / 'state.db'
     conn = sqlite3.connect(database)
-    conn.execute('CREATE TABLE IF NOT EXISTS sessions(id TEXT PRIMARY KEY, started_at REAL, last_activity_at REAL)')
-    conn.execute("INSERT OR REPLACE INTO sessions VALUES('chat-1', 1, 1)")
+    conn.execute('CREATE TABLE IF NOT EXISTS sessions(id TEXT PRIMARY KEY, source TEXT NOT NULL, created_source TEXT, '
+                 'parent_session_id TEXT, started_at REAL, last_activity_at REAL)')
+    for session, source, parent in sessions or (('chat-1', 'cli', None),):
+        conn.execute("INSERT OR REPLACE INTO sessions VALUES(?,?,?,?,1,1)", (session, source, source, parent))
     conn.commit()
     conn.close()
     return database
+
+
+def _moved(api, database, *sessions, at=10):
+    """Move those chats and open the profile's next minute, so the watcher scans on the next call."""
+    conn = sqlite3.connect(database)
+    for session in sessions:
+        conn.execute("UPDATE sessions SET last_activity_at=? WHERE id=?", (at, session))
+    conn.commit()
+    conn.close()
+    api._chat_watch[('owner', 'default')][2] = 0
 
 
 def _chat_changed(api):
@@ -243,6 +261,64 @@ def test_the_chat_watcher_emits_one_notice_for_a_real_change_and_none_when_uncha
     api._chat_watch[('owner', 'default')][2] = 0
     api._watch_chats('owner', 'default')
     assert len(_chat_changed(api)) == 1
+
+
+def test_hidden_source_and_child_chats_never_wake_the_phone(harness, monkeypatch):
+    """168: the phone's list never shows these, so a chat_changed for one made it read a chat it hides."""
+    api, _, _, home, _ = harness
+    database = _state_db(home, ('chat-1', 'cli', None), ('nightly', 'cron', None), ('helper-run', 'subagent', None),
+                         ('board-run', 'kanban', None), ('worker', 'subagent', 'helper-run'))
+    from hermes_cli import profiles
+    monkeypatch.setattr(profiles, 'get_profile_dir', lambda profile: home)
+    api._chat_watch.clear()
+
+    api._watch_chats('owner', 'default')  # the first look only records where the profile is
+    _moved(api, database, 'chat-1', 'nightly', 'helper-run', 'board-run', 'worker')
+    api._watch_chats('owner', 'default')
+    # A chat the drawer shows still reaches the phone; a cron run, a helper and a Kanban worker, and a helper's own child never do.
+    assert [row['conversation'] for row in _chat_changed(api)] == ['chat-1']
+
+
+def test_a_compressed_chat_still_reaches_the_phone_through_its_continuation(harness, monkeypatch):
+    """168 (corrected 15 Dec): Hermes continues a compressed chat in a child that carries the parent's own source
+    (agent/conversation_compression.py:3125 `_compression_child_source`), so a parent id says nothing about what the phone shows."""
+    api, _, _, home, _ = harness
+    database = _state_db(home, ('beacon-chat', 'cli', None), ('beacon-continued', 'cli', 'beacon-chat'),
+                         ('telegram-chat', 'telegram', 'telegram-old'), ('telegram-old', 'telegram', None),
+                         ('helper-run', 'subagent', None), ('helper-child', 'subagent', 'helper-run'))
+    from hermes_cli import profiles
+    monkeypatch.setattr(profiles, 'get_profile_dir', lambda profile: home)
+    api._chat_watch.clear()
+
+    api._watch_chats('owner', 'default')  # the first look only records where the profile is
+    _moved(api, database, 'beacon-continued', 'telegram-chat', 'telegram-old', 'helper-child', 'helper-run')
+    api._watch_chats('owner', 'default')
+    # A continuation of the owner's own chat is the same conversation: it reaches the phone. A helper's child carries `subagent`.
+    assert sorted(row['conversation'] for row in _chat_changed(api)) == ['beacon-continued', 'telegram-chat', 'telegram-old']
+
+
+def test_a_chat_whose_turn_still_runs_gets_no_chat_changed(harness, monkeypatch):
+    """309: the turn's own completion refreshes the chat, so the minute-by-minute notice was a full read per minute for nothing."""
+    api, _, _, home, _ = harness
+    database = _state_db(home)
+    from hermes_cli import profiles
+    monkeypatch.setattr(profiles, 'get_profile_dir', lambda profile: home)
+    api._chat_watch.clear()
+    api._watch_chats('owner', 'default')
+    now = time.time()
+    with api.mobile.connect() as conn:
+        conn.execute("INSERT INTO notices(id,owner,profile,kind,conversation,created,expires) VALUES(?,?,?,?,?,?,?)",
+                     ('working-chat-1', 'owner', 'default', 'working', 'chat-1', now, now + 3600))
+
+    _moved(api, database, 'chat-1')
+    api._watch_chats('owner', 'default')
+    assert _chat_changed(api) == []
+    # The turn ended (activity.sync settles its notice), and the next change reaches the phone as before.
+    with api.mobile.connect() as conn:
+        conn.execute("UPDATE notices SET state='settled' WHERE id='working-chat-1'")
+    _moved(api, database, 'chat-1', at=20)
+    api._watch_chats('owner', 'default')
+    assert [row['conversation'] for row in _chat_changed(api)] == ['chat-1']
 
 
 def test_a_chat_changed_notice_is_visible_without_a_voice_claim(harness):

@@ -23,6 +23,11 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
+import dev.hermes.android.push.noticeBadgeIcon
+import dev.hermes.android.push.quietly
+import dev.hermes.android.push.BEACON_NOTICE_GOLD
+
+internal const val SIGN_IN_NOTICE = "Signing in to Hermes"
 
 /** Keeps Beacon in the foreground while the browser sign-in is open; the last unbind stops it. */
 class NativeSignInService : Service() {
@@ -31,11 +36,11 @@ class NativeSignInService : Service() {
             startService(Intent(this@NativeSignInService, NativeSignInService::class.java))
             val manager = getSystemService(NotificationManager::class.java)
             manager.createNotificationChannel(
-                NotificationChannel(CHANNEL_ID, "Sign-in", NotificationManager.IMPORTANCE_LOW).apply { setShowBadge(false) },
+                NotificationChannel(CHANNEL_ID, dev.hermes.android.push.serviceText(this@NativeSignInService, "Sign-in"), NotificationManager.IMPORTANCE_LOW).apply { setShowBadge(false) },
             )
             val notification = NotificationCompat.Builder(this@NativeSignInService, CHANNEL_ID)
-                .setSmallIcon(R.drawable.ic_beacon_notification)
-                .setContentTitle("Signing in to Hermes")
+                .setSmallIcon(noticeBadgeIcon("service")).setColor(BEACON_NOTICE_GOLD)
+                .setContentTitle(dev.hermes.android.push.serviceText(this@NativeSignInService, SIGN_IN_NOTICE))
                 .setContentIntent(PendingIntent.getActivity(
                     this@NativeSignInService, NOTIFICATION_ID,
                     Intent(this@NativeSignInService, BeaconActivity::class.java).addFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP),
@@ -43,7 +48,7 @@ class NativeSignInService : Service() {
                 ))
                 .setOngoing(true)
                 .setOnlyAlertOnce(true)
-                .setSilent(true)
+                .quietly()
                 .setForegroundServiceBehavior(NotificationCompat.FOREGROUND_SERVICE_IMMEDIATE)
                 .setCategory(NotificationCompat.CATEGORY_SERVICE)
                 .build()

@@ -3,6 +3,7 @@ package dev.hermes.android
 import android.content.Context
 import android.content.ContextWrapper
 import androidx.activity.ComponentActivity
+import androidx.activity.compose.LocalActivityResultRegistryOwner
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
@@ -20,6 +21,7 @@ import androidx.compose.ui.platform.LocalLayoutDirection
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.SemanticsActions
 import androidx.compose.ui.semantics.SemanticsProperties
+import androidx.compose.ui.semantics.getOrNull
 import androidx.compose.ui.test.*
 import androidx.compose.ui.test.junit4.createAndroidComposeRule
 import androidx.compose.ui.text.TextLayoutResult
@@ -57,7 +59,6 @@ class SettingsMigrationUiTest {
     /** [snapshot] null means no summaries at all; otherwise rows show exactly what the production overview derives. */
     private class Host(snapshot: SettingsSnapshot?) {
         var snapshot by mutableStateOf(snapshot)
-        var category by mutableStateOf("")
         var pluginAbsent by mutableStateOf(false)
         val opened = mutableListOf<String>()
     }
@@ -79,8 +80,8 @@ class SettingsMigrationUiTest {
                             Box(Modifier.fillMaxSize()) {
                                 // Same translate-flag handling as SettingsHome: fixed words via uiText, user data verbatim.
                                 val summaries = host.snapshot?.let { localizedSettingsSummaries(it) } ?: emptyMap()
-                                SettingsOverview(summaries, { host.opened += it }, host.category)
-                                VoiceSettingsPluginNote(host.pluginAbsent)
+                                SettingsOverview(summaries, { host.opened += it })
+                                if (host.pluginAbsent) SettingsSection { MissingBeaconPluginState(compact = true) }
                             }
                         }
                     }
@@ -91,15 +92,26 @@ class SettingsMigrationUiTest {
     }
     private fun reach(node: SemanticsNodeInteraction) = node.performScrollTo().assertIsDisplayed()
     private fun top() { compose.onNodeWithTag("settings-overview").performScrollToIndex(0) }
-    private fun row(name: String) = compose.onNodeWithTag(when (name) {
+    private fun rowTag(name: String) = when (name) {
         "Connection" -> "settings-connection"
         "Chat" -> "settings-row:Settings"
         "Voice & calls" -> "settings-row:Beacon"
         "Notifications & Keep connected" -> "settings-row:Notifications"
-        "Profiles & model" -> "settings-row:Profiles"
         else -> "settings-row:$name"
-    })
-    private fun shown(name: String) = reach(row(name))
+    }
+    private fun row(name: String) = compose.onNodeWithTag(rowTag(name))
+    private fun openAdvanced() {
+        if (compose.onAllNodesWithTag("settings-server-toggle").fetchSemanticsNodes().isEmpty()) return
+        if (compose.onNodeWithTag("settings-server-toggle").fetchSemanticsNode().config.getOrNull(SemanticsProperties.StateDescription) == "Expanded") return
+        compose.onNodeWithTag("settings-overview").performScrollToNode(hasTestTag("settings-server-toggle"))
+        compose.onNodeWithTag("settings-server-toggle").performClick()
+        compose.waitForIdle()
+    }
+    private fun shown(name: String): SemanticsNodeInteraction {
+        if (name in settingsHubSections.getValue("Server")) openAdvanced()
+        compose.onNodeWithTag("settings-overview").performScrollToNode(hasTestTag(rowTag(name)))
+        return reach(row(name))
+    }
     private fun tap(name: String) { shown(name).performClick() }
     private fun tapSearch(name: String) { reach(compose.onNodeWithTag("settings-row:$name")).performClick() }
     /** The field is the first lazy item, so it is gone after scrolling down a long result list: return to it, prove it is shown, then type. */
@@ -109,18 +121,23 @@ class SettingsMigrationUiTest {
     }
     @Test fun phoneShowsRelayOrderedHubRowsAndLiveSummaries() {
         show(widthDp = PhoneWidthDp)
+        assertEquals("Collapsed", compose.onNodeWithTag("settings-server-toggle").fetchSemanticsNode().config[SemanticsProperties.StateDescription])
+        for (name in settingsHubSections.getValue("Server")) compose.onAllNodesWithTag(rowTag(name)).assertCountEquals(0)
         shown("Connection").assertTextContains("work")
         shown("Connection").assertTextContains("Connected")
         shown("Chat").assertTextContains("Enter adds a line · Thinking shown")
         shown("Voice & calls").assertTextContains("Gemini Live")
         shown("Voice & calls").assertTextContains("Key saved")
         shown("Appearance").assertTextContains("Dark · Graphite")
-        shown("Profiles & model").assertTextContains("work")
+        shown("Profiles").assertTextContains("work")
         shown("App updates").assertTextContains("0.4.14")
         shown("About & licenses").assertTextContains("Version · 0.4.14")
+        openAdvanced()
         val positions = settingsHubRoutes.map { shown(it).fetchSemanticsNode().positionInRoot }
         assertTrue("The hub uses one column", positions.all { it.x == positions.first().x })
-        for (section in listOf("Assistant", "Hermes", "App")) compose.onNodeWithTag("settings-group:$section").assertExists()
+        // Idea 76 + 471: "This phone", then "Hermes", then "Advanced"; the three old groups are gone.
+        assertEquals(listOf("Assistant", "Knowledge", "Abilities", "Work", "This phone", "Server"), settingsHubSections.keys.toList())
+        for (section in settingsHubSections.keys) compose.onNodeWithTag("settings-group:$section").assertExists()
         compose.onNodeWithTag("settings-group:Preferences").assertDoesNotExist()
         compose.onNodeWithTag("settings-group:Assistant & server").assertDoesNotExist()
     }
@@ -138,12 +155,14 @@ class SettingsMigrationUiTest {
 
     @Test fun tabletKeepsTheSameSingleOrderedList() {
         show(widthDp = TabletWidthDp)
+        openAdvanced()
         val positions = settingsHubRoutes.map { shown(it).fetchSemanticsNode().positionInRoot }
         assertTrue("The hub stays in one column on tablets", positions.all { it.x == positions.first().x })
     }
 
     @Test fun largeFontOnPhoneKeepsRowsInsideTheScreenAndTouchable() {
         show(widthDp = PhoneWidthDp, fontScale = 2f)
+        openAdvanced()
         val rootWidthPx = compose.onRoot().fetchSemanticsNode().size.width
         val pxPerDp = rootWidthPx / PhoneWidthDp
         for (name in settingsHubRoutes) {
@@ -185,21 +204,6 @@ class SettingsMigrationUiTest {
         shown("About & licenses")
         search("appearance")
         shown("Appearance")
-    }
-
-    @Test fun categoryListsKeepTheirPagesAndPlainRoutes() {
-        val host = show(widthDp = PhoneWidthDp)
-        val pages = settingsCategories
-        val expected = mutableListOf<String>()
-        for ((category, leaves) in pages) {
-            compose.runOnIdle { host.category = category }
-            compose.waitForIdle()
-            for (leaf in leaves) { tap(leaf); expected += leaf }
-        }
-        compose.runOnIdle { host.category = "" }
-        compose.waitForIdle()
-        for (category in pages.keys) { tap(category); expected += settingsRoute(category) }
-        assertEquals(expected, host.opened)
     }
 
     @Test fun summariesKeepUnknownsHonestAndExplainTheMissingPlugin() {
@@ -259,11 +263,7 @@ class SettingsMigrationUiTest {
         val originKey = stringPreferencesKey("origin")
         check(priorPreferences[originKey].isNullOrBlank()) { "Use a debug fixture without a saved connection" }
         val prefix = "settings-voice-summary-${UUID.randomUUID()}"
-        val context = object : ContextWrapper(app) {
-            // SettingsHome uses the application context for both the listener and encrypted store.
-            override fun getApplicationContext(): Context = this
-            override fun getSharedPreferences(name: String, mode: Int) = super.getSharedPreferences("$prefix-$name", mode)
-        }
+        val context = withOwnPreferences(app, prefix)
         val voicePreferences = context.getSharedPreferences(VoiceKeyStore.PREFS, Context.MODE_PRIVATE)
         val voiceStore = VoiceKeyStore(context)
         val store = ViewModelStore()
@@ -278,7 +278,7 @@ class SettingsMigrationUiTest {
         }
         try {
             runBlocking { app.preferences.edit { it[originKey] = "" } }
-            voiceStore.setSelection(voiceStore.settings("gemini"))
+            voiceStore.setSelection("default", voiceStore.settings("default", "gemini"))
             voiceStore.saveKey("gemini", "synthetic-gemini-key")
             val geminiCiphertext = voicePreferences.getString("key.gemini", null)
             lateinit var vm: BeaconViewModel
@@ -287,7 +287,11 @@ class SettingsMigrationUiTest {
             }
             compose.setContent {
                 BoxWithConstraints(Modifier.fillMaxSize()) {
-                    CompositionLocalProvider(LocalContext provides context, LocalDensity provides Density(constraints.maxWidth / TabletWidthDp, 1f)) {
+                    CompositionLocalProvider(
+                        LocalContext provides context,
+                        LocalDensity provides Density(constraints.maxWidth / TabletWidthDp, 1f),
+                        LocalActivityResultRegistryOwner provides compose.activity,
+                    ) {
                         BeaconTheme(dark = true) {
                             Surface(Modifier.fillMaxSize(), color = MaterialTheme.colorScheme.background) {
                                 if (mounted) MoreScreen(vm)
@@ -300,13 +304,13 @@ class SettingsMigrationUiTest {
             compose.onNodeWithTag("settings-wide-list").assertIsDisplayed()
             compose.onNodeWithTag("settings-wide-detail").assertIsDisplayed()
             summary("Gemini Live", "Key saved")
-            voiceStore.setSelection(voiceStore.settings("grok"))
+            voiceStore.setSelection("default", voiceStore.settings("default", "grok"))
             summary("Grok", "Add key")
             voiceStore.saveKey("grok", "synthetic-grok-key")
             summary("Grok", "Key saved")
             voiceStore.removeKey("grok")
             summary("Grok", "Add key")
-            voiceStore.setSelection(voiceStore.settings("gemini"))
+            voiceStore.setSelection("default", voiceStore.settings("default", "gemini"))
             summary("Gemini Live", "Key saved")
             assertEquals(geminiCiphertext, voicePreferences.getString("key.gemini", null))
             assertFalse(voicePreferences.contains("key.grok"))
@@ -334,10 +338,7 @@ class SettingsMigrationUiTest {
             "Use a debug fixture without a saved connection"
         }
         val prefix = "settings-offline-${UUID.randomUUID()}"
-        val context = object : ContextWrapper(app) {
-            override fun getApplicationContext(): Context = this
-            override fun getSharedPreferences(name: String, mode: Int) = super.getSharedPreferences("$prefix-$name", mode)
-        }
+        val context = withOwnPreferences(app, prefix)
         val store = ViewModelStore()
         var mounted by mutableStateOf(true)
         try {
@@ -352,6 +353,7 @@ class SettingsMigrationUiTest {
                             LocalContext provides context,
                             LocalDensity provides Density(constraints.maxWidth / widthDp, fontScale),
                             LocalLayoutDirection provides direction,
+                            LocalActivityResultRegistryOwner provides compose.activity,
                         ) {
                             BeaconTheme(dark = true) {
                                 Surface(Modifier.fillMaxSize(), color = MaterialTheme.colorScheme.background) {
@@ -381,11 +383,11 @@ class SettingsMigrationUiTest {
         try {
             VoiceCatalogCache.loader = { _, _ -> VoiceCatalog() }
             withOfflineSettings { keys ->
-                val other = keys.settings("grok").copy(model = "fixture-voice-model", voice = "ara", personality = "warm")
-                keys.setSelection(other)
+                val other = keys.settings("default", "grok").copy(model = "fixture-voice-model", voice = "ara", personality = "warm", voicePicked = true)
+                keys.setSelection("default", other)
                 keys.saveKey("grok", "synthetic-other-provider-key")
-                val selected = keys.settings("gemini").copy(voice = "Kore", personality = "concise")
-                keys.setSelection(selected)
+                val selected = keys.settings("default", "gemini").copy(voice = "Kore", personality = "concise", voicePicked = true)
+                keys.setSelection("default", selected)
                 fun click(tag: String) { reach(compose.onNodeWithTag(tag)).performClick() }
                 fun back() { compose.onNodeWithContentDescription("Back").performClick() }
                 fun switchProvider(provider: String, name: String) {
@@ -407,7 +409,9 @@ class SettingsMigrationUiTest {
                 switchProvider("gemini", "Gemini Live")
 
                 click("voice-manage-key")
-                compose.onNodeWithText("Saved").assertIsDisplayed()
+                val mask = requireNotNull(keys.maskedKey("gemini"))
+                compose.waitUntil(5_000) { compose.onAllNodesWithText(mask).fetchSemanticsNodes().isNotEmpty() }
+                compose.onNodeWithText(mask).assertIsDisplayed()
                 compose.onNodeWithTag("voice-provider-key").performTextReplacement("synthetic-unsaved-replacement")
                 androidx.test.espresso.Espresso.closeSoftKeyboard()
                 click("voice-key-remove")
@@ -421,10 +425,12 @@ class SettingsMigrationUiTest {
                 tap("Voice & calls")
                 reach(compose.onNodeWithTag("voice-add-key")).assertTextEquals("Add key")
                 compose.onNodeWithTag("voice-manage-key").assertDoesNotExist()
-                compose.onNodeWithTag("voice-provider-summary").assertTextEquals("Add a key to call")
-                assertNull(keys.session())
-                assertEquals(selected, keys.settings())
-                assertEquals(other, keys.settings("grok"))
+                // Offline, Hermes could not say which keys it holds: the page says that, not that a key is missing.
+                compose.onNodeWithTag("voice-settings-error").assertExists()
+                compose.onNodeWithTag("voice-provider-summary").assertDoesNotExist()
+                assertNull(keys.session("default"))
+                assertEquals(selected, keys.settings("default"))
+                assertEquals(other, keys.settings("default", "grok"))
                 assertEquals("synthetic-other-provider-key", keys.key("grok"))
             }
         } finally {
@@ -507,8 +513,10 @@ class SettingsMigrationUiTest {
             runBlocking { app.preferences.edit { it[stringPreferencesKey("origin")] = "" } }
             val vm = ViewModelProvider(store, viewModelFactory { initializer { BeaconViewModel(app, SavedStateHandle()) } })[BeaconViewModel::class.java]
             compose.setContent {
-                BeaconTheme(dark = true) {
-                    Surface(Modifier.fillMaxSize(), color = MaterialTheme.colorScheme.background) { MoreScreen(vm) }
+                CompositionLocalProvider(LocalActivityResultRegistryOwner provides compose.activity) {
+                    BeaconTheme(dark = true) {
+                        Surface(Modifier.fillMaxSize(), color = MaterialTheme.colorScheme.background) { MoreScreen(vm) }
+                    }
                 }
             }
             compose.waitUntil(5_000) { vm.ui.value.origin.isBlank() && !vm.ui.value.restoringSession }
@@ -525,6 +533,34 @@ class SettingsMigrationUiTest {
             compose.runOnUiThread { store.clear() }
             runBlocking { app.preferences.updateData { priorPreferences } }
         }
+    }
+
+    @Test fun advancedStartsCollapsedAndSearchOpensItsRoutesWhileHidden() {
+        val host = show(widthDp = PhoneWidthDp)
+        val toggle = compose.onNodeWithTag("settings-server-toggle")
+        assertEquals("Collapsed", toggle.fetchSemanticsNode().config[SemanticsProperties.StateDescription])
+        assertEquals("Expand", toggle.fetchSemanticsNode().config[SemanticsActions.OnClick].label)
+        toggle.assert(SemanticsMatcher.expectValue(SemanticsProperties.Role, Role.Button))
+        for (name in settingsHubSections.getValue("Server")) compose.onAllNodesWithTag(rowTag(name)).assertCountEquals(0)
+
+        search("Terminal")
+        tapSearch("Terminal")
+        assertEquals("Terminal", host.opened.last())
+        search("")
+        compose.onNodeWithTag("settings-server-toggle").performScrollTo().performClick()
+        compose.waitForIdle()
+        assertEquals("Expanded", compose.onNodeWithTag("settings-server-toggle").fetchSemanticsNode().config[SemanticsProperties.StateDescription])
+        assertEquals("Collapse", compose.onNodeWithTag("settings-server-toggle").fetchSemanticsNode().config[SemanticsActions.OnClick].label)
+        for (name in settingsHubSections.getValue("Server")) compose.onNodeWithTag(rowTag(name)).assertExists()
+    }
+
+    /** The pages and VoiceKeyStore take preferences and cipher from the application context, so it has to be the app's own type. */
+    private fun withOwnPreferences(app: BeaconApplication, prefix: String): Context = BeaconApplication().also { own ->
+        val base = object : ContextWrapper(app) {
+            override fun getApplicationContext(): Context = own
+            override fun getSharedPreferences(name: String, mode: Int) = super.getSharedPreferences("$prefix-$name", mode)
+        }
+        ContextWrapper::class.java.getDeclaredMethod("attachBaseContext", Context::class.java).apply { isAccessible = true }.invoke(own, base)
     }
 
     private companion object {

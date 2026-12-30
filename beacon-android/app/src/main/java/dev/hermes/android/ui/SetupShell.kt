@@ -3,6 +3,7 @@ package dev.hermes.android.ui
 import android.app.Activity
 import androidx.compose.foundation.background
 import androidx.compose.foundation.Canvas
+import androidx.compose.foundation.gestures.animateScrollBy
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
@@ -19,6 +20,7 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
+import androidx.compose.foundation.onFocusedBoundsChanged
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
@@ -39,6 +41,7 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.darkColorScheme
 import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.snap
 import androidx.compose.animation.core.tween
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
@@ -46,6 +49,9 @@ import androidx.compose.runtime.compositionLocalOf
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.movableContentOf
+import androidx.compose.runtime.rememberUpdatedState
+import androidx.compose.runtime.withFrameNanos
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -53,6 +59,8 @@ import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.luminance
+import androidx.compose.ui.layout.LayoutCoordinates
+import androidx.compose.ui.layout.onPlaced
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.platform.testTag
@@ -64,6 +72,7 @@ import androidx.compose.ui.semantics.heading
 import androidx.compose.ui.semantics.liveRegion
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.semantics.testTag
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.core.view.WindowInsetsControllerCompat
@@ -91,8 +100,33 @@ internal fun setupProgress(step: String): Float {
     return if (page < 0) number.toFloat() else (number - 1) + (page + 1) / SETUP_CALL_PAGES.size.toFloat()
 }
 
+private fun setupSceneOrder(step: String): Int = when (step) {
+    "connect" -> 0
+    "probe" -> 1
+    "unsupported" -> 2
+    "signin" -> 3
+    "plugin" -> 4
+    "voice-provider" -> 5
+    "voice-key" -> 6
+    "voice-customize" -> 7
+    "permission-microphone" -> 8
+    "permission-notifications" -> 9
+    "permission-full-screen" -> 10
+    "done" -> 11
+    else -> 4
+}
+
+/** Forward steps enter from the end edge; Back plays the same move in reverse. */
+internal fun setupSceneDirection(from: String, to: String): Int =
+    if (setupSceneOrder(to) >= setupSceneOrder(from)) 1 else -1
+
 /** The wizard step being shown, so the shell can place its bar without every page passing it down. */
 internal val LocalSetupStep = compositionLocalOf { "" }
+
+/** SetupWizard paints one persistent scene backdrop; standalone setup pages keep their own painted background. */
+internal val LocalSetupShellBackdrop = compositionLocalOf { false }
+
+private const val SetupHeaderMarkKey = "setup-header-mark"
 
 /** The wizard's branded dark surface, used in both system themes. */
 internal val SetupSea = Color(0xff07151e)
@@ -149,8 +183,10 @@ internal fun SetupSystemBars() {
 
 @Composable
 internal fun SetupSeaTheme(content: @Composable () -> Unit) {
+    // The page is dark in either theme, so what reads Glass's own colours (status inks) takes the dark set too.
+    val tokens = if (MaterialTheme.colorScheme.background.luminance() > .5f) DarkGlassTokens else LocalGlassTokens.current
     MaterialTheme(colorScheme = setupColorScheme(MaterialTheme.colorScheme), typography = MaterialTheme.typography, shapes = MaterialTheme.shapes) {
-        CompositionLocalProvider(LocalContentColor provides SetupInk, content = content)
+        CompositionLocalProvider(LocalContentColor provides SetupInk, LocalGlassTokens provides tokens, content = content)
     }
 }
 
@@ -175,8 +211,9 @@ internal fun SetupShell(
         val glow = MaterialTheme.colorScheme.primary
         val key = LocalSetupStep.current
         val progress = if (key.isBlank()) step.toFloat() else setupProgress(key)
-        Box(Modifier.fillMaxSize().background(SetupSea)) {
-            Canvas(Modifier.fillMaxSize()) {
+        val painted = !LocalSetupShellBackdrop.current
+        Box(Modifier.fillMaxSize().then(if (painted) Modifier.background(SetupSea) else Modifier)) {
+            if (painted) Canvas(Modifier.fillMaxSize()) {
                 drawRect(Brush.radialGradient(
                     colors = listOf(glow.copy(alpha = .2f), Color.Transparent),
                     center = Offset(size.width * .5f, size.height * .18f),
@@ -185,10 +222,27 @@ internal fun SetupShell(
             }
             // A page that scrolls fades at its lower edge while there is more below, so a list cut by the buttons reads as "more" (visual only).
             val scroll = rememberScrollState()
-            BoxWithConstraints(modifier.fillMaxSize(), contentAlignment = Alignment.TopCenter) {
+            val currentContent = rememberUpdatedState(content)
+            val fields = remember(key) { movableContentOf<ColumnScope> { column -> currentContent.value(column) } }
+            // This box and the field he types in, read only when the keyboard moves.
+            val places = remember { arrayOfNulls<LayoutCoordinates>(2) }
+            BoxWithConstraints(modifier.fillMaxSize().onPlaced { places[0] = it }.onFocusedBoundsChanged { places[1] = it }, contentAlignment = Alignment.TopCenter) {
+                // With the keyboard up on a short screen the header, one field and the button do not fit together: the whole page scrolls instead of its middle.
+                val short = maxHeight < 320.dp
+                // The page starts to scroll while the keyboard rises, too late for the scroller to follow the field by itself.
+                LaunchedEffect(maxHeight) {
+                    if (!short) return@LaunchedEffect
+                    withFrameNanos { }
+                    val box = places[0]?.takeIf { it.isAttached } ?: return@LaunchedEffect
+                    val field = places[1]?.takeIf { it.isAttached } ?: return@LaunchedEffect
+                    val at = box.localBoundingBoxOf(field, clipBounds = false)
+                    scroll.animateScrollBy(setupFieldScroll(at.top, at.bottom, box.size.height.toFloat()))
+                }
+                val page = if (short) Modifier.verticalScroll(scroll) else Modifier
+                val middle = if (short) Modifier else Modifier.verticalScrollFade(scroll).verticalScroll(scroll)
                 // Wide (the unfolded phone): the header and title start at the top beside the card, never floating mid-height.
-                if (maxWidth >= 720.dp) Row(
-                    Modifier.widthIn(max = 960.dp).fillMaxSize().padding(horizontal = 32.dp, vertical = 24.dp),
+                if (currentWindowClasses().width == WindowWidth.Expanded) Row(
+                    Modifier.widthIn(max = 960.dp).fillMaxSize().then(page).padding(horizontal = 32.dp, vertical = 24.dp),
                     horizontalArrangement = Arrangement.spacedBy(48.dp),
                     verticalAlignment = Alignment.Top,
                 ) {
@@ -198,36 +252,48 @@ internal fun SetupShell(
                     }
                     Surface(Modifier.weight(wideActionWeight), shape = MaterialTheme.shapes.extraLarge, color = MaterialTheme.colorScheme.surfaceContainerHigh) {
                         Column(Modifier.padding(24.dp)) {
-                            Column(Modifier.weight(1f, fill = false).verticalScrollFade(scroll).verticalScroll(scroll), verticalArrangement = Arrangement.spacedBy(24.dp), content = content)
-                            Column(Modifier.fillMaxWidth().padding(top = 16.dp), horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.spacedBy(8.dp), content = actions)
+                            Column((if (short) Modifier else Modifier.weight(1f, fill = false)).beaconStagger(2).then(middle), verticalArrangement = Arrangement.spacedBy(24.dp)) { fields(this) }
+                            Column(Modifier.fillMaxWidth().padding(top = 16.dp).beaconStagger(3), horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.spacedBy(8.dp), content = actions)
                         }
                     }
-                } else Column(Modifier.widthIn(max = 480.dp).fillMaxSize().padding(start = 24.dp, end = 24.dp, top = 16.dp, bottom = 24.dp)) {
-                    SetupHeader(step, progress)
+                } else {
+                    // Large letters on the done page: the last row still clears the line and buttons under it.
                     val largeTextDone = key == "done" && LocalDensity.current.fontScale > 1f
-                    Spacer(Modifier.height(if (largeTextDone) 16.dp else 32.dp))
-                    Column(Modifier.weight(1f, fill = false).verticalScrollFade(scroll).verticalScroll(scroll), verticalArrangement = Arrangement.spacedBy(if (largeTextDone) 12.dp else 24.dp)) {
-                        SetupTitle(title, body)
-                        content()
+                    Column(Modifier.widthIn(max = 480.dp).fillMaxSize().then(page).padding(start = 24.dp, end = 24.dp, top = 16.dp, bottom = if (largeTextDone) 12.dp else 24.dp)) {
+                        SetupHeader(step, progress)
+                        Spacer(Modifier.height(if (largeTextDone) 16.dp else 32.dp))
+                        Column((if (short) Modifier else Modifier.weight(1f, fill = false)).beaconStagger(2).then(middle), verticalArrangement = Arrangement.spacedBy(if (largeTextDone) 12.dp else 24.dp)) {
+                            SetupTitle(title, body)
+                            fields(this)
+                        }
+                        Column(Modifier.fillMaxWidth().padding(top = if (largeTextDone) 8.dp else 16.dp).beaconStagger(3), horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.spacedBy(8.dp), content = actions)
                     }
-                    Column(Modifier.fillMaxWidth().padding(top = 16.dp), horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.spacedBy(8.dp), content = actions)
                 }
             }
         }
     }
 }
 
+/** Down until the field's lower edge is over the keyboard; up again when a keyboard that stood higher for a moment has left its upper edge cut. */
+internal fun setupFieldScroll(top: Float, bottom: Float, room: Float): Float = maxOf(bottom - room, minOf(top, 0f))
+
 @Composable
 private fun SetupHeader(step: Int, progress: Float) {
     val motion = rememberNativeMotionEnabled()
+    // 416: the dust holds one still frame per page, drawn further together as setup goes on, and the last page gathers. Nothing here
+    // reads a frame clock while a step waits, which is why the old always-on pulse is gone. The animation is asked for on every page,
+    // so the closing one travels from the frame the page before rested at.
+    val gathered = animateFloatAsState(setupGatherTarget(LocalSetupStep.current),
+        if (motion) tween(SETUP_GATHER_MILLIS) else snap(), label = "setup-gather").value
     Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
         Row(Modifier.fillMaxWidth().heightIn(min = 48.dp), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-            Box(Modifier.size(48.dp), contentAlignment = Alignment.Center) {
-                BeaconSignal(BeaconMotionMode.Pulse, Modifier.testTag("setup-beacon-glow"), 48.dp)
+            Box(Modifier.size(48.dp).beaconShared(SetupHeaderMarkKey), contentAlignment = Alignment.Center) {
+                BeaconDustMark(size = setupDustSize(gathered).dp, modifier = Modifier.testTag("setup-beacon-glow"))
                 BeaconMark(size = 28.dp, contentDescription = assistantText("Beacon"))
             }
-            Text(uiText("Beacon"), Modifier.weight(1f), style = MaterialTheme.typography.titleMedium, maxLines = 1, overflow = TextOverflow.Ellipsis)
-            Text(uiText("Step {0} of {1}").replace("{0}", "$step").replace("{1}", "$SETUP_STEPS"), style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
+            // The name is measured first: at large text beside the close button the step count wraps, the name is never cut.
+            Text(uiText("Beacon"), style = MaterialTheme.typography.titleMedium, maxLines = 1, overflow = TextOverflow.Ellipsis)
+            Text(uiText("Step {0} of {1}").replace("{0}", "$step").replace("{1}", "$SETUP_STEPS"), Modifier.weight(1f), textAlign = TextAlign.End, style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
             LocalSetupClose.current?.let { close ->
                 IconButton(
                     close.onClose, Modifier.size(48.dp).testTag("setup-close"), enabled = close.enabled,
@@ -242,8 +308,8 @@ private fun SetupHeader(step: Int, progress: Float) {
         }, horizontalArrangement = Arrangement.spacedBy(4.dp)) {
             repeat(SETUP_STEPS) { index ->
                 val fill = (progress - index).coerceIn(0f, 1f)
-                val shown = if (motion) animateFloatAsState(fill, tween(280), label = "setup-progress-$index").value else fill
-                Box(Modifier.weight(1f).height(4.dp).clip(RoundedCornerShape(2.dp)).background(MaterialTheme.colorScheme.surfaceVariant)) {
+                val shown = if (motion) animateFloatAsState(fill, tween(BeaconMotion.Emphasis), label = "setup-progress-$index").value else fill
+                Box(Modifier.weight(1f).height(4.dp).clip(RoundedCornerShape(BeaconCorners.Hair)).background(MaterialTheme.colorScheme.surfaceVariant)) {
                     Box(Modifier.fillMaxHeight().fillMaxWidth(shown).background(MaterialTheme.colorScheme.primary))
                 }
             }
@@ -254,7 +320,7 @@ private fun SetupHeader(step: Int, progress: Float) {
 @Composable
 private fun SetupTitle(title: String, body: String) {
     Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-        Text(title, Modifier.semantics { heading() }, style = MaterialTheme.typography.titleLarge)
+        TextReveal(title, textKey = title, modifier = Modifier.semantics { heading() }, style = MaterialTheme.typography.titleLarge)
         if (body.isNotBlank()) Text(body, style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
     }
 }

@@ -47,6 +47,47 @@ class NativePhoneSettingsTest {
         testScheduler.runCurrent()
     }
 
+    @Test(timeout = 15_000) fun systemLoadsHealthAndUpdateTogether() = runTest {
+        val paths = CopyOnWriteArrayList<String>()
+        val client = updateClient { request ->
+            val path = request.url.encodedPath; paths += path
+            when (path) {
+                "/api/status" -> json("overall" to "ok", "version" to "synthetic")
+                "/api/logs" -> json("lines" to org.json.JSONArray())
+                "/api/hermes/update/check" -> readyUpdate()
+                in updateRoutes -> updateStatus(path, false)
+                else -> error("Unexpected system fixture request")
+            }
+        }
+        val worker = CoroutineScope(SupervisorJob() + StandardTestDispatcher(testScheduler))
+        try {
+            val controller = NativePhoneSettings(worker, SavedStateHandle()) { client }
+            controller.loadServer("System")
+            awaitUpdateIo { !controller.server.value.loading && "System" in controller.server.value.answered }
+            assertEquals("ok", controller.server.value.overall)
+            assertTrue(controller.server.value.update?.optBoolean("update_available") == true)
+            assertTrue(paths.containsAll(listOf("/api/status", "/api/hermes/update/check")))
+        } finally { worker.cancel(); client.closeNative() }
+    }
+
+    @Test(timeout = 15_000) fun systemKeepsHealthWhenUpdateReadFails() = runTest {
+        val client = updateClient { request -> when (request.url.encodedPath) {
+            "/api/status" -> json("overall" to "ok", "version" to "synthetic")
+            "/api/logs" -> json("lines" to org.json.JSONArray())
+            "/api/hermes/update/check" -> throw java.io.IOException("synthetic update outage")
+            in updateRoutes -> updateStatus(request.url.encodedPath, false)
+            else -> error("Unexpected system fixture request")
+        } }
+        val worker = CoroutineScope(SupervisorJob() + StandardTestDispatcher(testScheduler))
+        try {
+            val controller = NativePhoneSettings(worker, SavedStateHandle()) { client }
+            controller.loadServer("System")
+            awaitUpdateIo { !controller.server.value.loading && controller.server.value.error.isNotBlank() }
+            assertEquals("ok", controller.server.value.overall)
+            assertEquals("synthetic", controller.server.value.version)
+        } finally { worker.cancel(); client.closeNative() }
+    }
+
     @Test(timeout = 30_000) fun tenMinuteUpdateSurvivesReloadAndVersionCheckFailureWithoutAnotherPost() = runTest {
         val posts = java.util.concurrent.atomic.AtomicInteger()
         val reads = java.util.concurrent.atomic.AtomicInteger()
@@ -338,12 +379,16 @@ class NativePhoneSettingsTest {
         } finally { release.countDown(); worker.cancel(); client.closeNative() }
     }
 
+    private suspend fun NativePhoneSettings.restoreDraft(value: JSONObject) {
+        restoreDraft(value.toString(), current = { true }) { apply -> apply(); true }
+    }
+
     private fun draftFixture(scope: String) = json("version" to 1, "scope" to scope,
         "skill" to json("name" to "test-skill", "description" to "Test", "category" to "test", "provenance" to "test", "requirements" to org.json.JSONArray().put("Set up service"), "enabled" to true, "essential" to false, "base" to "original instructions", "draft" to "edited instructions", "revision" to "a".repeat(64)),
         "memory" to json("target" to "memory", "base" to "original notes", "draft" to "edited notes", "revision" to "b".repeat(64), "enabled" to true, "limit" to 2000, "provider" to "", "providerReady" to true),
         "bot" to json("profile" to "academic", "title" to "Academic", "description" to "Study helper", "soul" to "Original behavior", "baseProvider" to "configured", "baseModel" to "original-model", "draftProvider" to "configured", "draftModel" to "edited-model"))
 
-    @Test fun draftRoundTripKeepsOriginalBasesAndSignalsExplicitDiscard() {
+    @Test fun draftRoundTripKeepsOriginalBasesAndSignalsExplicitDiscard() = runBlocking<Unit> {
         val client = BeaconClient(AuthContext("https://native.example", emptyList(), owner = "owner"))
         val worker = CoroutineScope(SupervisorJob() + Dispatchers.Unconfined)
         var changed = 0
@@ -371,7 +416,8 @@ class NativePhoneSettingsTest {
 
     /** Hermes' own routes: the profile list and instructions read a bot (and its model now), PUT /api/profiles/{name}/model saves it and answers the stored provider and model. GET /api/model/info stays in the fixture so a test can prove it is never read. */
     private fun botModelClient(log: MutableList<String>, bodies: MutableList<JSONObject>, stored: java.util.concurrent.atomic.AtomicReference<String>,
-        failReadAfterWrites: java.util.concurrent.atomic.AtomicInteger = java.util.concurrent.atomic.AtomicInteger(), normalise: (String) -> String = { it }) =
+        failReadAfterWrites: java.util.concurrent.atomic.AtomicInteger = java.util.concurrent.atomic.AtomicInteger(),
+        readSoul: () -> Unit = {}, normalise: (String) -> String = { it }) =
         BeaconClient(AuthContext("https://native.example", emptyList(), owner = "owner", profile = "academic", nativeProvider = "basic"), null) { builder ->
             val written = java.util.concurrent.atomic.AtomicBoolean()
             builder.addInterceptor { chain ->
@@ -385,7 +431,7 @@ class NativePhoneSettingsTest {
                     "GET /api/profiles" -> json("profiles" to org.json.JSONArray().put(json("name" to "academic", "bot_title" to "Academic", "description" to "Study helper", "provider" to "configured", "model" to stored.get())))
                     "GET /api/plugins/beacon/admin/bots" -> json("bots" to org.json.JSONArray().put(json("profile" to "academic", "title" to "Academic", "purpose" to "Study helper")))
                     "GET /api/model/options" -> json("providers" to org.json.JSONArray())
-                    "GET /api/profiles/academic/soul" -> json("content" to "Original behavior", "exists" to true)
+                    "GET /api/profiles/academic/soul" -> { readSoul(); json("content" to "Original behavior", "exists" to true) }
                     // Like Hermes: the answer echoes the strings it was sent (hermes_cli/web_routers/profiles.py), what it stores went through its own normalisation first.
                     "PUT /api/profiles/academic/model" -> { val body = JSONObject(buffer.readUtf8()); bodies += body; stored.set(normalise(body.getString("model"))); json("ok" to true, "provider" to body.getString("provider"), "model" to body.getString("model")) }
                     "GET /api/model/info" -> json("model" to stored.get(), "provider" to "configured")
@@ -407,7 +453,8 @@ class NativePhoneSettingsTest {
             controller.bind(); controller.restoreDraft(draftFixture(client.scope.key))
             afterRestoreCheck(log)
             controller.saveBot()
-            withTimeout(5000) { controller.bots.first { !it.saving && it.notice.isNotBlank() } }
+            withTimeout(5000) { controller.bots.first { !it.saving && it.selected?.model == "edited-model" } }
+            assertEquals("A confirmed save says nothing; the row shows what Hermes stored", "", controller.bots.value.notice)
             // The restore check, the save's own read of the model (the profile list has no probe), the write, then the read that shows what Hermes stored; the save never waits on the model probe route.
             assertEquals(listOf("GET /api/profiles", "GET /api/profiles", "PUT /api/profiles/academic/model", "GET /api/profiles"), log.toList())
             assertEquals(setOf("provider", "model"), bodies.single().keys().asSequence().toSet())
@@ -416,6 +463,27 @@ class NativePhoneSettingsTest {
             assertEquals("Original behavior", controller.bots.value.selected!!.soul)
             assertEquals("", controller.bots.value.error)
         } finally { worker.cancel(); client.closeNative() }
+    }
+
+    @Test(timeout = 15_000) fun aSlowOpeningReadCannotOverwriteTheConfirmedModel() = runBlocking {
+        val soulRequested = CompletableDeferred<Unit>()
+        val releaseSoul = java.util.concurrent.CountDownLatch(1)
+        val client = botModelClient(CopyOnWriteArrayList(), CopyOnWriteArrayList(), java.util.concurrent.atomic.AtomicReference("original-model"),
+            readSoul = { soulRequested.complete(Unit); check(releaseSoul.await(8, java.util.concurrent.TimeUnit.SECONDS)) })
+        val worker = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+        try {
+            val controller = NativePhoneSettings(worker, SavedStateHandle()) { client }
+            controller.bind(); controller.loadBots()!!.join()
+            val preview = NativeBot("academic", "Academic", "Study helper", "", "configured", "original-model")
+            val opening = controller.openBot("academic", preview)!!
+            withTimeout(5000) { soulRequested.await() }
+            controller.editBot(true)
+            controller.pickBotModel("configured", "edited-model")
+            withTimeout(5000) { controller.bots.first { !it.saving && it.selected?.model == "edited-model" } }
+            releaseSoul.countDown()
+            opening.join()
+            assertEquals("edited-model", controller.bots.value.selected?.model)
+        } finally { releaseSoul.countDown(); worker.cancel(); client.closeNative() }
     }
 
     /** R9 Should 3: Hermes' PUT echoes the typed strings but stores them normalised (alias, vendor prefix); the page shows the stored pair, and the next Save does not meet a false "changed elsewhere". */
@@ -428,7 +496,8 @@ class NativePhoneSettingsTest {
             controller.bind(); controller.restoreDraft(draftFixture(client.scope.key))
             afterRestoreCheck(log)
             controller.saveBot()
-            withTimeout(5000) { controller.bots.first { !it.saving && it.notice.isNotBlank() } }
+            withTimeout(5000) { controller.bots.first { !it.saving && it.selected?.model == "edited-model-2026" } }
+            assertEquals("A confirmed save says nothing", "", controller.bots.value.notice)
             assertEquals("The page shows the name Hermes stored", "edited-model-2026", controller.bots.value.selected!!.model)
             assertEquals("", controller.bots.value.error)
             // The owner edits the model again: the base is what Hermes holds, so Save writes and says nothing about a change elsewhere.
@@ -499,7 +568,7 @@ class NativePhoneSettingsTest {
             assertEquals("another-model", bodies.last().getString("model"))
             // This save's read-back worked: the page shows what Hermes stored and nothing is unconfirmed any more.
             assertEquals("another-model-2026", controller.bots.value.selected!!.model)
-            assertEquals("Default model saved for new chats.", controller.bots.value.notice)
+            assertEquals("", controller.bots.value.notice)
         } finally { worker.cancel(); client.closeNative() }
     }
 
@@ -586,7 +655,8 @@ class NativePhoneSettingsTest {
             controller.bind(); controller.restoreDraft(draftFixture(client.scope.key))
             afterRestoreCheck(log)
             controller.saveBot()
-            withTimeout(5000) { controller.bots.first { !it.saving && (it.notice.isNotBlank() || it.error.isNotBlank()) } }
+            withTimeout(5000) { controller.bots.first { !it.saving && bodies.isNotEmpty() } }
+            assertEquals("A confirmed save says nothing", "", controller.bots.value.notice)
             assertFalse("The slow optional model probe is not read", log.any { it.contains("/api/model/info") })
             assertEquals("", controller.bots.value.error)
             assertEquals("configured", controller.bots.value.selected!!.provider)
@@ -613,7 +683,8 @@ class NativePhoneSettingsTest {
             assertEquals(MODEL_CHANGED_ELSEWHERE, controller.bots.value.error)
             // Having reviewed it, the next Save writes the draft over the base the owner has now seen.
             controller.saveBot()
-            withTimeout(5000) { controller.bots.first { !it.saving && it.notice.isNotBlank() } }
+            withTimeout(5000) { controller.bots.first { !it.saving && bodies.isNotEmpty() } }
+            assertEquals("A confirmed save says nothing", "", controller.bots.value.notice)
             assertEquals("edited-model", bodies.single().getString("model"))
             assertEquals("", controller.bots.value.error)
         } finally { worker.cancel(); client.closeNative() }
@@ -663,7 +734,7 @@ class NativePhoneSettingsTest {
         } finally { worker.cancel(); client.closeNative() }
     }
 
-    @Test fun malformedForeignAndOversizedDraftsAreRejectedAtomically() {
+    @Test fun malformedForeignAndOversizedDraftsAreRejectedAtomically() = runBlocking<Unit> {
         val client = BeaconClient(AuthContext("https://native.example", emptyList(), owner = "owner"))
         val worker = CoroutineScope(SupervisorJob() + Dispatchers.Unconfined)
         try {
@@ -683,7 +754,7 @@ class NativePhoneSettingsTest {
         } finally { worker.cancel(); client.closeNative() }
     }
 
-    @Test fun restoredDraftCannotClobberNewerEditAndProfileMapsRemainIsolated() {
+    @Test fun restoredDraftCannotClobberNewerEditAndProfileMapsRemainIsolated() = runBlocking<Unit> {
         var client = BeaconClient(AuthContext("https://native.example", emptyList(), owner = "owner"))
         val first = client
         val worker = CoroutineScope(SupervisorJob() + Dispatchers.Unconfined)
@@ -706,7 +777,7 @@ class NativePhoneSettingsTest {
         } finally { worker.cancel(); client.closeNative(); first.closeNative() }
     }
 
-    @Test fun legacyOtherProfileModelDraftMovesWithoutTakingChatProfileNotes() {
+    @Test fun legacyOtherProfileModelDraftMovesWithoutTakingChatProfileNotes() = runBlocking<Unit> {
         val first = BeaconClient(AuthContext("https://native.example", emptyList(), owner = "owner"))
         val academic = first.forAuthorizedProfile("academic")
         var active = first
@@ -758,7 +829,9 @@ class NativePhoneSettingsTest {
             assertEquals(revision, controller.memory.value.documents.single().revision)
             assertEquals("initial", saved)
             conflict = false; controller.saveMemory()
-            withTimeout(5000) { controller.memory.first { !it.saving && it.message.isNotBlank() } }
+            // 433: the saved note in the row is the confirmation, so the save finishes with nothing to say and the readback is the baseline.
+            withTimeout(5000) { controller.memory.first { !it.saving && it.documents.single().revision == confirmedRevision } }
+            assertEquals("", controller.memory.value.message)
             assertEquals("my changed notes", controller.memory.value.documents.single().content)
             assertEquals(confirmedRevision, controller.memory.value.documents.single().revision)
             assertEquals("", controller.memory.value.editing)
@@ -788,7 +861,7 @@ class NativePhoneSettingsTest {
         assertEquals("active", saved.get<String>("server-update:$account:id"))
         worker.cancel(); client.closeNative()
     }
-    @Test fun boundedRecoveryKeepsLongUnsavedEditsForTheOwnerToShorten() {
+    @Test fun boundedRecoveryKeepsLongUnsavedEditsForTheOwnerToShorten() = runBlocking<Unit> {
         val client=BeaconClient(AuthContext("https://native.example",emptyList(),owner="owner"))
         val worker=CoroutineScope(SupervisorJob()+Dispatchers.Unconfined)
         try {

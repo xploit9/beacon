@@ -25,6 +25,18 @@ class AgentPhoneDriverTaskTest {
         assertTrue(status.has("driver_task"))
     }
 
+    @Test fun aStatusPollDoesNotReparseThePageOrKeepTheLiveTask() {
+        val status = object : JSONObject(owned) {
+            override fun toString(): String = error("already parsed")
+        }.put("driver_task", JSONObject(running))
+        val policy = JSONObject().put("enabled", true)
+        val cached = agentPhonePageCopy(status, agentPhonePageCopy(JSONObject(), null, policy))
+        assertTrue(cached.getJSONObject("page_policy").getBoolean("enabled"))
+        assertFalse(cached.has("driver_task"))
+        assertTrue(status.has("driver_task"))
+        assertFalse(status.has("page_policy"))
+    }
+
     @Test fun driverCapabilityIsOptionalAndDoesNotChangePowerOrSetup() {
         val noSetup = parseAgentPhoneStatus(JSONObject("""{"control_driver":"phonedriver"}"""))
         assertTrue(noSetup.supportsPhoneDriver)

@@ -41,8 +41,8 @@ android {
         // 33 is what spikes S8-S14 measured on the agent phone (Android 16). The helper is installed only by the plugin
         // over adb, never from a store, so the store's target level does not apply.
         targetSdk = 33
-        versionCode = 121
-        versionName = "1.2.1"
+        versionCode = 122
+        versionName = "1.2.11"
     }
     if (stableSigningConfigured) {
         signingConfigs.create("stable") {
@@ -110,5 +110,8 @@ val pinRelease by tasks.registering {
 }
 
 dependencies {
+    // The credential provider Android 14's Credential Manager binds to (R2-254). The newest stable: the provider API has been
+    // in this artifact since 1.2.0, and 1.6.0 is what developer.android.com/identity/sign-in/credential-provider documents.
+    implementation("androidx.credentials:credentials:1.6.0")
     testImplementation("junit:junit:4.13.2")
 }

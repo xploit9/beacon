@@ -88,7 +88,7 @@ class AdmittedRowLiveDeviceTest {
             id = vm.chat.value.sessionId
             if (candidate != null) {
                 withContext(Dispatchers.Main.immediate) { vm.pickModel(candidate.second, candidate.first) }
-                withTimeout(30_000) { while (vm.modelSaving.value.isNotBlank() || vm.ui.value.notice == "Applying model…") delay(100) }
+                withTimeout(30_000) { while (vm.modelSaving.value.isNotBlank()) delay(100) }
                 status("admitted_pick_${attempt.label.takeLast(40).replace(Regex("[^A-Za-z0-9_.-]"), "_")}", "notice='${vm.ui.value.notice.take(100)}' model='${vm.chat.value.raw.string("model")}'")
             }
             // The turn has to outlast the saved row for "shown while the turn runs" to mean anything: a plain short reply ends within one 250 ms read

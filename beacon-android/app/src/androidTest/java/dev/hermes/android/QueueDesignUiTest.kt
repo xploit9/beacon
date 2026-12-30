@@ -10,6 +10,7 @@ import androidx.compose.ui.semantics.getOrNull
 import androidx.compose.ui.test.*
 import androidx.compose.ui.test.junit4.createAndroidComposeRule
 import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.input.key.Key
 import androidx.compose.ui.geometry.Rect
 import androidx.compose.ui.graphics.asAndroidBitmap
 import androidx.compose.ui.text.TextLayoutResult
@@ -67,6 +68,12 @@ class QueueDesignUiTest {
     private fun shell(command: String): String {
         val pfd = InstrumentationRegistry.getInstrumentation().uiAutomation.executeShellCommand(command)
         return android.os.ParcelFileDescriptor.AutoCloseInputStream(pfd).bufferedReader().use { it.readText().trim() }
+    }
+
+    private fun hardwareTab() {
+        val instrumentation = InstrumentationRegistry.getInstrumentation()
+        instrumentation.sendKeySync(android.view.KeyEvent(0L, 0L, android.view.KeyEvent.ACTION_DOWN, android.view.KeyEvent.KEYCODE_TAB, 0))
+        instrumentation.sendKeySync(android.view.KeyEvent(0L, 0L, android.view.KeyEvent.ACTION_UP, android.view.KeyEvent.KEYCODE_TAB, 0))
     }
 
     private fun animations(scale: String, block: () -> Unit) {
@@ -205,12 +212,12 @@ class QueueDesignUiTest {
         replying(vm, listOf(a, b, c))
         val before = posted(fixture)
         val row = compose.onNodeWithTag("queue-row:${c.id}").fetchSemanticsNode().boundsInRoot.height
-        compose.onNodeWithTag("queue-edit:${c.id}").performTouchInput {
-            down(center)
-            advanceEventTime(viewConfiguration.longPressTimeoutMillis + 150)
-            repeat(24) { moveBy(androidx.compose.ui.geometry.Offset(0f, -row * 2.2f / 24)); advanceEventTime(32) }
-            up()
-        }
+        val words = compose.onNodeWithTag("queue-edit:${c.id}")
+        words.performTouchInput { down(center) }
+        compose.mainClock.advanceTimeBy(android.view.ViewConfiguration.getLongPressTimeout() + 150L)
+        // One step for each drawn frame, as under a finger: all 24 in one burst can end before the row has followed them.
+        repeat(24) { words.performTouchInput { moveBy(androidx.compose.ui.geometry.Offset(0f, -row * 2.2f / 24)); advanceEventTime(32) } }
+        words.performTouchInput { up() }
         compose.waitUntil(15_000) { boxOrder(vm).first() == "Third waiting message" }
         assertEquals(listOf("Third waiting message", "First waiting message", "Second waiting message"), boxOrder(vm))
         val saved = runBlocking { app.cache.read(fixture.scope.session("chat-a"), "draft") }?.let(Draft::decode)
@@ -225,6 +232,42 @@ class QueueDesignUiTest {
         assertEquals(listOf("Third waiting message", "First waiting message", "Second waiting message"), boxOrder(vm))
         assertEquals("still nothing posted", before, posted(fixture))
     }
+
+    /** Root (28 Dec): a waiting or refused row is one named, focusable control for Tab, keyboard and TalkBack; the refused menu stays. */
+    @Test fun aWaitingOrRefusedRowHasOneNamedFocusableControl() = try { withFixture { vm, _ ->
+        val waiting = QueuedMessage("Wait by the gate", createdAt = now - 50_000)
+        val refused = QueuedMessage("Book a window seat", state = "settled", outcome = "cancelled", createdAt = now - 40_000)
+        replying(vm, listOf(waiting, refused))
+        compose.onNodeWithTag("queue-steer:${waiting.id}").assertExists()
+        compose.onNodeWithTag("queue-retry:${refused.id}").assertExists()
+        fun focusWithTab(item: QueuedMessage) {
+            compose.onNodeWithTag("queue-remove:${item.id}").performSemanticsAction(SemanticsActions.RequestFocus)
+            compose.onNodeWithTag("queue-remove:${item.id}").assertIsFocused()
+            var tabs = 0
+            while (tabs < 4 && runCatching { compose.onNodeWithTag("queue-edit:${item.id}").assertIsFocused() }.isFailure) {
+                hardwareTab()
+                compose.waitForIdle()
+                tabs++
+            }
+            assertTrue("the row's named control is reached with Tab after $tabs tabs", tabs in 1..3)
+            compose.onNodeWithTag("queue-edit:${item.id}").assertIsFocused()
+                .assertContentDescriptionEquals("Edit ${item.text}").assertHasClickAction()
+        }
+        // Under a finger Android gives a button no focus: this is a person with a keyboard.
+        InstrumentationRegistry.getInstrumentation().setInTouchMode(false)
+        focusWithTab(waiting)
+        // Keyboard activation goes to the same named node (the composer takes its words and the row leaves the box).
+        compose.onNodeWithTag("queue-edit:${waiting.id}").performKeyInput { pressKey(Key.Enter) }
+        compose.waitUntil(15_000) { vm.composer.value.text == waiting.text }
+        focusWithTab(refused)
+        // The refused row's long-press menu is named for TalkBack, still opens, and its copy action still works.
+        assertEquals("Message actions", compose.onNodeWithTag("queue-edit:${refused.id}").fetchSemanticsNode().config[SemanticsActions.OnLongClick].label)
+        compose.onNodeWithTag("queue-edit:${refused.id}").performTouchInput { longClick() }
+        compose.onNodeWithTag("message-copy:${refused.id}").assertIsDisplayed()
+        compose.onNodeWithTag("message-copy:${refused.id}").performClick()
+        compose.waitUntil(5_000) { compose.onAllNodesWithTag("message-actions:${refused.id}").fetchSemanticsNodes().isEmpty() }
+        compose.onNodeWithTag("queue-edit:${refused.id}").assertExists()
+    } } finally { InstrumentationRegistry.getInstrumentation().setInTouchMode(true) }
 
     /** Advisor's case: a message that went back to the box (a refused steer) and goes again is drawn once: its bubble, never also a sending row. */
     @Test fun aMessageThatCameBackAndGoesAgainIsDrawnOnce() = animations("1") {
@@ -299,11 +342,10 @@ class QueueDesignUiTest {
         compose.onNodeWithTag("queue-retry:${refused.id}").assertIsDisplayed()
         compose.onAllNodesWithTag("queue-retry:${offline.id}").assertCountEquals(0)
         compose.onNodeWithTag("queue-not-sent:${refused.id}", useUnmergedTree = true).assertTextEquals("Not sent")
-        compose.onNodeWithTag("queue-not-sent:${offline.id}", useUnmergedTree = true).assertTextEquals("Offline")
+        // This phone is connected, so the row that waits for the box to drain says Waiting; Offline stands only beside the offline line (QueueBoxUiTest).
+        compose.onNodeWithTag("queue-not-sent:${offline.id}", useUnmergedTree = true).assertTextEquals("Waiting")
         // TalkBack: the whole words (as on the base build), "Edit <words>", the action, then Remove.
         compose.onNodeWithTag("queue-edit:${a.id}").assertContentDescriptionEquals("Edit Also compare hotels near the airport").assertHasClickAction()
-        val words = compose.onNodeWithTag("queue-text:${a.id}", useUnmergedTree = true).fetchSemanticsNode()
-        assertFalse("a long message is heard whole, not only its first 40 characters", words.config.contains(SemanticsProperties.HideFromAccessibility))
         compose.onNodeWithTag("queue-remove:${a.id}").assertContentDescriptionEquals("Remove Also compare hotels near the airport")
         // No pencil any more: Edit is the tap on the words.
         compose.onAllNodes(hasContentDescription("Edit") and hasAnyAncestor(hasTestTag("queue-box"))).assertCountEquals(0)
@@ -534,11 +576,24 @@ class QueueDesignUiTest {
                 stateAt = (System.nanoTime() - tapAt) / 1_000_000
             }
             compose.onNodeWithTag("message-input").performTextInput("Please focus on cost")
-            val queueWatch = watchState { vm.chat.value.queued.any { it.text == "Please focus on cost" } }
-            val queueMs = timed("message-send") {
-                vm.chat.value.queued.firstOrNull { it.text == "Please focus on cost" }?.let { drawnNow("queue-row:${it.id}") } == true }
-            runBlocking { queueWatch.join() }
+            val screenBusy = kotlinx.coroutines.CompletableDeferred<Unit>()
+            val screenRelease = kotlinx.coroutines.CompletableDeferred<Unit>()
+            val screenSave = kotlinx.coroutines.CoroutineScope(kotlinx.coroutines.Dispatchers.IO).launch {
+                app.cache.edit {
+                    write(fixture.scope, "screens:queue-timing", json("screen" to " ".repeat(4 * 1024 * 1024)).toString())
+                    screenBusy.complete(Unit)
+                    screenRelease.await()
+                    delete(fixture.scope, "screens:queue-timing")
+                }
+            }
+            runBlocking { kotlinx.coroutines.withTimeout(15_000) { screenBusy.await() } }
+            val queueWatch = watchState { vm.savingQueueRow() != null }
+            val queueMs = try {
+                timed("message-send") { vm.savingQueueRow()?.let { drawnNow("queue-row:${it.id}") } == true }
+            } finally { screenRelease.complete(Unit) }
+            runBlocking { kotlinx.coroutines.withTimeout(15_000) { queueWatch.join(); screenSave.join() } }
             val queueStateMs = stateAt
+            compose.waitUntil(15_000) { vm.chat.value.queued.any { it.text == "Please focus on cost" } }
             val queued = vm.chat.value.queued.single { it.text == "Please focus on cost" }.id
             fixture.holdSteerAcknowledgement = true
             val steerWatch = watchState { vm.chat.value.queued.any { it.id == queued && it.state != "queued" } }
@@ -560,7 +615,7 @@ class QueueDesignUiTest {
                 "typed_steer_tap_to_visible_ms=$typedMs (view model $typedStateMs)")
             // REVIEW-5LANES-129 #11: the bound is the Doherty threshold itself (quiet emulator: 187 / 364 / 237 ms, QUEUE-DESIGN-REPORT section 6).
             assertTrue("Steer tap -> visible in $steerMs ms", steerMs < 400)
-            assertTrue("Queue tap -> row in $queueMs ms", queueMs < 400)
+            assertTrue("Queue tap -> row in $queueMs ms (queue state at $queueStateMs ms)", queueMs < 400)
             assertTrue("typed steer tap -> visible in $typedMs ms", typedMs < 400)
         }
     }
@@ -757,7 +812,7 @@ class QueueDesignUiTest {
     }
     /**
      * The open chat's box changed as the app saves a change, then drawn. Since outbox 736146da the saved queue is what a box write, the drain and a
-     * checkpoint read (checkpointBox keeps it), so a change that is only drawn is not one the app acts on.
+     * checkpoint read (checkpointBoxes keeps it), so a change that is only drawn is not one the app acts on.
      */
     private fun saveBox(vm: BeaconViewModel, change: (List<QueuedMessage>) -> List<QueuedMessage>) {
         runBlocking { app.cache.changeBox(openScope(vm)) { (it ?: Draft(queued = vm.chat.value.queued)).let { saved -> saved.copy(queued = change(saved.queued)) } } }

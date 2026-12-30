@@ -29,6 +29,20 @@ class ScheduledCallbackTest {
         assertEquals("2026-11-04T17:00:00+04:00", ScheduledCallback.body(args("at" to "17:00", "reason" to "x"), "c", "t", now).getString("at"))
     }
 
+    @Test fun missingAndInvalidProfileZonesFallBackToTheDevice() {
+        val original = java.util.TimeZone.getDefault()
+        try {
+            java.util.TimeZone.setDefault(java.util.TimeZone.getTimeZone("America/New_York"))
+            val instant = java.time.Instant.parse("2026-12-16T14:00:00Z")
+            for (context in listOf(JSONObject(), JSONObject().put("zone", "invalid/zone"))) {
+                val local = instant.atZone(voiceZone(context))
+                assertEquals("2026-12-16T19:00:00-05:00", ScheduledCallback.body(args("at" to "19:00"), "c", "t", local).getString("at"))
+                assertEquals(300, ScheduledCallback.body(args("minutes" to 5), "c", "t", local).getInt("delay_seconds"))
+            }
+            assertEquals(ZoneId.of("+04:00"), voiceZone(JSONObject().put("zone", "+04:00")))
+        } finally { java.util.TimeZone.setDefault(original) }
+    }
+
     @Test fun theSameToolCallIsTheSameRequestAndAnotherIsNot() {
         val first = ScheduledCallback.body(args("minutes" to 5, "reason" to "x"), "call-1", "tool-1", now).getString("request_id")
         assertEquals(first, ScheduledCallback.body(args("minutes" to 5, "reason" to "x"), "call-1", "tool-1", now).getString("request_id"))

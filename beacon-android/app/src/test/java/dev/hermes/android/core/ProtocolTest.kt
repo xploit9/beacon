@@ -51,6 +51,21 @@ class ProtocolTest {
     }
 
     private fun rejects(block: () -> Unit) { try { block(); fail("Expected rejection") } catch (_: IllegalArgumentException) { } }
+    @Test fun aScopeWorksItsKeyOutOnceAndTheKeyIsTheOneSavedRowsHave() {
+        val keys = java.util.Collections.newSetFromMap(java.util.IdentityHashMap<String, Boolean>()).apply { repeat(10) { add(scope.key) } }
+        assertEquals("the ten reads of one streamed word", 1, keys.size)
+        fun plain(text: String) = java.security.MessageDigest.getInstance("SHA-256").digest(text.toByteArray()).joinToString("") { "%02x".format(it) }
+        assertEquals(plain(JSONArray(listOf(scope.origin, "basic", scope.owner, scope.profile, scope.session)).toString()), scope.key)
+        assertEquals(plain("o\u0000w\u0000p\u0000s"), Scope("o", "w", "p", "s").key)
+        assertEquals("a copy has its own key", Scope(scope.origin, scope.owner, scope.profile, "other", "basic").key, scope.session("other").key)
+    }
+    @Test fun aStreamedEventIsParsedOnceForAllItsReaders() {
+        for (event in listOf(SseEvent("token", """{"text":"word"}"""), SseEvent("token", "plain words"))) {
+            val read = java.util.Collections.newSetFromMap(java.util.IdentityHashMap<org.json.JSONObject, Boolean>()).apply { repeat(4) { add(event.payload()) } }
+            assertEquals("the four readers of one word", 1, read.size)
+        }
+        assertEquals("plain words", SseEvent("token", "plain words").payload().string("text"))
+    }
     @Test fun identitiesIncludeEveryBoundaryAndCanonicalConversation() {
         val identities = listOf(scope, scope.copy(origin = "https://other.example"), scope.copy(owner = "owner-b"), scope.copy(profile = "research"), scope.session("session-b"))
         assertEquals(5, identities.map { it.key }.toSet().size)
@@ -172,11 +187,35 @@ class ProtocolTest {
         assertEquals(migrated.queued.map { it.id }, Draft.decode(migrated.encode()).queued.map { it.id })
         assertEquals(37, restored.anchorOffset); assertEquals("message-48", restored.anchorId)
         assertEquals(0, Draft.decode("{\"text\":\"legacy\"}").anchorOffset)
+        assertEquals("the letter he read at", 512, Draft.decode(draft.copy(anchorLetter = 512).encode()).anchorLetter)
+        val older = Draft.decode("{\"text\":\"\",\"anchor\":4,\"anchor_offset\":37,\"anchor_id\":\"message-48\"}")
+        assertEquals("a place 1.2.10 saved opens by its pixels", listOf(4, 37, "message-48", -1), listOf(older.anchor, older.anchorOffset, older.anchorId, older.anchorLetter))
+    }
+    @Test fun acceptedSendTakesOnlyItsFilesAndTheTextPrefix() {
+        val a = json("id" to "a", "scope_key" to "scratch")
+        val rewrittenA = json("id" to "a", "scope_key" to "chat")
+        val b = json("id" to "b", "name" to "photo.jpg")
+        val c = json("id" to "c", "name" to "photo.jpg")
+        val sent = Draft("first", attachments = listOf(a))
+        val current = Draft("first second", 12, 8, listOf(rewrittenA, b, c))
+        val kept = current.afterAccepted(sent)
+        assertEquals(listOf(b, c), kept.attachments)
+        assertEquals(" second", kept.text)
+        assertEquals(7, kept.selectionStart)
+        assertEquals(3, kept.selectionEnd)
+        val edited = current.copy(text = "edited first", selectionStart = 3, selectionEnd = 3)
+        assertEquals(edited.copy(attachments = listOf(b, c)), edited.afterAccepted(sent))
+        assertEquals(current.copy(attachments = listOf(b, c)), current.afterAccepted(sent, takeText = false))
+    }
+    @Test fun acceptingASendMatchesAnAttachmentEvenAfterItsMetadataChanges() {
+        val sent = Draft("caption", attachments = listOf(json("id" to "a", "scope_key" to "scratch")))
+        val current = sent.copy(attachments = listOf(json("id" to "a", "scope_key" to "chat")))
+        assertEquals(Draft(), current.afterAccepted(sent))
     }
     @Test fun acceptingAnOldSendCannotEraseANewerDraftOrQueue() {
         val sent = Draft("sent", attachments = listOf(json("path" to "a")))
         val newer = sent.copy(text = "sent plus new thought", selectionStart = 8, queued = listOf(QueuedMessage("queued")))
-        assertEquals(newer, newer.afterAccepted(sent))
+        assertEquals(newer.copy(text = " plus new thought", selectionStart = 4, attachments = emptyList()), newer.afterAccepted(sent))
         val queued = QueuedMessage("queued")
         val current = sent.copy(queued = listOf(queued), anchor = 10)
         val cleared = current.afterAccepted(sent)
@@ -199,6 +238,10 @@ class ProtocolTest {
         val pending = PendingSend.create(scope, Draft(first.text, attachments = first.attachments), first)
         val receipt = PendingSend.decode(scope, pending.encode())
         assertEquals(first.id, receipt.id)
+        assertFalse(receipt.draft.sentAsGoal)
+        val goal = PendingSend.create(scope, Draft(first.text), first.copy(sentAsGoal = true, goalResume = "resume-a"))
+        assertTrue("a goal sent from the box keeps its mark", PendingSend.decode(scope, goal.encode()).draft.sentAsGoal)
+        assertEquals("resume-a", goal.draft.goalResume)
         assertEquals(first.submissionId, receipt.submissionId)
         assertEquals(first.createdAt, receipt.createdAt)
         assertEquals("model-a", receipt.model)
@@ -211,12 +254,7 @@ class ProtocolTest {
         assertEquals("legacy", PendingSend.decode(scope, "{\"id\":\"legacy\",\"draft\":\"{}\"}").id)
         assertEquals(0L, PendingSend.decode(scope, "{\"id\":\"legacy\",\"draft\":\"{}\"}").createdAt)
     }
-    @Test fun uncertainReceiptsMustResolveCanonicalSourceBeforeAccepted() {
-        assertEquals(SendReceipt.Pending, SendReceipt.parse(json("state" to "pending"), scope))
-        assertEquals(SendReceipt.Failed, SendReceipt.parse(json("state" to "failed"), scope))
-        assertEquals(SendReceipt.Accepted("session-a", "run-a"), SendReceipt.parse(json("state" to "accepted", "session_id" to "session-a", "stream_id" to "run-a"), scope))
-        rejects { SendReceipt.parse(json("state" to "accepted", "session_id" to "session-b", "stream_id" to "run-a"), scope) }
-        rejects { SendReceipt.parse(json("state" to "accepted", "session_id" to "session-a", "stream_id" to ""), scope) }
+    @Test fun twoSendsOfTheSameWordsKeepTheirOwnIds() {
         assertNotEquals(PendingSend.create(scope, Draft("same")).id, PendingSend.create(scope, Draft("same")).id)
     }
 

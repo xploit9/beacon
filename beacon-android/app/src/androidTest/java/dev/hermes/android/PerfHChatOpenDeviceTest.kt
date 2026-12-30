@@ -1,9 +1,11 @@
 package dev.hermes.android
 
+import android.os.Bundle
 import androidx.activity.ComponentActivity
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.test.hasText
 import androidx.compose.ui.test.junit4.createAndroidComposeRule
 import androidx.datastore.preferences.core.edit
 import androidx.datastore.preferences.core.stringPreferencesKey
@@ -13,19 +15,25 @@ import androidx.lifecycle.ViewModelStore
 import androidx.lifecycle.viewmodel.initializer
 import androidx.lifecycle.viewmodel.viewModelFactory
 import androidx.test.core.app.ApplicationProvider
+import androidx.test.platform.app.InstrumentationRegistry
 import dev.hermes.android.core.Scope
 import dev.hermes.android.core.json
 import dev.hermes.android.core.string
 import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
 import org.json.JSONArray
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertTrue
 import org.junit.Rule
 import org.junit.Test
+import java.util.Locale
 import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicBoolean
+import kotlin.math.roundToInt
 
 /** perf-h: the open's network read leaves at the tap, beside the saved reads, and the transcript is decrypted once. */
 class PerfHChatOpenDeviceTest {
@@ -130,5 +138,56 @@ class PerfHChatOpenDeviceTest {
         }
         assertTrue("The warm switch painted the saved transcript before the stored read", warmPainted.get())
         assertEquals("The saved transcript is decrypted once per open", 1, reads.get())
+    }
+
+    private fun tell(what: String, millis: List<Double>) = InstrumentationRegistry.getInstrumentation().sendStatus(2, Bundle().apply {
+        val sorted = millis.sorted()
+        putString("measured", "$what: median %.1f ms, worst %.1f ms, all %s".format(Locale.ROOT, (sorted[(sorted.size - 1) / 2] + sorted[sorted.size / 2]) / 2, sorted.last(), millis.map { it.roundToInt() }))
+    })
+    private inline fun millis(block: () -> Unit): Double { val from = System.nanoTime(); block(); return (System.nanoTime() - from) / 1_000_000.0 }
+
+    /** Figures only, no limit. A message leaves once its own small save is done, and that save waits for the lock the saved screens are written under. */
+    @Test(timeout = 180_000) fun howLongASendsSaveWaitsBehindTheSavedScreens() = withPhone("save") { _, fixture ->
+        val chat = fixture.scope.session(b)
+        suspend fun saveSend() = millis { app.cache.edit { write(chat, "pending", "x".repeat(400), true) } }
+        try {
+            runBlocking {
+                repeat(5) { saveSend() }
+                tell("a send's save alone", List(20) { saveSend() })
+                for (kilobytes in listOf(256, 1024, 4096)) {
+                    // The row's limit is 4 MB.
+                    val screens = json("rows" to "The quick brown fox. ".repeat(kilobytes * 1024 / 21)).toString()
+                    val whole = ArrayList<Double>()
+                    val behind = List(20) {
+                        val save = launch(Dispatchers.IO) { whole += millis { app.cache.write(fixture.scope, "screens", screens) } }
+                        delay(2)
+                        saveSend().also { save.join() }
+                    }
+                    tell("saved screens of $kilobytes KB", whole)
+                    tell("a send's save behind them", behind)
+                }
+            }
+        } finally { runBlocking { app.cache.delete(chat, "pending"); app.cache.delete(fixture.scope, "screens") } }
+    }
+
+    @Test(timeout = 300_000) fun howLongAChatOf500RowsTakesToOpen() = withPhone("rows") { vm, fixture ->
+        val last = "Row 500 of the long chat."
+        // The start of a phone without a link raises setup over the chat.
+        compose.runOnIdle { vm.finishSetupWizard(keepConnected = false) }
+        fixture.sessions.getValue(b).put("messages", JSONArray().apply {
+            for (n in 1..500) put(json("role" to if (n % 2 == 1) "user" else "assistant", "text" to "Row $n of the long chat. " + "Synthetic words of a usual length. ".repeat(if (n % 2 == 1) 2 else 12), "row_id" to 10_000 + n))
+        })
+        val drawn = ArrayList<Double>(); val ready = ArrayList<Double>()
+        repeat(21) {
+            var from = 0L
+            compose.runOnIdle { from = System.nanoTime(); vm.selectSession(b) }
+            compose.waitUntil(30_000) { vm.chat.value.sessionId == b && compose.onAllNodes(hasText(last, substring = true), useUnmergedTree = true).fetchSemanticsNodes().isNotEmpty() }
+            drawn += (System.nanoTime() - from) / 1_000_000.0
+            compose.waitUntil(30_000) { vm.chat.value.run { sessionId == b && projectionReady } }
+            ready += (System.nanoTime() - from) / 1_000_000.0
+            open(vm, a, aText)
+        }
+        tell("first open, nothing saved: on screen", drawn.take(1)); tell("first open: settled with Hermes", ready.take(1))
+        tell("opened again: on screen", drawn.drop(1)); tell("opened again: settled with Hermes", ready.drop(1))
     }
 }

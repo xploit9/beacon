@@ -3,6 +3,7 @@ package dev.hermes.android
 import dev.hermes.android.core.QueuedMessage
 import dev.hermes.android.core.json
 import dev.hermes.android.data.unclaimedDeletedHistoryRetry
+import dev.hermes.android.ui.queueRowNote
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.async
 import kotlinx.coroutines.channels.Channel
@@ -19,6 +20,13 @@ import org.junit.Test
 
 /** Only what was sent to the agent is in the chat; what the phone still holds, and what failed, is in the box above the composer. Synthetic text only. */
 class QueueBoxTest {
+    @Test fun preparedCommandTextCannotBeSteeredFromTheQueue() {
+        val item = QueuedMessage("/outline chapter", wire = "Read the chapter and write an outline.")
+        org.junit.Assert.assertEquals(QueueBoxAction.None, queueBoxAction(item, replying = true))
+        org.junit.Assert.assertNull(claimSteer(item, replying = true))
+        org.junit.Assert.assertEquals(QueueBoxAction.Send, queueBoxAction(item, replying = false))
+    }
+
     private val history = listOf(Message("1", "user", "Earlier question"), Message("2", "assistant", "Earlier answer"))
     private fun item(state: String, outcome: String = "", kind: String = "queue", rowId: String = "", createdAt: Long = 100, id: String = "m-$state-$outcome-$rowId") =
         QueuedMessage("Hello $id", state = state, outcome = outcome, kind = kind, rowId = rowId, id = id, createdAt = createdAt)
@@ -31,6 +39,19 @@ class QueueBoxTest {
         listOf(staged.copy(state = "sending"), staged.copy(sentAt = 1L), staged.copy(afterRowId = "10"),
             staged.copy(rowId = "11"), staged.copy(admissionId = "admitted"), staged.copy(admissionStatus = "queued"))
             .forEach { assertFalse(it.unclaimedDeletedHistoryRetry()) }
+    }
+
+    @Test fun aConfirmedGoalChangeRetiresOnlyOlderUnclaimedKickoffs() {
+        val kickoff = item("queued").copy(sentAsGoal = true)
+        assertTrue(kickoff.supersededGoalKickoff(9, 10))
+        assertTrue(kickoff.copy(outcome = OFFLINE_OUTCOME, createdAt = Long.MAX_VALUE).supersededGoalKickoff(0, 10))
+        assertFalse(kickoff.copy(createdAt = 1).supersededGoalKickoff(11, 10))
+        assertFalse(kickoff.supersededGoalKickoff(10, 10))
+        listOf(kickoff.copy(state = "sending"), kickoff.copy(state = "accepted"),
+            kickoff.copy(admissionId = "prior-admission"), kickoff.copy(rowId = "prior-row"),
+            kickoff.copy(goalResume = "continuation"), kickoff.copy(sentAsGoal = false),
+            kickoff.copy(deletedRetryChat = "old-chat"))
+            .forEach { assertFalse(it.supersededGoalKickoff(9, 10)) }
     }
 
     @OptIn(ExperimentalCoroutinesApi::class)
@@ -74,6 +95,31 @@ class QueueBoxTest {
         var looks = 0
         assertTrue(awaitOutboxStream(frames, { true }) { if (++looks == 1) "working" else "idle" })
         assertEquals(2, looks)
+    }
+
+    @OptIn(ExperimentalCoroutinesApi::class)
+    @Test fun aRestoredQuestionStandsTheOutboxDrainDownLikeALostTurn() = runTest {
+        assertTrue(isLostOrQuestion("lost"))
+        assertTrue(isLostOrQuestion("question"))
+        assertFalse(isLostOrQuestion("waiting"))
+        val quiet = Channel<Boolean>(Channel.CONFLATED)
+        var looks = 0
+        val waiting = async { awaitOutboxStream(quiet, { true }) { looks++; "question" } }
+        runCurrent()
+        advanceTimeBy(OUTBOX_QUIET_STREAM_MS + 1)
+        assertTrue("a quiet read finds the question and stands down", waiting.isCompleted)
+        assertFalse(waiting.await())
+        assertEquals(1, looks)
+        val framed = Channel<Boolean>(Channel.CONFLATED)
+        framed.send(true)
+        var framedLooks = 0
+        val onFrame = async { awaitOutboxStream(framed, { true }) { framedLooks++; "question" } }
+        runCurrent()
+        assertTrue("a frame read finds the question and stands down", onFrame.isCompleted)
+        assertFalse(onFrame.await())
+        assertEquals(1, framedLooks)
+        quiet.close()
+        framed.close()
     }
 
     @Test fun aQueuedMessageIsInTheBoxAndNotInTheChat() {
@@ -356,6 +402,11 @@ class QueueBoxTest {
         assertEquals(listOf("w9", "f9"), queueBoxItems(listOf(stopped.copy(createdAt = 200), waiting.copy(createdAt = 100))).map { it.id })
         val restarted = QueuedMessage.decode(JSONObject(stopped.encode().toString()))
         assertTrue("saved as not sent", restarted.fileNotSent() && queueBoxSaysNotSent(restarted))
+        // Its Send, minutes later: the bubble shows that time, not the one of the try that reached nobody (25 Dec: 11:47 stood under a message of 11:52).
+        val scope = dev.hermes.android.core.Scope("https://hermes.example", "owner", "default", "chat-a")
+        for (again in listOf(stopped.copy(sentAt = 1_000).fileGoesAgain(), item("settled", "cancelled").copy(sentAt = 1_000).heldAgain()))
+            assertTrue("it goes out now", !queueBoxSaysNotSent(again) && dev.hermes.android.core.PendingSend.create(scope, dev.hermes.android.core.Draft(again.text), again).sentAt > 1_000)
+        assertEquals("a message merely waiting is left alone", waiting.copy(sentAt = 1_000), waiting.copy(sentAt = 1_000).fileGoesAgain())
         // A message Hermes never started keeps its own "Not sent" and Retry.
         assertTrue(queueBoxSaysNotSent(item("settled", "cancelled")))
         val app = listOf(".", "app", "beacon-android/app").map { java.io.File(it) }.first { java.io.File(it, "src/main/assets/native-locales.json").isFile }
@@ -373,23 +424,25 @@ class QueueBoxTest {
         assertFalse(item("settled", "failed", rowId = "1").inBox())
     }
 
-    // H1b P2-14: a Not sent row says why, in a word the owner knows; a waiting row says nothing.
+    // H1b P2-14: the live row note says why, in a word the owner knows; a waiting row says nothing.
     @Test fun aNotSentRowSaysWhy() {
-        assertEquals("Offline", notSentReason(item("queued", OFFLINE_OUTCOME)))
-        assertEquals("Upload failed", notSentReason(item("queued", FILE_NOT_SENT_OUTCOME)))
-        assertEquals("Didn’t arrive", notSentReason(item("settled", "cancelled")))
-        assertEquals("Its chat was deleted", notSentReason(item("settled", CHAT_GONE_OUTCOME)))
+        val upload = item("queued", FILE_NOT_SENT_OUTCOME).copy(attachments = listOf(json("name" to "Synthetic.pdf")))
+        assertEquals(listOf("Offline"), queueRowNote(item("queued", OFFLINE_OUTCOME)))
+        assertEquals(listOf("Not sent", "Upload failed"), queueRowNote(upload))
+        assertEquals(listOf("Not sent"), queueRowNote(item("queued", FILE_NOT_SENT_OUTCOME)))
+        assertEquals(listOf("Not sent"), queueRowNote(item("settled", "cancelled")))
+        assertEquals(listOf("Not sent", "Its chat was deleted"), queueRowNote(item("settled", CHAT_GONE_OUTCOME)))
         assertTrue("it waits in the box with Retry", item("settled", CHAT_GONE_OUTCOME).inBox() && queueBoxAction(item("settled", CHAT_GONE_OUTCOME), false) == QueueBoxAction.Retry)
-        assertEquals("a held row's sentence stays the line above the box", "Offline", notSentReason(item("queued", OFFLINE_OUTCOME).copy(held = "Synthetic hold reason")))
-        assertEquals("", notSentReason(item("queued")))
-        assertEquals("", notSentReason(item("settled", "cancelled", rowId = "1")))
+        assertEquals("the held-row display supplies the reason", emptyList<String>(), queueRowNote(item("queued", OFFLINE_OUTCOME).copy(held = "Synthetic hold reason")))
+        assertEquals(emptyList<String>(), queueRowNote(item("queued")))
+        assertEquals(emptyList<String>(), queueRowNote(item("settled", "cancelled", rowId = "1")))
     }
 
     // H1b P1-3: back in a chat while its reply runs, the owner's message shows once: the row Hermes stamped with the copy's submission id IS that copy.
     @Test fun aCopyNeverShowsBesideTheRowHermesStampedWithItsSubmission() {
         val copy = item("accepted").copy(submissionId = "sub-1")
         val stamped = Message.from(json("row_id" to 3L, "role" to "user", "content" to "Hello again", "display_metadata" to json("submission_id" to "sub-1")), 2, "chat")
-        assertEquals("sub-1", stamped.submission)
+        assertEquals(listOf("sub-1"), stamped.submissions)
         assertEquals(listOf("1", "2", "3"), inChat(listOf(copy), history + stamped))
         assertEquals("another send's row hides nothing", listOf("1", "2", bubble(copy)), inChat(listOf(copy), history))
     }

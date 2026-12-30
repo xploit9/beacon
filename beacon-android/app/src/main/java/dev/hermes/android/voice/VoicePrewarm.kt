@@ -6,6 +6,8 @@ import dev.hermes.android.data.ApiFailure
 import dev.hermes.android.data.BeaconClient
 import dev.hermes.android.data.VoiceKeyStore
 import dev.hermes.android.data.VoiceSessionCredentials
+import dev.hermes.android.data.readWarmConditions
+import dev.hermes.android.data.validVoiceToken
 import kotlinx.coroutines.*
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.flow.first
@@ -20,6 +22,11 @@ import androidx.compose.foundation.interaction.PressInteraction
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.remember
+import androidx.compose.foundation.gestures.awaitEachGesture
+import androidx.compose.foundation.gestures.awaitFirstDown
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.input.pointer.PointerEventPass
+import androidx.compose.ui.input.pointer.pointerInput
 import androidx.lifecycle.compose.LifecycleResumeEffect
 
 /**
@@ -54,6 +61,13 @@ object VoicePrewarm {
      * connects); with nothing warm (first use, or after the idle limit) the session connects now.
      */
     internal fun pressed() { engine?.pressed(arm = true) }
+    /** The owner's finger is on the open chat: a rested warm-up is wanted again. */
+    internal fun touched() { engine?.touched() }
+}
+
+/** A touch or the start of a finger's scroll on the chat, seen without taking part in it ([VoicePrewarm.touched]). The list scrolling itself is none. */
+internal fun Modifier.wakesCallPrewarm(): Modifier = pointerInput(Unit) {
+    awaitEachGesture { awaitFirstDown(requireUnconsumed = false, pass = PointerEventPass.Initial); VoicePrewarm.touched() }
 }
 
 /**
@@ -76,6 +90,13 @@ internal fun rememberCallEntryPrewarm(client: BeaconClient?, session: String, vi
 internal fun warmIdleLimitMs(provider: String): Long = if (provider == "grok") 60_000L else 240_000L
 /** Token-billed sessions cost nothing while idle, so one that reaches its limit is replaced while the entry stays on screen. */
 internal fun warmRenewsWhenIdle(provider: String): Boolean = provider != "grok"
+/** Idle renewals of one warm-up with no touch at all before it rests; a touch, the Call press or the entry returning renews it. */
+internal const val WARM_RENEWALS_BEFORE_REST = 2
+/**
+ * Whether a warm-up that has used up its idle limit is replaced. Item 195: a token-billed session nobody has touched through
+ * two whole limits is not being used, so it rests instead of paying for a third; Grok bills every open minute, so it rests at once.
+ */
+internal fun warmRenewsAtLimit(provider: String, renewals: Int): Boolean = warmRenewsWhenIdle(provider) && renewals < WARM_RENEWALS_BEFORE_REST
 /** A visible entry re-reads its context this often; the plugin serves a warm read from its cache. */
 internal const val PREWARM_REFRESH_MS = 25_000L
 /** A session asked to greet at touch-down that no call takes within this is discarded, never heard. */
@@ -102,6 +123,8 @@ internal const val WARM_REST_MAX_MS = 32 * 60_000L
 internal const val WARM_SLOW_REST_MS = 30 * 60_000L
 /** How soon the prewarm looks again at a setup still on its way. */
 internal const val WARM_SETUP_LOOK_MS = 500L
+/** With a saver on, how long a Call press lets its own call warm: the context read and the setup, before the call claims them. */
+internal const val SAVER_PRESS_MS = 10_000L
 
 /** The context of one conversation as the plugin returned it, and when (phone elapsed clock). */
 internal class PrefetchedContext(val scope: Scope, val ownerName: String, val value: JSONObject, val at: Long)
@@ -109,11 +132,6 @@ internal class PrefetchedContext(val scope: Scope, val ownerName: String, val va
 /** Whether [value] is the call context of [scope] (account, profile and conversation). */
 internal fun contextMatches(value: JSONObject, scope: Scope): Boolean =
     scope.session.isNotBlank() && value.optString("profile") == scope.profile && value.optString("selected_session_id") == scope.session
-
-/** The live session's instructions: the whole call brief, so the live model answers the owner itself and greets once when the call starts. */
-internal fun liveInstruction(context: JSONObject, personality: String = "", model: String = ""): String =
-    GeminiWire.setup(model, "", null, JSONObject(context.toString()).put("personality_instruction", personality))
-        .getJSONObject("setup").getJSONObject("systemInstruction").getJSONArray("parts").getJSONObject(0).getString("text")
 
 /**
  * The live session's setup in the Gemini shape (OpenAI's is converted here, Grok's by its wire adapter): the full call brief
@@ -127,9 +145,13 @@ internal fun liveSetup(credentials: VoiceSessionCredentials, context: JSONObject
     return if (credentials.provider == "openai") OpenAiWire.setup(gemini) else gemini
 }
 
+/** The admitted profile's zone, or the phone's zone when the profile has none usable. */
+internal fun voiceZone(context: JSONObject): java.time.ZoneId =
+    runCatching { java.time.ZoneId.of(context.optString("zone")) }.getOrNull() ?: java.time.ZoneId.systemDefault()
+
 /** The note that asks the live model to greet; it carries the owner's local time from the profile's zone. */
 internal fun liveStartCue(context: JSONObject, now: Long = System.currentTimeMillis()): String {
-    val zone = runCatching { java.time.ZoneId.of(context.optString("zone")) }.getOrNull() ?: java.time.ZoneId.systemDefault()
+    val zone = voiceZone(context)
     val time = java.time.Instant.ofEpochMilli(now).atZone(zone)
     val day = time.dayOfWeek.getDisplayName(java.time.format.TextStyle.FULL, java.util.Locale.ENGLISH)
     val clock = String.format(java.util.Locale.ROOT, "%02d:%02d", time.hour, time.minute)
@@ -143,8 +165,8 @@ internal fun liveCueFrames(provider: String, cue: String): List<JSONObject> = if
 else listOf(GrokWire.text(cue), JSONObject().put("type", "response.create"))
 
 internal fun liveProviderRequest(credentials: VoiceSessionCredentials): VoiceProviderRequest = when (credentials.provider) {
-    "gemini" -> GeminiWire.request(credentials.apiKey)
-    "grok" -> GrokWire.request(credentials.apiKey, credentials.model)
+    "gemini" -> credentials.ephemeralToken?.takeIf(::validVoiceToken)?.let(GeminiWire::tokenRequest) ?: GeminiWire.request(credentials.apiKey)
+    "grok" -> GrokWire.request(credentials.ephemeralToken?.takeIf(::validVoiceToken) ?: credentials.apiKey, credentials.model)
     else -> OpenAiWire.request(credentials.apiKey, credentials.model)
 }
 
@@ -270,13 +292,16 @@ internal class CallPrewarm(private val app: BeaconApplication, private val owner
         @Suppress("DEPRECATION") connectivity.allNetworks.filter { network -> connectivity.getNetworkCapabilities(network)?.let {
             it.hasCapability(android.net.NetworkCapabilities.NET_CAPABILITY_INTERNET) && it.hasCapability(android.net.NetworkCapabilities.NET_CAPABILITY_NOT_VPN)
         } == true }.map { it.toString() }.sorted().joinToString(",")
-    }.getOrNull() }) {
-    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    }.getOrNull() },
+    /** Battery Saver or Data Saver is on: a Call button on screen then warms nothing, only a press on it does ([spared]). */
+    private val saving: () -> Boolean = { readWarmConditions(app).let { it.powerSave || it.dataSaver } }) {
+    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO + dev.hermes.android.storageFailures)
     private val poke = Channel<Unit>(Channel.CONFLATED)
     private val lock = Any()
     private var warm: LiveSession? = null // guarded by lock
     private var context: PrefetchedContext? = null // guarded by lock
     private var rested: String? = null // a session key that reached its idle limit; guarded by lock
+    private var renewals = 0 // idle renewals since the last touch; guarded by lock
     private var legacyUntil = 0L // the plugin has no session context route: no prewarm until then
     // The warm-up's rest (guarded by lock): until when, how long it was, for which voice, and on which network a slow link's rest began (null: a refusal's).
     private var restUntil = 0L
@@ -288,7 +313,7 @@ internal class CallPrewarm(private val app: BeaconApplication, private val owner
     private var draining: LiveSession? = null
     private var loop: Job? = null
     private var overlayClient: BeaconClient? = null
-    /** What the prewarm is doing, content-free (logged on change; live timing prints it). */
+    /** What the prewarm is doing, content-free (logged on change in debug builds; R8 strips Log.i from release). */
     @Volatile internal var status = "idle"
         private set(value) { if (field != value) { field = value; runCatching { android.util.Log.i("BeaconPrewarm", value) } } }
     // Deliberately separate from authenticated Hermes HTTP, like the call's own provider socket.
@@ -300,12 +325,25 @@ internal class CallPrewarm(private val app: BeaconApplication, private val owner
         synchronized(lock) { if (loop?.isActive != true) loop = scope.launch { run() } }
     }
     @Volatile private var armedAt = -1L
+    /** The last Call press no call has claimed a session for yet. */
+    @Volatile private var pressedAt = -1L
+    private fun spared(): Boolean = saving() && (pressedAt < 0 || clock() - pressedAt > SAVER_PRESS_MS)
     fun pressed(arm: Boolean) {
         synchronized(lock) {
-            rested = null
+            rested = null; renewals = 0
+            if (arm) pressedAt = clock()
             if (arm) warm?.takeIf { !it.dead && it.setupAt >= 0 && !it.cueRequested && !callBusy() }?.let { it.startTurn(liveStartCue(it.context)); armedAt = clock() }
         }
         changed()
+    }
+
+    /**
+     * A finger on the chat: the idle count starts again and a rested warm-up wakes. With a session warm this costs nothing. One that bills each
+     * open minute (Grok) stays at rest; the rested key's second part is its provider ([liveSessionKey]).
+     */
+    fun touched() {
+        val woke = synchronized(lock) { renewals = 0; rested?.takeIf { warmRenewsWhenIdle(it.split('\u0000')[1]) }?.also { rested = null } }
+        if (woke != null) changed()
     }
 
     /**
@@ -315,7 +353,7 @@ internal class CallPrewarm(private val app: BeaconApplication, private val owner
      */
     fun claim(target: Scope?, credentials: VoiceSessionCredentials): LiveSession? = synchronized(lock) {
         val current = warm
-        warm = null; rested = null; armedAt = -1L
+        warm = null; rested = null; renewals = 0; armedAt = -1L; pressedAt = -1L
         current?.takeIf { !it.dead && target != null && it.target == target && it.credentials.sameVoice(credentials) }
             ?: run { current?.close(); null }
     }.also { changed() }
@@ -376,11 +414,13 @@ internal class CallPrewarm(private val app: BeaconApplication, private val owner
         val owner = ownerScope()?.copy(session = "") ?: return null
         if ("chat" in sources) VoicePrewarm.chatTarget()?.takeIf { it.first.scope.copy(session = "") == owner }?.let { return it }
         if (sources.none { it != "chat" }) return null
-        // The assistant overlay calls the account's Beacon chat.
-        val session = runCatching { app.cache.read(owner, "beacon-session") }.getOrNull()?.takeIf { it.isNotBlank() } ?: return null
-        val client = VoicePrewarm.chatTarget()?.first?.takeIf { it.scope.copy(session = "") == owner }
-            ?: overlayClient?.takeIf { it.scope == owner }
-            ?: runCatching { app.auth.read(owner.origin).takeIf { it.scope() == owner }?.let { BeaconClient(it, app.auth, persistContext = false) } }
+        // The assistant overlay calls the account's Beacon chat, which lives in the assistant's profile.
+        val assistantProfile = runCatching { app.preferences.data.first().let(dev.hermes.android.data.AppPreferences::read).assistantProfile }.getOrNull()
+        val assistant = owner.copy(profile = dev.hermes.android.assistantProfileOf(assistantProfile.orEmpty()))
+        val session = app.cache.beaconChat(assistant) ?: return null
+        val client = VoicePrewarm.chatTarget()?.first?.takeIf { it.scope.copy(session = "") == assistant }
+            ?: overlayClient?.takeIf { it.scope == assistant }
+            ?: runCatching { app.auth.read(assistant.origin).takeIf { it.scope() == assistant }?.let { BeaconClient(it, app.auth, persistContext = false) } }
                 .getOrNull()?.also { overlayClient = it }
             ?: return null
         return client to session
@@ -389,6 +429,9 @@ internal class CallPrewarm(private val app: BeaconApplication, private val owner
     private suspend fun ownerName(): String = try {
         app.preferences.data.first().let(dev.hermes.android.data.AppPreferences::read).ownerName
     } catch (error: CancellationException) { throw error } catch (_: Exception) { "" }
+
+    private suspend fun assistantName(target: Scope): String = try { callerDisplayName(app, target) }
+    catch (error: CancellationException) { throw error } catch (_: Exception) { "" }
 
     private suspend fun fresh(client: BeaconClient, target: Scope, ownerName: String): PrefetchedContext? {
         val known = synchronized(lock) { context?.takeIf { it.scope == target && it.ownerName == ownerName } }
@@ -407,7 +450,7 @@ internal class CallPrewarm(private val app: BeaconApplication, private val owner
         // check asks Hermes instead of taking the old context as held (fix4, device round 3 F1).
         if (refused) { synchronized(lock) { if (context?.scope == target) context = null }; return null }
         read?.let { runCatching { contextRead(client, it) } }
-        return read?.let { PrefetchedContext(target, ownerName, it, clock()) }
+        return read?.let { PrefetchedContext(target, ownerName, it.put(CallInstruction.ASSISTANT, assistantName(target)), clock()) }
             ?: known?.takeIf { clock() - it.at <= PREWARM_CONTEXT_MAX_AGE_MS }
     }
 
@@ -446,6 +489,7 @@ internal class CallPrewarm(private val app: BeaconApplication, private val owner
      * 1.8 s to the first audio). Returns how long to wait before looking again; null for the refresh interval.
      */
     internal fun prepare(scoped: Scope, credentials: VoiceSessionCredentials, prefetched: PrefetchedContext, sockets: WebSocket.Factory = providerHttp): Long? {
+        if (spared()) { drop(); status = "saver"; return null }
         val key = liveSessionKey(scoped, credentials, prefetched.value)
         return synchronized(lock) {
             // Busy is read once, then starting (see callTaking): a starting call takes what is here next, so its session and context stay.
@@ -475,10 +519,11 @@ internal class CallPrewarm(private val app: BeaconApplication, private val owner
                     val left = current.openedAt + warmIdleLimitMs(credentials.provider) - now
                     when {
                         left > 0 -> if (current.setupAt < 0) minOf(left, WARM_SLOW_ANSWER_MS + 50) else left
-                        // Grok bills every open minute, so an idle session rests until the entry shows again.
-                        !warmRenewsWhenIdle(credentials.provider) -> { rested = key; warm = null; current.close(); null }
-                        // Token-billed sessions cost nothing idle: a fresh one replaces it, so a tap never meets a cold start.
-                        else -> { current.close(); open() }
+                        // Grok bills every open minute, and a token-billed session nobody has touched through two whole limits is
+                        // not being used: it rests until a touch, the Call press or the entry returning warms it again.
+                        !warmRenewsAtLimit(credentials.provider, renewals) -> { rested = key; warm = null; current.close(); null }
+                        // Token-billed and still in use: a fresh one replaces it, so a tap never meets a cold start.
+                        else -> { renewals++; current.close(); open() }
                     }
                 }
                 else -> { current?.close(); open() }
@@ -493,9 +538,11 @@ internal class CallPrewarm(private val app: BeaconApplication, private val owner
         while (currentCoroutineContext().isActive) {
             // A starting call takes the session next (its claim pokes this loop); nothing here touches it meanwhile.
             if (callTaking()) { status = "call starting"; withTimeoutOrNull(CALL_START_LOOK_MS) { poke.receive() }; continue }
-            val target = if (VoicePrewarm.sources().isEmpty() || paused) null else target()
+            // With a saver on not even the context is read for a button that only shows; the next look sees the saver gone.
+            val saver = spared()
+            val target = if (VoicePrewarm.sources().isEmpty() || paused || saver) null else target()
             if (target == null) {
-                status = if (VoicePrewarm.sources().isEmpty()) "no entry" else "no conversation"
+                status = if (VoicePrewarm.sources().isEmpty()) "no entry" else if (saver) "saver" else "no conversation"
                 // An entry that comes straight back (the composer emptied again, a quick tab switch) keeps its session.
                 if (VoicePrewarm.sources().isEmpty() && withTimeoutOrNull(PREWARM_GRACE_MS) { poke.receive() } != null) continue
                 drop()
@@ -504,7 +551,7 @@ internal class CallPrewarm(private val app: BeaconApplication, private val owner
             }
             val (client, session) = target
             val scoped = client.scope.session(session)
-            val credentials = withContext(Dispatchers.IO) { runCatching { VoiceKeyStore(app).session() }.getOrNull() }
+            val credentials = withContext(Dispatchers.IO) { runCatching { VoiceKeyStore(app).session(scoped.profile) }.getOrNull() }
             val prefetched = if (credentials == null) null else fresh(client, scoped, ownerName())
             // A call in progress owns the provider; the next one is prepared after it.
             if (credentials == null || prefetched == null || callBusy()) {
@@ -521,4 +568,4 @@ internal class CallPrewarm(private val app: BeaconApplication, private val owner
 
 /** Same provider, model, voice, personality and key: a session set up with one serves the other. */
 internal fun VoiceSessionCredentials.sameVoice(other: VoiceSessionCredentials) = provider == other.provider && model == other.model &&
-    voice == other.voice && personality == other.personality && keyRevision == other.keyRevision && apiKey == other.apiKey
+    voice == other.voice && personality == other.personality && keyRevision == other.keyRevision && apiKey == other.apiKey && ephemeralToken == other.ephemeralToken

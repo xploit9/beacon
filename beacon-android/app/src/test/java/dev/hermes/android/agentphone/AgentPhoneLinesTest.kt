@@ -127,6 +127,9 @@ class AgentPhoneLinesTest {
         assertEquals(PhoneLine("Sign in to {0} on the phone.", listOf("kanto.example")), recordLine(signIn))
         assertEquals(PhoneLine("Saved: {0} · {1}", listOf("Kanto Foods", "k${'@'}example.com")),
             codedLine("vault.saved", mapOf("label" to "Kanto Foods", "identifier" to "k${'@'}example.com")))
+        val policy = code.copy(kind = ApprovalKind.NeedsYou, reason = "app.policy", label = "Clock", app = "Clock", line = "Clock isn't in the apps it may use.")
+        assertEquals(PhoneLine("{0} isn't in the apps it may use.", listOf("Clock")), recordLine(policy))
+        assertEquals(PhoneLine("{0} isn't in the apps it may use.", listOf("Clock")), serverLine("Clock isn't in the apps it may use."))
         // a code the app doesn't know, or a name the record lacks: the line's own words, as before
         assertEquals(serverLine("The Amazon login didn't work."), recordLine(code.copy(reason = "vault.from_the_future", line = "The Amazon login didn't work.")))
         assertEquals(null, codedLine("vault.sign_in", mapOf("site" to "")))

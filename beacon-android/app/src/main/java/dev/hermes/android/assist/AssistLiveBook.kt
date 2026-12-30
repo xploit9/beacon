@@ -23,6 +23,8 @@ internal class AssistLiveBook {
     var wanted = false; private set
     /** A conversation this overlay started is running; closing the overlay ends it, where a call the app is on carries on. */
     var here = false; private set
+    /** Counts the asks (the automatic second try belongs to its ask): a start that fails after a newer ask is not that one's failure. */
+    var ask = 0; private set
     private var cancelled = false
     /** When the start in flight began (the phone's clock, as a call's own start is stamped), or [NO_START]. */
     private var launchedAt = NO_START
@@ -31,14 +33,29 @@ internal class AssistLiveBook {
     /** The conversation running here got going (it listened or spoke); a failure after that is a dropped call, not a failed start. */
     private var reachedLive = false
 
+    /** The start in flight has shown its call here already; it says itself whether it failed ([startFailed]), not the call's state. */
+    val starting get() = here && launchedAt != NO_START
+    /** A conversation runs here that has not listened or spoken yet. */
+    val unheard get() = here && !reachedLive
+
     /** A fresh show clears what an earlier one left. */
     fun shown() { cancelled = false }
 
     /** A conversation is asked for: by the owner, or as the automatic second try ([retry]), which keeps this ask's one try spent. */
-    fun requested(retry: Boolean = false) { wanted = true; cancelled = false; if (!retry) retried = false }
+    fun requested(retry: Boolean = false) { wanted = true; cancelled = false; if (!retry) { retried = false; ask++ } }
 
     /** The ask ended without a call (no sign-in, no key, it failed to start): nothing is left to cancel. Returns whether it was still wanted. */
     fun gaveUp(): Boolean { if (!wanted) return false; wanted = false; return true }
+
+    /**
+     * The start made for the ask numbered [of] failed. Its call may have shown here: the ask is open again, for its second try or its line. Not after
+     * a close, and false once another ask has taken its place, whose second try and line are its own.
+     */
+    fun startFailed(of: Int): Boolean {
+        if (of != ask) return false
+        if (here) { here = false; wanted = true }
+        return true
+    }
 
     /** The call is about to be started: from here a close has a call to end. */
     fun launched(at: Long) { launchedAt = at }
@@ -54,12 +71,10 @@ internal class AssistLiveBook {
         return own
     }
 
-    /** The orb or a close: ends the conversation. Returns whether a start was still pending, which the card then drops. */
-    fun end(): Boolean {
-        val pending = wanted
+    /** The orb or a close: ends the conversation. */
+    fun end() {
         if (wanted) { wanted = false; cancelled = launchedAt != NO_START }
         here = false
-        return pending
     }
 
     /** Something to end: a start in flight or a conversation running here. */

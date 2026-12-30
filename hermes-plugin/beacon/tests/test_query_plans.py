@@ -1,6 +1,7 @@
 """Hot queries are served by an index, and the connection helpers stay cheap and leak-free."""
 import ast
 import re
+import sqlite3
 from pathlib import Path
 
 import pytest
@@ -9,7 +10,7 @@ from test_mobile import harness
 
 ROOT = Path(__file__).resolve().parents[1]
 NEW_INDEXES = ('notices_owner_profile', 'notices_expires', 'notices_call_id', 'jobs_call_id',
-               'jobs_owner_profile_status', 'call_log_call_id', 'call_log_email_notice', 'open_calls')
+               'jobs_stored', 'jobs_owner_profile_status', 'call_log_call_id', 'call_log_email_notice', 'open_calls')
 
 
 def plan(conn, sql, args=()):
@@ -33,6 +34,7 @@ def test_query_plan_notices_filters_use_an_index(harness):
             ("SELECT COUNT(*) FROM notices WHERE owner=? AND profile=? AND push='sent'", ('o', 'p')),
             ("SELECT * FROM notices WHERE call_id=? AND owner=? AND profile=? AND state='answered'", ('c', 'o', 'p')),
             ("SELECT * FROM notices WHERE owner=? AND profile=? AND kind IN ('working','approval','clarify') AND activity_key!='' AND state='pending'", ('o', 'p')),
+            ("SELECT conversation FROM notices WHERE owner=? AND profile=? AND kind='working' AND state='pending'", ('o', 'p')),
             ("SELECT id FROM notices WHERE owner=? AND profile=? AND conversation=? AND job_id=? AND kind='task_result' AND expires>? ORDER BY created DESC,rowid DESC LIMIT 1", ('o', 'p', 'c', 'j', 0)),
             ("DELETE FROM notices WHERE expires<? AND NOT(activity_key!='' AND state='pending' AND kind IN ('working','approval','clarify'))", (0,)),
             ("SELECT json_object('id',n.id) FROM notices n WHERE n.call_id=? AND n.owner=? AND n.profile=? AND n.state='answered' ORDER BY n.created DESC,n.rowid DESC LIMIT 1", ('c', 'o', 'p')),
@@ -55,6 +57,8 @@ def test_query_plan_jobs_filters_use_an_index(harness):
         for sql, args in (
             ('SELECT * FROM jobs WHERE call_id=? AND owner=?', ('c', 'o')),
             ('SELECT COUNT(*) FROM jobs WHERE call_id=?', ('c',)),
+            ('SELECT id FROM jobs WHERE stored=? AND transfer=1', ('s',)),
+            ("SELECT * FROM jobs WHERE stored=? AND epoch='canonical' AND transfer=0", ('s',)),
             ('SELECT * FROM jobs WHERE call_id=? AND owner=? ORDER BY rowid DESC', ('c', 'o')),
             ("SELECT * FROM jobs WHERE owner=? AND profile=? AND ((epoch=? AND status IN ('watching','needs_input')) OR (status='completed' AND callback=1)) ORDER BY rowid LIMIT 512", ('o', 'p', 'e')),
             ("SELECT COUNT(*) FROM jobs WHERE owner=? AND profile=? AND epoch=? AND status IN ('watching','needs_input')", ('o', 'p', 'e')),
@@ -141,6 +145,35 @@ def test_new_indexes_upgrade_an_existing_database_in_place(harness):
         names = {r['name'] for r in conn.execute("SELECT name FROM sqlite_master WHERE type='index'")}
         assert set(NEW_INDEXES) <= names
         assert conn.execute("SELECT value FROM meta WHERE key='keep-me'").fetchone()[0] == b'1'
+
+
+def test_the_second_program_to_upgrade_the_store_after_an_update_opens_it_too(harness, monkeypatch):
+    """The gateway and the dashboard start together after an update: the other one adds each column just before this one does."""
+    mobile = harness[0].mobile
+    with mobile.connect() as conn:
+        conn.execute("INSERT INTO meta(key,value) VALUES('keep-me',?)", (b'1',))
+        database = conn.execute('PRAGMA database_list').fetchone()[2]
+        for table, column in (('session_notes', 'detail'), ('notices', 'quiet')): conn.execute(f'ALTER TABLE {table} DROP COLUMN {column}')
+    mobile._LOCAL.connection[1].close()
+    mobile._LOCAL.connection = None
+    mobile._SCHEMA_READY.clear()
+    lost = []
+
+    class Second(mobile._Connection):
+        def execute(self, sql, *args):
+            if 'ADD COLUMN' in sql:
+                lost.append(sql)
+                first = sqlite3.connect(database)
+                with first: first.execute(sql)
+                first.close()
+            return super().execute(sql, *args)
+
+    monkeypatch.setattr(mobile, '_Connection', Second)
+    with mobile.connect() as conn:
+        assert {'detail'} <= {r[1] for r in conn.execute('PRAGMA table_info(session_notes)')}
+        assert {'quiet'} <= {r[1] for r in conn.execute('PRAGMA table_info(notices)')}
+        assert conn.execute("SELECT value FROM meta WHERE key='keep-me'").fetchone()[0] == b'1'
+    assert len(lost) == 2
 
 
 def test_connection_context_manager_commits_and_rolls_back(harness):

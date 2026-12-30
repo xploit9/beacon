@@ -32,13 +32,13 @@ class UxChatCoreTest {
     }
 
     @Test fun schedulesShowTwentyFourHourUnlessTheCallerPassesThePhoneSetting() {
-        assertTrue(scheduleTime("2026-10-14T06:00:00Z", "Asia/Dubai", "none").endsWith("10:00"))
+        assertTrue(scheduleTime("2026-10-14T06:00:00Z", "Asia/Dubai", "none", locale = Locale.ROOT).endsWith("10:00"))
         assertTrue(scheduleTime("2026-10-14T06:00:00Z", "Asia/Dubai", "none", is24Hour = false, locale = Locale.US).plainSpace().endsWith("10:00 AM"))
     }
 
     @Test fun conversationActivityCountsOnlyWorkersAndProcesses() {
         val activity = BackgroundActivitySummary(agents = 2, processes = 1)
-        assertEquals("2 agents · 1 process", backgroundActivityStatus(activity))
+        assertEquals("3 running", backgroundActivityStatus(activity))
     }
 
     // Every text the background line translates is one whole template from BackgroundActivityStrings (the list the catalog test checks),
@@ -49,9 +49,10 @@ class UxChatCoreTest {
             BackgroundActivitySummary(agents = 1, processes = 1, available = false),
             BackgroundActivitySummary(agents = 2, processes = 2),
             BackgroundActivitySummary(available = false),
+            BackgroundActivitySummary(processes = 1, available = false, checking = true),
         ).forEach { activity -> backgroundActivityStatus(activity) { text -> asked += text; text } }
         assertEquals(BackgroundActivityStrings.toSet(), asked)
-        assertEquals("Prozesse: 3", backgroundActivityStatus(BackgroundActivitySummary(processes = 3)) { if (it == "{0} processes") "Prozesse: {0}" else it })
+        assertEquals("Läuft: 3", backgroundActivityStatus(BackgroundActivitySummary(processes = 3)) { if (it == "{0} running") "Läuft: {0}" else it })
     }
 
     @Test fun countsKeepTheNumberInsideTheTemplate() {

@@ -1,7 +1,6 @@
 package dev.hermes.android.uiux.gaps
 
 import androidx.activity.ComponentActivity
-import androidx.compose.ui.semantics.ProgressBarRangeInfo
 import androidx.compose.ui.semantics.SemanticsProperties
 import androidx.compose.ui.test.*
 import androidx.compose.ui.test.junit4.createAndroidComposeRule
@@ -38,6 +37,14 @@ class SessionUsagePageGapsUiTest {
     }
     private fun serve(vm: BeaconViewModel, payload: JSONObject) = compose.runOnIdle { vm.storeData(key(vm), payload) }
     private val figures = json("input_tokens" to 1234, "output_tokens" to 560, "context_length" to 32000, "context_tokens" to 8000, "model" to "synthetic-model")
+
+    /** Rows 395 and 396 made the page longer than a small screen, and the list draws only what is near: a row is scrolled to before it is read. */
+    private fun scrolled(matcher: SemanticsMatcher): SemanticsNodeInteraction {
+        compose.onNodeWithTag("usage-page").performScrollToNode(matcher)
+        return compose.onNode(matcher)
+    }
+    private fun atText(text: String) = scrolled(hasText(text))
+    private fun atTag(tag: String) = scrolled(hasTestTag(tag))
 
     @Test fun withNoChatOpenThePageSaysSoAndShowsNothingElse() = withClientlessVm(compose) { vm ->
         show(vm, chat = "")
@@ -98,19 +105,18 @@ class SessionUsagePageGapsUiTest {
     @Test fun theFiguresAreShortAndTheContextBarShowsTheShare() = withClientlessVm(compose) { vm ->
         show(vm)
         serve(vm, figures)
-        compose.onNodeWithTag("usage-hero").assertIsDisplayed()
-        compose.onNodeWithText("Synthetic chat").assertIsDisplayed()
-        compose.onNodeWithText("Synthetic Model").assertIsDisplayed()
-        compose.onNodeWithTag("usage-figures").assertIsDisplayed()
-        for ((label, value) in listOf("Tokens in" to formatTokenCount(1234), "Tokens out" to formatTokenCount(560),
-            "Context window" to formatTokenCount(32000), "Context used" to formatTokenCount(8000))) {
-            compose.onNodeWithText(value).assertIsDisplayed()
-            compose.onNodeWithText(label).assertIsDisplayed()
-        }
-        compose.onNodeWithText("Cumulative tokens for this chat.").assertIsDisplayed()
-        compose.onNodeWithTag("usage-context-bar").assertRangeInfoEquals(ProgressBarRangeInfo(0.25f, 0f..1f))
-        compose.onNodeWithText("8K of 32K used").assertIsDisplayed()
-        compose.onNodeWithText("25% of context").assertIsDisplayed()
+        atTag("usage-hero").assertIsDisplayed()
+        atText("Synthetic chat").assertIsDisplayed()
+        atText("Synthetic Model").assertIsDisplayed()
+        atTag("usage-figures").assertIsDisplayed()
+        // 396: in and out share one card, so five fit a phone.
+        atText("Tokens in / out").assertIsDisplayed()
+        atText("${formatTokenCount(1234, compose.activity.resources.configuration.locales[0])} / ${formatTokenCount(560, compose.activity.resources.configuration.locales[0])}").assertIsDisplayed()
+        compose.onNodeWithText("Cumulative tokens for this chat.").assertDoesNotExist()
+        // 395: the ring carries the share, and the amount sits under it.
+        atTag("usage-context-ring").assertIsDisplayed()
+        atText("25% of 32K").assertIsDisplayed()
+        atText("8K of 32K used").assertIsDisplayed()
         compose.onNodeWithText("Retry").assertDoesNotExist()
     }
 
@@ -119,12 +125,14 @@ class SessionUsagePageGapsUiTest {
         show(vm)
         serve(vm, json("input_tokens" to 24_000, "output_tokens" to 30_000, "total_tokens" to 8_700_000,
             "context_tokens" to 384_000, "context_length" to 1_000_000))
-        compose.onNodeWithText("384K of 1M used").assertIsDisplayed()
-        compose.onNodeWithText("38% of context").assertIsDisplayed()
-        compose.onNodeWithTag("usage-context-bar").assertRangeInfoEquals(ProgressBarRangeInfo(0.38f, 0f..1f))
-        compose.onNodeWithText("100% of context", substring = true).assertDoesNotExist()
+        atText("384K of 1M used").assertIsDisplayed()
+        atText("38% of 1M").assertIsDisplayed()
+        atTag("usage-context-ring").assertIsDisplayed()
+        compose.onNodeWithText("100% of 1M", substring = true).assertDoesNotExist()
         compose.onNodeWithText("Context full", substring = true).assertDoesNotExist()
-        compose.onNodeWithTag("usage-details-toggle").performClick()
+        // The total is a key the figures read, so there is nothing for Details to hold: the page's end has no such row.
+        compose.onNodeWithTag("usage-page").performTouchInput { repeat(3) { swipeUp() } }
+        compose.onNodeWithTag("usage-details-toggle").assertDoesNotExist()
         compose.onNodeWithText("Total tokens").assertDoesNotExist()
         compose.onNodeWithText("8700000").assertDoesNotExist()
     }
@@ -145,8 +153,7 @@ class SessionUsagePageGapsUiTest {
             "context_estimated" to true)
         serve(vm, json("input_tokens" to 24_000, "output_tokens" to 30_000, "context_used" to 384_000, "context_max" to 1_000_000,
             "context_breakdown" to breakdown))
-        compose.onNodeWithTag("usage-details-toggle").performClick()
-        compose.onNodeWithTag("usage-breakdown-bar").assertIsDisplayed()
+        compose.onNodeWithTag("usage-breakdown-bar").assertDoesNotExist()
         for ((label, value) in listOf("System prompt" to "64K · 17%", "Tool definitions" to "96K · 25%", "Conversation" to "224K · 58%")) {
             compose.onNodeWithText(label).assertIsDisplayed()
             compose.onNodeWithText(value).assertIsDisplayed()
@@ -159,7 +166,7 @@ class SessionUsagePageGapsUiTest {
         show(vm)
         serve(vm, json("input_tokens" to 5))
         compose.onNodeWithTag("usage-figures").assertIsDisplayed()
-        compose.onNodeWithTag("usage-context-bar").assertDoesNotExist()
+        compose.onNodeWithTag("usage-context-ring").assertDoesNotExist()
         compose.onNodeWithText("Context window").assertDoesNotExist()
         compose.onNodeWithText("Context used").assertDoesNotExist()
         serve(vm, json("model" to "synthetic-model"))
@@ -171,25 +178,20 @@ class SessionUsagePageGapsUiTest {
     @Test fun theOwnersFullWindowNamesTheUsedAndWindowFiguresAndSaysContextFull() = withClientlessVm(compose) { vm ->
         show(vm)
         serve(vm, json("input_tokens" to 628_000, "output_tokens" to 67_000, "context_window" to 1_000_000, "context_used" to 1_000_000))
-        compose.onNodeWithText("628K").assertIsDisplayed()
-        compose.onNodeWithText("67K").assertIsDisplayed()
-        compose.onAllNodesWithText("1M").assertCountEquals(2)
-        compose.onNodeWithText("Context window").assertIsDisplayed()
-        compose.onNodeWithText("Context used").assertIsDisplayed()
-        compose.onNodeWithTag("usage-context-bar").assertRangeInfoEquals(ProgressBarRangeInfo(1f, 0f..1f))
-        compose.onNodeWithText("1M of 1M used").assertIsDisplayed()
-        compose.onNodeWithText("100% of context · Context full").assertIsDisplayed()
+        atText("628K / 67K").assertIsDisplayed()
+        atTag("usage-context-ring").assertIsDisplayed()
+        atText("1M of 1M used").assertIsDisplayed()
+        atText("100% of 1M · Context full").assertIsDisplayed()
         compose.onNodeWithText("Nearly full", substring = true).assertDoesNotExist()
     }
 
     @Test fun aSeventyPercentWindowKeepsTheUsedOfWindowLabelWithoutAStatusWord() = withClientlessVm(compose) { vm ->
         show(vm)
         serve(vm, json("input_tokens" to 500_000, "output_tokens" to 40_000, "context_window" to 1_000_000, "context_used" to 700_000))
-        compose.onNodeWithText("500K").assertIsDisplayed()
-        compose.onNodeWithText("40K").assertIsDisplayed()
-        compose.onNodeWithText("700K of 1M used").assertIsDisplayed()
-        compose.onNodeWithText("70% of context").assertIsDisplayed()
-        compose.onNodeWithTag("usage-context-bar").assertRangeInfoEquals(ProgressBarRangeInfo(0.7f, 0f..1f))
+        atText("500K / 40K").assertIsDisplayed()
+        atText("700K of 1M used").assertIsDisplayed()
+        atText("70% of 1M").assertIsDisplayed()
+        atTag("usage-context-ring").assertIsDisplayed()
         compose.onNodeWithText("Nearly full", substring = true).assertDoesNotExist()
         compose.onNodeWithText("Context full", substring = true).assertDoesNotExist()
     }
@@ -200,13 +202,13 @@ class SessionUsagePageGapsUiTest {
         serve(vm, json("input_tokens" to 628_000, "output_tokens" to 67_000, "context_window" to 1_000_000))
         compose.onNodeWithText("Context window").assertIsDisplayed()
         compose.onNodeWithText("Context used").assertDoesNotExist()
-        compose.onNodeWithTag("usage-context-bar").assertDoesNotExist()
+        compose.onNodeWithTag("usage-context-ring").assertDoesNotExist()
         compose.onNodeWithText("of 1M used", substring = true).assertDoesNotExist()
         // Hermes returned the used figure but not the window: it is named, still with no bar.
         serve(vm, json("input_tokens" to 628_000, "output_tokens" to 67_000, "context_used" to 695_000))
         compose.onNodeWithText("Context used").assertIsDisplayed()
         compose.onNodeWithText("Context window").assertDoesNotExist()
-        compose.onNodeWithTag("usage-context-bar").assertDoesNotExist()
+        compose.onNodeWithTag("usage-context-ring").assertDoesNotExist()
         compose.onNodeWithText("695K of", substring = true).assertDoesNotExist()
     }
 
@@ -218,15 +220,14 @@ class SessionUsagePageGapsUiTest {
         compose.showPage { NativeAdministration(vm, "Session usage") }
         compose.waitForIdle()
         serve(vm, json("input_tokens" to 0, "output_tokens" to 0, "context_window" to 32_000, "context_used" to 4_200))
-        compose.onNodeWithTag("usage-unreported").assertIsDisplayed()
-        compose.onNodeWithText("Hermes didn't report usage for this chat.").assertIsDisplayed()
+        atTag("usage-unreported").assertIsDisplayed()
+        atText("Hermes didn't report usage for this chat.").assertIsDisplayed()
         compose.onNodeWithText("Tokens in").assertDoesNotExist()
         compose.onNodeWithText("Tokens out").assertDoesNotExist()
         compose.onNodeWithText("Cumulative tokens for this chat.").assertDoesNotExist()
-        compose.onNodeWithText("Context window").assertIsDisplayed()
-        compose.onNodeWithText("4.2K of 32K used").assertIsDisplayed()
-        compose.onNodeWithTag("usage-context-bar").assertRangeInfoEquals(ProgressBarRangeInfo(0.13f, 0f..1f))
-        compose.onNodeWithText("13% of context").assertIsDisplayed()
+        atTag("usage-context-ring").assertIsDisplayed()
+        atText("4.2K of 32K used").assertIsDisplayed()
+        atText("13% of 32K").assertIsDisplayed()
     }
 
     @Test fun detailsHoldsOnlyWhatTheFiguresDidNotUseAndHidesPrivateKeys() = withClientlessVm(compose) { vm ->
@@ -234,17 +235,15 @@ class SessionUsagePageGapsUiTest {
         serve(vm, figures.apply {
             put("provider_note", "kept on the server"); put("api_key", "must-not-show"); put("_internal", "hidden"); put("empty_note", "")
         })
-        compose.onNodeWithTag("usage-details").assertIsDisplayed()
+        atTag("usage-details-toggle").assertIsDisplayed()
         compose.onNodeWithText("Provider note").assertDoesNotExist()
-        compose.onNodeWithText("Details").performClick()
-        compose.onNodeWithText("Provider note").assertIsDisplayed()
-        compose.onNodeWithText("kept on the server").assertIsDisplayed()
-        for (hidden in listOf("Input tokens", "Output tokens", "Total tokens", "Api key", "must-not-show", "Internal", "Empty note")) {
+        atTag("usage-details-toggle").performClick()
+        atText("Provider note").assertIsDisplayed()
+        atText("kept on the server").assertIsDisplayed()
+        for (hidden in listOf("Input tokens", "Output tokens", "Total tokens", "Api key", "must-not-show", "Internal", "Empty note", "Context length", "Context tokens", "Context window")) {
             compose.onNodeWithText(hidden).assertDoesNotExist()
         }
-        // The only "Context window" is the figure label; Details does not repeat the consumed key.
-        compose.onAllNodesWithText("Context window").assertCountEquals(1)
-        compose.onNodeWithText("Details").performClick()
+        atTag("usage-details-toggle").performClick()
         compose.onNodeWithText("Provider note").assertDoesNotExist()
     }
 
@@ -265,9 +264,8 @@ class SessionUsagePageGapsUiTest {
     @Test fun detailsSaysWhenTheBreakdownIsUnavailableAndDrawsNoPlaceholderBar() = withClientlessVm(compose) { vm ->
         show(vm)
         serve(vm, json("input_tokens" to 1, "output_tokens" to 2, "context_used" to 50, "context_max" to 100))
-        compose.onNodeWithTag("usage-figures").assertIsDisplayed()
-        compose.onNodeWithTag("usage-details-toggle").performClick()
-        compose.onNodeWithText("The context breakdown isn't available for this chat.").assertIsDisplayed()
+        atTag("usage-figures").assertIsDisplayed()
+        atText("The context breakdown isn't available for this chat.").assertIsDisplayed()
         compose.onNodeWithTag("usage-breakdown-bar").assertDoesNotExist()
     }
 

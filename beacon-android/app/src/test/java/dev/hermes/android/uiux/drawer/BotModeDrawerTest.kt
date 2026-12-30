@@ -5,7 +5,6 @@ import dev.hermes.android.data.BotModeSpace
 import dev.hermes.android.ui.SUGGESTED_ROLES_BELOW
 import dev.hermes.android.ui.SuggestedRole
 import dev.hermes.android.ui.botSpaceCounts
-import dev.hermes.android.ui.botStatus
 import dev.hermes.android.ui.botsReplying
 import dev.hermes.android.ui.suggestedRolesOffered
 import org.junit.Assert.assertEquals
@@ -38,13 +37,8 @@ class BotModeDrawerTest {
         assertEquals(emptyMap<String, Int>(), botSpaceCounts(emptyList()))
     }
 
-    @Test fun theStatusIsTypingFirstThenTheSpacesTheBotIsInThenNothing() {
-        assertEquals("Typing…", botStatus(true, 3, "Typing…", "In {0} spaces"))
-        assertEquals("In 2 spaces", botStatus(false, 2, "Typing…", "In {0} spaces", "In 1 space"))
-        assertEquals("In 1 space", botStatus(false, 1, "Typing…", "In {0} spaces", "In 1 space"))
-        // No spaces: nothing is invented.
-        assertEquals("", botStatus(false, 0, "Typing…", "In {0} spaces"))
-    }
+    // Row 370 replaced the row's status sentence with a live ring, a spaces count and a run chip: botRowMarks and its own test live in
+    // dev.hermes.android.ui.AliveListsTest, and the row's assertions moved to the UI tests below.
 
     @Test fun suggestedRolesAreForASmallTeamAndSkipWhatAlreadyExists() {
         assertEquals(catalog.map { it.id }, suggestedRolesOffered(catalog, listOf("default", "coder"), 2).map { it.id })

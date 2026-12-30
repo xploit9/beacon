@@ -2,12 +2,15 @@ package dev.hermes.android.turn
 
 import dev.hermes.android.TURN_RESTARTED
 import dev.hermes.android.TURN_STOPPED
+import dev.hermes.android.BEACON_REOPEN_HOLD
+import dev.hermes.android.OFFLINE_OUTCOME
 import dev.hermes.android.core.Draft
 import dev.hermes.android.core.QueuedMessage
 import dev.hermes.android.core.json
 import dev.hermes.android.data.turnErrorText
 import dev.hermes.android.holdFollowUps
 import dev.hermes.android.passiveDrainSkips
+import dev.hermes.android.queuedHoldLine
 import dev.hermes.android.releaseHolds
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -51,5 +54,21 @@ class TurnFollowUp2Test {
         // Releasing changes nothing Hermes uses to recognize the send: the same submission goes, once.
         assertEquals(held.map { it.id to it.submissionId }, released.map { it.id to it.submissionId })
         assertEquals("a released message saves as plain waiting", "", Draft.decode(Draft(queued = released).encode()).queued.first().held)
+    }
+
+    @Test fun resumeReleasesOnlyWhatAStopHeld() {
+        val rows = listOf(QueuedMessage("Behind a limit", id = "a", held = "Usage limit reached"), QueuedMessage("Behind the stop", id = "b", held = TURN_STOPPED))
+        assertEquals(listOf("Usage limit reached", ""), releaseHolds(rows, TURN_STOPPED).map { it.held })
+    }
+
+    @Test fun releasingTurnHoldsCannotSendACachedBeaconMessageBeforeTheChatReopens() {
+        val waiting = QueuedMessage("Synthetic cached Beacon draft", id = "beacon",
+            outcome = OFFLINE_OUTCOME, held = BEACON_REOPEN_HOLD)
+        val restored = Draft.decode(Draft(queued = listOf(waiting)).encode()).queued.single()
+        assertTrue(passiveDrainSkips(restored, explicit = true))
+        assertEquals("one constant marker, so no account key is saved or printed", BEACON_REOPEN_HOLD, restored.held)
+        assertEquals(restored, releaseHolds(listOf(restored)).single())
+        assertEquals("", queuedHoldLine(listOf(restored)))
+        assertEquals("it is on its way, not refused", listOf("Waiting"), dev.hermes.android.ui.queueRowNote(restored, offline = false))
     }
 }

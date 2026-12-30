@@ -99,9 +99,6 @@ internal class TextMirror {
     var sent: String = ""
         private set
 
-    /** What the row shows that the phone does not have yet (held text). */
-    fun held(field: String): String = if (field.startsWith(sent)) field.substring(sent.length) else ""
-
     /**
      * Brings the phone in line with [field] through [send]; with [flush] the held text goes too. [send] returns false when a step cannot
      * go now (other alphabets while the helper is not ready): what it refused stays held. Returns false when anything is still held.

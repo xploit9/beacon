@@ -32,18 +32,23 @@ MAX_NOTE = 200
 MAX_VERSIONS = 20
 MAX_DRAFTS = 200
 KEEP_SECONDS = 30 * 86400
+UNDO_SECONDS = 5
+# The server keeps the Undo door open a little past the button; a tool worker that never starts is not left unknown.
+UNDO_GRACE_SECONDS = 2
+TOOL_START_SECONDS = 5
 REVISE_SECONDS = 45
 # A send Hermes never picked up is called unconfirmed after the first, a picked-up one after the second.
 PICKUP_SECONDS = 90
 SEND_SECONDS = 300
 ID = re.compile(r'[0-9a-f]{32}\Z')
-STATES = ('draft', 'sending', 'sent', 'failed', 'unsure')
-# Reasons the card words itself from; the app owns the sentences.
-REASONS = ('', 'approval', 'rejected', 'tool', 'timeout', 'declined', 'unconfirmed')
-
 _LOCAL = r"[A-Za-z0-9!#$%&'*+/=?^_`{|}~.-]{1,64}"
 _DOMAIN = r'(?:[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?\.)+[A-Za-z]{2,24}'
 _ADDRESS = re.compile(_LOCAL + '@' + _DOMAIN + r'\Z')
+_NAMED = re.compile(r'(?<![\w.%+-])[\w.%+-]{1,64}@' + _DOMAIN)
+_BESIDE = r'(?:\W{0,8}|\W{0,4}[:="\']\W{0,4}[^@<:]{0,60}<)(' + _NAMED.pattern + ')'  # a name may stand before it, after a colon, = or quote
+_SENDER = re.compile(r'(?:(?:from|sender|user|account|login)\w{0,20}|\s-[afu])' + _BESIDE)
+# Where answers go and the ids of mails, a whole thread's one behind the other: no recipient in that place, but the same address elsewhere may be one.
+_NO_RECIPIENT = re.compile(r'(?:reply.?to|return.?path|message.?id|references)\w{0,20}(?:' + _BESIDE + r'|\W{0,8}<[^<>\s]{1,250}>)(?:[\s,>]*<[^<>\s]{1,250}>)*')
 # Right-to-left overrides and isolates can make a subject or an address read as something it is not.
 _BIDI = {code: None for code in (*range(0x202A, 0x202F), *range(0x2066, 0x206A))}
 
@@ -175,11 +180,17 @@ def create(owner, profile, session, fields, change=''):
 # ---- views ------------------------------------------------------------------------------------------------------------
 
 def _settle(draft):
-    """A send nobody finished is not left on 'sending': Hermes may have stopped, so the card says it could not confirm."""
+    """A tool send with no worker failed; a send nobody finished otherwise says it could not confirm."""
     send = draft['send']
     if send.get('state') != 'sending': return False
+    now = time.time()
+    # Without undo_until the send is 1.2.10's, whose tool ran at once: the mail may have left.
+    if 'undo_until' in send and send.get('via') == 'tool' and not send.get('started') and now > send['undo_until'] + TOOL_START_SECONDS:
+        draft['send'] = {**send, 'state': 'failed', 'reason': 'timeout'}
+        draft['waiting'] = False
+        return True
     limit = SEND_SECONDS if send.get('handed') or send.get('via') != 'hermes' else PICKUP_SECONDS
-    if time.time() - send.get('at', 0) <= limit: return False
+    if now - send.get('at', 0) <= limit: return False
     draft['send'] = {**send, 'state': 'unsure', 'reason': 'timeout'}
     draft['waiting'] = False
     return True
@@ -191,6 +202,7 @@ def _view(draft, sender=None):
     state = send.get('state', 'draft')
     view = {'id': draft['id'], 'version': shown['n'], 'versions': len(draft['versions']), 'position': draft['cursor'] + 1,
             **_fields(shown), 'change': shown.get('change', ''), 'status': state, 'updated': draft['updated']}
+    if state == 'sending': view['undo_ms'] = max(0, int((send.get('undo_until', 0) - time.time()) * 1000))
     if state != 'draft':
         view.update(sent_version=send.get('version'), via=send.get('via'), reason=send.get('reason', ''))
         if send.get('label'): view['label'] = send['label']
@@ -205,13 +217,6 @@ def read(owner, profile, draft_id):
         if _settle(draft): _save(conn, draft)
     editable = draft['send'].get('state', 'draft') in ('draft', 'failed', 'unsure')
     return _view(draft, sender_info(profile, _fields(draft['versions'][draft['cursor']])) if editable else None)
-
-
-def history(owner, profile, draft_id):
-    with _db() as conn:
-        draft = _load(conn, owner, profile, draft_id)
-    return {'id': draft['id'], 'current': draft['versions'][draft['cursor']]['n'],
-            'versions': [{'version': v['n'], 'change': v.get('change', ''), 'subject': v['subject'], 'at': v['at']} for v in draft['versions']]}
 
 
 def _editable(draft):
@@ -235,6 +240,25 @@ def select(owner, profile, draft_id, version, step=0):
         draft['send'] = {}
         _save(conn, draft)
         return _view(draft, sender_info(profile, _fields(draft['versions'][index])))
+
+
+def cancel(owner, profile, draft_id, version):
+    """Takes back a send while its Undo window is open."""
+    with _db() as conn:
+        conn.execute('BEGIN IMMEDIATE')
+        draft = _load(conn, owner, profile, draft_id)
+        if _settle(draft):
+            _save(conn, draft)
+            conn.commit()
+        shown = draft['versions'][draft['cursor']]
+        if shown['n'] != version: raise DraftError(409, 'This draft changed. Review it and try again.')
+        send = draft['send']
+        if send.get('state') != 'sending': raise DraftError(409, 'This email is not being sent.')
+        if send.get('started') or send.get('handed'): raise DraftError(409, 'The Undo window has ended.')
+        draft['send'] = {}
+        draft['waiting'] = False
+        _save(conn, draft)
+    return _view(draft, sender_info(profile, _fields(shown)))
 
 
 # ---- revising -----------------------------------------------------------------------------------------------------------
@@ -509,6 +533,19 @@ def _finish(owner, profile, draft_id, version, state, reason='', **extra):
 
 
 def _deliver(owner, provider, profile, draft, version, tool, args):
+    undo_until = draft['send'].get('undo_until', 0)
+    time.sleep(max(0.0, undo_until + UNDO_GRACE_SECONDS - time.time()))
+    try:
+        with _db() as conn:
+            conn.execute('BEGIN IMMEDIATE')
+            live = _load(conn, owner, profile, draft['id'])
+            send = live['send']
+            if (send.get('state') != 'sending' or send.get('version') != version or send.get('via') != 'tool'
+                    or send.get('undo_until', 0) != undo_until or send.get('started') or send.get('handed')): return
+            send['started'] = True
+            _save(conn, live)
+    except DraftError:
+        return
     gateway = _gateway_module()
     dispatched = False
     try:
@@ -544,11 +581,14 @@ def send(owner, provider, profile, draft_id, version):
     if not found and not hermes_can_send(profile, rows): raise DraftError(422, 'Hermes has no way to send email here.')
     via = 'tool' if found else 'hermes'
     with _db() as conn:
+        conn.execute('BEGIN IMMEDIATE')
         draft = _load(conn, owner, profile, draft_id)
         if draft['versions'][draft['cursor']]['n'] != version: raise DraftError(409, 'This draft changed. Review it and send again.')
         # A second tap that lands while the first is starting the send gets the same answer instead of a second send.
         if draft['send'].get('state', 'draft') in ('sending', 'sent'): return _view(draft)
-        draft['send'] = {'state': 'sending', 'version': version, 'via': via, 'at': time.time(), 'reason': '',
+        now = time.time()
+        draft['send'] = {'state': 'sending', 'version': version, 'via': via, 'at': now, 'reason': '',
+                         'undo_until': now + UNDO_SECONDS,
                          **({'label': _label(found[0])} if found else {})}
         draft['waiting'] = via == 'hermes'
         _save(conn, draft)
@@ -563,7 +603,9 @@ def _strings(value, depth=0):
     if depth > 6: return
     if isinstance(value, str): yield value
     elif isinstance(value, dict):
-        for item in value.values(): yield from _strings(item, depth + 1)
+        for key, item in value.items():
+            yield f'{key}:'
+            yield from _strings(item, depth + 1)
     elif isinstance(value, (list, tuple)):
         for item in value: yield from _strings(item, depth + 1)
 
@@ -574,13 +616,19 @@ def _squash(text):
 
 def _sends_these(tool_name, args, fields):
     """Whether a tool call is a send of exactly these fields: its own name or command says send, and its arguments carry every
-    recipient, the subject and the body as written (spacing aside)."""
+    recipient, the subject and the body as written (spacing aside), and no address the card did not show."""
     if not isinstance(tool_name, str) or not isinstance(args, dict): return False
     texts = list(_strings(args))
     haystack = _squash('\n'.join(texts))
     words = set(_gateway_module().name_words(tool_name))
     subject, body = _squash(fields['subject']), _squash(fields['body'])
-    if not (all(item.casefold() in haystack for item in fields['to'] + fields['cc']) and subject in haystack and body in haystack): return False
+    if subject not in haystack or body not in haystack: return False
+    others = _NO_RECIPIENT.sub(' ', haystack)
+    for item in fields['to'] + fields['cc']:
+        others, found = re.subn(r'(?<![\w.%+-])' + re.escape(item.casefold()) + r'(?![\w-]|\.\w)', ' ', others)
+        if not found: return False
+    # One more address is someone he did not see (a Bcc), unless it is the sender's own or stands in his email.
+    if set(_NAMED.findall(others)) - set(_SENDER.findall(haystack)) - set(_NAMED.findall(subject + ' ' + body)): return False
     if 'send' in words: return True
     # A command that sends says so beside the email, not inside it: the word "send" in a body or subject (or a command that only
     # writes the email to a file) is not a send.
@@ -634,11 +682,6 @@ class Refusal(Exception):
     pass
 
 
-def _session_row(profile, session_id):
-    with sys.modules['beacon_native'].profile_db({'profile': profile}) as db:
-        return db.get_session(session_id) if db else None
-
-
 def authorize(session_id):
     """(owner, profile) of an interactive chat signed in as the owner. A scheduled job or another account's chat never shows drafts."""
     mobile = _mobile()
@@ -647,7 +690,7 @@ def authorize(session_id):
     if not owner or not provider or not session_id: raise Refusal('Email drafts are shown in the owner\'s Beacon chat only.')
     try:
         profile = sys.modules['beacon_proactive'].current_profile(cfg)
-        row = _session_row(profile, session_id)
+        row = sys.modules['beacon_phone_tools']._session_row(profile, session_id)
     except Exception:
         raise Refusal('Beacon could not check this chat.') from None
     native=sys.modules['beacon_native']
@@ -675,7 +718,7 @@ def tool_draft(args, session_id=None, **kwargs):
 
 
 def tool_send(args, session_id=None, **kwargs):
-    """The final text of the email the owner pressed Send on, once, for Hermes to send unchanged."""
+    """The final text of the email the owner pressed Send on, after the server-side Undo grace, once."""
     try:
         owner, profile = authorize(session_id)
         args = args if isinstance(args, dict) else {}
@@ -685,11 +728,24 @@ def tool_send(args, session_id=None, **kwargs):
         return json.dumps({'error': getattr(exc, 'message', None) or str(exc)})
     except Exception:
         return json.dumps({'error': 'Beacon could not read the draft.'})
-    send_state = draft['send']
-    if not draft['waiting'] or send_state.get('state') != 'sending':
-        return json.dumps({'error': 'The owner has not pressed Send on this draft. Do not send it.'})
-    shown = next(v for v in draft['versions'] if v['n'] == send_state['version'])
     with _db() as conn:
+        draft = _load(conn, owner, profile, draft['id'])
+        send_state = draft['send']
+        if not draft['waiting'] or send_state.get('state') != 'sending' or send_state.get('via') != 'hermes':
+            return json.dumps({'error': 'The owner has not pressed Send on this draft. Do not send it.'})
+        undo_until = send_state.get('undo_until', 0)
+        version = send_state.get('version')
+    time.sleep(max(0.0, undo_until + UNDO_GRACE_SECONDS - time.time()))
+    with _db() as conn:
+        conn.execute('BEGIN IMMEDIATE')
+        draft = _load(conn, owner, profile, draft['id'])
+        send_state = draft['send']
+        if (not draft['waiting'] or send_state.get('state') != 'sending' or send_state.get('via') != 'hermes'
+                or send_state.get('undo_until', 0) != undo_until or send_state.get('version') != version):
+            return json.dumps({'error': 'The owner took this email back. Do not send it.'})
+        if send_state.get('handed'):
+            return json.dumps({'error': 'This email was already handed to Hermes. Do not send it again.'})
+        shown = next(v for v in draft['versions'] if v['n'] == version)
         draft['send'] = {**send_state, 'handed': True}
         _save(conn, draft)
     return json.dumps({'draft_id': draft['id'], 'version': shown['n'], **_fields(shown),

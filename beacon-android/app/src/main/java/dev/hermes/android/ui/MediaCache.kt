@@ -38,6 +38,8 @@ internal class GrowingTextCache<V : Any>(maxBytes: Long, private val bytesPerCha
     private val lru = ByteBudgetLru<String, V>(maxBytes)
     private var last: String? = null
     @Synchronized fun get(text: String): V? = lru.get(text)
+    /** What is kept for the longest beginning of [text]. */
+    @Synchronized fun beginningOf(text: String): V? = lru.keys().filter(text::startsWith).maxByOrNull(String::length)?.let(lru::get)
     @Synchronized fun put(text: String, value: V) {
         last?.let { if (text.length > it.length && text.startsWith(it)) lru.remove(it) }
         lru.put(text, value, text.length * bytesPerChar); last = text
@@ -68,9 +70,11 @@ internal object MediaCache {
     private val pictures = ByteBudgetLru<MediaKey, DecodedPicture>(budget)
     /** Parsed Markdown, so a row that re-enters draws at its full height on the first frame. */
     val markdown = GrowingTextCache<Node>(4L shl 20, 8)
+    val plainChat = GrowingTextCache<Boolean>(512L shl 10, 2)
     fun picture(key: MediaKey, from: ByteArray): Bitmap? = pictures.get(key)?.takeIf { it.isFrom(from) }?.bitmap
     fun putPicture(key: MediaKey, from: ByteArray, bitmap: Bitmap) { pictures.put(key, DecodedPicture(from, bitmap), bitmap.allocationByteCount.toLong()) }
-    fun clear() { payloads.clear(); pictures.clear(); markdown.clear() }
+    fun clearPictures() = pictures.clear()
+    fun clear() { payloads.clear(); pictures.clear(); markdown.clear(); plainChat.clear() }
 }
 
 /** The longest edge a picture is ever decoded to. */
@@ -94,21 +98,20 @@ internal fun imageSampleSize(width: Int, height: Int, targetWidth: Int = 0, targ
 internal enum class MediaKind { Image, Pdf, Audio, Video }
 internal fun mediaKindOf(filename: String): MediaKind = when (filename.substringBefore('?').substringBefore('#').substringAfterLast('.', "").lowercase(java.util.Locale.ROOT)) {
     "pdf" -> MediaKind.Pdf
-    "mp4", "webm", "mkv", "mov" -> MediaKind.Video
-    "mp3", "wav", "m4a", "ogg", "flac", "aac" -> MediaKind.Audio
+    "mp4", "webm", "mkv", "mov", "avi", "3gp", "m4v", "ogv" -> MediaKind.Video
+    "mp3", "m2a", "wav", "m4a", "ogg", "oga", "opus", "weba", "amr", "flac", "aac" -> MediaKind.Audio
     else -> MediaKind.Image
 }
 
 /** The size a preview reserves while it loads: [fixedHeightDp] when the finished preview has one, else [aspect] (width / height) across the full width. */
 internal data class PlaceholderShape(val aspect: Float, val fixedHeightDp: Int? = null)
-internal const val VideoPreviewHeightDp = 260
 internal const val AudioPreviewHeightDp = 48
 internal const val DefaultImageAspect = 4f / 3f
 internal const val DefaultPdfAspect = .75f
 /** A message's own width and height, when it says them. Extremes are bounded so a strip or a thin column cannot reserve a screen. */
 internal fun knownAspect(width: Int, height: Int): Float? = if (width > 0 && height > 0) (width.toFloat() / height).coerceIn(.4f, 2.5f) else null
 internal fun placeholderShape(kind: MediaKind, known: Float? = null): PlaceholderShape = when (kind) {
-    MediaKind.Video -> PlaceholderShape(16f / 9, VideoPreviewHeightDp)
+    MediaKind.Video -> PlaceholderShape(known ?: 16f / 9)
     MediaKind.Audio -> PlaceholderShape(8f, AudioPreviewHeightDp)
     MediaKind.Pdf -> PlaceholderShape(known ?: DefaultPdfAspect)
     MediaKind.Image -> PlaceholderShape(known ?: DefaultImageAspect)

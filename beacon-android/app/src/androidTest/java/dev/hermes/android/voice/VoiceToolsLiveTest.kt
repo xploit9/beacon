@@ -16,6 +16,7 @@ import dev.hermes.android.data.BeaconClient
 import dev.hermes.android.data.NativeToolGateway
 import dev.hermes.android.data.VoiceKeyStore
 import dev.hermes.android.loginLiveTest
+import dev.hermes.android.liveTestProfile
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.runBlocking
@@ -49,7 +50,7 @@ class VoiceToolsLiveTest {
         require(app.packageName.endsWith(".debug")) { "Live tools proof runs the debug app" }
         require(!app.calls.state.value.active) { "Do not disturb an existing call" }
         val voice = VoiceKeyStore(app)
-        val previous = voice.settings()
+        val previous = voice.settings(liveTestProfile)
         // A one-off local run may pass the key as an app-private file: it is read once and deleted; never logged or copied.
         val keyFile = File(app.filesDir, "live-grok-key.txt")
         if (args.getString("beaconVoiceKeySetup") == "1" && keyFile.isFile) {
@@ -58,7 +59,7 @@ class VoiceToolsLiveTest {
             voice.saveKey("grok", key)
             check(keyFile.delete()) { "The temporary key file was not removed" }
         }
-        val grok = voice.session("grok")
+        val grok = voice.session(liveTestProfile, "grok")
         assumeTrue("A saved Grok key is required for this live proof", grok != null)
         val credentials = requireNotNull(grok)
         val auth = JSONObject(File(app.filesDir, "live-auth.json").readText(Charsets.UTF_8).removePrefix("\uFEFF"))
@@ -81,8 +82,8 @@ class VoiceToolsLiveTest {
             }
         }
         try {
-            voice.setSelection(voice.settings("grok"))
-            rule.runOnIdle { VoiceKeyStore(app).setSelection(voice.settings("grok")) }
+            voice.setSelection(liveTestProfile, voice.settings(liveTestProfile, "grok"))
+            rule.runOnIdle { VoiceKeyStore(app).setSelection(liveTestProfile, voice.settings(liveTestProfile, "grok")) }
             loginLiveTest(app, origin, auth)
             withContext(Dispatchers.Main.immediate) { vm.connect(origin) }.join()
             await { vm.ui.value.authenticated && vm.ui.value.connected && !vm.ui.value.loading }
@@ -215,7 +216,7 @@ class VoiceToolsLiveTest {
                 runCatching { if (runtime.isNotBlank()) reader?.nativeRpc("session.close", json("session_id" to runtime)) }
                 runCatching { if (session.isNotBlank()) reader?.nativeRpc("session.set_hidden", json("session_id" to session, "hidden" to true)) }
                 runCatching { reader?.closeNative() }
-                runCatching { rule.runOnIdle { VoiceKeyStore(app).setSelection(previous) } }
+                runCatching { rule.runOnIdle { VoiceKeyStore(app).setSelection(liveTestProfile, previous) } }
             }
         }
     }

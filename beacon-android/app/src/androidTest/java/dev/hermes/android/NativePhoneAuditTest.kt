@@ -42,11 +42,11 @@ class NativePhoneAuditTest {
         File(dir, "steps.json").writeText(org.json.JSONArray(steps).toString(), Charsets.UTF_8)
     }
     private fun navigate(name: String) {
-        // Memory is the profile's own page, not one of the drawer's eight tiles in normal chats (Bot Mode puts it in the Projects
-        // slot): it is opened through the Settings rows and the profile's own Memory row, the controls a phone shows.
+        // Memory is the profile's own page, not one of the normal drawer's five tiles: it is opened through the Settings rows
+        // and the profile's own Memory row, the controls a phone shows.
         if (name == "Memory") {
             navigate("Settings")
-            click("Profiles & model"); click("Profiles")
+            click("Profiles")
             waitFor { vm.phoneSettings.bots.value.profiles.isNotEmpty() && !vm.phoneSettings.bots.value.loading }
             visible(hasTestTag("profile-open:default")).performClick()
             waitFor { vm.phoneSettings.bots.value.selected != null && !vm.phoneSettings.bots.value.loading }
@@ -55,14 +55,20 @@ class NativePhoneAuditTest {
             steps.add("Navigation: $name")
             return
         }
-        val tag = "navigation-${name.lowercase()}"
+        if (name == "Projects") {
+            compose.runOnIdle { vm.navigate("Projects") }
+            compose.waitForIdle()
+            steps.add("Navigation: $name")
+            return
+        }
+        val tile = if (name == "Cron") "Schedules" else name
+        val tag = "navigation-${tile.lowercase()}"
         fun present(t: String) = compose.onAllNodesWithTag(t).fetchSemanticsNodes().isNotEmpty()
         // A closed drawer keeps its content composed; on screen means its sheet is laid out inside the window, not off its left edge.
         fun onScreen(t: String) = compose.onAllNodesWithTag(t).fetchSemanticsNodes().any { node ->
             node.boundsInRoot.width > 0 && node.boundsInRoot.left >= 0
         }
         fun drawerShown() = onScreen("navigation-menu")
-        fun drawerReady() = onScreen(tag) || onScreen("navigation-more")
         // The header's own toggle is the entry control: it must exist, be enabled, carry its click action and open the drawer. A tap
         // right after sign-in can race the first drawer settle, so a phone user's tap is repeated before the audit fails.
         if (!drawerShown()) {
@@ -83,14 +89,9 @@ class NativePhoneAuditTest {
                 val navigationTags = compose.onAllNodes(hasTestTag("navigation-menu") or hasTestTag("navigation-toggle")).fetchSemanticsNodes().size
                 throw AssertionError("drawer for '$name': tab=${vm.ui.value.tab} showSessions=${vm.ui.value.showSessions} " +
                     "morePage='${vm.ui.value.morePage}' toggle=${present("navigation-toggle")} menu=${present("navigation-menu")} shown=${drawerShown()} " +
-                    "settings=${present("navigation-settings")} skills=${present("navigation-skills")} more=${present("navigation-more")} " +
+                    "settings=${present("navigation-settings")} tiles=${present("navigation-tiles")} " +
                     "navigationNodes=$navigationTags", timeout)
             }
-        }
-        if (!onScreen(tag)) {
-            compose.onNodeWithTag("navigation-more").performClick()
-            compose.waitForIdle()
-            compose.waitUntil(10_000) { onScreen(tag) }
         }
         compose.onNodeWithTag(tag).performScrollTo().performClick()
         compose.waitForIdle()
@@ -147,8 +148,8 @@ class NativePhoneAuditTest {
             click("Cancel edit"); compose.onNodeWithText("Discard changes").performClick()
             steps.add("Memory reads both documents; cancel protects unsaved edits")
 
-            // The hub groups the old top-level rows: Profiles lives under Profiles & model, Tools under Tools & MCP, and so on.
-            navigate("Settings"); click("Profiles & model"); click("Profiles")
+            // Idea 76: the hub opens each page in one tap, so Profiles and Tools sit on it directly.
+            navigate("Settings"); click("Profiles")
             waitFor { vm.phoneSettings.bots.value.profiles.isNotEmpty() && !vm.phoneSettings.bots.value.loading }
             capture("profiles")
             // The Memory page above was opened through this profile, so Profiles can return on its detail; its own Back shows the list.
@@ -168,7 +169,7 @@ class NativePhoneAuditTest {
 
             navigate("Settings")
             // The category rows carry their own labels: Tools (route Tools & commands) and File backups (Session checkpoints).
-            click("Tools & MCP"); click("Tools")
+            click("Tools & commands")
             waitFor { vm.data.value["native-tools"] != null }
             assertEquals("", recordError(vm.data.value["native-tools"]))
             capture("tools")
@@ -189,26 +190,29 @@ class NativePhoneAuditTest {
             steps.add("Profile-scoped tool groups and MCP connection controls")
 
             navigate("Settings")
-            click("Server"); click("Health")
+            val serverToggle = visible(hasTestTag("settings-server-toggle"))
+            if (serverToggle.fetchSemanticsNode().config[androidx.compose.ui.semantics.SemanticsProperties.StateDescription] != "Expanded") serverToggle.performClick()
+            visible(hasTestTag("settings-row:System")).performClick()
             waitFor { vm.phoneSettings.server.value.version.isNotBlank() && !vm.phoneSettings.server.value.loading }
             assertEquals("", vm.phoneSettings.server.value.error)
             capture("health")
             compose.onNodeWithContentDescription("Back").performClick(); click("Logs")
             waitFor { !vm.phoneSettings.server.value.loading }
+            compose.onNodeWithTag("server-settings").performScrollToNode(hasTestTag("server-log-search"))
             compose.onNodeWithText("Search log entries").performScrollTo().performTextReplacement("beacon-audit-no-such-entry")
             // The redesign reloads the log after the search pause; the old Refresh button is gone.
             waitFor { !vm.phoneSettings.server.value.loading && vm.phoneSettings.server.value.logSearch == "beacon-audit-no-such-entry" && vm.phoneSettings.server.value.logs.isEmpty() }
             assertTrue(vm.phoneSettings.server.value.logs.isEmpty())
-            compose.onNodeWithContentDescription("Back").performClick(); click("Server updates")
+            compose.onNodeWithContentDescription("Back").performClick(); visible(hasTestTag("settings-row:System")).performClick()
             waitFor { vm.phoneSettings.server.value.update != null && !vm.phoneSettings.server.value.loading }
             assertEquals("", vm.phoneSettings.server.value.error)
             capture("server-updates")
-            compose.onNodeWithContentDescription("Back").performClick(); click("File backups")
+            compose.onNodeWithContentDescription("Back").performClick(); click("Earlier versions")
             waitFor { !vm.phoneSettings.server.value.loading }
             assertEquals("", vm.phoneSettings.server.value.error)
             steps.add("Health, log search, update check/status, checkpoint reads")
 
-            navigate("Settings"); click("Notifications")
+            navigate("Settings"); click("Notifications & Keep connected")
             // Without a Firebase config (a worktree build) the page never asks for the push record; the screen is still read.
             if (vm.app.firebaseConfigured) {
                 waitFor { vm.data.value["push-status"] != null }
@@ -220,7 +224,9 @@ class NativePhoneAuditTest {
             compose.onNodeWithContentDescription("Refresh schedules").performClick()
             waitFor { vm.data.value["task-capabilities"] != null && vm.data.value["cron-delivery"] != null }
             capture("cron")
-            navigate("Kanban"); compose.onNodeWithTag("kanban-screen").assertExists()
+            compose.onNodeWithTag("tasks-tab-board").performClick()
+            waitFor { compose.onAllNodesWithTag("kanban-screen").fetchSemanticsNodes().isNotEmpty() }
+            compose.onNodeWithTag("kanban-screen").assertExists()
             capture("kanban")
             navigate("Projects"); waitFor { vm.ui.value.tab == "Projects" }
             capture("projects")

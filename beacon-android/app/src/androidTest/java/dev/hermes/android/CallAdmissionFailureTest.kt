@@ -8,6 +8,8 @@ import android.content.ContextWrapper
 import android.content.Intent
 import android.content.SharedPreferences
 import android.content.pm.PackageManager
+import android.content.res.Configuration
+import android.content.res.Resources
 import androidx.test.platform.app.InstrumentationRegistry
 import dev.hermes.android.core.json
 import dev.hermes.android.data.AppCipher
@@ -16,17 +18,23 @@ import dev.hermes.android.data.BeaconClient
 import dev.hermes.android.data.VoiceSessionCredentials
 import dev.hermes.android.voice.BeaconCallService
 import dev.hermes.android.voice.CallController
+import dev.hermes.android.voice.CallTranscript
+import dev.hermes.android.voice.DirectVoice
+import dev.hermes.android.voice.IncomingCall
 import kotlinx.coroutines.*
+import kotlinx.coroutines.flow.first
 import okhttp3.Protocol
 import okhttp3.Response
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.ResponseBody.Companion.toResponseBody
 import okio.Buffer
+import org.json.JSONArray
 import org.json.JSONObject
 import org.junit.Assert.*
 import org.junit.Test
 import java.lang.reflect.InvocationTargetException
 import java.lang.reflect.Proxy
+import java.util.Locale
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.CopyOnWriteArrayList
 import javax.crypto.spec.SecretKeySpec
@@ -186,6 +194,44 @@ class CallAdmissionFailureTest {
         }
     }
 
+    /** What the call says of the assistant he renamed was English on an Italian phone. The question and the unconfirmed work come from the call engine itself. */
+    @Test fun aRenamedAssistantsCallLinesAreInThePhonesLanguage() = runBlocking {
+        fixture {
+            language = "it"
+            begin()
+            app.auth.write(auth)
+            val spec = checkNotNull(app.calls.spec).also { it.admission.await() }
+            val service = newService()
+            setField(service, "spec", spec)
+            app.calls.spec = null
+            app.calls.service = service
+            app.calls.update { it.copy(active = true, state = "listening", callId = "synthetic-call", callerName = "Vega") }
+            suspend fun said(active: Boolean): String = withTimeoutOrNull(15_000) { app.calls.state.first { it.active == active && "Vega" in it.error }.error }
+                ?: throw AssertionError("The call said nothing (active=$active)")
+            val hermes = NativeExperienceFixture()
+            val work = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+            val event = BeaconCallService::class.java.getDeclaredMethod("directEvent", JSONObject::class.java).apply { isAccessible = true }
+            val voice = DirectVoice(hermes.client, "synthetic-call", "chat-a", work, {}, { event.invoke(service, it) }, {},
+                VoiceSessionCredentials("gemini", "synthetic-unused-provider-key"), assistantName = "Vega")
+            try {
+                val chat = hermes.client.nativeSession("chat-a").runtimeSessionId
+                hermes.retainNativeServerRequestForReplay(chat, "approval", "ask-1", json("request_id" to "req-1", "choices" to JSONArray().put("deny")))
+                // A call reads the chat's stream only while work it handed to Hermes is open.
+                @Suppress("UNCHECKED_CAST")
+                (DirectVoice::class.java.getDeclaredField("toolReceipts").apply { isAccessible = true }.get(voice) as MutableMap<String, JSONObject>)["work-1"] =
+                    json("function_name" to "hermes_work", "status" to "submission_unconfirmed")
+                DirectVoice::class.java.getDeclaredMethod("ensureNativeEvents").apply { isAccessible = true }.invoke(voice)
+                assertEquals("Vega ha bisogno della tua risposta. Apri la chat.", said(active = true))
+                setField(service, "directVoice", voice)
+                app.calls.update { it.copy(error = "The call audio stalled. Call again.") }
+                withContext(Dispatchers.Main.immediate) { service.hangup() }
+                val end = said(active = false)
+                assertTrue(end, end.startsWith("L'audio della chiamata si è bloccato. Chiama di nuovo. "))
+                assertTrue(end, "Vega non ha potuto confermare 1 richiesta. Controlla la chat prima di chiedere di nuovo." in end)
+            } finally { work.cancel(); hermes.client.closeNative() }
+        }
+    }
+
     private suspend fun fixture(block: suspend Fixture.() -> Unit) {
         check(InstrumentationRegistry.getArguments().getString("native_ui_probe") == "1") { "Explicit synthetic probe flag required" }
         val target = InstrumentationRegistry.getInstrumentation().targetContext
@@ -210,16 +256,21 @@ class CallAdmissionFailureTest {
         var microphoneAllowed = true
         var rejectNextForeground = false
         var foregroundRejections = 0
+        /** The app's own language; null leaves the phone's. */
+        var language: String? = null
         private val prefs = memoryPreferences()
         private val lockScreen = defaultsOnly()
         private val context = object : ContextWrapper(target) {
             override fun getApplicationContext(): Context = app
+            override fun getResources(): Resources = language?.let {
+                target.createConfigurationContext(Configuration(target.resources.configuration).apply { setLocale(Locale.forLanguageTag(it)) }).resources
+            } ?: super.getResources()
             override fun getSharedPreferences(name: String, mode: Int): SharedPreferences = when (name) {
                 "auth-private" -> prefs
                 // The owner's "Personal info when locked" choice (voice/CallTrust.kt), read as a call starts: in memory, so it stays off.
                 "beacon_lock_screen" -> lockScreen
                 // The stall log's markers (BeaconApplication.stalls, built with app.auth for its sign-out purge): nothing saved, nothing written.
-                "hermes-stall-purges", "native-pairing" -> lockScreen
+                "hermes-stall-purges", "native-pairing", "beacon-lock" -> lockScreen
                 else -> error("Unexpected persistent storage access: $name")
             }
             override fun checkPermission(permission: String, pid: Int, uid: Int): Int =
@@ -285,13 +336,17 @@ class CallAdmissionFailureTest {
         suspend fun begin(conversationId: String? = "synthetic-chat", preparedFresh: dev.hermes.android.data.NativeSessionBinding? = null) = withContext(Dispatchers.Main.immediate) {
             // Exercise the reservation/start catch without consulting the owner's VoiceKeyStore.
             suspendCoroutineUninterceptedOrReturn<Unit> { continuation ->
-                // start(client, incoming, conversationId, voiceSettings, tappedAt, phoneOrigin, preparedFresh, continuation)
-                val method = CallController::class.java.declaredMethods.single { it.name == "start" && it.parameterTypes.size == 8 }
+                // start(client, incoming, conversationId, voiceSettings, tappedAt, phoneOrigin, preparedFresh, rejoin, seedTranscripts, requestId, continuation)
+                val method = CallController::class.java.declaredMethods.single {
+                    it.name == "start" && it.parameterTypes.size >= 2 &&
+                        it.parameterTypes[0] == BeaconClient::class.java && it.parameterTypes[1] == IncomingCall::class.java
+                }
                 method.isAccessible = true
                 try {
                     method.invoke(app.calls, client, null, conversationId,
                         VoiceSessionCredentials("gemini", "synthetic-unused-provider-key", "synthetic-model", "synthetic-voice", "balanced"),
-                        android.os.SystemClock.elapsedRealtime(), dev.hermes.android.phone.PhoneOrigin.LiveCall, preparedFresh, continuation)
+                        android.os.SystemClock.elapsedRealtime(), dev.hermes.android.phone.PhoneOrigin.LiveCall, preparedFresh,
+                        null, emptyList<CallTranscript>(), null, continuation)
                 } catch (error: InvocationTargetException) { throw error.targetException }
             }
         }
@@ -360,6 +415,7 @@ class CallAdmissionFailureTest {
             return Proxy.newProxyInstance(SharedPreferences::class.java.classLoader, arrayOf(SharedPreferences::class.java)) { _, method, args ->
                 when (method.name) {
                     "getString" -> values[args!![0] as String] ?: args[1]
+                    "contains" -> values.containsKey(args!![0] as String)
                     "edit" -> editor
                     else -> error("Unexpected preference read: ${method.name}")
                 }
@@ -370,7 +426,8 @@ class CallAdmissionFailureTest {
         private fun defaultsOnly(): SharedPreferences =
             Proxy.newProxyInstance(SharedPreferences::class.java.classLoader, arrayOf(SharedPreferences::class.java)) { _, method, args ->
                 when (method.name) {
-                    "getBoolean", "getStringSet" -> args!![1]
+                    "getBoolean", "getString", "getStringSet" -> args!![1]
+                    "contains" -> false
                     else -> error("Unexpected preference access: ${method.name}")
                 }
             } as SharedPreferences

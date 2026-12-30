@@ -8,6 +8,7 @@ import androidx.test.platform.app.InstrumentationRegistry
 import dev.hermes.android.*
 import dev.hermes.android.core.*
 import dev.hermes.android.data.*
+import dev.hermes.android.liveTestProfile
 import kotlinx.coroutines.*
 import org.json.JSONObject
 import org.junit.Assert.*
@@ -30,14 +31,14 @@ class VoiceLookupLiveTest {
     /** One phrase as PCM16 at [rate], spoken by Gemini's speech model with the key saved on this test phone. */
     private suspend fun spoken(phrase:String,rate:Int):ByteArray {
         val app=ApplicationProvider.getApplicationContext<BeaconApplication>()
-        val credentials=requireNotNull(VoiceKeyStore(app).session("gemini")) { "A Gemini key on the test phone is required to speak the fixture" }
+        val credentials=requireNotNull(VoiceKeyStore(app).session(liveTestProfile, "gemini")) { "A Gemini key on the test phone is required to speak the fixture" }
         val http=okhttp3.OkHttpClient.Builder().cookieJar(okhttp3.CookieJar.NO_COOKIES).followRedirects(false).followSslRedirects(false)
             .callTimeout(30,java.util.concurrent.TimeUnit.SECONDS).build()
         try {
             val source=withContext(Dispatchers.IO) {
                 http.newCall(GeminiSpeech.request(credentials,phrase)).execute().use { response ->
                     check(response.isSuccessful) { "Fixture speech failed: ${response.code}" }
-                    val value=requireNotNull(response.body).bytes();check(value.size<=GeminiSpeech.MAX_JSON_BYTES)
+                    val value=requireNotNull(response.body).bytes();check(value.size<=4 * 1024 * 1024)
                     GeminiSpeech.pcm(JSONObject(value.toString(Charsets.UTF_8)))
                 }
             }
@@ -76,8 +77,8 @@ class VoiceLookupLiveTest {
         val authFile=File(app.filesDir,"live-auth.json")
         val auth=if(authFile.isFile) JSONObject(authFile.readText(Charsets.UTF_8)).also { check(authFile.delete()) } else null
         val voiceStore=VoiceKeyStore(app)
-        val previous=voiceStore.settings()
-        val selected=voiceStore.settings(provider)
+        val previous=voiceStore.settings(liveTestProfile)
+        val selected=voiceStore.settings(liveTestProfile, provider)
         lateinit var vm:BeaconViewModel
         rule.runOnIdle { vm=ViewModelProvider(rule.activity)[BeaconViewModel::class.java] }
         suspend fun await(ms:Long=90_000,condition:suspend ()->Boolean) { withTimeout(ms) { while(!condition()) delay(100) } }
@@ -88,7 +89,7 @@ class VoiceLookupLiveTest {
         val completed=mutableListOf<JSONObject>()
         val callbacks=mutableSetOf<String>()
         try {
-            voiceStore.setSelection(selected)
+            voiceStore.setSelection(liveTestProfile, selected)
             if(auth!=null) {
                 loginLiveTest(app,auth.getString("origin"),auth)
                 withContext(Dispatchers.Main.immediate) { vm.connect(auth.getString("origin")) }.join()
@@ -347,7 +348,7 @@ class VoiceLookupLiveTest {
             val removed=listOf("ordinary","tools","memory","callback","discover","email").map { kind -> File(app.filesDir,"voice-lookup-$provider-$kind.pcm").let { !it.exists()||it.delete() } }.all { it }
             phases.put("fixtures_removed",removed).put("completed_jobs",completed.size)
             app.calls.hangup();withTimeoutOrNull(60_000) { while(app.calls.service!=null) delay(100) }
-            runCatching { voiceStore.setSelection(previous) }
+            runCatching { voiceStore.setSelection(liveTestProfile, previous) }
             if(!screenWasKeptOn) withContext(Dispatchers.Main.immediate) { rule.activity.window.clearFlags(android.view.WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON) }
             if(call.isNotBlank()) runCatching { client?.nativeRequest("/api/plugins/beacon/mobile/calls/$call","DELETE") }
             if(session.isNotBlank()) runCatching { client?.nativeRpc("session.set_hidden",json("session_id" to session,"hidden" to true)) }

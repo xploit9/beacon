@@ -120,8 +120,7 @@ def current_profile(cfg):
 
     profiles=cfg.get('profiles')
     if 'profiles' not in cfg:
-        from hermes_cli import profiles as native_profiles
-        profiles=[getattr(profile,'name',None) for profile in native_profiles.list_profiles(lazy_skill_count=True)]
+        profiles=[getattr(profile,'name',None) for profile in sys.modules['beacon_mobile'].profile_rows()]
     if (not isinstance(profiles,list) or not 1<=len(profiles)<=64
             or any(not isinstance(profile,str) or not profile.strip() or len(profile)>80 for profile in profiles)
             or len(set(profiles))!=len(profiles)):
@@ -379,6 +378,8 @@ def source_name(value):
 def _validate_request_fields(text, action, signal, night):
     from beacon_observers import check_override_phrase, reason_text
     text = reason_text(_clean_request(text), 300)
+    if not text.strip():
+        raise ValueError("Request text is required")
     check_override_phrase(text)
     if not isinstance(action, str) or action not in ("notify", "call") + IMPORTANCE_ACTIONS:
         raise ValueError("Request action must be notify, call, important or not_important")
@@ -686,14 +687,14 @@ def patch_request(mobile, owner, profile, request_id, changes):
             importance = row.get("action") in IMPORTANCE_ACTIONS
             # An importance rule keeps its verdict and has no delivery; only its words and switch change.
             if (importance and set(changes) & {"action", "night"}) or (
-                    not importance and ("text" in changes or changes.get("action", "notify") not in ("notify", "call"))):
+                    not importance and changes.get("action", "notify") not in ("notify", "call")):
                 raise ValueError("Invalid Proactive request fields")
             updated = dict(row)
             updated.update(changes)
             text = _validate_request_fields(updated.get("text"), updated.get("action"), updated.get("signal"), updated.get("night"))
             if "text" in changes:
                 updated["text"] = text
-                if any(other.get("id") != request_id and other.get("action") in IMPORTANCE_ACTIONS
+                if any(other.get("id") != request_id and (other.get("action") in IMPORTANCE_ACTIONS) == importance
                        and _same_rule(other, text, updated.get("signal")) for other in rows):
                     raise ValueError("This rule is already saved")
             rows[index] = updated
@@ -1073,6 +1074,7 @@ def status(mobile, owner, profile):
     jobs = call(profile, "list_jobs", True)
     learned = learned_notes(mobile, owner, profile)
     result = {"enabled": enabled(mobile, owner, profile),
+            "one_value": True,  # this plugin takes one choice alone; the phone sends a 1.2.10 plugin the whole set
             "setup_complete": _setup_complete(mobile, owner, profile),
             "timezone": _profile_timezone(profile), "delivery": setup["delivery"],
             "check_minutes": setup["check_minutes"], "quiet_start": setup["quiet_start"],
@@ -1256,13 +1258,17 @@ def set_enabled(mobile, owner, profile, value):
 
 
 def configure(mobile, owner, profile, value):
-    setup = validate_setup(value)
     with _SET_ENABLED_LOCK:
         # A save from a phone that predates the watch model leaves the saved watch model alone (N4).
         try:
             saved = _setup(mobile, owner, profile)
         except RuntimeError:
             saved = default_setup()  # an unreadable saved setup is replaced by this save, as before
+        if not {"enabled", "delivery", "check_minutes", "quiet_start", "quiet_end"} <= set(value):
+            # One choice, or the switch-on with its model: laid over what is saved under this lock, so it undoes no other save.
+            value = {**{key: item for key, item in saved.items() if not key.startswith("watch_")},
+                     "enabled": enabled(mobile, owner, profile), **value}
+        setup = validate_setup(value)
         setup = {"watch_model": saved["watch_model"], "watch_provider": saved["watch_provider"], **setup}
         if value["enabled"]:
             _enable_locked(mobile, owner, profile, setup, save_setup=True)
@@ -1334,19 +1340,21 @@ def _drop_number(found):
 
 def _without_links(text):
     """Drops links, addresses, domains, IP addresses and phone numbers, so a note can never carry a destination."""
+    from beacon_observers import unmarked
     # Undo the usual defanging first, so the destination filter below still does the dropping: percent-encoded separators,
     # hxxp, bracketed colons, then every spelling of the dot ("[.]", "(.)", "{dot}", "DOT" before a domain ending).
     text = re.sub(r'%(2e|3a|2f|40)', lambda found: chr(int(found.group(1), 16)), text, flags=re.I)
     text = re.sub(r'\bhxxp(s?)\b', r'http\1', text, flags=re.I)
     text = re.sub(r'\b(https?)\s*[\[({]\s*:(?://)?\s*[\])}]\s*(?://)?', r'\1://', text, flags=re.I)
-    text = re.sub(r'(?<=\w)(?:\s+dot\s+|\s+\.\s+|\s*[\[({]\s*(?:dot|\.)\s*[\])}]\s*|dot(?=(?:' + _DOMAIN_ENDINGS + r')\b))(?=\w)',
+    # A name before the dot may end in a vowel sign, which is no \w: anything but a space or ASCII punctuation counts.
+    text = re.sub(r'(?<=[^\s!-/:-@\[-^`{-~])(?:\s+dot\s+|\s+\.\s+|\s*[\[({]\s*(?:dot|\.)\s*[\])}]\s*|dot(?=(?:' + _DOMAIN_ENDINGS + r')\b))(?=\w)',
                   '.', text, flags=re.I)
     # The same destination with another separator for the dot, or stray spaces around it ("billing,com", "billing_com", "evil .com",
     # "evil. com", "evil..com"). Like "dot", most of these join only before a real domain ending, so ordinary prose is left alone.
     ending = '(?:' + _DOMAIN_ENDINGS + r')\b'
-    text = re.sub(r'(?<=[^\W_])[,;:_](?=' + ending + ')', '.', text, flags=re.I)
-    text = re.sub(r'(?<=\w)(?:\s+\.(?=\w)|\.{2,}(?=' + ending + '))', '.', text, flags=re.I)
-    text = re.sub(r'(?<=\w)\.\s+(?=' + ending + ')', '.', text)
+    text = re.sub(r'(?<=[^\s!-/:-@\[-`{-~])[,;:_](?=' + ending + ')', '.', text, flags=re.I)
+    text = re.sub(r'(?<=[^\s!-/:-@\[-^`{-~])(?:\s+\.(?=\w)|\.{2,}(?=' + ending + '))', '.', text, flags=re.I)
+    text = re.sub(r'(?<=[^\s!-/:-@\[-^`{-~])\.\s+(?=' + ending + ')', '.', text)
     text = re.sub(r'\b(?:tel|mailto|sms|callto|whatsapp):\S*|(?<!\w)\*\d{2,}#(?!\w)', ' ', text, flags=re.I)
     # Grouped numbers first, whole: the single-pattern filter below would take only their last groups.
     text = _GROUPED_NUMBER.sub(_drop_number, text)
@@ -1361,7 +1369,8 @@ def _without_links(text):
                 pass
         return value
     text = re.sub(r'(?<![\w:])[0-9a-f:]{2,}(?![\w:])', drop_ipv6, text, flags=re.I)
-    return " ".join(re.sub(r"\S*(?:@|://|www\.|[^\W_]\.[^\W\d_]{2,}|\d+(?:\.\d+){3})\S*", " ", text, flags=re.I).split())
+    return " ".join(word for word in text.split()
+                    if not re.search(r"@|://|www\.|[^\W_]\.[^\W\d_]{2,}|\d+(?:\.\d+){3}", unmarked(word), flags=re.I))
 
 
 def _alert_summary(reason):
@@ -1383,7 +1392,7 @@ def _learned_notes(reason):
             for verdict, label in (("important", "Important"), ("not_important", "Not important"))}
 
 
-_EDGE = " \t.,;:!?()[]{}<>'\"-/|"
+_EDGE = " \t.,;:!?()[]{}<>'\"-/|\u200c\u200d"
 
 
 def _short(text, words, chars):
@@ -1535,9 +1544,13 @@ def email_alerts(mobile, owner, profile, conversation, before=None, limit=50):
     for row in rows[:limit]:
         source = _alert_source(row["rule"]) if row["rule"] else "email"
         try:
-            chosen = json.loads(row["rule"]).get("verdict") if row["rule"] else None
+            record = json.loads(row["rule"]) if row["rule"] else {}
         except (AttributeError, TypeError, ValueError):
-            chosen = None
+            record = {}
+        if not isinstance(record, dict):
+            record = {}
+        chosen = record.get("verdict")
+        rule_id = record.get("rule_id")
         verdict = chosen if chosen in IMPORTANCE_ACTIONS else ""
         if not verdict and saved:  # an alert rated before ratings became rules
             try:
@@ -1546,8 +1559,11 @@ def email_alerts(mobile, owner, profile, conversation, before=None, limit=50):
                 notes = {}
             prefix = IMPORTANCE_PREFIX + source + ": "
             verdict = next((kind for kind, note in notes.items() if prefix + note in saved), "")
-        alerts.append({"notice_id": row["id"], "text": row["reason"] or "", "source": source.title(),
-                       "created_at": row["created"], "expires_at": int(row["expires"]), "verdict": verdict})
+        alert = {"notice_id": row["id"], "text": row["reason"] or "", "source": source.title(),
+                 "created_at": row["created"], "expires_at": int(row["expires"]), "verdict": verdict}
+        if isinstance(rule_id, str) and re.fullmatch(r"[0-9a-f]{32}", rule_id):
+            alert["rule_id"] = rule_id
+        alerts.append(alert)
     return {"session_id": conversation, "profile": profile, "alerts": alerts,
             "next": str(rows[limit - 1]["seq"]) if len(rows) > limit else ""}
 

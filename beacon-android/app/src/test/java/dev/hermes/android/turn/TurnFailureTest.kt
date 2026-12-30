@@ -11,9 +11,9 @@ import dev.hermes.android.data.turnErrorText
 import dev.hermes.android.drainsQueueAfterTerminal
 import dev.hermes.android.liveAfterEvent
 import dev.hermes.android.releaseTerminalChat
+import dev.hermes.android.waitStateText
 import dev.hermes.android.ui.answeredOwnMessageIds
 import dev.hermes.android.ui.placeKeptReplies
-import dev.hermes.android.ui.replyWordsShown
 import org.json.JSONArray
 import org.json.JSONObject
 import org.junit.Assert.assertEquals
@@ -44,8 +44,9 @@ class TurnFailureTest {
         assertEquals("the spinner face says Hermes is thinking", "Thinking", s.status)
         assertEquals("a spinner face is not reasoning", "", s.liveReasoning)
         s = live(s, "thinking", json("text" to waitLine))
-        // Follow-up 1 (decision 8): its plain first part, without "(attempt 1/3)".
-        assertEquals("Hermes' own wait line is the live status while it is current", "⏳ rate limited — resets in ~5m, retrying in 300s", s.status)
+        // Row 211: a wait Beacon knows is its short state with a running countdown.
+        assertTrue("Hermes' own wait line is the live status while it is current: ${s.status}",
+            waitStateText(s.status, { it }, System.currentTimeMillis()).orEmpty().startsWith("Limit resets in ~5 min · trying again in "))
         assertEquals("the wait line is not reasoning", "", s.liveReasoning)
         s = live(s, "thinking", json("text" to "(¬‿¬) deliberating..."))
         assertEquals("the next spinner frame replaces the wait line", "Thinking", s.status)
@@ -64,24 +65,25 @@ class TurnFailureTest {
     }
 
     @Test fun otherExplainedWaitsShowTooAndAnEmptyFrameKeepsAnOrdinaryStatus() {
-        for ((line, shown) in listOf("⚠ no output from provider for 900s — reconnecting..." to "⚠ no output from provider for 900s — reconnecting...",
-            "↻ model returned reasoning with no final answer — asking it to continue (1/3)" to "↻ model returned reasoning with no final answer — asking it to continue",
-            "⚙ processing prompt — 31%" to "⚙ processing prompt — 31%", "⏳ waiting on example-model — 30s with no output yet" to "⏳ waiting on example-model — 30s with no output yet")) {
-            assertEquals(line, shown, live(ChatState(streamId = "runtime-1", status = "Thinking"), "thinking", json("text" to line)).status)
+        for ((line, shown) in listOf("⚠ no output from provider for 900s — reconnecting..." to "No answer from the model. Reconnecting…",
+            "↻ model returned reasoning with no final answer — asking it to continue (1/3)" to "Asking the model to finish its answer…",
+            "⚙ processing prompt — 31%" to "Reading the chat · 31%")) {
+            val status = live(ChatState(streamId = "runtime-1", status = "Thinking"), "thinking", json("text" to line)).status
+            assertEquals(line, shown, waitStateText(status, { it }, System.currentTimeMillis()))
         }
         // An empty frame while a tool runs is not a wait ending: the tool's status stays.
-        assertEquals("Using Terminal", live(ChatState(streamId = "runtime-1", status = "Using Terminal"), "thinking", json("text" to "")).status)
+        assertEquals("Run command", live(ChatState(streamId = "runtime-1", status = "Run command"), "thinking", json("text" to "")).status)
     }
 
     // ---- D2: ticks turn blue only once answer words arrive ----
 
     @Test fun ticksTurnBlueOnlyOnceTheFirstAnswerWordsArrive() {
         val rows = listOf(Message("1", "user", "Question"))
-        fun answered(chat: ChatState) = answeredOwnMessageIds(rows, replyWordsShown(chat))
+        fun answered(chat: ChatState) = answeredOwnMessageIds(rows, chat.liveText.isNotBlank() || chat.liveSealed.isNotEmpty())
         assertTrue("an open stream alone is not an answer", answered(ChatState(streamId = "runtime-1", status = "Working")).isEmpty())
         assertTrue("Thinking is not an answer", answered(ChatState(streamId = "runtime-1", liveReasoning = "Planning", status = "Thinking")).isEmpty())
         assertTrue("a wait line is not an answer", answered(ChatState(streamId = "runtime-1", status = waitLine)).isEmpty())
-        assertTrue("tool progress alone is not an answer", answered(ChatState(streamId = "runtime-1", liveTools = listOf(json("name" to "terminal")), status = "Using Terminal")).isEmpty())
+        assertTrue("tool progress alone is not an answer", answered(ChatState(streamId = "runtime-1", liveTools = listOf(json("name" to "terminal")), status = "Run command")).isEmpty())
         assertEquals("the first words answer it", setOf("1"), answered(ChatState(streamId = "runtime-1", liveText = "The answer")))
         assertEquals("words said before a tool step answer it", setOf("1"), answered(ChatState(streamId = "runtime-1", liveSealed = listOf("Looking it up"))))
     }

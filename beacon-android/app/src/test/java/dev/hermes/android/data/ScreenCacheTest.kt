@@ -11,6 +11,7 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.yield
 import org.json.JSONArray
+import org.json.JSONObject
 import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -28,6 +29,43 @@ class ScreenCacheTest {
     private val other = default.copy(profile = "other")
     private fun at(n: Long) = 1_000L + n
     @After fun stop() { jobs.cancel() }
+
+    /** Row 377: the tidy-up report keeps its last good answer, so a later failed read cannot read as "Never". */
+    @Test fun theTidyUpReportKeepsItsLastGoodAnswer() {
+        assertTrue(screenReadCacheable("/api/curator", mapOf("profile" to "p"), "p"))
+        assertFalse("another profile's report is not this one's", screenReadCacheable("/api/curator", mapOf("profile" to "q"), "p"))
+    }
+
+    @Test fun customEndpointResponsesAreNeverCached() = runBlocking<Unit> {
+        val cache = newCache(); cache.open(default)
+        val request = "/api/providers/custom-endpoints"
+        cache.put(default, "custom", request, at(1), json("endpoints" to JSONArray().put(json("name" to "synthetic"))))
+        cache.put(default, "custom-validate", "$request/validate&profile=default", at(2), json("result" to "synthetic"))
+        assertNull(cache.exact(default, "custom", request))
+        assertNull(cache.exact(default, "custom-validate", "$request/validate&profile=default"))
+        cache.flush(default)
+        assertNull(newCache().apply { open(default) }.exact(default, "custom", request))
+        assertFalse(screenReadCacheable(request, mapOf("profile" to "default"), "default"))
+    }
+
+    /** The lease runs out while a screen is open: neither a save nor the next open brings the wiped answers back. */
+    @Test fun answersOfAnExpiredLeaseAreNotWrittenBack() = runBlocking<Unit> {
+        for (use in listOf<suspend (ScreenCache) -> Unit>({ it.flush(default) }, { it.open(default); it.flush(default) })) {
+            var expired = false
+            lateinit var cache: ScreenCache
+            cache = ScreenCache(read = { rows[it.key] }, write = { scope, value -> rows[scope.key] = value }, drop = { rows.remove(it.key) }, jobs = jobs, quietMs = 600_000,
+                beforeUse = { if (expired) { expired = false; cache.forget(it); rows.clear() }; true })
+            cache.open(default)
+            cache.put(default, "list", "/api/list", at(1), json("title" to "Synthetic"))
+            cache.flush(default)
+            assertTrue(rows.values.single().contains("Synthetic"))
+            expired = true
+            use(cache)
+            assertTrue(rows.values.none { "Synthetic" in it })
+            assertNull(cache.exact(default, "list", "/api/list"))
+            rows.clear()
+        }
+    }
 
     @Test fun answersAreIsolatedByProfileAndByAccount() = runBlocking<Unit> {
         val cache = newCache()
@@ -62,6 +100,23 @@ class ScreenCacheTest {
         assertEquals("home", restarted.exact(default, "files", "/api/pc/files&path=.")?.value?.getString("path"))
     }
 
+    @Test fun aPcSaveInvalidatesTheFolderAndItsAliasOnly() = runBlocking<Unit> {
+        val cache = newCache().apply { open(default) }
+        val folder = "/synthetic/root/docs"
+        val alias = "/synthetic/alias/docs"
+        val other = "/synthetic/root/other"
+        val aliasRequest = screenRequest(PC_FILES_PATH, mapOf("path" to alias))
+        val folderRequest = screenRequest(PC_FILES_PATH, mapOf("path" to folder))
+        val otherRequest = screenRequest(PC_FILES_PATH, mapOf("path" to other))
+        cache.put(default, "files", aliasRequest, at(1), json("path" to folder))
+        cache.put(default, "project-folder", folderRequest, at(2), json("path" to folder))
+        cache.put(default, "files", otherRequest, at(3), json("path" to other))
+        cache.invalidatePcFolder(default, folder, alias)
+        assertNull(cache.exact(default, "files", aliasRequest))
+        assertNull(cache.exact(default, "project-folder", folderRequest))
+        assertNotNull(cache.exact(default, "files", otherRequest))
+    }
+
     @Test fun theOldestAnswersAreEvictedWhenTheRowGetsTooBigOrTooLong() = runBlocking<Unit> {
         val bulky = newCache().apply { open(default) }
         repeat(14) { bulky.put(default, "k$it", "", at(it.toLong()), json("blob" to "x".repeat(300_000))) }
@@ -73,6 +128,18 @@ class ScreenCacheTest {
         assertEquals(ScreenCache.MAX_ENTRIES, many.latest(other).size)
         assertNull(many.exact(other, "k0"))
         assertNotNull(many.exact(other, "k${ScreenCache.MAX_ENTRIES + 1}"))
+    }
+
+    @Test fun aFullRowKeepsVaultUsageEvenWhenItIsTheOldestEntry() = runBlocking<Unit> {
+        val cache = newCache().apply { open(default) }
+        cache.put(default, VAULT_USAGE_KEY, "", at(0), json("uses" to JSONArray().put(JSONObject().put("item_id", "v1").put("at", 1L).put("where", "shop.example"))))
+        repeat(ScreenCache.MAX_ENTRIES) { cache.put(default, "k$it", "", at(it + 1L), json("n" to it)) }
+        assertEquals(ScreenCache.MAX_ENTRIES, cache.latest(default).size)
+        assertNotNull(cache.exact(default, VAULT_USAGE_KEY))
+        assertNull(cache.exact(default, "k0"))
+        assertNotNull(cache.exact(default, "k${ScreenCache.MAX_ENTRIES - 1}"))
+        cache.flush(default)
+        assertNotNull(newCache().apply { open(default) }.exact(default, VAULT_USAGE_KEY))
     }
 
     @Test fun chatProjectsKeepOnlyTheNewestTwentyAndNeverPushOutTheScreens() = runBlocking<Unit> {
@@ -289,6 +356,8 @@ class ScreenCacheTest {
         assertFalse("the plain allowlist still names no MCP path", "/api/mcp/servers" in screenReadPaths)
         // The one chat-keyed read is a chat's project (no messages); every other chat-scoped read stays live.
         assertTrue(screenReadCacheable("/api/projects/for-session", mapOf("chat" to "c"), "p"))
+        assertTrue(screenReadCacheable("/api/projects/tree", emptyMap(), "p"))
+        assertFalse(screenReadCacheable("/api/projects/tree", mapOf("profile" to "q"), "p"))
         assertFalse(screenReadCacheable("/api/crons/history", mapOf("chat" to "c"), "p"))
         assertFalse(screenReadPaths.filterNot { it == "/api/projects/for-session" }.any { "pair" in it || "token" in it || "auth" in it || "session" in it || "mcp" in it })
         assertEquals("/api/pc/files&path=.", screenRequest("/api/pc/files", mapOf("profile" to "p", "path" to ".")))

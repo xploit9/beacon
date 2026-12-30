@@ -7,6 +7,7 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.setValue
+import kotlinx.coroutines.flow.update
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalLayoutDirection
 import androidx.compose.ui.semantics.LiveRegionMode
@@ -49,7 +50,8 @@ class ProvidersModelsGapsUiTest {
         compose.showPage { NativeAdministration(vm, "Providers & models") }
         compose.onNodeWithTag("providers-page").assertIsDisplayed()
         compose.onNodeWithTag("providers-this-chat").assertIsNotEnabled().assertTextContains("Open a chat first")
-        compose.onNodeWithTag("providers-profile-defaults").assertIsEnabled()
+        // Row 463: offline, the Default model row waits for Hermes instead of opening a picker it cannot fill.
+        compose.onNodeWithTag("providers-default-model").assertIsNotEnabled()
         compose.onNodeWithText("This chat").assertIsDisplayed()
         compose.onNodeWithText("Defaults").assertIsDisplayed()
     }
@@ -71,18 +73,26 @@ class ProvidersModelsGapsUiTest {
         assertTrue("The tap reached the model sheet (opened, or refused with a notice without a conversation)", vm.ui.value.notice.isNotBlank())
     }
 
-    @Test fun profileDefaultsOpensTheProfilesPage() = withClientlessVm(compose) { vm ->
+    /** Row 463: one Default model row names the profile's saved model; the old Profile defaults link and raw "model - provider" line are gone. */
+    @Test fun oneDefaultModelRowNamesTheProfilesModel() = withClientlessVm(compose) { vm ->
+        compose.runOnIdle { vm.appFlow.update { it.copy(profile = "default") } }
         compose.showPage { NativeAdministration(vm, "Providers & models") }
-        compose.onNodeWithTag("providers-profile-defaults").performClick()
-        compose.waitUntil(5_000) { vm.ui.value.morePage == "Profiles" }
-        assertEquals("Profiles", vm.ui.value.morePage)
+        compose.onNodeWithText("Profile · ${vm.preferences.value.assistantName}").assertIsDisplayed()
+        compose.onNodeWithTag("providers-default-model").assertTextContains("Default model")
+        compose.runOnIdle { vm.storeData("navigation-profiles", json("profiles" to JSONArray().put(json("name" to "default", "model" to "model-c")))) }
+        compose.onNodeWithTag("providers-default-model").assertTextContains("Model C")
+        compose.onAllNodesWithTag("providers-default-model").assertCountEquals(1)
+        compose.onNodeWithText("Profile defaults").assertDoesNotExist()
+        compose.onNodeWithText("model-c - fixture", substring = true).assertDoesNotExist()
+        compose.runOnIdle { vm.storeData("navigation-profiles", json("profiles" to JSONArray().put(json("name" to "default", "model" to "")))) }
+        compose.onNodeWithTag("providers-default-model").assertTextContains("Model not set")
     }
 
     // The model sheet
 
     private fun openSheet(
         vm: BeaconViewModel, raw: JSONObject = chatRaw, kind: String = "Model & provider", scoped: Boolean = false,
-        content: @Composable () -> Unit = { NativeCatalog(vm, containedActions = true) },
+        content: @Composable () -> Unit = { NativeCatalog(vm) },
     ) {
         if (scoped) vm.openSyntheticScreens()
         compose.runOnIdle {
@@ -136,20 +146,18 @@ class ProvidersModelsGapsUiTest {
         val other = compose.onNodeWithTag("model:fixture:model-a").fetchSemanticsNode().positionInRoot.y
         assertTrue("The chat's model sits above the others ($lead < $other)", lead < other)
         compose.onNode(hasContentDescription("Current: Model C, Configured provider")).assertExists()
-        compose.onNodeWithText("Enter a configured model ID").assertIsDisplayed()
+        compose.onNodeWithTag("models-use-typed").assertDoesNotExist()
     }
 
-    @Test fun theCustomModelRowOpensTheFormAndClosesTheSheet() = withClientlessVm(compose) { vm ->
+    @Test fun aTypedModelOffersTheCurrentProviderAndAcceptsAnExactProviderId() = withClientlessVm(compose) { vm ->
         openSheet(vm)
         compose.runOnIdle { vm.storeData("picker:reasoning", reasoning); vm.storeData("picker:models", catalog("model-a", "model-b")) }
-        compose.onNodeWithText("Enter a configured model ID").performClick()
-        compose.waitForIdle()
-        assertEquals("", vm.catalog.value)
-        val form = requireNotNull(vm.form.value) { "The custom model form did not open" }
-        assertEquals("Custom model", form.title)
-        assertEquals("/api/session/update", form.path)
-        assertEquals(listOf("model", "model_provider"), form.fields.map { it.key })
-        assertEquals("chat-1", form.seed.getString("session_id"))
+        compose.onNode(hasSetTextAction() and hasTestTag("models-search")).performTextReplacement("gemini-xenon")
+        compose.onNodeWithText("Use \"gemini-xenon\"").assertIsDisplayed()
+        compose.onNodeWithTag("models-use-typed:provider").performClick()
+        compose.onNodeWithTag("models-use-typed:provider-id").performTextReplacement("custom-gateway")
+        compose.onNodeWithTag("models-use-typed:provider-id").assertTextContains("custom-gateway")
+        assertEquals(null, vm.form.value)
     }
 
     @Test fun theHeaderRefreshAsksAgainAndWaitsWhileAReadRuns() = withClientlessVm(compose) { vm ->
@@ -159,7 +167,7 @@ class ProvidersModelsGapsUiTest {
         compose.runOnIdle { vm.notice("") }
         compose.onNodeWithContentDescription("Refresh models").performClick()
         compose.waitForIdle()
-        assertTrue("Refresh asked for the models again", vm.ui.value.notice.isNotBlank())
+        assertTrue("Refresh stays quiet when the saved list can still be used", vm.ui.value.notice.isBlank())
         compose.runOnIdle { vm.refreshingFlow.value = setOf("picker:models") }
         compose.onNodeWithContentDescription("Refresh models").assertIsNotEnabled()
         compose.onNodeWithTag("settings-refreshing").assertExists()
@@ -183,7 +191,7 @@ class ProvidersModelsGapsUiTest {
     }
 
     @Test fun reasoningLoadingIsAnnouncedWithoutInteractiveChips() = withClientlessVm(compose) { vm ->
-        (compose.activity.application as BeaconApplication).readTranslations()
+        (compose.activity.application as BeaconApplication).readTranslations("ar")
         var widthDp by mutableIntStateOf(0)
         val widthPx = compose.activity.resources.displayMetrics.widthPixels
         openSheet(vm, raw = json("model" to "model-b", "model_provider" to "fixture", "reasoning_effort" to "medium"), scoped = true) {
@@ -195,7 +203,7 @@ class ProvidersModelsGapsUiTest {
                 LocalLayoutDirection provides if (arabic) LayoutDirection.Rtl else LayoutDirection.Ltr,
             ) {
                 key(width) {
-                    NativeLocalization(if (arabic) "ar" else "en") { NativeCatalog(vm, containedActions = true) }
+                    NativeLocalization(if (arabic) "ar" else "en") { NativeCatalog(vm) }
                 }
             }
         }
@@ -249,6 +257,28 @@ class ProvidersModelsGapsUiTest {
         compose.onNodeWithText("This model manages reasoning automatically.").assertDoesNotExist()
         compose.onNodeWithText("Couldn't load reasoning").assertDoesNotExist()
         compose.onNodeWithTag("reasoning-loading").assertDoesNotExist()
+
+        // C4: a saved persistent over a model with no levels draws no level line in the model card.
+        val noLevels = json("groups" to JSONArray().put(json(
+            "provider_id" to "fixture", "provider" to "Configured provider",
+            "models" to JSONArray(listOf(model("model-b"))),
+            "capabilities" to json("model-b" to json("reasoning" to false)),
+            "extra_models" to JSONArray(),
+        )))
+        compose.runOnIdle {
+            vm.storeSyntheticReasoning(json("options" to JSONArray(), "value" to "persistent", "known" to true))
+            vm.storeData("picker:models", noLevels)
+        }
+        compose.waitForIdle()
+        compose.onNodeWithText("This model manages reasoning automatically.").assertIsDisplayed()
+        compose.onAllNodesWithText("Persistent").assertCountEquals(0)
+        compose.onAllNodesWithTag("reasoning-level:persistent").assertCountEquals(0)
+
+        // and none in the Reasoning sheet.
+        compose.runOnIdle { vm.catalogFlow.value = "Reasoning" }
+        compose.waitForIdle()
+        compose.onNodeWithText("This model manages reasoning automatically.").assertIsDisplayed()
+        compose.onAllNodesWithText("Persistent").assertCountEquals(0)
     }
 
     // The Reasoning sheet (the composer's level chip opens it)
@@ -284,9 +314,9 @@ class ProvidersModelsGapsUiTest {
 
     /** fix-ux P1-7: both sheets name an untitled chat as its header does ("New chat", translated), never Hermes' "New conversation". */
     @Test fun bothSheetsNameAnUntitledChatAsTheHeaderDoes() = withClientlessVm(compose) { vm ->
-        (compose.activity.application as BeaconApplication).readTranslations()
+        (compose.activity.application as BeaconApplication).readTranslations("ar")
         compose.runOnIdle { vm.openSyntheticChat("chat-1", title = "New conversation", raw = chatRaw); vm.catalogFlow.value = "Model & provider" }
-        compose.showPage { CompositionLocalProvider(LocalLayoutDirection provides LayoutDirection.Rtl) { NativeLocalization("ar") { NativeCatalog(vm, containedActions = true) } } }
+        compose.showPage { CompositionLocalProvider(LocalLayoutDirection provides LayoutDirection.Rtl) { NativeLocalization("ar") { NativeCatalog(vm) } } }
         compose.waitForIdle()
         compose.onAllNodesWithText("New conversation").assertCountEquals(0)
         compose.onNodeWithText("محادثة جديدة").assertIsDisplayed()

@@ -47,6 +47,14 @@ class GeminiWireTest {
         assertFalse(original.has("scheduling"));original.put("status","changed")
         assertEquals("done",response.getJSONObject("response").getString("status"))
     }
+    /** Row 148: a quoted name, and Android's own JSON text writes a / as \\/, so the names are read in the values. */
+    @Test fun aChatNamedInAnAnswerIsToldByItsTitle() {
+        val at="${'@'}session:"
+        val original=org.json.JSONObject().put("status","done").put("rows",org.json.JSONArray().put(org.json.JSONObject().put("text","See $at\"work/a1\" and ${at}work/a1.")))
+        val told=GeminiWire.tool("id","hermes_work",original).getJSONObject("toolResponse").getJSONArray("functionResponses").getJSONObject(0).getJSONObject("response")
+        assertEquals("See Earlier chat and Earlier chat.",told.getJSONArray("rows").getJSONObject(0).getString("text"))
+        assertTrue(original.toString().contains("a1"))
+    }
     @Test fun visualBudgetDropsOversizedCongestedAndAlreadyPendingFramesToReserveAudio() {
         assertTrue(GeminiWire.visualMayQueue(48000,15999,false))
         assertTrue(GeminiWire.visualMayQueue(30000,0,false))

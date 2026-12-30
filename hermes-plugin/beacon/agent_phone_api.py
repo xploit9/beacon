@@ -14,6 +14,7 @@ module imports with none of them present and a route without its module answers 
 or a token.
 """
 import asyncio
+import base64
 import contextlib
 import importlib.util
 import json
@@ -110,19 +111,47 @@ def done_label(connect, owner, activity_key):
     return label or None
 
 
+def task_done_summary(home, owner, provider, profile, activity_key):
+    """The task summary behind an agent_phone_task_done notice; read over Hermes, never carried by the push."""
+    match = re.fullmatch(r'agent_phone_task:([A-Za-z0-9_-]{1,100})', activity_key or '')
+    if not match:
+        return None
+    pointer = read_pointer(home)
+    if not pointer or pointer.get('profile') != profile or not pointer.get('folder'):
+        return None
+    if match[1].startswith('ready-'):  # the phone itself, not a task
+        return {'id': match[1], 'state': 'ready', 'steps': 0}
+    tasks, approvals = sibling('phonedriver_mobile'), sibling('agent_phone_approvals')
+    if tasks is None or approvals is None:
+        return None
+    try:
+        summary = tasks.Tasks(Path(pointer['folder']), owner, provider, profile, approvals).by_id(match[1])
+    except Exception:  # an older plugin or unreadable task receipt: the notice opens without details
+        return None
+    return {key: summary[key] for key in ('id', 'state', 'steps', 'message', 'started_at') if key in summary} if summary else None
+
+
 def sweep_approvals():
-    """The dashboard watcher's agent-phone pass (every few seconds); never raises: L3's approval records (approvals-v1 §6), and
-    the phone's heartbeat for its keeper."""
+    """The dashboard watcher's agent-phone pass (every few seconds); never raises: L3's approval records (approvals-v1 §6), a phone
+    task whose worker died, and the phone's heartbeat for its keeper."""
     try:
         module = sibling('agent_phone_approvals')
         if module is not None:
             module.sweep()
     except Exception as exc:  # health: allow BLE001 -- the next pass tries again
         log.info('agent phone: approval sweep failed (%s)', type(exc).__name__)
+    mobile = sys.modules.get('beacon_mobile')
+    if mobile is None:
+        return
     try:
-        mobile = sys.modules.get('beacon_mobile')
-        if mobile is not None:
-            heartbeat(mobile.home())
+        pointer, owner = read_pointer(mobile.home()), mobile.settings()
+        tasks, approvals = sibling('phonedriver_mobile'), sibling('agent_phone_approvals')
+        if pointer and tasks is not None and approvals is not None and owner.get('owner_id'):
+            tasks.Tasks(pointer['folder'], owner['owner_id'], owner.get('owner_provider'), pointer.get('profile'), approvals).latest()
+    except Exception as exc:  # health: allow BLE001 -- the next pass tries again
+        log.info('agent phone: task sweep failed (%s)', type(exc).__name__)
+    try:
+        heartbeat(mobile.home())
     except Exception as exc:  # health: allow BLE001 -- the next pass tries again
         log.info('agent phone: heartbeat failed (%s)', type(exc).__name__)
 
@@ -156,25 +185,13 @@ def need(name):
 
 def _atomic():
     """The file helpers beside this one (``atomic_write.py``), loaded by path the way the plugin loads its siblings."""
-    key = 'beacon_atomic_write'
-    if key not in sys.modules:
-        spec = importlib.util.spec_from_file_location(key, Path(__file__).resolve().parent / 'atomic_write.py')
-        module = importlib.util.module_from_spec(spec)
-        sys.modules[key] = module
-        spec.loader.exec_module(module)
-    return sys.modules[key]
+    return sibling('atomic_write')
 
 
 def read_pointer(home):
     """``<home>/plugin-data/beacon/agent-phone.json`` (L1a): ``folder``, ``profile``, ``dashboard``; None when there is none."""
     install = sibling('agent_phone_install')
-    if install is not None:
-        return install.read_pointer(home)
-    try:
-        value = json.loads(_atomic().read_text(Path(home) / 'plugin-data' / 'beacon' / 'agent-phone.json'))
-    except (OSError, ValueError):
-        return None
-    return value if isinstance(value, dict) and value.get('folder') else None
+    return install.read_pointer(home) if install is not None else None
 
 
 def device_size(folder):
@@ -225,6 +242,51 @@ def keyboard_shown(dumpsys):
                     return 'password'
             return shown
     return None
+
+
+def screen_elements(host, state, folder, profile, teach=False, home=None):
+    """The screen's labelled elements, for an accessibility service on the live view (R2 #298): the tree the agent's own tools read,
+    masked exactly as they show it, so nothing the agent's view hides reaches the app. One `uiautomator dump` per read; the view
+    asks for a read at most every ``stream.ELEMENTS_GAP`` and only while a viewer wants them. Never raises for a screen it cannot
+    read: an empty list is an unreadable screen, not an error. ``teach`` adds every control the finger can land on, which is a
+    different list from the one the app and TalkBack draw (root, 22 Dec). ``home`` is one list the caller keeps for its whole
+    length, so the phone is asked which app is its home screen once and not on every read."""
+    tools = sibling('agent_phone_tools')
+    phone = tools.Phone(host, state)
+    try:
+        # The app in the window in focus, not whatever node the dump prints first (review 11): a dialog or the shade can lead the
+        # tree, and the masking a screen gets is the app's that asked. None when nothing is an activity, as before.
+        package = phone.focus()[1]
+        screen = tools.Screen(phone.tree(), package=package, masks=tools._masks_for(profile, folder),
+                              redact=sibling('agent_phone_redact'))
+        app = tools.cached_app_label(phone, folder, package) if package else ''
+        found = {**screen.accessibility_elements(), 'package': package or '', 'app': app or package or ''}
+        if teach:
+            if home is not None and not home:
+                home.append(tools.home_package(phone))
+            found['controls'] = screen.control_elements(home[0] if home else tools.home_package(phone))
+        return found
+    finally:
+        phone.close()
+
+
+def _setup_open_app(tools, package, owner, profile, folder, epoch):
+    """The setup view's Go: run the existing open_app tool under the view's own lease epoch."""
+    try:
+        args = tools.validate({'action': 'open_app', 'package': package})
+    except ValueError:
+        return {'success': False, 'message': "The app didn't open."}
+    step = tools.Call(args, owner, profile, profile, folder, None, 'agent-phone-setup')
+    step.epoch = epoch
+    step.view_epoch = epoch
+    try:
+        return step.run()
+    except tools.Refusal as exc:
+        # Never forward the agent tool's wording ("Use action=list_apps") to the owner's view.
+        return {'success': False, 'message': "The app didn't open.", 'reason': None}
+    except Exception as exc:  # health: allow BLE001 -- the view shows one fixed line, never a host error
+        log.info('agent phone: setup open_app failed (%s)', type(exc).__name__)
+        return {'success': False, 'message': "The app didn't open."}
 
 
 def dashboard_address(request):
@@ -356,7 +418,10 @@ class CodedRoute(APIRoute):
 def install_helper(adb, apk, pin, autofill_service, code_listener):
     """Reinstalls the pinned helper through PhoneAdb (follow-up 1): the file's SHA-256 and its one signer are checked against the
     pin first; an installed helper signed by another key is removed first (Android refuses such an update); then the helper is
-    the autofill service and the notification listener again (S8, S13). Returns None, or the plain line the owner sees."""
+    the autofill service, a credential provider for Credential Manager's sheet (R2-254) and the notification listener again
+    (S8, S13). The provider is enabled only when the APK just installed declares it: the pin may be an older release that has
+    none, and the setting must never name a component that is not on the phone (review 4). Returns None, or the plain line the
+    owner sees."""
     import hashlib
 
     if apk is None or not Path(apk).is_file():
@@ -373,6 +438,9 @@ def install_helper(adb, apk, pin, autofill_service, code_listener):
         if done.returncode != 0:
             return HELPER_FAILED
         session.shell(['settings', 'put', 'secure', 'autofill_service', autofill_service], timeout=30)
+        them = sibling('agent_phone_host')
+        if them.helper_declares_credential_provider(session.shell):
+            them.enable_credential_provider(session.shell)
         session.shell(['cmd', 'notification', 'allow_listener', code_listener], timeout=30)
     return None
 
@@ -656,7 +724,7 @@ def build_router(mobile, identity_async, body, dashboard_identity, enforce, prof
         out = {'control_driver': 'phonedriver', 'installed': False, 'profile': None, 'yours': False, 'phone': 'off', 'lease': None, 'warning': None,
                'warning_reason': None, 'error': None, 'error_reason': None, 'error_args': None, 'install': dict(jobs.install),
                'setup': {'google': None, 'chrome': None, 'chrome_autofill': None, 'logins': None}, 'storage_bytes': None,
-               'helper': None, 'helper_line': None, 'helper_reason': None, 'in_use': None}
+               'helper': None, 'helper_line': None, 'helper_reason': None, 'in_use': None, 'memory_mb': None, 'memory_choices_mb': []}
         with contextlib.suppress(Exception):  # health: allow BLE001 -- the developer-tools line is a hint
             out['warning'] = deps.developer_tools()
             out['warning_reason'] = 'check.developer_tools' if out['warning'] else None
@@ -672,16 +740,19 @@ def build_router(mobile, identity_async, body, dashboard_identity, enforce, prof
             out['error'], out['error_reason'] = jobs.error, jobs.error_reason
             busy = jobs.phone
         running = False
+        phone_state = None
         host = None
         if installed:
             with contextlib.suppress(Exception):  # health: allow BLE001 -- a phone whose state can't be read is off
                 host = deps.host(folder, lease)
-                running = bool(host.running())
-        out['phone'] = busy or ('on' if running else 'off')
+                phone_state = host.state()
+                running = bool(host.running(phone_state))
+        out['phone'] = busy or ('paused' if running and phone_state and phone_state.get('paused') else 'on' if running else 'off')
         facts = facts_for(folder)
         # Not while a start runs (EMU-JOIN live, 17 Nov): a read during boot, before first start installs the helper, said
         # 'missing' for a minute after the phone came on. A finished start asks for a fresh read (run_start).
-        if running and not busy and facts.due():
+        paused = bool(phone_state and phone_state.get('paused'))
+        if running and not paused and not busy and facts.due():
             refresh_facts(facts, host)
         if folder.is_dir() and facts.storage_due():
             threading.Thread(target=facts.measure, args=(folder,), name='beacon-agent-phone-size', daemon=True).start()
@@ -693,6 +764,8 @@ def build_router(mobile, identity_async, body, dashboard_identity, enforce, prof
             with contextlib.suppress(Exception):  # health: allow BLE001 -- unreadable reads as not known
                 out['helper'], out['helper_line'], out['helper_reason'] = helper_word(values, folder)
         if installed:
+            with contextlib.suppress(Exception):  # health: allow BLE001 -- unreadable memory: the page offers no choice
+                out.update(need('agent_phone_host').memory_setting(folder))
             try:
                 recent = time.time() - (folder / 'run' / 'agent-activity').stat().st_mtime < IN_USE_SECONDS
             except OSError:
@@ -759,7 +832,7 @@ def build_router(mobile, identity_async, body, dashboard_identity, enforce, prof
             step.epoch = epoch
             return driver.run(step, authorize=authorize, cancelled=cancelled, progress=progress)
         summary = await bounded(task_store(folder, owner, provider, profile).submit, task_id, args['task'],
-                                admit, execute, driver.TASK_SECONDS)
+                                admit, execute, driver.TASK_SECONDS + 15)  # the driver's own clock starts later and ends the task first
         return JSONResponse(summary, status_code=202 if summary['state'] == 'running' else 200, headers=NO_STORE)
 
     @router.post('/mobile/agent-phone/task/{task_id}/cancel')
@@ -799,7 +872,12 @@ def build_router(mobile, identity_async, body, dashboard_identity, enforce, prof
         with jobs.lock:
             if jobs.phone:
                 return JSONResponse({'phone': jobs.phone}, status_code=202, headers=NO_STORE)
-        if await bounded(lambda: deps.host(folder, lease).running()):
+
+        def awake():
+            host = deps.host(folder, lease)
+            state = host.state()
+            return host.running(state) and not state.get('paused')
+        if await bounded(awake):  # a sleeping phone goes through the start, which wakes it: the 1.2.10 app offers only this
             return JSONResponse({'phone': 'on'}, headers=NO_STORE)
         with jobs.lock:
             if jobs.phone:
@@ -876,8 +954,8 @@ def build_router(mobile, identity_async, body, dashboard_identity, enforce, prof
             raise HTTPException(503, BUSY) from None
         threading.Thread(target=warm_view, name='beacon-agent-phone-warm', daemon=True).start()
         expires_in = min(cache.remaining(ticket), int(expires - time.time()))
-        return JSONResponse({'ticket': ticket, 'path': VIEW_PATH, 'subprotocol': stream.SUBPROTOCOL, 'profile': profile,
-                             'expires_in': expires_in}, headers=NO_STORE)
+        return JSONResponse({'ticket': ticket, 'hermes_ticket': ct.hermes_ticket(request), 'path': VIEW_PATH,
+                             'subprotocol': stream.SUBPROTOCOL, 'profile': profile, 'expires_in': expires_in}, headers=NO_STORE)
 
     def warm_view():
         """The first view in a process: Pillow's JPEG encoder and the vendored h2 load before the socket opens."""
@@ -934,6 +1012,12 @@ def build_router(mobile, identity_async, body, dashboard_identity, enforce, prof
             except Exception:  # health: allow BLE001 -- the host's module is missing or its state unreadable
                 await socket.close(code=stream.CLOSE_AGAIN)
                 return
+            if running and state and state.get('paused'):
+                try:
+                    state = await bounded(host.resume)
+                    running = await bounded(host.running, state)
+                except Exception:  # health: allow BLE001 -- a phone that will not wake is off to the app, which starts it
+                    running = False
             await socket.accept(subprotocol=stream.SUBPROTOCOL)
             if not running:
                 await socket.send_text(json.dumps({'t': 'bye', 'reason': 'off'}))
@@ -958,6 +1042,9 @@ def build_router(mobile, identity_async, body, dashboard_identity, enforce, prof
                     session.notice(kind, line, payload.get('reason'), notice_args(payload))
             port = (state.get('ports') or {}).get('console', 'phone')
             guard = deps.guard()  # L3's agent_phone_guard: Android's debugging prompt answered No while the owner holds the phone
+            teach_mod = sibling('agent_phone_teach') if not watching else None
+            home = []  # the phone's home app, asked once for this view rather than on every teach read
+            redact = sibling('agent_phone_redact') if teach_mod is not None else None
             session = stream.ViewSession(
                 socket, lease, viewer, epoch=current.epoch, watching=watching,
                 open_frames=lambda on_frame: stream.MmapFrames(lambda: host.grpc(state, timeout=15.0).connect(),
@@ -966,11 +1053,17 @@ def build_router(mobile, identity_async, body, dashboard_identity, enforce, prof
                 open_control=lambda: host.grpc(state, timeout=10.0).connect(),
                 open_channel=None if watching else lambda: deps.channel(host, state, notice),
                 keyboard_probe=lambda: keyboard_shown(host.adb(state).shell(KEYBOARD_PROBE, timeout=5).stdout),
+                elements=lambda teach=False: screen_elements(host, state, folder, binding['profile'], teach, home),
+                teach_factory=(lambda: teach_mod.TeachRecording(binding['profile'], redact)) if redact is not None else None,
+                open_app=lambda package: _setup_open_app(tools=need('agent_phone_tools'), package=package,
+                                                         owner=binding['owner'], profile=binding['profile'], folder=folder,
+                                                         epoch=current.epoch),
                 revalidate=lambda: revalidate(socket, binding, at_accept=False), note_activity=host.note_activity,
                 phone_running=lambda: host.running(), update_in_progress=update_in_progress, size=device_size(folder),
                 phone_stopping=lambda: jobs.phone == 'stopping',  # set by the stop route before the host stops (L5 live)
                 debug_prompt=(lambda: guard.debug_prompt(host.adb(state))) if guard is not None else None,
-                deny_prompt=(lambda: guard.deny(host.adb(state))) if guard is not None else None)
+                deny_prompt=(lambda: guard.deny(host.adb(state))) if guard is not None else None,
+                folder=host.folder.root)
             await session.run()
         except Exception as exc:  # health: allow BLE001 -- the view ends; the app re-tickets
             log.info('agent phone: view failed (%s)', type(exc).__name__)
@@ -1030,7 +1123,7 @@ def build_router(mobile, identity_async, body, dashboard_identity, enforce, prof
             if isinstance(fields.get('line'), str):
                 state['line'], state['reason'] = fields['line'], reason_for(fields['line'])
 
-    def run_install(install, folder, checks_value, home, profile, dashboard, control):
+    def run_install(install, folder, checks_value, home, owner, profile, dashboard, control):
         try:
             grpc = sibling('agent_phone_grpc')
             proto_ok = (lambda path: not grpc.check_proto(Path(path).read_text(encoding='utf-8'))) if grpc is not None else None
@@ -1054,8 +1147,13 @@ def build_router(mobile, identity_async, body, dashboard_identity, enforce, prof
                 for key in ('fix', 'fix_reason', 'reason', 'args'):
                     jobs.install.pop(key, None)
             jobs.thread = None
+        if outcome['state'] == 'done':
+            try:
+                need('agent_phone_approvals').notify_task_done(owner, profile, f'ready-{int(time.time())}', 'ready', 0)
+            except Exception as exc:  # health: allow BLE001 -- the page shows the phone anyway
+                log.info('agent phone: ready notice unavailable (%s)', type(exc).__name__)
 
-    def begin_install(install, folder, home, profile, checks_value):
+    def begin_install(install, folder, home, owner, profile, checks_value):
         with jobs.lock:
             if jobs.thread is not None:
                 return False
@@ -1064,7 +1162,7 @@ def build_router(mobile, identity_async, body, dashboard_identity, enforce, prof
             jobs.install = {'state': 'running', 'phase': None, 'done_bytes': jobs.install.get('done_bytes'),
                             'total_bytes': jobs.install.get('total_bytes'), 'line': None, 'reason': None, 'retry': False}
             jobs.thread = threading.Thread(target=run_install, name='beacon-agent-phone-install', daemon=True,
-                                           args=(install, folder, checks_value, home, profile, checks_value.get('dashboard'),
+                                           args=(install, folder, checks_value, home, owner, profile, checks_value.get('dashboard'),
                                                  jobs.control))
             jobs.thread.start()
         return True
@@ -1095,7 +1193,7 @@ def build_router(mobile, identity_async, body, dashboard_identity, enforce, prof
             jobs.checks_value = checks_value
         # Google's terms as the server fetched and showed them, never text from the app; accepted by this owner's phone.
         await bounded(lambda: install.accept_licences(folder, shown['licences'], by=f'owner device {device[:8]}'))
-        if not begin_install(install, folder, home, profile, checks_value):
+        if not begin_install(install, folder, home, owner, profile, checks_value):
             return JSONResponse(jobs.install, status_code=409, headers=NO_STORE)
         return JSONResponse(dict(jobs.install), status_code=202, headers=NO_STORE)
 
@@ -1120,7 +1218,7 @@ def build_router(mobile, identity_async, body, dashboard_identity, enforce, prof
                 stopped = jobs.install.get('state') in ('paused', 'failed')
             if not checks_value or not stopped or not install.checks_passed(checks_value):
                 return refused(409, NOTHING_TO_RESUME)
-            begin_install(install, folder, home, profile, checks_value)
+            begin_install(install, folder, home, owner, profile, checks_value)
             return JSONResponse(dict(jobs.install), status_code=202, headers=NO_STORE)
         with jobs.lock:
             control, running = jobs.control, jobs.thread is not None
@@ -1201,9 +1299,16 @@ def build_router(mobile, identity_async, body, dashboard_identity, enforce, prof
             return JSONResponse({'helper': None, 'line': HELPER_NONE, 'reason': API_REASONS[HELPER_NONE]}, status_code=409,
                                 headers=NO_STORE)
         lease = lease_mod.PhoneLease(folder)
-        if not await bounded(lambda: deps.host(folder, lease).running()):
+        host = deps.host(folder, lease)
+        if not await bounded(lambda: host.running()):
             return JSONResponse({'helper': None, 'line': TURN_ON_FIRST, 'reason': API_REASONS[TURN_ON_FIRST]}, status_code=409,
                                 headers=NO_STORE)
+        if (await bounded(host.state) or {}).get('paused'):
+            try:
+                await bounded(host.resume)
+            except Exception:  # health: a paused phone that won't wake gets the same plain refusal as an off phone
+                return JSONResponse({'helper': None, 'line': START_FAILED, 'reason': API_REASONS[START_FAILED]}, status_code=409,
+                                    headers=NO_STORE)
         with jobs.lock:
             if jobs.helper is None:
                 jobs.helper = 'updating'
@@ -1259,8 +1364,8 @@ def build_router(mobile, identity_async, body, dashboard_identity, enforce, prof
 
     @router.put('/mobile/agent-phone/policy')
     async def set_policy(request: Request):
-        value = await body(request, 256)
-        if not value or set(value) - {'enabled', 'ask'}:
+        value = await body(request, 16_384)
+        if not value or set(value) - {'enabled', 'ask', 'app_mode', 'apps'}:
             raise HTTPException(400, 'Invalid policy')
         owner, provider, profile, _ = await identity_async(request)
         module = need('agent_phone_approvals')
@@ -1268,5 +1373,63 @@ def build_router(mobile, identity_async, body, dashboard_identity, enforce, prof
             return JSONResponse(await bounded(lambda: module.set_policy(owner, **value)), headers=NO_STORE)
         except ValueError:
             raise HTTPException(400, 'Invalid policy') from None
+
+    @router.put('/mobile/agent-phone/memory')
+    async def set_memory(request: Request):
+        """252: the phone's memory, used from its next start; only a size this computer can give."""
+        owner, provider, profile, _ = await identity_async(request)
+        value = await body(request, 256)
+        if set(value) != {'memory_mb'}:
+            raise HTTPException(400, 'Invalid memory')
+        _, _, folder = await bounded(phone_of, profile)
+        try:
+            return JSONResponse(await bounded(need('agent_phone_host').set_memory, folder, value['memory_mb']), headers=NO_STORE)
+        except ValueError:
+            raise HTTPException(400, 'Invalid memory') from None
+
+    @router.get('/mobile/agent-phone/apps')
+    async def apps(request: Request):
+        owner, provider, profile, _ = await identity_async(request)
+        _, _, folder = await bounded(phone_of, profile)
+        lease = lease_mod.PhoneLease(folder)
+
+        def installed():
+            host = deps.host(folder, lease)
+            state = host.state()
+            if not host.running(state):
+                return []
+            if state.get('paused'):
+                try:
+                    state = host.resume()
+                except Exception:  # health: a sleeping phone that will not wake has no app list to offer
+                    return []
+            tools = need('agent_phone_tools')
+            phone = tools.Phone(host, state)
+            try:
+                return [{'package': package, 'label': tools.known_label(package) or package}
+                        for package in tools.list_apps(phone)[:64]]
+            finally:
+                phone.close()
+
+        return JSONResponse({'apps': await bounded(installed)}, headers=NO_STORE)
+
+    @router.get('/mobile/agent-phone/glimpse')
+    async def glimpse(request: Request):
+        owner, provider, profile, _ = await identity_async(request)
+        _, _, folder = await bounded(phone_of, profile)
+        lease = lease_mod.PhoneLease(folder)
+        host = deps.host(folder, lease)
+        state = await bounded(host.state)
+        if not await bounded(host.running, state) or (state or {}).get('paused'):
+            return JSONResponse({}, headers=NO_STORE)
+
+        def preview():
+            tools, redact, helper = need('agent_phone_tools'), need('agent_phone_redact'), need('agent_phone_glimpse')
+            phone = tools.Phone(host, state)
+            return helper.preview(phone, profile=profile, folder=folder, tools=tools, redact=redact,
+                                  keyboard_probe=lambda adb: keyboard_shown(adb.shell(KEYBOARD_PROBE, timeout=5).stdout))
+
+        body = await bounded(preview, seconds=15.0)
+        return JSONResponse({'glimpse': base64.b64encode(body).decode('ascii')} if body else {}, headers=NO_STORE)
 
     return router

@@ -74,12 +74,6 @@ class Runtime private constructor(private val app: Context) : Helper {
                 }
                 Reply("code_result", mapOf("found" to (code != null)))
             }
-            "note_password" -> {
-                if (!listening) return Reply.error("unavailable")
-                val value = notes.password(Senders.of(message["senders"] as Map<*, *>), message["max_age_ms"] as Long)
-                if (value == null) Reply("note_password_result", mapOf("found" to false))
-                else Reply("note_password_result", linkedMapOf("found" to true, "value" to value))
-            }
             "note_link" -> {
                 if (!listening) return Reply.error("unavailable")
                 val url = notes.link(Senders.of(message["senders"] as Map<*, *>), message["max_age_ms"] as Long)
@@ -130,7 +124,7 @@ class Runtime private constructor(private val app: Context) : Helper {
     companion object {
         const val TAG = "BeaconHelper"
         @Volatile private var instance: Runtime? = null
-        /** Whether the notification reader is connected (it reads codes and temporary passwords). */
+        /** Whether the notification reader is connected (it reads codes from notifications). */
         @Volatile var listening = false
 
         fun of(context: Context): Runtime = instance ?: synchronized(this) {

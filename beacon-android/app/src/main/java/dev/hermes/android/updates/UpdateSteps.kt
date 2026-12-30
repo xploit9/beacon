@@ -27,7 +27,9 @@ internal object StepNote {
     const val HermesBusy = "Hermes is busy"
     const val Call = "End your call before updating Beacon."
     const val ScheduledJob = "A scheduled job is running. Beacon updates when it ends."
-    val all = listOf(Reconnecting, DashboardFailed, DashboardManual, GatewayFailed, PluginFailed, PluginBlocked, Busy, HermesBusy, Call, ScheduledJob)
+    /** 303: Hermes waits for its own next free moment; no countdown, no failure. */
+    const val WhenFree = "Updates when Hermes is free"
+    val all = listOf(Reconnecting, DashboardFailed, DashboardManual, GatewayFailed, PluginFailed, PluginBlocked, Busy, HermesBusy, Call, ScheduledJob, WhenFree)
 }
 
 /** What TalkBack says after a step's label; each goes through uiText when shown. */
@@ -52,10 +54,6 @@ internal fun stepStateText(row: StepRow): String = when (row.state) {
     StepState.Failed -> StepStateText.Failed
 }
 
-/** What TalkBack speaks for one row, in order: the label, the note if any, then the state. [say] translates a text. */
-internal fun stepReading(row: StepRow, say: (String) -> String = { it }): String =
-    listOf(say(row.step.label), row.note.takeIf(String::isNotBlank)?.let(say).orEmpty(), stepStateText(row).takeIf(String::isNotBlank)?.let(say).orEmpty())
-        .filter(String::isNotBlank).joinToString(", ")
 
 /**
  * The checklist of one component (the Beacon plugin, or the app) as the update really moves through it. Every change is a fact the
@@ -88,8 +86,6 @@ internal class StepTracker(private val onChange: (List<StepRow>) -> Unit = {}) {
         if (list.isNotEmpty() && list.filterNot { it.step.last }.all { it.state == StepState.Done }) list.map { if (it.step.last) it.copy(state = StepState.Done) else it } else list
     }
     fun clear() = update { emptyList() }
-    /** Replaces the list outright (a fresh start, or a list restored for the screen). */
-    fun reset(list: List<StepRow>) = update { list }
 }
 
 /** The step a failed update stopped at, if any. */

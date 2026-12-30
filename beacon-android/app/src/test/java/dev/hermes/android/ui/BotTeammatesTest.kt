@@ -17,15 +17,15 @@ class BotTeammatesTest {
     @Test fun aBotsNameIsHermesDisplayNameThenThePluginTitleThenTheId() {
         assertEquals("Code profile", botName(BotModeBot("coder", "coder", ""), profiles))
         assertEquals("Writer", botName(BotModeBot("writer", "Writer", ""), profiles))
-        assertEquals("plain", botName(BotModeBot("plain", "", ""), profiles))
+        assertEquals("Plain", botName(BotModeBot("plain", "", ""), profiles))
         // Before the profile list has loaded the plugin's title is used rather than a placeholder.
         assertEquals("Maya", botName(BotModeBot("maya", "Maya", ""), emptyList()))
     }
 
     @Test fun theLineUnderABotIsItsRoleElseTheModelElseNothing() {
         assertEquals("Reviews code", botRole(BotModeBot("coder", "coder", "  Reviews code "), profiles))
-        assertEquals("claude-y", botRole(BotModeBot("writer", "writer", ""), profiles))
-        assertEquals("claude-y", botRole(BotModeBot("writer", "writer", "   "), profiles))
+        assertEquals("Claude Y", botRole(BotModeBot("writer", "writer", ""), profiles))
+        assertEquals("Claude Y", botRole(BotModeBot("writer", "writer", "   "), profiles))
         assertEquals("", botRole(BotModeBot("plain", "plain", ""), profiles))
         assertEquals("", botRole(BotModeBot("unknown", "unknown", ""), profiles))
     }

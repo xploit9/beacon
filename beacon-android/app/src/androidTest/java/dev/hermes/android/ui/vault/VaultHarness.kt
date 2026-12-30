@@ -16,9 +16,11 @@ import androidx.compose.ui.test.junit4.AndroidComposeTestRule
 import androidx.compose.ui.platform.testTag
 import androidx.datastore.preferences.core.edit
 import androidx.datastore.preferences.core.stringPreferencesKey
+import androidx.lifecycle.LifecycleOwner
 import androidx.lifecycle.SavedStateHandle
 import androidx.lifecycle.ViewModelProvider
 import androidx.lifecycle.ViewModelStore
+import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.viewmodel.initializer
 import androidx.lifecycle.viewmodel.viewModelFactory
 import androidx.test.core.app.ApplicationProvider
@@ -54,13 +56,19 @@ internal class VaultHarness(private val compose: AndroidComposeTestRule<*, Compo
 
     fun shell(command: String): String = InstrumentationRegistry.getInstrumentation().uiAutomation.executeShellCommand(command).use { java.io.FileInputStream(it.fileDescriptor).bufferedReader().readText().trim() }
 
-    fun run(chat: Boolean = false, dark: Boolean = true, configure: NativeExperienceFixture.() -> Unit = {}, block: (BeaconViewModel, NativeExperienceFixture) -> Unit) {
+    fun run(chat: Boolean = false, dark: Boolean = true, front: LifecycleOwner? = null, configure: NativeExperienceFixture.() -> Unit = {}, block: (BeaconViewModel, NativeExperienceFixture) -> Unit) {
         check(args.getString("native_ui_probe") == "1") { "Explicit synthetic UI probe flag required" }
         check(!app.calls.state.value.active && app.calls.service == null) { "Never replace an active real call" }
         val prior = runBlocking { app.preferences.data.first() }
         runBlocking { app.preferences.edit { it[stringPreferencesKey("origin")] = "" } }
         val priorAnimatorScale = shell("settings get global animator_duration_scale")
         shell("settings put global animator_duration_scale 0")
+        // Pool emulators use a hardware keyboard; turn on the soft IME for these focus-driven tests and restore it below.
+        val priorImeWithHardKeyboard = shell("settings get secure show_ime_with_hard_keyboard")
+        shell("settings put secure show_ime_with_hard_keyboard 1")
+        // System autofill save prompts steal focus from these typed forms, so keep them off until the cleanup below.
+        val priorAutofillService = shell("settings get secure autofill_service")
+        shell("settings put secure autofill_service null")
         val fixture = NativeExperienceFixture().apply { profileIsolationBots = true; notificationProfiles = listOf("default", "coder", "academic"); configure() }
         val store = ViewModelStore()
         lateinit var vm: BeaconViewModel
@@ -78,6 +86,7 @@ internal class VaultHarness(private val compose: AndroidComposeTestRule<*, Compo
             compose.runOnIdle {
                 field(vm, "originGeneration", 100)
                 field(vm, "client", fixture.client)
+                dev.hermes.android.push.SecurePromptNotice.keepFor(app, fixture.scope) // the app's own setter does this; without it an earlier case's account refuses the notice
                 field(vm, "profileSwitchClientFactoryForTest", { auth: dev.hermes.android.data.AuthContext -> fixture.freshClientFor(auth, app.auth) })
                 field(vm, "sourceScope", fixture.scope.session("chat-a"))
                 app.calls.ownerScope = fixture.scope
@@ -92,7 +101,8 @@ internal class VaultHarness(private val compose: AndroidComposeTestRule<*, Compo
             compose.setContent {
                 val settings by vm.data.collectAsState()
                 val prefs by vm.preferences.collectAsState()
-                CompositionLocalProvider(LocalBeaconSettings provides (settings["profile-settings"] ?: JSONObject()), LocalAssistantName provides prefs.assistantName) {
+                CompositionLocalProvider(LocalBeaconSettings provides (settings["profile-settings"] ?: JSONObject()), LocalAssistantName provides prefs.assistantName,
+                    LocalLifecycleOwner provides (front ?: LocalLifecycleOwner.current)) {
                     NativeLocalization("en") { BeaconTheme(dark = dark) {
                         if (chat) NativeWindowLayout(compose.activity) { Box(Modifier.fillMaxSize().testTag("experience-viewport")) { BeaconRoot(vm) } } else Box(Modifier.fillMaxSize().background(MaterialTheme.colorScheme.background).windowInsetsPadding(WindowInsets.safeDrawing)) { MoreScreen(vm) }
                     } }
@@ -101,12 +111,15 @@ internal class VaultHarness(private val compose: AndroidComposeTestRule<*, Compo
             block(vm, fixture)
         } finally {
             compose.runOnUiThread { store.clear(); fixture.client.closeNative(); app.calls.ownerScope = null }
+            dev.hermes.android.push.SecurePromptNotice.cancel(app)
             runBlocking {
                 profiles.forEach { app.cache.delete(it, "phone-editors") }
                 app.cache.delete(fixture.scope.copy(profile = "", session = ""), "screens")
                 app.auth.remove(fixture.scope.origin); app.preferences.updateData { prior }
             }
             shell(if (priorAnimatorScale == "null" || priorAnimatorScale.isBlank()) "settings delete global animator_duration_scale" else "settings put global animator_duration_scale $priorAnimatorScale")
+            shell(if (priorImeWithHardKeyboard == "null" || priorImeWithHardKeyboard.isBlank()) "settings delete secure show_ime_with_hard_keyboard" else "settings put secure show_ime_with_hard_keyboard $priorImeWithHardKeyboard")
+            shell(if (priorAutofillService == "null" || priorAutofillService.isBlank()) "settings delete secure autofill_service" else "settings put secure autofill_service $priorAutofillService")
         }
     }
 }

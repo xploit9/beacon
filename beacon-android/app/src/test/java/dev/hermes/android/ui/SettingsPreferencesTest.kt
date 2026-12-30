@@ -64,9 +64,15 @@ class SettingsPreferencesTest {
     @Test fun theAppReadsInThePhonesLanguage() {
         assertEquals("ar", nativeLanguageFor(java.util.Locale.forLanguageTag("ar-AE")))
         assertEquals("zh-Hant", nativeLanguageFor(java.util.Locale.forLanguageTag("zh-TW")))
+        assertEquals("zh", nativeLanguageFor(java.util.Locale.forLanguageTag("zh-Hans-HK")))
+        assertEquals("zh-Hant", nativeLanguageFor(java.util.Locale.forLanguageTag("zh-HK")))
         assertEquals("zh-Hant", nativeLanguageFor(java.util.Locale.forLanguageTag("zh-Hant-HK")))
         assertEquals("zh", nativeLanguageFor(java.util.Locale.forLanguageTag("zh-CN")))
         assertEquals("A language without a translation reads English", "en", nativeLanguageFor(java.util.Locale.forLanguageTag("sw-KE")))
+    }
+    @Test fun oneToolIsSingularInEnglish() {
+        assertEquals("1 tool", pluralText(EmptyUiStrings, "{n} tools", 1, java.util.Locale.ENGLISH, category = "one"))
+        assertEquals("2 tools", pluralText(EmptyUiStrings, "{n} tools", 2, java.util.Locale.ENGLISH, category = "other"))
     }
     @Test fun errorPresentationDoesNotDisplayJsonNullAsAProblem() {
         assertEquals("", recordError(JSONObject().put("_error", JSONObject.NULL).put("error", JSONObject.NULL)))

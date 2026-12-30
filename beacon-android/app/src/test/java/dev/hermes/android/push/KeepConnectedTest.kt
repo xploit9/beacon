@@ -5,9 +5,11 @@ import dev.hermes.android.data.ApiFailure
 import dev.hermes.android.data.AuthContext
 import dev.hermes.android.data.BeaconClient
 import dev.hermes.android.data.NativeAuthExpiredException
+import dev.hermes.android.data.ServerClock
 import dev.hermes.android.voice.IncomingCall
 import dev.hermes.android.voice.RelayCallbackPhase
 import dev.hermes.android.voice.RelayCallbackPolicy
+import dev.hermes.android.voice.incomingIsOver
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.async
 import kotlinx.coroutines.test.runTest
@@ -15,6 +17,7 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.withTimeout
 import kotlinx.coroutines.yield
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.test.advanceTimeBy
 import kotlinx.coroutines.test.runCurrent
@@ -24,10 +27,14 @@ import okhttp3.mockwebserver.SocketPolicy
 import org.json.JSONObject
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import java.io.IOException
+import java.time.Instant
+import java.time.ZoneOffset
+import java.time.format.DateTimeFormatter
 import java.net.SocketTimeoutException
 import java.util.concurrent.TimeUnit
 
@@ -218,9 +225,20 @@ class KeepConnectedTest {
                 "kind" to "task_result",
                 "activity_ref" to "activity-1",
                 "expires_at" to "1234",
+                "outcome" to "",
+                "ended_at" to "",
+                "tick" to "",
+                "quiet" to "",
             ),
             keepConnectedPushData(event),
         )
+    }
+
+    @Test fun aQuietPollRowReachesThePushPathMarked() {
+        // cron.delivery.notify: false: a Keep-connected phone never sees the FCM push, so the poll row is its only word that the
+        // result arrived quietly, and receivePush reads the mark from here.
+        val data = keepConnectedPushData(JSONObject().put("event_id", "event-1").put("kind", "task_result").put("quiet", 1))
+        assertEquals("1", data["quiet"])
     }
 
     @Test fun outboxResetReplaysFromTheNewLowerCursor() = runTest {
@@ -250,12 +268,13 @@ class KeepConnectedTest {
         assertEquals(1L, store.read("https://hermes.example", "owner", "default"))
     }
 
-    @Test fun backoffDoublesAndStopsAtOneMinute() {
+    @Test fun backoffDoublesThenWaitsMinutesForTheAsleepComputer() {
+        // 191: five tries at 1, 2, 4, 8 and 16 s, then five minutes and fifteen, so an overnight outage is six tries an hour, not sixty.
         assertEquals(1_000L, keepConnectedBackoffMs(1))
         assertEquals(2_000L, keepConnectedBackoffMs(2))
-        assertEquals(32_000L, keepConnectedBackoffMs(6))
-        assertEquals(60_000L, keepConnectedBackoffMs(7))
-        assertEquals(60_000L, keepConnectedBackoffMs(100))
+        assertEquals(300_000L, keepConnectedBackoffMs(6))
+        assertEquals(900_000L, keepConnectedBackoffMs(7))
+        assertEquals(900_000L, keepConnectedBackoffMs(100))
     }
 
     @Test fun successfulPollPacingEnforcesAMinimumCycleWithoutStackingAfterLongPoll() {
@@ -567,7 +586,7 @@ class KeepConnectedTest {
         try {
             assertEquals(60_000, defaultClient.http.readTimeoutMillis)
             assertEquals(0, defaultClient.http.callTimeoutMillis)
-            assertTrue("only the held poll gets the longer read", KEEP_CONNECTED_READ_TIMEOUT_MILLIS > KEEP_CONNECTED_LONG_POLL_SECONDS * 1_000)
+            assertTrue("only the held poll gets the longer read", keepConnectedHoldReadTimeoutMillis(KEEP_CONNECTED_LONG_POLL_SECONDS) > KEEP_CONNECTED_LONG_POLL_SECONDS * 1_000)
             assertTrue("the shared client is not stretched for every call", defaultClient.http.readTimeoutMillis < KEEP_CONNECTED_LONG_POLL_SECONDS * 1_000)
         } finally {
             defaultClient.closeNative()
@@ -622,10 +641,10 @@ class KeepConnectedTest {
         for (serverExpiry in listOf(1_120L, 1_005L)) {
             val event = callEvent(expiresAt = serverExpiry)
             val prepared = prepareKeepConnectedCall(scope, event, true, now, elapsed)!!
-            val data = keepConnectedCallData(event, now)
+            val data = keepConnectedCallData(event, scope.origin, now, elapsed)
             val invite = IncomingCall(
                 data.getValue("source_ref"), data.getValue("event_id"), data.getValue("expires_at").toLong(),
-                actionToken = prepared.call.actionToken, arrivedAt = now + 250, arrivedElapsed = elapsed + 250, boot = 1,
+                actionToken = prepared.call.actionToken, arrivedElapsed = elapsed + 250, boot = 1,
                 conversation = data.getValue("conversation_ref"),
             )
             assertEquals(serverExpiry, event.getLong("expires_at"))
@@ -644,4 +663,74 @@ class KeepConnectedTest {
                 prepared.protocol.expire(now + 25_000, elapsed + 25_000, prepared.binding, prepared.preferences)!!.phase)
         }
     }
+
+    /**
+     * 165: a Keep connected ring is stamped in the seconds of the Hermes that sent it, so its deadline is read on that Hermes'
+     * clock. The offset is the one a real answer's `Date` header taught this phone, for that Hermes alone. Synthetic times only.
+     */
+    private val relayHermesNow = Instant.parse("2026-12-14T18:30:00Z").toEpochMilli()
+
+    @Test fun aRelayRingIsLiveOnAPhoneThreeMinutesFast() {
+        val origin = "https://relay-clock-165-fast.example.com"
+        val scope = Scope(origin, "owner", "default")
+        val phoneNow = relayHermesNow + 180_000 // this phone runs three minutes fast
+        try {
+            assertTrue(ServerClock.observe(origin, dateHeader(relayHermesNow), sentElapsed = 200, receivedAt = phoneNow, elapsed = 1_000))
+            val event = callEvent(expiresAt = relayHermesNow / 1_000 + 60)
+            val prepared = prepareKeepConnectedCall(scope, event, true, phoneNow, 1_000)
+            assertNotNull("a ring Hermes still holds open is not dropped on a phone three minutes fast", prepared)
+            assertEquals("it ends a ring window after Hermes' own now", relayHermesNow + 20_000, prepared!!.call.expiresAt)
+            assertEquals(20_000L, prepared.call.remainingRingMillis(relayHermesNow, 1_000))
+            val data = keepConnectedCallData(event, origin, phoneNow, 1_000)
+            assertEquals("the card posts the same deadline in Hermes' seconds",
+                (relayHermesNow + 20_000) / 1_000, data.getValue("expires_at").toLong())
+        } finally { ServerClock.forget() }
+    }
+
+    @Test fun aRelayRingEndsAtTheHermesDeadlineOnAPhoneThreeMinutesSlow() {
+        val origin = "https://relay-clock-165-slow.example.com"
+        val scope = Scope(origin, "owner", "default")
+        val phoneNow = relayHermesNow - 180_000 // this phone runs three minutes slow
+        try {
+            assertTrue(ServerClock.observe(origin, dateHeader(relayHermesNow), sentElapsed = 200, receivedAt = phoneNow, elapsed = 1_000))
+            // A ring that reached this phone as Hermes' window was closing: five seconds are left on Hermes' clock.
+            val prepared = prepareKeepConnectedCall(scope, callEvent(expiresAt = relayHermesNow / 1_000 + 5), true, phoneNow, 1_000)
+            assertNotNull(prepared)
+            assertEquals("the ring ends when Hermes ends it", relayHermesNow + 5_000, prepared!!.call.expiresAt)
+            assertEquals(5_000L, prepared.call.remainingRingMillis(relayHermesNow, 1_000))
+            assertEquals("and not a second of the phone's wrong clock later", 0L,
+                prepared.call.remainingRingMillis(relayHermesNow + 5_000, 6_000))
+        } finally { ServerClock.forget() }
+    }
+
+    /**
+     * A poll Hermes holds teaches no clock, so the learned one can be from before the PC's was put right: a PC that ran fast made every
+     * call read as over, and one that ran slow let the ring start on a deadline that the next answer showed to be past.
+     */
+    @Test fun aRelayRingReadOnAnOldClockRingsToItsEndOnceItsHermesIsAsked() = runBlocking {
+        val scope = Scope("https://native.example", "owner", "default")
+        for (pcAheadThen in listOf(180, -180, -25)) {
+            val server = MockWebServer().apply { start() }
+            val client = client(server)
+            val now = System.currentTimeMillis()
+            val event = callEvent(expiresAt = now / 1_000 + 120)
+            try {
+                assertFalse("right clocks ask nothing", relayRingReadsWrong(event.getLong("expires_at"), now / 1_000))
+                assertTrue(ServerClock.observe(scope.origin, dateHeader(now + pcAheadThen * 1_000), sentElapsed = 0, receivedAt = now, elapsed = 0))
+                server.enqueue(MockResponse().setHeader("Date", dateHeader(now)).setBody(event.toString()))
+                assertFalse(incomingIsOver(event.getString("source_ref"), event.getString("event_id"), { client }) {
+                    relayRingReadsWrong(event.getLong("expires_at"), ServerClock.nowSeconds(scope.origin, now, 0))
+                })
+                assertEquals("Hermes is asked once for a PC $pcAheadThen s ahead", 1, server.requestCount)
+                val call = prepareKeepConnectedCall(scope, event, true, now, 0)?.call
+                // The ring screen reads the call's reason, and that answer says the time again.
+                assertTrue(ServerClock.observe(scope.origin, dateHeader(now), sentElapsed = 0, receivedAt = now, elapsed = 0))
+                val left = call?.remainingRingMillis(ServerClock.nowMillis(scope.origin, now, 0), 0) ?: 0
+                assertTrue("the ring keeps its time for a PC $pcAheadThen s ahead: $left ms", left > 15_000)
+            } finally { ServerClock.forget(); server.shutdown() }
+        }
+    }
+
+    private fun dateHeader(millis: Long) =
+        DateTimeFormatter.RFC_1123_DATE_TIME.format(Instant.ofEpochMilli(millis).atZone(ZoneOffset.UTC))
 }

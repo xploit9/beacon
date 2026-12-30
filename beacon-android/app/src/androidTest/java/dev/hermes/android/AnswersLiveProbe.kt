@@ -296,7 +296,7 @@ internal class AnswersLiveProbe(
             val delivered = withTimeoutOrNull(8_000) { while (posted() == null) delay(100); true } == true
             if (!delivered) {
                 check(app.push.bindKeepConnectedSource(scope.copy(session = ""), source))
-                dev.hermes.android.push.receivePush(app, dev.hermes.android.push.keepConnectedPushData(notice))
+                dev.hermes.android.push.receivePush(app, dev.hermes.android.push.keepConnectedPushData(notice), null)
                 dev.hermes.android.push.refreshNotificationPreview(app, source, event, notice.getString("conversation_ref"), "clarify")
             }
             withTimeout(12_000) { while (posted() == null) delay(100) }
@@ -430,12 +430,11 @@ internal class AnswersLiveProbe(
                 same(phase, "stableClock-$id", prior == null || prior == row.recordedAt)
                 if (row.recordedAt > 0) {
                     val expected = android.text.format.DateFormat.getTimeFormat(compose.activity).format(java.util.Date(row.recordedAt))
-                    val tag = "message-time:$id"
                     compose.onNodeWithTag("conversation-transcript").performScrollToNode(hasTestTag("message-row:$id"))
-                    val label = compose.onAllNodesWithTag(tag, useUnmergedTree = true).fetchSemanticsNodes().firstOrNull()
-                        ?.config?.get(SemanticsProperties.Text)?.firstOrNull()?.text
-                    fun normalized(value: String?) = value?.replace('\u202f', ' ')?.replace('\u00a0', ' ')
-                    same(phase, "deviceClock-$id", normalized(label) == normalized(expected))
+                    val spoken = compose.onAllNodesWithTag("message-heading:$id", useUnmergedTree = true).fetchSemanticsNodes().firstOrNull()
+                        ?.config?.getOrNull(SemanticsProperties.ContentDescription).orEmpty()
+                    fun normalized(value: String) = value.replace('\u202f', ' ').replace('\u00a0', ' ')
+                    same(phase, "deviceClock-$id", spoken.any { normalized(it).contains(normalized(expected)) })
                 }
             }
         }

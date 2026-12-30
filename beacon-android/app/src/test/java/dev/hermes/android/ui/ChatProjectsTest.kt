@@ -21,6 +21,28 @@ class ChatProjectsTest {
         assertEquals(listOf(departed), projectChatRows("p_current", 12, records, listOf(departed), emptyList(), "default"))
     }
 
+    /** Hermes lists a project's chats folder by folder. */
+    @Test fun aProjectsChatsOfTwoFoldersStandNewestFirst() {
+        fun chat(id: String, at: Int) = json("id" to id, "started_at" to 1_800_000_000, "last_active" to 1_800_000_000 + at, "message_count" to 2)
+        val folders = listOf(chat("a-new", 400), chat("a-old", 200), chat("b-new", 300), chat("b-old", 100))
+        fun ids(history: List<org.json.JSONObject>) = projectChatRows("p", 10, emptyMap(), folders, history, "default").map { it.getString("id") }
+        assertEquals(listOf("a-new", "b-new", "a-old", "b-old"), ids(emptyList()))
+        assertEquals("the time the row shows counts", listOf("b-old", "a-new", "b-new", "a-old"), ids(listOf(chat("b-old", 500))))
+    }
+
+    @Test fun theProjectTreeUsesOnlyDistinctCurrentProfileChatsAcrossItsFoldersAndPreview() {
+        fun row(id: String, at: Int, profile: String = "default", archived: Boolean = false) =
+            json("id" to id, "last_active" to 1_800_000_000 + at, "profile" to profile, "archived" to archived)
+        val older = row("older", 10)
+        val recent = row("recent", 20)
+        val sessions = JSONArray(listOf(older, row("archived", 50, archived = true), row("outside", 40), row("other-profile", 60, "work")))
+        val tree = json("sessionIds" to JSONArray(listOf("older", "recent", "archived", "other-profile")),
+            "repos" to JSONArray(listOf(json("groups" to JSONArray(listOf(json("sessions" to sessions)))))),
+            "previewSessions" to JSONArray(listOf(recent, older)))
+        val rows = projectChatRows("p", 0, emptyMap(), projectTreeChats(tree, "default"), emptyList(), "default")
+        assertEquals(listOf(recent, older), rows)
+    }
+
     private fun line(project: String, streaming: Boolean = false, inCall: Boolean = false, model: String = "gpt-6-luna", assistantChat: Boolean = false, replyText: Boolean = false) =
         chatHeaderLine(streaming, replyText, inCall, model, assistantChat, project)
 

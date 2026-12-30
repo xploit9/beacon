@@ -1,6 +1,7 @@
 package dev.hermes.android.ui
 
-import android.text.format.Formatter
+import dev.hermes.android.phone.joinDots
+
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -9,12 +10,10 @@ import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxWidth
-import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.selection.toggleable
-import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.AccountBalance
 import androidx.compose.material.icons.rounded.Check
@@ -26,7 +25,6 @@ import androidx.compose.material.icons.rounded.RadioButtonUnchecked
 import androidx.compose.material3.Checkbox
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
-import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Surface
@@ -49,12 +47,10 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalLayoutDirection
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.semantics.LiveRegionMode
-import androidx.compose.ui.semantics.ProgressBarRangeInfo
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.clearAndSetSemantics
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.liveRegion
-import androidx.compose.ui.semantics.progressBarRangeInfo
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.semantics.stateDescription
 import androidx.compose.ui.text.font.FontWeight
@@ -203,11 +199,11 @@ internal class AgentPhoneTimeLeft {
 }
 
 /** The setup checklist (§8 Setup view, §6.6): Chrome's update shows only while Chrome is below 135 (or can't be read). */
-internal enum class AgentPhoneTask(val key: String, val words: String) {
-    Google("google", "Sign in to Google in the Play Store"),
-    Chrome("chrome", "Update Chrome in the Play Store"),
-    ChromeAutofill("chrome_autofill", "In Chrome, turn on Autofill using another service"),
-    Shops("shops", "Sign in to your shopping apps"),
+internal enum class AgentPhoneTask(val key: String, val words: String, val packageName: String?) {
+    Google("google", "Sign in to Google in the Play Store", "com.android.vending"),
+    Chrome("chrome", "Update Chrome in the Play Store", "com.android.chrome"),
+    ChromeAutofill("chrome_autofill", "In Chrome, turn on Autofill using another service", "com.android.chrome"),
+    Shops("shops", "Sign in to your shopping apps", null),
 }
 
 /** One checklist row: [done], whether it is the owner's own tick ([byHand]), and whether a hand tick is allowed ([canTick]). */
@@ -265,7 +261,7 @@ internal fun agentPhoneActionWord(action: AgentPhoneAction): String = when (acti
 internal val AgentPhoneSetupStrings: List<String> by lazy {
     agentPhoneCheckNames.values.toList() + AgentPhoneCheckStatus.entries.map(::agentPhoneCheckWord) + AgentPhoneTask.entries.map { it.words } +
         AgentPhoneAction.entries.map(::agentPhoneActionWord).filter(String::isNotBlank) + AgentPhonePhaseWords +
-        ChecksWords.entries.flatMap { listOf(it.title, it.line) }.filter(String::isNotBlank)
+        ChecksWords.entries.flatMap { listOf(it.title, it.line) }.filter(String::isNotBlank) + AgentPhoneTeachStrings
 }
 
 /** The install's three phases as the progress page names them. */
@@ -312,6 +308,7 @@ internal class AgentPhoneSetupActions(
     val startAgain: () -> Unit = {},
     val start: () -> Unit = {},
     val open: () -> Unit = {},
+    val go: (AgentPhoneTask) -> Unit = {},
     val tick: (AgentPhoneTask, Boolean) -> Unit = { _, _ -> },
     val finish: () -> Unit = {},
     val line: (AgentPhoneLine) -> Unit = {},
@@ -380,7 +377,8 @@ internal fun agentPhoneSetupDisplayText(text: String): String =
                 SetupShell(step, uiText("Set up the phone"), modifier.then(tag), if (all) uiText("All set.") else uiText("Sign in to {name}'s apps.").named(),
                     content = {
                         // Hand ticks only once the phone was opened (Checklist): on Ready the list shows what is left.
-                        AgentPhoneChecklist(rows, onTick = if (state.stage == AgentPhoneStage.Ready) null else actions.tick)
+                        AgentPhoneChecklist(rows, onTick = if (state.stage == AgentPhoneStage.Ready) null else actions.tick,
+                            onGo = if (state.stage == AgentPhoneStage.Checklist) actions.go else null)
                         state.openLine?.let { SetupLine(it, actions) }
                     },
                     actions = {
@@ -398,7 +396,7 @@ internal fun agentPhoneSetupDisplayText(text: String): String =
                 content = {
                     // The beacon's one ripple around a solid gold check: the journey's end, said once.
                     Box(Modifier.fillMaxWidth().padding(vertical = 16.dp), contentAlignment = Alignment.Center) {
-                        BeaconSignal(BeaconMotionMode.Ripple, Modifier.testTag("agent-phone-done-signal"), 144.dp)
+                        momentRipple(144.dp, trigger = Unit, modifier = Modifier.testTag("agent-phone-done-signal"))
                         Surface(Modifier.size(80.dp), shape = androidx.compose.foundation.shape.CircleShape, color = MaterialTheme.colorScheme.primary) {
                             Box(contentAlignment = Alignment.Center) { Icon(Icons.Rounded.Check, null, Modifier.size(44.dp), tint = MaterialTheme.colorScheme.onPrimary) }
                         }
@@ -475,6 +473,7 @@ internal fun agentPhoneSetupDisplayText(text: String): String =
 @OptIn(ExperimentalLayoutApi::class)
 @Composable private fun CheckRow(row: AgentPhoneCheckRow, continued: Boolean, actions: AgentPhoneSetupActions) {
     val palette = rememberSettingsStatusPalette()
+    val words = rememberSettingsStatusWords()
     val warned = row.status == AgentPhoneCheckStatus.Warn && row.needsContinue
     val status = when (row.status) {
         AgentPhoneCheckStatus.Ready -> SettingsStatus.Ok
@@ -492,7 +491,7 @@ internal fun agentPhoneSetupDisplayText(text: String): String =
             Icon(settingsStaticGlyph(status), null, Modifier.padding(top = 2.dp).size(20.dp), tint = palette.ink(status))
             Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
                 Text(name, style = MaterialTheme.typography.bodyLarge, fontWeight = FontWeight.Medium)
-                Text(word, style = MaterialTheme.typography.labelMedium, color = palette.ink(status))
+                Text(word, style = MaterialTheme.typography.labelMedium, color = words.word(status))
             }
         }
         // The reason and its one fix, at body size: these are the lines the owner acts on.
@@ -529,7 +528,7 @@ private val TERMS_BODY = AgentPhoneLines.templates.getValue("install.licences")
                             Modifier.testTag("agent-phone-terms-sizes"), style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
                     // Google's words exactly as the server fetched them: never translated, left to right in every language.
                     CompositionLocalProvider(LocalLayoutDirection provides LayoutDirection.Ltr) {
-                        Surface(Modifier.fillMaxWidth().testTag("agent-phone-terms-text"), shape = RoundedCornerShape(12.dp), color = MaterialTheme.colorScheme.surfaceContainerLowest) {
+                        Surface(Modifier.fillMaxWidth().testTag("agent-phone-terms-text"), shape = MaterialTheme.shapes.small, color = MaterialTheme.colorScheme.surfaceContainerLowest) {
                             Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(16.dp)) {
                                 terms.licences.forEach { licence ->
                                     Text(licence.text, style = MaterialTheme.typography.bodySmall.copy(textDirection = TextDirection.Ltr), color = MaterialTheme.colorScheme.onSurface)
@@ -621,25 +620,7 @@ private val TERMS_BODY = AgentPhoneLines.templates.getValue("install.licences")
 /** The working dust: Beacon's gold core turning while something runs, the same core held still and dimmed when it stopped. */
 @Composable private fun AgentPhoneDust(working: Boolean) {
     Box(Modifier.fillMaxWidth().padding(vertical = 8.dp).testTag("agent-phone-dust"), contentAlignment = Alignment.Center) {
-        if (working) BeaconDustCore(88.dp) else StillDust(88.dp, MaterialTheme.colorScheme.primary.copy(alpha = .55f))
-    }
-}
-
-/** BeaconDustCore's disc, ring and specks at rest (its clock at zero): the same mark, not moving. */
-@Composable private fun StillDust(size: androidx.compose.ui.unit.Dp, color: androidx.compose.ui.graphics.Color) {
-    val specks = androidx.compose.runtime.remember { val random = kotlin.random.Random(11); FloatArray(30) { random.nextFloat() } }
-    androidx.compose.foundation.Canvas(Modifier.size(size)) {
-        val r = this.size.minDimension / 2f
-        val unit = this.size.minDimension / 24.dp.toPx()
-        drawCircle(color.copy(alpha = color.alpha * .16f), r)
-        drawCircle(color.copy(alpha = color.alpha * .45f), r - .75.dp.toPx() * unit, style = androidx.compose.ui.graphics.drawscope.Stroke(1.5.dp.toPx() * unit))
-        for (i in 0 until 10) {
-            val orbit = r * (.32f + .5f * specks[i * 3])
-            val angle = specks[i * 3 + 1] * 6.2832f
-            val speck = ((.9f + .8f * specks[i * 3 + 2]) * unit).dp.toPx().coerceAtLeast(.8.dp.toPx())
-            drawCircle(color, speck, center + androidx.compose.ui.geometry.Offset(kotlin.math.cos(angle) * orbit, kotlin.math.sin(angle) * orbit))
-        }
-        drawCircle(color, r * .2f)
+        if (working) BeaconDustCore(88.dp) else BeaconDustMarkIdle(88.dp)
     }
 }
 
@@ -657,15 +638,11 @@ private val TERMS_BODY = AgentPhoneLines.templates.getValue("install.licences")
         minutesLeft <= 0 -> uiText("less than a minute left")
         else -> uiText("about {0} min left").replace("{0}", "$minutesLeft")
     }
-    val words = listOf(amount, left).filter(String::isNotBlank).joinToString(" · ")
+    val words = listOf(amount, left).filter(String::isNotBlank).joinDots()
     Column(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-        val bar = Modifier.fillMaxWidth().height(6.dp).testTag("agent-phone-progress").semantics {
-            if (fraction != null) progressBarRangeInfo = ProgressBarRangeInfo(fraction, 0f..1f)
-            if (words.isNotBlank()) contentDescription = words
-        }
-        val track = MaterialTheme.colorScheme.surfaceVariant
-        if (fraction != null) LinearProgressIndicator(progress = { fraction }, modifier = bar, trackColor = track, drawStopIndicator = {})
-        else LinearProgressIndicator(bar, trackColor = track)
+        val bar = Modifier.fillMaxWidth()
+        if (fraction != null) BeaconThread(fraction, bar, label = words.takeIf(String::isNotBlank), testTag = "agent-phone-progress", kind = BeaconMeterKind.Progress)
+        else GoldThread(true, bar, testTag = "agent-phone-progress", label = words.takeIf(String::isNotBlank))
         // Not a live region: the bytes change on every poll, and TalkBack would read them all download long.
         if (words.isNotBlank()) Text(words, Modifier.testTag("agent-phone-progress-words"),
             style = MaterialTheme.typography.bodyLarge.copy(fontFeatureSettings = "tnum"))
@@ -697,7 +674,7 @@ private val TERMS_BODY = AgentPhoneLines.templates.getValue("install.licences")
                     done -> Icon(Icons.Rounded.CheckCircle, null, Modifier.size(18.dp), tint = palette.ok)
                     // The current phase keeps its dust: turning while it runs, held still when paused or stopped.
                     now && running -> BeaconDustCore(18.dp)
-                    now -> StillDust(18.dp, MaterialTheme.colorScheme.primary)
+                    now -> BeaconDustMark(18.dp)
                     else -> Box(Modifier.size(18.dp), contentAlignment = Alignment.Center) {
                         Box(Modifier.size(8.dp).background(MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = .5f), androidx.compose.foundation.shape.CircleShape))
                     }
@@ -733,52 +710,90 @@ private val TERMS_BODY = AgentPhoneLines.templates.getValue("install.licences")
 /**
  * The checklist in the live view's "Setup steps" (L5, joined 17 Nov): the phone page's rows, from the phone's status read when the
  * sheet opens and the owner's ticks on this phone (the same store the page uses, per account and profile). [client] is the view's own
- * sign-in; with none, or before the status answers, the sheet shows the rows as the ticks alone give them.
+ * sign-in; with none, or before the status answers, the sheet shows the rows as the ticks alone give them. A read that failed is asked
+ * again once the phone's picture is [live].
  */
-@Composable internal fun AgentPhoneViewChecklist(client: suspend () -> dev.hermes.android.data.BeaconClient?) {
+@Composable internal fun AgentPhoneViewChecklist(
+    client: suspend () -> dev.hermes.android.data.BeaconClient?,
+    live: Boolean = true,
+    goAvailable: Boolean = false,
+    onGo: (String) -> Boolean = { false },
+) {
     val context = androidx.compose.ui.platform.LocalContext.current
     var ticks by remember { mutableStateOf<AgentPhoneTicks?>(null) }
     var ticked by remember { mutableStateOf(emptySet<String>()) }
     var facts by remember { mutableStateOf<dev.hermes.android.data.AgentPhoneFacts?>(null) }
-    LaunchedEffect(Unit) {
-        val scoped = client() ?: return@LaunchedEffect
+    var relink by remember { mutableStateOf(false) }
+    LaunchedEffect(live) {
+        if (facts != null) return@LaunchedEffect
+        relink = false
+        val scoped = dev.hermes.android.recoverStorage {
+            try { client() } catch (_: dev.hermes.android.agentphone.TicketRefused) { relink = true; null }
+        }
+        if (scoped == null) return@LaunchedEffect
         val store = AgentPhoneTicks(context.applicationContext.getSharedPreferences(AgentPhoneTicks.PREFS, android.content.Context.MODE_PRIVATE),
             AgentPhoneTicks.key(scoped.scope, scoped.auth.profile))
         ticks = store
-        ticked = store.read()
-        facts = (dev.hermes.android.data.AgentPhoneApi(dev.hermes.android.data.ClientAgentPhoneEndpoint(scoped)).status() as? dev.hermes.android.data.AgentPhoneResult.Done)
-            ?.value?.first?.facts
+        dev.hermes.android.recoverStorage { store.read() }?.let { ticked = it }
+        facts = dev.hermes.android.recoverStorage {
+            (dev.hermes.android.data.AgentPhoneApi(dev.hermes.android.data.ClientAgentPhoneEndpoint(scoped)).status() as? dev.hermes.android.data.AgentPhoneResult.Done)
+                ?.value?.first?.facts
+        }
     }
-    AgentPhoneChecklist(agentPhoneChecklist(facts, ticked), onTick = { task, done -> ticks?.let { it.set(task.key, done); ticked = it.read() } })
+    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+        if (relink) Text(uiText("Sign in again"))
+        AgentPhoneChecklist(
+            agentPhoneChecklist(facts, ticked),
+            onTick = ticks?.let { store -> { task, done -> store.set(task.key, done); ticked = store.read() } },
+            onGo = { task -> task.packageName?.let(onGo) },
+            goAvailable = goAvailable,
+        )
+    }
 }
 
 /**
  * The setup checklist (§8 Setup view): each step ticks itself from what the phone reads; where it can't read one, the owner ticks it
  * ([onTick]; null shows the list without hand ticks, as a preview). Shared with the live view (L5), which shows it beside the phone.
  */
-@Composable internal fun AgentPhoneChecklist(rows: List<AgentPhoneTaskRow>, onTick: ((AgentPhoneTask, Boolean) -> Unit)?, modifier: Modifier = Modifier, contained: Boolean = true) {
+@Composable internal fun AgentPhoneChecklist(
+    rows: List<AgentPhoneTaskRow>,
+    onTick: ((AgentPhoneTask, Boolean) -> Unit)?,
+    modifier: Modifier = Modifier,
+    contained: Boolean = true,
+    onGo: ((AgentPhoneTask) -> Unit)? = null,
+    goAvailable: Boolean = true,
+) {
     // In the setup pages it is its own quiet card; on the phone page the section's card already holds it ([contained] false).
-    if (contained) SetupContainer(modifier.testTag("agent-phone-checklist")) { AgentPhoneChecklistRows(rows, onTick) }
-    else Column(modifier.fillMaxWidth().testTag("agent-phone-checklist"), verticalArrangement = Arrangement.spacedBy(4.dp)) { AgentPhoneChecklistRows(rows, onTick) }
+    if (contained) SetupContainer(modifier.testTag("agent-phone-checklist")) { AgentPhoneChecklistRows(rows, onTick, onGo, goAvailable) }
+    else Column(modifier.fillMaxWidth().testTag("agent-phone-checklist"), verticalArrangement = Arrangement.spacedBy(4.dp)) { AgentPhoneChecklistRows(rows, onTick, onGo, goAvailable) }
 }
 
-@Composable private fun AgentPhoneChecklistRows(rows: List<AgentPhoneTaskRow>, onTick: ((AgentPhoneTask, Boolean) -> Unit)?) {
+@Composable private fun AgentPhoneChecklistRows(rows: List<AgentPhoneTaskRow>, onTick: ((AgentPhoneTask, Boolean) -> Unit)?,
+                                               onGo: ((AgentPhoneTask) -> Unit)?, goAvailable: Boolean) {
     val palette = rememberSettingsStatusPalette()
     run {
         rows.forEach { row ->
             val label = uiText(row.task.words)
             val state = uiText(if (row.done) "Done" else "To do")
             val tickable = onTick != null && row.canTick
-            val rowModifier = Modifier.fillMaxWidth().heightIn(min = 48.dp).testTag("agent-phone-task:${row.task.key}")
+            val start = Modifier.heightIn(min = 48.dp)
                 .then(if (tickable) Modifier.toggleable(row.done, role = Role.Checkbox) { onTick?.invoke(row.task, it) } else Modifier.semantics(mergeDescendants = true) { stateDescription = state })
-            Row(rowModifier.padding(vertical = 4.dp), verticalAlignment = Alignment.Top, horizontalArrangement = Arrangement.spacedBy(12.dp)) {
-                if (row.done) Icon(Icons.Rounded.CheckCircle, null, Modifier.size(22.dp), tint = palette.ok)
-                else Icon(Icons.Rounded.RadioButtonUnchecked, null, Modifier.size(22.dp), tint = MaterialTheme.colorScheme.onSurfaceVariant)
-                // The hand tick's words sit under the step, so a long step in any language keeps the whole width.
-                Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
-                    Text(label, style = MaterialTheme.typography.bodyLarge, color = if (row.done) MaterialTheme.colorScheme.onSurfaceVariant else MaterialTheme.colorScheme.onSurface)
-                    if (tickable && !row.done) Text(uiText("Mark done"), style = MaterialTheme.typography.labelLarge, color = MaterialTheme.colorScheme.primary)
+            Row(Modifier.fillMaxWidth().heightIn(min = 48.dp).testTag("agent-phone-task:${row.task.key}"), verticalAlignment = Alignment.Top,
+                horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                Row(Modifier.weight(1f).then(start).padding(vertical = 4.dp), verticalAlignment = Alignment.Top,
+                    horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+                    if (row.done) Icon(Icons.Rounded.CheckCircle, null, Modifier.size(22.dp), tint = palette.ok)
+                    else Icon(Icons.Rounded.RadioButtonUnchecked, null, Modifier.size(22.dp), tint = MaterialTheme.colorScheme.onSurfaceVariant)
+                    // The hand tick's words sit under the step, so a long step in any language keeps the whole width.
+                    Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                        Text(label, style = MaterialTheme.typography.bodyLarge, color = if (row.done) MaterialTheme.colorScheme.onSurfaceVariant else MaterialTheme.colorScheme.onSurface)
+                        if (tickable && !row.done) Text(uiText("Mark done"), style = MaterialTheme.typography.labelLarge, color = MaterialTheme.colorScheme.primary)
+                    }
                 }
+                if (onGo != null && row.task.packageName != null) TextButton(
+                    onClick = { onGo(row.task) }, enabled = goAvailable && !row.done,
+                    modifier = Modifier.heightIn(min = 48.dp).testTag("agent-phone-go:${row.task.key}"),
+                ) { Text(uiText("Go")) }
             }
         }
     }

@@ -11,6 +11,7 @@ import dev.hermes.android.*
 import dev.hermes.android.assist.BeaconAssistSession
 import dev.hermes.android.assist.OverlayPhase
 import dev.hermes.android.data.*
+import dev.hermes.android.liveTestProfile
 import kotlinx.coroutines.*
 import org.json.JSONArray
 import org.json.JSONObject
@@ -64,7 +65,7 @@ class CallPrewarmDeviceTest {
         val failures = mutableListOf<String>()
         val store = File(app.noBackupFilesDir, "call-start-diagnostics.json")
         val storeBefore = store.takeIf { it.isFile }?.readBytes()
-        val voiceStore = VoiceKeyStore(app); val previousVoice = voiceStore.settings()
+        val voiceStore = VoiceKeyStore(app); val previousVoice = voiceStore.settings(liveTestProfile)
         val pkg = app.packageName
         val holders = shell("cmd role get-role-holders android.app.role.ASSISTANT").lines().map { it.trim() }.filter { it.isNotEmpty() }
         val recognizer = shell("settings get secure voice_recognition_service")
@@ -75,7 +76,7 @@ class CallPrewarmDeviceTest {
         val sessions = mutableListOf<String>()
         val calls = mutableListOf<String>()
         try {
-            voiceStore.setSelection(voiceStore.settings("gemini"))
+            voiceStore.setSelection(liveTestProfile, voiceStore.settings(liveTestProfile, "gemini"))
             withContext(Dispatchers.Main.immediate) { rule.activity.window.addFlags(android.view.WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON) }
             check(await { vm.ui.value.connected && vm.client != null && !vm.ui.value.restoringSession }) { "The staged demo sign-in did not connect" }
             val active = requireNotNull(vm.client).detached().also { client = it }
@@ -165,7 +166,7 @@ class CallPrewarmDeviceTest {
             else shell("cmd role add-role-holder android.app.role.ASSISTANT ${holders.first()}")
             if (recognizer.isNotBlank() && recognizer != "null" && shell("settings get secure voice_recognition_service") != recognizer) shell("settings put secure voice_recognition_service $recognizer")
             withTimeoutOrNull(60_000) { while (app.calls.service != null) delay(100) }
-            runCatching { voiceStore.setSelection(previousVoice) }
+            runCatching { voiceStore.setSelection(liveTestProfile, previousVoice) }
             for (call in calls) runCatching { withTimeoutOrNull(20_000) { client?.nativeRequest("/api/plugins/beacon/mobile/calls/$call", "DELETE") } }
             for (session in sessions) runCatching { withTimeoutOrNull(20_000) { client?.nativeRpc("session.set_hidden", dev.hermes.android.core.json("session_id" to session, "hidden" to true)) } }
             runCatching { if (storeBefore == null) store.delete() else store.writeBytes(storeBefore) }

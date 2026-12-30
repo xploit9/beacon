@@ -22,6 +22,8 @@ internal class NativePcm(private val scope:CoroutineScope,private val input:(Byt
     private val ledger=PlaybackLedger()
     private val lock=Any()
     private var recorder:AudioRecord?=null
+    /** The recorder's audio session: the one microphone among those Android lists that is this talk's. */
+    @Volatile var session:Int?=null;private set
     private var player:AudioTrack?=null
     private var echo:AcousticEchoCanceler?=null
     private var noise:NoiseSuppressor?=null
@@ -45,7 +47,7 @@ internal class NativePcm(private val scope:CoroutineScope,private val input:(Byt
         lateinit var track:AudioTrack
         try {
         rec=AudioRecord(MediaRecorder.AudioSource.VOICE_COMMUNICATION,captureRate,AudioFormat.CHANNEL_IN_MONO,AudioFormat.ENCODING_PCM_16BIT,maxOf(inputSize,captureRate*2/5))
-        recorder=rec;check(rec.state==AudioRecord.STATE_INITIALIZED)
+        recorder=rec;session=rec.audioSessionId;check(rec.state==AudioRecord.STATE_INITIALIZED)
         if(AcousticEchoCanceler.isAvailable()) echo=AcousticEchoCanceler.create(rec.audioSessionId)?.apply { enabled=true }
         if(NoiseSuppressor.isAvailable()) noise=NoiseSuppressor.create(rec.audioSessionId)?.apply { enabled=true }
         track=AudioTrack.Builder().setAudioAttributes(AudioAttributes.Builder().setUsage(AudioAttributes.USAGE_VOICE_COMMUNICATION).setContentType(AudioAttributes.CONTENT_TYPE_SPEECH).build())

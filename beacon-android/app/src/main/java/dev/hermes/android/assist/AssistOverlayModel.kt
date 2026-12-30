@@ -52,14 +52,19 @@ internal enum class CallReason(val full: String) {
     Dropped(CALL_DROPPED),
     VoiceStopped(CALL_VOICE_STOPPED),
     SignInExpired(CALL_SIGN_IN_EXPIRED),
+    GeminiRetry(dev.hermes.android.voice.providerRejectionMessage("gemini", "")),
+    GrokRetry(dev.hermes.android.voice.providerRejectionMessage("grok", "")),
+    OpenAiRetry(dev.hermes.android.voice.providerRejectionMessage("openai", "")),
 }
 
 /**
  * Whether a call that failed for [reason] is tried once more by itself. Not a sign-in that expired or a microphone that failed, and not a
- * Hermes that cannot be reached: the call already waited its reach budget, so a second start would only say the same later (device round 4, F3).
+ * Hermes that cannot be reached or did not answer: the call already waited its whole time, so a second start would only say the same later
+ * (device round 4, F3; row 497). Two starts say "Hermes didn't answer" at once and lose their second try with it: a server error from a plugin
+ * that has not shown it takes a repeated start, and a chat context that fails on a phone with its own voice key. Call again is there for both.
  */
 internal fun retryableCallFailure(reason: CallReason?): Boolean =
-    reason != CallReason.SignInExpired && reason != CallReason.MicFailed && reason != CallReason.HermesUnreachable
+    reason !in setOf(CallReason.SignInExpired, CallReason.MicFailed, CallReason.HermesUnreachable, CallReason.HermesNoAnswer)
 
 /**
  * The [CallReason] a call service's [reason] words, or null for any other. The service puts its line in the phone's language before
@@ -78,9 +83,12 @@ internal data class OverlayAsk(
     val answer: String = "",
     val streaming: Boolean = true,
     val failed: Boolean = false,
-    /** The conversation the question went to, for Open in Beacon. */
+    /** The conversation the question went to; empty until it is handed over. */
     val sessionId: String = "",
-)
+) {
+    /** Neither Hermes nor the chat's queue holds the question yet: the next one waits in the field. */
+    val handing get() = streaming && sessionId.isEmpty()
+}
 
 internal data class AssistOverlayState(
     val surface: OverlaySurface = OverlaySurface.Pill,
@@ -92,6 +100,8 @@ internal data class AssistOverlayState(
     val line: OverlayLine? = null,
     /** Why the last call couldn't start, when it was one of the reasons the call service words; null for any other. */
     val callFailure: CallReason? = null,
+    /** The provider's refusal as the call worded it, when Voice settings holds its fix; blank for any other failure. */
+    val callRefusal: String = "",
     /** Bumped on every summon, so the summon animation and the first-frame report run once per show. */
     val shows: Int = 0,
 )
@@ -103,7 +113,7 @@ internal sealed interface OverlayEvent {
     data object DictationStarted : OverlayEvent
     data class Heard(val text: String) : OverlayEvent
     data object DictationStopped : OverlayEvent
-    data class Asked(val question: String, val withScreen: Boolean, val sessionId: String) : OverlayEvent
+    data class Asked(val question: String, val withScreen: Boolean) : OverlayEvent
     /** The reply so far; [accepted] once Hermes shows it holds the question. */
     data class Progress(val answer: String, val streaming: Boolean, val accepted: Boolean = true) : OverlayEvent
     data object NotSent : OverlayEvent
@@ -111,7 +121,7 @@ internal sealed interface OverlayEvent {
     data object LiveEnded : OverlayEvent
     data class Line(val line: OverlayLine?) : OverlayEvent
     /** A call didn't start or dropped while connecting; [reason] is null for any reason the overlay has no short line for. */
-    data class CallFailed(val reason: CallReason?) : OverlayEvent
+    data class CallFailed(val reason: CallReason?, val refusal: String = "") : OverlayEvent
     data object CloseCard : OverlayEvent
     data object Dismiss : OverlayEvent
     data object Hidden : OverlayEvent
@@ -119,7 +129,8 @@ internal sealed interface OverlayEvent {
 
 internal fun reduce(state: AssistOverlayState, event: OverlayEvent): AssistOverlayState = when (event) {
     is OverlayEvent.Show -> {
-        val base = if (event.fresh) AssistOverlayState(shows = state.shows) else state.copy(dictating = false, heard = "")
+        // A new press forgets the last question, unless it is still on its way.
+        val base = if (event.fresh && state.ask?.handing != true) AssistOverlayState(shows = state.shows) else state.copy(dictating = false, heard = "")
         base.copy(
             phase = OverlayPhase.Summoning, shows = state.shows + 1,
             // A call that is running is what the owner comes back to; otherwise the last answer, or the bare pill.
@@ -134,7 +145,7 @@ internal fun reduce(state: AssistOverlayState, event: OverlayEvent): AssistOverl
     OverlayEvent.DictationStopped -> state.copy(dictating = false, heard = "")
     is OverlayEvent.Asked -> state.copy(
         surface = if (state.surface == OverlaySurface.Live) OverlaySurface.Live else OverlaySurface.Answer,
-        ask = OverlayAsk(event.question.trim(), event.withScreen, sessionId = event.sessionId), dictating = false, heard = "", line = null,
+        ask = OverlayAsk(event.question.trim(), event.withScreen), dictating = false, heard = "", line = null,
     )
     is OverlayEvent.Progress -> state.ask?.let { ask ->
         when {
@@ -153,8 +164,8 @@ internal fun reduce(state: AssistOverlayState, event: OverlayEvent): AssistOverl
     OverlayEvent.LiveStarted -> state.copy(surface = OverlaySurface.Live, dictating = false, heard = "", line = null, callFailure = null)
     // The unlock line belongs to the conversation that asked for it.
     OverlayEvent.LiveEnded -> if (state.surface == OverlaySurface.Live) state.copy(surface = state.cardOrPill(), line = if (state.line == OverlayLine.Unlock) null else state.line) else state
-    is OverlayEvent.Line -> state.copy(line = event.line, callFailure = null, dictating = if (event.line != null) false else state.dictating)
-    is OverlayEvent.CallFailed -> state.copy(line = OverlayLine.CallFailed, callFailure = event.reason, dictating = false)
+    is OverlayEvent.Line -> state.copy(line = event.line, callFailure = null, callRefusal = "", dictating = if (event.line != null) false else state.dictating)
+    is OverlayEvent.CallFailed -> state.copy(line = OverlayLine.CallFailed, callFailure = event.reason, callRefusal = event.refusal, dictating = false)
     OverlayEvent.CloseCard -> if (state.surface == OverlaySurface.Answer) state.copy(surface = OverlaySurface.Pill, ask = null, line = null) else state.copy(line = null)
     OverlayEvent.Dismiss -> if (state.phase == OverlayPhase.Hidden) state else state.copy(phase = OverlayPhase.Dismissing, dictating = false, heard = "")
     // A closed overlay holds no conversation: the dust falls away with its captions still up, and once it is gone nothing is live.
@@ -180,12 +191,12 @@ internal fun dustMood(state: AssistOverlayState, call: SphereState? = null): Bea
 }
 
 /**
- * Whether the overlay keeps the screen on: while it listens, holds a live call, works on an answer, the answer was just finished
+ * Whether the overlay keeps the screen on: while it listens, holds a live call that is not [quiet], works on an answer, the answer was just finished
  * ([reading]), or the owner touched, typed or summoned it a moment ago ([idleHold], see [holdWhileIdle]). The lock screen otherwise
  * sleeps ten seconds after it wakes, which would hide an answer mid-sentence or an overlay the owner paused to think over.
  */
-internal fun keepsScreenOn(state: AssistOverlayState, reading: Boolean, idleHold: Boolean = false): Boolean = state.phase != OverlayPhase.Hidden &&
-    (state.dictating || state.surface == OverlaySurface.Live || state.ask?.streaming == true || (reading && state.ask != null) || idleHold)
+internal fun keepsScreenOn(state: AssistOverlayState, reading: Boolean, idleHold: Boolean = false, quiet: Boolean = false): Boolean = state.phase != OverlayPhase.Hidden &&
+    (state.dictating || (state.surface == OverlaySurface.Live && !quiet) || state.ask?.streaming == true || (reading && state.ask != null) || idleHold)
 
 /** How long an open, idle overlay keeps the screen on after the last interaction; then the phone sleeps as it normally does. */
 internal const val IDLE_HOLD_MILLIS = 30_000L
@@ -213,19 +224,25 @@ internal suspend fun holdWhileIdle(now: () -> Long, lastInteraction: () -> Long,
  *    answer, the approval card) all read [overlayLocked]: what the lock broadcasts last said, or the lock screen right now
  *    (deviceLockedNow), whichever says locked. None reads the broadcasts alone.
  *  - The side button always starts the conversation, locked or not, at its first frame ([firstFrame]); a phone that locks while it
- *    starts does not end it. Locked, the text box stays inert: a written question, dictation, a chip and a written answer all go
+ *    starts or runs does not end it, and the overlay stays with it. Locked, the text box stays inert: a written question, dictation, a chip and a written answer all go
  *    through the assistant's chat, with its memory and history, so each waits for the unlock.
  *  - A conversation is TRUSTED when it started on an unlocked phone, or the phone has been unlocked at any time since (a live read at
  *    its start, the unlock broadcast, or a read when a tool runs: voice/CallTrust.kt). One that starts locked talks, but is told
  *    nothing private (no memory, history or profile in its brief), every tool, Hermes' and the phone's, answers
  *    "Unlock your phone first." without reading anything, nothing opens the camera or the screen, and its words and tool use are not
- *    drawn over the lock screen. When it turns something private away the model says so, and the overlay shows the same line with
+ *    drawn over the lock screen: Unlock stands there alone, as in a talk the phone locked under. When it turns something private away the model says so, and the overlay shows the same line with
  *    Unlock ([unlockAsked]).
  *  - The unlock makes the conversation trusted and it goes on: its live session is replaced by one set up with the owner's memory and
  *    tools, and a request that was turned away is carried out or asked for again in one short line.
  *  - Once trusted it stays trusted for that conversation, even if the screen locks again (a call in a pocket keeps working). An
  *    approval still needs the unlocked screen to tap, as before.
+ *  - Lock Beacon due as the overlay opens over an open phone counts as the lock screen. Its Unlock opens Beacon, whose own unlock makes the conversation trusted.
+ *  - "Personal info when locked" on, the text box, a written answer, the chips and an approval work on the lock screen as on an unlocked phone.
  */
+
+/** How much of the window's top lets touches through: in a conversation on an unlocked phone the height of a [banner], never Beacon's own [glass]. */
+internal fun bannerRoom(state: AssistOverlayState, locked: Boolean, banner: Float, glass: Float): Int =
+    if (state.surface == OverlaySurface.Live && state.phase == OverlayPhase.Open && !locked) minOf(banner, glass).toInt() else 0
 
 /** The lock state every private surface of the overlay reads: the lock broadcasts' last word, or the lock screen right now. */
 internal fun overlayLocked(cached: Boolean, keyguardNow: Boolean): Boolean = cached || keyguardNow
@@ -258,10 +275,9 @@ internal fun answerQuestion(locked: Boolean, ask: OverlayAsk): String = if (lock
 
 /**
  * Everything the overlay can do. Locked, asking and dictating wait for the unlock (both end in the assistant's chat, which carries the
- * owner's memory and history), and so does anything that opens the app or a settings screen. Talking, ending a conversation and closing
- * always work.
+ * owner's memory and history), and so does anything that opens the app or a settings screen. Talking and closing always work.
  */
-internal enum class OverlayAction { Ask, Dictate, Live, EndCall, Type, CloseCard, Dismiss, AttachScreen, OpenInBeacon, ContinueChat, OpenWaiting, Reveal, Settings }
+internal enum class OverlayAction { Ask, Dictate, Live, Type, CloseCard, Dismiss, OpenInBeacon, ContinueChat, OpenWaiting, Reveal, Settings }
 
 internal fun needsUnlock(action: OverlayAction, locked: Boolean): Boolean = locked && action in setOf(
     OverlayAction.Ask, OverlayAction.Dictate,
@@ -276,7 +292,9 @@ internal fun unlockAsked(asks: Int, seen: Int, locked: Boolean, live: Boolean): 
 
 /**
  * Whether the text box is inert: locked with no conversation running, nothing is typed, sent or dictated (the orb beside it talks). A
- * running conversation takes typed turns locked too: they only reach a model that knows nothing private until the unlock.
+ * running conversation takes typed turns locked too, as it hears what is said: one that started locked knows nothing private until the unlock,
+ * one that was trusted before the lock stays trusted. Neither the turns nor the answers are drawn there. Words left unsent when the lock came up
+ * are not among them ([AssistOverlayController] puts them aside).
  */
 internal fun pillInert(locked: Boolean, live: Boolean): Boolean = locked && !live
 
@@ -344,14 +362,14 @@ internal fun fitChips(chips: List<AssistChip>, room: Int, gap: Int, continueMin:
 // --- one short line instead of a silent failure ---
 
 /** The one thing a line offers to do about it, if anything. */
-internal enum class LineAction { Allow, Open, SignIn, TryAgain, CallAgain, OpenWaiting, Unlock }
+internal enum class LineAction { Allow, Open, SignIn, VoiceSettings, TryAgain, CallAgain, OpenWaiting, Unlock }
 
-/** An expired sign-in can't be fixed by calling again: its action opens Beacon (unlocked first) to sign in. */
-internal fun lineAction(line: OverlayLine, reason: CallReason? = null): LineAction? = when (line) {
+/** An expired sign-in or a provider that [refused] can't be fixed by calling again: the action opens Beacon (unlocked first) where the fix is. */
+internal fun lineAction(line: OverlayLine, reason: CallReason? = null, refused: Boolean = false): LineAction? = when (line) {
     OverlayLine.Microphone -> LineAction.Allow
     OverlayLine.VoiceKey, OverlayLine.SignIn, OverlayLine.Queued -> LineAction.Open
     OverlayLine.NotSent -> LineAction.TryAgain
-    OverlayLine.CallFailed -> if (reason == CallReason.SignInExpired) LineAction.SignIn else LineAction.CallAgain
+    OverlayLine.CallFailed -> if (refused) LineAction.VoiceSettings else if (reason == CallReason.SignInExpired) LineAction.SignIn else LineAction.CallAgain
     OverlayLine.Waiting -> LineAction.OpenWaiting
     // Asks Android for the unlock again; the overlay stays, and the unlock brings it back as a fresh start.
     OverlayLine.Unlock -> LineAction.Unlock
@@ -362,11 +380,11 @@ internal fun lineAction(line: OverlayLine, reason: CallReason? = null): LineActi
 internal fun queuedInBox(queued: List<QueuedMessage>, question: String): Boolean =
     queued.any { it.text == question && it.state == "queued" && !it.fileNotSent() }
 
-/** After a send failed the question goes back in the field, unless the owner already typed something new there. */
-internal fun draftAfterNotSent(draft: String, question: String): String = draft.ifBlank { question }
+/** After a send failed the question goes back in the field, before what the owner typed there since: Try again sends the field. */
+internal fun draftAfterNotSent(draft: String, question: String): String = if (draft.isBlank() || draft.trim() == question.trim()) question else question + "\n" + draft
 
-/** When a question that seemed lost is answered after all, the copy put back in the field goes, unless the owner changed it. */
-internal fun draftAfterLateAnswer(draft: String, question: String): String = if (draft.trim() == question.trim()) "" else draft
+/** When a question that seemed lost is answered after all, the copy put back in the field goes, unless the owner changed it. Words of its own lines stay. */
+internal fun draftAfterLateAnswer(draft: String, question: String): String = if (draft.trim() == question.trim()) "" else draft.removePrefix(question + "\n")
 
 // --- the reply, read from the assistant chat the question went to ---
 
@@ -376,7 +394,7 @@ internal data class AnswerProgress(val answer: String, val streaming: Boolean, v
 internal fun answerFrom(chat: ChatState, before: Set<String>, sessionId: String): AnswerProgress? {
     if (sessionId.isBlank() || chat.sessionId != sessionId) return null
     val fresh = dev.hermes.android.foldRepeatedFinal(chat.messages).filter { it.id !in before }
-    val replies = fresh.filter { it.role == "assistant" }
+    val replies = fresh.filter { it.role == "assistant" && it.completion == null && !it.automatic }
     val live = chat.streamId.isNotBlank()
     val unsaved = unsavedAnswerWords(chat, before, fresh, live)
     // Hermes' own failure note closes a cut turn: the words said before it sit above it, where they were said.
@@ -397,7 +415,7 @@ internal data class UnsavedAnswerWords(val kept: List<String>, val live: List<St
  * question was asked ([before] holds its id) belongs to an earlier turn of this chat and stays out.
  */
 internal fun unsavedAnswerWords(chat: ChatState, before: Set<String>, fresh: List<dev.hermes.android.Message>, live: Boolean): UnsavedAnswerWords {
-    val saved = fresh.filter { it.role == "assistant" && it.displayKind != "unconfirmed_reply" }.map { dev.hermes.android.sameWords(it.text) }.toSet()
+    val saved = fresh.filter { it.role == "assistant" && it.completion == null && !it.automatic && it.displayKind != "unconfirmed_reply" }.map { dev.hermes.android.sameWords(it.text) }.toSet()
     val kept = chat.raw.rows(dev.hermes.android.UNCONFIRMED_REPLIES).filter { row ->
         val words = row.optString("text").trim()
         row.optString("id") !in before && words.isNotEmpty() && !words.startsWith("Operation interrupted") &&
@@ -448,12 +466,18 @@ internal fun liveStart(callActive: Boolean, signedIn: Boolean, micGranted: Boole
 /** Whether a show starts the conversation by itself once its first frame is drawn: every fresh one. A re-show (an unlock bringing the same answer back) keeps what was on screen. */
 internal fun talksOnShow(reshow: Boolean): Boolean = !reshow
 
-/** One live caption: [owner] says whose words, the owner's or the assistant's. */
-internal data class Caption(val owner: Boolean, val text: String)
+/**
+ * One live caption: [owner] says whose words, the owner's or the assistant's; [isFinal] gates the owner's live region; [id] is the
+ * row's stable identity, so a line keeps its Compose node when an older one leaves.
+ */
+internal data class Caption(val owner: Boolean, val text: String, val isFinal: Boolean = true, val id: String = text)
 
-/** The last two lines above the text box: the owner's words, then the assistant's reply; typed turns are the owner's too. */
-internal fun liveCaptions(transcripts: List<CallTranscript>, typed: List<String>): List<Caption> =
-    (transcripts.filter { it.text.isNotBlank() }.map { Caption(it.role == "user", it.text.trim()) } + typed.map { Caption(true, it) }).takeLast(2)
+/** Only the owner's final words are announced; an assistant reply or an owner line still being heard stays quiet. */
+internal fun captionAnnounces(caption: Caption): Boolean = caption.owner && caption.isFinal
+
+/** The call's newest two visible transcript rows above the text box. */
+internal fun liveCaptions(transcripts: List<CallTranscript>): List<Caption> =
+    transcripts.filter { it.text.isNotBlank() }.takeLast(2).map { Caption(it.role == "user", it.text.trim(), it.final, it.eventId) }
 
 /** What the orb in the text box shows: a tap to talk, then the conversation's own state; a tap on it while live ends the conversation. */
 internal enum class OrbFace { Talk, Connecting, Listening, Speaking, Working }
@@ -464,7 +488,7 @@ internal fun orbFace(live: Boolean, call: CallState): OrbFace = when {
     else -> when (presenceState(call)) {
         SphereState.Thinking -> OrbFace.Working
         SphereState.Speaking, SphereState.Streaming -> OrbFace.Speaking
-        else -> if (call.state == "connecting") OrbFace.Connecting else OrbFace.Listening
+        else -> if (call.linkPending) OrbFace.Connecting else OrbFace.Listening
     }
 }
 

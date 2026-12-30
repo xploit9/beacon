@@ -150,6 +150,7 @@ class NativeSocketBudgetTest {
                 replaced.dropLast(1).forEach { it.closeNative() }
                 assertEquals("only the current client's socket is left", 1, plugin.open.size)
                 assertEquals(1, NativeGateway.heldSockets(plugin.origin))
+                // S1's door answers a background poll for 2 s after a refusal (READ-1225 G2b); this ask is no poll, so it asks.
                 send.nativeRpc("session.active_list", json())
                 assertEquals(2, plugin.open.size)
             } finally { send.closeNative(); replaced.forEach { it.closeNative() }; plugin.client.closeNative() }

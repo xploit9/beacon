@@ -1,6 +1,11 @@
 @file:OptIn(androidx.compose.material3.ExperimentalMaterial3Api::class, androidx.compose.foundation.layout.ExperimentalLayoutApi::class)
 package dev.hermes.android.updates
 
+import dev.hermes.android.phone.joinDots
+
+import dev.hermes.android.ui.BeaconMotion
+import dev.hermes.android.ui.SettingsIconTile
+import androidx.compose.material.icons.rounded.AutoAwesome
 import android.content.Intent
 import android.net.Uri
 import android.provider.Settings
@@ -46,6 +51,15 @@ import dev.hermes.android.BuildConfig
 import dev.hermes.android.R
 import dev.hermes.android.data.BeaconClient
 import dev.hermes.android.ui.BeaconDustCore
+import dev.hermes.android.ui.BeaconLinks
+import dev.hermes.android.ui.BeaconDone
+import dev.hermes.android.ui.BeaconMeterKind
+import dev.hermes.android.ui.BeaconThread
+import dev.hermes.android.ui.fileBlockDirection
+import dev.hermes.android.ui.DialogEscapeHandler
+import dev.hermes.android.ui.GoldThread
+import dev.hermes.android.ui.installFailureText
+import dev.hermes.android.ui.agoText
 import dev.hermes.android.ui.SettingsAction
 import dev.hermes.android.ui.SettingsActionRow
 import dev.hermes.android.ui.SettingsDivider
@@ -60,12 +74,14 @@ import dev.hermes.android.ui.SettingsValueRow
 import dev.hermes.android.ui.rememberBeaconClock
 import dev.hermes.android.ui.rememberNativeMotionEnabled
 import dev.hermes.android.ui.rememberSettingsStatusPalette
+import dev.hermes.android.ui.uiLocale
 import dev.hermes.android.ui.uiText
 import kotlinx.coroutines.delay
 import java.time.Instant
 import java.time.ZoneId
 import java.time.format.DateTimeFormatter
 import java.time.format.FormatStyle
+import java.util.Locale
 import kotlin.math.sin
 
 /** Settings > App updates: GitHub's latest Beacon release, with the Beacon plugin that ships with it. */
@@ -83,8 +99,9 @@ import kotlin.math.sin
     val currentAbsent by rememberUpdatedState(pluginAbsent)
     LifecycleResumeEffect(context) {
         val allowed = alertsEnabled()
-        // Back from Android's permission pages: finish a waiting install, and tell the user now if alerts were just allowed.
-        if (allowed && !alertsAllowed) updates.checkNow() else updates.resume(onUpdateScreen = true)
+        // Back from Android's pages: check if due, and tell the user now if alerts were just allowed. Only the host answers the
+        // return from Android's install page, because it is the one place that knows whether Hermes has answered yet.
+        if (allowed && !alertsAllowed) updates.checkNow() else updates.checkIfDue(onUpdateScreen = true)
         // A restart Hermes refused while it was working goes ahead once Hermes is idle.
         updates.retryWaitingRestart(currentAccount, currentAbsent)
         alertsAllowed = allowed
@@ -94,10 +111,18 @@ import kotlin.math.sin
         AppUpdateContent(state, BuildConfig.VERSION_NAME, callBusy, now,
             onCheck = updates::checkNow,
             // While the row waits for a scheduled job the hero's only button is Update now (no step retry shows beside it): it forces.
-            onUpdate = { updates.startUpdate(account, pluginAbsent, forceRestart = state.plugin.status == PluginStatus.Waiting && state.plugin.scheduledJob) },
+            onUpdate = { updates.startUpdate(account, pluginAbsent,
+                forceRestart = state.plugin.status == PluginStatus.Waiting && (state.plugin.scheduledJob || state.plugin.whenFree)) },
+            onWhenFree = { updates.startUpdate(account, pluginAbsent, whenFree = true) },
             onRetry = { if (state.failure?.retriesCheck == true) updates.checkNow() else updates.startUpdate(account, pluginAbsent) },
             onCancel = updates::cancel,
+            // 172: the quiet second choice beside Try again when Hermes is out of reach.
+            onAppOnly = { updates.startUpdate(account, pluginAbsent = true, appOnly = true) },
+            // 304: one tap restores the previous stable plugin; Hermes' own answer lands on the row.
+            onGoBack = { updates.goBack(account, pluginAbsent) },
             onAllow = { context.startActivity(Intent(Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES, Uri.parse("package:${context.packageName}")).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)) },
+            // 226: the phone is full; Android's own storage page is where room is made.
+            onFreeSpace = { runCatching { context.startActivity(Intent(android.os.storage.StorageManager.ACTION_MANAGE_STORAGE).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)) } },
             alertsBlocked = state.supported && !alertsAllowed,
             onAllowAlerts = {
                 context.startActivity(Intent(Settings.ACTION_APP_NOTIFICATION_SETTINGS).putExtra(Settings.EXTRA_APP_PACKAGE, context.packageName))
@@ -116,13 +141,19 @@ import kotlin.math.sin
     onRetry: () -> Unit,
     onCancel: () -> Unit,
     onAllow: () -> Unit,
+    // 226: only the phone-full state offers it, so a caller that has no storage page to open can leave it out.
+    onFreeSpace: () -> Unit = {},
+    onWhenFree: () -> Unit = {},
     modifier: Modifier = Modifier,
     alertsBlocked: Boolean = false,
     onAllowAlerts: () -> Unit = {},
+    onAppOnly: () -> Unit = {},
+    onGoBack: () -> Unit = {},
 ) {
     val release = state.release
     val plugin = state.plugin
-    val fade = if (rememberNativeMotionEnabled()) 200 else 0
+    val locale = uiLocale()
+    val fade = if (rememberNativeMotionEnabled()) BeaconMotion.Standard else 0
     // Checking keeps the up-to-date hero, so nothing moves while it runs.
     val key = if (state.phase == UpdatePhase.Checking) UpdatePhase.Idle else state.phase
     // The hero's action is the screen's one primary action: a checklist then has no Try again of its own.
@@ -131,11 +162,30 @@ import kotlin.math.sin
     SettingsList(modifier.widthIn(max = 640.dp), testTag = "update-screen") {
         item(key = "hero") {
             Crossfade(key, animationSpec = tween(fade), label = "update-state") { phase ->
-                Box(Modifier.fillMaxWidth().testTag("update-state:${phase.name}")) { UpdateHero(state, phase, installed, callBusy, now, onCheck, onUpdate, onRetry, onCancel, onAllow) }
+                Box(Modifier.fillMaxWidth().testTag("update-state:${phase.name}")) { UpdateHero(state, phase, installed, callBusy, now, locale, onCheck, onUpdate, onRetry, onCancel, onAllow, onAppOnly, onFreeSpace, onWhenFree) }
             }
         }
-        if (state.supported && state.phase == UpdatePhase.Available && release != null && release.notes.isNotBlank()) item(key = "notes") {
-            SettingsSection(uiText("What's new"), testTag = "update-notes-section") { Box(Modifier.padding(16.dp)) { ReleaseNotes(release.notes) } }
+        // 392: a release's notes belong to that version, so they stay once the app is current. The card names the version and shows its first
+        // three bullets, the rest on Show more.
+        val notes = releaseNotesFor(state)
+        if (notes != null) item(key = "notes") {
+            val version = (release ?: state.latest)?.name.orEmpty()
+            SettingsSection(uiText("In version {0}").replace("{0}", version), testTag = "update-notes-section") { Box(Modifier.padding(16.dp)) { ReleaseNotes(notes, card = true) } }
+        }
+        if (release != null && state.skippedNotes.isNotEmpty()) item(key = "skipped-notes") {
+            SettingsSection(uiText("Skipped versions"), testTag = "update-skipped-notes") {
+                state.skippedNotes.forEachIndexed { index, skipped ->
+                    if (index > 0) SettingsDivider()
+                    Column(
+                        Modifier.fillMaxWidth().padding(16.dp).semantics(mergeDescendants = true) {}.testTag("update-skipped-notes-${skipped.version}"),
+                        verticalArrangement = Arrangement.spacedBy(6.dp),
+                    ) {
+                        Text("Beacon ${skipped.version}", // verbatim
+                            style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.SemiBold)
+                        if (skipped.notes.isNotBlank()) ReleaseNotes(skipped.notes)
+                    }
+                }
+            }
         }
         // While a component updates, its checklist stands in for its row: the same facts, step by step.
         val pluginChecklist = state.supported && state.pluginSteps.isNotEmpty()
@@ -147,7 +197,7 @@ import kotlin.math.sin
         if (appChecklist) item(key = "app-steps") {
             val total = release?.size ?: 0L
             StepsSection(uiText("App"), state.appSteps, "update-steps-app", doneDetail = release?.name.orEmpty(),
-                percent = if (total > 0) progressPercent(state.downloaded, total) else null,
+                percent = if (total > 0) formatPercent(progressPercent(state.downloaded, total), locale) else null,
                 said = said, onRetry = onUpdate.takeIf { stepperRetryShown(state, state.appSteps, hero) })
         }
         val showApp = !appChecklist
@@ -160,6 +210,12 @@ import kotlin.math.sin
                 if (showPlugin) {
                     if (showApp) SettingsDivider()
                     PluginComponentRow(plugin, showMessage = release != null)
+                    // 304: only a stable release older than the plugin Hermes runs; one tap and Hermes' own answer is the receipt.
+                    // The receipt stays after the restore, when nothing older than what Hermes runs is left to tap.
+                    if (plugin.canGoBack || plugin.back.stage != GoBackStage.Idle) {
+                        SettingsDivider()
+                        GoBackRow(plugin, onGoBack)
+                    }
                 }
             }
         }
@@ -178,7 +234,7 @@ import kotlin.math.sin
  * as the update passes each step. [percent] is the live download figure, shown on its step, and [doneDetail] the version the closing
  * Done row reports once everything finished. Each row is read as one node whose state ("Working", "Done"…) is its state description.
  */
-@Composable private fun StepsSection(title: String, rows: List<StepRow>, tag: String, doneDetail: String, percent: Int?, said: String, onRetry: (() -> Unit)?) {
+@Composable private fun StepsSection(title: String, rows: List<StepRow>, tag: String, doneDetail: String, percent: String?, said: String, onRetry: (() -> Unit)?) {
     // The dust only turns while a step runs; a finished or failed list is still.
     val clock = rememberBeaconClock(rememberNativeMotionEnabled() && rows.active != null)
     SettingsSection(title, testTag = tag) {
@@ -186,7 +242,7 @@ import kotlin.math.sin
             rows.forEachIndexed { index, row ->
                 val detail = when {
                     row.step.last && row.state == StepState.Done -> doneDetail
-                    row.step == UpdateStep.AppDownload && row.state == StepState.Active && percent != null -> "$percent%" // verbatim
+                    row.step == UpdateStep.AppDownload && row.state == StepState.Active -> percent.orEmpty()
                     else -> ""
                 }
                 StepItem(row.copy(note = visibleStepNote(row, said)), previous = index > 0, reached = index > 0 && rows[index - 1].state == StepState.Done, next = index < rows.lastIndex, detail = detail, clock = clock)
@@ -277,6 +333,24 @@ import kotlin.math.sin
         valueMaxLines = if (message != null) 2 else 1, testTag = "update-row-plugin")
 }
 
+/**
+ * 304: Go back under the plugin row: the version it restores, a working mark while Hermes installs it, then the receipt Hermes gave —
+ * its own words when it refused, and the version the plugin now runs when it did. A receipt outlives the action: nothing older is left
+ * to tap once the restore landed.
+ */
+@Composable private fun GoBackRow(plugin: PluginRow, onGoBack: () -> Unit) {
+    val back = plugin.back
+    val value = when {
+        back.reason.isNotBlank() -> back.reason
+        back.failure != null -> installFailureText(back.failure)
+        back.stage == GoBackStage.Failed && plugin.previous == null -> uiText("Hermes runs another version now.")
+        back.stage == GoBackStage.Done -> uiText("Restored {0}").replace("{0}", plugin.installed)
+        else -> plugin.previous?.version.orEmpty()
+    }
+    SettingsActionRow(uiText("Go back"), onGoBack, value = value, enabled = plugin.canGoBack,
+        busy = back.stage == GoBackStage.Installing, testTag = "update-plugin-go-back", valueMaxLines = 2)
+}
+
 /** The pill a plugin state wears: short words, the sentence behind them is [PluginRow.text]. */
 @Composable private fun pluginPill(status: PluginStatus): Pair<SettingsStatus, String> = when (status) {
     PluginStatus.Checking -> SettingsStatus.Working to uiText(PluginRow(status).text)
@@ -291,6 +365,9 @@ import kotlin.math.sin
     PluginStatus.Hidden -> SettingsStatus.Off to ""
 }
 
+/** 392: the plugin version the hero's chip states, and only while the app is current: mid-update the checklist says it once already. */
+internal fun pluginVersionChip(phase: UpdatePhase, plugin: PluginRow): String = if (phase == UpdatePhase.Idle) plugin.installed else ""
+
 /** What the hero says for one phase: the verdict pill, one line of fact, and at most one primary action. */
 private class HeroSpec(
     val status: SettingsStatus, val pill: String, val pillTag: String = "", val line: String = "", val lineTag: String = "",
@@ -301,30 +378,40 @@ private class HeroSpec(
 )
 
 @Composable private fun UpdateHero(
-    state: AppUpdateUi, phase: UpdatePhase, installed: String, callBusy: Boolean, now: Long,
+    state: AppUpdateUi, phase: UpdatePhase, installed: String, callBusy: Boolean, now: Long, locale: Locale,
     onCheck: () -> Unit, onUpdate: () -> Unit, onRetry: () -> Unit, onCancel: () -> Unit, onAllow: () -> Unit,
+    onAppOnly: () -> Unit = {},
+    onFreeSpace: () -> Unit = {},
+    onWhenFree: () -> Unit = {},
 ) {
     val release = state.release
-    val spec = heroSpec(state, phase, installed, callBusy, now, onCheck, onUpdate, onRetry, onCancel, onAllow)
+    val spec = heroSpec(state, phase, installed, callBusy, now, locale, onCheck, onUpdate, onRetry, onCancel, onAllow, onAppOnly, onFreeSpace, onWhenFree)
     SettingsStatusHero(spec.status, "Beacon ${release?.name ?: installed}", // verbatim
         line = spec.line, lineTestTag = spec.lineTag, painter = painterResource(R.drawable.ic_beacon_logo), testTag = "update-hero",
         meta = {
             if (spec.longLine.isNotBlank()) Text(spec.longLine, Modifier.fillMaxWidth().semantics { liveRegion = LiveRegionMode.Polite }.testTag("update-plugin-line"),
                 style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
             SettingsStatusPill(spec.status, spec.pill, testTag = spec.pillTag)
+            // 392: the plugin ships with this very release, so once the app is current its version sits beside the verdict as one chip.
+            pluginVersionChip(phase, state.plugin).takeIf(String::isNotBlank)?.let {
+                SettingsBadge(uiText("Plugin {0}").replace("{0}", it), testTag = "update-plugin-version")
+            }
             if (spec.callPill) SettingsStatusPill(SettingsStatus.Off, uiText(UpdateFailure.Call.text), testTag = "update-call-busy")
             // With a checklist on screen the running step carries the progress; the hero keeps its sentence.
             if (spec.working && heroBarShown(state)) {
-                if (spec.progress != null) LinearProgressIndicator(progress = { spec.progress }, modifier = Modifier.fillMaxWidth().testTag("update-progress"))
-                else LinearProgressIndicator(Modifier.fillMaxWidth().testTag("update-progress"))
+                if (spec.progress != null) BeaconThread(spec.progress, Modifier.fillMaxWidth(), testTag = "update-progress", kind = BeaconMeterKind.Progress)
+                else GoldThread(true, Modifier.fillMaxWidth(), testTag = "update-progress")
             }
         },
         primary = spec.primary, secondary = spec.secondary)
 }
 
 @Composable private fun heroSpec(
-    state: AppUpdateUi, phase: UpdatePhase, installed: String, callBusy: Boolean, now: Long,
+    state: AppUpdateUi, phase: UpdatePhase, installed: String, callBusy: Boolean, now: Long, locale: Locale,
     onCheck: () -> Unit, onUpdate: () -> Unit, onRetry: () -> Unit, onCancel: () -> Unit, onAllow: () -> Unit,
+    onAppOnly: () -> Unit = {},
+    onFreeSpace: () -> Unit = {},
+    onWhenFree: () -> Unit = {},
 ): HeroSpec {
     val release = state.release
     val plugin = state.plugin
@@ -334,6 +421,10 @@ private class HeroSpec(
         val label = uiText(which.label)
         when (which) {
             HeroPrimary.Allow -> SettingsAction(label, onAllow, testTag = "update-allow")
+            // 226: Android's own storage page, where room is made.
+            HeroPrimary.FreeSpace -> SettingsAction(label, onFreeSpace, testTag = "update-free-space")
+            // 263: Advanced Protection blocks the install; the release page is the one thing left to offer.
+            HeroPrimary.OpenRelease -> SettingsAction(label, { runCatching { uri.openUri(RELEASE_PAGE_URL) } }, testTag = "update-open-release")
             HeroPrimary.RetryFailed -> SettingsAction(label, onRetry, testTag = "update-retry")
             else -> SettingsAction(label, onUpdate, enabled = !callBusy, testTag = "update-primary")
         }
@@ -344,6 +435,8 @@ private class HeroSpec(
             HeroSecondary.Check -> SettingsAction(label, onCheck, enabled = state.phase != UpdatePhase.Checking, testTag = "update-check")
             HeroSecondary.Cancel -> SettingsAction(label, onCancel, testTag = "update-cancel")
             HeroSecondary.How -> SettingsAction(label, { runCatching { uri.openUri(RESTART_DASHBOARD_HELP_URL) } }, testTag = "update-restart-how")
+            HeroSecondary.AppOnly -> SettingsAction(label, onAppOnly, testTag = "update-app-only")
+            HeroSecondary.WhenFree -> SettingsAction(label, onWhenFree, enabled = !callBusy, testTag = "update-when-free")
         }
     }
     return when {
@@ -352,40 +445,43 @@ private class HeroSpec(
         plugin.status == PluginStatus.Updating -> HeroSpec(SettingsStatus.Working, uiText("Updating Beacon on Hermes…"), working = true)
         phase == UpdatePhase.Idle -> {
             val checking = state.phase == UpdatePhase.Checking
-            val ago = checkedAgo(state.checkedAt, now, uiText("just now"), uiText("{0} min ago"), uiText("{0} h ago"), uiText("{0} d ago"))
+            // Beacon's own words, not the phone's: an English phone showed an Arabic app "39 min. ago" (Root review, 15 Dec).
+            val ago = state.checkedAt.takeIf { it > 0L }?.let { agoText(now, it) }.orEmpty()
             HeroSpec(if (checking) SettingsStatus.Working else SettingsStatus.Ok, uiText(if (checking) "Checking for updates…" else "You're up to date"),
                 pillTag = if (checking) "update-checking" else "update-status",
                 line = if (checking || ago.isBlank()) "" else uiText("Checked {0}").replace("{0}", ago), lineTag = "update-checked",
                 secondary = secondary)
         }
-        phase == UpdatePhase.Available -> availableSpec(state, callBusy, primary, secondary)
+        phase == UpdatePhase.Available -> availableSpec(state, callBusy, primary, secondary, locale)
         phase == UpdatePhase.Downloading -> {
             val total = release?.size ?: 0L
             HeroSpec(SettingsStatus.Working, uiText("Downloading"),
-                line = if (total > 0) heroProgressLine(state, total, uiText("{0} of {1}")) else "", lineTag = "update-progress-text",
+                line = if (total > 0) heroProgressLine(state, total, uiText("{0} of {1}"), locale) else "", lineTag = "update-progress-text",
                 secondary = secondary,
                 progress = if (total > 0) progressPercent(state.downloaded, total) / 100f else null, working = true)
         }
         phase == UpdatePhase.Verifying -> HeroSpec(SettingsStatus.Working, uiText("Verifying"), working = true, secondary = secondary)
-        phase == UpdatePhase.Installing -> HeroSpec(SettingsStatus.Working, uiText("Installing…"), working = true)
+        // 257: an install approved at the tap waits for Beacon to leave the front, so the hero says that instead of working.
+        phase == UpdatePhase.Installing -> if (state.installsOnLeave) HeroSpec(SettingsStatus.Attention, uiText("Installs when you leave Beacon"))
+            else HeroSpec(SettingsStatus.Working, uiText("Installing…"), working = true)
         phase == UpdatePhase.NeedsPermission -> HeroSpec(SettingsStatus.Attention, uiText("Allow installs"), primary = primary)
-        else -> HeroSpec(SettingsStatus.Error, uiText("Failed"), line = uiText(state.failure?.text ?: UpdateFailure.Download.text), lineTag = "update-failure",
-            primary = primary)
+        else -> HeroSpec(SettingsStatus.Error, uiText("Failed"), line = failureWithTime(uiText(state.failure?.text ?: UpdateFailure.Download.text), state.failureTime), lineTag = "update-failure",
+            primary = primary, secondary = secondary)
     }
 }
 
 /** An app release is waiting, or only the plugin has something for the owner. */
-@Composable private fun availableSpec(state: AppUpdateUi, callBusy: Boolean, primary: SettingsAction?, secondary: SettingsAction?): HeroSpec {
+@Composable private fun availableSpec(state: AppUpdateUi, callBusy: Boolean, primary: SettingsAction?, secondary: SettingsAction?, locale: Locale): HeroSpec {
     val release = state.release
     val plugin = state.plugin
     if (release != null) {
-        val date = releaseDate(release.published)
-        val meta = listOfNotNull(date.takeIf(String::isNotBlank)?.let { day -> uiText("Released {0}").replace("{0}", day) }, formatSize(release.size)).joinToString(" · ")
-        return HeroSpec(SettingsStatus.Attention, uiText("Update available"), line = meta, lineTag = "update-meta", primary = primary, badge = true, callPill = callBusy)
+        val date = releaseDate(release.published, locale)
+        val meta = listOfNotNull(date.takeIf(String::isNotBlank)?.let { day -> uiText("Released {0}").replace("{0}", day) }, formatSize(release.size, locale)).joinDots()
+        return HeroSpec(SettingsStatus.Attention, uiText("Update available"), line = meta, lineTag = "update-meta", primary = primary, secondary = secondary, badge = true, callPill = callBusy)
     }
     val message = uiText(plugin.text)
     return when (plugin.status) {
-        PluginStatus.Restart -> HeroSpec(SettingsStatus.Attention, uiText("Restart needed"), primary = primary, callPill = callBusy)
+        PluginStatus.Restart -> HeroSpec(SettingsStatus.Attention, uiText("Restart needed"), primary = primary, secondary = secondary, callPill = callBusy)
         PluginStatus.RestartFailed -> HeroSpec(SettingsStatus.Error, uiText("Failed"), longLine = message, primary = primary, callPill = callBusy)
         PluginStatus.Failed -> HeroSpec(SettingsStatus.Error, uiText("Failed"), longLine = message, primary = primary, callPill = callBusy)
         // The plugin itself updated; only the dashboard restart is left, and the button asks for just that.
@@ -395,22 +491,41 @@ private class HeroSpec(
         PluginStatus.Waiting -> HeroSpec(SettingsStatus.Working, uiText("Waiting"), longLine = message, primary = primary, callPill = callBusy && primary != null)
         PluginStatus.DashboardRestart -> HeroSpec(SettingsStatus.Attention, uiText("Restart needed"), longLine = message, secondary = secondary)
         PluginStatus.Newer -> HeroSpec(SettingsStatus.Attention, uiText("Newer than app"), longLine = message)
-        else -> HeroSpec(SettingsStatus.Attention, uiText("Update available"), primary = primary, callPill = callBusy)
+        else -> HeroSpec(SettingsStatus.Attention, uiText("Update available"), primary = primary, secondary = secondary, callPill = callBusy)
     }
 }
 
-/** A few lines first, the rest on "Show more"; links open in the browser, over HTTPS only. */
-@Composable internal fun ReleaseNotes(notes: String) {
+/**
+ * A few lines first, the rest on "Show more"; links open over HTTPS only. [card] is the update page's own card (392): it folds after the
+ * third bullet, and each "• " line is a row with one neutral gold glyph, which TalkBack passes over for the note.
+ */
+@Composable internal fun ReleaseNotes(notes: String, card: Boolean = false) {
     val uri = LocalUriHandler.current
     val primary = MaterialTheme.colorScheme.primary
     val text = remember(notes, primary) { releaseNotesText(notes, primary) { link -> if (link.startsWith("https://")) runCatching { uri.openUri(link) } } }
+    val teaser = remember(text, card) { if (card) releaseNotesTeaser(text) else text }
     var expanded by rememberSaveable(notes) { mutableStateOf(false) }
     var overflows by remember(notes) { mutableStateOf(false) }
-    Column(Modifier.testTag("update-notes")) {
-        Text(text, style = MaterialTheme.typography.bodyMedium, maxLines = if (expanded) Int.MAX_VALUE else 5, overflow = TextOverflow.Ellipsis,
-            onTextLayout = { if (!expanded) overflows = it.hasVisualOverflow })
-        if (overflows || expanded) TextButton(onClick = { expanded = !expanded }, modifier = Modifier.heightIn(min = 48.dp).testTag("update-notes-more")) {
-            Text(uiText(if (expanded) "Show less" else "Show more"))
+    // 392: the notes keep their own direction in any app language, so English punctuation stays at its end in an Arabic app.
+    CompositionLocalProvider(LocalLayoutDirection provides fileBlockDirection("md", text)) {
+        Column(Modifier.testTag("update-notes")) {
+            val shown = if (expanded) text else teaser
+            val rows = card && text.text.lineSequence().any { it.startsWith("• ") }
+            if (rows) Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                var start = 0
+                for (line in shown.text.split('\n')) {
+                    val part = shown.subSequence(start, start + line.length)
+                    start += line.length + 1
+                    if (line.startsWith("• ")) Row(Modifier.semantics(mergeDescendants = true) {}, horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+                        SettingsIconTile(Icons.Rounded.AutoAwesome, Modifier.testTag("update-note-glyph"), size = 28.dp)
+                        Text(part.subSequence(2, part.length), Modifier.weight(1f).padding(top = 4.dp), style = MaterialTheme.typography.bodyMedium)
+                    } else if (line.isNotBlank()) Text(part, style = MaterialTheme.typography.bodyMedium)
+                }
+            } else Text(shown, style = MaterialTheme.typography.bodyMedium, maxLines = if (expanded) Int.MAX_VALUE else 5, overflow = TextOverflow.Ellipsis,
+                onTextLayout = { if (!expanded) overflows = it.hasVisualOverflow })
+            if (overflows || teaser.length < text.length || expanded) TextButton(onClick = { expanded = !expanded }, modifier = Modifier.heightIn(min = 48.dp).testTag("update-notes-more")) {
+                Text(uiText(if (expanded) "Show less" else "Show more"))
+            }
         }
     }
 }
@@ -418,26 +533,34 @@ private class HeroSpec(
 /** "Updated to <version>" with What's new, once, on the first launch after the update. */
 @Composable internal fun UpdatedSheet(notice: UpdatedNotice, onDone: () -> Unit) {
     ModalBottomSheet(onDismissRequest = onDone, sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true), modifier = Modifier.testTag("update-updated-sheet")) {
+        DialogEscapeHandler(onDismiss = onDone)
         Column(Modifier.fillMaxWidth().verticalScroll(rememberScrollState()).padding(start = 24.dp, end = 24.dp, bottom = 24.dp), verticalArrangement = Arrangement.spacedBy(16.dp)) {
-            Text("${uiText("Updated to")} ${notice.name}", Modifier.testTag("update-updated-title"), style = MaterialTheme.typography.titleLarge)
+            BeaconDone("${uiText("Updated to")} ${notice.name}", Modifier.fillMaxWidth(), testTag = "update-updated-complete", titleTag = "update-updated-title")
             if (notice.notes.isNotBlank()) Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
                 Text(uiText("What's new"), style = MaterialTheme.typography.bodyMedium, fontWeight = FontWeight.SemiBold)
-                ReleaseNotes(notice.notes)
+                // 83: a sheet is its own window, so it asks for Beacon's tab again.
+                BeaconLinks { ReleaseNotes(notice.notes) }
             }
             Button(onClick = onDone, modifier = Modifier.fillMaxWidth().heightIn(min = 52.dp).testTag("update-updated-done")) { Text(uiText("Done")) }
         }
     }
 }
 
-/** Mounted once at the app's root: shows the "Updated" sheet and, each time Beacon comes back on screen, finishes a waiting install, checks if due, and restarts Hermes once it is idle. */
+/**
+ * Mounted once at the app's root: shows the "Updated" sheet and, each time Beacon comes back on screen, answers the return from
+ * Android's pages, finishes a waiting install, and restarts Hermes once it is idle. 279: [client] is the account's connection only
+ * after Hermes has answered the bootstrap, so the return does not start the plugin step for an account that is not the update's.
+ */
 @Composable internal fun AppUpdateHost(updates: UpdateManager, client: BeaconClient? = null, pluginAbsent: Boolean = false) {
     val state by updates.state.collectAsStateWithLifecycle()
     val currentClient by rememberUpdatedState(client)
     val currentAbsent by rememberUpdatedState(pluginAbsent)
-    LifecycleResumeEffect(updates) { updates.resume(); updates.retryWaitingRestart(currentClient, currentAbsent); onPauseOrDispose { } }
+    LifecycleResumeEffect(updates, client != null) {
+        updates.resume(currentClient, currentAbsent); updates.retryWaitingRestart(currentClient, currentAbsent); onPauseOrDispose { }
+    }
     state.updated?.let { UpdatedSheet(it, updates::dismissUpdated) }
 }
 
-private fun releaseDate(iso: String): String = runCatching {
-    Instant.parse(iso).atZone(ZoneId.systemDefault()).format(DateTimeFormatter.ofLocalizedDate(FormatStyle.MEDIUM))
+private fun releaseDate(iso: String, locale: java.util.Locale): String = runCatching {
+    Instant.parse(iso).atZone(ZoneId.systemDefault()).format(DateTimeFormatter.ofLocalizedDate(FormatStyle.MEDIUM).withLocale(locale))
 }.getOrDefault("")

@@ -42,7 +42,7 @@ class PersistentSignInTest {
             assertNotNull(recreated.read(origin).cachedScopeFor(origin, false))
             val version = recreated.authorityEpoch.readVersion()
             recreated.remove(origin)
-            assertFalse(recreated.persistIfUnchanged(auth, version))
+            assertNull(recreated.persistWithAdmissionIfUnchanged(auth, version))
             assertTrue(AuthStore(context, AppCipher()).read(origin).cookies.isEmpty())
         } finally { first.remove(origin) }
     }

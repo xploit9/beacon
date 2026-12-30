@@ -47,4 +47,27 @@ class ProfileTitleTest {
         assertEquals("Work", profileTitle("work", profiles, "", ""))
         assertEquals("", profileTitle("", emptyList(), "", ""))
     }
+
+    @Test fun checkingForAnotherProfileWithTheSameTitleDoesNotRescanTheListPerRow() {
+        var reads = 0
+        val rows = object : AbstractList<org.json.JSONObject>() {
+            override val size = profiles.size
+            override fun get(index: Int) = profiles[index].also { reads++ }
+        }
+        assertEquals("Research", distinctProfileTitle("research", rows, "Beacon", "default"))
+        assertEquals(2 * rows.size, reads)
+    }
+
+    @Test fun theFirstListingOfARepeatedIdStillSuppliesItsName() {
+        val rows = profiles + json("name" to "work", "display_name" to "Coder")
+        assertEquals("Coder", distinctProfileTitle("coder", rows, "Beacon", "default"))
+        assertEquals("Work", distinctProfileTitle("work", rows, "Beacon", "default"))
+    }
+
+    /** Two names that differ only in their capitals read the same, so both say the id. */
+    @Test fun namesThatDifferOnlyInCapitalsAreToldApart() {
+        val rows = listOf(json("name" to "coder"), json("name" to "work", "display_name" to "CODER"))
+        assertEquals("Coder (coder)", distinctProfileTitle("coder", rows, "Beacon", "default"))
+        assertEquals("CODER (work)", distinctProfileTitle("work", rows, "Beacon", "default"))
+    }
 }

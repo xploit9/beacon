@@ -62,7 +62,7 @@ internal var attachmentSilenceMs = 60_000L
  * The file a frame carries: [field] of its params holds [prefix] and then the file's base64 (data_url: "data:<type>;base64,"; content_base64: ""), read and
  * encoded from [file] as it goes, or already encoded ([base64], a small file kept in the draft as base64).
  */
-internal class InlineFile(val file: File?, val field: String, val prefix: String, val base64: String? = null) {
+internal class InlineFile(val file: File?, val field: String, val prefix: String, val base64: String? = null, val progressKey: String? = null) {
     init { require((file == null) != (base64 == null)) { "Invalid inline file" } }
     /** The length of the file's base64. */
     val encodedLength: Long get() = base64?.length?.toLong() ?: base64Length(file!!.length())
@@ -76,10 +76,11 @@ internal fun inlineFrameBytes(envelope: JSONObject, inline: InlineFile): Long {
 
 internal fun base64Length(bytes: Long) = (bytes + 2) / 3 * 4
 
-/** The header piece of a file frame: PIECE_HEAD, then {"head", "tail", "body"} (the frame's text before and after the file's base64, the base64's length). */
-private fun inlineFrameHeader(envelope: JSONObject, inline: InlineFile, encodedLength: Long): ByteArray {
+/** PIECE_HEAD with the frame's ends, base64 length, and the start offset when both endpoints support resume. */
+private fun inlineFrameHeader(envelope: JSONObject, inline: InlineFile, encodedLength: Long, offset: Long?): ByteArray {
     val (head, tail) = inlineFrameEnds(envelope, inline)
     val header = JSONObject().put("head", String(head, Charsets.UTF_8)).put("tail", String(tail, Charsets.UTF_8)).put("body", encodedLength)
+    if (offset != null) header.put("offset", offset)
     return byteArrayOf(PIECE_HEAD) + header.toString().toByteArray(Charsets.UTF_8)
 }
 
@@ -164,23 +165,25 @@ internal open class PieceSizer(cap: Int = ATTACHMENT_PIECE_BYTES, private val no
 }
 
 /**
- * Streams the frame for [inline] to [send]: its header (PIECE_HEAD), then the file's base64 in pieces [sizer] sizes (each led by PIECE_MORE, the last by
- * PIECE_LAST), reading and encoding the file as it goes. [acked] is how much of the base64 the plugin says it holds. Before each piece it waits ([pause])
- * while [queued] says more than [queueBytes] is still in OkHttp's queue, or while [sizer] says enough is on the way, and only then sizes the piece, from the
- * latest acknowledgment; after the last piece, it waits until the plugin holds it all, so the answer's wait starts once the file is there. Returns false when [send] refused a piece, or when [answered] says the request was
- * answered before its last piece (the plugin answers "busy" at the header when it cannot take the file now, "stalled" when it gave up on it); the caller
- * then ends that file's socket (the plugin drops what it held). Throws when the file changed size while it was read, or what [pause] throws (a connection that failed).
+ * Streams the header and base64 pieces for [inline]. A nonzero [offset] needs an acknowledgment before any of the suffix is sent.
+ * [acked] drives [sizer] and the final wait. [queueBytes] bounds the amount queued to the socket.
+ * Returns false if [send] refuses a piece or [answered] reports an early response. Propagates a file read or [pause] failure.
  */
 internal suspend fun streamInlineFrame(envelope: JSONObject, inline: InlineFile, send: (ByteString) -> Boolean, queued: () -> Long,
     pause: suspend () -> Unit, acked: () -> Long, answered: () -> Boolean = { false }, sizer: PieceSizer = PieceSizer(),
-    queueBytes: Long = ATTACHMENT_QUEUE_BYTES): Boolean {
+    queueBytes: Long = ATTACHMENT_QUEUE_BYTES, offset: Long? = null): Boolean {
     val fileSize = inline.file?.let { withContext(Dispatchers.IO) { it.length() } }
     val total = fileSize?.let(::base64Length) ?: inline.encodedLength
     val piece = ByteArray(1 + sizer.cap)
     var target = 0
     var filled = 1
-    var sent = 0L
-    fun held(): Long = minOf(acked(), sent).also(sizer::acked)
+    val start = offset ?: 0L
+    require(start == 0L || start in 1L until total) { "Invalid attachment offset" }
+    var sent = start
+    fun held(): Long = acked().coerceIn(start, sent).also { held ->
+        sizer.acked(held - start)
+        inline.progressKey?.let { UploadProgressStore.progress(it, held, total) }
+    }
     // Waits until the next piece may go, then sizes it.
     suspend fun room(): Boolean {
         while (true) {
@@ -201,8 +204,8 @@ internal suspend fun streamInlineFrame(envelope: JSONObject, inline: InlineFile,
         filled = 1
         return true
     }
-    suspend fun write(bytes: ByteArray, count: Int): Boolean {
-        var at = 0
+    suspend fun write(bytes: ByteArray, count: Int, skip: Int = 0): Boolean {
+        var at = skip
         while (at < count) {
             if (filled - 1 >= target) { if (!emit(PIECE_MORE) || !room()) return false }
             val n = minOf(count - at, 1 + target - filled)
@@ -211,12 +214,16 @@ internal suspend fun streamInlineFrame(envelope: JSONObject, inline: InlineFile,
         }
         return true
     }
-    if (!send(inlineFrameHeader(envelope, inline, total).toByteString())) return false
+    if (!send(inlineFrameHeader(envelope, inline, total, offset).toByteString())) return false
+    while (start > 0 && acked() != start) {
+        if (answered()) return false
+        pause()
+    }
     if (!room()) return false
     val encoded = inline.base64
     if (encoded != null) {
         val chunk = ByteArray(64 * 1024)
-        var at = 0
+        var at = start.toInt()
         while (at < encoded.length) {
             val n = minOf(chunk.size, encoded.length - at)
             for (i in 0 until n) chunk[i] = encoded[at + i].code.toByte()
@@ -229,15 +236,19 @@ internal suspend fun streamInlineFrame(envelope: JSONObject, inline: InlineFile,
             val encoder = java.util.Base64.getEncoder()
             val chunk = ByteArray(3 * 64 * 1024)
             val out = ByteArray(4 * 64 * 1024)
-            var read = 0L
+            // Seek to the raw group containing the first base64 byte still needed.
+            var read = start / 4 * 3
+            var skip = (start % 4).toInt()
             requireNotNull(inline.file).inputStream().use { input ->
+                if (read > 0) input.channel.position(read)
                 while (true) {
                     val n = readUpTo(input, chunk)
                     if (n <= 0) break
                     read += n
                     if (read > expected) throw NativeTurnNotSent(KEPT_ATTACHMENT_MISSING)
                     val count = if (n == chunk.size) encoder.encode(chunk, out) else encoder.encode(chunk.copyOf(n), out)
-                    if (!write(out, count)) return@withContext false
+                    if (!write(out, count, skip)) return@withContext false
+                    skip = 0
                     if (n < chunk.size) break
                 }
             }

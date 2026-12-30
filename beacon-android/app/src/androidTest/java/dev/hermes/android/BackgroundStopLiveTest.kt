@@ -95,9 +95,8 @@ class BackgroundStopLiveTest {
         compose.onNodeWithTag("chat-activity-stop-${target.id}").performScrollTo().assertIsDisplayed()
         capture("background-stop-running")
         compose.onNodeWithTag("chat-activity-stop-${target.id}").performClick()
-        compose.onNodeWithText("Stop this background process?").assertIsDisplayed()
-        capture("background-stop-confirm")
-        compose.onNodeWithTag("chat-activity-stop-confirm").performClick()
+        compose.onNodeWithText("Undo").assertIsDisplayed()
+        capture("background-stop-undo")
         withTimeout(90_000) {
             while (true) {
                 val current = fetchBackgroundActivity(client, profile, session)

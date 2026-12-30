@@ -12,7 +12,7 @@ internal data class SecureContext(val scope: Scope?, val originGeneration: Int, 
 /**
  * Hermes' open questions (a login to save, a code, a manager to unlock) while the person may be away. A prompt that cannot be shown
  * yet (app in the background, phone locked) is held, never answered: Hermes keeps asking until its own timeout, and the person is told
- * once. Only an explicit "no", a sign-out or a change of account/profile/chat answers it empty.
+ * once. Leaving a chat skips its shown sheet, not a question already held for later.
  */
 internal class SecurePromptKeeper(
     /** Sends [value] for [prompt]; an empty value skips it. Returns whether Hermes took it. */
@@ -22,7 +22,7 @@ internal class SecurePromptKeeper(
 ) {
     var shown: SecurePrompt? = null
         private set
-    // The held questions the person was told about, by key. There is one notice for all of them.
+    // The held questions the person was told about, by key.
     private val noticed = LinkedHashMap<String, SecurePrompt>()
     // Hermes' request id is the same when the question returns on a new connection; the connection marker is not.
     private fun key(prompt: SecurePrompt) = securePromptQuestionKey(prompt)
@@ -38,14 +38,12 @@ internal class SecurePromptKeeper(
         if (noticed.size > 64) noticed.remove(noticed.keys.first())
     }
 
-    /** Held questions Hermes no longer asks (an interrupted turn withdrew them). The one notice goes with the last of them. */
-    private fun forgetHeld(gone: List<String>) {
-        val last = gone.mapNotNull { noticed.remove(it) }.lastOrNull() ?: return
-        if (noticed.isEmpty()) clearNotice(last)
-    }
+    /** Only the questions Hermes no longer asks lose their notices. */
+    private fun forgetHeld(gone: List<String>) { gone.forEach { noticed.remove(it)?.let(clearNotice) } }
 
     private fun drop(prompt: SecurePrompt, ctx: SecureContext) {
         if (shown == prompt) shown = null
+        noticed.remove(key(prompt))
         clearNotice(prompt)
         // Hermes' own time ran out: nothing is waiting. Anything else (signed out, another chat) is told "skip".
         if (ctx.now < prompt.expiresAt) answer(prompt, "")
@@ -54,8 +52,6 @@ internal class SecurePromptKeeper(
     private fun show(prompt: SecurePrompt) {
         shown = prompt
         unlistedSince = 0L
-        noticed.remove(key(prompt))
-        clearNotice(prompt)
     }
 
     /** One prompt has just arrived. */
@@ -75,7 +71,7 @@ internal class SecurePromptKeeper(
     fun settle(open: List<SecurePrompt>, ctx: SecureContext, linkLive: Boolean = true) {
         // This chat's list is the whole truth for this chat only: a question held for another chat is not withdrawn by it.
         val listed = open.mapTo(HashSet<String>()) { key(it) }
-        forgetHeld(noticed.filter { (key, held) -> held.scope == ctx.scope && key !in listed }.keys.toList())
+        forgetHeld(noticed.filter { (key, held) -> held.expiresAt <= ctx.now || linkLive && held.scope == ctx.scope && key !in listed }.keys.toList())
         // What the person typed lives in the sheet, so the sheet is not taken away by a gap between connections: it stays while the stream
         // reconnects and is replaced by the same question when it comes back on the new connection. Only a live listing that keeps
         // missing it for a moment (Hermes answered or withdrew it) takes it down.
@@ -114,19 +110,19 @@ internal class SecurePromptKeeper(
     /** The person pressed Cancel. */
     fun cancel(prompt: SecurePrompt) {
         if (shown == prompt) shown = null
-        clearNotice(prompt)
-        answer(prompt, "")
+        if (answer(prompt, "")) finished(prompt)
     }
 
     /** The person answered; the sheet already sent it. */
     fun finished(prompt: SecurePrompt) {
         if (shown == prompt) shown = null
+        noticed.remove(key(prompt))
         clearNotice(prompt)
     }
 
     /** Hermes withdrew or answered it elsewhere. */
     fun withdrawn(scope: Scope, id: String, method: String) {
-        shown?.takeIf { it.scope == scope && it.id == id && it.method == method }?.let { shown = null; clearNotice(it) }
+        shown?.takeIf { it.scope == scope && it.id == id && it.method == method }?.let { shown = null }
         forgetHeld(noticed.filter { (_, held) -> held.scope == scope && held.id == id && held.method == method }.keys.toList())
     }
 
@@ -136,6 +132,9 @@ internal class SecurePromptKeeper(
      */
     fun release(scope: Scope) { if (shown?.scope == scope) unlistedSince = 0L }
 
-    /** Sign-out or a switch of account: whatever is on screen is skipped. */
-    fun clear() { shown?.let { shown = null; clearNotice(it); answer(it, "") }; noticed.clear() }
+    /** A different chat closes the shown sheet. A held question outlives both chat and profile changes. */
+    fun clear(keep: Scope? = null, account: Scope? = keep) {
+        shown?.takeUnless { it.scope == keep }?.let(::cancel)
+        forgetHeld(noticed.filterValues { account == null || !it.scope.sameAccount(account) }.keys.toList())
+    }
 }

@@ -1,7 +1,13 @@
 package dev.hermes.android.data
 
+import kotlinx.coroutines.runBlocking
 import okhttp3.Dns
 import okhttp3.HttpUrl.Companion.toHttpUrl
+import okhttp3.MediaType.Companion.toMediaType
+import okhttp3.ResponseBody
+import okhttp3.ResponseBody.Companion.toResponseBody
+import okio.Buffer
+import java.io.ByteArrayOutputStream
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertThrows
@@ -12,6 +18,52 @@ import java.net.InetAddress
 import java.net.UnknownHostException
 
 class ExternalMediaSecurityTest {
+    @Test fun videoResponsesStreamOnlySupportedTypesAndRespectBothLimits() {
+        val data = ByteArray(64 * 1024) { 0x41 }
+        for (mime in listOf("video/mp4", "application/octet-stream")) {
+            val output = ByteArrayOutputStream()
+            runBlocking {
+                assertEquals(mime, copyExternalMediaBody(data.toResponseBody(mime.toMediaType()), output,
+                    data.size.toLong(), video = true))
+            }
+            assertTrue(data.contentEquals(output.toByteArray()))
+        }
+        val output = ByteArrayOutputStream()
+        assertThrows(IllegalArgumentException::class.java) {
+            runBlocking { copyExternalMediaBody(data.toResponseBody("image/png".toMediaType()), output, data.size.toLong(), video = true) }
+        }
+        assertThrows(ExternalVideoPreviewRequired::class.java) {
+            runBlocking { copyExternalMediaBody(data.toResponseBody("video/mp4".toMediaType()), output, data.size.toLong(), video = false) }
+        }
+        val limit = 32L * 1024
+        assertThrows(IllegalArgumentException::class.java) {
+            runBlocking { copyExternalMediaBody(data.toResponseBody("video/mp4".toMediaType()), output, limit, video = true) }
+        }
+        assertEquals(0, output.size())
+        val unannounced = object : ResponseBody() {
+            override fun contentType() = "video/mp4".toMediaType()
+            override fun contentLength() = -1L
+            override fun source() = Buffer().write(data)
+        }
+        assertThrows(IllegalArgumentException::class.java) {
+            runBlocking { copyExternalMediaBody(unannounced, output, limit, video = true) }
+        }
+        assertEquals(limit, output.size().toLong())
+    }
+
+    @Test fun aRecordingBehindALinkPlaysAsItIsReadAndIsStillSavedWhole() {
+        val data = ByteArray(64 * 1024) { 0x41 }
+        val read = ByteArrayOutputStream()
+        val answered = assertThrows(ExternalVideoPreviewRequired::class.java) {
+            runBlocking { copyExternalMediaBody(data.toResponseBody("audio/mpeg".toMediaType()), read, data.size.toLong(), video = false) }
+        }
+        assertEquals("audio/mpeg", answered.mime)
+        assertEquals("nothing of it is loaded for the preview", 0, read.size())
+        val saved = ByteArrayOutputStream()
+        runBlocking { copyExternalMediaBody(data.toResponseBody("audio/mpeg".toMediaType()), saved, data.size.toLong(), video = true) }
+        assertTrue(data.contentEquals(saved.toByteArray()))
+    }
+
     private fun address(value: String) = InetAddress.getByName(value)
     private fun mappedIpv4(value: String): InetAddress {
         val bytes = ByteArray(16).apply {

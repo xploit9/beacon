@@ -1,15 +1,23 @@
 package dev.hermes.android.ui.vault
 
 import androidx.activity.ComponentActivity
+import androidx.compose.ui.autofill.ContentType
 import androidx.compose.ui.semantics.SemanticsProperties
 import androidx.compose.ui.test.*
 import androidx.compose.ui.test.junit4.createAndroidComposeRule
 import androidx.compose.ui.unit.dp
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleOwner
+import androidx.lifecycle.LifecycleRegistry
 import dev.hermes.android.BeaconViewModel
 import dev.hermes.android.NativeExperienceFixture
 import dev.hermes.android.core.json
 import dev.hermes.android.core.rows
 import dev.hermes.android.core.string
+import dev.hermes.android.data.VAULT_USAGE_KEY
+import org.json.JSONArray
+import org.json.JSONObject
+import java.util.concurrent.CopyOnWriteArrayList
 import org.junit.Assert.*
 import org.junit.Rule
 import org.junit.Test
@@ -25,6 +33,11 @@ class NativeVaultPageUiTest {
     private fun await(condition: () -> Boolean) = compose.waitUntil(15_000, condition)
     private fun shown(tag: String) = compose.onAllNodesWithTag(tag).fetchSemanticsNodes().isNotEmpty()
     private fun usable(tag: String) = shown(tag) && runCatching { compose.onNodeWithTag(tag).assertIsEnabled() }.isSuccess
+    /** Row 85: the three adds sit in the round button's menu. */
+    private fun openAdd(tag: String) {
+        compose.onNodeWithTag("vault-add").performClick()
+        compose.onNodeWithTag(tag).performClick()
+    }
     private fun openVault(vm: BeaconViewModel) {
         compose.runOnIdle { vm.navigate("Vault") }
         await { shown("vault-page") }
@@ -35,7 +48,64 @@ class NativeVaultPageUiTest {
     }
     private fun masked(tag: String) = compose.onNodeWithTag(tag).assert(SemanticsMatcher.keyIsDefined(SemanticsProperties.Password))
     private fun plain(tag: String) = compose.onNodeWithTag(tag).assert(SemanticsMatcher("is not a password field") { SemanticsProperties.Password !in it.config })
+    private fun contentType(tag: String) = compose.onNodeWithTag(tag).fetchSemanticsNode().config[SemanticsProperties.ContentType]
     private fun lastCall(fixture: NativeExperienceFixture, method: String) = fixture.vaultCalls.last { it.first == method }.second
+
+    @Test fun usedCardShowsPhoneUseAndSite() = harness.run { vm, fixture ->
+        val id = "synthetic-card"
+        fixture.vaultItems.computeIfAbsent("default") { CopyOnWriteArrayList() }.add(
+            json("id" to id, "kind" to "payment", "label" to "Example card", "origin" to "")
+        )
+        openVault(vm)
+        await { shown("vault-item:$id") }
+        compose.runOnIdle {
+            vm.screens.set(fixture.scope, VAULT_USAGE_KEY, JSONObject().put("uses", JSONArray().put(
+                JSONObject().put("item_id", id).put("at", System.currentTimeMillis()).put("where", "example.com")
+            )))
+        }
+        compose.onNodeWithTag("vault-item:$id").performClick()
+        compose.onNodeWithText("Last used on this phone", substring = true).assertExists()
+        compose.onNodeWithText("Where used example.com").assertExists()
+    }
+
+    /** 143: Replace starts from the item's own label and site, sends only what changed, shows it after, and a refusal keeps the item. */
+    @Test fun replaceSendsOnlyWhatChangedAndARefusalKeepsTheItem() = harness.run { vm, fixture ->
+        val id = fixture.seedVaultLogin("default", "Example login", "https://example.test", mail)
+        openVault(vm)
+        await { shown("vault-item:$id") }
+        compose.onNodeWithTag("vault-item:$id").performClick()
+        compose.onNodeWithText("Replace").performClick()
+        await { shown("vault-field:label") }
+        assertEquals("Example login", displayed("vault-field:label"))
+        assertEquals("example.test", displayed("vault-field:site"))
+        assertEquals("A stored password is never filled back in", "", displayed("vault-field:password"))
+        compose.onNodeWithTag("vault-field:label").performTextClearance()
+        compose.onNodeWithTag("vault-field:label").performTextInput("Renamed login")
+        compose.onNodeWithTag("vault-field:site").performTextClearance()
+        compose.onNodeWithTag("vault-field:site").performTextInput("renamed.test")
+        compose.onNodeWithTag("vault-field:password").performTextInput("synthetic-new-password")
+        compose.onNodeWithTag("vault-submit").performClick()
+        await { fixture.vaultCalls.any { it.first == "vault.update" } }
+        val sent = lastCall(fixture, "vault.update")
+        assertEquals(id, sent.string("id"))
+        assertEquals("Renamed login", sent.string("label"))
+        assertEquals("https://renamed.test", sent.string("origin"))
+        assertEquals("synthetic-new-password", sent.getJSONObject("secret").string("password"))
+        assertFalse("An untouched identifier stays out of the request", sent.getJSONObject("secret").has("identifier"))
+        await { shown("vault-item:$id") && runCatching { compose.onNodeWithTag("vault-item:$id").assertTextContains("Renamed login", substring = true) }.isSuccess }
+        compose.onNodeWithTag("vault-item:$id").assertTextContains("renamed.test", substring = true)
+
+        fixture.vaultUpdateFailure = "no vault item with id '$id'"
+        compose.onNodeWithTag("vault-item:$id").performClick()
+        compose.onNodeWithText("Replace").performClick()
+        await { shown("vault-field:label") }
+        compose.onNodeWithTag("vault-field:label").performTextClearance()
+        compose.onNodeWithTag("vault-field:label").performTextInput("Second name")
+        compose.onNodeWithTag("vault-submit").performClick()
+        await { compose.onAllNodesWithText("Hermes couldn't save that. Check the details.").fetchSemanticsNodes().isNotEmpty() }
+        compose.onAllNodesWithText("Second name").assertCountEquals(0)
+        compose.onNodeWithTag("vault-item:$id").assertTextContains("Renamed login", substring = true)
+    }
 
     @Test fun theVaultListsOnlyThisProfilesItemsWithTheirSourceAnd2faBadgeAndNamesTheProfile() = harness.run(configure = {
         profileDisplayNames = mapOf("default" to "Personal profile", "coder" to "Code profile")
@@ -63,8 +133,8 @@ class NativeVaultPageUiTest {
 
     @Test fun addLoginMasksEverySecretAndSendsExactlyWhatHermesTakes() = harness.run { vm, fixture ->
         openVault(vm)
-        await { usable("vault-add-login") }
-        compose.onNodeWithTag("vault-add-login").performClick()
+        await { usable("vault-add") }
+        openAdd("vault-add-login")
         await { shown("vault-field:site") }
         plain("vault-field:site"); plain("vault-field:identifier"); masked("vault-field:password"); masked("vault-field:otp_secret")
         compose.onNodeWithTag("vault-field:site").performTextInput("github.com/login")
@@ -96,17 +166,21 @@ class NativeVaultPageUiTest {
 
     @Test fun anAddressShowsPlainTextAndTheEyeRevealsOneSecretAtATime() = harness.run { vm, _ ->
         openVault(vm)
-        await { usable("vault-add-address") }
-        compose.onNodeWithTag("vault-add-address").performClick()
+        await { usable("vault-add") }
+        openAdd("vault-add-address")
         await { shown("vault-field:address_line1") }
+        assertEquals(ContentType.AddressStreet, contentType("vault-field:address_line1"))
         compose.onNodeWithTag("vault-field:address_line1").performTextInput("1 Example Street")
         assertEquals("1 Example Street", compose.onNodeWithTag("vault-field:address_line1").fetchSemanticsNode().config[SemanticsProperties.EditableText].text)
         assertFalse("An address has no eye button", shown("vault-eye:address_line1"))
         compose.onNodeWithTag("vault-field:address_line1").assert(SemanticsMatcher("is not a password field") { SemanticsProperties.Password !in it.config })
         compose.onNodeWithText("Cancel").performClick()
-        await { usable("vault-add-card") }
-        compose.onNodeWithTag("vault-add-card").performClick()
+        await { usable("vault-add") }
+        openAdd("vault-add-card")
         await { shown("vault-field:card_number") }
+        assertEquals(ContentType.CreditCardNumber, contentType("vault-field:card_number"))
+        assertEquals(ContentType.CreditCardExpirationDate, contentType("vault-field:expiry"))
+        assertEquals(ContentType.CreditCardSecurityCode, contentType("vault-field:cvc"))
         for (key in listOf("card_number", "cvc")) {
             masked("vault-field:$key")
             compose.onNodeWithTag("vault-eye:$key").assertContentDescriptionEquals(if (key == "cvc") "Show security code" else "Show card number").assertHeightIsAtLeast(48.dp).assertWidthIsAtLeast(48.dp)
@@ -114,15 +188,15 @@ class NativeVaultPageUiTest {
         compose.onNodeWithTag("vault-field:card_number").performTextInput("4242424242424242")
         assertFalse("Typed card number is hidden", displayed("vault-field:card_number").contains("4242"))
         compose.onNodeWithTag("vault-eye:card_number").performClick()
-        assertEquals("4242424242424242", displayed("vault-field:card_number"))
+        assertEquals("4242 4242 4242 4242", displayed("vault-field:card_number"))
         compose.onNodeWithTag("vault-eye:card_number").assertContentDescriptionEquals("Hide card number")
         masked("vault-field:cvc")
         compose.onNodeWithTag("vault-field:cvc").performTextInput("123")
         assertFalse("Only the toggled field is revealed", displayed("vault-field:cvc").contains("123"))
         compose.onNodeWithTag("vault-eye:cvc").assertContentDescriptionEquals("Show security code")
         compose.onNodeWithText("Cancel").performClick()
-        await { usable("vault-add-card") }
-        compose.onNodeWithTag("vault-add-card").performClick()
+        await { usable("vault-add") }
+        openAdd("vault-add-card")
         await { shown("vault-field:card_number") }
         masked("vault-field:card_number")
         compose.onNodeWithTag("vault-eye:card_number").assertContentDescriptionEquals("Show card number")
@@ -130,22 +204,21 @@ class NativeVaultPageUiTest {
 
     @Test fun addCardAndAddressSendOnlyHermesCanonicalFields() = harness.run { vm, fixture ->
         openVault(vm)
-        await { usable("vault-add-card") }
-        compose.onNodeWithTag("vault-add-card").performClick()
+        await { usable("vault-add") }
+        openAdd("vault-add-card")
         await { shown("vault-field:card_number") }
         for (tag in listOf("card_number", "cvc")) masked("vault-field:$tag")
-        for (tag in listOf("exp_month", "exp_year", "cardholder_name", "billing_postal_code")) plain("vault-field:$tag")
+        for (tag in listOf("expiry", "cardholder_name", "billing_postal_code")) plain("vault-field:$tag")
         assertFalse("A card has no site field: it works on any site", shown("vault-field:site"))
         compose.onNodeWithText("Works on any site. Each payment asks you first.").assertExists()
         compose.onNodeWithTag("vault-field:label").performTextInput("Visa")
         compose.onNodeWithTag("vault-field:card_number").performTextInput("4111111111111111")
-        compose.onNodeWithTag("vault-field:exp_month").performTextInput("13")
-        compose.onNodeWithTag("vault-field:exp_year").performTextInput("2030")
+        compose.onNodeWithTag("vault-field:expiry").performTextInput("1330")
         compose.onNodeWithTag("vault-field:cvc").performTextInput("123")
         compose.onNodeWithTag("vault-submit").performClick()
         compose.onNodeWithText("Enter a valid expiration month.").assertExists()
         assertTrue("A bad month is stopped before anything is sent", fixture.vaultCalls.none { it.first == "vault.add" })
-        compose.onNodeWithTag("vault-field:exp_month").performTextReplacement("12")
+        compose.onNodeWithTag("vault-field:expiry").performTextReplacement("1230")
         compose.onNodeWithTag("vault-submit").performClick()
         await { fixture.vaultCalls.any { it.first == "vault.add" } }
         var call = lastCall(fixture, "vault.add")
@@ -156,8 +229,8 @@ class NativeVaultPageUiTest {
         assertTrue("Hermes saved the card with no site", card.isNull("origin"))
         await { shown("vault-item:${card.getString("id")}") }
         compose.onNodeWithTag("vault-item:${card.getString("id")}").assertTextContains("Any site", substring = true)
-        await { usable("vault-add-address") && !shown("vault-field:card_number") }
-        compose.onNodeWithTag("vault-add-address").performClick()
+        await { usable("vault-add") && !shown("vault-field:card_number") }
+        openAdd("vault-add-address")
         await { shown("vault-field:address_line1") }
         compose.onNodeWithTag("vault-field:label").performTextInput("Home")
         compose.onNodeWithTag("vault-field:site").performTextInput("https://shop.example/checkout")
@@ -259,10 +332,11 @@ class NativeVaultPageUiTest {
     }) { vm, fixture ->
         fixture.seedVaultLogin("default", "Personal login", "https://personal.example", "me")
         val coder = fixture.seedVaultLogin("coder", "Coder login", "https://coder.example", "dev")
-        await { vm.phoneSettings.bots.value.profiles.size == 3 && !vm.phoneSettings.bots.value.loading }
-        scrollTo("profile-open:coder")
-        compose.onNodeWithTag("profile-open:coder").performClick()
-        await { vm.phoneSettings.bots.value.selected?.profile == "coder" && !vm.phoneSettings.bots.value.loading }
+        val coderRow = "profile-open:coder"
+        await { vm.phoneSettings.bots.value.profiles.size == 3 && !vm.phoneSettings.bots.value.loading && shown(coderRow) }
+        scrollTo(coderRow)
+        compose.onNodeWithTag(coderRow).performClick()
+        await { vm.phoneSettings.bots.value.selected?.profile == "coder" && !vm.phoneSettings.bots.value.loading && shown("profile-hero") }
         scrollTo("profile-vault")
         compose.onNodeWithTag("profile-vault").performClick()
         await { shown("vault-page") && shown("vault-item:$coder") }
@@ -275,7 +349,7 @@ class NativeVaultPageUiTest {
     @Test fun aHermesWithoutAVaultShowsOneShortLineAndNoPage() = harness.run(configure = { vaultAvailable = false }) { vm, _ ->
         openVault(vm)
         await { compose.onAllNodesWithText("This Hermes doesn't have a Vault. Update Hermes to use it.").fetchSemanticsNodes().isNotEmpty() }
-        assertTrue(!shown("vault-add-login") && !shown("vault-managers"))
+        assertTrue(!shown("vault-add") && !shown("vault-managers"))
     }
 
     /**
@@ -306,8 +380,8 @@ class NativeVaultPageUiTest {
 
     @Test fun aLoginTappedWhileThePageIsStillReadingStaysOpenWithWhatWasTypedAndSendsNothingUntilItCan() = harness.run { vm, fixture ->
         openVault(vm)
-        await { usable("vault-add-login") }
-        compose.onNodeWithTag("vault-add-login").performClick()
+        await { usable("vault-add") }
+        openAdd("vault-add-login")
         await { shown("vault-field:site") }
         compose.onNodeWithTag("vault-field:site").performTextInput("github.com")
         compose.onNodeWithTag("vault-field:identifier").performTextInput(mail)
@@ -350,8 +424,8 @@ class NativeVaultPageUiTest {
 
     @Test fun aRefusalIsOneShortLineAndHermesWordsNeverShow() = harness.run { vm, fixture ->
         openVault(vm)
-        await { usable("vault-add-login") }
-        compose.onNodeWithTag("vault-add-login").performClick()
+        await { usable("vault-add") }
+        openAdd("vault-add-login")
         await { shown("vault-field:site") }
         compose.onNodeWithTag("vault-field:site").performTextInput("github.com")
         compose.onNodeWithTag("vault-field:identifier").performTextInput(mail)
@@ -361,5 +435,60 @@ class NativeVaultPageUiTest {
         await { compose.onAllNodesWithText("Check the authenticator key.").fetchSemanticsNodes().isNotEmpty() }
         assertEquals(0, compose.onAllNodesWithText("base32", substring = true).fetchSemanticsNodes().size)
         assertTrue(fixture.vaultItems["default"].isNullOrEmpty())
+    }
+
+    /** A reconnect comes often on a phone: the form he is typing in stands, with his words. */
+    @Test fun whatIsTypedInTheAddFormStaysThroughAReconnect() = harness.run { vm, fixture ->
+        openVault(vm)
+        await { usable("vault-add") }
+        openAdd("vault-add-login")
+        await { shown("vault-field:site") }
+        compose.onNodeWithTag("vault-field:site").performTextInput("github.com")
+        val app = androidx.test.core.app.ApplicationProvider.getApplicationContext<dev.hermes.android.BeaconApplication>()
+        val before = vm.client
+        // With its session cookie, as every real sign-in: without one a reconnect trusts nothing on the screen and clears it.
+        kotlinx.coroutines.runBlocking { app.auth.persist(fixture.client.auth.copy(cookies = listOf("__Host-hermes_session_rt=fixture-cookie; Path=/; Secure; HttpOnly"))) }
+        compose.runOnUiThread {
+            fixture.client.markAuthPersisted(checkNotNull(app.auth.read(fixture.scope.origin).signInAdmission))
+            vm.connect(fixture.scope.origin)
+        }
+        await { vm.client != null && vm.client !== before && vm.ui.value.connected && !vm.ui.value.loading }
+        compose.waitForIdle()
+        compose.onNodeWithTag("vault-field:site").assertTextContains("github.com")
+    }
+
+    /**
+     * A page that is not in front, as with the screen off, gets an answer: it must not stay busy for good. The page is given a lifecycle of its
+     * own to pause, because the test can read no screen of a paused activity.
+     */
+    @Test fun aReadAndAnUnlockAnsweredWhileThePageIsNotInFrontLeaveTheButtonsUsable() {
+        val front = object : LifecycleOwner { override val lifecycle = LifecycleRegistry.createUnsafe(this) }
+        fun page(state: Lifecycle.State) = compose.runOnUiThread { front.lifecycle.currentState = state }
+        page(Lifecycle.State.RESUMED)
+        harness.run(front = front, configure = {
+            seedVaultManager("default", "onepassword", "1Password", enabled = true, unlocked = false)
+        }) { vm, fixture ->
+            openVault(vm)
+            await { usable("vault-unlock:onepassword") }
+            val refresh = { compose.onNodeWithContentDescription("Refresh") }
+            fun answeredWhilePaused() {
+                refresh().assertIsNotEnabled()
+                page(Lifecycle.State.STARTED)
+                fixture.releaseCreateAcknowledgement()
+                await { runCatching { refresh().assertIsEnabled() }.isSuccess }
+                page(Lifecycle.State.RESUMED)
+            }
+            startAReadWhileTheFormIsOpen(fixture)
+            answeredWhilePaused()
+            await { usable("vault-add") && usable("vault-unlock:onepassword") }
+            compose.onNodeWithTag("vault-unlock:onepassword").performClick()
+            await { shown("vault-field:password") }
+            compose.onNodeWithTag("vault-field:password").performTextInput(fixture.vaultMasterPassword)
+            fixture.holdVaultUnlockAcknowledgement = true
+            compose.onNodeWithTag("vault-submit").performClick()
+            await { fixture.vaultCalls.any { it.first == "vault.unlock" } && !shown("vault-field:password") }
+            answeredWhilePaused()
+            await { shown("vault-lock:onepassword") && usable("vault-add") }
+        }
     }
 }

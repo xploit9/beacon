@@ -11,6 +11,7 @@ import androidx.test.platform.app.InstrumentationRegistry
 import dev.hermes.android.BeaconViewModel
 import dev.hermes.android.BuildConfig
 import dev.hermes.android.ui.LicenseScreen
+import dev.hermes.android.ui.licenseGroups
 import dev.hermes.android.ui.licenseDocuments
 import dev.hermes.android.ui.openSourceWorks
 import org.junit.Assert.*
@@ -26,20 +27,30 @@ class LicensesGapsUiTest {
     private fun show(vm: BeaconViewModel, handler: UriHandler = Recorder()) =
         compose.showPage { CompositionLocalProvider(LocalUriHandler provides handler) { LicenseScreen(vm) } }
 
-    @Test fun theHeroNamesTheVersionAndLicenseAndEveryRowIsThere() = withClientlessVm(compose) { vm ->
+    private fun scrollTo(tag: String) = compose.onNodeWithTag("licenses-page").performScrollToNode(hasTestTag(tag))
+
+    /** 393: the works stand folded under their licence, one group open at a time. */
+    private fun openGroup(license: String) {
+        scrollTo("license-group-$license")
+        compose.onNodeWithTag("license-group-$license").assertTextContains(license).performClick()
+    }
+
+    @Test fun theHeroNamesTheVersionAndEveryRowIsThere() = withClientlessVm(compose) { vm ->
         show(vm)
         compose.onNodeWithTag("licenses-page").assertIsDisplayed()
         compose.onNodeWithTag("license-hero").assertIsDisplayed()
         compose.onNodeWithText("Beacon ${BuildConfig.VERSION_NAME}").assertIsDisplayed()
-        // The hero names the license and the Beacon row repeats it, so the hero's own text is the one asked for.
-        compose.onNode(hasText("GPL-3.0-only") and hasAnyAncestor(hasTestTag("license-hero"))).assertIsDisplayed()
+        compose.onNode(hasText("For Hermes") and hasAnyAncestor(hasTestTag("license-hero"))).assertIsDisplayed()
         compose.onNodeWithTag("license-source").assertIsDisplayed().assertHasClickAction()
-        assertEquals(10, openSourceWorks.size)
-        for (work in openSourceWorks) {
-            compose.onNodeWithTag("licenses-page").performScrollToNode(hasTestTag("license-work-${work.name}"))
-            compose.onNodeWithTag("license-work-${work.name}").assertIsDisplayed().assertTextContains(work.license)
+        assertEquals(23, openSourceWorks.size)
+        for (group in licenseGroups(openSourceWorks)) {
+            openGroup(group.license)
+            for (work in group.works) {
+                scrollTo("license-work-${work.name}")
+                compose.onNodeWithTag("license-work-${work.name}").assertIsDisplayed().assertTextContains(work.name)
+            }
         }
-        assertEquals(13, licenseDocuments.size)
+        assertEquals(15, licenseDocuments.size)
         // The page is a lazy list: a row far down is not composed until the list is scrolled to it.
         for (document in licenseDocuments) {
             compose.onNodeWithTag("licenses-page").performScrollToNode(hasTestTag("license-document-$document"))
@@ -56,14 +67,18 @@ class LicensesGapsUiTest {
 
     @Test fun everyBundledWorkOpensItsNoticeWordForWordAndClosesAgain() = withClientlessVm(compose) { vm ->
         show(vm)
-        for (work in openSourceWorks) {
-            compose.onNodeWithTag("license-work-${work.name}").performScrollTo().performClick()
-            compose.onNodeWithText(work.notice).assertIsDisplayed()
-            // The sheet repeats the work's name as its title, next to the row that opened it.
-            compose.onAllNodesWithText(work.name).assertCountEquals(2)
-            Espresso.pressBack()
-            compose.waitUntil(5_000) { compose.onAllNodesWithText(work.notice).fetchSemanticsNodes().isEmpty() }
-            compose.onAllNodesWithText(work.name).assertCountEquals(1)
+        for (group in licenseGroups(openSourceWorks)) {
+            openGroup(group.license)
+            for (work in group.works) {
+                scrollTo("license-work-${work.name}")
+                compose.onNodeWithTag("license-work-${work.name}").performClick()
+                compose.onNodeWithText(work.notice).assertIsDisplayed()
+                // The sheet repeats the work's name as its title, next to the row that opened it.
+                compose.onAllNodesWithText(work.name).assertCountEquals(2)
+                Espresso.pressBack()
+                compose.waitUntil(5_000) { compose.onAllNodesWithText(work.notice).fetchSemanticsNodes().isEmpty() }
+                compose.onAllNodesWithText(work.name).assertCountEquals(1)
+            }
         }
     }
 

@@ -21,16 +21,15 @@ class CallCleanupTest {
     @Test fun terminalControlsClearButLinkedHistoryAndRecordingReceiptRemain() {
         val previous=CallState(held=true,muted=true,userSpeaking=true,remoteSpeaking=true,localAudioLevel=1f,
             remoteAudioLevel=1f,routes=listOf(AudioRoute("speaker","Speaker")),route="speaker",cameraRear=true,
-            cameraCanFlip=true,overlayPermissionMissing=true,contextNotice="Old context",callId="linked-call",
-            transcript="Retained prefix",transcriptStatus="partial",hostCleanupPending=true)
+            cameraCanFlip=true,overlayPermissionMissing=true,callId="linked-call",
+            transcript="Retained prefix",transcriptStatus="partial")
         val ended=previous.afterTerminalControls(null)
         assertFalse(ended.held);assertFalse(ended.muted);assertFalse(ended.userSpeaking);assertFalse(ended.remoteSpeaking)
         assertNull(ended.localAudioLevel);assertNull(ended.remoteAudioLevel);assertTrue(ended.routes.isEmpty())
-        assertEquals("",ended.route);assertEquals("",ended.contextNotice);assertFalse(ended.cameraCanFlip)
+        assertEquals("",ended.route);assertFalse(ended.cameraCanFlip)
         assertFalse(ended.cameraRear);assertFalse(ended.overlayPermissionMissing)
         assertEquals(previous.callId,ended.callId);assertEquals(previous.transcript,ended.transcript)
         assertEquals(previous.transcripts,ended.transcripts);assertEquals("partial",ended.transcriptStatus)
-        assertTrue(ended.hostCleanupPending)
     }
     @Test fun failingStopFenceStillFinishesOnceAndRetainsTruthfulFailure() {
         val closed=AtomicBoolean(false)
@@ -107,7 +106,6 @@ class CallCleanupTest {
         listOf(ApiFailure(401, "Signed out"), ApiFailure(403, "Wrong owner"), ApiFailure(500, "Server failed"), IOException("Connection lost"), IllegalArgumentException("404 is only text")).forEach { failure ->
             val result = ended.afterCleanupFailure(failure)
             assertFalse(result.active)
-            assertTrue(result.hostCleanupPending)
             assertEquals("idle", result.state)
             assertEquals(ended.transcript, result.transcript)
             assertEquals("Call ended.", result.error)

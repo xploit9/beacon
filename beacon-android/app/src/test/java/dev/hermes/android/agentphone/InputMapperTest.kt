@@ -7,6 +7,44 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class InputMapperTest {
+    @Test fun leavingClearsHiddenTextAndALaterLockClearsVisibleTextAndItsMirror() {
+        val row = TextRowState()
+        val sent = mutableListOf<String>()
+        for (hidden in listOf(false, true)) {
+            row.hidden = hidden
+            row.value = androidx.compose.ui.text.input.TextFieldValue("test")
+            row.sync(0, true, { false }, sent::add)
+            row.background(password = false)
+            if (!hidden) {
+                assertEquals("test", row.value.text)
+                row.clear()
+            }
+            assertEquals("", row.value.text)
+        }
+        row.hidden = false
+        row.value = androidx.compose.ui.text.input.TextFieldValue("revealed")
+        row.background(password = true)
+        assertEquals("", row.value.text)
+        assertEquals(listOf("test", "test"), sent)
+    }
+
+    @Test fun leavingFlushesOnlyTheUnsentSuffixAndNeverIntoAnotherSocket() {
+        val row = TextRowState()
+        val sent = mutableListOf<String>()
+        fun send(flush: Boolean, reset: Int = 0) = row.sync(reset, flush, { true }, sent::add)
+        row.value = androidx.compose.ui.text.input.TextFieldValue("ok")
+        assertTrue(send(false))
+        row.value = androidx.compose.ui.text.input.TextFieldValue("ok\u00e9")
+        assertFalse(send(false))
+        assertFalse(row.sync(0, true, { true }, { false }))
+        assertTrue(send(true))
+        assertTrue(send(true))
+        row.value = androidx.compose.ui.text.input.TextFieldValue("ok\u00e9\u0639")
+        send(true, reset = 1)
+        assertEquals(listOf("ok", "\u00e9"), sent)
+        assertEquals("", row.value.text)
+    }
+
     @Test fun aPortraitFrameIsLetterboxedOnWholePixelsAndCentred() {
         // A 1080x2160 view: the 720x1600 frame is height-bound, 972 wide, with even side bars.
         val fit = fitFrame(1080, 2160, 720, 1600)
@@ -119,7 +157,7 @@ class InputMapperTest {
         assertFalse(mirror.sync("مر", false, phone::send))
         assertFalse(mirror.sync("مرحبا", false, phone::send))
         assertEquals(emptyList<TextStep>(), phone.steps)
-        assertEquals("مرحبا", mirror.held("مرحبا"))
+        assertEquals("", mirror.sent)
         assertTrue(mirror.sync("مرحبا", true, phone::send))
         assertEquals(listOf(TextStep.Type("مرحبا")), phone.steps)
         // ASCII typed after held text waits with it, so the order on the phone is the order typed.

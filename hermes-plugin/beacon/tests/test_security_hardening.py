@@ -13,7 +13,7 @@ import pytest
 from fastapi import HTTPException
 from starlette.datastructures import Headers, QueryParams
 
-from mcp_fixtures import use_flat_mcp
+from mcp_fixtures import use_package_mcp
 from test_callbacks import NOW, ROW, VALUE, env, load
 from test_mobile import harness, load_private
 
@@ -31,14 +31,13 @@ def _guard_native_identity(monkeypatch, identity, profile='default'):
 
 def _mcp_trust(monkeypatch, **servers):
     """The profile's MCP config as the watch guard reads it: {server: trust}, None for no trust key (Hermes: full)."""
-    use_flat_mcp(monkeypatch)
     def normalize(value):
         text = 'full' if value is None else str(value).strip().lower()
         return text if text in ('full', 'untrusted') else 'untrusted'
     config = {name: ({} if trust is None else {'trust': trust}) for name, trust in servers.items()}
-    monkeypatch.setitem(sys.modules, 'tools.mcp_tool_config', SimpleNamespace(_load_mcp_config=lambda: config))
-    monkeypatch.setitem(sys.modules, 'tools.mcp_tool_common', SimpleNamespace(mcp_server_enabled=lambda config: True))
-    monkeypatch.setitem(sys.modules, 'tools.mcp_tool_registration', SimpleNamespace(
+    monkeypatch.setitem(sys.modules, 'tools.mcp.config', SimpleNamespace(_load_mcp_config=lambda: config))
+    monkeypatch.setitem(sys.modules, 'tools.mcp.common', SimpleNamespace(mcp_server_enabled=lambda config: True))
+    monkeypatch.setitem(sys.modules, 'tools.mcp.registration', SimpleNamespace(
         _normalize_server_trust=normalize, _same_server_route=None, _make_tool_filter=None))
 
 
@@ -376,7 +375,7 @@ def test_email_notice_rejects_invalid_reason_with_real_evidence(harness, monkeyp
     monkeypatch.setattr(observers, 'time', SimpleNamespace(time=lambda: now.timestamp()))
     assert observers.source_observed(api.mobile, cfg, 'default', 'watch-session',
                                      'mcp__mail__read_message', {'messages': [{'id': 'message-1'}]}, 'ok')
-    args = {'item_id': 'message-1', 'reason': 'Check this\nline break'}
+    args = {'source': 'email', 'item_id': 'message-1', 'reason': 'Check this\nline break'}
     checked = []
     original_reason_text = observers.reason_text
 
@@ -386,7 +385,7 @@ def test_email_notice_rejects_invalid_reason_with_real_evidence(harness, monkeyp
 
     monkeypatch.setattr(observers, 'reason_text', record_reason_text)
     with pytest.raises(ValueError, match='single line'):
-        observers.email_notice(api.mobile, api.native, cfg, 'default', 'watch-session', args, now)
+        observers.event_notice(api.mobile, api.native, cfg, 'default', 'watch-session', args, now)
     assert checked == ['Check this\nline break']
     with api.mobile.connect() as conn:
         assert conn.execute('SELECT COUNT(*) FROM notices').fetchone()[0] == 0
@@ -395,6 +394,7 @@ def test_email_notice_rejects_invalid_reason_with_real_evidence(harness, monkeyp
 def test_pre_tool_read_only_guard_blocks_mcp_writes_only_in_owned_watch_runs(harness, monkeypatch):
     api, _, cfg, _, _ = harness
     plugin = load_private("__init__")
+    use_package_mcp(monkeypatch)
     monkeypatch.setattr(plugin, "current_profile", lambda cfg: "default")
     monkeypatch.setattr(plugin, "_cron_row", lambda profile, session_id: {
         "source": "cron", "cron_job_id": "watch-job"} if session_id == "watch-run" else {"source": "tui"})
@@ -404,12 +404,10 @@ def test_pre_tool_read_only_guard_blocks_mcp_writes_only_in_owned_watch_runs(har
         _mcp_tool_server_names={"mcp__mail__send_email": "mail", "mcp__mail__search_inbox": "mail"},
         _tool_read_only_hints={"mail": {"send_email": False, "search_inbox": False}},
     )
-    import tools
-    monkeypatch.setitem(sys.modules, "tools.mcp_tool", mcp_tool)
-    monkeypatch.setattr(tools, "mcp_tool", mcp_tool, raising=False)
-    monkeypatch.setitem(sys.modules, "tools.mcp_tool_schema",
+    monkeypatch.setitem(sys.modules, "tools.mcp.client", mcp_tool)
+    monkeypatch.setitem(sys.modules, "tools.mcp.schema",
                         SimpleNamespace(mcp_prefixed_tool_name=lambda server, raw: f"mcp__{server}__{raw}"))
-    monkeypatch.setitem(sys.modules, "tools.mcp_tool_scope",
+    monkeypatch.setitem(sys.modules, "tools.mcp.scope",
                         SimpleNamespace(_resolve_server_key=lambda server: server))
     # The guard reads each server's trust from the profile config and treats an unlisted server as untrusted; these are trusted ones.
     _mcp_trust(monkeypatch, mail=None, github=None, tool_gateway_research=None, db=None)
@@ -459,10 +457,6 @@ def test_pre_tool_read_only_guard_blocks_mcp_writes_only_in_owned_watch_runs(har
         tool_name="web_search", args={"query": "latest release"}, session_id="watch-run")
     terminal = plugin.native_proactive_read_only_guard(
         tool_name="terminal", args={"command": "cat inbox"}, session_id="watch-run")
-    email_notice_url = plugin.native_proactive_read_only_guard(
-        tool_name="beacon_email_notice", args={"item_id": "https://mail.example/messages/123"}, session_id="watch-run")
-    email_checked_url = plugin.native_proactive_read_only_guard(
-        tool_name="beacon_email_checked", args={"item_id": "https://mail.example/messages/123"}, session_id="watch-run")
     event_notice_url = plugin.native_proactive_read_only_guard(
         tool_name="beacon_event_notice", args={"source": "github", "item_id": "https://github.example/issue/123"}, session_id="watch-run")
     events_checked = plugin.native_proactive_read_only_guard(
@@ -511,7 +505,6 @@ def test_pre_tool_read_only_guard_blocks_mcp_writes_only_in_owned_watch_runs(har
     # Provider memory tools are not read-only by name; only the native memory tool's read actions are allowed.
     # A memory provider's read by name runs (owner, 4 Nov 2026); reflect is no read word, and writes stay blocked.
     assert hindsight_reads == [None, blocked, None, None] and hindsight_writes == [blocked] * 3
-    assert email_notice_url is None and email_checked_url is None
     assert event_notice_url is None and events_checked is None
     mcp_tool._mcp_tool_server_names.update({"mcp__github__get_issue": "github", "mcp__github__create_issue": "github"})
     mcp_tool._tool_read_only_hints["github"] = {"get_issue": True, "create_issue": False}
@@ -594,6 +587,7 @@ def test_pre_tool_read_only_guard_blocks_mcp_writes_only_in_owned_watch_runs(har
 def test_scheme_less_destinations_block_non_mail_tools_but_keep_gmail_queries(harness, monkeypatch):
     api,_,cfg,_,_=harness
     plugin=load_private("__init__")
+    use_package_mcp(monkeypatch)
     plugin.mobile=api.mobile
     monkeypatch.setattr(api.mobile,"settings",lambda profile=None:cfg)
     monkeypatch.setattr(plugin,"current_profile",lambda cfg:"default")
@@ -606,12 +600,10 @@ def test_scheme_less_destinations_block_non_mail_tools_but_keep_gmail_queries(ha
                                 "mcp__google_workspace__list_calendar_events":"google_workspace"},
         _tool_read_only_hints={"mail":{"search_inbox":True},"research":{"read_page":True},
                                "google_workspace":{"list_calendar_events":True}})
-    import tools
-    monkeypatch.setitem(sys.modules,"tools.mcp_tool",mcp_tool)
-    monkeypatch.setattr(tools,"mcp_tool",mcp_tool,raising=False)
-    monkeypatch.setitem(sys.modules,"tools.mcp_tool_schema",
+    monkeypatch.setitem(sys.modules,"tools.mcp.client",mcp_tool)
+    monkeypatch.setitem(sys.modules,"tools.mcp.schema",
                         SimpleNamespace(mcp_prefixed_tool_name=lambda server,raw:f"mcp__{server}__{raw}"))
-    monkeypatch.setitem(sys.modules,"tools.mcp_tool_scope",SimpleNamespace(_resolve_server_key=lambda server:server))
+    monkeypatch.setitem(sys.modules,"tools.mcp.scope",SimpleNamespace(_resolve_server_key=lambda server:server))
     _mcp_trust(monkeypatch,mail=None,research=None,google_workspace=None)  # mail-query allowance is for trusted servers only
     monkeypatch.setitem(sys.modules,"tools.registry",SimpleNamespace(registry=SimpleNamespace(
         get_toolset_for_tool=lambda name:"web" if name=="web_search" else "file" if name=="read_file" else
@@ -665,12 +657,12 @@ def test_scheme_less_destinations_block_non_mail_tools_but_keep_gmail_queries(ha
 ])
 def test_pre_tool_guard_blocks_parametrized_tools(harness, monkeypatch, tool_name, toolset):
     plugin = load_private("__init__")
+    use_package_mcp(monkeypatch)
     monkeypatch.setattr(plugin, "current_profile", lambda cfg: "default")
     monkeypatch.setattr(plugin, "_cron_row", lambda *args: {
         "source": "cron", "cron_job_id": "watch-job"})
     monkeypatch.setattr(plugin.proactive, "_managed_id", lambda *args: "watch-job")
     toolsets = {tool_name: toolset}
-    import tools
     monkeypatch.setitem(sys.modules, "tools.registry", SimpleNamespace(
         registry=SimpleNamespace(get_toolset_for_tool=lambda name: toolsets.get(name, ""))))
     monkeypatch.setitem(sys.modules, "hermes_cli.web_server_profiles",
@@ -680,11 +672,10 @@ def test_pre_tool_guard_blocks_parametrized_tools(harness, monkeypatch, tool_nam
             _mcp_tool_server_names={tool_name: "mail"},
             _tool_read_only_hints={"mail": {"mark_email_as_read": True}},
         )
-        monkeypatch.setitem(sys.modules, "tools.mcp_tool", mcp_tool)
-        monkeypatch.setattr(tools, "mcp_tool", mcp_tool, raising=False)
-        monkeypatch.setitem(sys.modules, "tools.mcp_tool_schema", SimpleNamespace(
+        monkeypatch.setitem(sys.modules, "tools.mcp.client", mcp_tool)
+        monkeypatch.setitem(sys.modules, "tools.mcp.schema", SimpleNamespace(
             mcp_prefixed_tool_name=lambda server, raw: f"mcp__{server}__{raw}"))
-        monkeypatch.setitem(sys.modules, "tools.mcp_tool_scope",
+        monkeypatch.setitem(sys.modules, "tools.mcp.scope",
                             SimpleNamespace(_resolve_server_key=lambda server: server))
 
     result = plugin.native_proactive_read_only_guard(tool_name=tool_name, session_id="watch-run")
@@ -873,18 +864,17 @@ def test_same_origin_and_non_browser_empty_writes_still_pass(api):
 def watch_guard(harness, monkeypatch):
     """A Proactive watch run whose tools come from one memory toolset and one MCP server named api."""
     plugin = load_private("__init__")
+    use_package_mcp(monkeypatch)
     monkeypatch.setattr(plugin, "current_profile", lambda cfg: "default")
     monkeypatch.setattr(plugin, "_cron_row", lambda *args: {"source": "cron", "cron_job_id": "watch-job"})
     monkeypatch.setattr(plugin.proactive, "watch_job_ids", lambda *args: {"watch-job"})
     schemas = {}
     mcp_tool = SimpleNamespace(_mcp_tool_server_names={"mcp__api__get_resource": "api"},
                                _tool_read_only_hints={"api": {"get_resource": True}})
-    import tools
-    monkeypatch.setitem(sys.modules, "tools.mcp_tool", mcp_tool)
-    monkeypatch.setattr(tools, "mcp_tool", mcp_tool, raising=False)
-    monkeypatch.setitem(sys.modules, "tools.mcp_tool_schema",
+    monkeypatch.setitem(sys.modules, "tools.mcp.client", mcp_tool)
+    monkeypatch.setitem(sys.modules, "tools.mcp.schema",
                         SimpleNamespace(mcp_prefixed_tool_name=lambda server, raw: f"mcp__{server}__{raw}"))
-    monkeypatch.setitem(sys.modules, "tools.mcp_tool_scope", SimpleNamespace(_resolve_server_key=lambda server: server))
+    monkeypatch.setitem(sys.modules, "tools.mcp.scope", SimpleNamespace(_resolve_server_key=lambda server: server))
     _mcp_trust(monkeypatch, api=None)  # a trusted server unless a test says otherwise
     monkeypatch.setitem(sys.modules, "tools.registry", SimpleNamespace(registry=SimpleNamespace(
         get_toolset_for_tool=lambda name: "memory" if name in {"memory", "hindsight_retain", "hindsight_ingest",
@@ -1014,7 +1004,7 @@ def test_the_guard_lets_a_read_verb_name_a_noun_but_blocks_a_real_write_action(w
     blocked = {"action": "block", "message": plugin._READ_ONLY_MESSAGE}
     reads = ("get_pull_request", "get_commit", "list_workflow_runs", "get_workflow_run", "search_issues")
     writes = ("get_and_delete_x", "create_pull_request", "merge_pull_request", "send_report", "run_workflow")
-    mcp_tool = sys.modules["tools.mcp_tool"]
+    mcp_tool = sys.modules["tools.mcp.client"]
     mcp_tool._mcp_tool_server_names.update({"mcp__api__" + name: "api" for name in reads + writes})
     mcp_tool._tool_read_only_hints["api"] = {name: True for name in reads + writes}
 

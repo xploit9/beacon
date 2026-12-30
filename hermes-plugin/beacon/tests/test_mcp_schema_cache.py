@@ -21,7 +21,7 @@ INSTANT = 1.0
 import yaml
 
 from test_gateway_tools import Mobile, _hermes_agent_source
-from mcp_fixtures import manager_layout, mcp_source, native_mcp, use_flat_mcp
+from mcp_fixtures import manager_layout, mcp_source, native_mcp, use_package_mcp
 
 ROOT = Path(__file__).resolve().parents[1]
 spec = importlib.util.spec_from_file_location('beacon_mcp_cache_test', ROOT / 'gateway_tools.py')
@@ -227,8 +227,8 @@ def test_the_cached_catalogue_uses_the_native_mcp_package_layout(hermes):
 def test_a_missing_mcp_import_leaves_other_call_tools_available(monkeypatch, caplog):
     row = {'name': 'synthetic_native'}
     monkeypatch.setattr(g, 'native_catalog', lambda: [row])
-    use_flat_mcp(monkeypatch)
-    monkeypatch.setitem(sys.modules, 'tools.mcp_tool_config', None)
+    use_package_mcp(monkeypatch)
+    monkeypatch.setitem(sys.modules, 'tools.mcp.config', None)
     assert g.NativeMcp().catalog(discover=False) == [row]
     assert 'Beacon could not load the Hermes MCP catalogue' in caplog.text
 

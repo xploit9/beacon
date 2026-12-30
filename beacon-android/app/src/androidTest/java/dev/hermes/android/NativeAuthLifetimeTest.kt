@@ -76,6 +76,9 @@ class NativeAuthLifetimeTest {
         it.isAccessible = true; it.get(vm)
     }
 
+    /** Asks again and again: DataStore 1.1.7's own flow, begun while a write is on its way, never shows that write. */
+    private suspend fun awaitSaved(saved: (androidx.datastore.preferences.core.Preferences) -> Boolean) { while (!saved(app.preferences.data.first())) delay(20) }
+
     private suspend fun withModel(initial: (AuthContext) -> AuthContext = { it }, server: ((okhttp3.OkHttpClient.Builder) -> Unit)? = null, block: suspend (BeaconViewModel, AuthContext) -> Unit) {
         check(BuildConfig.DEBUG && InstrumentationRegistry.getArguments().getString("native_ui_probe") == "1")
         check(!app.calls.state.value.active && app.calls.service == null)
@@ -156,6 +159,19 @@ class NativeAuthLifetimeTest {
 
     @Test fun queuedSuccessfulActionCannotOverwriteANewIssuerWithTheSameSubject() = runBlocking {
         withTimeout(15_000) { lateActionWrite { auth -> auth.copy(nativeProvider = "oidc", bearer = auth.bearer!!.copy(provider = "oidc", accessToken = "oidc-access", refreshToken = "oidc-refresh", issuedAt = 2)) } }
+    }
+
+    /** Row 107: the next person to sign in on this phone never sees what the last one searched for. */
+    @Test fun signOutForgetsTheRecentSearches() = runBlocking {
+        withTimeout(15_000) { withModel { vm, _ ->
+            val key = stringPreferencesKey("history_recent_searches")
+            withContext(Dispatchers.Main.immediate) { vm.recordRecentSearch("dentist appointment") }
+            awaitSaved { it[key].orEmpty().contains("dentist appointment") }
+            assertTrue(vm.recentSearches.value.contains("dentist appointment"))
+            withContext(Dispatchers.Main.immediate) { vm.logout() }.join()
+            assertEquals("RECENT_SEARCHES_AFTER_SIGN_OUT", emptyList<String>(), vm.recentSearches.value)
+            assertEquals("nothing saved for the next start", null, app.preferences.data.first()[key])
+        } }
     }
 
     @Test fun queuedSuccessfulActionCannotOverwriteAnotherOwner() = runBlocking {
@@ -429,7 +445,7 @@ class NativeAuthLifetimeTest {
             detached = source.detached()
             try {
                 val version = app.auth.authorityEpoch.readVersion()
-                assertTrue(app.auth.persistIfUnchanged(auth.copy(profile = "b"), version, snapshot = true, selectProfileIf = { true }))
+                assertNotNull(app.auth.persistWithAdmissionIfUnchanged(auth.copy(profile = "b"), version, snapshot = true, selectProfileIf = { true }))
                 detached.nativeGetForProfile("/api/plugins/beacon/mobile/notifications/events", auth.profile, listOf(auth.profile))
                 assertEquals(listOf(rotated.toString()), detached.auth.cookies)
                 assertEquals(listOf(rotated.toString()), app.auth.read(auth.origin).cookies)
@@ -867,11 +883,6 @@ class NativeAuthLifetimeTest {
     @Test fun notificationOpeningKeepsExactRefreshWhenIssueSecondsTie() = runBlocking { withTimeout(20_000) { savedFlowKeepsRefresh("notification", false) } }
     @Test fun notificationOpeningKeepsExactRefreshWhenClockMovesBack() = runBlocking { withTimeout(20_000) { savedFlowKeepsRefresh("notification", true) } }
 
-    private fun connectFresh(vm: BeaconViewModel, auth: AuthContext): Job = BeaconViewModel::class.java
-        .getDeclaredMethod("connect", String::class.java, AuthContext::class.java, Boolean::class.javaPrimitiveType, StallPermit::class.java).let {
-            it.isAccessible = true; it.invoke(vm, auth.origin, auth, false, null) as Job
-        }
-
     private fun freshCandidateRefresh(rejected: Boolean, change: String) = runBlocking {
         withTimeout(20_000) {
             withStore { store ->
@@ -904,13 +915,18 @@ class NativeAuthLifetimeTest {
                         }
                     }
                 }
-                val bootstrap = async { runCatching { candidate.bootstrap() } }
+                // The sign-in check takes the saved token; the profile list asked after it is what Hermes refuses.
+                val bootstrap = async { runCatching { candidate.bootstrap(catalog = listOf("a")); candidate.nativeProfileCatalog() } }
                 try {
-                    entered.await()
+                    // A sign-in that ends before its refresh says why, instead of waiting out the case.
+                    kotlinx.coroutines.selects.select<Unit> {
+                        entered.onAwait { }
+                        bootstrap.onAwait { throw AssertionError("The sign-in ended before its refresh", it.exceptionOrNull()) }
+                    }
                     when (change) {
                         "same bearer" -> {
                             val replacement = incoming.copy(accessToken = "new-admission", refreshToken = "new-admission-refresh")
-                            assertTrue(store.persistIfUnchanged(context(replacement), store.authorityEpoch.readVersion()))
+                            assertNotNull(store.persistWithAdmissionIfUnchanged(context(replacement), store.authorityEpoch.readVersion()))
                             assertEquals("The older issue time preserves the exact saved bearer", retained, store.read(old.origin).bearer)
                             assertNotSame(original.signInAdmission, store.read(old.origin).signInAdmission)
                         }
@@ -951,16 +967,42 @@ class NativeAuthLifetimeTest {
     @Test fun freshSameSecondSignInInstallsItsIncomingCredentials() = runBlocking {
         withTimeout(20_000) { withNativeModel { vm, auth, _ ->
             val signedIn = auth.copy(bearer = auth.bearer!!.copy(accessToken = "fresh-login", refreshToken = "fresh-login-refresh"))
-            withContext(Dispatchers.Main.immediate) { connectFresh(vm, signedIn) }.join()
+            withContext(Dispatchers.Main.immediate) { vm.connectAsTestAccount(signedIn) }.join()
             assertEquals(signedIn.bearer, app.auth.read(auth.origin).bearer)
             assertTrue(vm.ui.value.authenticated)
+        } }
+    }
+
+    /** Row 107: one person's sign-in lapses, the app is closed, and someone else signs in. Nothing in the app remembers the first one then. */
+    @Test fun aSignInAfterALapseAndARestartStartsWithoutTheFirstPersonsSearches() = runBlocking {
+        withTimeout(40_000) { withNativeModel { vm, auth, fixture ->
+            suspend fun step(name: String, block: suspend () -> Unit) { withTimeoutOrNull(10_000) { block(); true } ?: throw AssertionError("stood at $name: " +
+                vm.ui.value.run { "authenticated=$authenticated connected=$connected loading=$loading restoring=$restoringSession notice=$notice error=$error" } +
+                " searches=${vm.recentSearches.value} asked=${fixture.requests.takeLast(10).map { it.optString("method") + " " + it.optString("path") }}") }
+            val key = stringPreferencesKey("history_recent_searches")
+            withContext(Dispatchers.Main.immediate) { vm.recordRecentSearch("dentist appointment") }
+            step("the saved search") { awaitSaved { it[key].orEmpty().contains("dentist appointment") } }
+            step("the sign-in's end") { app.auth.remove(auth.origin) }
+            val session = LoopbackSessionRecord("next-loopback", auth.origin, "local", verified = true)
+            assertNotEquals("another person", session.owner, auth.owner)
+            val opening = withContext(Dispatchers.Main.immediate) {
+                // The app as it starts again without a saved sign-in: no client and no owner.
+                for (name in listOf("client", "sourceScope", "cachedOwnerScope", "cachedOwnerAdmission", "lapsedAccount")) field(vm, name, null)
+                flow<AppState>(vm, "_ui").value = AppState(origin = auth.origin, restoringSession = false)
+                assertTrue("still saved until the next sign-in", app.preferences.data.first()[key].orEmpty().contains("dentist appointment"))
+                vm.connectAsTestAccount(AuthContext(auth.origin, emptyList(), owner = "local", backend = "hermes-dashboard", loopbackSession = session))
+            }
+            step("the next sign-in") { opening.join() }
+            assertTrue("the next person is signed in", vm.ui.value.authenticated)
+            assertEquals("SEARCHES_AFTER_LAPSE_AND_RESTART", null, app.preferences.data.first()[key])
+            assertEquals(emptyList<String>(), vm.recentSearches.value)
         } }
     }
 
     @Test fun freshLoopbackAdmissionInstallsOnlyAfterNativeIdentityVerification() = runBlocking {
         withTimeout(20_000) { withNativeModel { vm, auth, _ ->
             val session = LoopbackSessionRecord("fresh-loopback", auth.origin, "local", verified = true)
-            withContext(Dispatchers.Main.immediate) { connectFresh(vm, AuthContext(auth.origin, emptyList(), owner = "local", backend = "hermes-dashboard", loopbackSession = session)) }.join()
+            withContext(Dispatchers.Main.immediate) { vm.connectAsTestAccount(AuthContext(auth.origin, emptyList(), owner = "local", backend = "hermes-dashboard", loopbackSession = session)) }.join()
             val stored = app.auth.read(auth.origin)
             assertEquals(session.copy(verified = true, persisted = true), stored.loopbackSession)
             assertEquals("loopback", stored.nativeProvider)
@@ -977,7 +1019,7 @@ class NativeAuthLifetimeTest {
                 val otherOrigin = auth.origin.replace("lifetime-", "unrelated-")
                 val incoming = loopbackContext("fixture-incoming", auth.origin)
                 try {
-                    val opening = withContext(Dispatchers.Main.immediate) { connectFresh(vm, incoming) }
+                    val opening = withContext(Dispatchers.Main.immediate) { vm.connectAsTestAccount(incoming) }
                     queue.queued.await() // The fresh sign-in's own AuthStore write is ready to run.
                     app.auth.write(context(old.copy(origin = otherOrigin)))
                     checkNotNull(queue.releaseIfHeld())
@@ -1042,14 +1084,22 @@ class NativeAuthLifetimeTest {
     }
 
     @Test fun aConnectSuspendedBeforeInstallCannotPublishARetiredSignIn() = runBlocking {
-        withTimeout(20_000) {
-            withNativeModel(foreground = true) { vm, auth, _ ->
-                vm.beforeClientInstallForTest = { app.auth.clear(auth.origin) }
+        withTimeout(40_000) {
+            for (refused in listOf(true, false)) withNativeModel(foreground = true) { vm, auth, _ ->
+                // As a refused read does it: on its own thread, while the main thread goes on to the install without a pause. Or gone without a word.
+                vm.beforeClientInstallForTest = { if (!refused) app.auth.clear(auth.origin) else kotlin.concurrent.thread {
+                    val saved = app.auth.read(auth.origin)
+                    app.auth.retireBearerIfUnchanged(saved.bearer!!, saved.signInAdmission)
+                }.join() }
                 withContext(Dispatchers.Main.immediate) { vm.connect(auth.origin) }.join()
+                // What the main thread was sent before this has run.
+                withContext(Dispatchers.Main) { }
                 assertNull("A retired sign-in is not published", vm.client)
-                assertFalse(vm.ui.value.authenticated)
-                assertTrue("A retired sign-in reports the retryable reconnect, not '${vm.ui.value.error}'", vm.ui.value.error.contains("Reconnect"))
                 assertEquals(AuthContext(auth.origin, emptyList()), app.auth.read(auth.origin))
+                assertFalse(vm.ui.value.authenticated)
+                assertTrue("The bar with Sign in comes, not '${vm.ui.value.error}' (refused=$refused)", vm.ui.value.run { signInLapsed && !setupWizard && !loading })
+                assertEquals("His chat stays", "draft-chat", vm.chat.value.sessionId)
+                assertEquals("and his words", "Private unsent draft", vm.composer.value.text)
             }
         }
     }
@@ -1127,6 +1177,32 @@ class NativeAuthLifetimeTest {
 
     @Test fun aConfirmedPaintKeepsAFileAlreadyEnteringAdoptionInItsPickedDraft() =
         switchKeepsTheUpload(atAdoption = true, confirmSwitch = true)
+
+    /** The camera's own picture goes the moment the pick ends: Beacon closed right then must still know the file. */
+    @Test fun aPickThatEndsStandsInTheSavedBox() = runBlocking {
+        withTimeout(40_000) {
+            withNativeModel { vm, auth, _ ->
+                val chat = auth.scope().session("chat-a")
+                field(vm, "client", requireNotNull(vm.profileSwitchClientFactoryForTest).invoke(auth))
+                field(vm, "sourceScope", chat)
+                flow<ChatState>(vm, "_chat").value = ChatState(sessionId = chat.session, projectionReady = true)
+                val file = java.io.File.createTempFile("saved-pick-", ".txt", java.io.File(app.cacheDir, "exports").apply { mkdirs() })
+                    .apply { writeText("Synthetic picture") }
+                try {
+                    val saved = CompletableDeferred<String?>()
+                    withContext(Dispatchers.Main.immediate) {
+                        // Read where the camera's file is deleted, with the main thread held: nothing that comes later can have written it.
+                        vm.upload(androidx.core.content.FileProvider.getUriForFile(app, app.packageName + ".files", file))
+                            .invokeOnCompletion { saved.complete(runBlocking(Dispatchers.IO) { app.cache.read(chat, "draft") }) }
+                    }
+                    val box = saved.await()?.let(Draft::decode)?.attachments.orEmpty()
+                    assertEquals("the saved box names the file", 1, box.size)
+                    assertEquals(file.readText(), ChatAttachmentStore.file(box.single(), chat)?.readText())
+                    assertTrue("and no Attach again waits", ChatAttachmentStore.recovering(chat).isEmpty())
+                } finally { file.delete(); ChatAttachmentStore.deleteAll(vm.attachments.value) }
+            }
+        }
+    }
 
     private fun switchKeepsTheUpload(atAdoption: Boolean, confirmSwitch: Boolean = false) = runBlocking {
         withTimeout(40_000) {
@@ -1325,7 +1401,7 @@ class NativeAuthLifetimeTest {
         // A real profile switch persists a snapshot that keeps the credential epoch (BeaconClient.bindProfile); store.write is a new admission and
         // advances it, which a view captured before it rightly refuses (8a344aec), so the switch is written the way the app writes it.
         fun selectProfile(profile: String) = kotlinx.coroutines.runBlocking {
-            check(store.persistIfUnchanged(auth.copy(profile = profile, bearer = auth.bearer?.copy(profile = profile)), store.authorityEpoch.readVersion(), snapshot = true, selectProfileIf = { true }))
+            check(store.persistWithAdmissionIfUnchanged(auth.copy(profile = profile, bearer = auth.bearer?.copy(profile = profile)), store.authorityEpoch.readVersion(), snapshot = true, selectProfileIf = { true }) != null)
         }
         val requests = mutableListOf<Request>()
         val source = BeaconClient(auth, store, persistContext = false, configureHttp = { builder ->
@@ -1445,7 +1521,7 @@ class NativeAuthLifetimeTest {
     // 8a344aec gates every native request on the credential epoch (BeaconClient.retainCookieRotationLocked). These cases build long-lived clients the way the
     // app does (BeaconClient(auth, store, persistContext = false): BeaconViewModel.connect, KeepConnectedService.createClient) and make the unrelated write
     // through the production call, never store.write: a sibling's token refresh (NativeAuth.refresh -> AuthStore.replaceBearer), a profile selection
-    // (BeaconClient.bindProfile), a sign-in or logout on another origin (AuthStore.persistIfUnchanged and retireIfUnchanged, as BeaconViewModel.kt:1956 and
+    // (BeaconClient.bindProfile), a sign-in or logout on another origin (AuthStore.persistWithAdmissionIfUnchanged and retireIfUnchanged, as BeaconViewModel.kt:1956 and
     // :2242), a loopback renewal (AuthStore.replaceLoopbackSession) and the issuer a sibling learns (replaceBearer with a new provider).
 
     private val otherOrigin = "https://other.example"
@@ -1497,7 +1573,7 @@ class NativeAuthLifetimeTest {
             }
             val call = source.forCall()
             try {
-                val heldWords = listOf(words)
+                val heldWords = listOf(dev.hermes.android.core.QueuedMessage(words))
                 val callAdmission = call.signInPermit()
                 assertTrue("the call holds work under a live sign-in", callAdmission {})
                 assertTrue(call.nativeRequest("/api/files").getBoolean("ok"))
@@ -1508,7 +1584,7 @@ class NativeAuthLifetimeTest {
                 val saved = dev.hermes.android.voice.keepUnsentWork(app.cache, chat, heldWords) { callAdmission {} }
                 assertEquals("outage reported and held words saved", listOf(true, true), listOf(reportedOutage, saved))
                 app.cache.changeBox(chat) { draft ->
-                    assertEquals(heldWords, draft?.queued.orEmpty().map { it.text })
+                    assertEquals(heldWords.map { it.text }, draft?.queued.orEmpty().map { it.text })
                     null
                 }
             } finally {
@@ -1607,7 +1683,7 @@ class NativeAuthLifetimeTest {
             val viewModelClient = BeaconClient(context(old), store, persistContext = false, configureHttp = bearerServer(setOf("old-access")))
             try {
                 val second = otherAccount()
-                assertTrue(store.persistIfUnchanged(second, store.authorityEpoch.readVersion(), snapshot = false))
+                assertNotNull(store.persistWithAdmissionIfUnchanged(second, store.authorityEpoch.readVersion(), snapshot = false))
                 val afterSignIn = viewModelClient.nextRequest()
                 assertTrue(store.retireIfUnchanged(second.scope(), store.authorityEpoch.readVersion()).removed)
                 val afterLogout = viewModelClient.nextRequest()
@@ -1741,7 +1817,7 @@ class NativeAuthLifetimeTest {
                 configureHttp = loopbackServer(accepts = setOf("loopback-old-session"), renewed = "loopback-old-session"))
             try {
                 val second = otherAccount()
-                assertTrue(store.persistIfUnchanged(second, store.authorityEpoch.readVersion(), snapshot = false))
+                assertNotNull(store.persistWithAdmissionIfUnchanged(second, store.authorityEpoch.readVersion(), snapshot = false))
                 val afterSignIn = viewModelClient.nextRequest()
                 assertTrue(store.retireIfUnchanged(second.scope(), store.authorityEpoch.readVersion()).removed)
                 val afterLogout = viewModelClient.nextRequest()
@@ -1755,7 +1831,7 @@ class NativeAuthLifetimeTest {
             store.write(context(old))
             val viewModelClient = BeaconClient(store.read(old.origin), store, persistContext = false, configureHttp = bearerServer(setOf("old-access")))
             try {
-                assertTrue(store.persistIfUnchanged(otherAccount(), store.authorityEpoch.readVersion(), snapshot = false))
+                assertNotNull(store.persistWithAdmissionIfUnchanged(otherAccount(), store.authorityEpoch.readVersion(), snapshot = false))
                 // NativeProfiles: /api/profile/switch binds the profile on the client and BeaconViewModel.action skips its own save for that path (BeaconViewModel.kt:5217).
                 viewModelClient.bindProfile("b")
                 assertEquals("The selection reaches the store", "b", store.read(old.origin).profile)
@@ -1771,7 +1847,7 @@ class NativeAuthLifetimeTest {
             val viewModelClient = BeaconClient(context(old), store, persistContext = false, configureHttp = bearerServer(setOf("old-access", "new-login")))
             try {
                 assertTrue(store.retireIfUnchanged(context(old).scope(), store.authorityEpoch.readVersion()).removed)
-                assertTrue(store.persistIfUnchanged(context(old.copy(accessToken = "new-login", refreshToken = "new-login-refresh", issuedAt = 2)), store.authorityEpoch.readVersion(), snapshot = false))
+                assertNotNull(store.persistWithAdmissionIfUnchanged(context(old.copy(accessToken = "new-login", refreshToken = "new-login-refresh", issuedAt = 2)), store.authorityEpoch.readVersion(), snapshot = false))
                 val other = viewModelClient.nextRequest()
                 assertNull("A client of the same account after its logout and a fresh sign-in: $other", other)
                 assertEquals("The fresh sign-in is what stays saved", "new-login", store.read(old.origin).bearer?.accessToken)
@@ -1784,8 +1860,8 @@ class NativeAuthLifetimeTest {
         withTimeout(30_000) {
             val admissions = listOf<Pair<String, suspend (AuthStore) -> Unit>>(
                 "logout" to { store -> assertTrue(store.retireIfUnchanged(context(old).scope(), store.authorityEpoch.readVersion()).removed) },
-                "another owner" to { store -> assertTrue(store.persistIfUnchanged(context(old.copy(owner = "bob")), store.authorityEpoch.readVersion(), snapshot = false)) },
-                "another issuer" to { store -> assertTrue(store.persistIfUnchanged(context(old.copy(provider = "oidc")), store.authorityEpoch.readVersion(), snapshot = false)) },
+                "another owner" to { store -> assertNotNull(store.persistWithAdmissionIfUnchanged(context(old.copy(owner = "bob")), store.authorityEpoch.readVersion(), snapshot = false)) },
+                "another issuer" to { store -> assertNotNull(store.persistWithAdmissionIfUnchanged(context(old.copy(provider = "oidc")), store.authorityEpoch.readVersion(), snapshot = false)) },
             )
             for ((name, admit) in admissions) withStore { store ->
                 store.write(context(old))
@@ -1803,7 +1879,7 @@ class NativeAuthLifetimeTest {
         withTimeout(30_000) {
             val admissions = listOf<Pair<String, suspend (AuthStore) -> Unit>>(
                 "logout" to { store -> assertTrue(store.retireIfUnchanged(loopbackContext("loopback-old-session").scope(), store.authorityEpoch.readVersion()).removed) },
-                "a bearer account on the same origin" to { store -> assertTrue(store.persistIfUnchanged(context(old.copy(profile = "default")), store.authorityEpoch.readVersion(), snapshot = false)) },
+                "a bearer account on the same origin" to { store -> assertNotNull(store.persistWithAdmissionIfUnchanged(context(old.copy(profile = "default")), store.authorityEpoch.readVersion(), snapshot = false)) },
             )
             for ((name, admit) in admissions) withStore { store ->
                 store.write(loopbackContext("loopback-old-session"))
@@ -1842,7 +1918,7 @@ class NativeAuthLifetimeTest {
                 val second = otherAccount()
                 try {
                     val version = app.auth.authorityEpoch.readVersion()
-                    assertTrue("the second origin's sign-in was not saved (version=$version)", app.auth.persistIfUnchanged(second, version, snapshot = false))
+                    assertNotNull("the second origin's sign-in was not saved (version=$version)", app.auth.persistWithAdmissionIfUnchanged(second, version, snapshot = false))
                     var afterSignIn = false
                     withContext(Dispatchers.Main.immediate) { vm.action("/api/fs/write-text", json("path" to "/notes.md", "content" to "One"), refresh = false, successNotice = "Saved") { _, _ -> afterSignIn = true } }.join()
                     // The request's success is the signal: a failure signs the user out through BeaconViewModel.fail(), which finishes after this returns.

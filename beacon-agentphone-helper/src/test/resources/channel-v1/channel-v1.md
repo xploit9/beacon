@@ -129,7 +129,6 @@ whose `re` matches no open request, or a missing or mistyped listed field closes
 | `release` | `req`, `values` (object: role → string) | none | Answers a `release_request`: fills these values, then forgets them. |
 | `deny` | `req` | none | Answers a `release_request`: fills nothing. |
 | `arm_code` | `id`, `arm_id`, `package`, `label`, `senders` (§6.4), `max_age_ms`, `ttl_ms` | `code_result` | Looks for a code in recent notifications (§6.4); if found, arms a fill of the `otp` field in `package` with it. The code stays in the helper. |
-| `note_password` | `id`, `senders`, `max_age_ms` | `note_password_result` | Looks for a temporary password in recent notifications (§6.5). |
 | `note_link` | `id`, `senders`, `max_age_ms` | `note_link_result` | Finds the site's sign-in link in a recent notification and gives it to the host (§6.6). |
 | `open_link` | `id`, `senders`, `max_age_ms` | `error` | Always answered with `error` `unavailable`: the helper cannot start an activity from the background on Android 16 (§6.6). |
 | `clip_set` | `id`, `text`, `ttl_ms` | `ack` | Puts `text` on the phone's clipboard, marked sensitive (`ClipDescription.EXTRA_IS_SENSITIVE`) and without SystemUI's clipboard chip (`com.android.systemui.SUPPRESS_CLIPBOARD_OVERLAY`, honoured on an emulator); clears it after `ttl_ms` if no `clip_clear` came. |
@@ -146,9 +145,8 @@ whose `re` matches no open request, or a missing or mistyped listed field closes
 | `pong` | reply | `re` | Alive. |
 | `context_result` | reply | `re`, `context` (object or null) | §6.1. |
 | `code_result` | reply | `re`, `found` (bool) | Whether a matching code was found and armed. Never the code. |
-| `note_password_result` | reply | `re`, `found` (bool), `value` (string, only when found) | §6.5. |
 | `note_link_result` | reply | `re`, `found` (bool), `url` (string, only when found) | §6.6. |
-| `fill_context` | event | `context` | Sent on every Android fill request, before any dataset is offered. |
+| `fill_context` | event | `context` | Sent on every Android fill request, before any dataset is offered (§6.1: the sheet's request carries `via`). |
 | `release_request` | event | `req`, `arm_id`, `item_id`, `roles` (list), `context` | The owner or the agent picked one of Beacon's entries (`item_id`); the host answers with `release` or `deny` within 8 s. `context` is this request's own, read fresh. |
 | `filled` | event | `req`, `arm_id`, `fields` (int) | The values were handed to Android; how many fields. |
 | `fill_failed` | event | `req`, `arm_id`, `reason` | `denied`, `timeout` or `cancelled`. |
@@ -164,8 +162,17 @@ whose `re` matches no open request, or a missing or mistyped listed field closes
 {"package": "<app package>", "certs": ["<sha-256 hex of each signing certificate>", ...],
  "web_domain": "<domain Android reports>" | null, "web_scheme": "<scheme Android reports>" | null,
  "fields": [{"id": "<AutofillId as a string>", "role": "<role>", "focused": true|false}, ...], "at_ms": <helper clock>,
- "source": "system" | "play" | "other"}
+ "source": "system" | "play" | "other", "via": "credential_manager"}
 ```
+
+`via` is present only on Credential Manager's request: that request names an app and no field, and so does an ordinary autofill
+tap on a search box, so the mark — never the count of `fields` — is what makes the request the sheet's. A context without it is an
+autofill request, and a field-less one of those takes no entry at all. The helper's two entry points are its components, and they
+are part of this contract: `dev.hermes.agentphone.helper/.HelperAutofillService` (Android's autofill service, enabled as
+`settings put secure autofill_service`) and `dev.hermes.agentphone.helper/.HelperCredentialService` (a Credential Manager provider
+behind `android.permission.BIND_CREDENTIAL_PROVIDER_SERVICE`, added to `settings put secure credential_service` beside the phone's
+own providers — only when the helper APK on the phone declares it, since an older pinned helper has no such service). Neither
+component, nor the context, ever carries a value.
 
 `certs` are the SHA-256 of each `Signature` from `PackageManager.GET_SIGNING_CERTIFICATES` (the APK signers, or the signing
 history when there is one signer), lowercase hex, sorted. Fields with no role are left out. A context carries no field text,
@@ -230,7 +237,17 @@ packages). The helper keeps the title and text of each notification in memory on
 A notification matches when all of these hold:
 1. It was posted at most `max_age_ms` ago.
 2. Its title + `" "` + text contains a code word (case-insensitive): `code`, `otp`, `verification`, `verify`, `passcode`, `رمز`.
-3. It holds a code: the first run of 4-8 ASCII digits with no digit right before or after it.
+3. It holds a code. Leave out the invisible direction marks first (U+061C, U+200E, U+200F, U+202A-U+202E, U+2066-U+2069),
+   then take the first match in this order: (a) the run of 4-8 digits right after a code word, with only
+   spaces, `:`, `-`, quotes or the word `is` (Arabic: `هو`) between; (b) the run right after the word `is` anywhere; (c) the
+   run right before ` is your`; (d) the first run that is not part of a date, time or amount (no digit joined to it by one of
+   `.`, `,`, `/`, `:`, `-`). A digit is any Unicode decimal digit; returned codes are ASCII digits. A run is 4-8 digits
+   with no digit right before or after it; over 8 never counts. In (a)-(c) only, two groups of exactly three digits joined
+   by one space or hyphen (`123 456`, `123-456`) also count as six, when no digit is right before or after the pair and no
+   space or hyphen joins it to a digit on either side (`971 555 000 123`, `123-456-7890` do not); the separator is dropped.
+   (d) never takes grouped digits. Also in (a), for grouped digits only: up to five words of letters and then `:` or the word
+   `is`/`هو` may stand between the code word and the digits, with nothing but spaces and quotes around them. If none
+   matches, there is no code.
 4. Its sender is the site's:
    - (a) it was posted by a package in `packages`; or
    - (b) it was posted by a package in `mail_packages`, and the first e-mail address in its title + `" "` + text has a domain
@@ -256,12 +273,7 @@ null when unknown). Any other key, or a value, closes the link. The host masks t
 and screen dumps until the field's text changes or the screen goes. When `targets` is absent or a field can't be found on
 the screen, it masks every text field of that app's screen instead.
 
-### 6.5 Temporary passwords (`note_password`)
-
-The same sender rule (6.4, step 4) and age rule apply. In the newest matching notification, after the first password word
-(case-insensitive: `temporary password`, `password`, `كلمة المرور`, `كلمة السر`), skip spaces and at most one of `:` or
-`is`, then take the run of 6-64 characters up to the next whitespace, without one trailing `.` `,` or `;`. The value goes to
-the host, which holds it in memory until the owner decides; it is never kept on the phone.
+### 6.5 (removed in 1.2.11)
 
 ### 6.6 Links (`note_link`)
 
@@ -338,7 +350,7 @@ code, and a code is never reused for another meaning.
 
 A row's `how` is a link, not a line, and gets no code. A saved login's activity row (approvals-v1, `action` `save`, `outcome`
 `saved`) carries the login's identifier as its `label`, not an English line; the app words it from its action and outcome. The view's `bye` and `refused` messages and the `agent_phone_done` push
-already carry only codes (`reason`), and are unchanged. A refusal no screen shows as a line (a 400 for an invalid request, a 401,
+already carry only codes (`reason`), and are unchanged. A refusal no screen shows as a line (most 400 invalid requests, a 401,
 a 403 for a removed or unknown device, a 404 for an unknown approval, a 409 for an expired or settled one) stays FastAPI's own
 `{"detail": ...}`; the app words those by their status.
 
@@ -401,6 +413,7 @@ a 403 for a removed or unknown device, a 404 for an unknown approval, a 409 for 
 | `phone.needs_update` | {name}'s phone needs a Beacon update. |
 | `phone.none` | {name}'s phone isn't set up yet. |
 | `phone.other_profile` | {name}'s phone belongs to another profile. |
+| `app.policy` | {label} isn't in the apps it may use. |
 | `hermes.busy` | Busy, try again. |
 | `hermes.updating` | Update in progress |
 | `vault.saved` | Saved: {label} · {identifier} |

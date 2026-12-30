@@ -36,6 +36,20 @@ class TurnFollowUp7Test {
 
     // ---- (2) the fold ----
 
+    @Test fun anOrdinaryTranscriptNeedsNoSecondListForRepeatedFinals() {
+        var reads = 0
+        val messages = object : AbstractList<Message>() {
+            override val size = 200
+            override fun get(index: Int): Message {
+                reads++
+                return if (index % 2 == 0) user(index.toString()) else said(index.toString(), x)
+            }
+        }
+        val folded = foldRepeatedFinal(messages)
+        assertEquals(200, reads)
+        assertTrue(folded === messages)
+    }
+
     @Test fun anIdenticalFinalAfterAToolStepShowsTheSentenceOnceAndKeepsTheToolStep() {
         val folded = foldRepeatedFinal(listOf(user("1"), said("2", x, tools = true), said("3", x)))
         assertEquals(listOf("Question", "", x), texts(folded))
@@ -88,7 +102,7 @@ class TurnFollowUp7Test {
 
     /** A reply cut while its own question is not a held row yet: the phone holds no rows of this turn. */
     private fun keptWhileTheQuestionIsNotHeld(): List<JSONObject> {
-        val chat = ChatState(sessionId = "chat-7", streamId = "runtime-7", raw = json("session_id" to "chat-7"),
+        val chat = ChatState(sessionId = "chat-7", streamId = "runtime-7", raw = json("session_id" to "chat-7", "_display_submission_id" to "phone-send"),
             liveSealed = listOf("I will look at the file first."), liveSealedAt = listOf(1), liveText = "Now the command.", liveOrdinal = 2)
         return retainUnconfirmedReply(chat).raw.rows(UNCONFIRMED_REPLIES)
     }
@@ -99,7 +113,7 @@ class TurnFollowUp7Test {
         assertTrue("never the words-only kind: ${kept.map { it.string("id") }}", kept.all { it.string("id").startsWith(KEPT_IN_TURN) })
         assertEquals("not bound to a question yet", "", kept[0].string("_history_user_row_id"))
         // Its question arrives, and Hermes' saved first message says the first sentence differently: the first copy goes by its place, the second stays.
-        val rows = listOf(ask, saved(42002, "I will look at the file first", "c1"))
+        val rows = listOf(JSONObject(ask.toString()).put("display_metadata", json("submission_id" to "phone-send")), saved(42002, "I will look at the file first", "c1"))
         assertEquals("42001", keptTurnPrompt(kept[0], rows))
         assertEquals(listOf("Now the command."), keptRowsNotSaved(rows, kept).map { it.string("text") })
         // Before the question is saved nothing is judged saved.

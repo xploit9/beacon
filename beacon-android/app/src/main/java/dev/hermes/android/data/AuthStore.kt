@@ -260,7 +260,7 @@ internal fun applyRemovedAuthIfCurrent(epoch: CredentialEpoch, version: Long?, r
 }
 
 internal data class AuthRetirement(val removed: Boolean, val authority: DeviceRemovalAuthority? = null)
-internal data class RetiredSignIn(val origin: String, val admission: SignInAdmission, val authority: DeviceRemovalAuthority?)
+internal data class RetiredSignIn(val origin: String, val admission: SignInAdmission, val authority: DeviceRemovalAuthority?, val deviceRemoved: Boolean = false)
 private val CANONICAL_STATE_JSON = Regex("""\{(?:"[0-9a-f]{64}":true(?:,"[0-9a-f]{64}":true)*)?\}""")
 
 /** The caller holds the store monitor across the authority check, read and write. */
@@ -288,6 +288,7 @@ class AuthStore(
     context: Context,
     private val cipher: AppCipher,
     private val retireStalls: (String, () -> Unit) -> Unit = { _, clear -> clear() },
+    private val eraseMark: java.io.File? = null,
 ) {
     private val prefs = context.getSharedPreferences("auth-private", Context.MODE_PRIVATE)
     internal val authorityEpoch = CredentialEpoch()
@@ -348,11 +349,9 @@ class AuthStore(
         try { decode(origin, raw).context } catch (_: Exception) { AuthContext(origin, emptyList()) }
     }
     suspend fun persist(auth: AuthContext) = kotlinx.coroutines.withContext(ioDispatcher) { write(auth) }
-    internal suspend fun persistIfUnchanged(auth: AuthContext, version: Long?, snapshot: Boolean = false, selectProfileIf: (() -> Boolean)? = null): Boolean =
-        persistWithAdmissionIfUnchanged(auth, version, snapshot, selectProfileIf) != null
 
     internal suspend fun persistWithAdmissionIfUnchanged(
-        auth: AuthContext, version: Long?, snapshot: Boolean, selectProfileIf: (() -> Boolean)?,
+        auth: AuthContext, version: Long?, snapshot: Boolean = false, selectProfileIf: (() -> Boolean)? = null,
         requireAdmission: SignInAdmission? = null,
     ): AuthContext? = kotlinx.coroutines.withContext(ioDispatcher) {
         synchronized(this@AuthStore) {
@@ -384,7 +383,7 @@ class AuthStore(
         val version = authorityEpoch.readVersion()
         return DeviceRemovalAuthority(scope) { remove -> synchronized(this) {
             applyRemovedAuthIfCurrent(authorityEpoch, version, { prefs.contains(scope.origin.digest()) }, remove)
-        } }
+        } }.apply { signedOut = true }
     }
     suspend fun remove(origin: String) = kotlinx.coroutines.withContext(ioDispatcher) { clear(origin) }
     fun write(auth: AuthContext) {
@@ -427,12 +426,47 @@ class AuthStore(
         action()
         return true
     }
-    @Synchronized internal fun applyDeviceRemoval(scope: Scope, version: Long?, admission: String?, remove: () -> Unit): Boolean =
-        applyDeviceRemovalIfCurrent(authorityEpoch, version, admission, { incidentAdmission(scope) }, remove)
+    @Synchronized internal fun applyDeviceRemoval(scope: Scope, version: Long?, admission: String?, authority: DeviceRemovalAuthority, remove: () -> Unit): Boolean {
+        if (applyDeviceRemovalIfCurrent(authorityEpoch, version, admission, { incidentAdmission(scope) }, remove)) return true
+        return applyRetiredDeviceRemoval(scope, authority, remove)
+    }
+    @Synchronized internal fun applyDeviceRemoval(scope: Scope, current: () -> Boolean, authority: DeviceRemovalAuthority, remove: () -> Unit): Boolean {
+        if (current()) { remove(); return true }
+        return applyRetiredDeviceRemoval(scope, authority, remove)
+    }
+    private fun applyRetiredDeviceRemoval(scope: Scope, authority: DeviceRemovalAuthority, remove: () -> Unit): Boolean {
+        val version = authority.retiredVersion ?: return false
+        return applyRemovedAuthIfCurrent(authorityEpoch, version, { prefs.contains(scope.origin.digest()) }, remove)
+    }
+    @Synchronized internal fun retireDeviceRemoval(scope: Scope, current: () -> Boolean, link: (() -> Unit) -> Boolean, authority: DeviceRemovalAuthority): Boolean {
+        if (!current()) return false
+        val admission = signInAdmissions[scope.origin]
+        var applied = false
+        link {
+            authorityEpoch.mutate { withStoreMonitor { removeStored(scope.origin) } }
+            applied = true
+        }
+        if (!applied) return false
+        authority.markRetired(requireNotNull(authorityEpoch.readVersion()))
+        admission?.let { retiredSignIns.tryEmit(RetiredSignIn(scope.origin, it, authority, deviceRemoved = true)) }
+        return true
+    }
     @Synchronized internal fun deviceRemovalAuthority(scope: Scope): DeviceRemovalAuthority? {
         val version = authorityEpoch.readVersion() ?: return null
         val admission = incidentAdmission(scope) ?: return null
-        return DeviceRemovalAuthority(scope) { remove -> applyDeviceRemoval(scope, version, admission, remove) }
+        lateinit var authority: DeviceRemovalAuthority
+        authority = DeviceRemovalAuthority(scope) { remove ->
+            applyDeviceRemoval(scope, version, admission, authority, remove)
+        }
+        authority.retireIfCurrent = {
+            retireDeviceRemoval(
+                scope,
+                { version != null && authorityEpoch.current(version) && incidentAdmission(scope) == admission },
+                { action -> action(); true },
+                authority,
+            )
+        }
+        return authority
     }
     private fun canonicalKey(origin: String) = "canonical:${origin.digest()}"
     private fun canonicalRecord(origin: String): JSONObject {
@@ -480,9 +514,16 @@ class AuthStore(
             o.put("loopback_session", JSONObject().put("token", session.token).put("origin", session.origin).put("owner", session.owner).put("verified", session.verified))
         }
         // java.util.Base64 writes the same text android.util.Base64 NO_WRAP did, and a JVM test can save a sign-in with it (the android one is a stub there).
-        check(prefs.edit().putString(auth.origin.digest(), java.util.Base64.getEncoder().encodeToString(cipher.encrypt(o.toString().toByteArray(), auth.origin))).commit()) { "Could not retain sign-in" }
-        if (signIn == null) signInAdmissions.remove(auth.origin) else signInAdmissions[auth.origin] = signIn
-        signIn?.bearer = auth.bearer
+        // A new sign-in is never wiped by an erase confirmed before it.
+        check(!newAdmission || eraseMark == null || !eraseMark.exists() || eraseMark.delete()) { "Could not retain sign-in" }
+        val key = auth.origin.digest()
+        val sealed = java.util.Base64.getEncoder().encodeToString(cipher.encrypt(o.toString().toByteArray(), auth.origin))
+        val save: () -> Unit = {
+            check(prefs.edit().putString(key, sealed).commit()) { "Could not retain sign-in" }
+            signIn?.bearer = auth.bearer
+            if (signIn == null) signInAdmissions.remove(auth.origin) else signInAdmissions[auth.origin] = signIn
+        }
+        if (signInAdmissions[auth.origin] !== signIn && prefs.contains(key)) retireStalls(auth.origin, save) else save()
         return signIn
     }
     /**
@@ -525,13 +566,14 @@ class AuthStore(
     fun clear(origin: String) {
         authorityEpoch.mutate {
             withStoreMonitor {
-                admissionCache = null
-                retireStalls(origin) {
-                    check(prefs.edit().remove(origin.digest()).remove(canonicalKey(origin)).commit())
-                    signInAdmissions.remove(origin)
-                }
+                retireStalls(origin) { removeStored(origin) }
             }
         }
+    }
+    private fun removeStored(origin: String) {
+        admissionCache = null
+        check(prefs.edit().remove(origin.digest()).remove(canonicalKey(origin)).commit())
+        signInAdmissions.remove(origin)
     }
 }
 

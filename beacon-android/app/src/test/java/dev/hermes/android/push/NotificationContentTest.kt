@@ -24,6 +24,7 @@ class NotificationContentTest {
         val keys = ActivityNotificationStrings.toMutableSet()
         keys += listOf("Open Beacon to answer.", "Open Beacon to review the request.", "Review notification action",
             "Beacon activity", "Open Beacon to review.", "Open Beacon to view private activity.", "Your turn", "Your answer", "Answer")
+        keys += listOf("vault.unlock_prompt", "vault.save_login", "vault.code", "secret").map(::securePromptNoticeTitle)
         for (kind in listOf("working", "failure", "completion", "approval", "clarify", "task_result", "test", "incoming_call", "")) {
             notificationFallback(kind) { keys += it; it }
         }
@@ -91,6 +92,21 @@ class NotificationContentTest {
         }
         listOf("failure", "approval", "clarify", "test", "incoming_call").forEach {
             assertFalse(it, silentPushNotification(it, true))
+        }
+    }
+
+    @Test fun theLoopAutomationTitleIsTranslatedApartFromVideoRepeat() {
+        val file = listOf(".", "app", "beacon-android/app")
+            .map { java.io.File(it, "src/main/assets/native-locales.json") }.first { it.isFile }
+        val catalogs = JSONObject(file.readText())
+        assertEquals(16, catalogs.length())
+        for (language in catalogs.keys()) {
+            if (language == "en") continue
+            val words = catalogs.getJSONObject(language)
+            val title = words.optString("loop task")
+            assertTrue("$language names the loop automation", title.isNotBlank())
+            assertNotEquals("$language reuses the video repeat wording", words.optString("loop"), title)
+            assertNotEquals("$language is translated", "Loop task", title)
         }
     }
 }

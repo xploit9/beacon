@@ -33,6 +33,23 @@ class SettleOpenRunCallSiteTest {
         assertNull("a cancel is not the done frame", interruptedFrameAdmission(frame("cancel", json("status" to "interrupted", "turn_admission_id" to "admission-a"))))
     }
 
+    @Test fun aStopBelongsToItsExecutionEvenWhenTheRuntimeIsReused() {
+        val stop = dev.hermes.android.TurnStop(100, 2, "own")
+        val same = json("turn_generation" to 2, "turn_admission_id" to "own", "status" to "interrupted")
+        val next = json("turn_generation" to 3, "turn_admission_id" to "desktop", "status" to "interrupted")
+        assertTrue(stop.matches(same))
+        assertFalse(stop.matches(next))
+        assertFalse(stop.endsAt(frame("server_turn_started", same)))
+        assertTrue(stop.endsAt(frame("server_turn_started", next)))
+        assertTrue(stop.endsAt(frame("done", same)))
+        assertTrue(stop.endsAt(frame("done", same.put("status", "completed"))))
+        assertTrue(stop.endsAt(frame("error", same)))
+        val legacy = dev.hermes.android.TurnStop(100, null, "")
+        assertFalse(legacy.endsAt(frame("server_turn_started", json("_replayed" to true))))
+        assertTrue(legacy.endsAt(frame("server_turn_started", json())))
+        assertTrue(legacy.endsAt(frame("done", json())))
+    }
+
     @Test fun theAcceptedCopyOfThatAdmissionIsTheOneSettled() {
         val accepted = QueuedMessage("The turn the owner stopped", state = "accepted", admissionId = "admission-a")
         assertTrue(interruptedCopySettledBy(accepted, "admission-a"))

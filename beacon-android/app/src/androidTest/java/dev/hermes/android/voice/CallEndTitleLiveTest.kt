@@ -16,6 +16,7 @@ import dev.hermes.android.core.json
 import dev.hermes.android.data.VoiceKeyStore
 import dev.hermes.android.liveTestChatBody
 import dev.hermes.android.loginLiveTest
+import dev.hermes.android.liveTestProfile
 import kotlinx.coroutines.*
 import org.json.JSONArray
 import org.json.JSONObject
@@ -45,7 +46,7 @@ class CallEndTitleLiveTest {
         require(app.packageName.endsWith(".debug") && !app.calls.state.value.active)
         require(app.checkSelfPermission(Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED)
         val voices = VoiceKeyStore(app)
-        val previousVoice = voices.settings()
+        val previousVoice = voices.settings(liveTestProfile)
         require(voices.hasKey("gemini")) { "Needs the saved Gemini phone key" }
         lateinit var vm: BeaconViewModel
         rule.runOnIdle { vm = ViewModelProvider(rule.activity)[BeaconViewModel::class.java] }
@@ -57,7 +58,7 @@ class CallEndTitleLiveTest {
         var keptScreenOn = false
         rule.runOnUiThread { keptScreenOn = rule.activity.window.decorView.keepScreenOn; rule.activity.window.decorView.keepScreenOn = true }
         try {
-            voices.setSelection(voices.settings("gemini"))
+            voices.setSelection(liveTestProfile, voices.settings(liveTestProfile, "gemini"))
             await(what = "the staged demo sign-in connects") { vm.ui.value.connected && vm.client != null && !vm.ui.value.restoringSession && !vm.ui.value.setupWizard }
             await(what = "chat tab ready") { vm.ui.value.tab == "Chat" && !vm.ui.value.newChatOpening && (vm.chat.value.sessionId.isBlank() || vm.chat.value.projectionReady) }
             val client = requireNotNull(vm.client).detached()
@@ -103,7 +104,7 @@ class CallEndTitleLiveTest {
                 withTimeoutOrNull(60_000) { while (app.calls.service != null) delay(100) }
                 result.put("sessions", JSONArray(sessions))
                 File(app.filesDir, "callend-title.json").writeText(result.toString())
-                voices.setSelection(previousVoice)
+                voices.setSelection(liveTestProfile, previousVoice)
                 rule.runOnUiThread { rule.activity.window.decorView.keepScreenOn = keptScreenOn }
             }
         }

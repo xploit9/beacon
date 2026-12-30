@@ -18,11 +18,19 @@ import androidx.lifecycle.viewmodel.viewModelFactory
 import androidx.test.core.app.ApplicationProvider
 import androidx.test.platform.app.InstrumentationRegistry
 import dev.hermes.android.core.*
+import dev.hermes.android.data.ProjectionCache
 import dev.hermes.android.ui.ChatScreen
 import dev.hermes.android.ui.NativeLocalization
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.awaitCancellation
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
+import org.json.JSONObject
 import org.junit.Assert.*
 import org.junit.Rule
 import org.junit.Test
@@ -66,7 +74,8 @@ class QueueDepartureUiTest {
         val scope = fixture.scope.session("chat-a")
         val cacheScopes = listOf(scope, fixture.scope.session("chat-b"))
         val cacheKinds = listOf("pending", "draft", "session", "running-turn", "live:runtime-chat-a", "live:chat-a", "live:runtime-chat-b", "live:chat-b")
-        val cacheEntries = cacheScopes.flatMap { savedScope -> cacheKinds.map { savedScope to it } } + (fixture.scope to OFFLINE_OUTBOX_KIND)
+        val cacheEntries = cacheScopes.flatMap { savedScope -> cacheKinds.map { savedScope to it } } +
+            listOf(fixture.scope to OFFLINE_OUTBOX_KIND, fixture.scope to QUEUED_OUTBOX_KIND, fixture.scope to "selected-session")
         val priorCache = runBlocking { cacheEntries.associateWith { (savedScope, kind) -> app.cache.read(savedScope, kind) } }
         lateinit var vm: BeaconViewModel
         var constructed: BeaconViewModel? = null
@@ -103,6 +112,7 @@ class QueueDepartureUiTest {
             fixture.releasePromptAcknowledgement()
             compose.runOnUiThread { constructed?.client?.closeNative(); store.clear(); fixture.client.closeNative() }
             runBlocking {
+                cacheScopes.forEach(app.cache::forgetRecentSession)
                 cacheEntries.forEach { entry -> priorCache[entry]?.let { app.cache.write(entry.first, entry.second, it, true) } ?: app.cache.delete(entry.first, entry.second) }
                 app.auth.remove(fixture.scope.origin)
                 app.preferences.updateData { prior }
@@ -111,6 +121,55 @@ class QueueDepartureUiTest {
     }
 
     private fun submits(fixture: NativeExperienceFixture) = fixture.requests.filter { it.string("method") == "prompt.submit" }.map { it.getJSONObject("params").string("text") }
+
+    @Test fun aTakenQueueRowStaysInHistoryOnReopen() = withFixture { vm, fixture ->
+        val scope = fixture.scope.session("chat-a")
+        val alreadyTaken = QueuedMessage("Synthetic taken queue message", id = "taken-box-row", submissionId = "taken-submission")
+        val stillWaiting = QueuedMessage("Synthetic waiting queue message", held = "Send when ready.")
+        fixture.sessions.getValue(scope.session).getJSONArray("messages").put(json("row_id" to 9001, "role" to "user",
+            "text" to alreadyTaken.text, "display_metadata" to json("submission_id" to alreadyTaken.submissionId)))
+        runBlocking {
+            app.cache.write(scope, "draft", Draft(queued = listOf(alreadyTaken, stillWaiting)).encode(), protected = true)
+            app.cache.write(scope, "session", fixture.snapshot(scope.session).apply { remove("runtime_session_id") }.toString())
+        }
+        val firstBox = kotlinx.coroutines.CompletableDeferred<List<QueuedMessage>>()
+        compose.runOnIdle {
+            vm.afterRestoredBoxPaintForTest = { if (it == scope) firstBox.complete(queueBoxItems(vm.chat.value.queued)) }
+            field(vm, "cachedOwnerScope", fixture.scope)
+            field(vm, "client", null)
+            field(vm, "sourceScope", null)
+            flow<ChatState>(vm, "_chat").value = ChatState(projectionReady = false)
+            vm.selectSession(scope.session, reopen = true)
+        }
+        val painted = runBlocking { kotlinx.coroutines.withTimeout(15_000) { vm.awaitSelection(); firstBox.await() } }
+        assertEquals(listOf(stillWaiting.id), painted.map { it.id })
+        val saved = runBlocking { Draft.decodeStored(checkNotNull(app.cache.read(scope, "draft"))) }
+        assertEquals(listOf(stillWaiting.id), queueBoxItems(saved.queued).map { it.id })
+        compose.onNodeWithText(alreadyTaken.text).assertIsDisplayed()
+        assertTrue(submits(fixture).isEmpty())
+    }
+
+    @Test fun aNewerChatCopySettlesTheSavedBoxBeforeTheChatOpens() = withFixture { _, fixture ->
+        val scope = fixture.scope.session("chat-b")
+        val taken = QueuedMessage("Synthetic taken in another chat", submissionId = "copy-submission")
+        val waiting = QueuedMessage("Synthetic still waiting", held = "Send when ready.")
+        val transcript = fixture.snapshot(scope.session).apply { remove("runtime_session_id") }
+        val older = transcript.toString()
+        transcript.getJSONArray("messages").put(json("row_id" to 9001, "role" to "user", "text" to taken.text,
+            "display_metadata" to json("submission_id" to taken.submissionId)))
+        runBlocking {
+            val stale = JSONObject(Draft(queued = listOf(taken, waiting)).encode()).put("beacon_transfer_id", "fixture-transfer")
+            app.cache.write(scope, "draft", stale.toString(), protected = true)
+            app.cache.writeSession(scope, transcript.toString())
+            app.cache.writeSession(scope, older)
+            val saved = checkNotNull(app.cache.read(scope, "draft"))
+            assertEquals("fixture-transfer", JSONObject(saved).string("beacon_transfer_id"))
+            val queue = Draft.decodeStored(saved).queued
+            assertEquals(listOf(waiting.id), queueBoxItems(queue).map { it.id })
+            assertEquals("9001", queue.first { it.id == taken.id }.rowId)
+        }
+    }
+
     private fun openWatchedChat(vm: BeaconViewModel) {
         compose.runOnIdle { field(vm, "streamWatchMs", 150L); vm.selectSession("chat-a") }
         val watcher = BeaconViewModel::class.java.getDeclaredField("sessionWatch").apply { isAccessible = true }
@@ -169,7 +228,7 @@ class QueueDepartureUiTest {
     /**
      * Steps frames from [trigger] until the message [id] has settled in the chat (or 360 frames), checking every frame:
      *  - once it is no longer a proven not-sent message, it is never drawn as Not sent;
-     *  - the tray's count is the number of rows it shows;
+     *  - the tray's count is the number of rows it shows, and it names none while it folds away empty;
      *  - once the chat draws it (its saved row, `message-bubble:*` with its words, or its own copy not waiting for a ghost) and no ghost flies, the tray
      *    holds no copy of it; while its ghost flies, the tray holds no copy of it either;
      *  - once its ghost has landed, the tray holds no copy of it, and it never flies again;
@@ -214,7 +273,7 @@ class QueueDepartureUiTest {
                 if (ghostSeen && ghost == 0) landed = true
                 val proven = copy != null && (copy.notSent() || copy.fileNotSent() || copy.waitingForConnection())
                 if (notSent > 0 && !proven) problems += "f=$frame drawn as Not sent while on its way"
-                if (header.isNotBlank() && header.substringAfterLast(", ") != "$rows") problems += "f=$frame header '$header' with $rows rows shown"
+                if (header.isNotBlank() && header.substringAfterLast(", ", "") != if (rows == 0) "" else "$rows") problems += "f=$frame header '$header' with $rows rows shown"
                 val drawnBubble = savedBubble + (queuedBubble - waitingTarget).coerceAtLeast(0)
                 if (drawnBubble > 0 && ghost == 0 && (row + departing) > 0) problems += "f=$frame drawn twice: its bubble and a tray copy (row=$row departing=$departing)"
                 if (ghost > 0 && (row + departing) > 0) problems += "f=$frame drawn twice: its ghost and a tray copy (row=$row departing=$departing)"
@@ -375,6 +434,38 @@ class QueueDepartureUiTest {
         assertEquals("sent once", listOf(words), submits(fixture))
     }
 
+    /** Runs [send] with this phone's storage held from the moment Hermes' saved row of [words] joins the chat: that row alone is the message. */
+    private fun drawnOnceWhileStorageWaits(vm: BeaconViewModel, words: String, send: () -> Unit) {
+        val storage = ProjectionCache::class.java.getDeclaredField("lock").apply { isAccessible = true }.get(app.cache) as Mutex
+        val held = java.util.concurrent.atomic.AtomicBoolean()
+        // Unconfined: it asks for the lock inside the update that adds the row, before the send's next write can.
+        val hold = CoroutineScope(Dispatchers.Unconfined).launch {
+            vm.chat.first { chat -> chat.messages.any { it.role == "user" && it.text == words } }
+            storage.withLock { held.set(true); awaitCancellation() }
+        }
+        try {
+            send()
+            compose.waitUntil(15_000) { held.get() && count(hasAnyAncestor(tagPrefix("message-bubble:")) and hasText(words)) > 0 }
+            compose.waitForIdle()
+            assertEquals("Hermes' row, the phone's own copy, the tray", Triple(1, 0, 0), Triple(count(hasAnyAncestor(tagPrefix("message-bubble:")) and hasText(words)),
+                count(tagPrefix("queued-bubble:")), count(tagPrefix("queue-row:")) + count(tagPrefix("queue-departing:"))))
+        } finally { hold.cancel() }
+    }
+
+    @Test fun aSlowPhoneNeverDrawsAMessageSentFromTheBoxTwice() = withFixture(canonical = false) { vm, fixture ->
+        val words = "Book the middle seat"
+        val waiting = QueuedMessage(words, createdAt = System.currentTimeMillis() - 30_000)
+        runBlocking { app.cache.write(fixture.scope.session("chat-a"), "draft", Draft(queued = listOf(waiting)).encode(), true) }
+        compose.runOnIdle { flow<ChatState>(vm, "_chat").value = vm.chat.value.copy(queued = listOf(waiting)) }
+        compose.waitUntil(15_000) { compose.onAllNodesWithTag("queue-send:${waiting.id}").fetchSemanticsNodes().isNotEmpty() }
+        drawnOnceWhileStorageWaits(vm, words) { compose.onNodeWithTag("queue-send:${waiting.id}").performClick() }
+    }
+
+    @Test fun aSlowPhoneNeverDrawsATypedMessageTwice() = withFixture(canonical = false) { vm, _ ->
+        val words = "Book the front seat"
+        drawnOnceWhileStorageWaits(vm, words) { compose.runOnIdle { vm.composer(TextFieldValue(words)); vm.send() } }
+    }
+
     /** P0-1, Retry: a message Hermes did not take goes again on Retry; from the tap on it is drawn as going, never as Not sent again. */
     @Test fun aRetryLeavesTheTrayOnceAndIsNotDrawnAsNotSentWhileItGoes() = withFixture { vm, fixture ->
         val words = "Remind me to pack a charger"
@@ -399,7 +490,8 @@ class QueueDepartureUiTest {
         compose.waitUntil(45_000) { vm.chat.value.queued.singleOrNull()?.waitingForConnection() == true }
         val waiting = vm.chat.value.queued.single()
         Thread.sleep(1_000); compose.waitForIdle()
-        compose.onNodeWithTag("queue-not-sent:${waiting.id}", useUnmergedTree = true).assertTextEquals("Offline")
+        // Hermes answers here and only its live link does not, so the phone is not offline.
+        compose.onNodeWithTag("queue-not-sent:${waiting.id}", useUnmergedTree = true).assertTextEquals("Waiting")
         assertNotEquals("its row says it; no second line", OFFLINE_SEND_NOTICE, vm.ui.value.notice)
         fixture.holdReady.set(0)
     }

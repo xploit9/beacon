@@ -40,7 +40,7 @@ class NativeAdmissionGuardDeviceTest {
         fun select(profile: String) = runBlocking {
             val current = store.read(auth.origin)
             val selected = current.copy(profile = profile, bearer = current.bearer?.copy(profile = profile))
-            assertTrue(store.persistIfUnchanged(selected, store.authorityEpoch.readVersion(), snapshot = true, selectProfileIf = { true }))
+            assertNotNull(store.persistWithAdmissionIfUnchanged(selected, store.authorityEpoch.readVersion(), snapshot = true, selectProfileIf = { true }))
             requireNotNull(store.incidentAdmission(selected.scope()))
         }
         val other = select("other")

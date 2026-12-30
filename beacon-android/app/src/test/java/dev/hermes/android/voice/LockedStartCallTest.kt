@@ -95,6 +95,9 @@ class LockedStartCallTest {
         fun call(id: String, name: String, args: JSONObject = json()) = latest.get().let { (socket, listener) ->
             listener.onMessage(socket, json("toolCall" to json("functionCalls" to JSONArray().put(json("id" to id, "name" to name, "args" to args)))).toString())
         }
+        fun answered() = latest.get().let { (socket, listener) ->
+            listener.onMessage(socket, json("serverContent" to json("turnComplete" to true)).toString())
+        }
         fun responses() = frames.flatMap { f -> f.optJSONObject("toolResponse")?.optJSONArray("functionResponses")?.let { a -> (0 until a.length()).map { a.getJSONObject(it) } }.orEmpty() }
         fun response(id: String) = responses().first { it.getString("id") == id }.getJSONObject("response")
         fun close() { voice.close(); scope.cancel(); client.closeNative() }
@@ -185,6 +188,7 @@ class LockedStartCallTest {
             runBlocking { withTimeout(5000) { while (call.responses().none { it.getString("id") == "before" }) delay(5) } }
             assertEquals("locked", call.response("before").getString("error_code"))
             assertTrue(call.paths.none { it.endsWith("/tools") })
+            call.answered()
             trust.unlocked()
             // The unlock replaces the session with one set up with the whole brief (see the Lane LS tests below); its tools work at once.
             waitFor("the session after the unlock") { call.frames.count { it.has("setup") } >= 2 }
@@ -268,23 +272,26 @@ class LockedStartCallTest {
         assertTrue(service.contains("val trust = CallTrust.forPhone(app)"))
         assertTrue(service.contains("phoneOrigin, trust, earlyContext, earlyContextAt, preparedFresh"))
         assertTrue(service.contains("trust=spec.trust"))
-        assertTrue(service.contains("PhoneVoiceBridge(applicationContext,spec.phoneOrigin,trust=spec.trust)"))
+        val bridge = service.substringAfter("phone=PhoneVoiceBridge(").substringBefore("),trust=spec.trust")
+        assertTrue(bridge.startsWith("applicationContext,spec.phoneOrigin,trust=spec.trust,"))
+        assertTrue(bridge.contains("locked={ dev.hermes.android.phone.deviceLockedNow(applicationContext) }"))
+        assertTrue(bridge.endsWith("account=spec.client.scope"))
         // A locked start never takes the warm session or the context read before the tap: both carry the owner's memory.
-        assertTrue(service.contains("val prefetched = if (trust.trusted()) target?.let"))
+        assertTrue(service.contains("val prefetched = if (activeRejoin == null && trust.trusted()) target?.let"))
         // Without that context the claim takes nothing and closes the warm session (VoiceConnectTest: one provider session per call).
-        assertTrue(service.contains("warm = prewarm.claim(target?.takeIf { prefetched != null }, voiceSettings)"))
+        assertTrue(service.contains("warm = if (activeRejoin != null) null else prewarm.claim(target?.takeIf { prefetched != null }, voiceSettings)"))
     }
 
     @Test fun theDispatchRefusesBeforeAnythingRunsAndTheBriefIsWithheldWhereItIsApplied() {
         val direct = source("voice/DirectVoice.kt")
         // Calls contract v3: every Hermes function is refused while locked, declared tools included (lane B).
-        assertTrue(direct.contains("if(!trust.trusted()&&!phoneTool) { if(name!=\"get_visual_state\") trust.refused();if(opened(id,name,\"\",false,true)) link.final(id,lockedToolResult());return }"))
+        assertTrue(direct.contains("if(!trust.trusted()&&!phoneTool) { if(name!=\"get_visual_state\") trust.refused();if(opened(id,name,\"\",false,true)) link.final(id,lockedToolResult(trust.refusal));return }"))
         // The setup remembers whether its brief was whole, so the unlock knows whether the session has to be replaced.
-        assertTrue(direct.contains("liveSetup(credentials,brief,resumption,recentSpeech())"))
+        assertTrue(direct.contains("liveSetup(callCredentials,brief,resumption,recentSpeech())"))
         assertTrue(direct.contains("private fun setupBrief():JSONObject = callBrief(context,briefTrust())"))
         assertTrue(direct.contains("private fun briefTrust():Boolean=trust.trusted().also { briefedTrusted=it }"))
-        assertTrue(direct.contains("trust.whenTrusted(::upgrade)"))
-        assertTrue(direct.contains("warm?.takeIf { !warmUsed&&!greeted&&!it.dead&&trust.trusted() }"))
+        assertTrue(direct.contains("trust.whenTrusted { unlocked.complete(Unit) }"))
+        assertTrue(direct.contains("warm?.takeIf { !warmUsed&&!greeted&&!it.dead&&trust.trusted() && it.credentials.sameVoice(callCredentials) && rejoinResume == null }"))
         val bridge = source("voice/PhoneVoiceTools.kt")
         assertTrue(bridge.contains("if (!trust.trusted()) {"))
         assertTrue("a refused phone tool is counted too, so the overlay says to unlock", bridge.substringAfter("if (!trust.trusted()) {").substringBefore("return locked.toJson()").contains("trust.refused()"))
@@ -310,6 +317,7 @@ class LockedStartCallTest {
             assertEquals(1, setups(call).size)
             assertFalse(instructionOf(setups(call)[0]).contains("MEMORY-SECRET"))
             assertTrue(instructionOf(setups(call)[0]).contains(LOCKED_BRIEF))
+            call.answered()
             // The unlock: the conversation goes on in a new session set up with the owner's memory and persona, from what was said so far.
             locked = false
             trust.unlocked()

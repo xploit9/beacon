@@ -13,6 +13,13 @@ import org.junit.Test
 
 /** design-129: the state behind the easy Kanban journey (first-run hint, hand-off to the assistant, live board). */
 class KanbanJourneyTest {
+    @Test fun onlyTheExactTaskAnswerEndsItsActions() {
+        assertTrue(ApiFailure(404, "task a not found").taskGone("a"))
+        assertFalse(ApiFailure(404, "task b not found").taskGone("a"))
+        assertFalse(ApiFailure(404, "Not Found").taskGone("a"))
+        assertFalse(ApiFailure(500, "task a not found").taskGone("a"))
+    }
+
     private fun card(id: String, status: String, assignee: String = "") = NativeBoardCard(id, "Task $id", "", status, assignee, 0)
     private val profiles = listOf(json("name" to "default"), json("name" to "coder"))
 

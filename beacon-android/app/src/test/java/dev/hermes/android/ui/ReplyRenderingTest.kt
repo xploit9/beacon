@@ -24,6 +24,12 @@ class ReplyRenderingTest {
         assertEquals(1, shown.getLinkAnnotations(0, shown.length).size)
     }
 
+    @Test fun codeAmongArabicWordsKeepsItsOrderAndOtherRepliesStayAsTheyWere() {
+        fun shown(markdown: String) = inlineAnnotations(parseNativeMarkdown(markdown).descendants().filterIsInstance<Paragraph>().single(), Color.Blue).text
+        assertEquals("\u0634\u063A\u0644 \u2066-v\u2069", shown("\u0634\u063A\u0644 `-v`"))
+        assertEquals("Run -v", shown("Run `-v`"))
+    }
+
     @Test fun codeLinksFilesAndOtherSchemesStayAsTheyWere() {
         assertEquals(emptyList<String>(), links("`https://example.com`"))
         assertEquals(emptyList<String>(), links("```\nhttps://example.com\n```"))

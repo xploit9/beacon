@@ -7,12 +7,14 @@ Beacon's helper on the phone. Saved logins and cards come from Hermes' vault thr
 
 Before every input one risk check runs on the raw tree, in memory: hard blocks (Android's "Allow USB debugging?", typing into a
 password or PIN field from model text, factory reset, removing accounts, security and developer settings, sideloading, turning
-off the helper, the model approving Android's save prompt) are refused; payments, unlabeled input on a payment screen, sends,
-deletes, installs and account changes ask the owner with a decide-only record bound to the package, window, element, bounds and
-the amount on the screen, re-captured right before the input; one yes allows one input. Payment detection fails closed.
+off the helper, the model approving Android's save prompt) are refused; payments, unlabeled input on a payment screen and sends
+ask the owner at the level their own setting names (R2 #436), with a decide-only record bound to the package, window, element,
+bounds and the amount on the screen, re-captured right before the input; one yes allows one input. Under "Every action" every
+step asks too. Payment detection fails closed.
 What reaches the model is masked by L9's read guard. Beacon adds no hook on Hermes' own tools; this tool's own gates are all.
 """
 import base64
+import contextlib
 import hashlib
 import importlib.util
 import io
@@ -22,6 +24,7 @@ import re
 import sys
 import threading
 import time
+import uuid
 import xml.etree.ElementTree as ET
 from pathlib import Path
 
@@ -60,11 +63,12 @@ PROFILE_LINE = "Only the phone's own profile can use it."
 DESCRIPTION = (
     "Your own Android phone, set up by the owner on the Hermes computer: apps, sign-ins and payments. Not the owner's phone "
     "(phone_* tools). For an owner's phone task, pass their goal once in `task`. PhoneDriver operates the virtual phone "
-    "and verifies the result using the profile's vision model. Stop on refusal or uncertainty. For an explicitly requested "
-    "primitive, capture shows numbered elements. Input actions (tap, long_press, swipe, "
-    "type, key) need a short `purpose`. Payments, sends, deletes, installs and account changes ask the owner on their phone "
-    "first and wait up to 2 minutes; if they decline or don't answer in time, do not retry or ask again this turn: tell them, "
-    "and offer to try again. Some things are never allowed "
+    "and verifies the result using the profile's vision model. Beacon itself asks the owner on their phone whenever their "
+    "setting needs it, and waits up to 2 minutes for that answer. Finish what they asked and handle routine steps yourself: "
+    "cookie banners, permission prompts, onboarding, and an install or sign-in the owner asked for. Never ask them in chat "
+    "for those. If they decline or don't answer in time, do not retry or ask again this turn: tell them, and offer to try "
+    "again. For an explicitly requested primitive, capture shows numbered elements. Input actions (tap, long_press, swipe, "
+    "type, key) need a short `purpose`. Some things are never allowed "
     "(Android's USB debugging prompt, factory reset, removing accounts, security or developer settings, installing apps from "
     "outside the Play Store, turning off Beacon's helper). Never type passwords, PINs or card numbers: use action='vault_list' "
     "and action='fill' with a handle, which fills them without you seeing them; action='code' fills a one-time code; "
@@ -231,6 +235,13 @@ SECRET_FIELD = _W(r'password', r'passcode', r'\bpin\b', r'card ?number', r'\bcvv
                   r'passwort', r'\bsenha\b', r'şifre', 'пароль', '密码', 'パスワード', '비밀번호')
 SETTINGS_PACKAGES = frozenset({'com.android.settings', 'com.google.android.gms', 'com.android.systemui', 'android'})
 INSTALLER_PACKAGES = frozenset({'com.google.android.packageinstaller', 'com.android.packageinstaller'})
+# System surfaces the owner's app list never blocks: Android itself, the system UI and the permission controller.
+ALWAYS_ALLOWED_PACKAGES = frozenset({'android', 'com.android.systemui', 'com.android.permissioncontroller',
+                                     'com.google.android.permissioncontroller'})
+# System screens an allowed app can open over itself (Root, 20 Dec, fresh review Should 6 option C): Play services and the
+# documents picker are helpers, not destinations. The list allows them only while the last non-system app in front was on
+# it; open_app and open_link straight to them stay refused.
+PICKER_PACKAGES = frozenset({'com.google.android.gms', 'com.google.android.documentsui'})
 HELPER_PACKAGE = 'dev.hermes.agentphone.helper'
 PACKAGE = re.compile(r'[A-Za-z][A-Za-z0-9_]*(?:\.[A-Za-z][A-Za-z0-9_]*)+')
 BOUNDS = re.compile(r'\[(-?\d+),(-?\d+)\]\[(-?\d+),(-?\d+)\]')
@@ -390,6 +401,16 @@ def _interactive(node):
         node.get('focusable') == 'true' and 'EditText' in (node.get('class') or ''))
 
 
+NAMED_CONTROL = re.compile(r'(?i)button|\btab(?!le)|switch|toggle')  # not a bare word, and never a picture
+
+
+def _plain_word(node):
+    """A word on the screen rather than a named control: any control whose class is not a button, tab, switch or toggle - a row,
+    a message bubble, a tick-list entry, a picture - wherever its words sit, in its text or in its description. A launcher icon's
+    label is one too."""
+    return not NAMED_CONTROL.search(node.get('class') or '')
+
+
 def _subtree(node):
     """The element and the children that carry its words: Android rows put their text on non-clickable children. Stops at
     interactive children (their own elements); a scrolling container keeps only itself."""
@@ -449,21 +470,24 @@ def _named(node):
     return bool(node.get('text') or node.get('content-desc') or node.get('hint'))
 
 
-def _done_reason(risk, action, screen, target, key=None):
-    """The agent_phone_done notice's reason: 'payment' only when the approved step itself was a payment or commit that places the
-    order — a tap or Enter on a control that says it pays or commits. A scroll, a slide, a ticked box, a tap elsewhere or a
-    typed submit on a page taken for a checkout paid nothing: '' says only that it ran (Q2 R5-F2: "Payment done" after a
-    scroll and after ticking the terms)."""
-    if risk == 'send':
-        return 'send'
-    node = screen.nodes[target] if target is not None else None
-    if node is None or action not in ('tap', 'long_press', 'key'):
-        return ''  # a swipe, a typed submit on no control: nothing proves it paid
-    if action == 'key' and key != 'enter':
-        return ''
-    if node.get('checkable') == 'true' or re.search('CheckBox|Switch|ToggleButton', node.get('class') or ''):
-        return ''  # ticking a box pays nothing, however its words read ("I agree..." is a commit word)
-    return 'payment' if _pays(node) or COMMIT_WORDS.search(_text_label(node)) else ''
+def element_role(node):
+    """The role an accessibility service names for one element (R2 #298): a word for the node's own class, its checkable flag and
+    its click flags, '' when the element is a plain tap target. The class wins where it names a control, because a screen often
+    puts the clickable flag on a parent. The app turns each word into its own role, so TalkBack reads "Place order, button"."""
+    cls = node.get('class') or ''
+    if 'Switch' in cls or 'ToggleButton' in cls:
+        return 'switch'
+    if 'RadioButton' in cls:
+        return 'radio'
+    if 'CheckBox' in cls or node.get('checkable') == 'true':
+        return 'checkbox'
+    if 'EditText' in cls or 'AutoCompleteTextView' in cls:
+        return 'edit'
+    if 'Spinner' in cls:
+        return 'dropdown'
+    if 'Button' in cls:
+        return 'button'
+    return 'button' if node.get('clickable') == 'true' or node.get('long-clickable') == 'true' else ''
 
 
 OVERVIEW_ID = ':id/overview_panel'  # the launcher's Recents overview in the tree (measured on the agent phone)
@@ -540,6 +564,37 @@ class Screen:
 
     def masked_label(self, i):
         return _label(self.masked_nodes[i])[:120]
+
+    def accessibility_elements(self):
+        """The screen as an accessibility service can use it (R2 #298): each element a person could act on, with the label the agent
+        sees — masked by the plugin exactly as its own view is — its role word and its screen bounds, and the screen they are in. A
+        live view draws these as nodes over the picture, so TalkBack reads "Place order, button"."""
+        items = []
+        for i, box in self.elements():
+            label = self.masked_label(i)
+            if label:
+                items.append({'label': label, 'role': element_role(self.nodes[i]), 'class': self.nodes[i].get('class') or '', 'bounds': list(box)})
+        return {'w': self.size[0], 'h': self.size[1], 'items': items}
+
+    def control_elements(self, home=''):
+        """Every control the finger can land on, for Teach (root, 22 Dec): a disabled one, one with no name and one past the sixtieth
+        are all there, so the smallest under the finger is the step and an unnamed control is the honest gap. A control's own label,
+        and a Button's children's words, are all a control has: ``keep`` says they may be saved, which is only for a button, tab,
+        switch or toggle — a chat row, a message bubble, a tick-list entry or a picture never is, wherever its words sit — and, on
+        the phone's home app, for any label whose control belongs to that app. ``home`` is the package Android names as the home
+        app."""
+        launcher = bool(home) and self.package == home
+        items = []
+        for i, node in enumerate(self.masked_nodes):
+            box = _bounds(self.nodes[i])
+            if not box or box[2] <= box[0] or box[3] <= box[1] or not _interactive(self.nodes[i]):
+                continue  # no area on the screen, or not a control: a finger's tap is never placed on it
+            own = _own_text(node) if element_role(self.nodes[i]) == 'edit' else _own_label(node)  # a field's name was not typed
+            label = own or (_text_label(node) if 'Button' in (self.nodes[i].get('class') or '') else '')
+            keep = bool(label) and (not _plain_word(self.nodes[i]) or (launcher and node.get('package') == home))
+            items.append({'label': label[:120], 'role': element_role(self.nodes[i]), 'class': self.nodes[i].get('class') or '',
+                          'bounds': list(box), 'keep': keep})
+        return {'home': launcher, 'items': items}
 
     def find(self, box, label=None):
         """The node now at the same place (each edge within 8 px) with the same masked label, or None."""
@@ -650,10 +705,111 @@ def hard_block(screen, action, target, key=None):
     return None
 
 
+WEB_VIEW = 'Web View'  # Chrome's own placeholder for a page whose content its tree does not carry (measured, R2-1)
+PAID_SECONDS = 600     # a payment sign this task saw this long ago still makes the next unlabelled input ask (R2-1's second order)
+
+_PAID = {}  # (session or task key, package) -> the monotonic time this task last saw a payment sign in that app
+
+
+def _page_surface(node):
+    """A surface that draws a page or a picture rather than controls: a WebView, Chrome's "Web View" placeholder, or a SurfaceView."""
+    kind = node.get('class') or ''
+    return kind.endswith('WebView') or kind.endswith('SurfaceView') or _own_label(node) == WEB_VIEW
+
+
+def _exposed(screen, node):
+    """Whether this surface carries anything the tree can read inside its own bounds: its own name, or a named part the screen shows
+    there (R2-1: the measured Chrome tree of a scrolled page is the placeholder alone, whose only name is "Web View"). The
+    placeholder's name proves nothing about what the finger hits, and a page's title is no order button, but a named page is a page
+    the tree identifies: D2c's product tap runs, and a page naming nothing at all asks."""
+    box = _bounds(node)
+    if box is None:
+        return True  # no bounds: nothing here shows it empty, so the tree's own rules stand
+    own = _own_label(node)
+    if own and own != WEB_VIEW:
+        return True
+    for part in node.iter('node'):
+        inner = _bounds(part)
+        if part is node or not _named(part) or not _shown(screen, part):
+            continue
+        if inner and inner[0] < box[2] and inner[2] > box[0] and inner[1] < box[3] and inner[3] > box[1]:
+            return True
+    return False
+
+
+def _page_surfaces(surfaces):
+    """The surfaces a person reads as the page: a SurfaceView is the compositor beneath Chrome's accessibility tree, so it is judged
+    only where no WebView or placeholder is there to be judged instead."""
+    pages = [node for node in surfaces if not (node.get('class') or '').endswith('SurfaceView')]
+    return pages or surfaces
+
+
+def _blind_page(screen, point):
+    """Whether the page surface under the point exposes nothing: a WebView, Chrome's "Web View" placeholder or a SurfaceView there
+    with no named part inside it (R2-1: the measured tree of a scrolled Chrome page is the placeholder alone)."""
+    surfaces = []
+    for node in screen.nodes:
+        box = _bounds(node)
+        if box and _page_surface(node) and box[0] <= point[0] < box[2] and box[1] <= point[1] < box[3]:
+            surfaces.append(node)
+    return any(not _exposed(screen, node) for node in _page_surfaces(surfaces))
+
+
+def _blind_enter(screen):
+    """Whether Enter lands on a page surface that exposes nothing: the focused control's surface, else the screen's first one. Enter
+    sends the key to what holds the focus, and with no readable focus it may submit whatever the page draws (R2-1)."""
+    focused = screen.focused()
+    box = _bounds(screen.nodes[focused]) if focused is not None else None
+    if box:
+        return _blind_page(screen, ((box[0] + box[2]) // 2, (box[1] + box[3]) // 2))
+    surfaces = _page_surfaces([node for node in screen.nodes if _page_surface(node)])
+    return bool(surfaces) and not _exposed(screen, surfaces[0])
+
+
+def _note_payment_sign(key, package):
+    """Records that this task saw a payment sign in this app, where ``assess`` already reads the screen's checkout words."""
+    now = time.monotonic()
+    for seen in [seen for seen, at in _PAID.items() if now - at >= PAID_SECONDS]:
+        del _PAID[seen]
+    if key:
+        _PAID[(key, package)] = now
+
+
+def _saw_payment(signs, package):
+    """Whether this task saw a payment sign in this app in the last 10 minutes (R2-1's second order): a checkout screen ``assess``
+    read, a card grant the owner gave this task and session, or a fill still waiting for its submit. ``signs`` is the asking call's
+    (session key, task, session), or None where there is no call (the swipe check)."""
+    if not signs:
+        return False
+    key, task, session = signs
+    seen = _PAID.get((key, package))
+    if seen is not None and time.monotonic() - seen < PAID_SECONDS:
+        return True
+    if task is not None and _approvals().GRANTS.owned(package, task, session):
+        return True
+    pending = _pending.get(key) or {}
+    return pending.get('package') == package and pending.get('until', 0) > time.monotonic()
+
+
+def _asks_at_the_lower_level(risk, action, screen, *, blind=False, paid=False):
+    """Whether an input of this risk asks the owner when their setting is "Payments and sends" (R2 #436, the owner 15 Dec: "when i
+    have it on payment only it actually asks me on payment only, not on everything"). A payment asks, and a send. An unlabelled input
+    asks where the tree cannot show it pays nothing: a screen with no words at all, a slide that may be a slide-to-pay drawn in a page,
+    a tap on a checkout, a page surface under the finger that exposes nothing (``blind``), or a payment sign this task already saw in
+    the app (``paid``, R2-1: the order it saw can't be read back from a blind page). A delete, an install, an account change or a blind
+    tap anywhere else runs, and ``_note`` still records it in "What {name} did on its phone"."""
+    if risk in ('payment', 'send'):
+        return True
+    return risk == 'unlabeled' and (not screen.readable or action == 'swipe' or screen.checkout() or blind or paid)
+
+
 def assess(screen, action, target, *, coordinate=False, key=None, submit=False, direction=None, declared=None,
-           ask_level='payments_and_sends'):
-    """(risk or None, the element's raw words). Payment detection fails closed: an unreadable screen, a coordinate tap or an
-    icon-only element on a payment screen ask like a payment."""
+           ask_level='payments_and_sends', point=None, signs=None):
+    """(the risk that asks the owner at their level, or None, and the element's raw words). Payment detection fails closed: an
+    unreadable screen, a coordinate tap or an icon-only element on a payment screen ask like a payment. Everything the lower level
+    does not ask before returns None; under "Every action" every input returns a risk. ``point`` is the device point a tap or a
+    long-press lands on and ``signs`` the asking call's (session key, task, session), so a page surface that exposes nothing and a
+    payment sign this task already saw both ask at the lower level (R2-1)."""
     words = _words(screen.nodes[target]) if target is not None else ''
     own_label = _text_label(screen.nodes[target]) if target is not None else ''
     node = screen.nodes[target] if target is not None else None
@@ -664,6 +820,9 @@ def assess(screen, action, target, *, coordinate=False, key=None, submit=False, 
     blind = (node is None or node.get('scrollable') == 'true' or (node.get('class') or '').endswith('WebView')
              or not words.strip() and 'EditText' not in (node.get('class') or ''))
     labeled = bool(own_label.strip()) and not blind
+    # R2-1: the surface under the finger, not the words elsewhere on the page, is what says an order can be placed there.
+    page_blind = (_blind_enter(screen) if action == 'key' and key == 'enter'
+                  else _blind_page(screen, point) if point is not None and action in ('tap', 'long_press') else False)
     risk = None
     # Use field metadata, never the typed text: a delivery note can itself say "find the side door".
     searching = node is not None and action in ('type', 'key') and SEARCH_FIELD.search(' '.join(
@@ -676,6 +835,8 @@ def assess(screen, action, target, *, coordinate=False, key=None, submit=False, 
     elif action in ('tap', 'long_press', 'swipe') or action == 'type' and submit or action == 'key' and key == 'enter':
         on_checkout = screen.checkout(ignore_keyboard_accessory=bool(
             searching and node.get('focused') == 'true' and 'EditText' in (node.get('class') or '')))
+        if on_checkout:
+            _note_payment_sign(signs[0] if signs else None, screen.package)  # this task has seen a payment sign here (R2-1)
         # A price on the control pays where an order can be placed; on a list it opens the product (D2c). Off a recognised checkout the
         # one priced control on a screen may be a pay button in a language the word lists lack, so it asks (Root, D2c), unless it says it
         # adds to a cart. shortcut: a single priced search result asks too; accepted by Root.
@@ -690,6 +851,10 @@ def assess(screen, action, target, *, coordinate=False, key=None, submit=False, 
         elif coordinate and action in ('tap', 'long_press') and not labeled and (on_checkout or blind):
             # The picture may show an order button that the tree does not: on a checkout, or where the tree can't see (no node, a page, a
             # list), a tap by coordinate on no labeled control asks. Elsewhere it lands on a control the tree knows (a tile, code boxes).
+            risk = 'unlabeled'
+        elif page_blind and action in ('tap', 'long_press') and not labeled:
+            # R2-1: the page surface under the finger carries no named part, so its order button is drawn on it and the tree can say
+            # nothing about it. It asks at both levels.
             risk = 'unlabeled'
         elif action == 'key' and key == 'enter' and (target is None or not own_label.strip()):
             risk = 'unlabeled'  # Enter with no readable focused node may submit anything, on any screen
@@ -720,8 +885,11 @@ def assess(screen, action, target, *, coordinate=False, key=None, submit=False, 
             risk = 'send'
     if declared in DECLARED and SEVERITY[declared] > SEVERITY[risk]:
         risk = declared
-    if risk is None and ask_level == 'every_action':
-        risk = 'other'
+    if ask_level == 'every_action':
+        risk = risk or 'other'
+    elif not _asks_at_the_lower_level(risk, action, screen, blind=page_blind,
+                                      paid=risk is not None and _saw_payment(signs, screen.package)):
+        risk = None
     return risk, words
 
 
@@ -756,14 +924,21 @@ class Phone:
             self._grpc = None
 
     # reads
+    def _screen_lock(self):
+        """One `uiautomator dump` at a time across the gateway, dashboard and owner view (review 3)."""
+        lock = getattr(self.host, 'screen_lock', None)
+        return lock() if lock is not None else contextlib.nullcontext()
+
     def tree(self):
         """The tree on stdout (S6/S12: a file on /sdcard would be an unmasked copy on shared storage)."""
-        return tree_from_stdout(self.adb.exec_out(['uiautomator', 'dump', '/dev/tty'], timeout=30))
+        with self._screen_lock():
+            return tree_from_stdout(self.adb.exec_out(['uiautomator', 'dump', '/dev/tty'], timeout=30))
 
     def windows(self):
         """Every window on the screen, from `uiautomator dump --windows` (the plain dump holds only the active window): see
         ``parse_windows``; None when the phone gave no window list."""
-        return parse_windows(self.adb.exec_out(['uiautomator', 'dump', '--windows', '/dev/tty'], timeout=30))
+        with self._screen_lock():
+            return parse_windows(self.adb.exec_out(['uiautomator', 'dump', '--windows', '/dev/tty'], timeout=30))
 
     def visible_windows(self):
         """{package: windows on the screen} from `dumpsys window windows`; None when it names no window: see ``visible_app_windows``."""
@@ -892,14 +1067,15 @@ class Phone:
 
 _state_lock = threading.Lock()
 _views = {}      # session key -> the last capture's elements and scale
+_foreground = {}  # session key -> the last non-system package a screen read saw (the picker rule above)
 _pending = {}    # session key -> a sign-up or a login fill waiting for its submit
 _masks = {}      # profile -> L9 MaskSet
 _vaults = {}     # (owner, profile) -> L9 PhoneVault
-_current = {}    # (owner, profile) -> the session the vault's records name
+_current = {}    # (owner, profile) -> the session and task the vault's records name
 _labels = {}     # package -> app label
 _phones = {}     # (owner, profile) -> the Phone of the call that is running (the vault's autofill refresh goes through it)
 # session key -> {'package', 'at'}: the agent's last submit (Enter, type with submit, a tap on Sign in / Continue / Create), its
-# time.monotonic() taken right before the input. A code, sign-in link or temporary password counts only if it came after it
+# time.monotonic() taken right before the input. A code or sign-in link counts only if it came after it
 # (L9 follow-up 1, the vault's `since`); without it a sign-in the agent typed itself would never auto-fill its code. Kept apart
 # from _submits (L3-fu1's save-prompt mark, which is used up once).
 _sign_in_steps = {}
@@ -953,9 +1129,9 @@ def _refresh_autofill(owner, profile):
 
 def _notify_with_session(owner, profile, kind, payload):
     approvals = _approvals()
-    session = _current.get((owner, profile))
+    session, task = _current.get((owner, profile)) or (None, None)
     vault = _vaults.get((owner, profile))
-    result = approvals.vault_notifier(owner, profile, session, lambda: vault)(kind, payload)
+    result = approvals.vault_notifier(owner, profile, session, lambda: vault, task=task)(kind, payload)
     event = _save_events.get((owner, profile))
     if event is not None and kind in ('vault_save', 'vault_update'):
         event.set()
@@ -966,13 +1142,7 @@ def _notify_with_session(owner, profile, kind, payload):
 
 def _atomic():
     """The file helpers beside this one (``atomic_write.py``), loaded by path the way the plugin loads its siblings."""
-    key = 'beacon_atomic_write'
-    if key not in sys.modules:
-        spec = importlib.util.spec_from_file_location(key, Path(__file__).resolve().parent / 'atomic_write.py')
-        module = importlib.util.module_from_spec(spec)
-        sys.modules[key] = module
-        spec.loader.exec_module(module)
-    return sys.modules[key]
+    return _sibling('atomic_write')
 
 
 def pointer():
@@ -1019,7 +1189,13 @@ def running_phone(folder, start=True):
     """A Phone for the running phone, started (behind L1a's start gate) when it is off and start is True; None when off."""
     host = _host(folder)
     state = host.state()
-    if host.running(state):
+    awake = host.running(state)
+    if awake and state.get('paused'):
+        try:
+            state = host.resume() or host.state()
+        except Exception:  # health: a phone that will not wake is replaced by the start below
+            awake = False
+    if awake:
         return Phone(host, state)
     if not start:
         return None
@@ -1127,30 +1303,45 @@ class Call:
         self.redact = _sibling('agent_phone_redact')
         self.masks = _masks_for(profile, folder)
         self.epoch = None
+        # A setup view's Go runs as the owner holding the phone: the lease's human epoch, not the agent's.
+        self.view_epoch = None
         self.visual = None
+        self.screen_size = (1080, 2400)
 
     # -- helpers --
     def _screen(self):
-        return self.phone.screen(self.masks, self.redact)
+        screen = self.phone.screen(self.masks, self.redact)
+        self.screen_size = screen.size
+        return self._seen(screen)
+
+    def _seen(self, screen):
+        """Remember the last non-system app in front (Root 20 Dec: the picker rule reads it). A system surface or a
+        picker does not replace it, so a sign-in the allowed app opened keeps its allowance."""
+        if screen.package not in ALWAYS_ALLOWED_PACKAGES and screen.package not in PICKER_PACKAGES:
+            _foreground[self.key] = screen.package
+        return screen
 
     def _note(self, app, action, label, approved, outcome):
+        if self.view_epoch is not None:
+            return
         try:
-            return self.approvals.add_activity(self.owner, self.profile, app, action, label, approved, outcome)
+            return self.approvals.add_activity(self.owner, self.profile, app, action, label, approved, outcome,
+                                               session=self.session or '', task=self.task or '')
         except Exception:  # health: allow BLE001 -- the activity list is a record, never a reason to fail the action
             return None
 
     def _app(self, package):
-        if not package:
-            return ''
-        if package not in _labels:
-            _labels[package] = app_label(self.phone, package)
-            _keep_label(self.folder, package, _labels[package])
-        return _labels[package]
+        return cached_app_label(self.phone, self.folder, package)
 
     def _lease_ok(self):
         if self.visual is not None:
             self.visual.check()
         now = lease(self.folder)
+        if self.view_epoch is not None:
+            if now['holder'] == 'human' and now['epoch'] == self.view_epoch:
+                self.epoch = self.view_epoch
+                return
+            raise Refusal('busy', 'Control of the phone changed.')
         if now['holder'] != 'agent':
             if self.epoch is None:
                 self._note('', self.args['action'], '', False, 'phone_in_use')
@@ -1159,6 +1350,29 @@ class Call:
             self.epoch = now['epoch']
         elif now['epoch'] != self.epoch:
             raise Refusal('busy', 'Control of the phone changed.')
+
+    def _media_line(self, jpeg):
+        """The exact MEDIA line for this masked capture, only in the owner's own chat on an app that shows file cards."""
+        try:
+            mobile = _mobile()
+            native = sys.modules.get('beacon_native')
+            if native is None or not _sibling('media_delivery').file_cards_ready(
+                    mobile, native, self.owner, mobile.settings().get('owner_provider'), self.profile, self.session):
+                return None
+            from hermes_constants import get_hermes_home
+            folder = Path(get_hermes_home()) / 'screenshots' / 'agent-phone'
+            folder.mkdir(parents=True, exist_ok=True)
+            captures = sorted(folder.glob('agent-phone-*.jpg'), key=lambda path: path.stat().st_mtime_ns, reverse=True)
+            for stale in captures[199:]:
+                stale.unlink(missing_ok=True)
+            path = folder / f'agent-phone-{time.time_ns()}-{uuid.uuid4().hex[:8]}.jpg'
+            temp = path.with_suffix('.jpg.tmp')
+            temp.write_bytes(jpeg)
+            temp.replace(path)
+            return 'MEDIA:' + path.resolve().as_posix()
+        except Exception as error:
+            log.info('agent phone: screenshot delivery unavailable (%s)', type(error).__name__)
+            return None
 
     def _target(self, screen):
         """(node index or None, device point, by coordinate) for this call's element or coordinate."""
@@ -1224,11 +1438,16 @@ class Call:
             bind = self._bind(screen, target)
             label = screen.masked_label(target) if target is not None else None
             box = _bounds(screen.nodes[target]) if target is not None else None
+            if point is not None:
+                self._agent_input('waiting', x=point[0], y=point[1], seconds=self.approvals.WAIT_SECONDS)
             try:
                 options = {'sleep': self.visual.pause} if self.visual else {}
                 answer, _ = self.approvals.ask(self.owner, self.profile, self.session, 'agent_phone_action', payload, bind, **options)
             except RuntimeError:
                 raise Refusal('busy', 'Too many questions are waiting for the owner. Try again in a moment.') from None
+            finally:
+                if point is not None:
+                    self._agent_input('answered')
             if answer == 'denied':
                 self.approvals.note_decline(self.task)
                 self._note(payload['app'], action, payload['label'] or '', False, 'declined')
@@ -1253,10 +1472,14 @@ class Call:
                     target = fresh.find(box)
                     if target is None:
                         raise Refusal('changed', 'The screen changed after the owner said yes. Nothing was done. Capture again.')
+                    if 'coordinate' not in self.args:  # the control's new place: the risk check reads what is under the finger there
+                        b = _bounds(fresh.nodes[target])
+                        point = ((b[0] + b[2]) // 2, (b[1] + b[3]) // 2)
                 screen = fresh
                 risk = assess(fresh, action, target, coordinate=target is None, key=self.args.get('key'),
                               submit=self.args.get('submit', False), direction=self.args.get('direction'),
-                              declared=self.declared, ask_level=self._ask_level())[0] or risk
+                              declared=self.declared, ask_level=self._ask_level(), point=point,
+                              signs=(self.key, self.task, self.session))[0] or risk
         raise Refusal('changed', 'The screen kept changing after the owner said yes. Nothing was done. Capture again.')
 
     def _no_stands(self):
@@ -1288,6 +1511,7 @@ class Call:
 
     def _gate(self, screen, action, target, point, coordinate):
         """The one risk check before an input: refuses, asks, or lets it through. Returns (screen, target, point, approved)."""
+        self._check_app(screen, action)
         key = self.args.get('key')
         # The control the input lands on: a list or card element is checked on its own words, but its centre may sit on
         # another control ("Pay", a settings row). Both are checked and the stricter answer counts.
@@ -1313,7 +1537,8 @@ class Call:
         risk = None
         for node_index in checked:
             found, _ = assess(screen, action, node_index, coordinate=coordinate, key=key, submit=self.args.get('submit', False),
-                              direction=self.args.get('direction'), declared=self.declared, ask_level=self._ask_level())
+                              direction=self.args.get('direction'), declared=self.declared, ask_level=self._ask_level(),
+                              point=point, signs=(self.key, self.task, self.session))
             if SEVERITY[found] > SEVERITY[risk]:
                 risk, target = found, node_index  # the record names the control the input really lands on
         self.risk = risk
@@ -1449,7 +1674,7 @@ class Call:
 
     def note_activity(self):
         try:
-            self.phone.host.note_activity(agent=True)
+            self.phone.host.note_activity(agent=self.view_epoch is None)
         except Exception:  # health: allow BLE001 -- the idle clock is a convenience
             pass
 
@@ -1472,6 +1697,17 @@ class Call:
                 self.debugging = 'answered no'
         return kind
 
+    def _agent_input(self, kind, **points):
+        stream = _sibling('agent_phone_stream', required=False)
+        if stream is not None and hasattr(stream, 'agent_input'):
+            width, height = self.screen_size
+            stream.agent_input(self.folder, kind=kind, width=width, height=height, **points)
+
+    def _agent_typing(self):
+        stream = _sibling('agent_phone_stream', required=False)
+        if stream is not None and hasattr(stream, 'agent_typing'):
+            stream.agent_typing(self.folder)
+
     def _tap(self, x, y, hold=False, verify=None):
         """Every tap the tool makes (inputs, focus taps, the driver's, Save): the lease is still the agent's, and the debugging
         prompt is answered before and after."""
@@ -1483,6 +1719,7 @@ class Call:
             self.phone.long_press(x, y)
         else:
             self.phone.tap(x, y)
+        self._agent_input('long_press' if hold else 'tap', x=x, y=y)
         self._guard(before=False)
 
     def _save_if_prompt(self, screen=None):
@@ -1569,6 +1806,7 @@ class Call:
                 window, focus_package, raw = self.phone.view()
         screen = Screen(raw, package=focus_package, window=window)
         package = screen.package  # a dialog, menu or the shade has no activity package: the tree's root names the app
+        self._seen(screen)
         if any((n.get('resource-id') or '').endswith(OVERVIEW_ID) for n in screen.nodes):
             # Recents shows each recent app's last screen as a picture, filled forms included, and no mask knows where its fields are.
             # The launcher is the focused app there as on its home screen, so only its own tree tells them apart. The pictures stay after
@@ -1686,10 +1924,14 @@ class Call:
             return {'_multimodal': True, 'content': None}
         buffer = io.BytesIO()
         shown.save(buffer, format='JPEG', quality=80)
+        jpeg = buffer.getvalue()
+        media = self._media_line(jpeg)
+        if media:
+            summary['media'] = media
         text = json.dumps(summary, ensure_ascii=False)
         return {'_multimodal': True, 'text_summary': text,
                 'content': [{'type': 'text', 'text': text},
-                            {'type': 'image_url', 'image_url': {'url': 'data:image/jpeg;base64,' + base64.b64encode(buffer.getvalue()).decode('ascii')}}]}
+                            {'type': 'image_url', 'image_url': {'url': 'data:image/jpeg;base64,' + base64.b64encode(jpeg).decode('ascii')}}]}
 
     def _input(self, action):
         screen = self._screen()
@@ -1706,8 +1948,8 @@ class Call:
         out = dict({'success': True, 'action': action, 'approved_by_owner': approved}, **extra)
         risk = getattr(self, 'risk', None)
         if approved and seq is not None and (risk in ('payment', 'send') or risk == 'unlabeled' and screen.checkout()):
-            try:  # §5.5: one line on the owner's phone after an approved payment or send
-                self.approvals.notify_done(self.owner, self.profile, _done_reason(risk, action, screen, target, self.args.get('key')), seq)
+            try:  # The accepted input is not a receipt from the other app.
+                self.approvals.notify_done(self.owner, self.profile, seq)
             except Exception:  # health: allow BLE001 -- the activity row stays; a lost push never undoes the action
                 pass
         stepped = getattr(self, '_grant_step', None)
@@ -1766,6 +2008,7 @@ class Call:
             self.phone.swipe(start, end, check=self._lease_ok)
         else:
             self.phone.swipe(start, end)
+        self._agent_input('swipe', x=start[0], y=start[1], x2=end[0], y2=end[1])
         self._guard(before=False)
         return self._done(screen, 'swipe', target, approved)
 
@@ -1791,6 +2034,7 @@ class Call:
             block = hard_block(screen, 'type', target)
             if block:
                 raise Refusal('blocked', block)
+            self._check_app(screen, 'type')
             self._tap(*point)
             time.sleep(0.4)
             screen = self._screen()
@@ -1801,6 +2045,7 @@ class Call:
         if self.visual:
             self.visual.before_effect()
         self._lease_ok()
+        self._agent_typing()
         if all(32 <= ord(c) < 127 for c in text):
             self.phone.type_ascii(text, check=self._lease_ok)
             how = 'keys'
@@ -1858,10 +2103,96 @@ class Call:
             raise Refusal('unavailable', "Your phone's helper didn't connect. Try again in a moment.")
         return self._Session(session)
 
+    def _app_allowed(self, package, policy=None, allow_picker=True):
+        """Whether the owner's app list lets the agent act in this package (row 251, B5 review fix 1).
+
+        The owner's own action in a watch or setup view (view_epoch set) is never limited by the agent's list, and the
+        list itself fails closed (agent_phone_approvals), so this check only ever narrows what the agent may touch."""
+        if self.view_epoch is not None or package in ALWAYS_ALLOWED_PACKAGES:
+            return True
+        policy = policy or self.approvals.policy(self.owner)
+        if policy.get('app_mode') != 'only' or package in policy.get('apps', []):
+            return True
+        if allow_picker and package in PICKER_PACKAGES:
+            # Root 20 Dec: a sign-in or file picker the allowed app opened is allowed; the same package reached from the
+            # home screen or an unlisted app is not (the last non-system app in front decides). open_app and open_link
+            # pass allow_picker=False: straight to either package stays refused. The risk gate still runs after this
+            # check, so the payment and send approvals apply on those screens as usual.
+            last = _foreground.get(self.key)
+            return bool(last) and last in policy.get('apps', [])
+        return False
+
+    def _ask_app(self, label, action):
+        """The needs_you refusal for an app the owner's list does not allow, with one deduped app.policy notice (fix 6)."""
+        self._app_notice(label, action)
+        raise Refusal('needs_you', 'Ask the owner to allow this app.')
+
+    def _app_notice(self, label, action):
+        """One deduped app.policy statement for the owner plus the activity row. Raises nothing itself: the vault's opener
+        turns a False into its own fixed line, so a raised Refusal would be swallowed there (fresh review Must 2)."""
+        if not self.approvals.pending_app_policy(self.owner, label):
+            try:
+                self.approvals.create(self.owner, self.profile, self.session, 'needs_you',
+                                      {'app': label, 'label': label, 'line': f"{label} isn't in the apps it may use.",
+                                       'reason': 'app.policy'})
+            except RuntimeError:
+                raise Refusal('busy', 'Too many questions are waiting for the owner. Try again in a moment.') from None
+        self._note(label, action, '', False, 'asked_owner')
+
+    def _check_app(self, screen, action):
+        """The owner's app list before any input lands in this screen (B5 review fix 1; fresh review Must 1: type with an
+        element and the vault's _fill_screen used to tap before any check read the list)."""
+        if not self._app_allowed(screen.package):
+            self._ask_app(self._app(screen.package), action)
+
+    def _link_target(self, url):
+        """Where this link may open under the owner's app list (B5 review fix 1, Root 20 Dec): ('', '') opens as today, a
+        package opens there explicitly with -p, (None, blame) refuses and names the app the notice asks about. An unlisted
+        default handler or the system chooser opens in the first allowed app that handles the link, so 'Only Chrome' still
+        opens web links in Chrome; with no allowed handler the refusal names the app that would have opened."""
+        policy = self.approvals.policy(self.owner)
+        if self.view_epoch is not None or policy.get('app_mode') != 'only':
+            return '', ''
+        intent = ['-a', 'android.intent.action.VIEW', '-d', url]
+        out = self.phone.shell(['cmd', 'package', 'resolve-activity', '--brief', *intent], timeout=30).stdout or ''
+        component = next((line.strip() for line in reversed(out.splitlines()) if '/' in line), '')
+        package = component.split('/', 1)[0] if component else ''
+        if package and 'ResolverActivity' not in component and self._app_allowed(package, policy, allow_picker=False):
+            return '', ''  # the default handler is allowed: open as today
+        candidates = []
+        out = self.phone.shell(['cmd', 'package', 'query-activities', '--brief', *intent], timeout=30).stdout or ''
+        for line in out.splitlines():
+            line = line.strip()
+            candidate = line.split('/', 1)[0] if '/' in line else ''
+            if PACKAGE.fullmatch(candidate) and candidate not in candidates and 'ResolverActivity' not in line:
+                candidates.append(candidate)
+        if not package and not candidates:
+            return '', ''  # nothing handles the link: today's open, which answers am's own error
+        for candidate in candidates:
+            if not self._app_allowed(candidate, policy, allow_picker=False):
+                continue
+            check = self.phone.shell(['cmd', 'package', 'resolve-activity', '--brief', *intent, '-p', candidate],
+                                     timeout=30).stdout or ''
+            if any(line.strip().startswith(candidate + '/') for line in check.splitlines()):
+                return candidate, ''
+        blame = package if package and 'ResolverActivity' not in component else (candidates[0] if candidates else package)
+        return None, blame
+
+    def _link_opener(self, url):
+        """The vault's opener with the owner's app list applied (fresh review Must 2): the vault calls opener(url) and turns
+        a False into its own fixed line, so a refused link answers False after the deduped notice, never a raised Refusal."""
+        target, blame = self._link_target(url)
+        if target is None:
+            self._app_notice(self._app(blame), 'open_link')
+            return False
+        return self._opener(url, target)
+
     def do_open_app(self):
         package = self.args['package']
         if package in INSTALLER_PACKAGES:
             raise Refusal('blocked', "Installing apps from outside the Play Store isn't allowed on your phone.")
+        if not self._app_allowed(package, allow_picker=False):
+            self._ask_app(self._app(package), 'open_app')
         out = self.phone.shell(['cmd', 'package', 'resolve-activity', '--brief', '-a', 'android.intent.action.MAIN', '-c',
                                 'android.intent.category.LAUNCHER', package]).stdout or ''
         component = next((line.strip() for line in reversed(out.splitlines()) if '/' in line), None)
@@ -1882,27 +2213,36 @@ class Call:
             vault = self._vault()
             since = self._since(self.phone.focus()[1])  # the submit that asked the site for the link, in the app in front
             with self._channel() as session:
-                result = vault.open_link(session, self._opener, handle=self.args['handle'], mail_packages=mail_packages(self.phone),
+                result = vault.open_link(session, self._link_opener, handle=self.args['handle'], mail_packages=mail_packages(self.phone),
                                          since=since)
             _views.pop(self.key, None)
             return result
-        if not self._opener(self.args['url']):
+        url = self.args['url']
+        if not vet_url(url):
+            raise Refusal('invalid', 'Only https links to a named site open on your phone.')
+        target, blame = self._link_target(url)
+        if target is None:
+            self._ask_app(self._app(blame), 'open_link')
+        if not self._opener(url, target):
             raise Refusal('invalid', 'Only https links to a named site open on your phone.')
         _views.pop(self.key, None)
         self._note('', 'open_link', '', False, 'done')  # never the address: it can carry a token
         return {'success': True, 'opened': 'link'}
 
-    def _opener(self, url):
+    def _opener(self, url, package=''):
         """Opens a vetted https address on the phone; the address is one argument and never logged."""
         if not vet_url(url):
             return False
-        done = self.phone.shell(['am', 'start', '-a', 'android.intent.action.VIEW', '-d', url])
+        intent = ['am', 'start', '-a', 'android.intent.action.VIEW', '-d', url]
+        if package:
+            intent += ['-p', package]
+        done = self.phone.shell(intent)
         output = (done.stdout or '') + (done.stderr or '')
         return done.returncode == 0 and 'Error' not in output
 
     # -- the vault --
     def _vault(self):
-        _current[(self.owner, self.profile)] = self.session
+        _current[(self.owner, self.profile)] = (self.session, self.task)
         return _vault_for(self.owner, self.profile, self.owning_profile)
 
     def vault_list(self):
@@ -1912,9 +2252,10 @@ class Call:
         field = screen.focused()
         return Driver(self.phone, _bounds(screen.nodes[field]) if field is not None else None, tap=self._tap, check=self._lease_ok)
 
-    def _fill_screen(self):
+    def _fill_screen(self, action):
         """Focus the field (element) and read the shop and the amount from the screen, never from the model."""
         screen = self._screen()
+        self._check_app(screen, action)
         if 'element' in self.args or 'coordinate' in self.args:
             target, point, _ = self._target(screen)
             _text_field(screen, target)
@@ -1927,7 +2268,7 @@ class Call:
         return screen
 
     def do_fill(self):
-        screen = self._fill_screen()
+        screen = self._fill_screen('fill')
         vault = self._vault()
         shop, amount = self._app(screen.package), screen.amount_text()
         with self._channel() as session:
@@ -1946,7 +2287,7 @@ class Call:
         return result
 
     def do_code(self):
-        screen = self._fill_screen()
+        screen = self._fill_screen('code')
         vault = self._vault()
         kwargs = {'handle': self.args.get('handle'), 'mail_packages': mail_packages(self.phone), 'task_id': self.task,
                   'since': self._since(screen.package)}  # the agent's own sign-in submit that led to this code screen
@@ -1961,7 +2302,7 @@ class Call:
         return result
 
     def do_save_login(self):
-        screen = self._fill_screen()
+        screen = self._fill_screen('save_login')
         vault = self._vault()
         with self._channel() as session:
             result = vault.save_login(session, self._driver(screen), label=self.args.get('label', ''), task_id=self.task)
@@ -1969,7 +2310,7 @@ class Call:
         return result
 
     def do_new_login(self):
-        screen = self._fill_screen()
+        screen = self._fill_screen('new_login')
         label, identifier = self.args['label'], self.args['identifier']
         replaces = self.args.get('handle')
         line = (f'Change the {label} password?' if replaces else f"Create a login for {label} with {identifier}? It's saved to your vault.")
@@ -2183,6 +2524,27 @@ def app_label(phone, package):
     except Exception:  # health: allow BLE001 -- the package name is the fallback
         pass
     return package
+
+
+def cached_app_label(phone, folder, package):
+    """The app's name, read from the phone once per process and kept for the other Hermes processes."""
+    if not package:
+        return ''
+    if package not in _labels:
+        _labels[package] = app_label(phone, package)
+        _keep_label(folder, package, _labels[package])
+    return _labels[package]
+
+
+def home_package(phone):
+    """The phone's home screen app as Android itself names it, or '' when it names none: never a list of launcher names."""
+    reply = phone.shell(['cmd', 'package', 'resolve-activity', '--brief', '-a', 'android.intent.action.MAIN',
+                         '-c', 'android.intent.category.HOME'], timeout=20)
+    for line in reversed((reply.stdout or '').splitlines()):
+        line = line.strip()
+        if '/' in line and ' ' not in line:  # com.google.android.apps.nexuslauncher/.NexusLauncherActivity
+            return line.split('/', 1)[0]
+    return ''
 
 
 LABELS_FILE = 'app-labels.json'  # in the phone folder's run/: app names read on the phone, for every Hermes process

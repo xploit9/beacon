@@ -1,36 +1,36 @@
 package dev.hermes.android.ui
 
-import androidx.compose.animation.core.Animatable
-import androidx.compose.animation.core.FastOutSlowInEasing
-import androidx.compose.animation.core.tween
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.drawWithCache
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.colorspace.ColorSpaces
 import androidx.compose.ui.graphics.Brush
-import androidx.compose.ui.graphics.CompositingStrategy
-import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.layer.drawLayer
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.graphics.lerp
 import androidx.compose.ui.graphics.luminance
 import androidx.compose.ui.graphics.compositeOver
+import androidx.compose.ui.graphics.toArgb
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalLayoutDirection
+import androidx.compose.ui.platform.LocalUriHandler
+import androidx.compose.ui.platform.UriHandler
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.LayoutDirection
-import androidx.compose.ui.unit.DpOffset
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.unit.dp
+import androidx.core.graphics.ColorUtils
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import dev.hermes.android.core.string
+import dev.hermes.android.data.openInBeaconTab
 import org.json.JSONObject
 
-val NativeSkins = listOf("default", "ares", "mono", "graphite", "github", "codex", "terracotta", "slate", "poseidon", "sisyphus", "charizard", "sienna", "catppuccin", "hepburn", "nous", "neon", "neon-soft", "neon-paint", "geist-contrast", "zeus", "verdigris")
+val NativeSkins = listOf("default", "ares", "mono", "graphite", "github", "codex", "terracotta", "slate", "poseidon", "sisyphus", "charizard", "sienna", "catppuccin", "hepburn", "nous", "neon", "neon-soft", "neon-paint", "geist-contrast", "zeus", "verdigris", "wallpaper")
 const val GlassSurfaceOpacity = .72f
 const val GlassHighlightAlpha = .09f
 const val GlassElevation = 0
@@ -106,37 +106,34 @@ internal fun nativeMotionAllowed(systemAnimationsEnabled: Boolean, lifecycleStar
 private val LocalNativeMotion = compositionLocalOf<Boolean?> { null }
 
 @Composable internal fun NativeMotionProvider(content: @Composable () -> Unit) {
-    CompositionLocalProvider(LocalNativeMotion provides observeNativeMotion(), content = content)
+    val motion = observeNativeMotion()
+    // One tier (idea 320) for every part below, resolved here so a screen never registers a second listener.
+    CompositionLocalProvider(LocalNativeMotion provides motion) { MotionTierProvider(motion) { BeaconLinks(content) } }
+}
+
+/**
+ * 83: every web link opens in Beacon's own tab, and anything that is not http(s) leaves Beacon as before. Given once at the theme
+ * root; a dialog or sheet is its own window and Compose hands it the plain handler again, so one that holds a link calls this too.
+ * A web link goes through here, so a phone with nothing to open it reads a line and Beacon stays open.
+ */
+@Composable internal fun BeaconLinks(content: @Composable () -> Unit) {
+    val context = LocalContext.current
+    val platform = LocalUriHandler.current
+    val links = remember(context, platform) {
+        object : UriHandler {
+            override fun openUri(uri: String) {
+                val link = android.net.Uri.parse(uri).normalizeScheme()
+                if (link.scheme != "http" && link.scheme != "https") return platform.openUri(uri)
+                runCatching { openInBeaconTab(context, link) }.onFailure {
+                    android.widget.Toast.makeText(context, dev.hermes.android.push.serviceText(context, "This link could not be opened"), android.widget.Toast.LENGTH_LONG).show()
+                }
+            }
+        }
+    }
+    CompositionLocalProvider(LocalUriHandler provides links, content = content)
 }
 
 @Composable fun rememberNativeMotionEnabled(): Boolean = LocalNativeMotion.current ?: observeNativeMotion()
-
-/** The first surface is visible immediately. Subsequent entries move a single composition in its existing layout slot. */
-@Composable internal fun Modifier.contentEntry(
-    target: Any,
-    motionEnabled: Boolean = rememberNativeMotionEnabled(),
-    from: DpOffset = DpOffset(0.dp, 8.dp),
-): Modifier {
-    if (!motionEnabled) return this
-    val lastShown = remember { mutableStateOf(target) }
-    val progress = remember(target) { if (target == lastShown.value) null else Animatable(0f) }
-    if (lastShown.value != target) SideEffect { lastShown.value = target }
-    if (progress == null) return this
-    var finished by remember(progress) { mutableStateOf(false) }
-    LaunchedEffect(progress) {
-        progress.animateTo(1f, tween(180, easing = FastOutSlowInEasing))
-        finished = true
-    }
-    if (finished) return this
-    val horizontalDirection = if (from.x != 0.dp && LocalLayoutDirection.current == LayoutDirection.Rtl) -1 else 1
-    return graphicsLayer {
-        val fraction = progress.value
-        compositingStrategy = CompositingStrategy.ModulateAlpha
-        alpha = .8f + .2f * fraction
-        translationX = from.x.toPx() * horizontalDirection * (1f - fraction)
-        translationY = from.y.toPx() * (1f - fraction)
-    }
-}
 
 @Composable private fun observeNativeMotion(): Boolean {
     val resolver = LocalContext.current.contentResolver
@@ -152,7 +149,14 @@ private val LocalNativeMotion = compositionLocalOf<Boolean?> { null }
     }
     return nativeMotionAllowed(systemEnabled, lifecycle.isAtLeast(Lifecycle.State.STARTED))
 }
-fun nativeContrast(a: Color, b: Color): Float = (maxOf(a.luminance(), b.luminance()) + .05f) / (minOf(a.luminance(), b.luminance()) + .05f)
+private val SrgbEotf = DoubleArray(256) { ColorSpaces.Srgb.eotf((it / 255f).toDouble()) }
+/** [Color.luminance] for sRGB's 8-bit channels without 256 power calls per comparison. */
+internal fun nativeLuminance(color: Color): Float {
+    if (!color.colorSpace.isSrgb) return color.luminance()
+    fun linear(channel: Float) = SrgbEotf[(channel * 255f + .5f).toInt().coerceIn(0, 255)]
+    return (0.2126 * linear(color.red) + 0.7152 * linear(color.green) + 0.0722 * linear(color.blue)).toFloat().coerceIn(0f, 1f)
+}
+fun nativeContrast(a: Color, b: Color): Float = (maxOf(nativeLuminance(a), nativeLuminance(b)) + .05f) / (minOf(nativeLuminance(a), nativeLuminance(b)) + .05f)
 /** Every background a skin's containers and glass panes can sit on. A skin that paints its own field passes [includeAmbient] false. */
 fun nativeRoleBackgrounds(scheme: ColorScheme, includeAmbient: Boolean = true): List<Color> {
     val containers = listOf(scheme.background, scheme.surface, scheme.surfaceContainerLowest, scheme.surfaceContainerLow, scheme.surfaceContainer, scheme.surfaceContainerHigh, scheme.surfaceContainerHighest, scheme.surfaceDim, scheme.surfaceBright, scheme.primaryContainer, scheme.secondaryContainer, scheme.tertiaryContainer, scheme.errorContainer) + listOf(1, 2, 3, 6, 12, 24).map { scheme.surfaceColorAtElevation(it.dp) }
@@ -162,14 +166,41 @@ fun nativeRoleBackgrounds(scheme: ColorScheme, includeAmbient: Boolean = true): 
     return backdrops + glass + glass.map { Color.White.copy(alpha = nativeGlassHighlightAlpha(scheme)).compositeOver(it) }
 }
 internal fun readableInk(color: Color, min: Float = 4.55f, backgrounds: (Color) -> List<Color>): Color {
-    fun score(ink: Color) = backgrounds(ink).minOf { nativeContrast(ink, it) }
-    if (score(color) >= min) return color
-    val targets = listOf(Color.Black, Color.White).sortedByDescending(::score)
+    fun contrast(a: Float, b: Float) = (maxOf(a, b) + .05f) / (minOf(a, b) + .05f)
+    fun score(ink: Color, floor: Float): Float {
+        val luminance = nativeLuminance(ink)
+        var minimum = Float.POSITIVE_INFINITY
+        for (background in backgrounds(ink)) {
+            minimum = minOf(minimum, contrast(luminance, nativeLuminance(background)))
+            if (minimum <= floor) return minimum
+        }
+        return minimum
+    }
+    return readableInkScored(color, min, ::score) { score(it, Float.NEGATIVE_INFINITY) >= min }
+}
+internal fun readableInkScored(color: Color, min: Float, score: (Color, Float) -> Float, passes: (Color) -> Boolean): Color {
+    if (passes(color)) return color
+    val targets = listOf(Color.Black, Color.White).sortedByDescending { score(it, Float.NEGATIVE_INFINITY) }
     for (step in 1..100) for (target in targets) {
         val candidate = lerp(color, target, step / 100f)
-        if (score(candidate) >= min) return candidate
+        if (passes(candidate)) return candidate
     }
-    return targets.first()
+    // No neutral blend passed. Keep the state's hue and move its lightness instead of washing it out to black or white.
+    val hsl = FloatArray(3)
+    ColorUtils.colorToHSL(color.toArgb(), hsl)
+    var best = color
+    var bestScore = score(color, Float.NEGATIVE_INFINITY)
+    for (step in 1..100) {
+        val span = step / 100f
+        for (lightness in listOf(hsl[2] + (1f - hsl[2]) * span, hsl[2] * (1f - span))) {
+            if (lightness == hsl[2]) continue
+            val candidate = Color(ColorUtils.HSLToColor(floatArrayOf(hsl[0], hsl[1], lightness.coerceIn(.06f, .94f))))
+            val candidateScore = score(candidate, bestScore)
+            if (candidateScore >= min) return candidate
+            if (candidateScore > bestScore) { best = candidate; bestScore = candidateScore }
+        }
+    }
+    return best
 }
 fun nativeSkinColorScheme(values: JSONObject, dark: Boolean): ColorScheme {
     fun color(key: String, fallback: Color, depth: Int = 0): Color = runCatching {
@@ -200,9 +231,21 @@ fun nativeSkinColorScheme(values: JSONObject, dark: Boolean): ColorScheme {
     fun on(ink: Color) = if (nativeContrast(Color.Black, ink) > nativeContrast(Color.White, ink)) Color.Black else Color.White
     return base.copy(onBackground = foreground, onSurface = foreground, onSurfaceVariant = muted, onPrimary = on(primary), onPrimaryContainer = foreground, onSecondaryContainer = foreground, secondary = muted, onSecondary = on(muted), tertiary = tertiary, onTertiary = on(tertiary), outline = outline, outlineVariant = color("border", chrome), error = error, onError = on(error))
 }
+/** The Material You wallpaper skin: phone colours with the app's own type ramp and shapes, shared by the main window and the assistant overlay. */
+@androidx.annotation.RequiresApi(android.os.Build.VERSION_CODES.S)
+@Composable internal fun WallpaperTheme(dark: Boolean, content: @Composable () -> Unit) {
+    val context = LocalContext.current
+    val configuration = androidx.compose.ui.platform.LocalConfiguration.current
+    val clipboard = rememberPrivacyClipboard()
+    val scheme = remember(context, dark, configuration) { if (dark) androidx.compose.material3.dynamicDarkColorScheme(context) else androidx.compose.material3.dynamicLightColorScheme(context) }
+    MaterialTheme(colorScheme = scheme, typography = glassTypography(), shapes = glassShapes) {
+        CompositionLocalProvider(LocalContentColor provides scheme.onBackground, androidx.compose.ui.platform.LocalClipboard provides clipboard) { NativeMotionProvider(content) }
+    }
+}
+
 /** Default is the glass look; the "glass" id is its internal alias, and every other id is that skin's palette. */
 @Composable fun NativeSkinTheme(dark: Boolean, skin: String, content: @Composable () -> Unit) {
-    if (skin == "glass" || skin == "default") {
+    if (skin == "glass" || skin == "default" || (skin == "wallpaper" && android.os.Build.VERSION.SDK_INT < 31)) {
         GlassTheme(dark, content)
         return
     }
@@ -211,16 +254,23 @@ fun nativeSkinColorScheme(values: JSONObject, dark: Boolean): ColorScheme {
 
 /** The solid palette skins. An id with no palette falls back to the palette's own default, as it always has. */
 @Composable fun NativePaletteTheme(dark: Boolean, skin: String, content: @Composable () -> Unit) {
+    if (skin == "wallpaper" && android.os.Build.VERSION.SDK_INT >= 31) {
+        WallpaperTheme(dark, content)
+        return
+    }
     val context = LocalContext.current
-    val palettes = remember { context.assets.open("native-skins.json").bufferedReader().use { JSONObject(it.readText()) } }
+    val clipboard = rememberPrivacyClipboard()
+    val palettes = remember { (context.applicationContext as dev.hermes.android.BeaconApplication).skinPalettes }
     val values = palettes.optJSONObject(skin)?.optJSONObject(if (dark) "dark" else "light") ?: palettes.getJSONObject("default").getJSONObject(if (dark) "dark" else "light")
     val scheme = remember(values, dark) { nativeSkinColorScheme(values, dark) }
-    val family = if (values.string("font-ui").contains("monospace")) FontFamily.Monospace else FontFamily.SansSerif
-    val weight = if (skin in setOf("graphite", "github", "codex", "terracotta")) FontWeight(430) else FontWeight.Normal
-    val spacing = if (skin == "geist-contrast") (-.16).sp else 0.sp
-    val base = Typography()
-    val typography = base.copy(displayLarge = base.displayLarge.copy(fontFamily = family), displayMedium = base.displayMedium.copy(fontFamily = family), displaySmall = base.displaySmall.copy(fontFamily = family), headlineLarge = base.headlineLarge.copy(fontFamily = family), headlineMedium = base.headlineMedium.copy(fontFamily = family), headlineSmall = base.headlineSmall.copy(fontFamily = family), bodyLarge = base.bodyLarge.copy(fontFamily = family, fontWeight = weight, letterSpacing = spacing, fontSize = 16.sp, lineHeight = 23.sp), bodyMedium = base.bodyMedium.copy(fontFamily = family, fontWeight = weight, letterSpacing = spacing, fontSize = 15.sp, lineHeight = 22.sp), bodySmall = base.bodySmall.copy(fontFamily = family, letterSpacing = spacing), titleLarge = base.titleLarge.copy(fontFamily = family), titleMedium = base.titleMedium.copy(fontFamily = family), titleSmall = base.titleSmall.copy(fontFamily = family), labelLarge = base.labelLarge.copy(fontFamily = family), labelMedium = base.labelMedium.copy(fontFamily = family), labelSmall = base.labelSmall.copy(fontFamily = family))
-    MaterialTheme(colorScheme = scheme, typography = typography, shapes = Shapes(small = androidx.compose.foundation.shape.RoundedCornerShape(10.dp), medium = androidx.compose.foundation.shape.RoundedCornerShape(16.dp), large = androidx.compose.foundation.shape.RoundedCornerShape(24.dp), extraLarge = androidx.compose.foundation.shape.RoundedCornerShape(28.dp))) {
-        CompositionLocalProvider(LocalContentColor provides scheme.onBackground) { NativeMotionProvider(content) }
+    val typography = remember(values, skin) {
+        val family = if (values.string("font-ui").contains("monospace")) FontFamily.Monospace else FontFamily.SansSerif
+        val weight = if (skin in setOf("graphite", "github", "codex", "terracotta")) FontWeight(430) else FontWeight.Normal
+        val spacing = if (skin == "geist-contrast") (-.16).sp else 0.sp
+        val base = Typography()
+        base.copy(displayLarge = base.displayLarge.copy(fontFamily = family), displayMedium = base.displayMedium.copy(fontFamily = family), displaySmall = base.displaySmall.copy(fontFamily = family), headlineLarge = base.headlineLarge.copy(fontFamily = family), headlineMedium = base.headlineMedium.copy(fontFamily = family), headlineSmall = base.headlineSmall.copy(fontFamily = family), bodyLarge = base.bodyLarge.copy(fontFamily = family, fontWeight = weight, letterSpacing = spacing, fontSize = 16.sp, lineHeight = 23.sp), bodyMedium = base.bodyMedium.copy(fontFamily = family, fontWeight = weight, letterSpacing = spacing, fontSize = 15.sp, lineHeight = 22.sp), bodySmall = base.bodySmall.copy(fontFamily = family, letterSpacing = spacing), titleLarge = base.titleLarge.copy(fontFamily = family), titleMedium = base.titleMedium.copy(fontFamily = family), titleSmall = base.titleSmall.copy(fontFamily = family), labelLarge = base.labelLarge.copy(fontFamily = family), labelMedium = base.labelMedium.copy(fontFamily = family), labelSmall = base.labelSmall.copy(fontFamily = family))
+    }
+    MaterialTheme(colorScheme = scheme, typography = typography, shapes = Shapes(small = androidx.compose.foundation.shape.RoundedCornerShape(BeaconCorners.Field), medium = androidx.compose.foundation.shape.RoundedCornerShape(BeaconCorners.Card), large = androidx.compose.foundation.shape.RoundedCornerShape(BeaconCorners.Panel), extraLarge = androidx.compose.foundation.shape.RoundedCornerShape(BeaconCorners.Sheet))) {
+        CompositionLocalProvider(LocalContentColor provides scheme.onBackground, androidx.compose.ui.platform.LocalClipboard provides clipboard) { NativeMotionProvider(content) }
     }
 }

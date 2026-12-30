@@ -31,6 +31,16 @@ class AssistLaneUxTest {
         assertTrue("closes after the conversation", outsideTapCloses(ended.surface))
     }
 
+    /** Row 497: a call that rings is a banner under the overlay, in clear sight, and took no tap. */
+    @Test fun aBannerIsInReachDuringAConversationOnAnUnlockedPhoneOnly() {
+        val live = reduce(shown(), OverlayEvent.LiveStarted)
+        assertEquals(525, bannerRoom(live, locked = false, banner = 525f, glass = 1_800f))
+        assertEquals("never over Beacon's own cards", 300, bannerRoom(live, locked = false, banner = 525f, glass = 300f))
+        assertEquals("a call page over the lock screen has the overlay step aside", 0, bannerRoom(live, locked = true, banner = 525f, glass = 1_800f))
+        assertEquals("otherwise a tap there closes the overlay", 0, bannerRoom(shown(), locked = false, banner = 525f, glass = 1_800f))
+        assertEquals("closing", 0, bannerRoom(reduce(live, OverlayEvent.Dismiss), locked = false, banner = 525f, glass = 1_800f))
+    }
+
     private fun call(state: String, tool: Boolean) = CallState(
         active = true, state = state, callId = "lock",
         toolReceipts = if (tool) listOf(requireNotNull(CallToolReceipt.from(JSONObject()
@@ -41,6 +51,7 @@ class AssistLaneUxTest {
         val busy = call("thinking", tool = true)
         assertEquals("Working…", liveStatusLabel(busy, locked = true))
         assertFalse(liveStatusLabel(busy, locked = true).contains("Gmail", ignoreCase = true))
+        assertEquals("Call on hold", liveStatusLabel(busy.copy(held = true), locked = true))
         // Unlocked it is the call's state alone: the tool in use has its own line above the text box, so it is not named twice.
         assertEquals("Thinking", liveStatusLabel(busy, locked = false))
         assertEquals(callStatusLabel(busy, withTool = false), liveStatusLabel(busy, locked = false))

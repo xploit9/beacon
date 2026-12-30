@@ -53,6 +53,29 @@ class VoiceReadinessTest {
         assertTrue(reconnects.exhausted)
     }
 
+    @Test fun providerClosesCannotRestartAnOutageAndAdmissionGivesTheNextOneItsOwnMinute() {
+        var now = 0L
+        val reconnects = VoiceReconnects { now }
+        reconnects.admitted()
+        reconnects.failed(offline = true)
+        now = 35_000L
+        reconnects.failed()
+        assertEquals(1, reconnects.failures)
+        assertEquals(25_000L, reconnects.offlineLeft)
+        reconnects.failed(offline = true)
+        now = 59_999L
+        assertFalse(reconnects.exhausted)
+        reconnects.admitted()
+        now = 60_000L
+        reconnects.failed(offline = true)
+        assertEquals(60_000L, reconnects.offlineLeft)
+        now = 119_999L
+        assertFalse(reconnects.exhausted)
+        now++
+        assertTrue(reconnects.exhausted)
+        assertEquals(1, reconnects.failures)
+    }
+
     @Test fun transportCauseNeverIncludesPrivateExceptionMessages() {
         val secret="token=private-secret"
         assertEquals("ssl_handshake",voiceTransportCause(javax.net.ssl.SSLHandshakeException(secret)))
@@ -60,6 +83,35 @@ class VoiceReadinessTest {
         assertEquals("ssl_protocol",voiceTransportCause(javax.net.ssl.SSLProtocolException(secret)))
         assertEquals("io",voiceTransportCause(java.io.IOException(secret)))
         assertEquals("other",voiceTransportCause(IllegalArgumentException(secret)))
+    }
+
+    @Test fun voiceRefusalsBeatMoneyWordsAndUnknownStartsStayNeutral() {
+        for (reason in listOf("No matching speaker voice found for name: credits", "voice " + "not supported", "voice 'credits' not found")) {
+            assertTrue(reason, providerVoiceRefused(reason))
+            assertNull(reason, providerRefusal(reason))
+            assertFalse(reason, providerModelRefused(reason))
+            assertEquals("Gemini couldn't start the call. Choose another voice in Settings › Voice & calls.",
+                providerRejectionMessage("gemini", reason))
+        }
+        for (reason in listOf("Model grok-voice-latest not found", "The model `grok-voice-think-fast-1.0` is not supported")) {
+            assertFalse(reason, providerVoiceRefused(reason))
+            assertTrue(reason, providerModelRefused(reason))
+        }
+        assertEquals("Gemini couldn't start the call. Choose another model in Settings › Voice & calls.",
+            providerRejectionMessage("gemini", "model"))
+        assertEquals("Gemini couldn't start the call. Choose another model in Settings › Voice & calls.",
+            providerRejectionMessage("gemini", "models/gemini-x is not found"))
+        assertEquals("Gemini didn't accept the API key. Check it in Settings › Voice & calls.",
+            providerRejectionMessage("gemini", "API key not valid"))
+        assertEquals("Gemini's voice limit is used up for now.", providerRejectionMessage("gemini", PROVIDER_LIMIT_REFUSAL))
+        assertEquals("Your Gemini credits ran out.", providerRejectionMessage("gemini", PROVIDER_MONEY_REFUSAL))
+        assertEquals("Grok couldn't start the call. Try again.", providerRejectionMessage("grok", "region not supported"))
+        assertEquals("OpenAI couldn't start the call. Try again.", providerRejectionMessage("openai", "missing token"))
+        assertFalse("Gemini couldn't start the call. Try again." in ProviderRejectionLines)
+        assertFalse("Grok couldn't start the call. Try again." in ProviderRejectionLines)
+        assertFalse("OpenAI couldn't start the call. Try again." in ProviderRejectionLines)
+        assertEquals(PROVIDER_LIMIT_REFUSAL, providerRefusal("quota_exceeded while the model is not found"))
+        assertEquals(PROVIDER_MONEY_REFUSAL, providerRefusal("billing disabled while the model is not found"))
     }
 
     @Test fun nativeJobApiVocabularyStartsOnlyActiveSubscriptions() {
@@ -74,15 +126,6 @@ class VoiceReadinessTest {
         assertFalse(voiceProviderCurrent(1,1,true,false))
         // goAway completes ended before closing; its echoed onClosed is no longer current.
         assertFalse(voiceProviderCurrent(1,1,false,true))
-    }
-
-    @Test fun callbackRejectionsDoNotGuessAboutAmbiguousCronErrors() {
-        for(code in listOf(401,403,404,413,429)) assertTrue(callbackDefinitelyRejected(code,"private"))
-        assertTrue(callbackDefinitelyRejected(409,"Choose delay_seconds or at"))
-        assertTrue(callbackDefinitelyRejected(409,"Scheduled callbacks are disabled on the host"))
-        assertFalse(callbackDefinitelyRejected(409,"Callback request_id already used for another request"))
-        assertFalse(callbackDefinitelyRejected(400,"provider may have saved job before failing"))
-        assertFalse(callbackDefinitelyRejected(503,"failure"));assertFalse(callbackDefinitelyRejected(504,"timeout"))
     }
 
 }

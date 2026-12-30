@@ -33,8 +33,13 @@ class NativeGatewayBindingTest {
         var onTicket: (() -> Unit)? = null
         /** How many next socket upgrades the plugin refuses before they open (403, as Starlette answers a socket closed before accept). */
         var refuseUpgrades = 0
-        /** The status a refused upgrade answers: 403 for the plugin's at-once refusals, 429 for a 1.2.1 socket that waited for a worker. */
+        /** The status a refused upgrade answers: 403 for the plugin's at-once refusals, 429 for a 1.2.1 socket that waited for a worker, 502 for
+         *  what stands in front of a Hermes that is not running (Tailscale Serve, J7). */
         var refuseUpgradeStatus = 403
+        /** How many next socket upgrades the link cuts with no answer at all (no HTTP response: a link that dropped mid-upgrade). */
+        var cutUpgrades = 0
+        /** How many next ticket requests the link cuts with no answer at all. */
+        var ticketCuts = 0
         /** File frames that came in pieces (canonical_transport.PIECE_*): how many pieces, and the largest. */
         var binaryPieces = 0
         var largestPiece = 0
@@ -49,10 +54,16 @@ class NativeGatewayBindingTest {
         var socketDrops = 0
         /** Opt-in capture at WebSocket.send, including the piece that a failed attempt drops. */
         var fileAttempts: MutableList<FileAttempt>? = null
+        var uploadProgressKey: String? = null
+        var expirePartialOnResume = false
+        var dropPartialOnStall = false
+        private var keptFile: ByteString? = null
         /** The chat's socket is lost under a file sent in one text frame (data_url), as Hermes' dashboard closes one whose pong waits behind it. */
         var loseSocketOnTextFile = false
         /** The chat's own socket is lost at a file socket's this-many-th piece (0: never): a deep drop on the one upload queue takes it with the file's pieces. */
         var loseChatAtFilePiece = 0
+        /** The next lost file socket ([socketDrops]) takes the chat's socket with it just after: the file's socket is the first the phone hears of. */
+        var loseChatWithFile = false
         /** Every socket lost, the tickets asked for a file's own socket ({"purpose": "file"}), and what those answer (null: as relayStatus). */
         val lostSockets = mutableListOf<WebSocket>()
         var fileTickets = 0
@@ -97,6 +108,7 @@ class NativeGatewayBindingTest {
                 val file = relay && ticketBody.contains("\"purpose\":\"file\"")
                 if (relay && !file) onTicket?.invoke()
                 if (file) { fileTickets++; fileTicketBodies += ticketBody }
+                if (relay && !file && ticketCuts > 0) { ticketCuts--; throw java.net.SocketTimeoutException("timeout") }
                 val status = if (file) fileTicketStatus ?: relayStatus else if (relay) relayStatus else 200
                 val body = if (file && status == 200) JSONObject(relayBody).put("purpose", "file").put("ticket", "fixture-file-ticket").toString()
                     else if (relay) relayBody else json("ticket" to "fixture-ticket").toString()
@@ -133,6 +145,7 @@ class NativeGatewayBindingTest {
                 private var held = 0L
                 private var filePieces = 0
                 private var capturedAttempt: FileAttempt? = null
+                private var joined = ""  // the id this socket's session.resume named
                 // As the plugin's relay (follow-ups 6 and 8): a header with the frame's text around the file's base64, then the base64, each piece acknowledged
                 // with the base64 held; the frame is joined from them and Hermes gets it as text. A file it cannot take now is answered "busy" at the header,
                 // one it gives up on "stalled", and its pieces are dropped.
@@ -144,35 +157,71 @@ class NativeGatewayBindingTest {
                         3 -> {
                             val head = JSONObject(bytes.substring(1).utf8()).also { header = it }
                             capturedAttempt = fileAttempts?.let { attempts ->
-                                FileAttempt(attempts.size + 1, connectionIndex + 1).also(attempts::add)
+                                FileAttempt(attempts.size + 1, connectionIndex + 1, head).also(attempts::add)
                             }
-                            ident = JSONObject(head.getString("head") + head.getString("tail")).getString("id")
+                            val framed = JSONObject(head.getString("head") + head.getString("tail"))
+                            ident = framed.getString("id")
+                            // A file must name the id its socket joined by (canonical_transport.py outgoing: "Invalid frame", close 1008).
+                            if (fileSocket && framed.getJSONObject("params").optString("session_id") != joined) {
+                                ended = true; listener.onClosing(this, 1008, ""); return true
+                            }
                             held = 0; filePieces = 0; fileLargest += 0; fileFirst += 0
                             refused = pieceBusy
                             if (refused) listener.onMessage(this, json("jsonrpc" to "2.0", "id" to ident,
                                 "error" to json("code" to 503, "message" to "Canonical gateway busy", "data" to json("source" to "beacon"))).toString())
+                            val offset = head.optLong("offset")
+                            val unboundOffset = fileKey.isEmpty() && head.has("offset")
+                            if ((unboundOffset || offset > 0) && !refused) {
+                                val kept = keptFile
+                                keptFile = null
+                                if (unboundOffset || expirePartialOnResume || kept == null || offset > kept.size) {
+                                    refused = true
+                                    listener.onMessage(this, json("jsonrpc" to "2.0", "id" to ident, "error" to
+                                        json("code" to 408, "message" to "File upload stalled", "data" to json("source" to "beacon", "held" to 0))).toString())
+                                } else {
+                                    pieces.write(kept.substring(0, offset.toInt()))
+                                    held = offset
+                                    listener.onMessage(this, okio.Buffer().writeByte(4).writeLong(held).writeUtf8(ident).readByteString())
+                                }
+                            }
                             return true
                         }
                         0, 1 -> {
                             capturedAttempt?.pieces?.add(bytes)
+                            if (filePieces == 0) uploadProgressKey?.let { key ->
+                                capturedAttempt?.firstProgress = UploadProgressStore.states.value[key]?.acknowledged
+                            }
                             val last = bytes[0].toInt() == 1
                             if (refused) { if (last) { header = null; refused = false }; return true }
                             fileLargest[fileLargest.lastIndex] = maxOf(fileLargest.last(), bytes.size - 1)
                             if (fileFirst.last() == 0) fileFirst[fileFirst.lastIndex] = bytes.size - 1
                             if (fileSocket && loseChatAtFilePiece > 0 && filePieces + 1 == loseChatAtFilePiece) {
                                 loseChatAtFilePiece = 0; lostSockets += wire.socket
+                                // The plugin keeps what it got when the phone's socket ends (canonical_transport.py relay_sockets' finally, retain), this piece
+                                // with it: it is acknowledged below, and the plugin holds what it acknowledged.
+                                if (header?.has("offset") == true) keptFile = okio.Buffer().write(pieces.snapshot()).write(bytes.substring(1)).readByteString()
                                 wire.listener.onFailure(wire.socket, java.io.IOException("fixture lost the chat's socket"), null)
                             }
                             if (filePieces + 1 == 6 && socketDrops > 0) {
+                                if (header?.has("offset") == true) keptFile = pieces.snapshot()
                                 socketDrops--; lostSockets += this
                                 listener.onFailure(this, java.io.IOException("fixture lost the socket carrying the file"), null)
+                                if (loseChatWithFile) {
+                                    loseChatWithFile = false; lostSockets += wire.socket
+                                    wire.listener.onFailure(wire.socket, java.io.IOException("fixture lost the chat's socket"), null)
+                                }
                                 return false
                             }
                             if (++filePieces == 6 && pieceStalls > 0) {
+                                val data = json("source" to "beacon")
+                                if (header?.has("offset") == true) {
+                                    keptFile = if (dropPartialOnStall) null else pieces.snapshot()
+                                    data.put("held", keptFile?.size ?: 0)
+                                }
                                 pieceStalls--; refused = !last; pieces.clear()
                                 if (last) header = null
                                 listener.onMessage(this, json("jsonrpc" to "2.0", "id" to ident,
-                                    "error" to json("code" to 408, "message" to "File upload stalled", "data" to json("source" to "beacon"))).toString())
+                                    "error" to json("code" to 408, "message" to "File upload stalled", "data" to data)).toString())
                                 return true
                             }
                             pieces.write(bytes.substring(1)); held += bytes.size - 1
@@ -193,6 +242,7 @@ class NativeGatewayBindingTest {
                     val method = frame.getString("method")
                     methods += method
                     connectionCalls += method
+                    if (method == "session.resume") joined = frame.getJSONObject("params").optString("session_id")
                     if (loseSocketOnTextFile && method == "file.attach" && frame.getJSONObject("params").has("data_url")) {
                         lostSockets += this
                         listener.onFailure(this, java.io.IOException("fixture lost the socket under a file"), null)
@@ -216,7 +266,8 @@ class NativeGatewayBindingTest {
                     val reply = json("jsonrpc" to "2.0", "id" to frame.getString("id"))
                     val params = frame.getJSONObject("params")
                     // Match the installed canonical closed create schema and its source Literal.
-                    val canonicalCreateFields = setOf("profile", "request_id", "source", "cwd", "row_cwd", "model", "provider", "base_url", "api_key", "toolsets", "reasoning", "max_turns", "ignore_rules", "yolo", "safe_mode", "ignore_user_config", "skills", "checkpoints", "accept_hooks", "pass_session_id", "editor", "title", "hidden", "follow_profile_config", "service_tier", "cwd_explicit", "run_budget", "verbose", "client_env")
+        // Hermes 2e0157dd gateway/session_policy.py CREATE_FIELDS carries `client`, which Beacon sends on the canonical create.
+        val canonicalCreateFields = setOf("profile", "request_id", "source", "cwd", "row_cwd", "model", "provider", "base_url", "api_key", "toolsets", "reasoning", "max_turns", "ignore_rules", "yolo", "safe_mode", "ignore_user_config", "skills", "checkpoints", "accept_hooks", "pass_session_id", "editor", "title", "hidden", "follow_profile_config", "service_tier", "cwd_explicit", "run_budget", "verbose", "client_env", "client")
                     val invalidCreate = canonical && strictCanonicalCreate && method == "session.create" &&
                         (params.keys().asSequence().any { it !in canonicalCreateFields } ||
                             params.has("source") && params.optString("source") !in setOf("cli", "tui", "gui", "acp", "tool", "oneshot"))
@@ -239,6 +290,8 @@ class NativeGatewayBindingTest {
                             json("attached" to true, "name" to name, "path" to "/synthetic/attachments/$name", "ref_path" to "attachments/$name",
                                 "ref_text" to "@file:" + "attachments/$name".let { if (it.any(Char::isWhitespace)) "\"$it\"" else it }, "uploaded" to true)
                         }
+                        "image.attach_bytes" -> json("attached" to true, "name" to "voice-frame.jpg",
+                            "path" to "/synthetic/cache/images/voice-frame.jpg", "mime" to "image/jpeg")
                         "session.events.since" -> replayResult.copy()
                         else -> JSONObject()
                     })
@@ -251,6 +304,11 @@ class NativeGatewayBindingTest {
                 }
             }
             if (!fileSocket) this.socket = socket
+            if (cutUpgrades > 0) {
+                cutUpgrades--
+                listener.onFailure(socket, java.io.EOFException("fixture cut the upgrade"), null)
+                return socket
+            }
             if (refuseUpgrades > 0) {
                 refuseUpgrades--
                 listener.onFailure(socket, java.net.ProtocolException("Expected HTTP 101 response but was '$refuseUpgradeStatus'"),
@@ -265,12 +323,13 @@ class NativeGatewayBindingTest {
         }
     }
 
-    private class FileAttempt(val number: Int, val socket: Int) {
+    private class FileAttempt(val number: Int, val socket: Int, val header: JSONObject) {
         // ByteString is immutable. Retain send()'s input without changing the fixture's Buffer or its read path.
         val pieces = mutableListOf<ByteString>()
+        var firstProgress: Long? = null
 
         fun sample(offset: Int): String {
-            var start = 0
+            var start = header.optInt("offset")
             for ((index, frame) in pieces.withIndex()) {
                 val end = start + frame.size - 1
                 if (offset < end) {
@@ -286,7 +345,7 @@ class NativeGatewayBindingTest {
 
     private fun assertFilePieceBytes(wire: Wire, source: java.io.File, joined: String? = null) {
         val attempts = checkNotNull(wire.fileAttempts)
-        assertTrue("captured the file's send() calls", attempts.isNotEmpty() && attempts.all { it.pieces.isNotEmpty() })
+        assertTrue("captured the file's send() calls", attempts.any { it.pieces.isNotEmpty() })
         // Okio's encoder is independent of the app's java.util.Base64 encoder.
         val expected = source.readBytes().toByteString().base64().encodeUtf8()
         val prefix = "data:application/pdf;base64,"
@@ -296,7 +355,7 @@ class NativeGatewayBindingTest {
         }
         val diagnostics = mutableListOf<String>()
         for (attempt in attempts) {
-            var start = 0
+            var start = attempt.header.optInt("offset")
             for (frame in attempt.pieces) {
                 val size = frame.size - 1
                 if (!frame.rangeEquals(1, expected, start, size)) {
@@ -341,6 +400,67 @@ class NativeGatewayBindingTest {
         "ticket" to "fixture-relay-ticket", "path" to "/api/plugins/beacon/gateway/ws",
         "profile" to profile, "canonical" to true, "expires_in" to 25,
     )
+
+    @Test(timeout = 15_000) fun backgroundReadsReuseARefusalButATapStillAsksHermes() = runBlocking {
+        val wire = Wire().apply { relayStatus = 200; relayBody = relayTicket().toString(); canonical = true }
+        val door = wire.client.scope.copy(session = "").key
+        val refusal = NativeAdmissionRefused(403, java.io.IOException("refused"))
+        try {
+            for (method in listOf("subagent.list", "process.list", "session.active_list", "config.get", "subagent.roster", "projects.for_cwd", "session.control.read")) {
+                HermesReach.shutDoor(door, refusal)
+                assertSame(method, refusal, runCatching { wire.client.nativeRead(method) }.exceptionOrNull())
+            }
+            assertTrue(wire.httpRequests.isEmpty())
+            assertTrue(wire.socketRequests.isEmpty())
+            wire.client.nativeRpc("subagent.tail")
+            assertEquals(1, wire.socketRequests.size)
+            assertNull(HermesReach.doorRefusedFor(door))
+            wire.client.nativeRead("session.active_list")
+            assertEquals(listOf("client.capabilities", "subagent.tail", "session.active_list"), wire.methods)
+        } finally {
+            wire.client.closeNative()
+            HermesReach.forgetDoors()
+        }
+    }
+
+    @Test(timeout = 15_000) fun clearingAGoalStillSendsTheControlAfterARefusedUpgrade() = runBlocking {
+        val wire = Wire().apply { canonical = true; runtime = "stored-a"; relayStatus = 200; relayBody = relayTicket().toString() }
+        try {
+            wire.client.nativeSession("stored-a")
+            HermesReach.shutDoor(wire.client.scope.key, NativeAdmissionRefused(403, java.io.IOException("refused")))
+            wire.client.post("/api/commands/exec", json("session_id" to "stored-a", "name" to "goal", "argument" to "clear"))
+            val control = wire.connectionFrames.flatten().single { it.string("method") == "session.control" }.getJSONObject("params")
+            assertEquals("goal.clear", control.getString("action"))
+            assertEquals("stored-a", control.getString("session_id"))
+            assertEquals(1, wire.socketRequests.size)
+        } finally {
+            wire.client.closeNative()
+            HermesReach.forgetDoors()
+        }
+    }
+
+    @Test(timeout = 15_000) fun aQuickBusyTicketRetriesOnlyAfterTheSocketRefusalAges() = runBlocking {
+        suspend fun busy(ago: Long, expected: Int, duringTicket: Boolean = false) {
+            val wire = Wire().apply { relayStatus = 503; relayBody = """{"detail":"Canonical gateway unavailable"}"""; canonical = true }
+            val door = wire.client.scope.key
+            val refusal = NativeAdmissionRefused(403, java.io.IOException("refused"))
+            try {
+                HermesReach.shutDoor(door, refusal, at = HermesReach.nowMs() - ago)
+                if (duringTicket) wire.onTicket = { HermesReach.shutDoor(door, refusal) }
+                val error = runCatching { wire.client.post("/api/session/new", json("title" to "Synthetic")) }.exceptionOrNull()
+                assertTrue(error is ApiFailure && error.status == 503 && error.plugin)
+                assertEquals(expected, wire.httpRequests.count { it.url.encodedPath == "/api/plugins/beacon/mobile/gateway-ticket" })
+                assertTrue(wire.socketRequests.isEmpty())
+                assertTrue(wire.methods.isEmpty())
+            } finally {
+                wire.client.closeNative()
+                HermesReach.forgetDoors()
+            }
+        }
+        busy(0, 1)
+        busy(NATIVE_DOOR_QUICK_REPEAT_AGE_MS, 4)
+        busy(NATIVE_DOOR_QUICK_REPEAT_AGE_MS, 1, duringTicket = true)
+    }
 
     @Test(timeout = 15_000) fun relayTicketBindsProfileAndDeviceWithoutSendingNativeCredentialsOnSocket() = runBlocking {
         val origin = "https://native.example"
@@ -422,6 +542,36 @@ class NativeGatewayBindingTest {
                 assertEquals(listOf("/api/plugins/beacon/mobile/gateway-ticket"), wire.httpRequests.map { it.url.encodedPath })
             } finally { wire.client.closeNative() }
         }
+    }
+
+    /** Hermes v1.1.0 asks for its own one-use ticket before the plugin's route runs; a plugin that names none dials as before. */
+    @Test(timeout = 15_000) fun hermesOwnTicketRidesInTheAddressOfTheChatsAndTheFilesSocketAndInNoLog() = runBlocking {
+        val dir = java.nio.file.Files.createTempDirectory("socket-ticket-test").toFile()
+        AppLog.resetForTest()
+        AppLog.open(java.io.File(dir, "app-log.json"), java.io.File(dir, "app-log-crash.txt"))
+        AppLog.enabled = true
+        try {
+            for ((given, query) in listOf("hermes-1_x" to "ticket=hermes-1_x", JSONObject.NULL to null, null to null)) {
+                val wire = Wire().apply {
+                    canonical = true; runtime = "stored-a"; relayStatus = 200; fileAttempts = mutableListOf()
+                    relayBody = relayTicket().put("attach_frame_limit", 384L * 1024 * 1024).put("attach_pieces", ATTACHMENT_PIECES_FORM)
+                        .apply { if (given != null) put("hermes_ticket", given) }.toString()
+                }
+                try {
+                    val binding = wire.client.nativeSession("stored-a")
+                    val lease = wire.client.nativeTurnLease(binding.storedSessionId, binding.runtimeSessionId)
+                    wire.client.nativeTurnRpc(lease, "file.attach", json("session_id" to binding.runtimeSessionId, "name" to "a.pdf"),
+                        InlineFile(null, "data_url", "data:application/pdf;base64,", "QUJD"))
+                    assertEquals("the chat's and the file's", listOf(query, query), wire.socketRequests.map { it.url.encodedQuery })
+                    assertTrue(wire.socketRequests.all { it.url.encodedPath == "/api/plugins/beacon/gateway/ws" && it.header("Origin") == null })
+                    assertTrue(wire.httpRequests.none { "hermes-1_x" in it.url.toString() })
+                    AppLog.requestFailed("GET", wire.socketRequests.first().url.toString().removePrefix("https://native.example"),
+                        java.io.IOException(wire.socketRequests.first().url.toString()), 1)
+                } finally { wire.client.closeNative() }
+            }
+            assertTrue(AppLog.snapshot().any { "gateway/ws" in it.detail })
+            assertTrue(AppLog.snapshot().none { "hermes-1_x" in it.detail })
+        } finally { AppLog.resetForTest(); dir.deleteRecursively() }
     }
 
     @Test(timeout = 15_000) fun canonicalReadinessPersistsAcrossDetachedAndRecreatedClients() = runBlocking {
@@ -775,6 +925,60 @@ class NativeGatewayBindingTest {
     }
 
 
+    @Test(timeout = 15_000) fun aLaterChatQuestionIsNotAnnouncedAfterCallWorkEnds() = runBlocking {
+        val wire = Wire()
+        val warnings = kotlinx.coroutines.channels.Channel<String>(kotlinx.coroutines.channels.Channel.UNLIMITED)
+        val voice = dev.hermes.android.voice.DirectVoice(wire.client, "call", "stored-a", this, {}, {
+            if (it.optString("type") == "warning") warnings.trySend(it.getString("message"))
+        }, {}, credentials = VoiceSessionCredentials("gemini", "fixture-provider-key", "fixture-model", "fixture-voice", "balanced"))
+        val type = voice.javaClass
+        val link = type.getDeclaredField("link").apply { isAccessible = true }.get(voice) as dev.hermes.android.voice.CallLinkState
+        @Suppress("UNCHECKED_CAST")
+        val receipts = type.getDeclaredField("toolReceipts").apply { isAccessible = true }.get(voice) as MutableMap<String, JSONObject>
+        fun question(id: String) = json("jsonrpc" to "2.0", "id" to id, "method" to "approval", "params" to
+            json("session_id" to "runtime-1", "request_id" to id, "choices" to JSONArray().put("deny")))
+        try {
+            wire.client.nativeSession("stored-a")
+            link.open("work", "hermes_work", "call-request", hermes = true, retrySafe = true)
+            receipts["work"] = json("function_name" to "hermes_work", "runtime_session_id" to "runtime-1", "job_id" to "call-job")
+            type.getDeclaredMethod("ensureNativeEvents").apply { isAccessible = true }.invoke(voice)
+            withTimeout(2_000) { while ("session.events.since" !in wire.methods) yield() }
+            wire.listener.onMessage(wire.socket, question("call-question").toString())
+            assertEquals(dev.hermes.android.voice.CALL_NEEDS_ANSWER, withTimeout(2_000) { warnings.receive() })
+            link.final("work", json("status" to "completed"))
+            wire.listener.onMessage(wire.socket, question("next-chat-turn").toString())
+            assertNull(withTimeoutOrNull(200) { warnings.receive() })
+            assertTrue("the call must leave the shared socket alone", wire.cancelled.isEmpty())
+        } finally { voice.close(); wire.client.closeNative() }
+    }
+
+    /** Back in the middle of a long reply: what he missed stands there at once, without what the page already had. */
+    @Test(timeout = 15_000) fun missedWordsComeInOneStepAndWithoutTheOnesThePageHas() = runBlocking {
+        val wire = Wire()
+        fun event(seq: Int, type: String = "message.delta") = json("session_id" to "runtime-1", "seq" to seq, "type" to type, "payload" to json("text" to "w$seq "))
+        wire.replayResult = json("epoch" to "epoch-a", "events" to JSONArray((1..40).map { event(it) }), "latest_seq" to 40)
+        wire.client.nativeSession("stored-a")
+        val seen = java.util.concurrent.CopyOnWriteArrayList<JSONObject>()
+        fun take(frame: JSONObject) { frame.getJSONObject("params").takeIf { it.has("seq") }?.let { seen += it } }
+        val first = async { runCatching { wire.client.nativeEvents { take(it) } } }
+        withTimeout(2_000) { while (seen.isEmpty()) yield() }; yield()
+        wire.listener.onFailure(wire.socket, java.io.IOException("fixture loss"), null)
+        first.await()
+        assertEquals(listOf((1..40).joinToString("") { "w$it " }), seen.map { it.getJSONObject("payload").string("text") })
+        seen.clear()
+        // Hermes answers with more than was asked for.
+        wire.replayResult = json("epoch" to "epoch-a", "events" to JSONArray((30..60).map { event(it) } + event(61, "tool.start") + event(62)), "latest_seq" to 62)
+        val readyAfter = java.util.concurrent.CopyOnWriteArrayList<Int>()
+        val again = async { runCatching { wire.client.nativeEvents({ readyAfter += seen.size }) { take(it) } } }
+        try {
+            withTimeout(2_000) { while (seen.lastOrNull()?.optLong("seq") != 62L) yield() }
+            assertEquals(40L, wire.connectionFrames[1].single { it.optString("method") == "session.events.since" }.getJSONObject("params").getLong("last_seen"))
+            assertEquals(listOf((41..60).joinToString("") { "w$it " }, "w61 ", "w62 "), seen.map { it.getJSONObject("payload").string("text") })
+            withTimeout(2_000) { while (readyAfter.isEmpty()) yield() }
+            assertEquals("ready once what was missed is there", listOf(3), readyAfter)
+        } finally { again.cancelAndJoin(); wire.client.closeNative() }
+    }
+
     @Test(timeout = 15_000) fun replacementMustAdvertiseTheSameKnownAuthorityBeforeRecovery() = runBlocking {
         for (missingReady in listOf(false, true)) {
             val wire = Wire()
@@ -906,6 +1110,72 @@ class NativeGatewayBindingTest {
     }
 
     /**
+     * J7 (25 Dec): on the real Hermes, Tailscale Serve answered the plugin's socket upgrade with 502 while Hermes was stopped, and the first chat's page
+     * stopped asking. The sign decides, not a list of statuses: any refusal before the socket opens reached nothing, so the door shuts, its next ask is one
+     * ask, and the create says the line that status says.
+     */
+    @Test(timeout = 30_000) fun aSocketRefusedByAProxyShutsTheDoorAndIsAskedOnceMore() = runBlocking {
+        HermesReach.forgetDoors()
+        try {
+            for (status in listOf(500, 502, 504)) {
+                val wire = Wire().apply { relayStatus = 200; relayBody = relayTicket().toString(); canonical = true; refuseUpgrades = 2; refuseUpgradeStatus = status }
+                val door = wire.client.scope.copy(session = "").key
+                try {
+                    val refused = runCatching { wire.client.post("/api/session/new", json("title" to "Fixture title")) }.exceptionOrNull()
+                    assertTrue("$status is the door: $refused", socketRefusedAtTheDoor(requireNotNull(refused)))
+                    assertEquals("$status reads as a ticket answered it", apiFailureText(status, ""), appErrorText(refused!!))
+                    assertFalse("$status is an answer, not a silence", admissionGotNoAnswer(refused))
+                    assertEquals("$status asked the socket once", 1, wire.socketRequests.size)
+                    assertEquals("$status reached Hermes with nothing", 0, wire.methods.count { it == "session.create" })
+                    assertNotNull("$status shuts the door", HermesReach.doorRefusedFor(door))
+                    // The page asks again by itself: the shut door is asked once, never the four quick ways.
+                    val again = runCatching { wire.client.post("/api/session/new", json("title" to "Fixture title")) }.exceptionOrNull()
+                    assertTrue("$status refuses the next ask too", socketRefusedAtTheDoor(requireNotNull(again)))
+                    assertEquals("$status: one socket for the second ask", 2, wire.socketRequests.size)
+                    assertEquals(0, wire.methods.count { it == "session.create" })
+                } finally { wire.client.closeNative() }
+                HermesReach.forgetDoors()
+            }
+        } finally { HermesReach.forgetDoors() }
+    }
+
+    /**
+     * J7: the neighbours with no answer at all - the upgrade cut, the ticket cut - reached nothing either, so the page may ask again, but they keep the
+     * words and the class they always had: only the sign rides on them, and a copy that carries one finds it.
+     */
+    @Test(timeout = 30_000) fun anAdmissionThatGetsNoAnswerIsSignedAndKeepsTheLinksWords() = runBlocking {
+        val up = Wire().apply { relayStatus = 200; relayBody = relayTicket().toString(); canonical = true; cutUpgrades = 1 }
+        try {
+            val cut = runCatching { up.client.post("/api/session/new", json("title" to "Fixture title")) }.exceptionOrNull()
+            assertTrue("the upgrade was cut with no answer: $cut", admissionGotNoAnswer(requireNotNull(cut)))
+            val chain = generateSequence(cut) { it.cause }.toList()
+            assertFalse("no wrapper takes the failure's own class: $cut", chain.any { it is NativeAdmissionUnanswered })
+            assertTrue("the sign rides on the failure itself: $cut", chain.any { failure -> failure.suppressed.any { it is NativeAdmissionUnanswered } })
+            assertEquals(APP_CONNECTION_ERROR, appErrorText(cut!!))
+            assertNotEquals("the failure keeps the words the link gave it", NativeAdmissionUnanswered().message, cut.message)
+            assertEquals("nothing reached Hermes", 0, up.methods.count { it == "session.create" })
+            assertFalse("no answer is no refusal at the door", socketRefusedAtTheDoor(cut))
+        } finally { up.client.closeNative() }
+        val ticket = Wire().apply { relayStatus = 200; relayBody = relayTicket().toString(); canonical = true; ticketCuts = 1 }
+        try {
+            val cut = runCatching { ticket.client.post("/api/session/new", json("title" to "Fixture title")) }.exceptionOrNull()
+            assertTrue("the ticket was cut with no answer: $cut", admissionGotNoAnswer(requireNotNull(cut)))
+            assertEquals(APP_CONNECTION_ERROR, appErrorText(cut!!))
+            assertEquals("no socket was asked", 0, ticket.socketRequests.size)
+            assertEquals(0, ticket.methods.count { it == "session.create" })
+        } finally { ticket.client.closeNative() }
+        // AUDIT 55: an older wire opens at once and only then hears what its Hermes is. One that stays silent (it is starting) got nothing of the create either.
+        val silent = Wire().apply { advertiseReady = false }
+        try {
+            val made = runCatching { silent.client.post("/api/session/new", json("title" to "Fixture title")) }.exceptionOrNull()
+            assertTrue("a create that waited in vain: $made", admissionGotNoAnswer(requireNotNull(made)))
+            val asked = runCatching { silent.client.nativeSessionAuthority() }.exceptionOrNull()
+            assertTrue("the question before it: $asked", admissionGotNoAnswer(requireNotNull(asked)))
+            assertEquals(0, silent.methods.count { it == "session.create" })
+        } finally { silent.client.closeNative() }
+    }
+
+    /**
      * REVIEW-121B FU-P3-1: the quick-refusal rule timed the whole admission (the ticket, a new connection, the upgrade), so on a slow link or behind
      * an h2 proxy an at-once socket refusal came after more than a second and was never asked again. Only the step that failed is timed now.
      */
@@ -928,8 +1198,8 @@ class NativeGatewayBindingTest {
             assertEquals(busy, appErrorText(requireNotNull(refused)))
         } finally { wire.client.closeNative() }
         assertEquals(busy, appErrorText(ApiFailure(503, "Canonical gateway busy", plugin = true)))
-        // Not busy: an at-once refusal is out of reach for now, and "unavailable" is a gateway that is down.
-        assertEquals(APP_CONNECTION_ERROR, appErrorText(java.io.IOException("Native connection interrupted", NativeAdmissionRefused(403, java.io.IOException("refused")))))
+        // Not busy: an at-once refusal is Hermes there and turning this phone away, so it says that rather than "Can't reach Hermes" (part J).
+        assertEquals(APP_REFUSED_ERROR, appErrorText(java.io.IOException("Native connection interrupted", NativeAdmissionRefused(403, java.io.IOException("refused")))))
         assertEquals("Hermes is reconnecting. Try again in a moment.", appErrorText(ApiFailure(503, "Canonical gateway unavailable", plugin = true)))
     }
 
@@ -987,16 +1257,94 @@ class NativeGatewayBindingTest {
         } finally { wire.client.closeNative() }
     }
 
-    /**
-     * CHAT-121 follow-up 8: a file the plugin gave up on (its pieces stopped coming in time: "stalled") goes again from its header; after three stalls it is
-     * not sent, and a queued message with it waits for the owner. Nothing of a stalled try reaches Hermes. Each try starts again from a small piece, a
-     * quarter of the try before's largest at most, and grows only on its own acknowledgments (follow-up 10; this fake acknowledges at once).
-     */
+    @Test(timeout = 30_000) fun aRetrySendsOnlyTheAcknowledgedFilesRemainderOrStartsFreshOnAMiss() = runBlocking {
+        val file = java.io.File.createTempFile("synthetic-resume", ".pdf").apply {
+            writeBytes(ByteArray(128 * 1024 + 1) { (it * 31 % 251).toByte() })
+            deleteOnExit()
+        }
+        for (failure in listOf("drop", "stall", "miss", "empty-stall", "legacy")) {
+            val progressKey = UploadProgressStore.key("resume-test", failure)
+            val wire = Wire().apply {
+                canonical = true
+                runtime = "stored-a"
+                relayStatus = 200
+                relayBody = relayTicket().put("attach_frame_limit", 384L * 1024 * 1024)
+                    .put("attach_pieces", ATTACHMENT_PIECES_FORM).put("attach_parallel", 3)
+                    .apply { if (failure != "legacy") put("attach_resume", true) }.toString()
+                val reportsStall = failure == "stall" || failure == "empty-stall"
+                pieceStalls = if (reportsStall) 1 else 0
+                socketDrops = when {
+                    reportsStall -> 0
+                    failure == "miss" -> 2
+                    else -> 1
+                }
+                expirePartialOnResume = failure == "miss"
+                dropPartialOnStall = failure == "empty-stall"
+                fileAttempts = mutableListOf()
+                uploadProgressKey = progressKey
+            }
+            try {
+                val binding = wire.client.nativeSession("stored-a")
+                val lease = wire.client.nativeTurnLease(binding.storedSessionId, binding.runtimeSessionId)
+                wire.client.nativeTurnRpc(lease, "file.attach", json("session_id" to binding.runtimeSessionId, "name" to "a.pdf"),
+                    InlineFile(file, "data_url", "data:application/pdf;base64,", progressKey = progressKey))
+                val attempts = checkNotNull(wire.fileAttempts)
+                val kept = attempts.first().pieces.dropLast(1).sumOf { it.size - 1 }
+                assertTrue(kept > 0)
+                val offsets = attempts.map { it.header.opt("offset") }
+                val expected = when (failure) {
+                    "legacy" -> listOf(null, null)
+                    "miss" -> listOf(0, kept, 0, attempts[2].pieces.dropLast(1).sumOf { it.size - 1 }, 0)
+                    "empty-stall" -> listOf(0, 0)
+                    else -> listOf(0, kept)
+                }
+                assertEquals(failure, expected, offsets)
+                val sending = attempts.filter { it.pieces.isNotEmpty() }
+                assertEquals(sending.map { it.header.optLong("offset") }, sending.map { it.firstProgress })
+                assertEquals(1, attempts.map { it.header.getString("head") }.distinct().size)
+                assertEquals(1, wire.fileTicketBodies.distinct().size)
+                if (failure == "miss") assertTrue(listOf(attempts[1], attempts[3]).all { it.pieces.isEmpty() })
+                val frame = wire.connectionFrames.flatten().single { it.optString("method") == "file.attach" }.getJSONObject("params")
+                assertFilePieceBytes(wire, file, frame.getString("data_url"))
+            } finally { wire.client.closeNative(); UploadProgressStore.clear(progressKey) }
+        }
+    }
+
+    @Test(timeout = 15_000) fun anAdvertisedResumeWithoutAFileTicketIdSendsALegacyHeader() = runBlocking {
+        val wire = Wire().apply {
+            canonical = true
+            runtime = "stored-a"
+            relayStatus = 200
+            relayBody = relayTicket().put("attach_frame_limit", 384L * 1024 * 1024)
+                .put("attach_pieces", ATTACHMENT_PIECES_FORM).put("attach_resume", true).toString()
+            fileAttempts = mutableListOf()
+        }
+        try {
+            val binding = wire.client.nativeSession("stored-a")
+            val lease = wire.client.nativeTurnLease(binding.storedSessionId, binding.runtimeSessionId)
+            wire.client.nativeTurnRpc(lease, "file.attach", json("session_id" to binding.runtimeSessionId, "name" to "a.pdf"),
+                InlineFile(null, "data_url", "data:application/pdf;base64,", "QUJD"))
+            assertFalse(JSONObject(wire.fileTicketBodies.single()).has("request_id"))
+            assertFalse(checkNotNull(wire.fileAttempts).single().header.has("offset"))
+            assertEquals("data:application/pdf;base64,QUJD", wire.connectionFrames.flatten()
+                .single { it.optString("method") == "file.attach" }.getJSONObject("params").getString("data_url"))
+        } finally { wire.client.closeNative() }
+    }
+
     @Test(timeout = 30_000) fun aStalledFileGoesAgainInSmallerPiecesAndIsNotSentAfterThreeStalls() = runBlocking {
         val file = java.io.File.createTempFile("synthetic", ".pdf").apply { writeBytes(ByteArray(9 * 1024 * 1024) { (it * 31 % 251).toByte() }); deleteOnExit() }
         val limits = relayTicket().put("attach_frame_limit", 384L * 1024 * 1024).put("attach_pieces", ATTACHMENT_PIECES_FORM).put("attach_file_limit", 256L * 1024 * 1024)
+            .put("attach_parallel", 3).put("attach_resume", true)
         for (stalls in listOf(2, 3)) {
-            val wire = Wire().apply { canonical = true; runtime = "stored-a"; relayStatus = 200; relayBody = limits.toString(); pieceStalls = stalls; fileAttempts = mutableListOf() }
+            val wire = Wire().apply {
+                canonical = true
+                runtime = "stored-a"
+                relayStatus = 200
+                relayBody = limits.toString()
+                pieceStalls = stalls
+                dropPartialOnStall = true
+                fileAttempts = mutableListOf()
+            }
             try {
                 val binding = wire.client.nativeSession("stored-a")
                 val lease = wire.client.nativeTurnLease(binding.storedSessionId, binding.runtimeSessionId)
@@ -1017,6 +1365,109 @@ class NativeGatewayBindingTest {
                 }
             } finally { wire.client.closeNative() }
         }
+    }
+
+    /**
+     * Row 215 (a): a try that got further than any before it starts the count again, so a file only ends the send after three tries in a row that got
+     * no new byte. Three sockets lost here, each after the plugin acknowledged pieces, so the fourth try carries the rest and Hermes gets the one whole
+     * file. On the base tree the third loss ended it, and the person's file did not go at all.
+     */
+    @Test(timeout = 60_000) fun aTryThatGotFurtherStartsTheTriesAgain() = runBlocking {
+        val file = java.io.File.createTempFile("synthetic", ".pdf").apply { writeBytes(ByteArray(9 * 1024 * 1024) { (it * 41 % 251).toByte() }); deleteOnExit() }
+        val limits = relayTicket().put("attach_frame_limit", 384L * 1024 * 1024).put("attach_pieces", ATTACHMENT_PIECES_FORM)
+            .put("attach_file_limit", 256L * 1024 * 1024).put("attach_parallel", 3).put("attach_resume", true)
+        val wire = Wire().apply {
+            canonical = true; runtime = "stored-a"; relayStatus = 200; relayBody = limits.toString(); socketDrops = 3; fileAttempts = mutableListOf()
+        }
+        try {
+            val binding = wire.client.nativeSession("stored-a")
+            val lease = wire.client.nativeTurnLease(binding.storedSessionId, binding.runtimeSessionId)
+            val sent = runCatching { wire.client.nativeTurnRpc(lease, "file.attach", json("session_id" to binding.runtimeSessionId, "name" to "a.pdf"),
+                InlineFile(file, "data_url", "data:application/pdf;base64,")) }
+            assertTrue("${sent.exceptionOrNull()}", sent.isSuccess)
+            val attempts = checkNotNull(wire.fileAttempts)
+            assertEquals("three lost tries, then one that carried the rest", 4, wire.fileTickets)
+            assertEquals("each lost try kept its bytes, so none ended the file", 3, wire.lostSockets.size)
+            val offsets = attempts.map { it.header.optLong("offset") }
+            assertEquals("one header a try", 4, offsets.size)
+            assertEquals("from zero first", 0L, offsets.first())
+            assertTrue("each try went on from a byte the last one had: $offsets",
+                offsets.zipWithNext().all { (before, after) -> after > before })
+            val frame = wire.connectionFrames.flatten().single { it.optString("method") == "file.attach" }.getJSONObject("params")
+            assertFilePieceBytes(wire, file, frame.getString("data_url"))
+        } finally { wire.client.closeNative() }
+    }
+
+    /**
+     * Row 215 (b): a file whose send ended without Hermes' answer keeps its request id and the last byte the plugin acknowledged, and the person's next
+     * Send of that file to the same chat goes on from there, on a fresh chat socket, and Hermes gets the one whole file. The connection drops two ways:
+     * the chat's socket is heard to be gone while pieces are on the way ([AttachmentStalled]), or the file's socket is heard first and the chat's only
+     * before the next try (the plain "Not sent"). The plugin keys its kept part by the id and matches the frame's ends, so both Sends carry the same.
+     */
+    @Test(timeout = 60_000) fun aSecondSendOfTheSameFileGoesOnFromTheKeptOffset() = runBlocking {
+        val limits = relayTicket().put("attach_frame_limit", 384L * 1024 * 1024).put("attach_pieces", ATTACHMENT_PIECES_FORM)
+            .put("attach_file_limit", 256L * 1024 * 1024).put("attach_parallel", 3).put("attach_resume", true)
+        for (fileHeardFirst in listOf(false, true)) {
+            val file = java.io.File.createTempFile("synthetic", ".pdf").apply { writeBytes(ByteArray(4 * 1024 * 1024) { (it * 17 % 239).toByte() }); deleteOnExit() }
+            val wire = Wire().apply {
+                canonical = true; runtime = "stored-a"; relayStatus = 200; relayBody = limits.toString(); fileAttempts = mutableListOf()
+                if (fileHeardFirst) { socketDrops = 1; loseChatWithFile = true } else loseChatAtFilePiece = 4
+            }
+            try {
+                val binding = wire.client.nativeSession("stored-a")
+                val lease = wire.client.nativeTurnLease(binding.storedSessionId, binding.runtimeSessionId)
+                val first = runCatching { wire.client.nativeTurnRpc(lease, "file.attach", json("session_id" to binding.runtimeSessionId, "name" to "a.pdf"),
+                    InlineFile(file, "data_url", "data:application/pdf;base64,")) }.exceptionOrNull()
+                assertTrue("$first", first is NativeTurnNotSent && (fileHeardFirst || first is AttachmentStalled))
+                val sentBefore = checkNotNull(wire.fileAttempts).single().pieces.sumOf { it.size - 1L }
+                assertTrue("got somewhere before it was lost", sentBefore > 0)
+                // The chat's socket went too: the person's phone rejoins the chat, and Send goes again.
+                val again = wire.client.nativeSession("stored-a")
+                val retry = wire.client.nativeTurnLease(again.storedSessionId, again.runtimeSessionId)
+                val second = runCatching { wire.client.nativeTurnRpc(retry, "file.attach", json("session_id" to again.runtimeSessionId, "name" to "a.pdf"),
+                    InlineFile(file, "data_url", "data:application/pdf;base64,")) }
+                assertTrue("${second.exceptionOrNull()}", second.isSuccess)
+                val attempts = checkNotNull(wire.fileAttempts)
+                assertEquals("one header a send", 2, attempts.size)
+                val kept = attempts[1].header.optLong("offset")
+                assertTrue("went on from a byte the first send had ($sentBefore): $kept", kept in 1..sentBefore)
+                assertEquals("the same frame ends, the id in them", 1, attempts.map { it.header.getString("head") + it.header.getString("tail") }.distinct().size)
+                val frame = wire.connectionFrames.flatten().single { it.optString("method") == "file.attach" }.getJSONObject("params")
+                assertFilePieceBytes(wire, file, frame.getString("data_url"))
+            } finally { wire.client.closeNative() }
+        }
+    }
+
+    /**
+     * Row 215: a file that changed between the person's two Sends is another file, so the next Send starts from zero and Hermes gets the new bytes whole,
+     * never the kept start of the old ones.
+     */
+    @Test(timeout = 60_000) fun aFileThatChangedBetweenSendsStartsFromZero() = runBlocking {
+        val file = java.io.File.createTempFile("synthetic", ".pdf").apply { writeBytes(ByteArray(4 * 1024 * 1024) { (it * 23 % 233).toByte() }); deleteOnExit() }
+        val limits = relayTicket().put("attach_frame_limit", 384L * 1024 * 1024).put("attach_pieces", ATTACHMENT_PIECES_FORM)
+            .put("attach_file_limit", 256L * 1024 * 1024).put("attach_parallel", 3).put("attach_resume", true)
+        val wire = Wire().apply {
+            canonical = true; runtime = "stored-a"; relayStatus = 200; relayBody = limits.toString(); loseChatAtFilePiece = 4; fileAttempts = mutableListOf()
+        }
+        try {
+            val binding = wire.client.nativeSession("stored-a")
+            val lease = wire.client.nativeTurnLease(binding.storedSessionId, binding.runtimeSessionId)
+            val first = runCatching { wire.client.nativeTurnRpc(lease, "file.attach", json("session_id" to binding.runtimeSessionId, "name" to "a.pdf"),
+                InlineFile(file, "data_url", "data:application/pdf;base64,")) }
+            assertTrue("${first.exceptionOrNull()}", first.exceptionOrNull() is AttachmentStalled)
+            // The person replaced the file before pressing Send again: another length, so another file.
+            file.appendBytes(ByteArray(2048) { 7 })
+            val again = wire.client.nativeSession("stored-a")
+            val retry = wire.client.nativeTurnLease(again.storedSessionId, again.runtimeSessionId)
+            val second = runCatching { wire.client.nativeTurnRpc(retry, "file.attach", json("session_id" to again.runtimeSessionId, "name" to "a.pdf"),
+                InlineFile(file, "data_url", "data:application/pdf;base64,")) }
+            assertTrue("${second.exceptionOrNull()}", second.isSuccess)
+            val attempts = checkNotNull(wire.fileAttempts)
+            assertEquals("one header a send", 2, attempts.size)
+            assertEquals("from zero: the kept part is the old file's", 0L, attempts[1].header.getLong("offset"))
+            val frame = wire.connectionFrames.flatten().single { it.optString("method") == "file.attach" }.getJSONObject("params")
+            assertFilePieceBytes(wire, file, frame.getString("data_url"))
+        } finally { wire.client.closeNative() }
     }
 
     /**
@@ -1368,6 +1819,58 @@ class NativeGatewayBindingTest {
     }
 
 
+    /** Row 488: Hermes answers a resume of a compacted chat's newest id with its first one (gateway/session_controls.py). */
+    @Test(timeout = 15_000) fun aChatAnsweredUnderItsFirstIdKeepsTheIdItWasOpenedByAndStillSends() = runBlocking {
+        val wire = Wire().apply { canonical = true; runtime = "root"; canonicalResumeResult = json("session_id" to "root", "stored_session_id" to "root",
+            "running" to false, "revision" to 1, "execution_generation" to 1, "pending" to JSONArray(), "info" to json("profile_name" to "default")) }
+        try {
+            val binding = wire.client.nativeSession("tip")
+            assertEquals("tip" to "root", binding.storedSessionId to binding.runtimeSessionId)
+            val lease = wire.client.nativeTurnLease("tip", "root")
+            // A read by the runtime id, as Stop and the pickers make it, stays this chat's.
+            val read = wire.client.nativeTurnRpc(lease, "session.resume", json("session_id" to "root", "omit_messages" to true))
+            assertEquals(binding, nativeSessionBinding(binding.scope, read))
+            assertEquals(binding, nativeSessionBinding(binding.scope, wire.client.nativeSessionSnapshot()))
+            // The receipt names the first id; the send is confirmed all the same.
+            val sent = wire.client.post("/api/chat/start", json("session_id" to "tip", "message" to "Synthetic words", "attachments" to JSONArray(), "client_request_id" to "synthetic-488"))
+            assertEquals("tip", sent.getString("session_id"))
+            // The first id's own chat, opened by that id, is not this one.
+            assertEquals("root", wire.client.nativeSession("root").storedSessionId)
+        } finally { wire.client.closeNative() }
+    }
+
+    /** A file goes out in a compacted chat too: its socket joins by the id the file names, on every try and on the next Send. */
+    @Test(timeout = 60_000) fun aFileGoesOutInACompactedChatAndGoesOnAfterALostLink() = runBlocking {
+        for (lost in listOf("nothing", "the file's link", "the chat's link")) {
+            val file = java.io.File.createTempFile("synthetic", ".pdf").apply { writeBytes(ByteArray(1024 * 1024) { (it * 17 % 239).toByte() }); deleteOnExit() }
+            val wire = Wire().apply {
+                canonical = true; runtime = "root"; fileAttempts = mutableListOf(); relayStatus = 200
+                canonicalResumeResult = json("session_id" to "root", "stored_session_id" to "root", "running" to false, "revision" to 1,
+                    "execution_generation" to 1, "pending" to JSONArray(), "info" to json("profile_name" to "default"))
+                relayBody = relayTicket().put("attach_frame_limit", 384L * 1024 * 1024).put("attach_pieces", ATTACHMENT_PIECES_FORM)
+                    .put("attach_parallel", 3).put("attach_resume", true).toString()
+                if (lost == "the file's link") socketDrops = 1
+                if (lost == "the chat's link") loseChatAtFilePiece = 4
+            }
+            suspend fun send() {
+                val binding = wire.client.nativeSession("tip")
+                assertEquals("tip" to "root", binding.storedSessionId to binding.runtimeSessionId)
+                wire.client.nativeTurnRpc(wire.client.nativeTurnLease("tip", "root"), "file.attach", json("session_id" to "root", "name" to "a.pdf"),
+                    InlineFile(file, "data_url", "data:application/pdf;base64,"))
+            }
+            try {
+                if (lost == "the chat's link") assertTrue(lost, runCatching { send() }.isFailure)
+                send()
+                val attempts = checkNotNull(wire.fileAttempts)
+                assertEquals(lost, if (lost == "nothing") 1 else 2, attempts.size)
+                if (lost != "nothing") assertTrue("$lost: goes on where it was", attempts.last().header.optLong("offset") > 0)
+                val frame = wire.connectionFrames.flatten().single { it.optString("method") == "file.attach" }.getJSONObject("params")
+                assertEquals(lost, "root", frame.getString("session_id"))
+                assertFilePieceBytes(wire, file, frame.getString("data_url"))
+            } finally { wire.client.closeNative() }
+        }
+    }
+
     @Test fun canonicalResumeRejectsConflictingIdentitiesBeforeBindingOrAnyMutation() = runBlocking {
         for (result in listOf(json("session_id" to "foreign", "stored_session_id" to "stored-a"),
             json("session_id" to "stored-a", "stored_session_id" to "foreign"),
@@ -1688,6 +2191,28 @@ class NativeGatewayBindingTest {
                 assertTrue(wire.methods.none { it in setOf("file.attach", "image.attach_bytes") })
                 val prompt = wire.connectionFrames.single().single { it.optString("method") == "prompt.submit" }.getJSONObject("params")
                 assertTrue(prompt.getString("text").contains("image could not be attached")); assertFalse(prompt.has("attachments"))
+            } finally { wire.client.closeNative() }
+        }
+    }
+
+    @Test(timeout = 10000) fun voicePermissionEndingBeforeTheSubmitSendsTheWordsOnceOnTheSameSocket() = runBlocking {
+        for (canonical in listOf(false, true)) {
+            val wire = Wire().apply { this.canonical = canonical; if (canonical) runtime = "stored-a" }
+            val checks = java.util.concurrent.atomic.AtomicInteger()
+            val attempts = java.util.concurrent.atomic.AtomicInteger()
+            try {
+                val binding = wire.client.nativeSession("stored-a")
+                // Staging and its answer still had permission; the actual prompt send is the first boundary that sees it gone.
+                val result = wire.client.nativeVoiceSubmit(binding, json("session_id" to binding.runtimeSessionId, "text" to "fixture"),
+                    "fixture-jpeg", true, Any(), { true }, { attempts.incrementAndGet(); true }, { checks.incrementAndGet() <= 3 })
+                assertEquals(if (canonical) "started" else "streaming", result.getString("status"))
+                assertEquals("the picture staged once", 1, wire.methods.count { it == if (canonical) "image.attach_bytes" else "file.attach" })
+                assertEquals("the words went once on the same socket", 1, wire.methods.count { it == "prompt.submit" })
+                assertEquals("no second connection", 1, wire.connectionMethods.size)
+                assertEquals("one attempt is claimed", 1, attempts.get())
+                val prompt = wire.connectionFrames.single().single { it.optString("method") == "prompt.submit" }.getJSONObject("params")
+                assertFalse(prompt.has("attachments")); assertFalse(prompt.getString("text").contains("@file:"))
+                assertTrue(prompt.getString("text").contains("image could not be attached"))
             } finally { wire.client.closeNative() }
         }
     }

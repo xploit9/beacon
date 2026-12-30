@@ -9,6 +9,7 @@ import dev.hermes.android.core.json
 import dev.hermes.android.core.recordedMessageTime
 import dev.hermes.android.core.rows
 import dev.hermes.android.core.string
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
@@ -19,6 +20,42 @@ import java.io.IOException
 import java.util.concurrent.ConcurrentHashMap
 
 internal data class PairedDevice(val id: String, val name: String, val lastSeen: String, val createdAt: Long = 0L)
+
+/** 264: the phone a notice's Remove named, by its id: gone already, or this phone itself, is nothing to ask about. */
+internal fun phoneAskedToRemove(devices: List<PairedDevice>, asked: String?, thisDeviceId: String?): PairedDevice? =
+    devices.firstOrNull { it.id == asked && it.id != thisDeviceId }
+
+internal const val STALE_PHONE_MILLIS = 30L * 24 * 60 * 60 * 1000L
+
+/**
+ * Other phones not seen for thirty days. This phone is never selected, an unreadable or future stamp is not old, and when this phone's
+ * own id is unknown nothing is offered for removal.
+ */
+internal fun stalePairedDevices(devices: List<PairedDevice>, thisDeviceId: String?, now: Long): List<PairedDevice> {
+    if (thisDeviceId.isNullOrBlank() || now <= 0L) return emptyList()
+    return devices.filter { device ->
+        device.id != thisDeviceId && recordedMessageTime(device.lastSeen).let { seen -> seen > 0 && now - seen >= STALE_PHONE_MILLIS }
+    }
+}
+
+/**
+ * Rechecks the phone list and this phone's id before a bulk stale-phone removal: [fetch] returns the fresh list and host id,
+ * and only phones stale in that fresh list are removed. A failed removal does not stop the others; false reports a partial failure.
+ */
+internal suspend fun removeStalePairedDevices(
+    fetch: suspend () -> Pair<List<PairedDevice>, String?>,
+    now: () -> Long,
+    remove: suspend (String) -> Unit,
+): Boolean {
+    val (devices, thisDeviceId) = fetch()
+    var failed = false
+    for (device in stalePairedDevices(devices, thisDeviceId, now())) {
+        try { remove(device.id) }
+        catch (cancelled: CancellationException) { throw cancelled }
+        catch (_: Exception) { failed = true }
+    }
+    return !failed
+}
 
 /** Device display details. Credentials never reach this snapshot. */
 internal const val PAIRED_DEVICES_KEY = "paired-devices"
@@ -65,7 +102,10 @@ internal object NativePairing {
          * made for it a moment later. A link captured before a device removal names the device that removal took away:
          * it is never relinked, even once the phone has linked again.
          */
-        fun relinked(): Boolean = !isCurrent() && sameDevice(capture(scope))
+        fun relinked(): Boolean = renewed() !== this
+
+        /** The link the phone made after this one ([relinked]), or this one: a removal's link stays the retired one it is. */
+        fun renewed(): Link = if (isCurrent()) this else capture(scope).takeIf(::sameDevice) ?: this
 
         /** [now] still names this link's device (or the first one it was waiting for), and no removal stands between them. */
         private fun sameDevice(now: Link) = !now.unlinked && now.deviceId != null && (deviceId == null || deviceId == now.deviceId)
@@ -168,6 +208,9 @@ internal object NativePairing {
         client.nativeRequest("$DEVICES_PATH/$deviceId", "DELETE")
     }
 
+    /** 265: every other phone of this account goes in one call, and this phone keeps its own link, calls and alerts. */
+    suspend fun removeOthers(client: BeaconClient): Int = client.nativeRequest(DEVICES_PATH, "DELETE").optInt("removed", 0)
+
     fun deviceId(context: Context, scope: Scope): String? =
         linkedDeviceId(context.applicationContext.getSharedPreferences("native-pairing", Context.MODE_PRIVATE), scope)
 
@@ -180,6 +223,14 @@ internal object NativePairing {
         val key = accountKey(scope)
         read(key)?.let { return it.takeIf(deviceIdPattern::matches) }
         return read(legacyAccountKey(scope))?.takeIf(deviceIdPattern::matches)?.also { write(key, it) }
+    }
+
+    /** At a sign-out: this phone's id, forgotten here first. Hermes answers a removed id with "removed", which at the next sign-in would delete all he left here. */
+    fun takeDeviceId(context: Context, scope: Scope): String? = synchronized(pairingState) {
+        // Not saved on a full phone: the id would be back after a restart, so it stays good and Hermes is not told.
+        deviceId(context, scope)?.takeIf {
+            context.applicationContext.getSharedPreferences("native-pairing", Context.MODE_PRIVATE).edit().remove(accountKey(scope)).remove(legacyAccountKey(scope)).commit()
+        }?.also { linkGenerations[unlinkedKey(scope)] = Any() }
     }
 
     /** This phone was removed on the PC. Dropping the 1.1.1 key too keeps it from being linked again by the copy above, and the mark stops an automatic link. */

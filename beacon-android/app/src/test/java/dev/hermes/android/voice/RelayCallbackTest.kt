@@ -78,7 +78,8 @@ class RelayCallbackTest {
         assertEquals(1000L, call.remainingRingMillis(20000, 50))
         assertEquals(1L, call.remainingRingMillis(20999, 1049))
         assertEquals(0L, call.remainingRingMillis(20000, 1050))
-        assertEquals(0L, call.remainingRingMillis(19999, 51))
+        // A wall clock that reads a second earlier than arrival is not a reason to end the ring: the elapsed clock is.
+        assertEquals(999L, call.remainingRingMillis(19999, 51))
         assertEquals(0L, call.remainingRingMillis(20001, 49))
         assertNull(RelayCallback.parse(payload(), binding, 21000, 50))
         assertNull(RelayCallbackProtocol().receive(envelope(), binding, prefs, 21000, 50))
@@ -126,8 +127,12 @@ class RelayCallbackTest {
         assertNull(expired.receive(envelope(), binding, prefs, 1000, 50))
     }
 
-    @Test fun `clock rollback retires a ringing call`() {
-        assertEquals(RelayCallbackPhase.Finished, invite().expire(999, 51, binding, prefs)!!.phase)
+    @Test fun `a wall clock read earlier than arrival keeps the ring until the elapsed clock ends it`() {
+        // 165: the ring counts on the elapsed clock only, so a phone clock the owner moved back takes nothing off it.
+        val protocol = invite()
+        assertNull(protocol.expire(999, 51, binding, prefs))
+        assertEquals(19_999L, protocol.current!!.remainingRingMillis(999, 51))
+        assertEquals(RelayCallbackPhase.Finished, protocol.expire(999, 20_050, binding, prefs)!!.phase)
     }
 
     @Test fun `opt out profile session or connection loss retires authority without foreign actions`() {

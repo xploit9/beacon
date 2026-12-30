@@ -233,11 +233,14 @@ class BeaconCallStuckAttemptTest {
         val connect = vm.substringAfter("private fun connect(input: String, initialAuth: AuthContext?, replace: Boolean = false,").substringBefore("\n    }\n")
         assertTrue("explicit replacement cancels and joins the old job before running the new connect",
             connect.indexOf("previous.cancel()") in 0 until connect.indexOf("previous?.join()") &&
-                connect.indexOf("previous?.join()") in 0 until connect.indexOf("connectOnScreen(input, initialAuth, retryStalls)"))
+                connect.indexOf("previous?.join()") in 0 until connect.indexOf("connectOnScreen(input, initialAuth, retryStalls, startup,"))
         // Only for an attempt still in flight: an ended attempt's own catch keeps its rotation (an IOException) or keeps none (a refused
         // sign-in). The start-over may run inline with that catch's ui update, before fail() signs out, so the catch marks it ended first.
         assertTrue("only an attempt still in flight", startOver.contains("connectAttempt?.takeIf { it.generation == originGeneration && !it.ended }"))
-        val connectCatch = vm.substringAfter("connectAttempt = ConnectAttempt(generation, next, trustedCache, credentialVersion,").substringAfter("        } catch (e: Throwable) {\n")
+        val attempt = vm.substringAfter("private inner class ScreenConnection(", "").substringBefore("fun reopenSetupWizard(")
+        assertTrue("restore failures go directly to the attempt's handler",
+            attempt.contains("restoreScreen(input)\n            } catch (e: Throwable) {\n                connectionFailed(e)"))
+        val connectCatch = attempt.substringAfter("private suspend fun connectionFailed(e: Throwable) {\n", "")
         assertTrue("connect()'s catch marks its attempt ended before anything else",
             connectCatch.lineSequence().filter { it.isNotBlank() && !it.trim().startsWith("//") }.first().trim() == "connectAttempt?.takeIf { it.generation == generation }?.ended = true")
         assertTrue("progress just before the press counts (a request sent then, waiting on a slow Hermes)",

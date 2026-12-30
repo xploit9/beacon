@@ -20,8 +20,12 @@ import dev.hermes.android.core.*
 import dev.hermes.android.data.AuthContext
 import dev.hermes.android.data.NativeBearerRecord
 import dev.hermes.android.ui.*
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.cancel
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
 import org.json.JSONObject
 import org.junit.Assert.*
@@ -51,6 +55,8 @@ class FirstChatGatewayBackDeviceTest {
         fun clean() = runBlocking { kinds.forEach { app.cache.delete(scope, it) } }
         val store = ViewModelStore()
         lateinit var vm: BeaconViewModel
+        val looks = CoroutineScope(Dispatchers.Main.immediate)
+        val bars = mutableListOf<String>()
         try {
             runBlocking { app.preferences.edit { it[stringPreferencesKey("origin")] = "" }; app.auth.persist(auth) }
             clean()
@@ -72,6 +78,7 @@ class FirstChatGatewayBackDeviceTest {
             compose.waitUntil(40_000) { vm.ui.value.authenticated && vm.ui.value.newChatError.isNotBlank() && !vm.ui.value.newChatOpening }
             assertEquals("Couldn't open the chat.", vm.ui.value.newChatError)
             assertTrue("Nothing opened while the gateway was down", vm.chat.value.sessionId.isBlank())
+            compose.runOnIdle { looks.launch { vm.chat.collect { if (it.sessionId.isNotBlank() && !chatTranscriptShown(it)) bars += it.toString() } } }
             // The gateway comes back; nobody taps Retry.
             fixture.gatewayDown = false
             val back = android.os.SystemClock.elapsedRealtime()
@@ -82,7 +89,10 @@ class FirstChatGatewayBackDeviceTest {
             val waited = android.os.SystemClock.elapsedRealtime() - back
             println("FIRST_CHAT_GATEWAY_BACK opened=${vm.chat.value.sessionId.isNotBlank()} after=${waited}ms error='${vm.ui.value.newChatError}'")
             assertTrue("The first chat stays on '${vm.ui.value.newChatError}' ${waited}ms after the gateway came back", vm.chat.value.sessionId.isNotBlank() && vm.ui.value.newChatError.isBlank())
+            compose.waitUntil(10_000) { vm.chat.value.projectionReady }
+            compose.runOnIdle { assertEquals("The empty page turned into loading bars", emptyList<String>(), bars) }
         } finally {
+            looks.cancel()
             compose.runOnUiThread { store.clear(); fixture.client.closeNative() }
             runBlocking { app.preferences.updateData { prior }; app.auth.remove(scope.origin) }
             clean()

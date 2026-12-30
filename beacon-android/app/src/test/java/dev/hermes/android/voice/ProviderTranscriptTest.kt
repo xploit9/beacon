@@ -5,6 +5,59 @@ import org.junit.Assert.*
 import org.junit.Test
 
 class ProviderTranscriptTest {
+    @Test fun typingKeepsSpeechAlreadyOnScreenAndFollowsItAsWordsSettle() {
+        val speech = CallTranscript("call:user:1", "user", "First words", final = false, at = 1000, turnId = "1")
+        val reply = CallTranscript("call:assistant:1", "assistant", "An answer", final = false, at = 2000, turnId = "1")
+        val local = org.json.JSONObject().put("role", "user").put("text", "Typed next")
+            .put("provider_item", "typed:fixture").put("turn_id", "1").put("created_at", 3)
+        val live = listOf(speech, reply).acceptTranscript(requireNotNull(CallTranscript.from(
+            requireNotNull(providerTranscript(local, "call", "stored", 0)), "stored", "call")))
+        assertEquals(listOf("First words", "An answer", "Typed next"), live.map { it.text })
+        val finished = live.acceptTranscript(speech.copy(final = true, at = 4000))
+        assertEquals(listOf("First words", "An answer", "Typed next"), orderCallTranscriptLines(finished).map { it.text })
+        assertEquals(listOf("An answer", "Typed next"), dev.hermes.android.assist.liveCaptions(finished).map { it.text })
+    }
+
+    @Test fun laterTypedTurnCannotReorderGeminiSpeechOrItsTitle() {
+        val answer = CallTranscript("call:assistant:7", "assistant", "Reply", at = 1, turnId = "7")
+        val question = CallTranscript("call:user:7", "user", "Original", at = 4, turnId = "7")
+        val typed = CallTranscript("call:user:typed-later", "user", "Later", at = 3, turnId = "9")
+        val spoken = listOf(answer, question).fold(emptyList<CallTranscript>()) { lines, event -> lines.acceptTranscript(event) }
+        assertEquals(listOf(question, answer), spoken)
+        val live = spoken.acceptTranscript(typed)
+        assertEquals(listOf(question, answer, typed), live)
+        assertEquals("Original", deriveCallEndTitle("", live, "Beacon", locale = java.util.Locale.US))
+    }
+
+    @Test fun sameTurnTypedLinesKeepTheirTimeAndArrivalOrder() {
+        val answer = CallTranscript("call:assistant:7", "assistant", "Reply", at = 2, turnId = "7")
+        val question = CallTranscript("call:user:7", "user", "Original", at = 5, turnId = "7")
+        val early = CallTranscript("call:user:typed-early", "user", "Early", at = 1, turnId = "7")
+        val during = early.copy(eventId = "call:user:typed-during", at = 2)
+        val after = early.copy(eventId = "call:user:typed-after", at = 3)
+        val lines = listOf(early, answer, during, after, question)
+        assertEquals(listOf(question, early, answer, during, after),
+            lines.fold(emptyList<CallTranscript>()) { ordered, event -> ordered.acceptTranscript(event) })
+    }
+
+    @Test fun missingTimesRetainArrivalOrder() {
+        val answer = CallTranscript("call:assistant:7", "assistant", "Reply", turnId = "7")
+        val typed = CallTranscript("call:user:typed-old", "user", "Typed", at = 3, turnId = "7")
+        val question = CallTranscript("call:user:7", "user", "Original", at = 5, turnId = "7")
+        val arrivals = listOf(answer, typed, question)
+        val expected = listOf(question, answer, typed)
+        assertEquals(expected, orderCallTranscriptLines(arrivals))
+        assertEquals(expected, arrivals.fold(emptyList<CallTranscript>()) { lines, event -> lines.acceptTranscript(event) })
+    }
+
+    /** Beacon 1.2.10 and an older Hermes send nothing beside the line's id to say that it was spoken. */
+    @Test fun aSpokenItemOfAnOlderCallStandsBeforeItsAnswer() {
+        val answer = CallTranscript("call:assistant:7", "assistant", "Reply", at = 1, turnId = "7")
+        val question = CallTranscript("call:user:provider-old", "user", "Question", at = 5, turnId = "7")
+        assertEquals(listOf(question, answer), orderCallTranscriptLines(listOf(answer, question)))
+        assertEquals("Question", deriveCallEndTitle("", listOf(answer, question), "Beacon", locale = java.util.Locale.US))
+    }
+
     private fun item(id:String,text:String):CallTranscript {
         val wire=GrokWire()
         wire.inbound(JSONObject().put("type","input_audio_buffer.speech_started").put("item_id",id))

@@ -191,6 +191,23 @@ class CallStartReachTest {
         assertFalse(phoneKeyCallBody("gemini", "default", null).has("client_request_id"))
     }
 
+    @Test fun aKeylessCallOrAnswerAsksHermesForTheTokenOnlyWhenNeeded() {
+        val phoneKey = phoneKeyCallBody("gemini", "default", "stored-synthetic")
+        assertFalse("a phone-key call does not ask Hermes to mint", phoneKey.has("voice_token"))
+        val id = newCallRequestId()
+        val keyless = phoneKeyCallBody("gemini", "default", "stored-synthetic", clientRequestId = id, needsToken = true)
+        assertTrue(keyless.getBoolean("client_key"))
+        assertTrue("a keyless call asks for its token", keyless.getBoolean("voice_token"))
+        assertEquals(id, keyless.getString("client_request_id"))
+        val phoneAnswer = phoneKeyAnswerBody("grok")
+        assertFalse(phoneAnswer.has("voice_token"))
+        assertFalse(phoneAnswer.has("client_request_id"))
+        val keylessAnswer = phoneKeyAnswerBody("grok", needsToken = true, clientRequestId = "fixture-request-id")
+        assertTrue(keylessAnswer.getBoolean("client_key"))
+        assertTrue("a keyless answer asks for its token", keylessAnswer.getBoolean("voice_token"))
+        assertEquals("fixture-request-id", keylessAnswer.getString("client_request_id"))
+    }
+
     @OptIn(ExperimentalCoroutinesApi::class)
     @Test fun aTransientServerFailureLeavesTheOtherHedgesRunning() = runTest {
         val body = phoneKeyCallBody("gemini", "default", "stored-synthetic")
@@ -397,6 +414,17 @@ class CallStartReachTest {
             assertEquals(0, post.sequenceNumber)
             assertEquals(body.toString(), post.body.readUtf8())
         }
+    }
+
+    @Test(timeout = 12_000) fun bothGrantRoutesLeaveTimeForTheProofAnswer() = runBlocking {
+        repeat(2) { server.enqueue(MockResponse().setBody("""{"call_id":"call-synthetic"}""")) }
+        server.start()
+        val active = client()
+        val body = phoneKeyCallBody("gemini", "default", "stored-synthetic", clientRequestId = newCallRequestId())
+        active.nativeCallGrant(body, 3_000)
+        active.nativeCallGrantHedge(body, 900)
+        assertEquals("2000", server.takeRequest(1, TimeUnit.SECONDS)?.requestUrl?.queryParameter("proof_wait_ms"))
+        assertEquals("0", server.takeRequest(1, TimeUnit.SECONDS)?.requestUrl?.queryParameter("proof_wait_ms"))
     }
 
     @Test(timeout = 12_000) fun aGrantCanStillEnableBeaconForItsProfile() = runBlocking {

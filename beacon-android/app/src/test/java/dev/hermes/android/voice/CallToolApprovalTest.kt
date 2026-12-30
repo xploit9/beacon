@@ -1,10 +1,68 @@
 package dev.hermes.android.voice
 
+import dev.hermes.android.phone.PhoneRequestPreviewModel
+import dev.hermes.android.phone.PhoneLine
 import org.json.JSONObject
 import org.junit.Assert.*
 import org.junit.Test
 
 class CallToolApprovalTest {
+    @Test fun repeatingAnOlderReceiptLeavesTheNewerResultAtTheFront() {
+        val first = CallToolReceipt("one", "web_search", "completed").apply { faded = true }
+        val next = first.copy(requestId = "two")
+        val call = CallState(toolReceipts = listOf(first, next))
+        assertSame(call, call.withToolReceipt(first.copy()))
+        assertTrue(call.toolReceipts.first().faded)
+        val corrected = call.withToolReceipt(first.copy(hasResult = true))
+        assertSame(next, corrected.toolReceipts.first())
+        assertFalse(corrected.toolReceipts.last().faded)
+    }
+
+    @Test fun aRepeatKeepsItsFadeUntilTheDisplayedResultOrReasonChanges() {
+        val original = CallToolReceipt("one", "web_search", "completed").apply { faded = true }
+        val repeat = original.copy(resultText = "other").following(original)
+        assertTrue(repeat.faded)
+        assertFalse(repeat.copy(hasResult = true).following(repeat).faded)
+        assertFalse(repeat.copy(phoneInUse = true).following(repeat).faded)
+        assertFalse(repeat.copy(requestId = "two").following(repeat).faded)
+    }
+
+    @Test fun theSameHandOffCannotFlyTwiceAfterStatusOrCallbackChanges() {
+        val first = CallHandoff("one", "hermes_work", "started", jobId = "job").apply { flown = true }
+        val again = mergeCallHandoff(listOf(first), first.copy(status = "running")).markCallBack(listOf("job"))
+        assertTrue(again.single().flown)
+        assertFalse(mergeCallHandoff(again, first.copy(requestId = "two")).last().flown)
+    }
+
+    @Test fun onlyAnEmptyRequestCanOmitUnrecognizedDetails() {
+        val card = CallToolApproval("r", "p", "mcp__personal__list_calendar_events", "{}")
+        for (raw in listOf("{}", "{ }", "", "  ")) {
+            val request = card.copy(arguments = raw)
+            assertFalse(callToolApprovalSummary(request).hasDetails)
+            val notice = callApprovalNotice(request)
+            assertTrue(notice.lines.isEmpty())
+            assertFalse(mayAllowFromTheShade(notice, needsScreen = false))
+        }
+        for (raw in listOf("broken", """{"content":""}""", """{"unknown":42}""")) {
+            assertTrue(callToolApprovalSummary(card.copy(arguments = raw)).hasDetails)
+        }
+    }
+
+    @Test fun aCallNamesTheSameActionFromApprovalToReceipt() {
+        for ((tool, title) in listOf(
+            "mcp__personal__list_calendar_events" to "List calendar events · Personal",
+            "mcp__mail__send_message" to "Send message · Mail",
+            "mcp__other__terminal" to "Terminal · Other",
+            "write_file" to "Write a file",
+        )) {
+            val approval = CallToolApproval("r", "p", tool, "{}")
+            val running = CallToolReceipt("r", tool, "running")
+            assertEquals(title, callApprovalNotice(approval).title)
+            assertEquals(title, running.chipLabel())
+            assertEquals("$title · Complete", running.copy(status = "completed", hasResult = true).endedLabel())
+        }
+    }
+
     @Test fun anOwnerBusyPhoneReceiptNamesTheHold() {
         val receipt = JSONObject().put("request_id", "held").put("tool_name", "agent_phone")
             .put("status", "failed").put("error_code", "phone_in_use")
@@ -12,7 +70,7 @@ class CallToolApprovalTest {
         assertEquals("phone_in_use", timelineToolReceipt(receipt)?.optString("error_code"))
         assertEquals("You're using the phone", CallToolReceipt.from(receipt.put("status", "uncertain"))?.chipLabel())
         receipt.put("status", "failed")
-        assertEquals("Agent phone failed", CallToolReceipt.from(receipt.put("error_code", "tool_error"))?.chipLabel())
+        assertEquals("Agent phone · Failed", CallToolReceipt.from(receipt.put("error_code", "tool_error"))?.chipLabel())
     }
 
     // Device round 2, item 2: "Lost Hermes. Check the chat." stayed on the call screen after the link was back and the result was said.
@@ -65,6 +123,17 @@ class CallToolApprovalTest {
             assertTrue(CallToolReceipt.from(JSONObject(event.toString()).put("result",result))!!.hasResult)
         assertFalse(CallToolReceipt.from(JSONObject(event.toString()).put("result",JSONObject.NULL))!!.hasResult)
         assertFalse(CallToolReceipt.from(event)!!.hasResult)
+    }
+
+    @Test fun anUnknownStructuredResultStaysPlainInsteadOfShowingRawJson() {
+        val receipt = CallToolReceipt.from(JSONObject()
+            .put("request_id", "request-1").put("tool_name", "mcp__gmail__search_messages").put("status", "completed")
+            .put("result", JSONObject().put("unexpected", JSONObject().put("raw", listOf("private", "json")))))!!
+        assertTrue(receipt.hasResult)
+        assertEquals("", receipt.resultText)
+        assertEquals("Search messages · Gmail", receipt.chipSubject())
+        assertEquals("Web search", CallToolReceipt("request-2", "web_search", "completed").chipSubject())
+        assertEquals("", callReceiptResultText(JSONObject().put("unexpected", JSONObject().put("raw", true))))
     }
 
     @Test fun ninthProposalRemainsDecidableAfterTheFirstEightSettle() {
@@ -123,13 +192,13 @@ class CallToolApprovalTest {
     @Test fun approvalSummaryShowsAllRecipientKindsBeforeOtherFields() {
         val summary = callToolApprovalSummary(CallToolApproval("request", "p".repeat(32), "send_email", JSONObject()
             .put("to", "to@example.invalid").put("cc", "cc@example.invalid").put("bcc", "bcc@example.invalid").put("subject", "Release").toString()))
-        assertTrue(summary.fields.contains("to: to@example.invalid"))
-        assertTrue(summary.fields.contains("cc: cc@example.invalid"))
-        assertTrue(summary.fields.contains("bcc: bcc@example.invalid"))
+        assertTrue(summary.fields.contains("to" to "to@example.invalid"))
+        assertTrue(summary.fields.contains("cc" to "cc@example.invalid"))
+        assertTrue(summary.fields.contains("bcc" to "bcc@example.invalid"))
         val arrays = callToolApprovalSummary(CallToolApproval("request", "p".repeat(32), "send_email", JSONObject()
             .put("cc", org.json.JSONArray().put("cc@example.invalid")).put("bcc", org.json.JSONArray().put("bcc@example.invalid")).toString()))
-        assertTrue(arrays.fields.contains("cc@example.invalid"))
-        assertTrue(arrays.fields.contains("bcc@example.invalid"))
+        assertTrue(arrays.fields.contains("cc" to "cc@example.invalid"))
+        assertTrue(arrays.fields.contains("bcc" to "bcc@example.invalid"))
     }
 
     private fun proposal()=JSONObject().put("request_id","request-1").put("proposal_id","p".repeat(32)).put("tool_name","draft_email").put("arguments",JSONObject().put("to","fixture@example.invalid").put("body","Exact reviewed content"))
@@ -181,7 +250,7 @@ class CallToolApprovalTest {
         val recipients = (1..40).joinToString(", ") { "person$it" + "@" + "example.invalid" }
         val summary = callToolApprovalSummary(CallToolApproval("request", "p".repeat(32), "send_email", JSONObject()
             .put("to", recipients).put("cc", "y".repeat(401)).put("subject", "s".repeat(400)).toString()))
-        val (to, cc, subject) = summary.fields.split(" · ").map { it.substringAfter(": ") }
+        val (to, cc, subject) = summary.fields.map { it.second }
         assertEquals(400, to.length); assertTrue(to.endsWith("…")); assertEquals(recipients.take(399), to.dropLast(1))
         assertEquals("y".repeat(399) + "…", cc)
         assertEquals("s".repeat(400), subject)
@@ -191,11 +260,11 @@ class CallToolApprovalTest {
     @Test fun aListOfRecipientsShowsWholeAndReadsAsAList() {
         val recipients = (1..12).joinToString(", ") { "person$it" + "@" + "example.invalid" }
         val plain = callToolApprovalSummary(CallToolApproval("request", "p".repeat(32), "send_email", JSONObject().put("to", recipients).toString()))
-        assertEquals("to: $recipients", plain.fields)
+        assertEquals(listOf("to" to recipients), plain.fields)
         val list = callToolApprovalSummary(CallToolApproval("request", "p".repeat(32), "send_email", JSONObject()
             .put("to", org.json.JSONArray((1..12).map { "person$it" + "@" + "example.invalid" })).toString()))
-        assertEquals("to: $recipients", list.fields)
-        assertFalse(list.fields.contains("[") || list.fields.contains("\""))
+        assertEquals(listOf("to" to recipients), list.fields)
+        assertFalse(list.fields.any { it.second.contains("[") || it.second.contains("\"") })
     }
 
     @Test fun fileWriteSummaryShowsActionShortTargetAndContentPreview() {
@@ -206,7 +275,7 @@ class CallToolApprovalTest {
         val summary = callToolApprovalSummary(value)
 
         assertEquals("Write a file", summary.action)
-        assertEquals("plan.md · Notes", summary.target)
+        assertEquals("C:\\Users\\Owner\\Documents\\Notes\\plan.md", summary.target)
         assertEquals("Use the current branch and keep the rollback note.", summary.preview)
     }
 
@@ -217,19 +286,19 @@ class CallToolApprovalTest {
         val summary = callToolApprovalSummary(value)
 
         assertEquals("Gmail", summary.service)
-        assertEquals("to: owner@example.invalid · subject: Release plan", summary.fields)
+        assertEquals(listOf("to" to "owner@example.invalid", "subject" to "Release plan"), summary.fields)
     }
 
     @Test fun newCallApprovalFailuresUseShortOwnerFacingMessages() {
-        assertEquals("The approval changed. Review the request again.", callToolApprovalErrorMessage("Approval proposal mismatch"))
-        assertEquals("This call ended. The action was not allowed.", callToolApprovalErrorMessage("Call is closed or unavailable; no allowance was granted"))
+        assertEquals("This request changed. Check it again.", callToolApprovalErrorMessage("Approval proposal mismatch"))
+        assertEquals("This call has already ended.", callToolApprovalErrorMessage("Call is closed or unavailable; no allowance was granted"))
         assertEquals("Can't save more. Choose Allow once.", callToolApprovalErrorMessage("Call tool allowance capacity reached"))
         assertEquals("Can't save more. Choose Allow once.", callToolApprovalErrorMessage("Tool allowance capacity reached"))
-        assertEquals("The request changed. Review the current details.", callToolApprovalErrorMessage("Request identity conflicts with its original arguments"))
-        assertEquals("This tool changed. Refresh the list and try again.", callToolApprovalErrorMessage("Tool changed or is no longer configured; rediscover it"))
-        assertEquals("The call is busy. Try again shortly.", callToolApprovalErrorMessage("Tool execution capacity reached"))
-        assertEquals("The call is busy. Try again shortly.", callToolApprovalErrorMessage("Tool request capacity reached"))
-        assertEquals("This request is still finishing. Wait and check it again.", callToolApprovalErrorMessage("Tool lookup still settling; inspect the same request identity"))
+        assertEquals("This request changed. Check it again.", callToolApprovalErrorMessage("Request identity conflicts with its original arguments"))
+        assertEquals("This tool changed. Ask for it again.", callToolApprovalErrorMessage("Tool changed or is no longer configured; rediscover it"))
+        assertEquals("Hermes is busy. Wait a moment and try again.", callToolApprovalErrorMessage("Tool execution capacity reached"))
+        assertEquals("Hermes is busy. Wait a moment and try again.", callToolApprovalErrorMessage("Tool request capacity reached"))
+        assertEquals("Hermes is busy. Wait a moment and try again.", callToolApprovalErrorMessage("Tool lookup still settling; inspect the same request identity"))
     }
 
     // Strix final1126: a card headline or target too long for the card ends in an ellipsis, so the owner sees there is more.
@@ -247,6 +316,14 @@ class CallToolApprovalTest {
         val short = CallToolApproval.from(JSONObject(value.toString()).put("phone_card", JSONObject(card.toString()).put("action", "Add 'Dentist' to Personal").put("target", "Personal"))).phone!!
         assertEquals("Add 'Dentist' to Personal", short.action)
         assertEquals("Personal", short.target)
+    }
+
+    @Test fun aPhoneCardsTargetPreviewTravelsIntoTheCallApprovalCard() {
+        val card = JSONObject().put("action", "Call Mona Test").put("target", "+966501234567").put("countdown", 3)
+            .put("target_preview", JSONObject().put("kind", "contact").put("initial", "M").put("name", "Mona Test"))
+        val approval = CallToolApproval.from(JSONObject().put("request_id", "r1").put("proposal_id", "p".repeat(32)).put("tool_name", "phone_call")
+            .put("arguments", JSONObject()).put("phone_card", card))
+        assertEquals(PhoneRequestPreviewModel.Contact("M", "Mona Test"), approval.phone!!.previewModel)
     }
 
     private fun agentPhone(arguments: JSONObject, label: Any? = null, tool: String = AGENT_PHONE_TOOL) = CallToolApproval.from(
@@ -269,6 +346,29 @@ class CallToolApprovalTest {
         // The plugin's agent_phone ACTIONS (agent_phone_tools.py), each with its words.
         assertEquals(setOf("task", "status", "capture", "tap", "long_press", "type", "key", "swipe", "open_app", "list_apps", "open_link", "wait",
             "vault_list", "fill", "save_login", "new_login", "code"), AgentPhoneStepWords.keys)
+    }
+
+    // Root round 3, rule 1: the tool's own values are cleaned once in the summary; title() and approvalLine() keep whole emoji, and a
+    // phone card's own shown text (PhoneLine.shown()) stays whole, line break included.
+    @Test fun aToolValueIsCleanedOnceAndWholeEmojiAndPhoneShownTextStayIntact() {
+        val emoji = "👩‍💻"
+        val open = callToolApprovalSummary(agentPhone(JSONObject().put("action", "open_app").put("package", "com.example.deskclock"), "Desk $emoji"))
+        val openTitle = open.title { it }
+        assertTrue(openTitle, openTitle.contains(emoji))
+        assertFalse("no replacement mark for a clean name: $openTitle", openTitle.contains('\uFFFD'))
+        val unsafe = callToolApprovalSummary(agentPhone(JSONObject().put("action", "open_app").put("package", "com.example.app\nx")))
+        assertTrue("the tool's own line break is shown as one mark: " + unsafe.title { it }, unsafe.title { it }.contains('\uFFFD'))
+        assertTrue("the rest of the app name stays", unsafe.title { it }.contains("com.example.app"))
+        val shownLine = PhoneLine("Open {0}", listOf(emoji)).shown()
+        val phone = CallToolApproval("req-phone", "p".repeat(32), "phone_call", "{}",
+            phone = PhoneApprovalText(action = shownLine, preview = "line one\nline two $emoji"))
+        val summary = callToolApprovalSummary(phone)
+        assertEquals(shownLine, summary.title { it })
+        assertTrue(summary.preview.contains(emoji))
+        assertFalse("the phone card's own line break and emoji are never replaced", summary.title { it }.contains('\uFFFD') || summary.preview.contains('\uFFFD'))
+        val notice = callApprovalNotice(phone)
+        assertFalse("the notice title keeps the phone text whole", notice.title.contains('\uFFFD'))
+        assertTrue("the notice line keeps the emoji", notice.lines.single().contains(emoji))
     }
 
     // The name is the plugin's own (read on Beacon's phone), carried only for Beacon's own phone tool; another tool never shows one.

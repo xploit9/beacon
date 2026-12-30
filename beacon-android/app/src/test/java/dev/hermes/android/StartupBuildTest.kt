@@ -18,11 +18,39 @@ class StartupBuildTest {
 
     private fun sourceFiles() = main.walkTopDown().filter { it.isFile && (it.extension == "kt" || it.extension == "java") }.toList()
 
+    /**
+     * 180: the startup profile the generator writes with `includeInStartupProfile = true`. AGP consumes it from
+     * `src/<variant>/generated/baselineProfiles/startup-prof.txt` (developer.android.com/topic/performance/baselineprofiles/
+     * dex-layout-optimizations), and the Baseline Profile plugin saves it into the source tree of the variant it ran for. The
+     * committed baseline profile sits beside it in `src/main/baselineProfiles/`, so both places are read.
+     */
+    private fun startupProfiles() = File(app, "src").walkTopDown()
+        .filter { it.isFile && it.name == "startup-prof.txt" }
+        .toList()
+
+    private fun profileRules(file: File) = file.readLines().filter { it.isNotBlank() && !it.startsWith("#") }
+
     @Test fun aStartupProfileShipsWithTheApp() {
         assertTrue("profileinstaller is a direct dependency, so the profile is installed on first run", gradle.contains("androidx.profileinstaller:profileinstaller:"))
+        // 180: without a startup profile R8's DEX layout step has nothing to work with, and Google puts that at 15-30% of startup.
+        val startups = startupProfiles()
+        assertTrue(
+            "no startup-prof.txt anywhere under app/src. Run the profile generator (BaselineProfileGenerator, includeInStartupProfile = " +
+                "true) and commit the src/<variant>/generated/baselineProfiles/startup-prof.txt it writes.",
+            startups.isNotEmpty(),
+        )
+        startups.forEach { file ->
+            val rules = profileRules(file)
+            assertTrue("${file.path} is empty, so it optimises nothing", rules.size > 100)
+            val shape = Regex("""^[HSP]{0,3}L[^;]+;""")
+            assertTrue("${file.path}: every rule names a class", rules.all { shape.containsMatchIn(it) })
+            // The startup journey is the launcher, a notification and the assist gesture: all three start through the activity.
+            val named = rules.joinToString("\n")
+            listOf("BeaconApplication", "BeaconActivity").forEach { assertTrue("$it is in ${file.path}", named.contains("dev/hermes/android/$it")) }
+        }
         // The wildcard profile was replaced by the Baseline Profile plugin's generated aggregate:
         // the journey in :baselineprofile covers cold start, opening a chat, scrolling and the drawer.
-        val rules = File(main, "baselineProfiles/baseline-prof.txt").readLines().filter { it.isNotBlank() && !it.startsWith("#") }
+        val rules = profileRules(File(main, "baselineProfiles/baseline-prof.txt"))
         assertTrue("the generated profile is a full aggregate, not a wildcard stub", rules.size > 10_000)
         val shape = Regex("""^[HSP]{0,3}L[^;]+;""")
         assertTrue("every rule names a class: ${rules.filterNot { shape.containsMatchIn(it) }.take(5)}", rules.all { shape.containsMatchIn(it) })
@@ -62,7 +90,14 @@ class StartupBuildTest {
         val lookups = Regex("""\b(getIdentifier|getResourceName|getResourceEntryName|getResourcePackageName|getResourceTypeName)\b""")
         val offenders = sourceFiles().filter { lookups.containsMatchIn(it.readText()) }.map { it.name }
         assertEquals("resources are looked up by name in $offenders; keep them in res/raw/keep.xml first", emptyList<String>(), offenders)
-        assertTrue("the app has no raw or string resources to hide", File(main, "res").walkTopDown().none { it.isFile && (it.parentFile.name.startsWith("raw") || it.name == "strings.xml") })
+        val resources = File(main, "res")
+        assertTrue("raw resources need explicit shrinker review", resources.walkTopDown().none { it.isFile && it.parentFile.name.startsWith("raw") })
+        val manifest = File(main, "AndroidManifest.xml").readText()
+        val strings = resources.walkTopDown().filter { it.isFile && it.name == "strings.xml" }.flatMap { file ->
+            Regex("""<string\s+name="([^"]+)"""").findAll(file.readText()).map { it.groupValues[1] }
+        }.toList()
+        assertTrue("the system tile label is missing", "tile_call_beacon" in strings)
+        assertTrue("each system string must be visible to the shrinker through the manifest", strings.all { "@string/$it" in manifest })
     }
 
     @Test fun debugBuildsLogMainThreadIoAndNeverCrashOnIt() {

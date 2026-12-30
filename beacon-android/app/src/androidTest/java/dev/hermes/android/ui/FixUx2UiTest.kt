@@ -30,14 +30,14 @@ class FixUx2UiTest {
             "status" to if (answer == null) "unanswered" else "answered", "user_response" to (answer ?: JSONObject.NULL))), "outcome" to outcome)
             .apply { notice?.let { put("notice", it) } }.toString())
 
-    /** A wait that timed out is not a success: no "Completed" tick, and the folded card says so with Hermes' own notice. */
-    @Test fun aClarifyThatTimedOutShowsNoSuccessTickAndSaysWhy() {
+    @Test fun aClarifyThatTimedOutShowsNotAnsweredButNeverTheModelNotice() {
         compose.setContent { MaterialTheme { ToolCard(clarify("timed_out", notice)) } }
         compose.onNodeWithTag("tool-card-status", useUnmergedTree = true).assertContentDescriptionEquals("Not answered")
-        compose.onNodeWithTag("tool-card-answer").assertTextEquals("Not answered · $notice")
+        compose.onNodeWithTag("tool-card-answer").assertTextEquals("Not answered")
         compose.onNodeWithTag("tool-card-toggle").performClick()
+        compose.onNodeWithTag("tool-card-status", useUnmergedTree = true).assertContentDescriptionEquals("Not answered")
         compose.onNodeWithText("Not answered").assertIsDisplayed()
-        compose.onNodeWithText(notice).assertIsDisplayed()
+        compose.onNodeWithText(notice, substring = true, useUnmergedTree = true).assertDoesNotExist()
     }
 
     @Test fun aClarifyThatWasCancelledSaysNotAnsweredWithNothingAfterIt() {
@@ -52,11 +52,37 @@ class FixUx2UiTest {
         compose.onNodeWithTag("tool-card-answer").assertTextEquals("You answered: Mango")
     }
 
-    private fun processes(vararg rows: Pair<String, String?>) = conversationBackgroundActivity(json("subagents" to JSONArray()),
-        json("processes" to JSONArray().apply { rows.forEachIndexed { i, (status, reason) ->
-            put(json("session_id" to "process-$i", "command" to "synthetic build $i", "status" to status, "completion_reason" to reason,
-                "exit_code" to if (reason == "completed") 0 else 1, "started_epoch" to 110, "exited_at" to 140))
-        } }), 150)
+    @Test fun aSkippedSubmitIsNotAnsweredAndAPartialSubmitKeepsTheGivenAnswer() {
+        val item = androidx.compose.runtime.mutableStateOf(clarify("submitted"))
+        compose.setContent { MaterialTheme { ToolCard(item.value) } }
+        compose.onNodeWithTag("tool-card-status", useUnmergedTree = true).assertContentDescriptionEquals("Not answered")
+        compose.onNodeWithTag("tool-card-answer").assertTextEquals("Not answered")
+        compose.runOnIdle {
+            item.value = clarify("submitted", answer = "Mango").apply {
+                val result = JSONObject(getString("result"))
+                result.getJSONArray("responses").put(json("question" to "How many?", "choices_offered" to JSONObject.NULL,
+                    "status" to "skipped", "user_response" to JSONObject.NULL))
+                put("result", result.toString())
+            }
+        }
+        compose.onNodeWithTag("tool-card-status", useUnmergedTree = true).assertContentDescriptionEquals("Not answered")
+        compose.onNodeWithText("You answered: Mango", substring = true).assertIsDisplayed()
+        compose.onNodeWithText("Not answered", substring = true).assertIsDisplayed()
+        compose.onNodeWithTag("tool-card-toggle").performClick()
+        compose.onNodeWithText("Mango").assertIsDisplayed()
+        compose.onNodeWithText("Not answered").assertIsDisplayed()
+        compose.onNodeWithTag("tool-card-toggle").performClick()
+        compose.onNodeWithText("You answered: Mango", substring = true).assertIsDisplayed()
+    }
+
+    private fun processes(vararg rows: Pair<String, String?>): BackgroundActivitySummary {
+        val now = System.currentTimeMillis() / 1000
+        return conversationBackgroundActivity(json("subagents" to JSONArray()),
+            json("processes" to JSONArray().apply { rows.forEachIndexed { i, (status, reason) ->
+                put(json("session_id" to "process-$i", "command" to "synthetic build $i", "status" to status, "completion_reason" to reason,
+                    "exit_code" to if (reason == "completed") 0 else 1, "started_epoch" to now - 40, "exited_at" to now - 10))
+            } }), now)
+    }
 
     @Test fun theSheetCountsCompletedRowsAndTheStripHides() {
         val activity = processes("exited" to "completed")
@@ -65,7 +91,7 @@ class FixUx2UiTest {
         compose.setContent { FixUx3bTheme(look) { Column { ChatActivityStrip(activity) {}; ChatActivitySheet(activity, onDismiss = {}) } } }
         fixUxShot("fixux3b-background-completed")
         compose.onAllNodesWithTag("chat-activity-strip").assertCountEquals(0)
-        compose.onNodeWithText("${backgroundLabel(look)} · 1").assertIsDisplayed()
+        compose.onNodeWithText("${groupLabel(look, "Done")} · 1").assertIsDisplayed()
         compose.onNodeWithText("synthetic build 0").assertIsDisplayed()
     }
 
@@ -73,8 +99,8 @@ class FixUx2UiTest {
     @Test fun theBackgroundCountKeepsARowWhoseStatusIsUnknown() {
         val unknown = reconcileBackgroundActivity(processes("running" to null), BackgroundActivitySummary(available = false))
         compose.setContent { MaterialTheme { ChatActivitySheet(unknown, onDismiss = {}) } }
-        compose.onNodeWithText("Background · 1").assertIsDisplayed()
-        compose.onNodeWithText("Status unknown", substring = true).assertIsDisplayed()
+        compose.onNodeWithText("Running · 1").assertIsDisplayed()
+        compose.onNodeWithText("Can't check now").assertIsDisplayed()
     }
 
     @Test fun theStripCountsOnlyRunningRows() {
@@ -82,7 +108,7 @@ class FixUx2UiTest {
         val look = fixUx3bLook()
         compose.setContent { FixUx3bTheme(look) { ChatActivityStrip(activity) {} } }
         compose.onNodeWithTag("chat-activity-strip").assertIsDisplayed()
-        if (look.language == "en") compose.onNodeWithText("1 process").assertIsDisplayed()
+        if (look.language == "en") compose.onNodeWithText("1 running").assertIsDisplayed()
         fixUxShot("fixux3b-background-running-strip")
     }
 
@@ -90,11 +116,12 @@ class FixUx2UiTest {
         val look = fixUx3bLook()
         compose.setContent { FixUx3bTheme(look) { ChatActivitySheet(processes("running" to null, "exited" to "killed"), onDismiss = {}) } }
         fixUxShot("fixux3b-background-running-sheet")
-        compose.onNodeWithText("${backgroundLabel(look)} · 2").assertIsDisplayed()
+        compose.onNodeWithText("${groupLabel(look, "Running")} · 1").assertIsDisplayed()
+        compose.onNodeWithText("${groupLabel(look, "Done")} · 1").assertIsDisplayed()
     }
 
-    private fun backgroundLabel(look: FixUx3bLook): String {
+    private fun groupLabel(look: FixUx3bLook, label: String): String {
         val app = compose.activity.application as dev.hermes.android.BeaconApplication
-        return translateUi(app.readTranslations().optJSONObject(look.language) ?: EmptyUiStrings, "Background")
+        return translateUi(app.readTranslations(look.language), label)
     }
 }

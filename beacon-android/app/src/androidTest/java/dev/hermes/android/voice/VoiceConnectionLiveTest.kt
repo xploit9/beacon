@@ -17,6 +17,7 @@ import dev.hermes.android.loginLiveTest
 import dev.hermes.android.data.BeaconClient
 import dev.hermes.android.data.VoiceKeyStore
 import dev.hermes.android.core.json
+import dev.hermes.android.liveTestProfile
 import kotlinx.coroutines.*
 import org.json.JSONArray
 import org.json.JSONObject
@@ -40,7 +41,7 @@ class VoiceConnectionLiveTest {
         val service = requireNotNull(app.calls.service)
         service.mute(true)
         val direct = BeaconCallService::class.java.getDeclaredField("directVoice").apply { isAccessible = true }.get(service) as DirectVoice
-        val credentials = requireNotNull(VoiceKeyStore(app).session("gemini"))
+        val credentials = requireNotNull(VoiceKeyStore(app).session(liveTestProfile, "gemini"))
         val http = okhttp3.OkHttpClient.Builder().cookieJar(okhttp3.CookieJar.NO_COOKIES)
             .followRedirects(false).followSslRedirects(false).callTimeout(30, java.util.concurrent.TimeUnit.SECONDS).build()
         suspend fun jobs() = client.nativeRequest("/api/plugins/beacon/mobile/calls/$call").getJSONArray("jobs")
@@ -58,7 +59,7 @@ class VoiceConnectionLiveTest {
             val source = withContext(Dispatchers.IO) {
                 http.newCall(GeminiSpeech.request(credentials, "What is two plus three? Answer briefly.")).execute().use { response ->
                     check(response.isSuccessful)
-                    val value = requireNotNull(response.body).bytes(); check(value.size <= GeminiSpeech.MAX_JSON_BYTES)
+                    val value = requireNotNull(response.body).bytes(); check(value.size <= 4 * 1024 * 1024)
                     GeminiSpeech.pcm(JSONObject(value.toString(Charsets.UTF_8)))
                 }
             }
@@ -111,7 +112,7 @@ class VoiceConnectionLiveTest {
         require(app.packageName.endsWith(".debug") && !app.calls.state.value.active)
         require(app.checkSelfPermission(Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED)
         val voices = VoiceKeyStore(app)
-        val previousVoice = voices.settings()
+        val previousVoice = voices.settings(liveTestProfile)
         require(voices.hasKey(provider)) { "Live timing requires the selected provider's saved phone key" }
         lateinit var vm: BeaconViewModel
         rule.runOnIdle { vm = ViewModelProvider(rule.activity)[BeaconViewModel::class.java] }
@@ -128,7 +129,7 @@ class VoiceConnectionLiveTest {
         var previousSession = ""
         var call = ""
         try {
-            voices.setSelection(voices.settings(provider))
+            voices.setSelection(liveTestProfile, voices.settings(liveTestProfile, provider))
             await { !vm.ui.value.restoringSession }
             phase = "reconnecting"
             val authFile = File(app.filesDir, "live-auth.json")
@@ -231,7 +232,7 @@ class VoiceConnectionLiveTest {
                 withTimeoutOrNull(60_000) { while (app.calls.service != null) delay(100) }
                 if (call.isNotBlank()) runCatching { client?.nativeRequest("/api/plugins/beacon/mobile/calls/$call", "DELETE") }
                 if (session.isNotBlank()) runCatching { client?.nativeRpc("session.set_hidden", json("session_id" to session, "hidden" to true)) }
-                voices.setSelection(previousVoice)
+                voices.setSelection(liveTestProfile, previousVoice)
                 if (previousSession.isNotBlank()) withTimeoutOrNull(30_000) {
                     withContext(Dispatchers.Main.immediate) { vm.selectSession(previousSession) }
                     while (vm.chat.value.sessionId != previousSession) delay(20)

@@ -1,5 +1,6 @@
 package dev.hermes.android.chatqa
 
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.ui.text.input.TextFieldValue
 import dev.hermes.android.BeaconViewModel
 import dev.hermes.android.ChatState
@@ -30,10 +31,13 @@ class SentWordsComposerTest {
     private fun viewModel(composer: String, attachments: List<JSONObject>, state: ChatState, sending: PendingSend? = send, edits: Long = 0L): BeaconViewModel {
         val vm = unsafe.javaClass.getMethod("allocateInstance", Class::class.java).invoke(unsafe, BeaconViewModel::class.java) as BeaconViewModel
         fun set(name: String, value: Any?) = BeaconViewModel::class.java.getDeclaredField(name).apply { isAccessible = true }.set(vm, value)
+        listOf("clientDrawn", "sourceScopeDrawn", "cachedOwnerDrawn", "newChatDrawn").forEach { set(it, mutableStateOf(Any())) }
         set("sourceScope", chat)
+        set("openingSend\$delegate", mutableStateOf<PendingSend?>(null))
         set("pending", mutableMapOf<String, PendingSend>().apply { if (sending != null) put(chat.key, sending) })
         // steer-129 part 4 (delta3 NIT 10): the send's edit count, as send() records it at the tap; [edits] is the composer's count now.
         set("sentComposerEdits", mutableMapOf<String, Pair<String, Long>>().apply { if (sending != null) put(chat.key, sending.id to 0L) })
+        set("pendingStored", mutableMapOf<String, Pair<PendingSend, String>>())
         set("composerEdits", edits)
         set("_chat", MutableStateFlow(state))
         set("_composer", MutableStateFlow(TextFieldValue(composer)))
@@ -41,6 +45,25 @@ class SentWordsComposerTest {
         return vm
     }
     private val sendingChat = ChatState(sessionId = "chat-1", uncertain = send.id, status = "Sending")
+
+    @Test fun aCommandKeepsOneRowAcrossTheHandoffAndLeavesNewWordsAlone() {
+        val words = sent.copy(text = "> Quote\n\n/goal write")
+        val early = send.copy(draft = words)
+        val vm = viewModel(words.text, words.attachments, sendingChat, sending = null)
+        BeaconViewModel::class.java.getDeclaredField("openingSend\$delegate").apply { isAccessible = true }.set(vm, mutableStateOf(early))
+        val first = requireNotNull(vm.pendingTimelineCopy(sendingChat))
+        assertEquals(words.text, first.text)
+        assertEquals(words.attachments, first.attachments)
+        assertTrue(vm.heldBySend())
+        val saved = early.copy(draft = words.copy(text = "write", sentAsGoal = true))
+        val next = viewModel("next", emptyList(), sendingChat, saved, edits = 1)
+        val handoff = requireNotNull(next.pendingTimelineCopy(sendingChat))
+        assertEquals(first.id, handoff.id)
+        assertEquals(first.sentAt, handoff.sentAt)
+        assertTrue(handoff.sentAsGoal)
+        assertEquals("next", next.composerBase())
+        assertEquals(null, next.pendingTimelineCopy(sendingChat.copy(queued = listOf(handoff))))
+    }
 
     @Test fun aQuoteDuringTheSendDoesNotCarryTheSentWords() {
         val vm = viewModel(sent.text, sent.attachments, sendingChat)

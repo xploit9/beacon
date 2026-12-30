@@ -56,7 +56,7 @@ class ChatSmoothnessUiTest {
     @Test fun theAnimationSettingIsWatchedOnceAtTheThemeRoot() {
         val theme = source("ui/NativeTheme.kt")
         assertEquals("one content observer for the whole app window", 1, Regex("\\.registerContentObserver\\(").findAll(theme).count())
-        assertTrue("NativeSkinTheme installs it", "LocalNativeMotion provides observeNativeMotion()" in theme && "NativeMotionProvider(content)" in theme)
+        assertTrue("NativeSkinTheme installs it", "LocalNativeMotion provides motion" in theme && "MotionTierProvider(motion)" in theme && "NativeMotionProvider(content)" in theme)
         assertTrue("screens read the provided value", "fun rememberNativeMotionEnabled(): Boolean = LocalNativeMotion.current ?: observeNativeMotion()" in theme)
     }
 

@@ -28,6 +28,9 @@ class ChatDeliveryTest {
         var replay = JSONArray()
         var latest = 3L
         var truncatedAtZero = false
+        /** The ring has thrown out every frame before this one. */
+        var evictedThrough = 0L
+        var authorityEpoch: Long? = null
         /** The session's surface in Hermes' info (session_local.local_session_info `source`); null leaves it out. */
         var source: String? = null
         var historyReads = 0
@@ -60,6 +63,11 @@ class ChatDeliveryTest {
             listener.onMessage(socket, json("jsonrpc" to "2.0", "method" to "event", "params" to value).toString())
         }
 
+        /** As Hermes publishes: to every socket that views the chat. */
+        fun publish(value: JSONObject) = listeners.forEach { (socket, listener) ->
+            listener.onMessage(socket, json("jsonrpc" to "2.0", "method" to "event", "params" to value).toString())
+        }
+
         override fun newWebSocket(request: Request, listener: WebSocketListener): WebSocket {
             val owner = this
             val socket = object : WebSocket {
@@ -73,11 +81,11 @@ class ChatDeliveryTest {
                     calls += frame.copy()
                     val result = when (method) {
                         "session.resume" -> json("session_id" to "stored-a", "stored_session_id" to "stored-a", "messages" to history, "message_count" to history.length(),
-                            "running" to running, "execution_generation" to 7, "replay_epoch" to epoch, "last_sequence" to latest, "pending" to pending,
+                            "running" to running, "execution_generation" to 7, "authority_epoch" to authorityEpoch, "replay_epoch" to epoch, "last_sequence" to latest, "pending" to pending,
                             "info" to json("profile_name" to "default", "profile_id" to "synthetic-profile").apply { source?.let { put("source", it) } })
                         "session.active_list" -> json("sessions" to JSONArray().put(json("id" to "stored-a", "session_key" to "stored-a", "status" to if (running) "working" else "idle")))
                         "session.events.since" -> {
-                            val missing = strictEpoch && p.string("replay_epoch") != epoch || truncatedAtZero && p.optLong("last_seen") == 0L
+                            val missing = strictEpoch && p.string("replay_epoch") != epoch || truncatedAtZero && p.optLong("last_seen") == 0L || p.optLong("last_seen") < evictedThrough
                             subscribed.complete(Unit)
                             json("epoch" to epoch, "latest_seq" to latest, "truncated" to missing,
                                 "events" to if (missing) JSONArray() else JSONArray(replay.objects().filter { it.optLong("seq") > p.optLong("last_seen") }))
@@ -130,6 +138,195 @@ class ChatDeliveryTest {
             withTimeoutOrNull(1500) { while (seen.size < 3) delay(10) }
             assertEquals(listOf("server_turn_started" to "admitted-a", "token" to "admitted-a", "token" to ""), seen.toList())
         } finally { collector.cancelAndJoin(); wire.client.closeNative() }
+    }
+
+    /** What the chat hears of a stream, and which of it says nothing of when the model thought. */
+    private suspend fun kotlinx.coroutines.CoroutineScope.untimed(wire: Wire, own: String, expected: Int, live: List<JSONObject> = emptyList()): List<Pair<String, Boolean>> {
+        val seen = java.util.concurrent.CopyOnWriteArrayList<Pair<String, Boolean>>()
+        val collector = launch(kotlinx.coroutines.Dispatchers.IO) { NativeOperations(wire.client).stream("/api/chat/stream", mapOf("session_id" to "stored-a", "own_admission" to own), "") { seen += it.type to it.payload().has(UNTIMED) } }
+        try {
+            withTimeoutOrNull(3000) { while (seen.size < expected - live.size) delay(10) }
+            live.forEach(wire::emit)
+            withTimeoutOrNull(3000) { while (seen.size < expected) delay(10) }
+            return seen.toList()
+        } finally { collector.cancelAndJoin(); wire.client.closeNative() }
+    }
+
+    /** Row 344: a model can think before the link of his own send stands. That thought is heard from its start; the reply that ran before it, and the same frames on any later link, are not. */
+    @Test(timeout = 10_000) fun theFirstLinkOfHisOwnSendTimesItsThought() = runBlocking {
+        fun wire() = Wire().apply { replay = JSONArray(listOf(event(1, "message.start"), event(2, "reasoning.delta").put("admission_id", "earlier"), event(3, "reasoning.delta").put("admission_id", "admitted-a"))) }
+        val own = listOf(wire().event(4, "message.delta").put("admission_id", "admitted-a"))
+        assertEquals(listOf("server_turn_started" to false, "reasoning" to true, "reasoning" to false, "token" to false), untimed(wire(), "admitted-a", 4, own))
+        assertEquals(listOf("server_turn_started" to false, "reasoning" to true, "reasoning" to true, "token" to false), untimed(wire(), "", 4, own))
+    }
+
+    /** Row 344: past Hermes' replay window only the saved chat comes. In a long chat his own send begins that way too, and has missed nothing of its own. */
+    @Test(timeout = 10_000) fun aGapHermesCannotSendAgainIsMarked() = runBlocking {
+        fun wire() = Wire().apply { truncatedAtZero = true; latest = 600 }
+        assertEquals(listOf("state_saved" to true), untimed(wire(), "", 1))
+        assertEquals(listOf("state_saved" to false), untimed(wire(), "admitted-a", 1))
+    }
+
+    /** What the link of an own send hears; [between] runs after Hermes answered where the turn starts and before the reading. */
+    private suspend fun kotlinx.coroutines.CoroutineScope.ownLink(wire: Wire, expected: Int, between: () -> Unit = {}): List<String> {
+        val seen = java.util.concurrent.CopyOnWriteArrayList<String>()
+        val collector = launch(kotlinx.coroutines.Dispatchers.IO) {
+            NativeOperations(wire.client).stream("/api/chat/stream", mapOf("session_id" to "stored-a", "own_admission" to "admitted-a"), "", onOpen = { between() }) { seen += it.type + " " + it.payload().string("text") }
+        }
+        try {
+            withTimeoutOrNull(3000) { while (seen.size < expected) delay(10) }
+            delay(100) // anything heard twice would follow at once
+            return seen.toList()
+        } finally { collector.cancelAndJoin(); wire.client.closeNative() }
+    }
+
+    private fun Wire.replayAsks() = calls.count { it.string("method") == "session.events.since" }
+
+    private fun Wire.turn() = apply { replay = JSONArray(listOf(event(1, "message.start"), event(2, "message.delta", json("text" to "One")))); latest = 2 }
+
+    /** The send this phone just made asks for the replay once. The turn before it in that answer and another chat's frame stay out, and a frame
+     *  that comes in between the answer and the reading is heard once. */
+    @Test(timeout = 10_000) fun anOwnSendReadsTheAnswerThatSaidWhereItsTurnStarts() = runBlocking {
+        val wire = Wire().apply { replay = JSONArray(listOf(event(1, "message.delta", json("text" to "Earlier")), event(2, "message.complete"),
+            event(3, "message.start"), event(4, "message.delta", json("text" to "One")))); latest = 4 }
+        val heard = ownLink(wire, 3) {
+            wire.emit(wire.event(4, "message.delta", json("text" to "One"))) // published before the answer, pushed live as well
+            wire.emit(wire.event(5, "message.delta", json("text" to "Two")))
+            wire.emit(wire.event(6, "message.delta", json("text" to "Elsewhere")).put("session_id", "stored-b"))
+        }
+        assertEquals(listOf("server_turn_started Progress", "token One", "token Two"), heard)
+        assertEquals(1, wire.replayAsks())
+    }
+
+    @Test(timeout = 10_000) fun aLineThatDropsAfterTheFirstReplayAnswerIsAskedAgain() = runBlocking {
+        val wire = Wire().turn()
+        val heard = ownLink(wire, 2) { wire.listeners.last().let { (socket, listener) -> listener.onFailure(socket, java.io.IOException("Synthetic drop"), null) } }
+        assertEquals(listOf("server_turn_started Progress", "token One"), heard)
+        assertEquals(2, wire.replayAsks())
+    }
+
+    /** Only the canonical authority was read to send this socket what comes after its answer, so a Hermes without it is asked again. */
+    @Test(timeout = 10_000) fun aHermesWithoutSessionAuthorityIsAskedTwiceAsBefore() = runBlocking {
+        val wire = Wire(canonical = false, strictEpoch = false).turn()
+        assertEquals(listOf("server_turn_started Progress", "token One"), ownLink(wire, 2))
+        assertEquals(2, wire.replayAsks())
+    }
+
+    private fun asked(wire: Wire) = wire.calls.filter { it.string("method") == "session.events.since" }.map { it.getJSONObject("params").optLong("last_seen") }
+
+    /** The send's page: read from Hermes, so it says when that read began. */
+    private suspend fun BeaconClient.pageRead() = pageReadStarts.getValue(get("/api/session", mapOf("session_id" to "stored-a")))
+
+    /** The link of an own send that was given the position read before its prompt. */
+    private suspend fun kotlinx.coroutines.CoroutineScope.sentLink(wire: Wire, from: String, expected: Int): List<String> {
+        val seen = java.util.concurrent.CopyOnWriteArrayList<String>()
+        val collector = launch(kotlinx.coroutines.Dispatchers.IO) {
+            wire.client.nativeSession("stored-a")
+            NativeOperations(wire.client).stream("/api/chat/stream", mapOf("session_id" to "stored-a", "own_admission" to "admitted-a", "replay_from" to from), "") { seen += it.type + " " + it.payload().string("text") }
+        }
+        try {
+            withTimeoutOrNull(3000) { while (seen.size < expected) delay(10) }
+            delay(100)
+            return seen.toList()
+        } finally { collector.cancelAndJoin(); wire.client.closeNative() }
+    }
+
+    /** A ring with a turn before the position, then another device's question and reply published between that position and the own prompt. */
+    private fun Wire.turnsAfter() = apply {
+        authorityEpoch = 1
+        fun Wire.of(generation: Int, frame: JSONObject) = frame.put("execution_generation", generation).put("authority_epoch", 1)
+        replay = JSONArray(listOf(of(5, event(1, "message.start")), of(5, event(2, "message.complete")), of(6, event(3, "message.start")),
+            of(6, event(4, "message.delta", json("text" to "Theirs"))), of(6, event(5, "message.complete")), of(7, event(6, "message.start")),
+            of(7, event(7, "message.delta", json("text" to "Mine")))))
+        latest = 7
+    }
+
+    @Test(timeout = 10_000) fun anOwnSendIsReplayedFromThePositionReadBeforeItsPrompt() = runBlocking {
+        val wire = Wire().turnsAfter()
+        assertEquals("The other device's end comes first, then the own reply, each once", listOf("done Progress", "server_turn_started Progress", "token Mine"), sentLink(wire, "stored-a:first-epoch:2", 3))
+        assertEquals(listOf(2L), asked(wire))
+        assertEquals(0, wire.historyReads)
+    }
+
+    @Test(timeout = 10_000) fun aPositionHermesThrewFramesPastGoesTheOldWay() = runBlocking {
+        val thrownOut = Wire().turnsAfter().apply { evictedThrough = 4 }
+        assertEquals(listOf("state_saved "), sentLink(thrownOut, "stored-a:first-epoch:2", 1))
+        assertEquals(listOf(2L, 0L), asked(thrownOut))
+        assertEquals(1, thrownOut.historyReads)
+        val restarted = Wire().apply { epoch = "second-epoch" }.turnsAfter()
+        assertEquals(listOf("server_turn_started Progress", "token Mine"), sentLink(restarted, "stored-a:first-epoch:2", 2))
+        assertEquals(listOf(2L, 0L), asked(restarted))
+    }
+
+    @Test(timeout = 10_000) fun aLinkThatIsNoOwnSendNeverStartsAtAPosition() = runBlocking {
+        val wire = Wire().turn()
+        val seen = java.util.concurrent.CopyOnWriteArrayList<String>()
+        val collector = launch(kotlinx.coroutines.Dispatchers.IO) { NativeOperations(wire.client).stream("/api/chat/stream", mapOf("session_id" to "stored-a", "replay_from" to "stored-a:first-epoch:1"), "") { seen += it.type } }
+        try { withTimeoutOrNull(3000) { while (seen.size < 2) delay(10) }; assertEquals(0L, asked(wire).first()) }
+        finally { collector.cancelAndJoin(); wire.client.closeNative() }
+    }
+
+    @Test(timeout = 10_000) fun theChatSocketKnowsWhereItsNextPromptCanBeReplayedFrom() = runBlocking {
+        val wire = Wire().apply { running = false }
+        try {
+            val before = System.nanoTime()
+            wire.client.nativeSession("stored-a")
+            assertEquals("A page read before the socket bound the chat may lack a change", "", wire.client.nativePosition(before))
+            assertEquals("", wire.client.nativePosition(0))
+            assertEquals("stored-a:first-epoch:3", wire.client.nativePosition(System.nanoTime()))
+            val page = System.nanoTime()
+            wire.publish(wire.event(4, "message.start"))
+            assertEquals("A turn runs", "", wire.client.nativePosition(System.nanoTime()))
+            wire.publish(wire.event(5, "message.complete").put("execution_generation", 8))
+            assertEquals("The page lacks that turn", "", wire.client.nativePosition(page))
+            assertEquals("stored-a:first-epoch:5", wire.client.nativePosition(System.nanoTime()))
+            val again = System.nanoTime()
+            wire.publish(wire.event(99, "message.complete").put("session_id", "stored-b"))
+            assertEquals("stored-a:first-epoch:5", wire.client.nativePosition(again))
+            wire.publish(wire.event(6, "session.updated"))
+            assertEquals("An undo or a summary on the computer", "", wire.client.nativePosition(again))
+            assertEquals("stored-a:first-epoch:6", wire.client.nativePosition(System.nanoTime()))
+            val note = System.nanoTime()
+            wire.publish(wire.event(7, "plugin.card"))
+            assertEquals("A completion note written without a turn", "", wire.client.nativePosition(note))
+            wire.publish(json("session_id" to "stored-a", "type" to "session.replay_gap", "payload" to JSONObject()))
+            assertEquals("Hermes ended this socket's subscription", "", wire.client.nativePosition(System.nanoTime()))
+        } finally { wire.client.closeNative() }
+    }
+
+    /** After each turn the chat's copy is written and drawn again (writeChatCopy): that must not cost the next send its position. */
+    @Test fun aSavedCopyDrawnAfterTheReadKeepsIt() {
+        val chat = Scope("https://hermes.example.com", "owner", "default", "stored-a")
+        val page = JSONObject().also { pageReadStarts[it] = 7L }
+        val read = pageReadAfter(null, chat, page, fromHermes = true)
+        assertEquals(chat to 7L, read)
+        assertEquals(read, pageReadAfter(read, chat, JSONObject(page.toString()), fromHermes = false))
+        // A page of Hermes' that no read answered (a mutation's own answer) proves nothing.
+        assertNull(pageReadAfter(read, chat, JSONObject(), fromHermes = true))
+    }
+
+    /** Several turns of one chat: each send after the page was read again takes the position with no request of its own, and its link asks once, from there. */
+    @Test(timeout = 10_000) fun everyLaterSendOfAChatStartsAtThePosition() = runBlocking {
+        val wire = Wire().apply { running = false }
+        try {
+            wire.client.nativeKeptChat(wire.client.scope.session("stored-a")) // the chat is on screen: its socket stays
+            wire.client.nativeSession("stored-a")
+            for (turn in 1..3) {
+                val at = wire.latest
+                val read = wire.client.pageRead()
+                val before = wire.calls.size
+                val started = NativeOperations(wire.client).call("/api/chat/start", emptyMap(), "POST",
+                    json("session_id" to "stored-a", "message" to "Synthetic $turn", "client_request_id" to "submission-$turn", "page_read_at" to read), 1024 * 1024)
+                assertEquals("No request before the prompt", listOf("prompt.submit"), wire.calls.drop(before).map { it.string("method") })
+                assertEquals("stored-a:first-epoch:$at", started.string("replay_from"))
+                for ((offset, type) in listOf("message.start", "message.delta", "message.complete").withIndex())
+                    wire.publish(wire.event(at + offset + 1, type, json("text" to "Turn $turn")).put("execution_generation", 7 + turn))
+                wire.latest = at + 3
+            }
+            val without = NativeOperations(wire.client).call("/api/chat/start", emptyMap(), "POST",
+                json("session_id" to "stored-a", "message" to "Synthetic", "client_request_id" to "submission-4"), 1024 * 1024)
+            assertEquals("A send with no page read takes none", "", without.string("replay_from"))
+        } finally { wire.client.closeNative() }
     }
 
     @Test(timeout = 10_000) fun recoveryUsesCanonicalResumeWithoutTheLegacyLazyFlag() = runBlocking {
@@ -318,7 +515,7 @@ class ChatDeliveryTest {
         wire.replay = JSONArray(events)
         val seen = java.util.concurrent.CopyOnWriteArrayList<SseEvent>()
         val all = CompletableDeferred<Unit>()
-        val collector = launch { NativeOperations(wire.client).stream("/api/chat/stream", mapOf("session_id" to "stored-a"), "") { seen += it; if (seen.size == events.size) all.complete(Unit) } }
+        val collector = launch { NativeOperations(wire.client).stream("/api/chat/stream", mapOf("session_id" to "stored-a"), "") { seen += it; if (it.id.endsWith(":${events.size}")) all.complete(Unit) } }
         try { withTimeout(3000) { all.await() } } finally { collector.cancel(); wire.client.closeNative() }
         seen.toList()
     }
@@ -542,12 +739,55 @@ class ChatDeliveryTest {
         assertEquals("No leftover reads as an empty one", "", steerReceipt("cli", JSONObject.NULL).opt("pending_steer"))
     }
 
-    @Test(timeout = 10_000) fun aSurfaceWhereHermesRunsTheLeftoverItselfSaysSo() {
+    @Test(timeout = 10_000) fun aNonCliSurfaceDoesNotInventASteerFollowupField() {
         val receipt = steerReceipt("tui", "Synthetic steer")
-        assertFalse("Hermes sends it as its own follow-up there", receipt.has("pending_steer"))
-        assertTrue(receipt.optBoolean("steer_followup"))
+        assertFalse(receipt.has("pending_steer") || receipt.has("steer_followup"))
         val unknown = steerReceipt(null, "Synthetic steer")
         assertFalse(unknown.has("pending_steer") || unknown.has("steer_followup"))
+    }
+
+    @Test(timeout = 10_000) fun aLivePromptSuggestionBelongsToItsTurnAndEndsOnTheNextTurnOrADismiss() = runBlocking {
+        val wire = Wire().apply { running = false }
+        wire.client.nativeSession("stored-a")
+        try {
+            wire.publish(wire.event(4, "message.start", json("turn_id" to "turn-a")))
+            wire.publish(wire.event(5, "prompt.suggestion", json("text" to "Add Sofia to the invite?", "turn_id" to "turn-a")))
+            withTimeout(1500) { while (wire.client.promptSuggestion.value == null) delay(5) }
+            val shown = wire.client.promptSuggestion.value
+            assertEquals("Add Sofia to the invite?", shown?.text)
+            assertEquals("default", shown?.scope?.profile)
+            assertEquals("stored-a", shown?.storedSessionId)
+            assertEquals("stored-a", shown?.runtimeSessionId)
+            assertEquals("turn-a", shown?.turnId)
+            assertEquals(true, (shown?.sourceId ?: 0L) > 0L)
+            // A guess for another turn, blank text or another chat is not taken over the current one.
+            wire.publish(wire.event(6, "prompt.suggestion", json("text" to "Other turn", "turn_id" to "turn-b")))
+            wire.publish(wire.event(7, "prompt.suggestion", json("text" to "   ", "turn_id" to "turn-a")))
+            delay(100)
+            assertEquals("Add Sofia to the invite?", wire.client.promptSuggestion.value?.text)
+            wire.publish(wire.event(8, "message.start", json("turn_id" to "turn-b")))
+            withTimeout(1500) { while (wire.client.promptSuggestion.value != null) delay(5) }
+            wire.publish(wire.event(9, "prompt.suggestion", json("text" to "Book the table?", "turn_id" to "turn-b")))
+            withTimeout(1500) { while (wire.client.promptSuggestion.value?.text != "Book the table?") delay(5) }
+            wire.client.dismissPromptSuggestion()
+            assertNull(wire.client.promptSuggestion.value)
+            // A replay of the dismissed guess stays hidden until the next turn starts; then a new guess is shown again.
+            wire.publish(wire.event(10, "prompt.suggestion", json("text" to "Book the table?", "turn_id" to "turn-b")))
+            delay(100)
+            assertNull(wire.client.promptSuggestion.value)
+            wire.publish(wire.event(11, "message.start", json("turn_id" to "turn-c")))
+            wire.publish(wire.event(12, "prompt.suggestion", json("text" to "One more?", "turn_id" to "turn-c")))
+            withTimeout(1500) { while (wire.client.promptSuggestion.value?.text != "One more?") delay(5) }
+            wire.client.closeNative()
+            assertNull("no guess while nothing would tell of the next turn", wire.client.promptSuggestion.value)
+            wire.latest = 12
+            wire.client.nativeSession("stored-a")
+            assertEquals("nothing was said while the line was gone", "One more?", wire.client.promptSuggestion.value?.text)
+            wire.client.closeNative()
+            wire.latest = 13
+            wire.client.nativeSession("stored-a")
+            assertNull("a turn ran while the line was gone", wire.client.promptSuggestion.value)
+        } finally { wire.client.closeNative() }
     }
 
     @Test(timeout = 10_000) fun aLiveEpochChangeDoesNotDiscardNewSequenceOne() = runBlocking {

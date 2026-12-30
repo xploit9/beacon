@@ -16,6 +16,7 @@ import dev.hermes.android.BeaconApplication
 import dev.hermes.android.BeaconViewModel
 import dev.hermes.android.core.json
 import dev.hermes.android.loginLiveTest
+import dev.hermes.android.ui.assertReadingStops
 import dev.hermes.android.ui.settingsRoute
 import dev.hermes.android.ui.settingsSearchRoutes
 import kotlinx.coroutines.runBlocking
@@ -37,12 +38,15 @@ class VisualTourDeviceTest {
     private val args get() = InstrumentationRegistry.getArguments()
     private lateinit var vm: BeaconViewModel
     private val shots = JSONArray()
+    private val drawerCaptures = setOf("Drawer", "Bot Mode drawer")
 
     private fun capture(index: Int, name: String) {
         compose.waitForIdle()
         // Lets cache-first pages finish their background refresh before the picture.
         Thread.sleep(2_500)
         compose.waitForIdle()
+        compose.assertReadingStops(name)
+        if (name !in drawerCaptures) check(!vm.ui.value.showSessions) { "The drawer is still open over $name" }
         val dir = File(compose.activity.filesDir, "visual-tour/${args.getString("tourCase", "default")}").apply { mkdirs() }
         val image = requireNotNull(InstrumentationRegistry.getInstrumentation().uiAutomation.takeScreenshot())
         val file = "%02d-%s.png".format(index, name.lowercase().replace(Regex("[^a-z0-9]+"), "-").trim('-'))
@@ -72,7 +76,11 @@ class VisualTourDeviceTest {
         }
         runBlocking { loginLiveTest(app, origin, credentials) }
         compose.runOnIdle { vm.connect(origin) }
-        compose.waitUntil(90_000) { vm.ui.value.authenticated && vm.client != null && !vm.ui.value.loading }
+        compose.waitUntil(90_000) {
+            vm.ui.value.authenticated && vm.client != null && !vm.ui.value.loading &&
+                // A saved-screen restore publishes authenticated before connect computes the wizard step; wait for that step.
+                (!walkSetup || vm.ui.value.setupStep !in setOf("connect", "probe", "signin"))
+        }
         if (walkSetup) {
             for ((step, action) in listOf(
                 "voice-provider" to "setup-voice-skip",
@@ -97,6 +105,12 @@ class VisualTourDeviceTest {
             compose.runOnIdle { vm.finishSetupWizard(keepConnected = false) }
         }
         compose.waitUntil(30_000) { !vm.ui.value.setupWizard && !vm.ui.value.loading }
+        if (walkSetup) {
+            // finishSetupWizard already selected Chat and started the first chat. Let that create settle before any other
+            // navigation: a second tab("Chat") while it is in flight advances navigationGeneration, so the create finishes
+            // without selecting the chat it made.
+            compose.waitUntil(60_000) { vm.chat.value.sessionId.isNotBlank() || vm.ui.value.newChatError.isNotBlank() && !vm.ui.value.newChatOpening }
+        }
         assertEquals("default", vm.ui.value.profile)
         args.getString("tourTheme")?.let { theme ->
             require(theme in setOf("dark", "light"))
@@ -113,15 +127,22 @@ class VisualTourDeviceTest {
         }
         fun screen(name: String, open: BeaconViewModel.() -> Unit) {
             compose.runOnIdle { vm.open() }
+            if (name !in drawerCaptures) {
+                // The sidebar overlays a narrow window: wait for the destination, then close it explicitly and prove the
+                // screen is the evidence, not the drawer over it (same rule as SettingsS3DeviceTest).
+                compose.waitForIdle()
+                compose.runOnIdle { if (vm.ui.value.showSessions) vm.toggleSessions(false) }
+                compose.waitUntil(10_000) { !vm.ui.value.showSessions }
+            }
             // Never capture a case in the wrong theme: fail instead (the light case was once captured dark).
             args.getString("tourTheme")?.let { theme -> check(vm.preferences.value.theme == theme) { "Theme drifted to ${vm.preferences.value.theme} before $name" } }
             capture(++index, name)
         }
         // Every case starts outside Bot Mode (an earlier case may have left it on), so Chat and the drawer compare across cases.
         botMode(false)
-        screen("Chat") { tab("Chat") }
+        screen("Chat") { if (ui.value.tab != "Chat") tab("Chat") }
         screen("Drawer") { toggleSessions(true) }
-        screen("Model picker") { toggleSessions(false); tab("Chat"); openCatalog("Model & provider") }
+        screen("Model picker") { toggleSessions(false); if (ui.value.tab != "Chat") tab("Chat"); openCatalog("Model & provider") }
         screen("Reasoning") { openCatalog("Reasoning") }
         screen("Assistant chat") { closeCatalog(); tab("Beacon") }
         screen("Settings") { tab("More") }

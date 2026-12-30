@@ -87,7 +87,6 @@ object Messages {
         "arm_code" to Spec(H2C, Kind.REQUEST, mapOf(
             "arm_id" to ident, "package" to text(1, 255), "label" to text(1, 120), "senders" to senders,
             "max_age_ms" to int(1, 600000), "ttl_ms" to int(1, 20000))),
-        "note_password" to Spec(H2C, Kind.REQUEST, mapOf("senders" to senders, "max_age_ms" to int(1, 600000))),
         "note_link" to Spec(H2C, Kind.REQUEST, mapOf("senders" to senders, "max_age_ms" to int(1, 600000))),
         "open_link" to Spec(H2C, Kind.REQUEST, mapOf("senders" to senders, "max_age_ms" to int(1, 600000))),
         "clip_set" to Spec(H2C, Kind.REQUEST, mapOf("text" to text(1, 10000), "ttl_ms" to int(1, 10000))),
@@ -101,7 +100,6 @@ object Messages {
         "pong" to Spec(C2H, Kind.REPLY, emptyMap()),
         "context_result" to Spec(C2H, Kind.REPLY, mapOf("context" to nullable(context))),
         "code_result" to Spec(C2H, Kind.REPLY, mapOf("found" to bool)),
-        "note_password_result" to Spec(C2H, Kind.REPLY, mapOf("found" to bool, "value" to any)),
         "note_link_result" to Spec(C2H, Kind.REPLY, mapOf("found" to bool, "url" to any)),
         "fill_context" to Spec(C2H, Kind.EVENT, mapOf("context" to context)),
         "release_request" to Spec(C2H, Kind.EVENT, mapOf("req" to ident, "arm_id" to ident, "item_id" to ident, "roles" to roles, "context" to context)),
@@ -110,9 +108,6 @@ object Messages {
         "code_filled" to Spec(C2H, Kind.EVENT, mapOf("arm_id" to ident, "fields" to int(0, 64), "targets" to nullable(targets))),
         "save" to Spec(C2H, Kind.EVENT, mapOf("save_id" to ident, "context" to context, "values" to values(SAVE_VALUES))),
     )
-
-    /** Whether [t] is a request the host sends (it carries an id and gets exactly one reply). */
-    fun isRequest(t: String) = MESSAGES[t]?.kind == Kind.REQUEST
 
     /** The message a sealed plaintext holds, checked for the direction it came from; [Closed] for anything else. */
     fun decode(plaintext: ByteArray, direction: Byte): Map<String, Any?> {
@@ -136,10 +131,6 @@ object Messages {
                 if (!(message["items"] as List<*>).all { i -> ((i as Map<*, *>)["roles"] as List<*>).all { it in allowed } }) throw Closed("message")
             }
             "hello" -> if ((message["proto_min"] as Long) > (message["proto_max"] as Long)) throw Closed("message")
-            "note_password_result" -> {
-                val value = message["value"]
-                if ((message["found"] as Boolean) != (value is String && points(value) in 1..4096)) throw Closed("message")
-            }
             "note_link_result" -> {
                 val url = message["url"]
                 if ((message["found"] as Boolean) != (url is String && url.startsWith("https://") && points(url) <= 2048)) throw Closed("message")

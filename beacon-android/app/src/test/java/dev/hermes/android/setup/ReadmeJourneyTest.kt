@@ -48,7 +48,7 @@ class ReadmeJourneyTest {
     @Test fun theInstallSectionSaysInstallTheAppAndTheWizardDoesTheRest() {
         val install = readme.substringAfter("## Install\n").substringBefore("\n## ")
         assertTrue(install.startsWith("\n**Install the app, paste your Hermes link, sign in. The app installs the Beacon plugin for you.**"))
-        for (part in listOf("Releases", "open it on your phone", "allow installs from your browser or Files app", "voice key", "permissions", "Keep connected")) assertTrue(part, part in install)
+        for (part in listOf("Releases", "open it on your phone", "allow installs from your browser or Files app", "voice calls", "permissions", "Keep connected")) assertTrue(part, part in install)
         // The command-line installer stays, as the alternative.
         assertTrue("### Alternative: set up from the PC" in install)
         assertTrue("beacon_install.py" in install.substringAfter("### Alternative: set up from the PC"))

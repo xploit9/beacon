@@ -162,6 +162,31 @@ class NativeBotModeColdStartTest {
         } finally { controller.clear(); c.closeNative() }
     }
 
+    /** Row 467: the bot has a new name on the computer. The list shows it at once, and the line does not call an account refused that is not. */
+    @Test fun aBotThatIsGoneMakesTheListReadAgain() = runBlocking<Unit> {
+        var bot = "coder"
+        var listStatus = 200
+        val c = client { request ->
+            if (request.url.encodedPath.endsWith("/chat")) 403 to """{"detail":"Bot Chat is unavailable or belongs to another owner"}"""
+            else listStatus to """{"bots":[{"profile":"$bot","title":"Studio"}],"spaces":[]}"""
+        }
+        val controller = NativeBotModeController(this, SavedStateHandle(), { _, _ -> }) { c }
+        try {
+            controller.refresh(); awaitIdle(controller)
+            assertEquals(listOf("coder"), controller.state.value.bots.map { it.profile })
+            bot = "writer"
+            controller.openBot(BotModeBot("coder", "Studio", "")); awaitIdle(controller)
+            assertEquals(listOf("writer"), controller.state.value.bots.map { it.profile })
+            assertEquals("Couldn't open this Bot Chat.", controller.state.value.error)
+            assertNull("no page of a bot that is gone", controller.state.value.openingBot)
+            // An account Hermes refuses is refused the list too, and hears that.
+            listStatus = 403
+            controller.openBot(BotModeBot("writer", "Studio", "")); awaitIdle(controller)
+            assertEquals("Hermes didn't allow that.", controller.state.value.error)
+            assertEquals(listOf("writer"), controller.state.value.bots.map { it.profile })
+        } finally { controller.clear(); c.closeNative() }
+    }
+
     @Test fun everyRefusalOfABotChatReadsAsPlainWords() {
         assertEquals("This Bot Chat can't be opened right now.", botChatFailure(409))
         assertEquals("Bot Chat isn't available right now.", botChatFailure(503))

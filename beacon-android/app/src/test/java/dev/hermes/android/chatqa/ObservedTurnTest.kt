@@ -28,6 +28,26 @@ class ObservedTurnTest {
     private fun inventory(vararg rows: JSONObject) = json("sessions" to JSONArray(rows.toList()))
     private fun live(id: String, key: String, status: String) = json("id" to id, "session_key" to key, "status" to status)
 
+    @Test fun startingAndUnansweredReadsDoNotSpendTheSuccessorBudget() {
+        val budget = dev.hermes.android.SuccessorBudget(0)
+        for (at in listOf(0L, 5_000L, 10_000L)) {
+            assertTrue(budget.ready(at))
+            budget.record(inventory(live("chat-1", "chat-1", "starting")), "chat-1", at)
+            budget.record(null, "chat-1", at)
+        }
+        assertEquals("chat-1", observedRunningTurn(inventory(live("chat-1", "chat-1", "working")), "chat-1"))
+        assertTrue(budget.ready(15_000))
+        budget.record(inventory(live("chat-1", "chat-1", "idle")), "chat-1", 15_000)
+        assertFalse(budget.ready(19_999))
+        assertTrue(budget.ready(20_000))
+        budget.record(inventory(live("chat-2", "chat-2", "working")), "chat-1", 20_000)
+        assertFalse(budget.ready(29_999))
+        assertTrue(budget.ready(30_000))
+        budget.record(inventory(), "chat-1", 30_000)
+        assertFalse(budget.ready(59_999))
+        assertFalse("Even a sequence of failed reads ends", dev.hermes.android.SuccessorBudget(0).ready(60_000))
+    }
+
     @Test fun onlyAStartedTurnInTheChatIsFollowed() {
         // Hermes with session authority: id and session_key are both the chat (gateway/session_active_list.py).
         assertEquals("chat-1", observedRunningTurn(inventory(live("chat-1", "chat-1", "working"), live("chat-2", "chat-2", "idle")), "chat-1"))

@@ -1,5 +1,6 @@
 package dev.hermes.android.chatqa
 
+import androidx.compose.runtime.mutableStateOf
 import androidx.lifecycle.SavedStateHandle
 import dev.hermes.android.data.AppPreferences
 import dev.hermes.android.AppState
@@ -31,6 +32,7 @@ class OfflineFollowUpTest {
     private fun BeaconViewModel.set(name: String, value: Any?) = apply { BeaconViewModel::class.java.getDeclaredField(name).apply { isAccessible = true }.set(this, value) }
 
     private fun offlineChat(open: Scope?): BeaconViewModel = viewModel()
+        .apply { listOf("clientDrawn", "sourceScopeDrawn", "cachedOwnerDrawn", "newChatDrawn").forEach { set(it, mutableStateOf(Any())) } }
         .set("client", null).set("cachedOwnerScope", owner).set("sourceScope", open).set("saved", SavedStateHandle())
         .set("preferences", MutableStateFlow(AppPreferences())).set("_ui", MutableStateFlow(AppState(tab = "Chat")))
         .set("_chat", MutableStateFlow(ChatState(sessionId = open?.session.orEmpty(), raw = json("session_id" to open?.session.orEmpty()))))
@@ -86,10 +88,8 @@ class OfflineFollowUpTest {
         val module = requireNotNull(listOf(".", "app", "beacon-android/app").map { File(it) }.firstOrNull { File(it, "src/main/assets/native-locales.json").isFile })
         val vm = File(module, "src/main/java/dev/hermes/android/BeaconViewModel.kt").readText().replace("\r\n", "\n")
         val push = vm.substringAfter("fun handlePush(").substringBefore("override fun onCleared()")
-        assertTrue("the chat is marked left where it is left", push.contains("left = true\n            clearDetails(); retireSavedDrafts(null); sessionWatch?.cancel()"))
-        assertTrue("a failure that kept the chat follows it again", push.contains("if (!left && generation != -1) followKeptChat(generation, keptScope)"))
-        val switch = vm.substringAfter("private fun switchProfile(name: String, retainBotMode: Boolean)").substringBefore("private suspend fun openBotChat(")
-        assertTrue(switch.contains("finally { if (!left) followKeptChat(generation, oldScope) }"))
+        assertTrue("the chat is marked left where it is left", push.contains(Regex("left = true\n +//.*\n +if .* else clearDetails\\(\\)\n +retireSavedDrafts\\(null\\); sessionWatch\\?\\.cancel\\(\\)")))
+        assertTrue("only the current notice resumes its kept chat after failure", push.contains("if (!left && generation != -1 && ownsOpen()) followKeptChat(generation, keptScope)"))
     }
 
     @Test fun p35QueueAndSteerSayWhyWithNoOpenChat() {
@@ -97,7 +97,8 @@ class OfflineFollowUpTest {
         val vm = File(module, "src/main/java/dev/hermes/android/BeaconViewModel.kt").readText().replace("\r\n", "\n")
         val busy = vm.substringAfter("private fun submitBusy(").substringBefore("private suspend fun sendSteer(")
         assertFalse("no silent return without an open chat", busy.contains("val scope = sourceScope ?: return@launch"))
-        assertTrue(busy.contains("val scope = sourceScope ?: run { notice(\"Open a chat first.\"); return@launch }"))
+        assertTrue(busy.contains("val scope = sourceScope ?: run { noOpenChat(); return@launch }"))
+        assertTrue("signed in, it says why", vm.contains("private fun noOpenChat() { if (!signedOutNudge()) notice(\"Open a chat first.\") }"))
     }
 
     /** P2-3: a chat that waits long for its reply never holds a chat whose messages were queued later; each "Hermes is back" starts those. */
@@ -107,9 +108,8 @@ class OfflineFollowUpTest {
         val drain = vm.substringAfter("internal fun drainOfflineOutbox(", "").substringBefore("private suspend fun sendWaiting(")
         assertTrue("the drain is found", drain.isNotBlank())
         assertFalse("a drain still running is not the answer to the next one", drain.contains("?.takeIf { it.isActive }?.let { return it }"))
-        assertTrue("every drain reads both lists again", drain.contains("readOutbox(owner) + outboxIds(app.cache.read(owner, QUEUED_OUTBOX_KIND))"))
-        assertTrue("one job per chat; only that chat is skipped while it goes", drain.contains("startClosedOutbox(owner, scope)") &&
-            drain.contains("if (outboxSends[scope.key]?.isActive == true) return"))
+        assertTrue("the drain checks both saved outbox sources", drain.contains("recoverStorage { indexCachedOutboxDrafts(owner) }") && drain.contains("val waiting = dev.hermes.android.push.outboxWaitingChats(app.cache, owner)") && drain.contains("for (id in waiting) {"))
+        assertTrue("one job per chat", drain.contains("startClosedOutbox(owner, scope)"))
     }
 
     /** P2-3: a chat left while its messages still wait (its reply still running) sends them from the background; opening a chat is enough. */

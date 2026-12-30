@@ -30,7 +30,9 @@ def test_admission_gateway_ticket_contract_exists_for_authenticated_profile(harn
     assert response.status_code == 200, 'Authenticated canonical admission route is missing'
     value = response.json()
     # attach_frame_limit since CHAT-121 follow-up 4: the phone reads only the keys it knows, so a 1.2.0 app is unaffected.
-    assert set(value) == {'ticket', 'path', 'profile', 'canonical', 'expires_in', 'attach_frame_limit', 'attach_pieces', 'attach_parallel', 'attach_file_limit', 'attach_image_limit'}
+    assert set(value) == {'ticket', 'hermes_ticket', 'path', 'profile', 'canonical', 'expires_in', 'attach_frame_limit', 'attach_pieces', 'attach_parallel',
+                          'attach_file_limit', 'attach_image_limit', 'attach_resume'}
+    assert value['attach_resume'] is True
     assert value['attach_frame_limit'] == transport.attach_frame_limit() and value['attach_pieces'] == transport.ATTACH_PIECES == 4
     assert value['attach_parallel'] == transport.ATTACH_PARALLEL == 3
     assert (value['attach_file_limit'], value['attach_image_limit']) == transport.attach_file_limits()
@@ -144,10 +146,10 @@ def test_relay_validates_requests_but_preserves_responses(transport):
     accepted = '{"jsonrpc":"2.0","id":1,"method":"session.info","params":{"profile":"work","x":4}}'
     response = '{"jsonrpc":"2.0","id":"approval","result":{"choice":"allow"}}'
     capability = '{"jsonrpc":"2.0","id":2,"method":"client.capabilities","params":{"server_requests":true}}'
-    assert transport.validate_frame(accepted, 'work', False) is False
-    assert transport.validate_frame(response, 'work', False) is False
-    assert transport.validate_frame('{"id":null,"error":{"code":-32600}}', 'work', False) is False
-    assert transport.validate_frame(capability, 'work', False) is True
+    assert transport._validated_frame(accepted, 'work', False)[1] is False
+    assert transport._validated_frame(response, 'work', False)[1] is False
+    assert transport._validated_frame('{"id":null,"error":{"code":-32600}}', 'work', False)[1] is False
+    assert transport._validated_frame(capability, 'work', False)[1] is True
     for bad in (
         '{"id":1,"method":"session.info","params":{"profile":"other"}}',
         '{"id":1,"method":"session.info","params":{}}',
@@ -156,9 +158,9 @@ def test_relay_validates_requests_but_preserves_responses(transport):
         '[{"id":1,"method":"session.info","params":{"profile":"work"}}]',
     ):
         with pytest.raises(ValueError):
-            transport.validate_frame(bad, 'work', False)
+            transport._validated_frame(bad, 'work', False)
     with pytest.raises(ValueError):
-        transport.validate_frame(capability, 'work', True)
+        transport._validated_frame(capability, 'work', True)
 
 
 def test_limits_cancelled_worker_keeps_its_permit_until_finished(transport, monkeypatch):
@@ -414,6 +416,33 @@ def test_relay_confirmations_never_hold_back_hermes_frames_to_the_phone(transpor
         confirmations.close()
 
 
+@pytest.mark.parametrize('space', [' ', ''], ids=['as Hermes writes it', 'compact'])
+def test_a_frame_nobody_waits_for_is_not_parsed_and_a_turn_start_still_confirms(transport, monkeypatch, space):
+    ran, parsed, real = [], [], transport._pairs
+    monkeypatch.setitem(sys.modules, 'beacon_native', SimpleNamespace(confirm_remote_start=lambda *args: ran.append(args)))
+    monkeypatch.setattr(transport, '_pairs', lambda pairs: parsed.append(dict(pairs).get('type')) or real(pairs))
+    frames = ['{"method": "event", "params": {"type": "message.delta", "payload": {"text": "hi"}}}',
+              '{"method": "event", "params": {"type":%s"message.start", "admission_id": "a"}}' % space]
+
+    class Hermes:
+        async def recv(self):
+            if frames:
+                return frames.pop(0)
+            await asyncio.Event().wait()
+        async def send(self, raw, text=None):
+            pass
+
+    async def exercise():
+        phone, _ = _relay_pair([], [], stop_after=1)
+        task = asyncio.create_task(transport.relay_sockets(phone, Hermes(), 'default', mobile=object(), binding={'owner': 'o'}))
+        while len(phone.got) < 2:
+            await asyncio.sleep(0.005)
+        phone.leave.set()
+        await task
+    asyncio.run(asyncio.wait_for(exercise(), 10))
+    assert len(ran) == 1 and parsed.count('message.start') == 1 and 'message.delta' not in parsed, (ran, parsed)
+
+
 def test_the_socket_route_confirms_on_workers_of_its_own_while_admissions_queue(admission_harness, monkeypatch):
     # REVIEW-121B FU-P2-1 (its proof, inverted): the route gave the relay's confirmations the admissions' workers with no wait, so while
     # admissions queued (a startup burst) a confirmation found none and was skipped; a skipped confirm_created left the new chat's claim
@@ -542,9 +571,9 @@ def test_file_frames_pass_up_to_hermes_own_limit_and_no_other_frame_grows(transp
     from hermes_cli.web_server_boundary import _DESKTOP_ATTACHMENT_WS_MAX_BYTES
     assert limit == _DESKTOP_ATTACHMENT_WS_MAX_BYTES > transport.MAX_FRAME
     big = _attach_frame(transport.MAX_FRAME + 4096)
-    assert transport.validate_frame(big, 'default', True, limit) is True
-    assert transport.validate_frame(big, 'default', True, limit, binary=True) is True
-    assert transport.validate_frame(_attach_frame(64, 'image.attach_bytes'), 'default', True, limit, binary=True) is True
+    assert transport._validated_frame(big, 'default', True, limit)[1] is True
+    assert transport._validated_frame(big, 'default', True, limit, binary=True)[1] is True
+    assert transport._validated_frame(_attach_frame(64, 'image.attach_bytes'), 'default', True, limit, binary=True)[1] is True
     refused = [
         (big, False, transport.MAX_FRAME),                                                  # the 1.2.0 limit still applies when asked for
         (_attach_frame(transport.MAX_FRAME + 4096, 'session.info'), False, limit),           # only file frames grow
@@ -555,7 +584,7 @@ def test_file_frames_pass_up_to_hermes_own_limit_and_no_other_frame_grows(transp
     ]
     for frame, binary, cap in refused:
         with pytest.raises(ValueError):
-            transport.validate_frame(frame, 'default', True, cap, binary=binary)
+            transport._validated_frame(frame, 'default', True, cap, binary=binary)
     monkeypatch.setitem(sys.modules, 'hermes_cli.web_server_boundary', None)  # a Hermes without it keeps 8 MiB
     assert transport.attach_frame_limit() == transport.MAX_FRAME
     # Hermes' own caps on one file, read from tui_gateway.prompt_attachments (the test harness stands in for that package, so the names are
@@ -644,6 +673,7 @@ def test_a_file_socket_has_a_ticket_of_its_own_and_a_phones_newer_one_ends_its_o
     assert ticket({'purpose': 'chat'}).status_code == 400 and ticket({'purpose': 'file', 'x': 1}).status_code == 400
     answer = ticket({'purpose': 'file'})
     assert answer.status_code == 200 and answer.json()['purpose'] == 'file' and answer.json()['attach_pieces'] == 4
+    assert not answer.json().get('attach_resume')
     path = '/api/plugins/beacon/gateway/ws'
     headers = lambda: {'x-beacon-device-id': device}  # the test client writes each socket's protocols into its headers
     with client.websocket_connect(path, subprotocols=_protocols(_admit(client, device)), headers=headers()) as chat:
@@ -889,6 +919,14 @@ def _protocols(ticket):
     return ['beacon-canonical-v1', 'beacon-ticket.' + ticket]
 
 
+def _receive_close_within(socket, seconds=1.0):
+    async def receive():
+        return await asyncio.wait_for(socket._send_rx.receive(), seconds)
+    message = socket.portal.call(receive)
+    assert message['type'] == 'websocket.close', message
+    return message
+
+
 def test_relay_socket_ready_forwarding_and_one_use(admission_harness):
     from starlette.websockets import WebSocketDisconnect
     _, client, _, _, _, device, created = admission_harness
@@ -928,6 +966,91 @@ def test_relay_rejects_revoked_device_and_profile_changes(admission_harness):
     assert not created
 
 
+def test_removing_a_phone_ends_its_open_chat_and_file_relays_at_once(admission_harness):
+    api, client, _, _, _, caller, created = admission_harness
+    removed = api.mobile.link_device('owner', 'basic', 'Removed phone')['device_id']
+    other = api.mobile.link_device('owner', 'basic', 'Other phone')['device_id']
+    path = '/api/plugins/beacon/gateway/ws'
+
+    def headers(device):
+        return {'x-beacon-device-id': device}
+
+    def file_ticket(device):
+        response = client.post('/api/plugins/beacon/mobile/gateway-ticket?beacon_profile=default',
+                               json={'purpose': 'file', 'request_id': 'a' * 32}, headers=headers(device))
+        assert response.status_code == 200, response.text
+        return response.json()['ticket']
+
+    with client.websocket_connect(path, subprotocols=_protocols(_admit(client, removed)),
+                                  headers=headers(removed)) as removed_chat:
+        removed_chat.receive_json()
+        with client.websocket_connect(path, subprotocols=_protocols(file_ticket(removed)),
+                                      headers=headers(removed)) as removed_file:
+            removed_file.receive_json()
+            with client.websocket_connect(path, subprotocols=_protocols(_admit(client, other)),
+                                          headers=headers(other)) as other_chat:
+                other_chat.receive_json()
+                response = client.delete(f'/api/plugins/beacon/devices/{removed}', headers=headers(caller))
+                assert response.status_code == 200, response.text
+                assert response.json() == {'removed': True, 'device_id': removed}
+                begun = time.monotonic()
+                chat_close = _receive_close_within(removed_chat)
+                file_close = _receive_close_within(removed_file)
+                assert time.monotonic() - begun < 1.0
+                assert chat_close['code'] == 1008 and chat_close.get('reason') == 'removed', chat_close
+                assert file_close['code'] == 1008 and file_close.get('reason') == 'removed', file_close
+                raw = '{"id":1,"method":"session.info","params":{"profile":"default"}}'
+                other_chat.send_text(raw)
+                assert created[-1].sent_event.wait(2), 'removing one phone closed another phone\'s chat'
+                assert created[-1].sent == [raw]
+
+
+def test_remove_other_devices_ends_the_other_phones_and_keeps_the_caller_connected(admission_harness):
+    api, client, _, _, _, caller, created = admission_harness
+    other = api.mobile.link_device('owner', 'basic', 'Other phone')['device_id']
+    path = '/api/plugins/beacon/gateway/ws'
+
+    def headers(device):
+        return {'x-beacon-device-id': device}
+
+    def file_ticket(device, request_id='b' * 32):
+        response = client.post('/api/plugins/beacon/mobile/gateway-ticket?beacon_profile=default',
+                               json={'purpose': 'file', 'request_id': request_id}, headers=headers(device))
+        assert response.status_code == 200, response.text
+        return response.json()['ticket']
+
+    with client.websocket_connect(path, subprotocols=_protocols(_admit(client, caller)),
+                                  headers=headers(caller)) as caller_chat:
+        caller_chat.receive_json()
+        with client.websocket_connect(path,
+                                      subprotocols=_protocols(file_ticket(caller, 'c' * 32)),
+                                      headers=headers(caller)) as caller_file:
+            caller_file.receive_json()
+            with client.websocket_connect(path, subprotocols=_protocols(_admit(client, other)),
+                                          headers=headers(other)) as other_chat:
+                other_chat.receive_json()
+                with client.websocket_connect(path, subprotocols=_protocols(file_ticket(other)),
+                                              headers=headers(other)) as other_file:
+                    other_file.receive_json()
+                    response = client.delete('/api/plugins/beacon/devices', headers=headers(caller))
+                    assert response.status_code == 200, response.text
+                    assert response.json() == {'removed': 1}
+                    begun = time.monotonic()
+                    chat_close = _receive_close_within(other_chat)
+                    file_close = _receive_close_within(other_file)
+                    assert time.monotonic() - begun < 1.0
+                    assert chat_close['code'] == 1008 and chat_close.get('reason') == 'removed', chat_close
+                    assert file_close['code'] == 1008 and file_close.get('reason') == 'removed', file_close
+                    caps = '{"jsonrpc":"2.0","id":"c1","method":"client.capabilities","params":{"server_requests":false}}'
+                    caller_file.send_text(caps)
+                    assert created[1].sent_event.wait(2), 'removing the other phones closed the caller\'s file'
+                    assert created[1].sent == [caps]
+                    raw = '{"id":2,"method":"session.info","params":{"profile":"default"}}'
+                    caller_chat.send_text(raw)
+                    assert created[0].sent_event.wait(2), 'removing the other phones closed the caller\'s chat'
+                    assert created[0].sent == [raw]
+
+
 def test_relay_closes_before_forwarding_cross_profile_request(admission_harness):
     from starlette.websockets import WebSocketDisconnect
     _, client, _, _, _, device, created = admission_harness
@@ -939,6 +1062,175 @@ def test_relay_closes_before_forwarding_cross_profile_request(admission_harness)
         with pytest.raises(WebSocketDisconnect):
             socket.receive_text()
     assert created[0].sent == []
+
+
+def test_relay_describe_is_lazy_once_per_connection_and_precedes_the_first_picture(transport):
+    async def exercise():
+        client_in, client_out, upstream_out = asyncio.Queue(), asyncio.Queue(), asyncio.Queue()
+        class Client:
+            async def receive(self): return await client_in.get()
+            async def send_text(self, value): await client_out.put(value)
+        class Upstream:
+            async def send(self, value): await upstream_out.put(value)
+            async def recv(self): await asyncio.Event().wait()
+        task = asyncio.create_task(transport.relay_sockets(Client(), Upstream(), 'work'))
+        def request(ident, method, **params):
+            return json.dumps({'jsonrpc': '2.0', 'id': ident, 'method': method,
+                               'params': {'profile': 'work', **params}}, separators=(',', ':'))
+        async def exchange(raw):
+            await client_in.put({'type': 'websocket.receive', 'text': raw})
+            return await asyncio.wait_for(upstream_out.get(), 1)
+        try:
+            text = request('UUID-0', 'session.info', session_id='same-chat')
+            assert await exchange(text) == text
+            assert upstream_out.empty(), 'a socket with no picture sends no runtime.describe'
+            first = request('UUID-1', 'image.attach_bytes', session_id='same-chat', data='synthetic')
+            described = json.loads(await exchange(first))
+            assert described['method'] == 'runtime.describe' and described['params'] == {}
+            assert described['id'] == 'beacon-relay:runtime.describe' and described['jsonrpc'] == '2.0'
+            assert await asyncio.wait_for(upstream_out.get(), 1) == first
+            second = request('UUID-2', 'image.attach_bytes', session_id='same-chat', data='synthetic')
+            assert await exchange(second) == second
+            assert upstream_out.empty(), 'a second picture sends no second runtime.describe'
+            ping = request('UUID-3', 'ping')
+            assert await exchange(ping) == ping
+            await client_in.put({'type': 'websocket.disconnect'})
+            await asyncio.wait_for(task, 1)
+        finally:
+            if not task.done():
+                task.cancel()
+                await asyncio.gather(task, return_exceptions=True)
+    asyncio.run(exercise())
+
+
+@pytest.mark.parametrize('answer', [{'result': {'capabilities': []}}, {'error': {'code': 4001, 'message': 'refused'}}])
+def test_relay_swallows_the_describe_answer_and_keeps_forwarding_phone_frames(transport, answer):
+    async def exercise():
+        client_in, client_out, upstream_out, upstream_in = asyncio.Queue(), asyncio.Queue(), asyncio.Queue(), asyncio.Queue()
+        answered = ['beacon-relay:runtime.describe', 'UUID-1', 'UUID-2']
+        class Client:
+            async def receive(self): return await client_in.get()
+            async def send_text(self, value): await client_out.put(value)
+        class Upstream:
+            async def send(self, value):
+                frame = json.loads(value)
+                await upstream_out.put(value)
+                if frame.get('id') in answered:
+                    result = answer if frame.get('method') == 'runtime.describe' else {'result': {'ok': True}}
+                    await upstream_in.put(json.dumps({'jsonrpc': '2.0', 'id': frame['id'], **result}, separators=(',', ':')))
+            async def recv(self): return await upstream_in.get()
+        task = asyncio.create_task(transport.relay_sockets(Client(), Upstream(), 'work'))
+        def request(ident, method, **params):
+            return json.dumps({'jsonrpc': '2.0', 'id': ident, 'method': method,
+                               'params': {'profile': 'work', **params}}, separators=(',', ':'))
+        async def answer_for(ident):
+            while True:
+                message = json.loads(await asyncio.wait_for(client_out.get(), 1))
+                assert message.get('id') != 'beacon-relay:runtime.describe', 'the relay describe answer must not reach the phone'
+                if message.get('id') == ident:
+                    return message
+        try:
+            await client_in.put({'type': 'websocket.receive', 'text': request(
+                'UUID-1', 'image.attach_bytes', session_id='same-chat', data='synthetic')})
+            first = await answer_for('UUID-1')
+            assert first['result'] == {'ok': True}
+            await client_in.put({'type': 'websocket.receive', 'text': request('UUID-2', 'ping')})
+            second = await answer_for('UUID-2')
+            assert second['result'] == {'ok': True}
+            await client_in.put({'type': 'websocket.disconnect'})
+            await asyncio.wait_for(task, 1)
+        finally:
+            if not task.done():
+                task.cancel()
+                await asyncio.gather(task, return_exceptions=True)
+    asyncio.run(exercise())
+
+
+def test_relay_describe_keeps_a_withdrawn_staged_picture_out_of_the_next_plain_message(transport, tmp_path, monkeypatch):
+    """Real Hermes session_controls, both generations: a picture the phone no longer attaches is absent from the next
+    plain message, while a picture named explicitly still goes."""
+    import base64
+    from store_fixtures import open_db, begin_runtime_epoch, session_authority, get_session_admission
+    from gateway.config import Platform
+    from gateway.session import SessionSource
+    from gateway.session_authority import LiveSession
+    from gateway.session_controls import AuthorityConnection
+    from gateway.session_identity import authenticated_subject
+    from hermes_cli import profiles
+    identity = {'provider': 'basic', 'issuer': 'https://issuer.example', 'user_id': 'owner'}
+    subject = authenticated_subject(identity)
+    monkeypatch.setattr(profiles, 'profile_matches_home', lambda name, home: name == 'default')
+    monkeypatch.setenv('HERMES_HOME', str(tmp_path))
+    db = open_db(tmp_path / 'state.db')
+    try:
+        db.create_session('same-chat', 'local', user_id=subject)
+        epoch = begin_runtime_epoch(db, instance_id='synthetic-instance')
+        runner = SimpleNamespace(config=SimpleNamespace(multiplex_profiles=False), _draining=False,
+                                 _voice_key_for_source=lambda source: 'synthetic-route',
+                                 session_runtime_descriptor={'state': 'ready', 'instance_id': 'synthetic-instance',
+                                                             'authority_epoch': epoch})
+        authority = session_authority(runner, profile_id=str(tmp_path), instance_id='synthetic-instance', db=db, epoch=epoch)
+        runner.session_authority = authority
+        live = LiveSession(SessionSource(platform=Platform.LOCAL, chat_id='same-chat', user_id=subject, chat_type='dm'),
+                           'synthetic-route')
+        authority.sessions['same-chat'] = live
+        connection = AuthorityConnection(authority, SimpleNamespace(auth_identity=identity), identity, operator=True)
+        monkeypatch.setattr(authority, '_schedule_admitted', lambda *args: None)
+        connection.subscriptions['same-chat'] = 'subscription'
+        live.subscribers['subscription'] = connection.actor
+        jpeg = b'\xff\xd8\xff\xe0\x00\x10JFIF\x00\x01\x01\x00\x00\x01\x00\x01\x00\x00\xff\xd9'
+        async def exercise():
+            phone_in, phone_out, hermes_in, sent = asyncio.Queue(), asyncio.Queue(), asyncio.Queue(), []
+            class Phone:
+                async def receive(self): return await phone_in.get()
+                async def send_text(self, value): await phone_out.put(value)
+            class Hermes:
+                async def send(self, raw):
+                    frame = json.loads(raw)
+                    sent.append(frame)
+                    answer = await connection.dispatch(frame)
+                    if answer is not None:
+                        hermes_in.put_nowait(json.dumps(answer, separators=(',', ':')))
+                async def recv(self): return await hermes_in.get()
+            def request(ident, method, **params):
+                return json.dumps({'jsonrpc': '2.0', 'id': ident, 'method': method,
+                                   'params': {'profile': 'default', **params}}, separators=(',', ':'))
+            async def ask(raw, ident):
+                await phone_in.put({'type': 'websocket.receive', 'text': raw})
+                while True:
+                    answer = json.loads(await asyncio.wait_for(phone_out.get(), 10))
+                    if answer.get('id') == ident:
+                        return answer
+            task = asyncio.create_task(transport.relay_sockets(Phone(), Hermes(), 'default'))
+            try:
+                staged = await ask(request('UUID-1', 'image.attach_bytes', session_id='same-chat',
+                                           content_base64=base64.b64encode(jpeg).decode(), filename='picture.jpg'), 'UUID-1')
+                path = staged['result']['path']
+                assert staged['result']['attached'] is True and Path(path).is_file()
+                plain = await ask(request('UUID-2', 'prompt.submit', session_id='same-chat', text='plain words',
+                                          submission_id='plain-request'), 'UUID-2')
+                assert 'result' in plain, plain
+                plain_row = get_session_admission(db, admission_id=plain['result']['admission_id'])
+                assert 'attachments_v1' not in plain_row['payload'], 'a withdrawn staged picture is not part of the next plain message'
+                explicit = await ask(request('UUID-3', 'prompt.submit', session_id='same-chat', text='with picture',
+                                             submission_id='picture-request',
+                                             attachments=[{'path': path, 'mime': 'image/jpeg'}]), 'UUID-3')
+                assert 'result' in explicit, explicit
+                explicit_row = get_session_admission(db, admission_id=explicit['result']['admission_id'])
+                assert explicit_row['payload']['attachments_v1']['media'], 'a picture named explicitly still goes'
+                await phone_in.put({'type': 'websocket.disconnect'})
+                await asyncio.wait_for(task, 5)
+                return sent
+            finally:
+                if not task.done():
+                    task.cancel()
+                    await asyncio.gather(task, return_exceptions=True)
+        sent = asyncio.run(exercise())
+        assert [frame.get('method') for frame in sent[:2]] == ['runtime.describe', 'image.attach_bytes']
+        assert [frame for frame in sent if frame.get('method') == 'runtime.describe'] == [
+            {'jsonrpc': '2.0', 'id': 'beacon-relay:runtime.describe', 'method': 'runtime.describe', 'params': {}}]
+    finally:
+        db.close()
 
 
 def test_admission_rejects_issuer_proof_mismatch_and_stale_owner(admission_harness, monkeypatch):
@@ -1082,7 +1374,7 @@ def test_limits_frames_are_bounded_and_ready_requires_real_authority(transport):
     assert not transport._ready('{"method":"event","params":{"type":"gateway.ready","payload":{}}}')
     assert not transport._ready('x' * (transport.MAX_FRAME + 1))
     with pytest.raises(ValueError):
-        transport.validate_frame('x' * (transport.MAX_FRAME + 1), 'work', False)
+        transport._validated_frame('x' * (transport.MAX_FRAME + 1), 'work', False)
 
 
 def test_admission_upstream_websocket_refuses_redirects(transport):
@@ -1558,6 +1850,35 @@ def marked(monkeypatch):
     return ids
 
 
+def test_a_card_payment_prompt_is_marked_on_its_notice_event_so_the_shade_offers_no_yes(transport, monkeypatch):
+    """272 M5: the notice event carries the mark, so a phone with the payment switch on keeps its one-tap yes out of the shade."""
+    card = SimpleNamespace(surface_for=lambda prompt_id, markers=None: 'vault-payment' if prompt_id == PROMPT_ID else None)
+    monkeypatch.setitem(sys.modules, 'beacon_any_site_card', card)
+    assert transport.card_payment(PROMPT_ID) is True
+    assert transport.card_payment(OTHER_ID) is False
+    assert transport.card_payment(None) is False
+
+
+def test_each_approval_frame_names_the_prompt_id_hermes_marked(transport, tmp_path, monkeypatch):
+    """272 M5: the mark is stored under Hermes' prompt id, and each of the three approval frames names that same id."""
+    card = transport._card_markers()
+    monkeypatch.setattr(card, '_store_dir', lambda: tmp_path)
+    (tmp_path / (PROMPT_ID + '.json')).write_text(json.dumps({'surface': 'vault-payment', 'key': 's', 'until': time.time() + 60}))
+    # activity.canonical_prompt builds {'id': prompt id, 'method': kind, 'params': the snapshot's prompt}: prompt_id, no request_id.
+    canonical = {'id': PROMPT_ID, 'method': 'approval', 'params': prompt()}
+    assert 'request_id' not in canonical['params'], 'the canonical prompt frame never carried request_id'
+    # approval_transport_pending and a legacy server request both name it as request_id, and again as the frame's own id.
+    queued = {'id': PROMPT_ID, 'method': 'approval',
+              'params': {'request_id': PROMPT_ID, 'command': CARD_LINE, 'description': 'Fill the card.', 'choices': ['once', 'deny']}}
+    for frame in (canonical, queued):
+        assert transport.card_prompt_id(frame) == PROMPT_ID
+        assert transport.card_payment(transport.card_prompt_id(frame)) is True
+    ordinary = {'id': OTHER_ID, 'method': 'approval', 'params': prompt(OTHER_ID)}
+    assert transport.card_prompt_id(ordinary) == OTHER_ID
+    assert transport.card_payment(transport.card_prompt_id(ordinary)) is False, 'only a marked id is a payment'
+    assert transport.card_prompt_id({'method': 'approval', 'params': {}}) == ''
+
+
 def test_relay_marks_the_card_payment_prompt_in_a_live_event(transport, marked):
     raw = published(prompt())
     out = json.loads(transport.annotate(raw))
@@ -1681,6 +2002,22 @@ def test_relay_delivers_the_marked_prompt_to_the_phone_and_changes_nothing_else(
         await client.incoming.put({'type': 'websocket.disconnect'})
         await asyncio.wait_for(task, 1)
     asyncio.run(exercise())
+
+
+def test_link_proof_wait_only_uses_the_time_left_for_an_unlinked_chat(transport, monkeypatch):
+    key = ('owner', 'basic', 'default', 'home', 'login', 'chat')
+    waits = []
+    monkeypatch.setattr(transport, 'time', SimpleNamespace(monotonic=lambda: 10))
+    monkeypatch.setitem(transport._pending_links, key, [SimpleNamespace(wait=waits.append)])
+    mobile = SimpleNamespace(native_conversation=lambda *args: {'kind': 'admission'})
+    monkeypatch.setitem(sys.modules, 'beacon_mobile', mobile)
+    transport.wait_for_link(*key, deadline=10.25)
+    assert waits == []
+    mobile.native_conversation = lambda *args: None
+    transport.wait_for_link(*key, deadline=10)
+    assert waits == []
+    transport.wait_for_link(*key, deadline=10.25)
+    assert waits == [0.25]
 
 
 def _relay_pair(frames, hermes_sent, stop_after):

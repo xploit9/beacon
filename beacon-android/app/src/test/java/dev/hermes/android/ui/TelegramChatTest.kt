@@ -64,6 +64,16 @@ class TelegramChatTest {
         listOf("**bold**", "snake_case", "see https://example.com", "- one", "1. one", "line one\nline two", "a [link](x)", "`code`", "# Heading", "MEDIA:/tmp/a.png", "x".repeat(241)).forEach { assertFalse(it, isPlainChatText(it)) }
     }
 
+    @Test fun plainTextCacheKeepsClassificationAndClearsWithMedia() {
+        MediaCache.clear()
+        assertTrue(isPlainChatText("A synthetic plain line"))
+        assertFalse(isPlainChatText("A **synthetic** line"))
+        assertEquals(true, MediaCache.plainChat.get("A synthetic plain line"))
+        assertEquals(false, MediaCache.plainChat.get("A **synthetic** line"))
+        MediaCache.clear()
+        assertNull(MediaCache.plainChat.get("A synthetic plain line"))
+    }
+
     @Test fun theHeaderLineShowsWorkWhileATurnStreamsElseTheCallOrTheModel() {
         assertEquals("thinking…", chatHeaderSubtitle(streaming = true, hasReplyText = false, inCall = true, model = "gpt", assistantChat = true))
         assertEquals("typing…", chatHeaderSubtitle(streaming = true, hasReplyText = true, inCall = false, model = "gpt", assistantChat = false))
@@ -84,6 +94,7 @@ class TelegramChatTest {
         assertEquals("C", plain.initial)
         assertEquals("Colour follows the chat id, not the title", plain.color, chatAvatarSpec("Renamed", "chat-1").color)
         assertEquals("#", chatAvatarSpec("  ?? ", "chat-2").initial)
+        assertEquals("A title nobody knows yet leaves the circle empty", "", chatAvatarSpec("", "chat-2").initial)
         assertEquals("É", chatAvatarSpec("élan", "chat-3").initial)
         assertEquals((0..40).map { chatAvatarSpec("t", "chat-$it").color }, (0..40).map { chatAvatarSpec("t", "chat-$it").color })
         assertTrue("Chats spread over more than one colour", (0..40).map { chatAvatarSpec("t", "chat-$it").color }.toSet().size > 1)
@@ -199,6 +210,17 @@ class TelegramChatTest {
         assertEquals("Title one quote", chatPreviewText("# Title\n- one\n> quote"))
         assertEquals(GLANCE_PREVIEW_MAX, chatPreviewText("x".repeat(500)).length)
         assertEquals("", chatPreviewText("  \n "))
+        assertEquals("Compare. Plan | Days City | 3 After", chatPreviewText("Compare.\n\n| Plan | Days |\n|---|---:|\n| City | 3 |\n\n---\nAfter"))
+        assertEquals("Plan | Days City | 3", chatPreviewText("Plan | Days\r\n:-|-:\r\nCity | 3"))
+        for (rule in listOf("| :-: | :-: |", "| - | - |", "| -- | -- |", "- | -", ":- | -:")) assertEquals(rule, "Plan | Days City | 3", chatPreviewText("Plan | Days\n$rule\nCity | 3"))
+        assertEquals("a | b", chatPreviewText("a | b"))
+        assertEquals("Run: ls done", chatPreviewText("Run:\n```bash\nls\n```\ndone"))
+        assertEquals("A one-line preview keeps its words", "bash ls -la", chatPreviewText("```bash ls -la"))
+    }
+
+    /** The line is made on the main thread: a pasted log with a mark on every line took seconds. */
+    @Test(timeout = 5_000) fun aPastedLogMakesItsPreviewAtOnce() {
+        for (log in listOf("\u001b[32mok", "step 1 of 9\r", "| ", "[a](b\n")) chatPreviewText(log.repeat(40_000))
     }
 
     @Test fun theListTimeIsTheClockTodayTheWeekdayThisWeekThenTheDate() {
@@ -207,6 +229,11 @@ class TelegramChatTest {
         fun at(iso: String) = chatListTime(java.time.Instant.parse(iso).toEpochMilli(), now, utc, Locale.US).replace(Char(0x202F), ' ')
         assertEquals("9:41 AM", at("2026-10-26T09:41:00Z"))
         assertEquals("Sun", at("2026-10-25T09:41:00Z"))
+        val yesterday = java.time.Instant.parse("2026-10-25T09:41:00Z").toEpochMilli()
+        val saturday = java.time.Instant.parse("2026-10-24T09:41:00Z").toEpochMilli()
+        assertEquals("under Yesterday the day is not said again", "9:41 AM", chatListTime(yesterday, now, utc, Locale.US, listedAt = yesterday))
+        assertEquals("under Today, for what the phone read yesterday, the day is said", "Sun", chatListTime(yesterday, now, utc, Locale.US, listedAt = now))
+        assertEquals("Sat", chatListTime(saturday, now, utc, Locale.US, listedAt = saturday))
         assertEquals("Tue", at("2026-10-20T10:00:00Z"))
         assertEquals("Oct 19", at("2026-10-19T10:00:00Z"))
         assertEquals("Dec 30, 2025", at("2025-12-30T10:00:00Z"))
@@ -238,5 +265,21 @@ class TelegramChatTest {
         assertEquals(1_789_000_000_000L, rowActivityMillis(json("started_at" to 1_789_000_000)))
         assertEquals("A tiny placeholder is no time", 0L, rowActivityMillis(json("last_active" to 2)))
         assertEquals(0L, rowActivityMillis(JSONObject()))
+    }
+
+    @Test fun aRowsTimeCountsAsReadOnceTheChatHoldsWhatItCounts() {
+        // As Hermes' read leaves them in the chat ([passiveHistory]).
+        fun chat(count: Int, active: Double) = json("message_count" to 99, "_history_metadata_stamp" to
+            org.json.JSONArray(dev.hermes.android.data.nativeHistoryStamp(json("message_count" to count, "last_active" to active))))
+        val row = json("message_count" to 5, "last_active" to 1_790_000_100.5)
+        assertEquals("the reply is not in the chat yet", null, rowTimeDrawn(row, chat(4, 1_790_000_000.0)))
+        assertEquals("only the time moved", 1_790_000_100_000L, rowTimeDrawn(row, chat(5, 1_790_000_000.0)))
+        assertEquals("an older list", 1_790_000_100_000L, rowTimeDrawn(row, chat(6, 1_790_000_200.0)))
+        assertEquals("an undo elsewhere, not read yet", null, rowTimeDrawn(row, chat(9, 1_790_000_000.0)))
+        assertEquals("no figures of Hermes, only Beacon's own count", 1_790_000_100_000L, rowTimeDrawn(row, json("message_count" to 4, "last_active" to 1_790_000_000)))
+        // Compressed: the list names the newest part of the chat with that part's count, and so does the read of it.
+        val compressed = json("id" to "part-2", "_lineage_root_id" to "part-1", "message_count" to 3, "last_active" to 1_790_000_300.0)
+        assertEquals("the part before it was drawn", null, rowTimeDrawn(compressed, chat(240, 1_790_000_200.0)))
+        assertEquals("a compressed chat stays unread for good", 1_790_000_300_000L, rowTimeDrawn(compressed, chat(3, 1_790_000_300.0)))
     }
 }

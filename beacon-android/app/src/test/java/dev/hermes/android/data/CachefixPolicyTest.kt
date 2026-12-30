@@ -146,6 +146,54 @@ class CachefixPolicyTest {
         } finally { ChatAttachmentStore.dir = null }
     }
 
+    @Test fun theSizeCapKeepsBeaconOriginalsAndEvictsTheOldestCopy() {
+        val dir = folder.newFolder("retained")
+        fun staged(name: String, age: Long) = File(dir, name).apply {
+            writeBytes(ByteArray(400))
+            assertTrue(setLastModified(age))
+        }
+        val chat = Scope("https://example.test", "owner", "default", "chat")
+        val cameraId = "00000000-0000-0000-0000-000000000002"
+        val photoItem = json("id" to cameraId, "scope_key" to chat.key, "staged_file" to true)
+        ChatAttachmentStore.dir = dir
+        try {
+            val recording = ChatAttachmentStore.adopt(staged("voice.m4a", 1_000),
+                "00000000-0000-0000-0000-000000000001", chat, original = true)
+            val cameraPhoto = ChatAttachmentStore.adopt(staged("camera.jpg", 2_000), cameraId, chat, original = true)
+            val oldPick = staged("old-copy.account", 3_000)
+            val newPick = staged("new-copy.account", 4_000)
+
+            ChatAttachmentStore.capTotal(dir, keep = newPick, capBytes = 1_200)
+            assertTrue(recording.exists() && cameraPhoto.exists() && newPick.exists())
+            assertFalse(oldPick.exists())
+            assertEquals(cameraPhoto, ChatAttachmentStore.file(photoItem, chat))
+            assertNull(ChatAttachmentStore.file(photoItem, chat.copy(owner = "another-owner")))
+            ChatAttachmentStore.capTotal(dir, keep = newPick, capBytes = 100)
+            assertTrue("The cap may stay exceeded when only originals and the new file remain",
+                recording.exists() && cameraPhoto.exists() && newPick.exists())
+        } finally { ChatAttachmentStore.dir = null }
+    }
+
+    @Test fun theOrdinarySweepKeepsTwentyNineDaysAndRemovesThirtyOne() {
+        val dir = folder.newFolder("sweep")
+        val now = System.currentTimeMillis()
+        val recentPick = File(dir, "recent.account").apply { writeText("pick") }
+        val oldRecording = File(dir, "old.original.account").apply { writeText("recording") }
+        val privateClip = File(File(dir, "private").apply { mkdir() }, "private.original.account").apply { writeText("recording") }
+        assertTrue(recentPick.setLastModified(now - 29 * day))
+        assertTrue(oldRecording.setLastModified(now - 31 * day))
+        assertTrue(privateClip.setLastModified(now - 31 * day))
+        ChatAttachmentStore.dir = dir
+        try {
+            ChatAttachmentStore.sweep(now)
+            assertTrue(recentPick.exists())
+            assertFalse(oldRecording.exists())
+            assertTrue(privateClip.exists())
+            ChatAttachmentStore.forgetPrivate(now)
+            assertFalse(privateClip.exists())
+        } finally { ChatAttachmentStore.dir = null }
+    }
+
     // P3-7
 
     @Test fun theMostRecentTranscriptsStayInMemoryBoundedAndScopedByTheirKey() {

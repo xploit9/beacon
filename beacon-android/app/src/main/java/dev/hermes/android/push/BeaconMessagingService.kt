@@ -14,11 +14,13 @@ import com.google.firebase.messaging.RemoteMessage
 import dev.hermes.android.*
 import dev.hermes.android.core.*
 import dev.hermes.android.data.ApiFailure
+import dev.hermes.android.data.releaseLogCause
 import dev.hermes.android.data.BeaconClient
 import dev.hermes.android.data.NativePairing
 import dev.hermes.android.data.NativeDeviceRemoval
 import dev.hermes.android.data.DeviceRemovalAuthority
 import dev.hermes.android.data.SignInAdmission
+import dev.hermes.android.data.ServerClock
 import dev.hermes.android.data.authorizesPushSource
 import dev.hermes.android.data.nativeErrorCodeText
 import kotlinx.coroutines.*
@@ -43,7 +45,9 @@ import kotlin.coroutines.resumeWithException
 private val opaquePattern=Regex("[A-Za-z0-9_.:-]+")
 fun validOpaque(value: String): Boolean = value.length in 1..200 && value != "." && value != ".." && value.matches(opaquePattern)
 // A reply or thread post that lands while Beacon is open is still listed, just without a sound (one of the chat on screen goes: ShownChat).
-internal fun silentPushNotification(kind: String, uiVisible: Boolean) = kind == "working" || kind in setOf("completion", "task_result") && uiVisible
+// A delivery Hermes sent quietly (cron.delivery.notify: false) is listed the same way, sound or not.
+internal fun silentPushNotification(kind: String, uiVisible: Boolean, deliveredQuiet: Boolean = false) =
+    deliveredQuiet || kind == "working" || kind in setOf("completion", "task_result") && uiVisible
 internal fun requiresLocalKeepConnectedReceipt(localActionToken: String?): Boolean = localActionToken != null
 internal fun canAuthorizeWithoutKeepConnectedReceipt(receiptRequired: Boolean, action: String): Boolean =
     !receiptRequired && (action == "answer" || action == "decline")
@@ -61,6 +65,10 @@ internal fun legacyPushOfScope(binding: JSONObject, scope: Scope): Boolean =
 internal fun restampableKeepConnectedSource(existing: JSONObject, scope: Scope, source: String): Boolean =
     unstampedBindingOfAccount(existing, scope) && existing.string("profile") == scope.profile &&
         existing.string("source") == source && existing.string("target").isEmpty()
+/** Row 467: Hermes makes a source from the owner and the profile's name, so a new profile with a renamed one's old name has that one's source again. Only the profile may differ, and a push registration stays. */
+internal fun renamedKeepConnectedSource(existing: JSONObject, scope: Scope, source: String): Boolean =
+    existing.string("source") == source && existing.string("target").isEmpty() && existing.string("profile") != scope.profile &&
+        bindingScope(existing).copy(profile = scope.profile) == scope
 internal fun pushTargetRetained(target: String, bindings: List<JSONObject>): Boolean = bindings.any { it.string("target") == target }
 internal fun pushDeviceAuthorized(removed: Boolean, registeredDevice: String, currentDevice: String?): Boolean =
     !removed && (registeredDevice.isBlank() || registeredDevice == currentDevice)
@@ -78,6 +86,14 @@ internal suspend fun <T> retryOnceAfterRelink(request: suspend () -> T, relink: 
     relink()
     request()
 }
+/** Row 467: the records to write, by key, when [old]'s profile is [new] now; null goes. Empty when the phone has no registration for it. A [late] move leaves [new]'s own. */
+internal fun renamedPushBindings(bindings: List<JSONObject>, active: JSONObject?, old: Scope, new: Scope, late: Boolean = false): Map<String, JSONObject?> {
+    val owned = bindings.filter { bindingScope(it) == old }
+    if (owned.isEmpty()) return emptyMap()
+    fun key(binding: JSONObject) = "source:${binding.string("source").digest()}"
+    return bindings.filter { !late && bindingScope(it) == new }.associate { key(it) to null } + owned.associate { key(it) to it.put("profile", new.profile) } +
+        mapOf("active:${old.key}" to null, "active:${new.key}" to active)
+}
 /** A failed commit may still mutate SharedPreferences memory; restore the prior transaction before reporting failure. */
 internal fun persistPushBindings(prefs:android.content.SharedPreferences,values:Map<String,String?>) {
     val previous=values.keys.associateWith { prefs.getString(it,null) }
@@ -91,7 +107,7 @@ internal fun persistPushBindings(prefs:android.content.SharedPreferences,values:
 }
 /**
  * What this phone forgets when Hermes removes it (a sign-out from Hermes' side), besides the account's push state: the removed account's saved [screens], and
- * the large files kept on this phone for sends (ChatAttachmentStore), as at the owner's own sign-out (BeaconViewModel.logout), and the account's [chats] and
+ * the large files kept on this phone for sends (ChatAttachmentStore), which his own sign-out keeps, and the account's [chats] and
  * received files (REVIEW-JOIN-121 P3-6). Each is launched on its own with [launch], so one that fails or waits never holds back the others.
  */
 internal fun forgetAfterDeviceRemoval(removal: DeviceRemovalAuthority, launch: (suspend () -> Unit) -> Unit, chats: suspend () -> Unit = {}, screens: suspend () -> Unit) {
@@ -99,11 +115,17 @@ internal fun forgetAfterDeviceRemoval(removal: DeviceRemovalAuthority, launch: (
     launch { runCatching { chats() } }
     launch { runCatching { dev.hermes.android.data.ChatAttachmentStore.clear(removal) } }
 }
+internal const val DEVICE_REMOVAL_LOGOUT_TIMEOUT_MS = 10_000L
+internal suspend fun bestEffortDeviceRemovalLogout(timeoutMillis: Long = DEVICE_REMOVAL_LOGOUT_TIMEOUT_MS, logout: suspend () -> Unit) {
+    try { withTimeoutOrNull(timeoutMillis) { logout() } }
+    catch (cancelled: CancellationException) { throw cancelled }
+    catch (_: Throwable) { }
+}
 class PushManager(private val app: BeaconApplication) {
     private val privatePrefs = app.getSharedPreferences("push-binding", Context.MODE_PRIVATE)
     private val lock = Any()
     private val registration=Mutex()
-    private val cleanup = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    private val cleanup = CoroutineScope(SupervisorJob() + Dispatchers.IO + storageFailures)
     private val pairingPrefs = app.getSharedPreferences("native-pairing", Context.MODE_PRIVATE)
     private fun removedKey(scope: Scope) = "removed:${NativePairing.accountKey(scope).removePrefix("device:")}"
     private val pairingListener = android.content.SharedPreferences.OnSharedPreferenceChangeListener { prefs, key ->
@@ -124,10 +146,12 @@ class PushManager(private val app: BeaconApplication) {
     private val _incoming = kotlinx.coroutines.flow.MutableStateFlow<IncomingCall?>(null)
     val incoming = _incoming.asStateFlow()
     internal val emailAlerts = MutableSharedFlow<Scope>(extraBufferCapacity = 1)
-    /** A scheduled result was posted into this chat; an open chat re-reads it. */
-    internal val conversationPosts = MutableSharedFlow<Scope>(extraBufferCapacity = 4)
+    /** Hermes told this phone of something new in this chat, which is on screen: its watch looks at once. */
+    internal val shownChatNews = MutableSharedFlow<Scope>(extraBufferCapacity = 4)
     private fun encoded(key:String,value:JSONObject):String = android.util.Base64.encodeToString(app.cipher.encrypt(value.toString().toByteArray(),key),android.util.Base64.NO_WRAP)
-    private fun save(key: String, value: JSONObject) { check(privatePrefs.edit().putString(key,encoded(key,value)).commit()) }
+    private fun save(key: String, value: JSONObject) {
+        if (!privatePrefs.edit().putString(key, encoded(key, value)).commit()) throw java.io.IOException("Could not save push data")
+    }
     private fun read(key: String): JSONObject? = privatePrefs.getString(key, null)?.let { JSONObject(String(app.cipher.decrypt(android.util.Base64.decode(it, android.util.Base64.NO_WRAP), key))) }
     init {
         NativeDeviceRemoval.onRemoved = { deviceRemoved(it) }
@@ -139,6 +163,12 @@ class PushManager(private val app: BeaconApplication) {
     }
     internal fun deviceRemoved(removal: DeviceRemovalAuthority): Boolean {
         val scope = removal.scope
+        val stored = runCatching { app.auth.read(scope.origin) }.getOrNull()?.takeIf { it.authorizesPushSource(scope) }
+        val frozen = stored?.let { runCatching { BeaconClient(it, persistContext = false).detachedForLogout() }.getOrNull() }
+        if (!removal.retire()) {
+            frozen?.closeNative()
+            return false
+        }
         val applied = synchronized(lock) {
             // Push already reads AuthStore under this lock; keep that order at the actual target mutation.
             removal.ifCurrent {
@@ -146,11 +176,18 @@ class PushManager(private val app: BeaconApplication) {
                 check(privatePrefs.edit().putBoolean(removedKey(scope), true).commit()) { "Could not stop removed-device notifications" }
             }
         }
-        if (!applied) return false
+        if (!applied) {
+            frozen?.closeNative()
+            return false
+        }
         revokeLocalWhere({ bindingScope(it).sameAccount(scope) || unstampedBindingOfAccount(it, scope) }, removal)
         KeepConnectedService.onUserSignedOut(app, removal)
         // The screen cache's own hook exists only while a ViewModel is alive; the saved screens of a removed phone go either way, and so do the kept files.
         forgetAfterDeviceRemoval(removal, { step -> cleanup.launch { step() } }, { dev.hermes.android.forgetRemovedAccountData(app, scope, removal) }) { app.cache.deleteIfCurrent(scope.copy(profile = "", session = ""), "screens", removal) }
+        cleanup.launch {
+            try { frozen?.let { bestEffortDeviceRemovalLogout { it.logout() } } }
+            finally { frozen?.closeNative() }
+        }
         cleanup.launch { runCatching { deleteUnusedFirebaseToken() }.onFailure { android.util.Log.w("BeaconPush", "Firebase token cleanup could not be confirmed") } }
         return true
     }
@@ -167,11 +204,12 @@ class PushManager(private val app: BeaconApplication) {
         newestToken = null
     }
     fun reconcileIncomingDeadlines() = synchronized(lock) {
-        val now = System.currentTimeMillis()
         privatePrefs.all.keys.filter { it.startsWith("incoming:") }.forEach { key ->
             runCatching { read(key) }.getOrNull()?.let { saved ->
                 expireInvitation(saved.string("source"), saved.string("event"))
                 runCatching { read(key) }.getOrNull()?.let { current ->
+                    // 165: the record's deadline is the seconds of the Hermes that stamped it, so it is aged on that Hermes' clock.
+                    val now = ServerClock.nowMillis(current.optString("origin"))
                     if (incomingRecordMayBePruned(current.optString("state", "missed"), current.optLong("expires_at"), now)) {
                         dismissInvitation(current.string("source"), current.string("event"))
                         check(privatePrefs.edit().remove(key).commit())
@@ -254,6 +292,21 @@ class PushManager(private val app: BeaconApplication) {
         previous?.string("target")?.takeIf { validOpaque(it) && it != target }?.let { old -> runCatching { client.nativeRequest("/api/plugins/beacon/mobile/notifications/targets/$old", "DELETE") } }
         return target
     }
+    /**
+     * Row 467: Hermes renamed [old]'s profile. The same phone's registration for the same account names [new] now, and the registration job asks Hermes for it again.
+     * A registration left by an earlier profile of that name goes. A chat's notice answers under the old name, so it leaves the shade; its chat stays unread.
+     */
+    internal fun renameProfile(old: Scope, new: Scope, late: Boolean = false) {
+        val renamed = synchronized(lock) {
+            fun active(scope: Scope) = runCatching { read("active:${scope.key}") }.getOrNull()
+            renamedPushBindings(bindings(), (if (late) active(new) else null) ?: active(old), old, new, late).also { records ->
+                if (records.isEmpty()) return
+                persistPushBindings(privatePrefs, records.mapValues { (key, record) -> record?.let { encoded(key, it) } })
+            }
+        }
+        cancelReplyNotices(app.getSystemService(NotificationManager::class.java), renamed.values.mapNotNull { it?.string("source") }.toSet())
+        PushRegistrationJob.schedule(app, replace = true)
+    }
     suspend fun revoke(client: BeaconClient) = withTimeout(20000) { registration.withLock {
         val key="active:${client.scope.key}"
         val targets=synchronized(lock) {
@@ -273,7 +326,13 @@ class PushManager(private val app: BeaconApplication) {
         targets.forEach { target -> client.nativeRequest("/api/plugins/beacon/mobile/notifications/targets/$target","DELETE") }
     } }
     fun binding(source: String): JSONObject? { if (!validOpaque(source)) return null; return synchronized(lock) { runCatching { read("source:${source.digest()}") }.getOrNull() } }
+    /** Whether the source is still bound, without decrypting it: a tapped notice asks this on the main thread. */
+    internal fun bound(source: String): Boolean = privatePrefs.contains("source:${source.digest()}")
     internal fun sourceScope(source: String): Scope? = binding(source)?.let(::bindingScope)
+    /** What an arrived notice says about itself: its source, and the account, which a later sign-in still knows once that source is gone. */
+    internal fun noticeMarks(source: String) = android.os.Bundle().apply {
+        putString(NOTICE_SOURCE_EXTRA, source); sourceScope(source)?.let { putString(NOTICE_ACCOUNT_EXTRA, noticeAccount(it)) }
+    }
     private fun deviceAuthorized(binding: JSONObject): Boolean {
         val scope = bindingScope(binding)
         return pushDeviceAuthorized(privatePrefs.getBoolean(removedKey(scope), false), binding.string("device_id"), NativePairing.deviceId(app, scope))
@@ -290,18 +349,23 @@ class PushManager(private val app: BeaconApplication) {
             deviceAuthorized(b) &&
             (!b.optBoolean("keep_connected") || KeepConnectedService.isEnabledFor(app, bindingScope(b)))
     }.getOrDefault(false) } == true
-    fun clientFor(binding: JSONObject): BeaconClient {
+    /**
+     * [configureHttp] gives this read a transport of its own where it needs one (the ring's reason: see
+     * `ringingReason`). Every check that refuses a client for a binding stays here, before the client is built.
+     */
+    fun clientFor(binding: JSONObject, configureHttp: (okhttp3.OkHttpClient.Builder) -> Unit = {}): BeaconClient {
         val origin = trustedOrigin(binding.getString("origin"))
         val current = app.auth.read(origin)
         require(nativePushBindingAuthorized(binding, current) && deviceAuthorized(binding)) { "Sign in to the invitation's native Hermes account" }
-        return KeepConnectedService.createClient(app, current).forAuthorizedProfile(binding.getString("profile"))
+        return KeepConnectedService.createClient(app, current, configureHttp).forAuthorizedProfile(binding.getString("profile"))
     }
+    internal fun clientForSource(source: String): BeaconClient? = binding(source)?.let { clientFor(it) }
     fun bindKeepConnectedSource(scope: Scope, source: String): Boolean {
         if (!validOpaque(source) || !app.auth.read(scope.origin).authorizesPushSource(scope)) return false
         return synchronized(lock) {
             val key = "source:${source.digest()}"
             val existing = runCatching { read(key) }.getOrNull()
-            if (existing != null && !restampableKeepConnectedSource(existing, scope, source)) {
+            if (existing != null && !restampableKeepConnectedSource(existing, scope, source) && !renamedKeepConnectedSource(existing, scope, source)) {
                 return@synchronized existing.string("source") == source && bindingScope(existing) == scope &&
                     nativePushBindingAuthorized(existing, app.auth.read(scope.origin))
             }
@@ -350,7 +414,8 @@ class PushManager(private val app: BeaconApplication) {
             discardInvitation(source, event)
             return false
         }
-        val now = System.currentTimeMillis()
+        // Both the receipt and the card it rang are stamped in this Hermes' seconds, so both are counted on that Hermes' clock.
+        val now = ServerClock.nowMillis(call.scope.origin)
         val elapsed = android.os.SystemClock.elapsedRealtime()
         val current = call.protocol.current ?: return false
         // Native HTTPS actions settle on the host; consuming the local phase first would strand a retry.
@@ -380,7 +445,8 @@ class PushManager(private val app: BeaconApplication) {
     private fun storedInvitation(source: String, event: String): IncomingCall? = runCatching {
         read("incoming:${"$source\u0000$event".digest()}")?.let {
             IncomingCall(it.getString("source"), it.getString("event"), it.getLong("expires_at"), it.getString("action_token"),
-                it.optLong("arrived_at"), it.optLong("arrived_elapsed"), it.optInt("boot", -2), it.optString("state", "missed"), it.optString("conversation"), it.optString("caller_name"))
+                it.optLong("arrived_elapsed"), it.optInt("boot", -2), it.optString("state", "missed"), it.optString("conversation"), it.optString("caller_name"),
+                it.optString("origin"))
         }?.takeIf { it.source == source && it.event == event }
     }.getOrNull()
     private fun invitationRequiresKeepConnectedReceipt(source: String, event: String): Boolean = runCatching {
@@ -388,22 +454,28 @@ class PushManager(private val app: BeaconApplication) {
         !stored.has("keep_connected_receipt_required") || stored.optBoolean("keep_connected_receipt_required")
     }.getOrDefault(true)
     private fun persistInvitation(invite: IncomingCall, receiptRequired: Boolean = invitationRequiresKeepConnectedReceipt(invite.source, invite.event)) = save("incoming:${invite.key}", json("source" to invite.source, "event" to invite.event,
-        "expires_at" to invite.expiresAt, "action_token" to invite.actionToken, "arrived_at" to invite.arrivedAt,
+        "expires_at" to invite.expiresAt, "action_token" to invite.actionToken,
         "arrived_elapsed" to invite.arrivedElapsed, "boot" to invite.boot, "state" to invite.state, "conversation" to invite.conversation, "caller_name" to invite.callerName,
-        "keep_connected_receipt_required" to receiptRequired))
+        "origin" to invite.origin, "keep_connected_receipt_required" to receiptRequired))
     private fun deadlineIntent(invite: IncomingCall) = PendingIntent.getBroadcast(app, 0,
         Intent(app, IncomingCallReceiver::class.java).setAction(invite.deadlineAction).setData(android.net.Uri.parse("hermes://incoming/${invite.key}/deadline"))
             .putExtra("push_source", invite.source).putExtra("push_event", invite.event), PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE)
     fun saveInvitation(invite: IncomingCall, receiptRequired: Boolean = true): Boolean = synchronized(lock) {
         if (!invite.valid() || !permitsIncoming(invite.source) || storedInvitation(invite.source, invite.event) != null) return false
-        val saved = invite.copy(arrivedAt = System.currentTimeMillis(), arrivedElapsed = android.os.SystemClock.elapsedRealtime(), boot = bootCount())
-        persistInvitation(saved, receiptRequired)
+        // Arrival is stamped on the elapsed clock and its boot, so the countdown cannot be stretched or cut by either clock.
+        val saved = invite.copy(arrivedElapsed = android.os.SystemClock.elapsedRealtime(), boot = bootCount())
+        if (notificationStorage { persistInvitation(saved, receiptRequired); true } != true) {
+            notificationStorage { privatePrefs.edit().remove("incoming:${saved.key}").apply() }
+            return false
+        }
         _incoming.value = saved
         val alarm = app.getSystemService(AlarmManager::class.java)
         // Exact alarm access is optional; the active service independently enforces the audio deadline.
         val trigger = saved.arrivedElapsed + saved.ringDurationMillis(currentBoot = bootCount())
-        if (android.os.Build.VERSION.SDK_INT < 31 || alarm.canScheduleExactAlarms()) alarm.setExactAndAllowWhileIdle(AlarmManager.ELAPSED_REALTIME_WAKEUP, trigger, deadlineIntent(saved))
-        else alarm.setAndAllowWhileIdle(AlarmManager.ELAPSED_REALTIME_WAKEUP, trigger, deadlineIntent(saved))
+        notificationStorage {
+            if (android.os.Build.VERSION.SDK_INT < 31 || alarm.canScheduleExactAlarms()) alarm.setExactAndAllowWhileIdle(AlarmManager.ELAPSED_REALTIME_WAKEUP, trigger, deadlineIntent(saved))
+            else alarm.setAndAllowWhileIdle(AlarmManager.ELAPSED_REALTIME_WAKEUP, trigger, deadlineIntent(saved))
+        }
         true
     }
     fun invitation(source: String, event: String): IncomingCall? = synchronized(lock) {
@@ -451,8 +523,11 @@ class PushManager(private val app: BeaconApplication) {
         dev.hermes.android.voice.IncomingRingtoneService.silence(source, event)
         if (_incoming.value?.let { it.source == source && it.event == event } == true) _incoming.value = null
         val manager = app.getSystemService(NotificationManager::class.java)
-        manager.cancel("$source\u0000$event".digest(), 2)
-        manager.cancel("$source\u0000$event".digest(), 1)
+        val key = "$source\u0000$event".digest()
+        manager.cancel(key, 2)
+        manager.cancel(key, 1)
+        // A missed call leaves the group with its notice, so the count over the group never includes one that is gone.
+        postMissedCallSummary(manager, gone = setOf(key))
     }
     fun expireInvitation(source: String, event: String) = synchronized(lock) {
         val invite = storedInvitation(source, event) ?: return
@@ -463,24 +538,68 @@ class PushManager(private val app: BeaconApplication) {
             val scope = call.scope
             val authorizedBinding = call.binding.takeIf { receiptStillAuthorized(source, call) }
             val prefs = call.preferences.copy(keepConnected = KeepConnectedService.isEnabledFor(app, scope))
-            call.protocol.expire(System.currentTimeMillis(), android.os.SystemClock.elapsedRealtime(), authorizedBinding, prefs)
+            // The receipt's deadline is the stamping Hermes' seconds, so it is read on that Hermes' clock (165).
+            call.protocol.expire(ServerClock.nowMillis(scope.origin), android.os.SystemClock.elapsedRealtime(), authorizedBinding, prefs)
         }
-        persistInvitation(invite.copy(state = "missed"))
-        clearIncomingPresentation(source, event)
-        // Once: only a ringing or retryable invitation gets here, and it is now missed.
-        CoroutineScope(SupervisorJob() + Dispatchers.IO).launch { dev.hermes.android.voice.reportMissedIncoming(app, source, event) }
-        if (!permitsIncoming(source)) return
-        val manager = app.getSystemService(NotificationManager::class.java)
-        ensureActivityChannels(manager)
-        val intent = Intent(app, BeaconActivity::class.java).setAction(invite.callbackAction)
-            .setData(android.net.Uri.parse("hermes://incoming/${invite.key}/callback"))
-            .addFlags(Intent.FLAG_ACTIVITY_CLEAR_TOP or Intent.FLAG_ACTIVITY_SINGLE_TOP).putExtra("push_source", source).putExtra("push_event", event)
-        val callback = PendingIntent.getActivity(app, 0, intent, PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE)
-        try { manager.notify(invite.key, 2, NotificationCompat.Builder(app, alertingChannel(manager, "hermes-messages")).setSmallIcon(R.drawable.ic_beacon_notification)
-            .setContentTitle("${invite.callerName.ifBlank { dev.hermes.android.data.currentAssistantName }} · ${serviceText(app, "Missed call")}")
-            .setVisibility(NotificationCompat.VISIBILITY_PRIVATE).setSilent(true).setAutoCancel(true).setContentIntent(callback)
-            .addAction(R.drawable.ic_beacon_logo, serviceText(app, "Call back"), callback).build()) } catch (_: SecurityException) { /* Notification permission was revoked. */ }
+        notificationStorage { persistInvitation(invite.copy(state = "missed")) }
+        notificationStorage { clearIncomingPresentation(source, event) }
+        // Once: only a ringing or retryable invitation gets here, and it is now missed. The notice posts at once with what the phone
+        // already knows; Hermes is asked for the call's reason afterwards and the notice says it once it has it (idea 410).
+        val canPresent = permitsIncoming(source)
+        if (canPresent) notificationStorage { postMissedCall(source, event, invite, reason = null) }
+        CoroutineScope(SupervisorJob() + Dispatchers.IO + storageFailures).launch {
+            dev.hermes.android.voice.reportMissedIncoming(app, source, event)
+            if (!canPresent) return@launch
+            val reason = dev.hermes.android.voice.missedCallReason(app, source, event)
+            // The reason completes the notice the owner can still see: one already swiped away, or opened, is not brought back by it.
+            if (reason != null && permitsIncoming(source) && storedInvitation(source, event)?.state == "missed" && missedCallPosted(invite.key)) {
+                postMissedCall(source, event, invite, reason)
+            }
+        }
+        Unit
     }
+
+    /**
+     * One missed call in the shade (idea 410): who rang and why, Call back, and Open chat. Every missed call joins one group, so two
+     * of them read as a single line with the count over it instead of stacking up separately.
+     */
+    private fun postMissedCall(source: String, event: String, invite: IncomingCall, reason: String?) {
+        val manager = app.getSystemService(NotificationManager::class.java)
+        ensureActivityChannels(manager, app)
+        val notice = missedCallNotice(invite.callerName, dev.hermes.android.data.currentAssistantName, reason) { serviceText(app, it) }
+        val open = Intent(app, BeaconActivity::class.java)
+            .setData(android.net.Uri.parse("hermes://incoming/${invite.key}/open"))
+            .addFlags(Intent.FLAG_ACTIVITY_CLEAR_TOP or Intent.FLAG_ACTIVITY_SINGLE_TOP).putExtra("push_source", source).putExtra("push_event", event)
+        val openChat = PendingIntent.getActivity(app, 0, open, PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE)
+        val callback = PendingIntent.getActivity(app, 0, Intent(app, BeaconActivity::class.java).setAction(invite.callbackAction)
+            .setData(android.net.Uri.parse("hermes://incoming/${invite.key}/callback"))
+            .addFlags(Intent.FLAG_ACTIVITY_CLEAR_TOP or Intent.FLAG_ACTIVITY_SINGLE_TOP).putExtra("push_source", source).putExtra("push_event", event),
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE)
+        try {
+            manager.notify(invite.key, 2, NotificationCompat.Builder(app, alertingChannel(manager, "hermes-messages", app)).setSmallIcon(noticeBadgeIcon("missed_call")).setColor(BEACON_NOTICE_GOLD)
+                .setContentTitle(notice.title)
+                .setContentText(notice.reason).setStyle(NotificationCompat.BigTextStyle().bigText(notice.reason))
+                .setVisibility(NotificationCompat.VISIBILITY_PRIVATE).setSilent(true).setAutoCancel(true).setContentIntent(openChat)
+                .setGroup(MISSED_CALL_GROUP).addExtras(noticeMarks(source))
+                .addAction(R.drawable.ic_beacon_logo, serviceText(app, "Call back"), callback)
+                .addAction(R.drawable.ic_beacon_logo, serviceText(app, "Open chat"), openChat).build())
+        } catch (_: SecurityException) { /* Notification permission was revoked. */ return }
+        postMissedCallSummary(manager)
+    }
+
+    /** The count over the missed calls: one line, only while two or more are still in the shade. */
+    private fun postMissedCallSummary(manager: NotificationManager, gone: Set<String?> = emptySet()) {
+        val missed = manager.activeNotifications.filter { it.id == 2 && it.tag !in gone && it.notification.group == MISSED_CALL_GROUP }
+        if (missed.isEmpty()) manager.cancel(MISSED_CALL_SUMMARY_ID) else try {
+            manager.notify(MISSED_CALL_SUMMARY_ID, NotificationCompat.Builder(app, alertingChannel(manager, "hermes-messages", app)).setSmallIcon(noticeBadgeIcon("missed_call")).setColor(BEACON_NOTICE_GOLD)
+                .setContentTitle(missedCallSummaryTitle(missed.size) { serviceText(app, it) }).setSilent(true).setAutoCancel(true)
+                .setGroup(MISSED_CALL_GROUP).setGroupSummary(true).setGroupAlertBehavior(NotificationCompat.GROUP_ALERT_CHILDREN).build())
+        } catch (_: SecurityException) { }
+    }
+
+    /** Whether this call's notice is still in the shade, under the tag it was posted with. */
+    private fun missedCallPosted(key: String): Boolean =
+        app.getSystemService(NotificationManager::class.java).activeNotifications.any { it.tag == key && it.id == 2 }
     fun discardInvitation(source: String, event: String): Boolean = synchronized(lock) {
         if (!validOpaque(source) || !validOpaque(event)) return false
         val key = "incoming:${"$source\u0000$event".digest()}"
@@ -544,19 +663,34 @@ class PushManager(private val app: BeaconApplication) {
         }
         check(!failed) { "Notification registration needs a retry" }
     } }
-    private fun revokeLocalOwner(scope: Scope): List<JSONObject> = revokeLocalWhere { bindingScope(it).sameAccount(scope) || unstampedBindingOfAccount(it, scope) }
     private data class LocalRevocation(val bindings: List<JSONObject>, val invitations: List<IncomingCall>, val receipts: List<KeepConnectedReceipt>)
-    private fun finishLocalRevocation(change: LocalRevocation) {
+    private fun dismissNotices(sources: Set<String>, account: (String) -> Boolean): MutableSet<String?> {
+        sources.forEach { cancelNativeActivities(app, it) }
+        return cancelAccountNotices(app, sources, account)
+    }
+    /** [scope] signed in at its Hermes: what any other account left in the shade there goes, its registrations wait for its return. */
+    internal fun dismissOthers(scope: Scope) {
+        val sources = bindings().filter { it.string("origin") == scope.origin && !bindingScope(it).sameAccount(scope) && !unstampedBindingOfAccount(it, scope) }.mapTo(HashSet()) { it.string("source") }
+        val own = noticeAccount(scope)
+        dev.hermes.android.agentphone.AgentApprovals.forgetAnnounced()
+        val gone = dismissNotices(sources) { it.startsWith("${scope.origin} ") && it != own }
+        if (gone.isNotEmpty()) postMissedCallSummary(app.getSystemService(NotificationManager::class.java), gone)
+    }
+    private fun finishLocalRevocation(change: LocalRevocation, account: Scope? = null) {
         change.receipts.forEach { receipt -> receipt.prepared.protocol.invalidate(receipt.prepared.binding, receipt.prepared.preferences.copy(keepConnected = false)) }
-        change.bindings.forEach { cancelNativeActivities(app, it.string("source")) }
+        val manager = app.getSystemService(NotificationManager::class.java)
+        val own = account?.let(::noticeAccount)
+        if (own != null) dev.hermes.android.agentphone.AgentApprovals.forgetAnnounced()
+        val gone = dismissNotices(change.bindings.mapTo(HashSet()) { it.string("source") }) { it == own }
         change.invitations.forEach { invite ->
             val replaced = synchronized(lock) { storedInvitation(invite.source, invite.event)?.actionToken?.let { it != invite.actionToken } == true }
             if (!replaced) {
                 dev.hermes.android.voice.IncomingRingtoneService.silence(invite.source, invite.event)
-                val manager = app.getSystemService(NotificationManager::class.java)
                 manager.cancel(invite.key, 2); manager.cancel(invite.key, 1)
+                gone += invite.key
             }
         }
+        if (gone.isNotEmpty()) postMissedCallSummary(manager, gone)
     }
     private fun revokeLocalWhere(match: (JSONObject) -> Boolean): List<JSONObject> = revokeLocalWhere(match, null)
     private fun revokeLocalWhere(match: (JSONObject) -> Boolean, authority: DeviceRemovalAuthority?): List<JSONObject> {
@@ -576,13 +710,12 @@ class PushManager(private val app: BeaconApplication) {
             }
             if (authority == null) remove() else authority.ifCurrent(remove)
         }
-        change?.let(::finishLocalRevocation)
+        change?.let { finishLocalRevocation(it, authority?.scope) }
         return change?.bindings.orEmpty()
     }
-    internal fun prepareOwnerRevocation(scope: Scope): List<JSONObject> = revokeLocalOwner(scope)
     internal fun prepareOwnerRevocation(scope: Scope, authority: DeviceRemovalAuthority): List<JSONObject> =
         revokeLocalWhere({ bindingScope(it).sameAccount(scope) || unstampedBindingOfAccount(it, scope) }, authority)
-    suspend fun revokeOwner(client: BeaconClient, captured: List<JSONObject> = prepareOwnerRevocation(client.scope)) {
+    suspend fun revokeOwner(client: BeaconClient, captured: List<JSONObject>) {
         val remotelyOwned = captured.filter { bindingScope(it).sameAccount(client.scope) && validOpaque(it.string("target")) }
         registration.withLock {
             var failure: Throwable? = null
@@ -607,14 +740,19 @@ class PushManager(private val app: BeaconApplication) {
         }
     }
     /** Arrival requires no tailnet request. Opaque event dedup survives normal process absence. */
-    fun firstArrival(source: String, event: String): Boolean = synchronized(lock) {
+    private fun seenKey(source: String, event: String) = "seen:${"$source\u0000$event".digest()}"
+    internal fun hasArrived(source: String, event: String) = privatePrefs.contains(seenKey(source, event))
+
+    internal fun postArrival(source: String, event: String, post: () -> Boolean): Boolean = synchronized(lock) {
         if (!validOpaque(source) || !validOpaque(event)) return false
-        val key = "seen:${"$source\u0000$event".digest()}"
-        if (privatePrefs.contains(key)) return false
-        val seen = privatePrefs.all.filterKeys { it.startsWith("seen:") }
-        val editor = privatePrefs.edit().putLong(key, System.currentTimeMillis())
-        if (seen.size >= 4096) seen.entries.sortedBy { it.value as? Long ?: 0 }.take(seen.size - 4095).forEach { editor.remove(it.key) }
-        check(editor.commit()) { "Could not save notification delivery identity" }
+        val key = seenKey(source, event)
+        if (privatePrefs.contains(key) || !post()) return false
+        if (noticeAttempt {
+                val seen = privatePrefs.all.filterKeys { it.startsWith("seen:") }
+                val editor = privatePrefs.edit().putLong(key, System.currentTimeMillis())
+                if (seen.size >= 4096) seen.entries.sortedBy { it.value as? Long ?: 0 }.take(seen.size - 4095).forEach { editor.remove(it.key) }
+                if (!editor.commit()) throw java.io.IOException("Could not save notification delivery identity")
+            } == null) noticeAttempt { privatePrefs.edit().remove(key).apply() }
         true
     }
 }
@@ -662,18 +800,29 @@ internal fun incomingCallMayVibrate(
 ): Boolean = notificationSilent && notificationsEnabled && channelImportance >= NotificationManager.IMPORTANCE_DEFAULT &&
     channelVibrates && ringerMode != AudioManager.RINGER_MODE_SILENT && dndAllows
 
+
+/**
+ * 224: whether Android held this push back. FCM reports the priority it was sent with and the one it arrived with, and a high-priority
+ * message that arrives normal is a delivery the phone's standby state delayed. Counted and shown in Notifications; the owner's own
+ * background restriction and battery settings are read there too.
+ */
+internal fun pushRanLate(originalPriority: Int, deliveredPriority: Int): Boolean =
+    originalPriority == RemoteMessage.PRIORITY_HIGH && deliveredPriority == RemoteMessage.PRIORITY_NORMAL
+
 class BeaconMessagingService : FirebaseMessagingService() {
     private val app get() = application as BeaconApplication
     override fun onNewToken(token: String) {
         app.push.tokenChanged(token)
     }
     override fun onMessageReceived(message: RemoteMessage) {
-        val preview = receivePush(this, message.data, null, deferPreview = true)
+        // 224: Android's own reason for a late push, which the phone can only see here.
+        if (pushRanLate(message.originalPriority, message.priority)) DeliveryLog.recordLatePush(this)
+        val preview = notificationStorage { receivePush(this, message.data, null, deferPreview = true) }
         // A high-priority push may start a foreground service, so it also brings Keep connected back after Android stopped it.
         runCatching { KeepConnectedService.rearmFromPush(this) }
         // The real text now, from this thread; the job is the fallback when the fetch fails or takes too long.
-        if (preview != null && !runBlocking { refreshNotificationPreviewInline(this@BeaconMessagingService, preview.source, preview.event, preview.conversation, preview.kind) }) {
-            NotificationPreviewJob.enqueue(this, preview.source, preview.event, preview.conversation, preview.kind)
+        if (preview != null && notificationStorage { runBlocking { refreshNotificationPreviewInline(this@BeaconMessagingService, preview.source, preview.event, preview.conversation, preview.kind, tick = preview.tick, activity = preview.activity, jobEnd = preview.jobEnd) } } != true) {
+            notificationStorage { NotificationPreviewJob.enqueue(this, preview.source, preview.event, preview.conversation, preview.kind, preview.tick, preview.activity, preview.jobEnd) }
         }
     }
     override fun onDeletedMessages() {
@@ -684,19 +833,65 @@ class BeaconMessagingService : FirebaseMessagingService() {
         const val INCOMING_CHANNEL = "xara-incoming-call-v2"
     }
 }
-/** Same entry point for FCM and isolated native delivery checks. */
-fun receivePush(context: Context, data: Map<String, String>) { receivePush(context, data, null, deferPreview = false) }
-
+/** A ring Keep connected rebuilt from a Relay receipt is read on that Hermes' clock, exactly as the same call's push is. */
 internal fun receiveKeepConnectedCall(context: Context, data: Map<String, String>, actionToken: String) {
     require(validOpaque(actionToken)) { "Invalid local call action token" }
-    receivePush(context, data, actionToken, deferPreview = false)
+    receivePush(context, data, actionToken)
 }
 
 /** The real text of a posted alert, still to be fetched. */
-internal data class PreviewRequest(val source: String, val event: String, val conversation: String, val kind: String)
+internal data class PreviewRequest(val source: String, val event: String, val conversation: String, val kind: String,
+                                   val tick: String = "", val activity: String = "", val jobEnd: JobEndNotice? = null)
+
+internal data class JobEndNotice(val expires: Long, val created: Long, val ended: Long, val outcome: String, val session: String = "") {
+    fun present(context: Context, source: String, event: String, activity: String, firstArrival: Boolean = false) =
+        presentNativeActivityDetail(context, source, event, activity, "activity_end", expires,
+            route = session.takeIf(::validOpaque)?.let { json("session_id" to it) },
+            createdAt = created, endedAt = ended, outcome = outcome, firstArrival = firstArrival)
+}
+
+/** 255: the Working pushes of replies that still run. One that arrived while Beacon was open gets its check when the owner leaves; its end removes it. */
+private val runningReplies = LinkedHashMap<String, PreviewRequest>()
+private const val MAX_RUNNING_REPLIES = 32
+internal fun keepRunningReply(tag: String, request: PreviewRequest?): Unit = synchronized(runningReplies) {
+    runningReplies.remove(tag)
+    if (request != null) runningReplies[tag] = request
+    if (runningReplies.size > MAX_RUNNING_REPLIES) runningReplies.remove(runningReplies.keys.first())
+}
+
+/**
+ * 308 with 255: a turn start asks for its route only while Beacon is away and this phone has a turn running for the account's profile; the
+ * local index follows the chat's pending receipt and marker, so an ordinary turn start builds no client and sends no request.
+ */
+private fun runningReplyWanted(app: BeaconApplication, source: String): Boolean {
+    if (app.calls.uiVisible || !app.push.permitsIncoming(source)) return false
+    val owner = app.push.sourceScope(source) ?: return false
+    return runCatching { runBlocking { app.cache.hasRunningTurn(owner) } }.getOrDefault(false)
+}
+
+/** The owner left Beacon: each reply still running gets the check its push would have had, and with it the clock. */
+internal fun showRunningReplies(app: BeaconApplication) {
+    val waiting = synchronized(runningReplies) { runningReplies.values.toList() }
+    if (waiting.isNotEmpty()) CoroutineScope(Dispatchers.IO + storageFailures).launch {
+        for (request in waiting) if (runningReplyWanted(app, request.source) &&
+            !refreshNotificationPreviewInline(app, request.source, request.event, request.conversation, request.kind, activity = request.activity))
+            NotificationPreviewJob.enqueue(app, request.source, request.event, request.conversation, request.kind, activity = request.activity)
+    }
+}
 
 internal const val ALERT_GROUP = "beacon-alerts"
 internal const val QUIET_ALERT_EXTRA = "beacon_quiet"
+// A delivery Hermes sent quietly (cron.delivery.notify: false): every later frame of the same notice, and its preview, stay silent.
+internal const val QUIET_DELIVERY_EXTRA = "beacon_quiet_delivery"
+internal const val TICK_NOTICE_ID = 4
+internal enum class TickDelivery { NONE, QUIET, ALERT }
+internal fun tickDelivery(kind: String, tick: String, activity: String): TickDelivery = when {
+    !validOpaque(activity) -> TickDelivery.NONE
+    kind == "completion" && tick in setOf("loop", "heartbeat") -> TickDelivery.QUIET
+    kind == "completion" && tick == "loop_complete" -> TickDelivery.ALERT
+    kind == "failure" && tick == "tick_failure" -> TickDelivery.ALERT
+    else -> TickDelivery.NONE
+}
 private const val QUIET_SUMMARY_TAG = "beacon-quiet-summary"
 private const val QUIET_SUMMARY_ID = 5
 /** An alert older than this when it reaches the phone is history, not news. */
@@ -720,16 +915,23 @@ internal fun arrivesQuietly(kind: String, alertMillis: Long, expiresAtSeconds: L
     else -> now - alertMillis > OLD_ALERT_MILLIS || loudRecently >= BURST_ALERTS
 }
 
-/** How many alerts made noise lately, so a burst can be told from a single alert. */
+/**
+ * 483: an alert is old, and a question closed, only when the sending Hermes' clock ([hermesNow]) and this phone's ([now]) both say so,
+ * because either may be wrong. The burst is counted on this phone, where every alert sounds.
+ */
+internal fun alertIsQuiet(kind: String, alertMillis: Long, expiresAtSeconds: Long?, hermesNow: Long, now: Long): Boolean =
+    arrivesQuietly(kind, alertMillis, expiresAtSeconds, minOf(hermesNow, now), AlertBurst.recent(now))
+
+/** How many alerts made noise lately, so a burst can be told from a single alert. One from the future was heard before the clock was put back. */
 internal object AlertBurst {
     private val loud = ArrayDeque<Long>()
-    @Synchronized fun recent(now: Long): Int { while (loud.isNotEmpty() && now - loud.first() > BURST_WINDOW_MILLIS) loud.removeFirst(); return loud.size }
+    @Synchronized fun recent(now: Long): Int { while (loud.isNotEmpty() && now - loud.first() !in 0..BURST_WINDOW_MILLIS) loud.removeFirst(); return loud.size }
     @Synchronized fun note(now: Long) { loud.addLast(now) }
 }
 
 /** The quiet alerts showing, with the one just posted counted once (it may not be listed yet); one summary groups two or more of them. */
-internal fun quietAlertCount(active: Array<android.service.notification.StatusBarNotification>, justPosted: String): Int =
-    1 + active.count { it.id == 1 && it.tag != justPosted && it.notification.group == ALERT_GROUP && it.notification.extras.getBoolean(QUIET_ALERT_EXTRA) }
+internal fun quietAlertCount(active: Array<android.service.notification.StatusBarNotification>, leftOut: Set<String?>, postedQuiet: Boolean): Int =
+    (if (postedQuiet) 1 else 0) + active.count { it.id == 1 && it.tag !in leftOut && it.notification.group == ALERT_GROUP && it.notification.extras.getBoolean(QUIET_ALERT_EXTRA) }
 
 /**
  * The language a notice is said in. Android's per-app language (`android:localeConfig`, set by `cmd locale set-app-locales`) lives in the app's
@@ -745,16 +947,21 @@ internal fun alertLanguageOf(context: Context): String =
 internal fun serviceText(context: Context, english: String, key: String = english): String {
     val language = alertLanguageOf(context)
     if (language == "en") return english
-    val strings = runCatching { (context.applicationContext as BeaconApplication).readTranslations().optJSONObject(language) }.getOrNull() ?: return english
+    val strings = (context.applicationContext as? BeaconApplication)?.readTranslations(language) ?: return english
     return strings.optString(dev.hermes.android.ui.normalized(key)).ifBlank { english }
 }
 
-private fun postQuietSummary(context: Context, manager: NotificationManager, justPosted: String) {
-    val count = quietAlertCount(manager.activeNotifications, justPosted)
-    if (count < 2) { manager.cancel(QUIET_SUMMARY_TAG, QUIET_SUMMARY_ID); return }
+internal fun tickTitle(context: Context, tick: String): String = if (tick == "heartbeat") serviceText(context, "Heartbeat") else serviceText(context, "Loop task")
+
+/** [leftOut]: the notice just posted, or those just taken away; Android lists both as they were for a moment. */
+internal fun postQuietSummary(context: Context, manager: NotificationManager, leftOut: Set<String?>, postedQuiet: Boolean) {
+    val count = quietAlertCount(manager.activeNotifications, leftOut, postedQuiet)
+    // Android removes the alerts under a summary together with it, so the summary goes only when none is left.
+    if (count == 0) manager.cancel(QUIET_SUMMARY_TAG, QUIET_SUMMARY_ID)
+    if (count < 2) return
     val open = PendingIntent.getActivity(context, 5, Intent(context, BeaconActivity::class.java).addFlags(Intent.FLAG_ACTIVITY_CLEAR_TOP or Intent.FLAG_ACTIVITY_SINGLE_TOP),
         PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE)
-    val summary = NotificationCompat.Builder(context, alertingChannel(manager, "hermes-messages")).setSmallIcon(R.drawable.ic_beacon_notification)
+    val summary = NotificationCompat.Builder(context, alertingChannel(manager, "hermes-messages", context)).setSmallIcon(noticeBadgeIcon("message")).setColor(BEACON_NOTICE_GOLD)
         .setContentTitle(serviceText(context, "{0} alerts while you were away").replace("{0}", count.toString()))
         .setGroup(ALERT_GROUP).setGroupSummary(true).setGroupAlertBehavior(NotificationCompat.GROUP_ALERT_CHILDREN).setSilent(true)
         .setOnlyAlertOnce(true).setAutoCancel(true).setContentIntent(open).build()
@@ -762,90 +969,247 @@ private fun postQuietSummary(context: Context, manager: NotificationManager, jus
 }
 
 /** Android drops a notification while the permission or the app switch is off; an alert it would drop must not be marked as seen. */
-private fun alertsPresentable(context: Context): Boolean =
+internal fun alertsPresentable(context: Context): Boolean =
     (android.os.Build.VERSION.SDK_INT < 33 || ContextCompat.checkSelfPermission(context, Manifest.permission.POST_NOTIFICATIONS) == PackageManager.PERMISSION_GRANTED) &&
         androidx.core.app.NotificationManagerCompat.from(context).areNotificationsEnabled()
 
 /**
- * Shows [data] as an alert. With [deferPreview] the caller fetches the real text from the returned request (inline first, the job as
- * the fallback); otherwise the job is queued here and null is returned.
+ * 310: what a push is routed by, decoded from its own data. The account travels only as [source], the HMAC the phone registered its
+ * target against, so the owner and the profile never cross Google's servers in clear. A 1.2.10 plugin still sends `owner_id` and
+ * `profile` beside these; nothing here reads them, which is why its pushes also arrive.
  */
-internal fun receivePush(context: Context, data: Map<String, String>, localActionToken: String?, deferPreview: Boolean): PreviewRequest? {
+internal data class PushRoute(val source: String, val event: String, val conversation: String, val kind: String)
+
+/** The three opaque refs and the kind, or null for a payload missing one: a push is dropped only when it cannot be routed. */
+internal fun pushRoute(data: Map<String, String>): PushRoute? {
+    val source = data["source_ref"].orEmpty()
+    val event = data["event_id"].orEmpty()
+    val conversation = data["conversation_ref"].orEmpty()
+    if (!validOpaque(source) || !validOpaque(event) || !validOpaque(conversation)) return null
+    return PushRoute(source, event, conversation, data["kind"].orEmpty())
+}
+
+internal inline fun <T> notificationStorage(block: () -> T): T? = try {
+    recoverStorage(block = block)
+} catch (error: Exception) {
+    if (error !is java.security.GeneralSecurityException && error !is SecurityException && error !is android.os.BadParcelableException) throw error
+    reportLocalFailure(error, announce = false)
+    null
+}
+
+internal inline fun <T> noticeAttempt(block: () -> T): T? = try {
+    notificationStorage(block)
+} catch (error: RuntimeException) {
+    if (error is CancellationException) throw error
+    reportLocalFailure(error, announce = false)
+    null
+}
+
+private const val SILENT_GROUP = "silent"
+/** Android's own mark of a silent notice (hidden `Notification.FLAG_SILENT`): from Android 16 on it stands on a posted notice in place of the group "silent". */
+private const val FLAG_SILENT = 0x20000
+
+/** The notice came, or will come, without a sound and a banner. */
+internal val Notification.isQuiet: Boolean get() = group == SILENT_GROUP || groupAlertBehavior == Notification.GROUP_ALERT_SUMMARY || flags and FLAG_SILENT != 0
+
+/**
+ * No sound and no banner, or, not [quiet], a notice that is heard. Android 16 gathers Beacon's loose notices in a group of its own and gives it their common
+ * mark: with [NotificationCompat.Builder.setSilent]'s "only the summary alerts" on every one of them, that group rings by itself (44). Its group "silent" is
+ * enough there. And from the third loose notice on it mutes each one as it comes (71), so a heard one stands in [PROMPT_GROUP]. A notice in a real [group] stays in it.
+ */
+internal fun NotificationCompat.Builder.quietly(quiet: Boolean = true, group: String? = null): NotificationCompat.Builder =
+    if (android.os.Build.VERSION.SDK_INT >= 36 && (group.isNullOrEmpty() || group == SILENT_GROUP || group == PROMPT_GROUP))
+        setGroup(if (quiet) SILENT_GROUP else PROMPT_GROUP).setGroupAlertBehavior(NotificationCompat.GROUP_ALERT_CHILDREN)
+    else apply { if (group == SILENT_GROUP) setGroup(null) }.setSilent(quiet)
+
+internal fun Notification.Builder.quietly(quiet: Boolean = true): Notification.Builder =
+    if (android.os.Build.VERSION.SDK_INT >= 36) setGroup(if (quiet) SILENT_GROUP else PROMPT_GROUP).setGroupAlertBehavior(Notification.GROUP_ALERT_CHILDREN)
+    else if (quiet) setGroup(SILENT_GROUP).setGroupAlertBehavior(Notification.GROUP_ALERT_SUMMARY) else this
+
+/** A quiet request is heard after all: it leaves the silent group and Android's mark. */
+internal fun Notification.heard(): Notification = apply { flags = flags and FLAG_SILENT.inv() }
+
+internal fun NotificationManager.postBeaconNotice(tag: String?, id: Int, notice: Notification): Boolean =
+    noticeAttempt { notify(tag, id, notice) } != null
+
+/** Shows [data] as an alert and returns the request to fetch its real text (inline first, the job as the fallback). */
+internal fun receivePush(context: Context, data: Map<String, String>, localActionToken: String?, deferPreview: Boolean = false): PreviewRequest? =
+    receivePush(context, data, localActionToken, deferPreview, verifiedJobChat = "")
+
+internal fun receivePush(context: Context, data: Map<String, String>, localActionToken: String?, deferPreview: Boolean, verifiedJobChat: String): PreviewRequest? {
         val app = context.applicationContext as BeaconApplication
-        val source = data["source_ref"].orEmpty()
-        val event = data["event_id"].orEmpty()
-        if (!validOpaque(source) || !validOpaque(event) || !validOpaque(data["conversation_ref"].orEmpty()) || !app.push.permitsIncoming(source)) return null
-        val nativeKind = data["kind"].orEmpty()
+        val route = pushRoute(data) ?: return null
+        val source = route.source
+        val event = route.event
+        if (!app.push.permitsIncoming(source)) return null
+        val nativeKind = route.kind
         // Hermes is asking to use this phone's calendar, alarms, contacts, calls or messages: the phone reads the request and asks its owner.
         if (nativeKind == "phone_request") { dev.hermes.android.phone.HermesPhoneRequests.onPush(context, source); return null }
         // The agent's own phone asks its owner, or tells of a payment or send it made (approvals-v1 §6, §6b): the push carries no
         // content, so the phone reads the record or the activity row over Hermes and asks in its secure dialog.
         if (dev.hermes.android.agentphone.isAgentPhoneNotice(nativeKind)) {
-            dev.hermes.android.agentphone.AgentApprovals.onPush(context, source, data["event_id"].orEmpty(), data["conversation_ref"].orEmpty(), nativeKind); return null
+            dev.hermes.android.agentphone.AgentApprovals.onPush(context, source, event, route.conversation, nativeKind); return null
         }
         val activity = data["activity_ref"].orEmpty()
-        fun fetchPreview(kind: String): PreviewRequest? {
-            if (deferPreview) return PreviewRequest(source, event, data["conversation_ref"].orEmpty(), kind)
-            NotificationPreviewJob.enqueue(context, source, event, data["conversation_ref"].orEmpty(), kind)
+        val tick = data["tick"].orEmpty()
+        val tickMode = tickDelivery(nativeKind, tick, activity)
+        fun fetchPreview(kind: String, jobEnd: JobEndNotice? = null): PreviewRequest? {
+            if (deferPreview) return PreviewRequest(source, event, route.conversation, kind, tick, activity, jobEnd)
+            NotificationPreviewJob.enqueue(context, source, event, route.conversation, kind, tick, activity, jobEnd)
             return null
         }
+        if (validOpaque(activity) && nativeKind == "activity_end" && backgroundWorkNotice(activity)) {
+            val end = JobEndNotice(data["expires_at"]?.toLongOrNull() ?: 0, createdAtMillis(data["created_at"]),
+                createdAtMillis(data["ended_at"]), data["outcome"].orEmpty(), verifiedJobChat)
+            end.present(context, source, event, activity, firstArrival = true)
+            return fetchPreview(nativeKind, end)
+        }
         if (validOpaque(activity) && (ongoingNativeKind(nativeKind) || nativeKind == "activity_end")) {
-            presentNativeActivity(context, source, event, activity, nativeKind, data["expires_at"]?.toLongOrNull() ?: 0)
-            if (nativeKind == "activity_end") return null
+            val promptChat = data["session_id"]?.takeIf { validOpaque(it) && nativeKind in setOf("approval", "clarify") }
+            presentNativeActivityDetail(context, source, event, activity, nativeKind, data["expires_at"]?.toLongOrNull() ?: 0,
+                route = promptChat?.let { json("session_id" to it) },
+                createdAt = createdAtMillis(data["created_at"]),
+                outcome = data["outcome"].orEmpty(),
+                endedAt = createdAtMillis(data["ended_at"]))
+            if (nativeKind == "activity_end") {
+                if (data["outcome"].orEmpty().isNotBlank()) return null
+                val manager = context.getSystemService(android.app.NotificationManager::class.java)
+                val posted = manager.activeNotifications.any { it.id == 3 && it.tag == activityTag(source, activity) }
+                return if (posted) fetchPreview(nativeKind) else null
+            }
             if (nativeKind == "working") {
                 DeliveryLog.markHeard(context)
-                return null
+                // A running job reads its chat title over the authenticated route, never carried by this push.
+                if (backgroundWorkNotice(activity)) return fetchPreview(nativeKind)
+                keepRunningReply(activityTag(source, activity), PreviewRequest(source, event, route.conversation, nativeKind, tick, activity))
+                return if (runningReplyWanted(app, source)) fetchPreview(nativeKind) else null
             }
-            DeliveryLog.recordArrival(context, nativeKind, event)
+            noticeAttempt { DeliveryLog.recordArrival(context, nativeKind, event) }
             return fetchPreview(nativeKind)
         }
-        if (data["kind"] !in setOf("failure", "completion", "approval", "clarify", "task_result", "test", "incoming_call")) return null
-        val incoming = data["kind"] == "incoming_call"
+        if (nativeKind == "agent_phone_task_done") {
+            if (!alertsPresentable(context)) { DeliveryLog.recordDropped(context); return null }
+            return if (app.push.hasArrived(source, event)) null else fetchPreview(nativeKind)
+        }
+        if (nativeKind !in setOf("failure", "completion", "approval", "clarify", "task_result", "test", "device_linked", "pairing_request", "incoming_call")) return null
+        // 210 (REVIEW-LIVE-CHAT-S2 2): the turn just ended, so whatever waited behind it in an armed account's box is due now rather than at the end of
+        // Android's backoff. The job reads the sign-in itself; this only says a run is worth it.
+        if (nativeKind == "completion") runCatching { OutboxJob.kick(context) }
+        val incoming = nativeKind == "incoming_call"
         var invite = if (incoming) IncomingCall(
             source, event, data["expires_at"]?.toLongOrNull() ?: 0,
             actionToken = localActionToken ?: java.util.UUID.randomUUID().toString(),
-            conversation = data["conversation_ref"].orEmpty(),
+            conversation = route.conversation,
         ) else null
-        if (incoming && (invite == null || !invite.valid() || !validOpaque(data["conversation_ref"].orEmpty()) || !app.push.permitsIncoming(source))) return null
+        if (incoming && (invite == null || !validOpaque(route.conversation) || !app.push.permitsIncoming(source))) return null
         if (invite != null) {
+            // The ring is stamped in the seconds of the Hermes this source is bound to, so it is read on that Hermes' clock (165),
+            // whether it arrived as a push or was rebuilt from a Relay receipt of the same call.
             val actor = app.push.sourceScope(source) ?: return null
-            val name = runBlocking { dev.hermes.android.voice.callerDisplayName(app, actor) }
-            invite = invite.copy(callerName = name)
+            val stamped = invite.copy(origin = actor.origin)
+            if (runBlocking { dev.hermes.android.voice.incomingIsOver(source, event, { app.push.clientForSource(source) }) { !stamped.valid() } }) return null
+            val caller = notificationStorage { runBlocking { dev.hermes.android.voice.callerDisplayName(app, actor) } }
+            invite = stamped.copy(callerName = caller.orEmpty())
         }
         val now = System.currentTimeMillis()
         // An alert Android would drop is not marked seen, so Keep connected can still deliver it (quietly) once alerts can be shown.
         if (!incoming && !alertsPresentable(context)) { DeliveryLog.recordDropped(context, now); return null }
-        if (!incoming && !app.push.firstArrival(source, event)) return null
+        if (!incoming && app.push.hasArrived(source, event)) return null
         val ring = invite != null && app.push.saveInvitation(invite!!, requiresLocalKeepConnectedReceipt(localActionToken))
         if (incoming && !ring) return null
         if (ring) invite = app.push.ringingInvitation(source, event)
+        return noticeAttempt {
         if (android.os.Build.VERSION.SDK_INT >= 33 && ContextCompat.checkSelfPermission(context, Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED) return null
         val manager = context.getSystemService(NotificationManager::class.java)
-        ensureActivityChannels(manager)
-        val activityChannel = if (incoming) incomingCallChannel(manager) else if(nativeKind in setOf("approval","clarify")) promptNotificationChannel(manager) else alertingChannel(manager, notificationChannel(nativeKind))
+        ensureActivityChannels(manager, context)
+        if (tickMode == TickDelivery.ALERT) manager.cancel(activityTag(source, activity), TICK_NOTICE_ID)
+        val activityChannel = when {
+            tickMode == TickDelivery.QUIET -> workingChannel(context, manager)
+            incoming -> incomingCallChannel(manager, context)
+            nativeKind in setOf("approval", "clarify") -> promptNotificationChannel(manager, context)
+            else -> alertingChannel(manager, notificationChannel(nativeKind), context)
+        }
         val routeKey = "$source\u0000$event".digest()
-        val intent = Intent(context, BeaconActivity::class.java).setData(android.net.Uri.parse("hermes://activity/$routeKey")).addFlags(Intent.FLAG_ACTIVITY_CLEAR_TOP or Intent.FLAG_ACTIVITY_SINGLE_TOP).putExtra("push_source", source).putExtra("push_event", event)
+        val notificationKey = if (tickMode == TickDelivery.QUIET) activityTag(source, activity) else pushNoticeTag(source, event, route.conversation, nativeKind)
+        fun post(id: Int, notice: Notification) = app.push.postArrival(source, event) { manager.postBeaconNotice(notificationKey, id, notice.apply { extras.putAll(app.push.noticeMarks(source)) }) }
+        val intent = noticeIntent(context, source, event, kind = nativeKind)
         val pending = PendingIntent.getActivity(context, "$source:$event".hashCode(), intent, PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE)
-        val content = notificationFallback(data["kind"].orEmpty()) { serviceText(context, it) }
-        val public = NotificationCompat.Builder(context, activityChannel).setSmallIcon(R.drawable.ic_beacon_notification).setContentTitle(content.first).setContentText(serviceText(context, "Open Beacon to view private activity.")).build()
+        val content = notificationFallback(nativeKind) { serviceText(context, it) }
+        val public = NotificationCompat.Builder(context, activityChannel).setSmallIcon(noticeBadgeIcon(nativeKind)).setColor(BEACON_NOTICE_GOLD).setContentTitle(content.first).setContentText(serviceText(context, "Open Beacon to view private activity.")).build()
         if (!incoming) {
             // The alert shows when it happened; an old one, or one of a burst, arrives quietly under a single summary.
-            val alertMillis = alertTimeMillis(data["created_at"], now)
-            val quiet = arrivesQuietly(nativeKind, alertMillis, data["expires_at"]?.toLongOrNull(), now, AlertBurst.recent(now))
-            val alert = NotificationCompat.Builder(context, activityChannel).setSmallIcon(R.drawable.ic_beacon_notification).setContentTitle(content.first).setContentText(content.second).setStyle(NotificationCompat.BigTextStyle().bigText(content.second)).setVisibility(NotificationCompat.VISIBILITY_PRIVATE).setPublicVersion(public)
-                .setWhen(alertMillis).setShowWhen(true).setSilent(quiet || silentPushNotification(nativeKind, app.calls.uiVisible)).setContentIntent(pending).setAutoCancel(true)
-            if (quiet) alert.setGroup(ALERT_GROUP).addExtras(android.os.Bundle().apply { putBoolean(QUIET_ALERT_EXTRA, true) })
-            // A reply the owner sent from the shade is answered here: its "Sent" notice gives way to this one.
-            runCatching { retireSentReplies(manager, data["conversation_ref"].orEmpty(), routeKey) }
-            try { manager.notify(routeKey, 1, alert.build()) } catch (_: SecurityException) { return null }
-            if (quiet) postQuietSummary(context, manager, routeKey) else AlertBurst.note(now)
-            DeliveryLog.recordArrival(context, nativeKind, event, now)
+            val hermesNow = ServerClock.nowMillis(app.push.sourceScope(source)?.origin.orEmpty(), now)
+            val alertMillis = alertTimeMillis(data["created_at"], hermesNow)
+            val shownAt = now - (hermesNow - alertMillis) // on this phone's clock, so it is never in the future
+            val quiet = alertIsQuiet(nativeKind, alertMillis, data["expires_at"]?.toLongOrNull(), hermesNow, now)
+            if (tickMode == TickDelivery.QUIET) {
+                val alert = NotificationCompat.Builder(context, activityChannel).setSmallIcon(noticeBadgeIcon(nativeKind)).setColor(BEACON_NOTICE_GOLD)
+                    .setContentTitle(tickTitle(context, tick)).setContentText(content.second).setStyle(NotificationCompat.BigTextStyle().bigText(content.second))
+                    .setVisibility(NotificationCompat.VISIBILITY_PRIVATE).setPublicVersion(public)
+                    .setWhen(shownAt).setShowWhen(true).quietly().setOnlyAlertOnce(true).setContentIntent(pending).setAutoCancel(true)
+                    .addExtras(android.os.Bundle().apply {
+                        putString(NOTICE_EVENT_EXTRA, event); putString(REPLY_CONVERSATION_EXTRA, route.conversation)
+                    }).build()
+                if (!post(TICK_NOTICE_ID, alert)) return null
+                noticeAttempt { DeliveryLog.markHeard(context) }
+            } else {
+                val deliveredQuiet = data["quiet"] == "1"
+                val alreadySilent = quiet || silentPushNotification(nativeKind, app.calls.uiVisible, deliveredQuiet)
+                val showMessageText = replyKind(nativeKind) && runCatching { runBlocking { app.preferences.data.first().let(dev.hermes.android.data.AppPreferences::read).alertMessageText } }.getOrDefault(false)
+                val carReadAloud = replyKind(nativeKind) && dev.hermes.android.voice.carReplyShouldReadAloud(context, app.calls.state.value.active)
+                val holdForPreview = firstReplyAlert(replyKind(nativeKind), showMessageText, carReadAloud, alreadySilent) == FirstReplyAlert.Hold
+                val alert = NotificationCompat.Builder(context, activityChannel).setSmallIcon(noticeBadgeIcon(nativeKind)).setColor(BEACON_NOTICE_GOLD).setContentTitle(content.first).setContentText(content.second).setStyle(NotificationCompat.BigTextStyle().bigText(content.second)).setVisibility(NotificationCompat.VISIBILITY_PRIVATE).setPublicVersion(public)
+                    .setWhen(shownAt).setShowWhen(true).quietly(alreadySilent || holdForPreview, ALERT_GROUP.takeIf { quiet }).setContentIntent(pending).setAutoCancel(true)
+                if (holdForPreview) alert.addExtras(android.os.Bundle().apply { putBoolean(CAR_READ_DEFERRED_EXTRA, true) })
+                // cron.delivery.notify: false: this notice never sounds, and no later frame of it, or its preview, may either.
+                if (deliveredQuiet) alert.addExtras(android.os.Bundle().apply { putBoolean(QUIET_DELIVERY_EXTRA, true) }).setOnlyAlertOnce(true)
+                if (nativeKind == "pairing_request") pairingActions(context, source, event, route.conversation, pairingRequest(data)).forEach(alert::addAction)
+                if (nativeKind == "device_linked") removePhoneAction(context, notificationKey, data["linked_device"].orEmpty())?.let(alert::addAction)
+                if (replyKind(nativeKind)) notificationStorage {
+                    val posted = manager.activeNotifications.firstOrNull { it.tag == notificationKey && it.id == 1 }?.notification
+                    val bubble = if (posted == null) null else NotificationCompat.Builder(context, posted).bubbleMetadata
+                    if (showMessageText && posted != null) {
+                        NotificationCompat.MessagingStyle.extractMessagingStyleFromNotification(posted)?.let { style ->
+                            val sent = serviceText(context, ReplyStrings.SENT)
+                            val sentLines = posted.extras.keySet().filter { key -> key.startsWith(REPLY_STATUS_PREFIX) && (posted.extras.getString(key) == sent || key.startsWith(REPLY_STATUS_PREFIX + "schedule:")) }
+                                .mapNotNull { key -> posted.extras.getString(key) }.toSet()
+                            // Words read in the chat left the shade with their notice; only its bubble still carries them.
+                            style.messages.removeAll { message -> bubble?.isNotificationSuppressed == true || message.person == null && message.text.toString() in sentLines }
+                            // An older line that holds a code keeps the whole notice off the lock screen.
+                            if (style.messages.isNotEmpty()) alert.setVisibility(posted.visibility)
+                            alert.setStyle(style.addMessage(content.second, shownAt, dev.hermes.android.voice.callerPerson(context, dev.hermes.android.data.currentAssistantName)))
+                        }
+                        repeat(NotificationCompat.getActionCount(posted)) { index ->
+                            NotificationCompat.getAction(posted, index)?.takeIf { action -> !action.extras.getString(RETRY_EVENT_EXTRA).isNullOrEmpty() }?.let(alert::addAction)
+                        }
+                        val status = android.os.Bundle()
+                        posted.extras.keySet().filter { key -> key.startsWith(REPLY_STATUS_PREFIX) && !key.startsWith(REPLY_STATUS_PREFIX + "schedule:") }.forEach { key -> status.putString(key, posted.extras.getString(key)) }
+                        alert.addExtras(status)
+                    }
+                    if (posted != null) {
+                        // Every post for this chat keeps the open bubble and its typed draft alive across a new reply.
+                        bubble?.let { alert.setBubbleMetadata(it.read(false)) }
+                        if (posted.getBubbleMetadata() != null) alert.setCategory(NotificationCompat.CATEGORY_MESSAGE)
+                        posted.shortcutId?.let(alert::setShortcutId)
+                        posted.locusId?.let { alert.setLocusId(androidx.core.content.LocusIdCompat.toLocusIdCompat(it)) }
+                        alert.addExtras(android.os.Bundle().apply { putString(NOTICE_CHAT_EXTRA, posted.extras.getString(NOTICE_CHAT_EXTRA)) })
+                    }
+                    alert.addExtras(android.os.Bundle().apply { putString(NOTICE_EVENT_EXTRA, event); putString(REPLY_CONVERSATION_EXTRA, route.conversation) })
+                }
+                if (quiet) alert.setGroup(ALERT_GROUP).addExtras(android.os.Bundle().apply { putBoolean(QUIET_ALERT_EXTRA, true) })
+                // A reply the owner sent from the shade is answered here: its "Sent" notice gives way to this one.
+                if (!post(1, alert.build())) return null
+                noticeAttempt { retireSentReplies(manager, route.conversation, notificationKey) }
+                noticeAttempt { postQuietSummary(context, manager, setOf(notificationKey), quiet) }
+                if (!quiet) AlertBurst.note(now)
+                noticeAttempt { DeliveryLog.recordArrival(context, nativeKind, event, now) }
+            }
         }
         if (invite != null && ring) {
-            DeliveryLog.recordArrival(context, nativeKind, event, now)
+            notificationStorage { DeliveryLog.recordArrival(context, nativeKind, event, now) }
             val invite = invite!!
             val assistantName = invite.callerName.ifBlank { dev.hermes.android.data.currentAssistantName }
-            val incomingChannel = incomingCallChannel(manager)
+            val incomingChannel = incomingCallChannel(manager, context)
             val channel = manager.getNotificationChannel(incomingChannel)
             val audio = context.getSystemService(AudioManager::class.java)
             val alert = incomingCallMayAlert(
@@ -872,7 +1236,7 @@ internal fun receivePush(context: Context, data: Map<String, String>, localActio
             val person = dev.hermes.android.voice.callerPerson(context, assistantName)
             fun notification(callStyle: Boolean = options.callStyle): Notification {
                 val card = options
-                val builder = NotificationCompat.Builder(context, incomingChannel).setSmallIcon(R.drawable.ic_beacon_notification).setContentTitle(serviceText(context, "Beacon is calling").replace("Beacon", assistantName))
+                val builder = NotificationCompat.Builder(context, incomingChannel).setSmallIcon(noticeBadgeIcon("incoming_call")).setColor(BEACON_NOTICE_GOLD).setContentTitle(serviceText(context, "Beacon is calling").replace("Beacon", assistantName))
                     .setShowWhen(false)
                     .setContentIntent(ringing).setDeleteIntent(decline).setCategory(card.category).setPriority(NotificationCompat.PRIORITY_HIGH).setVisibility(NotificationCompat.VISIBILITY_PUBLIC).setTimeoutAfter(card.timeoutAfterMillis).setOnlyAlertOnce(card.onlyAlertOnce).setOngoing(true)
                 if(android.os.Build.VERSION.SDK_INT>=36) builder.setRequestPromotedOngoing(true).setShortCriticalText(serviceText(context, "Calling"))
@@ -881,7 +1245,7 @@ internal fun receivePush(context: Context, data: Map<String, String>, localActio
                 if (callStyle) builder.setStyle(NotificationCompat.CallStyle.forIncomingCall(person, decline, answer))
                 else builder.addAction(R.drawable.ic_beacon_logo, serviceText(context, "Decline"), decline).addAction(R.drawable.ic_beacon_logo, serviceText(context, "Answer"), answer)
                 // A non-silent CallStyle card lets Android's existing user-configured channel own the single ringtone.
-                return builder.setSilent(card.silent).build().apply { if (card.insistent) flags = flags or Notification.FLAG_INSISTENT }
+                return builder.quietly(card.silent).build().apply { if (card.insistent) flags = flags or Notification.FLAG_INSISTENT }
             }
             // Post only once, in the foreground call slot, so a move from a route-tagged slot cannot replay the ringtone.
             val ringingNotification = notification()
@@ -889,42 +1253,70 @@ internal fun receivePush(context: Context, data: Map<String, String>, localActio
                 ContextCompat.startForegroundService(context, Intent(context, dev.hermes.android.voice.IncomingRingtoneService::class.java)
                     .putExtra("push_source", source).putExtra("push_event", event).putExtra("notification", ringingNotification))
             } catch (error: RuntimeException) {
-                android.util.Log.w("BeaconRinging", "Phone-call foreground service rejected; posting the deadline-bound call card", error)
+                android.util.Log.w("BeaconRinging", "Phone-call foreground service rejected; posting the deadline-bound call card: " + releaseLogCause(error))
                 val fallback = if (options.fullScreenIntent) ringingNotification else notification(callStyle = false)
                 try { manager.notify(routeKey, 2, fallback) } catch (_: RuntimeException) { return null }
             }
         }
-        return fetchPreview(data["kind"].orEmpty())
+        fetchPreview(nativeKind)
+        }
 }
-fun incomingCallChannel(manager: NotificationManager): String {
-    manager.createNotificationChannel(NotificationChannel(BeaconMessagingService.INCOMING_CHANNEL, "Beacon incoming calls", NotificationManager.IMPORTANCE_HIGH).apply {
+fun incomingCallChannel(manager: NotificationManager, context: Context): String {
+    manager.createNotificationChannel(NotificationChannel(BeaconMessagingService.INCOMING_CHANNEL, serviceText(context, "Beacon incoming calls"), NotificationManager.IMPORTANCE_HIGH).apply {
         setSound(android.media.RingtoneManager.getDefaultUri(android.media.RingtoneManager.TYPE_RINGTONE), android.media.AudioAttributes.Builder().setUsage(android.media.AudioAttributes.USAGE_NOTIFICATION_RINGTONE).setContentType(android.media.AudioAttributes.CONTENT_TYPE_SONIFICATION).build())
         enableVibration(true)
     })
     return BeaconMessagingService.INCOMING_CHANNEL
 }
 internal fun notificationChannel(kind: String): String = when(kind) {
-    "task_result" -> "hermes-tasks"
+    "task_result", "agent_phone_task_done" -> "hermes-tasks"
     "approval", "clarify" -> "hermes-approvals"
     "incoming_call" -> BeaconMessagingService.INCOMING_CHANNEL
     else -> "hermes-messages"
 }
-fun ensureActivityChannels(manager: NotificationManager) {
+fun ensureActivityChannels(manager: NotificationManager, context: Context) {
     if (manager.getNotificationChannel("hermes-approvals") == null) {
-        manager.createNotificationChannel(NotificationChannel("hermes-approvals", "Beacon approvals", NotificationManager.IMPORTANCE_DEFAULT))
+        manager.createNotificationChannel(NotificationChannel("hermes-approvals", serviceText(context, "Beacon approvals"), NotificationManager.IMPORTANCE_DEFAULT))
     }
-    alertingChannel(manager, "hermes-messages")
-    alertingChannel(manager, "hermes-tasks")
-    promptNotificationChannel(manager)
+    alertingChannel(manager, "hermes-messages", context)
+    alertingChannel(manager, "hermes-tasks", context)
+    promptNotificationChannel(manager, context)
+}
+
+/**
+ * The words every Beacon channel answers to, by its id: [renameBeaconChannels] is the one place a language change renames them, so no
+ * channel is left saying the previous language's words in the owner's notification settings.
+ */
+private val BeaconChannelNames = mapOf(
+    "hermes-approvals" to "Beacon approvals", "hermes-messages" to "Beacon messages", "hermes-messages-v2" to "Beacon messages",
+    "hermes-tasks" to "Beacon tasks", "hermes-tasks-v2" to "Beacon tasks", "hermes-prompts-v2" to "Questions and permissions",
+    "hermes-prompts-in-call" to "Questions during calls", "hermes-working" to "Working", "xara-incoming-call-v2" to "Beacon incoming calls",
+    "xara-calls" to "Beacon calls", "hermes-updates" to "Beacon app updates", "hermes-updates-v2" to "Beacon app updates",
+    "beacon_keep_connected" to "Keep connected", "beacon_sign_in" to "Sign-in",
+)
+
+/**
+ * Renames every Beacon channel the phone holds to the app's language, in this one place. Each channel is the owner's own copy, so its
+ * importance, sound, vibration and badge are renamed with it and can never be reset: Android takes only the new words from an update.
+ */
+internal fun renameBeaconChannels(context: Context) {
+    val manager = context.applicationContext.getSystemService(NotificationManager::class.java) ?: return
+    for (existing in manager.notificationChannels) {
+        val english = BeaconChannelNames[existing.id] ?: continue
+        val name = serviceText(context, english)
+        if (existing.name == name) continue
+        existing.name = name
+        manager.createNotificationChannel(existing)
+    }
 }
 /**
  * Replies and task updates pop up like a chat message. Android never raises an existing channel's importance, so they move once
  * to a high-importance channel; an owner who set the old channel's importance or sound keeps that one.
  */
-fun alertingChannel(manager: NotificationManager, base: String): String {
+fun alertingChannel(manager: NotificationManager, base: String, context: Context): String {
     val (id, name) = when (base) {
-        "hermes-messages" -> "hermes-messages-v2" to "Beacon messages"
-        "hermes-tasks" -> "hermes-tasks-v2" to "Beacon tasks"
+        "hermes-messages" -> "hermes-messages-v2" to serviceText(context, "Beacon messages")
+        "hermes-tasks" -> "hermes-tasks-v2" to serviceText(context, "Beacon tasks")
         else -> return base
     }
     val previous = manager.getNotificationChannel(base)
@@ -934,10 +1326,11 @@ fun alertingChannel(manager: NotificationManager, base: String): String {
     return id
 }
 /** Upgrade the old default channel once, preserving explicit owner sound/importance choices. */
-fun promptNotificationChannel(manager:NotificationManager):String {
+fun promptNotificationChannel(manager: NotificationManager, context: Context): String {
     val previous=manager.getNotificationChannel("hermes-approvals")
     if(previous!=null && (previous.hasUserSetImportance() || android.os.Build.VERSION.SDK_INT>=30&&previous.hasUserSetSound())) return previous.id
     val id="hermes-prompts-v2"
-    manager.createNotificationChannel(NotificationChannel(id,"Questions and permissions",NotificationManager.IMPORTANCE_HIGH).apply { enableVibration(true) })
+    val name = serviceText(context, "Questions and permissions")
+    manager.createNotificationChannel(NotificationChannel(id, name, NotificationManager.IMPORTANCE_HIGH).apply { enableVibration(true) })
     return id
 }

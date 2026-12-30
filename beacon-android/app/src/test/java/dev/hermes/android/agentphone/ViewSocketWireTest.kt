@@ -35,7 +35,7 @@ class ViewSocketWireTest {
         val server = MockWebServer()
         val received = LinkedBlockingQueue<String>()
         val serverSide = LinkedBlockingQueue<WebSocket>()
-        server.enqueue(MockResponse().setBody("""{"ticket":"tk-1_x","path":"/api/plugins/beacon/agent-phone/view","subprotocol":"beacon-agent-phone-v1","profile":"default","expires_in":20}"""))
+        server.enqueue(MockResponse().setBody("""{"ticket":"tk-1_x","hermes_ticket":"hermes-1_x","path":"/api/plugins/beacon/agent-phone/view","subprotocol":"beacon-agent-phone-v1","profile":"default","expires_in":20}"""))
         server.enqueue(MockResponse().setHeader("Sec-WebSocket-Protocol", "beacon-agent-phone-v1").withWebSocketUpgrade(object : WebSocketListener() {
             override fun onOpen(webSocket: WebSocket, response: Response) {
                 webSocket.send("""{"t":"state","keyboard":false,"rotation":0,"helper":"ready","lease":"you"}""")
@@ -64,7 +64,7 @@ class ViewSocketWireTest {
             assertEquals("default", ticket.requestUrl!!.queryParameter("beacon_profile"))
             val upgrade = server.takeRequest(5, TimeUnit.SECONDS)!!
             assertEquals("/api/plugins/beacon/agent-phone/view", upgrade.requestUrl!!.encodedPath)
-            assertNull(upgrade.requestUrl!!.encodedQuery)
+            assertEquals("ticket=hermes-1_x", upgrade.requestUrl!!.encodedQuery)
             assertEquals("beacon-agent-phone-v1, beacon-ticket.tk-1_x", upgrade.getHeader("Sec-WebSocket-Protocol"))
             assertNull(upgrade.getHeader("Authorization"))
             assertNull(upgrade.getHeader("X-Hermes-Session-Token"))

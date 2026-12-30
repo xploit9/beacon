@@ -6,7 +6,7 @@ import dev.hermes.android.ui.SettingsStatus
 import dev.hermes.android.ui.VoiceKeyCheck
 import dev.hermes.android.ui.checkupCapabilitiesKnown
 import dev.hermes.android.ui.checkupJob
-import dev.hermes.android.ui.checkupsOn
+import dev.hermes.android.tasks.schedulePaused
 import dev.hermes.android.ui.devicesShown
 import dev.hermes.android.ui.ownerNameDraft
 import dev.hermes.android.ui.proactiveHealthStatus
@@ -30,13 +30,13 @@ class AssistantVoiceSettingsTest {
         val owners = json("id" to "task-a", "name" to "Morning summary", "enabled" to true)
         val checkups = json("id" to "checkups", "script" to "/home/hermes/.hermes/scripts/beacon-checkups.py", "enabled" to true, "state" to "scheduled")
         assertEquals("checkups", checkupJob(crons(owners, checkups))?.optString("id"))
-        assertTrue(checkupsOn(crons(owners, checkups)))
+        assertFalse(schedulePaused(requireNotNull(checkupJob(crons(owners, checkups)))))
         // Paused from Schedules: the task is still there, but the calls are off.
-        assertFalse(checkupsOn(crons(owners, json("id" to "checkups", "script" to "beacon-checkups.py", "enabled" to false, "state" to "paused"))))
+        val paused = json("id" to "checkups", "script" to "beacon-checkups.py", "enabled" to false, "state" to "paused")
+        assertTrue(schedulePaused(requireNotNull(checkupJob(crons(owners, paused, checkups)))))
         // No task, or no list yet: off, and turning on runs the plugin's own install (which reuses an existing task).
         assertNull(checkupJob(crons(owners)))
-        assertFalse(checkupsOn(crons(owners)))
-        assertFalse(checkupsOn(null))
+        assertNull(checkupJob(null))
     }
 
     @Test fun capabilitiesShowOnlyWhenAnAnswerCameBack() {
@@ -78,7 +78,7 @@ class AssistantVoiceSettingsTest {
 
     @Test fun theGeminiSpokenRepliesRowNamesTheDedicatedSpeechModel() {
         // Kept from the 1.1.21 disclosure: the chosen Live model listens and this model says the replies.
-        assertEquals("Gemini 3.8 Flash Lite TTS", voiceModelDisplayName(GeminiSpeech.MODEL))
+        assertEquals("Gemini 3.8 Flash Lite TTS", voiceModelDisplayName(dev.hermes.android.data.GEMINI_SPEECH_SEED))
     }
 
     @Test fun watchHealthAndKeyChecksReadAsSettingsStatuses() {

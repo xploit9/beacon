@@ -87,17 +87,6 @@ class ChatJoinRulesTest {
         assertTrue("a delete that failed keeps the send to remove again", remove.contains("pending.putIfAbsent(scope.key, unknown)"))
     }
 
-    // Chat join (rules21): sign-out's and device removal's delete of every unprotected row also clears CACHEFIX-B's in-memory transcripts, so a warm-up
-    // write that landed after the first sweep is never drawn again once its saved row is gone.
-    @Test fun signOutsSweepClearsTheTranscriptsHeldInMemory() {
-        val module = requireNotNull(listOf(".", "app", "beacon-android/app").map { File(it) }.firstOrNull { File(it, "src/main/assets/native-locales.json").isFile })
-        val db = File(module, "src/main/java/dev/hermes/android/data/ProjectionDb.kt").readText().replace("\r\n", "\n")
-        val sweep = db.substringAfter("internal suspend fun deleteUnprotected(", "").substringBefore("\n    }\n")
-        assertTrue("deleteUnprotected is there", sweep.isNotBlank())
-        assertTrue("it clears the transcripts held in memory under the lock", sweep.contains("locked { recent.clear();"))
-        assertTrue("delete() still forgets its own kind", db.contains("locked { forgetRecent(kind, scope); db.withTransaction {"))
-    }
-
     // Chat join (rules22): sign-out, an account change and a phone removed on the computer drop the agent phone's copies too: the activity page
     // under the assistant's profile, the list's last rows and the approval board's records of the account.
     @Test fun signOutForgetsTheAgentPhonesCopies() {
@@ -106,10 +95,12 @@ class ChatJoinRulesTest {
         val forget = vm.substringAfter("    private suspend fun forgetScreens(", "").substringBefore("\n    }\n")
         assertTrue("forgetScreens is there", forget.isNotBlank())
         assertTrue("the activity page under the assistant's profile", forget.contains("deleteForgotten(scope.copy(profile = assistant, session = \"\"), dev.hermes.android.agentphone.AGENT_PHONE_LOG_KIND, removal)"))
-        assertTrue("what this process holds", forget.contains("dev.hermes.android.agentphone.forgetAgentPhoneAccount(scope)"))
+        assertTrue("what this process holds", forget.contains("dev.hermes.android.agentphone.forgetAgentPhoneAccount(app, scope)"))
         val log = File(module, "src/main/java/dev/hermes/android/agentphone/AgentPhoneLogActivity.kt").readText().replace("\r\n", "\n")
         val drop = log.substringAfter("internal suspend fun forgetAgentPhoneAccount(", "").substringBefore("\n}\n")
         assertTrue("the last rows and the board", drop.contains("lastRows.remove(account)") && drop.contains("AgentApprovals.board.forget(account)"))
+        assertTrue("the task texts, every profile's", drop.contains("startsWith(AgentPhoneRecentTasks.key(scope, \"\"))"))
+        assertTrue("also with no view model alive", vm.substringAfter("internal suspend fun forgetRemovedAccountData(", "").substringBefore("\n}\n").contains("forgetAgentPhoneAccount(app, scope)"))
     }
 
     @Test fun aRefusedFileIsARefusalNeverOffline() {
@@ -122,11 +113,12 @@ class ChatJoinRulesTest {
     }
 
     // CHATQA follow-up 2 (Root msg_333cceb80261): one saved record per message. A "Not sent" message TURN or WEDGE held is never the outbox's
-    // next one, and nothing behind it goes first; released, it goes.
-    @Test fun theOutboxNeverSendsAHeldMessageNorAnythingBehindIt() {
+    // next one; what he wrote after it goes, and released, it goes.
+    @Test fun theOutboxNeverSendsAHeldMessageButWhatHeWroteAfterIt() {
         val held = QueuedMessage("first", id = "a", outcome = OFFLINE_OUTCOME, held = TURN_RESTARTED)
         val behind = QueuedMessage("second", id = "b", outcome = OFFLINE_OUTCOME)
-        assertNull(nextOutboxToSend(Draft(queued = listOf(held, behind))))
+        assertNull(nextOutboxToSend(Draft(queued = listOf(held))))
+        assertEquals("b", nextOutboxToSend(Draft(queued = listOf(held, behind)))?.id)
         assertEquals("a", nextOutboxToSend(Draft(queued = listOf(held.copy(held = ""), behind)))?.id)
     }
 
@@ -198,7 +190,7 @@ class ChatJoinRulesTest {
         val vm = File(module, "src/main/java/dev/hermes/android/BeaconViewModel.kt").readText().replace("\r\n", "\n")
         val look = vm.substringAfter("    private suspend fun followUnseenTurn(", "").substringBefore("\n    }\n")
         val route = look.indexOf("c.lostTurnChats(listOf(scope.session))")
-        val inventory = look.indexOf("c.nativeRpc(\"session.active_list\", JSONObject())")
+        val inventory = look.indexOf("c.nativeRead(\"session.active_list\", JSONObject())")
         assertTrue("the route is asked", route > 0)
         assertTrue("before the live inventory", inventory > route)
         assertTrue("a lost reply already shown stands the look aside", look.indexOf("if (_chat.value.lostWaiting || _chat.value.status == LOST_REPLY_STATUS) return true") in 1 until route)

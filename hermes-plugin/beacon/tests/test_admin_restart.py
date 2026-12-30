@@ -36,7 +36,7 @@ def test_the_route_answers_with_a_restart_id_then_hands_off_to_the_helper(harnes
     assert response.status_code == 200
     body = response.json()
     assert body['restart_started'] is True and len(body['restart_id']) == 32
-    assert seen['begin'][0][0] == home and seen['begin'][0][2] == 'default'
+    assert seen['begin'][0][0] == home and seen['begin'][0][2] is None
     [spec] = seen['handed']
     assert spec['id'] == body['restart_id'] and spec['home'] == str(home)
 
@@ -48,6 +48,20 @@ def test_a_call_in_progress_refuses_the_restart_before_anything_is_recorded(harn
     response = client.post(BASE, json={})
     assert response.status_code == 409 and 'call' in response.json()['detail']
     assert not seen['begin'] and not seen['handed'] and not module.status_path(home).exists()
+
+
+@pytest.mark.parametrize('params, expected', [
+    ({'beacon_profile': 'work', 'profile': 'default'}, 'work'),
+    ({'profile': 'work'}, 'work'),
+    ({'beacon_profile': 'outside'}, None),
+])
+def test_the_helper_probes_the_authorized_request_profile(harness, restarter, params, expected):
+    _, client, cfg, _, _ = harness
+    cfg['profiles'] = ['default', 'work']
+    _, seen, _ = restarter
+    assert client.post(BASE, params=params, json={}).json()['restart_started'] is True
+    [spec] = seen['handed']
+    assert spec['profile'] == expected
 
 
 def test_a_hermes_that_is_working_is_restarted_anyway_when_the_owner_asks(harness, restarter):

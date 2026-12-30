@@ -1,6 +1,7 @@
 package dev.hermes.android
 
 import android.content.ContentValues
+import android.content.Intent
 import android.net.Uri
 import android.os.Bundle
 import android.provider.MediaStore
@@ -13,10 +14,7 @@ import dev.hermes.android.core.json
 import dev.hermes.android.core.rows
 import dev.hermes.android.core.string
 import dev.hermes.android.data.ChatAttachmentStore
-import dev.hermes.android.share.PendingShare
-import dev.hermes.android.share.ShareTarget
-import dev.hermes.android.share.SharedContent
-import dev.hermes.android.share.SharedIntake
+import dev.hermes.android.share.*
 import dev.hermes.android.voice.DemoCallSignIn
 import kotlinx.coroutines.*
 import org.junit.Assert.assertEquals
@@ -77,13 +75,16 @@ class DocumentSendLiveDeviceTest {
         status("document_check_files", "pdf=${pdf.size} sha256=${sha256(pdf)} docx=${docx.size} sha256=${sha256(docx)} big=${big.size} heap_max=${runtime.maxMemory() / (1024 * 1024)} MiB")
         val made = mutableListOf<Uri>()
         var keptCopy: java.io.File? = null
+        var docxShare = ""
         var id = ""
+        var account: dev.hermes.android.core.Scope? = null
         try {
             withTimeout(90_000) { while (!(vm.ui.value.connected && vm.client != null && !vm.ui.value.restoringSession)) delay(100) }
             val previous = vm.chat.value.sessionId
             withContext(Dispatchers.Main.immediate) { vm.newChat(json("title" to title, "request_id" to request)) }.join()
             withTimeout(30_000) { while (!(vm.chat.value.sessionId.isNotBlank() && vm.chat.value.sessionId != previous && vm.chat.value.projectionReady && !vm.ui.value.newChatOpening)) delay(100) }
             id = vm.chat.value.sessionId
+            account = withContext(Dispatchers.Main.immediate) { vm.client?.scope }?.copy(profile = "", session = "")
             val text = "Synthetic document check $tag"
             withContext(Dispatchers.Main.immediate) { vm.composer(TextFieldValue(text)) }
             // 1. Over Hermes' own image cap (25 MiB, advertised by the plugin): refused when picked, the real limit in its line, the typed text kept.
@@ -96,9 +97,13 @@ class DocumentSendLiveDeviceTest {
             assertEquals(text, vm.composer.value.text)
             assertTrue(vm.attachments.value.none { it.string("name") == bigName })
             withContext(Dispatchers.Main.immediate) { vm.dismissAttachmentPreparation(refused!!.string("id")) }
-            // 2. The .docx through the share sheet's hand-off into this chat (the chooser offers it; the app claims it and attaches it).
+            // 2. The .docx through the share sheet's path into this chat: copied beside the app's files and written down, then delivered.
             val docxUri = document(docxName, docxMime, docx).also(made::add)
-            SharedIntake.offer(PendingShare(ShareTarget.Chat(id), SharedContent("", listOf(docxUri.toString()), onlyImages = false), System.currentTimeMillis()))
+            docxShare = "docx-share-$tag"
+            assertTrue("the share is written down", saveShare(app, SharedContent("", listOf(docxUri.toString()), onlyImages = false), ShareTarget.Chat(id), docxShare))
+            withContext(Dispatchers.Main.immediate) {
+                rule.activity.startActivity(Intent(rule.activity, BeaconActivity::class.java).addFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP).putExtra(SHARE_ID_EXTRA, docxShare))
+            }
             withTimeout(60_000) { while (vm.attachments.value.none { it.string("name") == docxName }) delay(100) }
             // 3. The 25 MiB PDF through the attach button's path: kept on the phone as a file, no base64 in the draft.
             val pdfUri = document(pdfName, pdfMime, pdf).also(made::add)
@@ -180,6 +185,11 @@ class DocumentSendLiveDeviceTest {
                 ok
             } == true }.getOrDefault(false)
             made.forEach { runCatching { app.contentResolver.delete(it, null, null) } }
+            // A share that never reached this chat must not follow the next case into it.
+            if (docxShare.isNotBlank()) runCatching { account?.let { owner ->
+                app.cache.read(owner, sharedDraftKind(docxShare))?.let(SharedDraft::decode)?.draft?.attachments?.forEach(ChatAttachmentStore::delete)
+                app.cache.edit { dropSharedDraft(owner, docxShare) }
+            } }
             val keptLeft = keptCopy?.exists() == true
             keptCopy?.delete()
             status("document_check_cleanup", "title='$title' id=$chat deleted=$deleted kept_copy_left_after_send=$keptLeft notice='${vm.ui.value.notice.take(120)}'")

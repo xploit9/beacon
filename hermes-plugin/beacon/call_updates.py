@@ -9,8 +9,6 @@ import hashlib
 import json
 import time
 
-DDL = '''CREATE TABLE IF NOT EXISTS call_updates(call_id TEXT NOT NULL,seq INTEGER NOT NULL,type TEXT NOT NULL,key TEXT NOT NULL,
-    payload TEXT NOT NULL,at REAL NOT NULL,state TEXT NOT NULL DEFAULT '',PRIMARY KEY(call_id,seq))'''
 PAGE = 64
 RETAIN = 512
 _GROUP = "CASE type WHEN 'approval' THEN 'receipt' ELSE type END"

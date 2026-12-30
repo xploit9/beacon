@@ -52,6 +52,7 @@ class NativePairingTest {
     /** The pairing prefs as the app keeps them: a device id per account, and the removal flags beside it. */
     private class PairingPrefs {
         val values = mutableMapOf<String, Any>()
+        var full = false
         val prefs = java.lang.reflect.Proxy.newProxyInstance(android.content.SharedPreferences::class.java.classLoader,
             arrayOf(android.content.SharedPreferences::class.java)) { _, method, args ->
             when (method.name) {
@@ -65,7 +66,7 @@ class NativePairingTest {
                         when (edit.name) {
                             "putString", "putBoolean" -> { writes[inputs!![0] as String] = inputs[1]; editor }
                             "remove" -> { writes[inputs!![0] as String] = null; editor }
-                            "commit" -> { writes.forEach { (key, value) -> if (value == null) values.remove(key) else values[key] = value }; true }
+                            "commit" -> if (full) false else { writes.forEach { (key, value) -> if (value == null) values.remove(key) else values[key] = value }; true }
                             else -> error("Unexpected editor operation: ${edit.name}")
                         }
                     } as android.content.SharedPreferences.Editor
@@ -78,6 +79,25 @@ class NativePairingTest {
             override fun getApplicationContext(): android.content.Context = this
             override fun getSharedPreferences(ignored: String, mode: Int) = prefs
         }
+    }
+
+    /** On a full phone the id would be back after a restart, so it stays good: with no id taken, the sign-out sends Hermes no DELETE. */
+    @Test fun aSignOutThatCannotForgetTheIdKeepsIt() {
+        val scope = dev.hermes.android.core.Scope("https://native.example", "alice", "default", nativeProvider = "basic")
+        val prefs = PairingPrefs()
+        prefs.values[NativePairing.accountKey(scope)] = "phone-1"
+        val generations = linkGenerations()
+        val key = NativePairing.unlinkedKey(scope)
+        val previousGeneration = generations[key]
+        try {
+            prefs.full = true
+            assertNull(NativePairing.takeDeviceId(prefs.context, scope))
+            assertEquals("phone-1", NativePairing.deviceId(prefs.context, scope))
+            prefs.full = false
+            assertEquals("phone-1", NativePairing.takeDeviceId(prefs.context, scope))
+            assertNull(NativePairing.deviceId(prefs.context, scope))
+            assertNull("and it is no removal", prefs.values[key])
+        } finally { if (previousGeneration == null) generations.remove(key) else generations[key] = previousGeneration }
     }
 
     private fun pairingStore() = NativePairing::class.java.getDeclaredField("store").apply { isAccessible = true }
@@ -115,6 +135,7 @@ class NativePairingTest {
             prefs.values[NativePairing.accountKey(scope)] = "phone-2"
             generations[key] = Any()
             assertFalse("a link captured before the removal is not relinked by the link after it", captured.relinked())
+            assertFalse("and it lets nothing through", captured.renewed().ifCurrent {})
 
             // What relinked() is for: the first link the phone makes for the sign-in already on the wire.
             prefs.values.remove(NativePairing.accountKey(scope))
@@ -124,6 +145,32 @@ class NativePairingTest {
             prefs.values[NativePairing.accountKey(scope)] = "phone-3"
             generations[key] = Any()
             assertTrue("the first link the phone makes for this sign-in keeps its turn-on", first.relinked())
+            assertEquals("phone-3", first.renewed().deviceId)
+            assertTrue("what was asked before it may still land", first.renewed().ifCurrent {})
+        } finally {
+            store.set(NativePairing, previousStore)
+            if (previousGeneration == null) generations.remove(key) else generations[key] = previousGeneration
+        }
+    }
+
+    @Test fun aRemovalPermitSurvivesItsOwnUnlinkAndDiesOnARelink() {
+        val scope = dev.hermes.android.core.Scope("https://native.example", "alice", "default", nativeProvider = "basic")
+        val prefs = PairingPrefs()
+        val key = NativePairing.unlinkedKey(scope)
+        val store = pairingStore()
+        val previousStore = store.get(NativePairing)
+        val generations = linkGenerations()
+        val previousGeneration = generations[key]
+        try {
+            prefs.values[NativePairing.accountKey(scope)] = "phone-1"
+            store.set(NativePairing, prefs.prefs)
+            val permit = NativePairing.capture(scope).removalPermit()
+            assertTrue("the removed link still unlinks itself", permit { NativePairing.clearDeviceId(prefs.context, scope) })
+            var cleaned = 0
+            assertTrue("the removed link's own cleanup still runs", permit { cleaned++ })
+            assertEquals(1, cleaned)
+            generations[key] = Any()
+            assertFalse("a replacement link fences the old cleanup out", permit { error("stale removal") })
         } finally {
             store.set(NativePairing, previousStore)
             if (previousGeneration == null) generations.remove(key) else generations[key] = previousGeneration

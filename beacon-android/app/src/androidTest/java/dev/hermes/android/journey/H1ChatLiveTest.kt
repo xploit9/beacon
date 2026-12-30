@@ -21,6 +21,7 @@ import dev.hermes.android.loginLiveTest
 import dev.hermes.android.openSteer
 import dev.hermes.android.preferences
 import dev.hermes.android.push.KeepConnectedService
+import dev.hermes.android.push.isQuiet
 import kotlinx.coroutines.*
 import org.json.JSONArray
 import org.json.JSONObject
@@ -181,7 +182,7 @@ class H1ChatLiveTest {
             val watch = launch(Dispatchers.Default) {
                 while (isActive) {
                     manager.activeNotifications.filter { it.id == 1 && it.packageName == app.packageName }.forEach {
-                        seen.putIfAbsent("${it.tag}:${it.postTime}", JSONObject().put("tag", it.tag).put("quiet", it.notification.groupAlertBehavior == Notification.GROUP_ALERT_SUMMARY)
+                        seen.putIfAbsent("${it.tag}:${it.postTime}", JSONObject().put("tag", it.tag).put("quiet", it.notification.isQuiet)
                             .put("title", it.notification.extras.getCharSequence(Notification.EXTRA_TITLE)?.toString().orEmpty()).put("at", System.currentTimeMillis()))
                     }
                     delay(50)

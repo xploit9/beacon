@@ -38,6 +38,28 @@ class NativeVisualDeviceTest {
             fail.invoke(capture,1L,"Duplicate startup failure");assertEquals(1,reports.get())
         } finally { capture.stop() }
     }
+    /** 28 Dec, live: a mirrored screen draws only when it changes; a page he read for eight seconds ended the share, and the last change within a second was never sent. */
+    @Test fun aStillSharedScreenStaysSharedAndItsLastChangeIsSent() = kotlinx.coroutines.runBlocking {
+        val context=androidx.test.core.app.ApplicationProvider.getApplicationContext<android.content.Context>()
+        val thread=android.os.HandlerThread("Screen mirror test").apply { start() }
+        val sent=java.util.concurrent.CopyOnWriteArrayList<Int>();val faults=java.util.concurrent.CopyOnWriteArrayList<String>()
+        val capture=NativeVisual(context,android.os.Handler(thread.looper),{true},{ bytes,_,_ ->
+            val shown=android.graphics.BitmapFactory.decodeByteArray(bytes,0,bytes.size);val pixel=shown.getPixel(shown.width/2,shown.height/2)
+            sent+=if(android.graphics.Color.red(pixel)>android.graphics.Color.blue(pixel)) android.graphics.Color.RED else android.graphics.Color.BLUE;shown.recycle()
+        },{faults+=it},{})
+        val images=android.media.ImageReader.newInstance(640,960,android.graphics.PixelFormat.RGBA_8888,3)
+        fun draw(color:Int) { val canvas=images.surface.lockCanvas(null);canvas.drawColor(color);images.surface.unlockCanvasAndPost(canvas) }
+        try {
+            capture.mirror(0L,images)
+            draw(android.graphics.Color.RED);kotlinx.coroutines.delay(300);draw(android.graphics.Color.BLUE)
+            kotlinx.coroutines.delay(2500)
+            assertEquals("the last change is sent when its turn comes, and only once",listOf(android.graphics.Color.RED,android.graphics.Color.BLUE),sent.toList())
+            kotlinx.coroutines.delay(10000)
+            assertTrue("a still page is no fault: $faults",faults.isEmpty())
+            assertTrue("and is sent again now and then: $sent",sent.size in 3..5&&sent.drop(1).all { it==android.graphics.Color.BLUE })
+        } finally { capture.stop();images.close();thread.quitSafely();thread.join(2000) }
+    }
+
     @Test fun cameraSurfaceDeliversManyPreviewFramesPerProviderSampleAndCloses() = kotlinx.coroutines.runBlocking {
         val context=androidx.test.core.app.ApplicationProvider.getApplicationContext<android.content.Context>()
         check(context.packageName.endsWith(".debug"))
@@ -89,6 +111,23 @@ class NativeVisualDeviceTest {
             permitted.set(false)
             try { capture.stop() } finally { thread.quitSafely();thread.join(2000) }
         }
+    }
+
+    /** 28 Dec, live: opening the chat during a call took the camera's picture off the screen while the camera was set up for it, and that ended the share. */
+    @Test fun theCameraGoesOnWhenItsPictureLeftTheScreenMeanwhile() = kotlinx.coroutines.runBlocking {
+        val context=androidx.test.core.app.ApplicationProvider.getApplicationContext<android.content.Context>()
+        check(context.checkSelfPermission(android.Manifest.permission.CAMERA)==android.content.pm.PackageManager.PERMISSION_GRANTED)
+        val thread=android.os.HandlerThread("Camera without picture test").apply { start() }
+        val samples=java.util.concurrent.atomic.AtomicInteger();val faults=java.util.concurrent.ConcurrentLinkedQueue<String>()
+        val capture=NativeVisual(context,android.os.Handler(thread.looper),{true},{_,bitmap,_ -> samples.incrementAndGet();bitmap?.recycle() },{faults.add(it)},{})
+        val gone=android.graphics.SurfaceTexture(0).apply { release() }
+        try {
+            foreground.runOnUiThread { capture.preview(object:android.view.TextureView(context) { override fun getSurfaceTexture()=gone },true) }
+            capture.camera(false)
+            runCatching { foreground.waitUntil(8000) { samples.get()>=2||faults.isNotEmpty() } }
+            assertTrue("the share goes on: $faults",faults.isEmpty())
+            assertTrue("and Beacon still gets pictures",samples.get()>=2)
+        } finally { capture.stop();thread.quitSafely();thread.join(2000) }
     }
 
     @Test fun nativePreviewTransformCentersRotatesAndMirrors() {

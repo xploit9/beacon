@@ -6,6 +6,7 @@ names and HTTP addresses. A Hermes release that renames any of them fails here f
 shortcut: addresses are compared by path, not HTTP verb (the app often picks the verb at run time); add verbs if Hermes changes one.
 """
 import importlib.util
+import inspect
 import os
 import re
 import json
@@ -78,6 +79,17 @@ def test_every_hermes_name_the_plugin_uses_exists(hermes):
     assert compat.missing(compat.needs(), hermes) == []
 
 
+def test_sessions_only_accepts_the_health_gateway_arguments(hermes):
+    source = hermes / 'gateway' / 'run_sessions_only.py'
+    if not source.is_file():
+        pytest.skip('This Hermes source has no optional gateway.run_sessions_only module')
+    # Load the selected file: the current venv can expose its module even with an older PYTHONPATH.
+    spec = importlib.util.spec_from_file_location('gateway.run_sessions_only', source)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    inspect.signature(module.owner_is_sessions_only).bind(Path('.'), expected_pid=1)
+
+
 def test_startup_does_not_report_the_optional_voice_validator_as_a_missing_hermes_name(hermes, monkeypatch):
     monkeypatch.setitem(sys.modules, 'jsonschema', None)
     compat = _compat()
@@ -106,6 +118,22 @@ def test_every_private_hermes_name_is_documented():
     assert {compat.documented(finding.split(' ', 1)[1]) for finding in actual} == set(documented)
 
 
+def test_missing_optional_estop_is_not_an_incompatibility(tmp_path):
+    compat = _compat()
+    missing = compat.missing_private(compat.Source(tmp_path), compat.needs())
+    assert not any(gap.startswith('agent.estop.get_state ') for gap in missing)
+
+
+def test_missing_optional_automation_is_not_an_incompatibility(tmp_path):
+    compat = _compat()
+    missing = compat.missing_private(compat.Source(tmp_path), compat.needs())
+    for name in ('hermes_cli.loops.LoopState', 'hermes_cli.loops.response_signals_complete', 'hermes_cli.heartbeat.HeartbeatState',
+                 'tui_gateway.methods_session_control._safe_loop_snapshot',
+                 'tui_gateway.methods_session_control._safe_heartbeat_snapshot', 'gateway.restart_when_idle.cancel_update_pause',
+                 'hermes_cli.web_server_gateway._gateway_subcommand', 'hermes_cli.web_server_gateway._profile_action_environment'):
+        assert not any(gap.startswith(name + ' ') for gap in missing)
+
+
 def test_kept_gateway_control_name_is_reported_with_its_feature(tmp_path):
     compat = _compat()
     (tmp_path / 'gateway').mkdir()
@@ -114,7 +142,10 @@ def test_kept_gateway_control_name_is_reported_with_its_feature(tmp_path):
     assert ('gateway.control_socket.query_gateway_control (Gateway restart, update and plugin administration)'
             in compat.missing_private(compat.Source(tmp_path)))
     module.write_text('def query_gateway_control(): pass\n', encoding='utf-8')
-    assert not any('gateway.control_socket.query_gateway_control' in gap
+    assert not any(gap.split(' ', 1)[0] == 'gateway.control_socket.query_gateway_control'
+                   for gap in compat.missing_private(compat.Source(tmp_path)))
+    module.write_text('def query_gateway_control_checked(): pass\n', encoding='utf-8')
+    assert not any(gap.split(' ', 1)[0] == 'gateway.control_socket.query_gateway_control_checked'
                    for gap in compat.missing_private(compat.Source(tmp_path)))
 
 
@@ -132,7 +163,7 @@ def test_startup_records_the_private_contract_once_even_when_both_entry_points_c
     reads = []
     monkeypatch.setattr(compat, 'hermes_source', lambda: hermes)
     monkeypatch.setattr(compat, 'requirements_and_hooks', lambda: reads.append('parse') or ([], []))
-    monkeypatch.setattr(compat, 'missing_private', lambda source: [gap])
+    monkeypatch.setattr(compat, 'missing_private', lambda source, requirements=(): [gap])
     assert compat.observed_status()['state'] == 'unknown'
     compat.check_hermes()
     compat.check_hermes()
@@ -156,7 +187,7 @@ def test_startup_names_unmounted_and_renamed_native_routes(tmp_path, monkeypatch
     )
     monkeypatch.setattr(compat, 'hermes_source', lambda: tmp_path)
     monkeypatch.setattr(compat, 'requirements_and_hooks', lambda: ([], []))
-    monkeypatch.setattr(compat, 'missing_private', lambda source: [])
+    monkeypatch.setattr(compat, 'missing_private', lambda source, requirements=(): [])
     monkeypatch.setattr(compat, 'missing_hooks', lambda *args: [])
     compat.check_hermes()
     status = compat.observed_status()
@@ -166,18 +197,36 @@ def test_startup_names_unmounted_and_renamed_native_routes(tmp_path, monkeypatch
         assert route in caplog.text
 
 
+def test_a_private_name_the_plugin_reads_only_when_hermes_has_it_is_not_a_gap(tmp_path):
+    # 316: an older Hermes has no sessions-only mode. Its import is guarded, so the mode is reported as unknown rather than as a gap:
+    # naming the name here would tell the owner to update Beacon for a feature that fails open and shows nothing.
+    compat = _compat()
+    gateway = tmp_path / 'gateway'
+    gateway.mkdir()
+    (gateway / 'status.py').write_text('', encoding='utf-8')
+    (gateway / 'run_sessions_only.py').write_text('def owner_is_sessions_only(home): return False\n', encoding='utf-8')
+    (tmp_path / 'health_api.py').write_text(
+        'def _sessions_only():\n'
+        '    try:\n'
+        '        from gateway.run_sessions_only import owner_is_sessions_only\n'
+        '    except ImportError:\n'
+        '        return None\n'
+        '    return owner_is_sessions_only("home")\n', encoding='utf-8')
+    requirements = compat.needs(tmp_path)
+    assert [entry[1] for group in requirements for entry in group if entry[4]] == ['owner_is_sessions_only']
+    (gateway / 'run_sessions_only.py').unlink()
+    assert not any('owner_is_sessions_only' in gap
+                   for gap in compat.missing_private(compat.Source(tmp_path), requirements))
+
+
 def test_the_mcp_package_layout_reports_a_missing_packaged_binding(tmp_path):
     compat = _compat()
     package = tmp_path / 'tools' / 'mcp'
     package.mkdir(parents=True)
     (package / '__init__.py').touch()
     (package / 'client.py').touch()
-    (tmp_path / 'tools' / 'mcp_tool_config.py').write_text(
-        'def _load_mcp_config(): return {}\n', encoding='utf-8',
-    )
     missing = compat.missing_private(compat.Source(tmp_path))
     assert any(entry.startswith('tools.mcp.config._load_mcp_config ') for entry in missing)
-    assert not any(entry.startswith('tools.mcp_tool ') for entry in missing)
 
 
 def test_startup_checks_parse_each_plugin_file_once(tmp_path, monkeypatch):
@@ -328,6 +377,14 @@ def test_every_native_method_the_app_calls_exists(hermes, app_source):
     assert sorted(methods - registered) == []
 
 
+def _optional_routes(app_source):
+    """The routes the app calls only when Hermes' own answer says it can (app: NativeOperationPolicy.optionalHermesRoutes).
+    Such a route must exist on the Hermes that has the feature and may be absent on an older one, so it is not a gap there — the
+    same way a guarded private import is not (see test_a_private_name_the_plugin_reads_only_when_hermes_has_it_is_not_a_gap)."""
+    match = re.search(r'internal val optionalHermesRoutes = setOf\((.*?)\n\)', app_source, re.S)
+    return set(re.findall(r'"(/api/[^"]+)"', match.group(1))) if match else set()
+
+
 def test_every_http_address_the_app_calls_exists(hermes, app_source):
     called = set(re.findall(r'\b(?:nativeGet|nativeRequest|get|post|request)\(\s*"(/api/[^"(]+)"', app_source))
     # Addresses dispatched by the app's native adapter never reach Hermes over HTTP.
@@ -338,10 +395,17 @@ def test_every_http_address_the_app_calls_exists(hermes, app_source):
     prefixes = re.findall(r'\bif\s*\(path\.startsWith\("(/api/[^"]+)"\)\)\s*\{\s*'
                           r'require\(method\s*==\s*"GET"\)\s*\{[^}]*\}\s*return\s+(\w+)\(', native)
     virtual |= {path for path in called for prefix, handler in prefixes if handler in handlers and path.startswith(prefix)}
+    # A one-line dispatch to the app's own schedules adapter (NativeSchedules.call) is adapter-local too: it maps
+    # the virtual /api/crons addresses to Hermes' cron routes and never forwards them over HTTP. An HTTP verb call
+    # through the client (c.get, c.post, ...) does not match and stays checked.
+    adapter_prefixes = re.findall(r'\bif\s*\(path\.startsWith\("(/api/[^"]+)"\)\)\s*return\s+'
+                                  r'(?:[\w.]+\.)?NativeSchedules\([^)]*\)\.call\(\s*path\b', native)
+    virtual |= {path for path in called for prefix in adapter_prefixes if path.startswith(prefix)}
     hermes_routes = _routes(list(hermes.joinpath('hermes_cli').rglob('*.py')))
     beacon_routes = _beacon_routes()
+    optional = _optional_routes(app_source)
     gone = []
-    for path in sorted(called - virtual):
+    for path in sorted(called - virtual - optional):
         bundled = re.match(r'/api/plugins/([a-z_-]+)/', path)
         if path.startswith('/api/plugins/beacon/'):
             routes = beacon_routes
@@ -360,6 +424,32 @@ def test_native_prefix_dispatch_does_not_hide_a_missing_http_address(hermes, app
     missing = '/api/mobile/receipts-renamed/$submission'
     with pytest.raises(AssertionError, match=re.escape(missing)):
         test_every_http_address_the_app_calls_exists(hermes, app_source + f'\nc.get("{missing}")')
+
+
+
+def test_an_optional_route_is_read_from_the_apps_own_declaration(app_source):
+    # Red on the older Hermes first: before this declaration, /api/hermes/update/cancel (idea 241) was reported as a gap there.
+    declared = _optional_routes(app_source)
+    assert declared == {'/api/hermes/update/cancel'}
+    called = set(re.findall(r'\b(?:nativeGet|nativeRequest|get|post|request)\(\s*"(/api/[^"(]+)"', app_source))
+    assert declared <= called, 'a declared optional route the app never calls is a dead declaration'
+    assert _optional_routes('c.get("/api/hermes/update/cancel")') == set(), 'without the declaration the route is still checked'
+
+
+def test_settings_read_surfaces_and_plugin_route_exist_in_each_hermes_source(hermes, app_source):
+    """The settings read is guarded, not a new optional declaration: both supported Hermes trees expose both
+    Hermes routes and the optional plugin route, while a source without either route still fails open."""
+    compat = _compat()
+    source = compat.Source(hermes)
+    assert source.has('hermes_cli.web_routers.models', 'get_auxiliary_models')
+    assert source.has('hermes_cli.web_routers.config_env', 'get_config')
+    models = _text(hermes, 'hermes_cli', 'web_routers', 'models.py')
+    config = _text(hermes, 'hermes_cli', 'web_routers', 'config_env.py')
+    assert re.search(r'@\w+\.get\(\s*[\'"]/api/model/auxiliary[\'"]', models)
+    assert re.search(r'@\w+\.get\(\s*[\'"]/api/config[\'"]', config)
+    assert '/api/plugins/beacon/mobile/hermes-settings' in _beacon_routes()
+    assert '"/api/plugins/beacon/mobile/hermes-settings"' in app_source
+    assert 'hermes_settings_api' in (PLUGIN / 'dashboard' / 'plugin_api.py').read_text(encoding='utf-8')
 
 
 def _needs_of(source):
@@ -408,33 +498,21 @@ def read_yaml(path):
     assert (('yaml', None, 'safe_load', True),) in needs, 'an attribute of a fallback-only import is optional, as the import is'
 
 
-def test_the_interrupt_check_reads_the_new_hermes_module_first(monkeypatch):
+def test_the_interrupt_check_reads_the_hermes_module(monkeypatch):
     compat = _compat()
-    context, interrupt = types.ModuleType('tools.context'), types.ModuleType('tools.interrupt')
+    context = types.ModuleType('tools.context')
     context.is_interrupted = lambda: True
-    interrupt.is_interrupted = lambda: False
     monkeypatch.setitem(sys.modules, 'tools.context', context)
-    monkeypatch.setitem(sys.modules, 'tools.interrupt', interrupt)
-    assert compat.is_interrupted() is True
-
-
-def test_the_interrupt_check_falls_back_to_the_old_hermes_module(monkeypatch):
-    compat = _compat()
-    interrupt = types.ModuleType('tools.interrupt')
-    interrupt.is_interrupted = lambda: True
-    monkeypatch.setitem(sys.modules, 'tools.context', None)  # this Hermes has no tools.context
-    monkeypatch.setitem(sys.modules, 'tools.interrupt', interrupt)
     assert compat.is_interrupted() is True
 
 
 def test_the_interrupt_check_fails_open_when_hermes_has_neither_module(monkeypatch):
     compat = _compat()
     monkeypatch.setitem(sys.modules, 'tools.context', None)
-    monkeypatch.setitem(sys.modules, 'tools.interrupt', None)
     assert compat.is_interrupted() is False
 
 
-def test_the_interrupt_private_name_accepts_either_hermes_module(tmp_path):
+def test_the_interrupt_private_name_reads_the_context_module(tmp_path):
     compat = _compat()
     tools = tmp_path / 'tools'
     tools.mkdir()
@@ -442,9 +520,6 @@ def test_the_interrupt_private_name_accepts_either_hermes_module(tmp_path):
     (tools / 'context.py').write_text('def is_interrupted():\n    return False\n', encoding='utf-8')
     assert gaps() == []
     (tools / 'context.py').unlink()
-    (tools / 'interrupt.py').write_text('def is_interrupted():\n    return False\n', encoding='utf-8')
-    assert gaps() == []
-    (tools / 'interrupt.py').unlink()
     assert gaps() == ['tools.context.is_interrupted (Approval, clarification and cancellation)']
 
 
@@ -503,6 +578,11 @@ def test_the_profile_enable_names_are_watched_and_exist(hermes):
     assert PROFILE_ENABLE_NAMES <= watched, sorted(PROFILE_ENABLE_NAMES - watched)
     scope = [entry for group in groups for entry in group if entry[:2] == ('hermes_cli.web_server_profiles', '_config_profile_scope')]
     assert any(entry[3] == 'admin_api.py' for entry in scope), 'the scope helper the enable runs in is watched too'
+    activation = [entry for group in compat.needs() for entry in group
+                  if entry[:2] in (('hermes_cli.plugins_activation', 'load_and_go_live'),
+                                   ('hermes_cli.plugins_activation', 'reload_running_gateway'))]
+    assert {entry[1] for entry in activation if entry[3] == 'admin_api.py'} == {'load_and_go_live', 'reload_running_gateway'}, \
+        'the live gateway load and reload are watched too'
     assert compat.missing(groups, hermes) == []
 
 
@@ -798,6 +878,18 @@ def test_hermes_still_announces_each_wait_on_the_owner_the_way_alerts_read_it(he
     assert 'human_input_request("approval"' in _hermes_text(hermes, 'tools', 'approval_gateway_wait.py')
 
 
+def test_hermes_asks_clarify_questions_one_card_at_a_time_and_keeps_the_batch_panel_one_request(hermes):
+    # observers._observe_prompts treats a later card in one open hook as proof the vanished card was answered or skipped.
+    runner = _hermes_text(hermes, 'gateway', 'run_turn_runner.py')
+    assert 'for index, entry in enumerate(questions):' in runner
+    assert 'answers[entry["qid"]] = None if raw == SKIPPED else raw' in runner
+    assert 'if raw == CANCELLED:' in runner and 'if not answered:' in runner
+    assert 'ask_clarify_batch(self, questions)' in runner
+    batch = _hermes_text(hermes, 'gateway', 'session_clarify_batch.py')
+    assert 'ask_viewer_result(live.event_stream, session_id, "clarify", {"questions": wire}' in batch
+    assert 'qids=[entry["qid"] for entry in questions]' in batch
+
+
 def test_alerts_read_how_long_hermes_waits_from_its_own_settings(hermes):
     # observers.human_wait_seconds: a renamed setting would quietly fall back to an hour, so the scan must see both names.
     compat = _compat()
@@ -805,3 +897,15 @@ def test_alerts_read_how_long_hermes_waits_from_its_own_settings(hermes):
     assert {(compat.documented(entry[0]), entry[1]) for group in groups for entry in group} >= {('tools.clarify_gateway', 'get_clarify_timeout'), ('tools.approval_context', '_get_approval_timeout')}
     assert compat.missing(groups, hermes) == []
     assert 'deadline = time.monotonic() + max(_ctx._get_approval_timeout()' in _hermes_text(hermes, 'tools', 'approval_gateway_wait.py')
+
+
+def test_a_hermes_without_suggested_schedules_is_not_a_gap(tmp_path):
+    # 236: the section fails open (503, the phone draws nothing), so its names are no reason to ask for a Beacon update.
+    compat = _compat()
+    (tmp_path / 'cron').mkdir()
+    (tmp_path / 'cron' / 'scheduler.py').write_text('', encoding='utf-8')
+    missing = compat.missing_private(compat.Source(tmp_path), compat.needs())
+    for name in ('cron.suggestions', 'cron.scheduler.CronSchedulerRegistrationError', 'hermes_cli.web_server_cron._cron_store_scope'):
+        assert not any(gap.startswith(name + ' ') for gap in missing)
+    # The Watch needs this one, so it stays reported.
+    assert any(gap.startswith('hermes_cli.web_server_cron._cron_profile_home ') for gap in missing)

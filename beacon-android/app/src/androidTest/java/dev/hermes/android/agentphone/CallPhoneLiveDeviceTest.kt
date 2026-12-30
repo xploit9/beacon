@@ -79,7 +79,7 @@ class CallPhoneLiveDeviceTest {
     /** The activity in front, and whether it is the full agent-phone emulator. */
     private fun frontActivity(): String = runCatching {
         val mgr = app.getSystemService(android.app.ActivityManager::class.java)
-        mgr.appTasks.joinToString(",") { it.taskInfo.topActivity?.className.orEmpty().substringAfterLast('.') }
+        mgr.appTasks.joinToString(",") { it.taskInfo?.topActivity?.className.orEmpty().substringAfterLast('.') }
     }.getOrElse { "unreadable" }
 
     private suspend fun awaitCall(timeoutMs: Long = 60_000): Boolean {
@@ -100,14 +100,14 @@ class CallPhoneLiveDeviceTest {
         withTimeout(90_000) { while (!(vm.ui.value.connected && vm.client != null && !vm.ui.value.restoringSession)) delay(100) }
         var callId = ""
         val voice = VoiceKeyStore(app)
-        val previousVoice = voice.settings()
+        val previousVoice = voice.settings(vm.ui.value.profile)
         try {
             // The call needs a key for the selected provider; this phone keeps one (its own), so select that provider as the owner would.
             if (voice.key(previousVoice.provider) == null) {
                 val withKey = listOf("gemini", "grok", "openai").firstOrNull { voice.key(it) != null }
                 record("voice_key", "provider=${previousVoice.provider} hasKey=false chosen=${withKey ?: "none"}")
                 checkNotNull(withKey) { "No voice provider key on this phone" }
-                voice.setSelection(voice.settings(withKey))
+                voice.setSelection(vm.ui.value.profile, voice.settings(vm.ui.value.profile, withKey))
             }
             // The Beacon tab, as the owner opens it, then that chat's own call button.
             withContext(kotlinx.coroutines.Dispatchers.Main.immediate) { vm.tab("Beacon") }
@@ -148,7 +148,7 @@ class CallPhoneLiveDeviceTest {
                 runCatching { app.calls.hangup() }
                 delay(3_000)
                 record("after_hangup", "active=${app.calls.state.value.active} state=${app.calls.state.value.state}")
-                runCatching { voice.setSelection(previousVoice) }
+                runCatching { voice.setSelection(vm.ui.value.profile, previousVoice) }
                 save()
             }
         }
@@ -164,13 +164,13 @@ class CallPhoneLiveDeviceTest {
         rule.runOnIdle { vm = ViewModelProvider(rule.activity)[BeaconViewModel::class.java] }
         withTimeout(90_000) { while (!(vm.ui.value.connected && vm.client != null && !vm.ui.value.restoringSession)) delay(100) }
         val voice = VoiceKeyStore(app)
-        val previousVoice = voice.settings()
+        val previousVoice = voice.settings(vm.ui.value.profile)
         var callId = ""
         try {
             if (voice.key(previousVoice.provider) == null) {
                 val withKey = listOf("gemini", "grok", "openai").firstOrNull { voice.key(it) != null }
                 checkNotNull(withKey) { "No voice provider key on this phone" }
-                voice.setSelection(voice.settings(withKey))
+                voice.setSelection(vm.ui.value.profile, voice.settings(vm.ui.value.profile, withKey))
             }
             withContext(kotlinx.coroutines.Dispatchers.Main.immediate) { vm.tab("Beacon") }
             withTimeout(60_000) { while (vm.ui.value.tab != "Beacon" || !vm.ui.value.connected) delay(200) }
@@ -200,7 +200,7 @@ class CallPhoneLiveDeviceTest {
             withContext(NonCancellable) {
                 runCatching { app.calls.hangup() }
                 delay(3_000)
-                runCatching { voice.setSelection(previousVoice) }
+                runCatching { voice.setSelection(vm.ui.value.profile, previousVoice) }
                 record("cleanup", "active=${app.calls.state.value.active}")
                 save()
             }
@@ -214,13 +214,13 @@ class CallPhoneLiveDeviceTest {
         rule.runOnIdle { vm = ViewModelProvider(rule.activity)[BeaconViewModel::class.java] }
         withTimeout(90_000) { while (!(vm.ui.value.connected && vm.client != null && !vm.ui.value.restoringSession)) delay(100) }
         val voice = VoiceKeyStore(app)
-        val previousVoice = voice.settings()
+        val previousVoice = voice.settings(vm.ui.value.profile)
         var callId = ""
         try {
             if (voice.key(previousVoice.provider) == null) {
                 val withKey = listOf("gemini", "grok", "openai").firstOrNull { voice.key(it) != null }
                 checkNotNull(withKey) { "No voice provider key on this phone" }
-                voice.setSelection(voice.settings(withKey))
+                voice.setSelection(vm.ui.value.profile, voice.settings(vm.ui.value.profile, withKey))
             }
             withContext(kotlinx.coroutines.Dispatchers.Main.immediate) { vm.tab("Beacon") }
             withTimeout(60_000) { while (vm.ui.value.tab != "Beacon" || !vm.ui.value.connected) delay(200) }
@@ -269,7 +269,7 @@ class CallPhoneLiveDeviceTest {
             withContext(NonCancellable) {
                 runCatching { app.calls.hangup() }
                 delay(3_000)
-                runCatching { voice.setSelection(previousVoice) }
+                runCatching { voice.setSelection(vm.ui.value.profile, previousVoice) }
                 record("cleanup", "active=${app.calls.state.value.active} front=${frontActivity()}")
                 save()
             }

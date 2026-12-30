@@ -33,8 +33,26 @@ _EXP_LABEL = re.compile(r'(?i)\bexp|mm\s*/\s*yy|valid (?:thru|through)|تاري�
 _CVC_VALUE = re.compile(r'\s*[0-9]{3,4}\s*')
 _EXP_VALUE = re.compile(r'\s*[0-9]{1,2}\s*/\s*(?:[0-9]{2}|[0-9]{4})\s*')
 _CODE_WORD = re.compile(r'(?i)code|otp|verification|verify|passcode|رمز')
-_CODE = re.compile(r'(?<![0-9])[0-9]{4,8}(?![0-9])')
-_PASSWORD_WORD = re.compile(r'(?i)password|passcode|كلمة المرور|كلمة السر')
+_CODE = re.compile(r'(?<![0-9])[0-9](?:[ -]?[0-9]){3,7}(?![0-9])')  # 4 to 8 digits, grouped with spaces or hyphens too
+# The word in each of the sixteen languages Beacon ships (native-locales.json), so a notification that names a password reads the
+# same wherever the owner's phone is set to. One list: a new language is one more alternative here.
+_PASSWORD_WORD = re.compile('(?i)' + '|'.join((
+    r'password|passcode',            # en
+    r'contraseña',                   # es
+    r'mot de passe',                 # fr
+    r'passwort|kennwort',            # de
+    r'senha',                        # pt
+    r'heslo',                        # cs
+    r'has[łl]o',                     # pl
+    r'пароль',                       # ru
+    r'şifre|parola',                 # tr
+    'كلمة المرور|كلمة السر',          # ar
+    r'パスワード',                     # ja
+    r'비밀번호',                       # ko
+    r'密码',                          # zh-Hans
+    r'密碼',                          # zh-Hant
+    r'mật khẩu',                     # vi
+)))
 _BOUNDS = re.compile(r'\[(-?\d+),(-?\d+)\]\[(-?\d+),(-?\d+)\]')
 _TEXT_ATTRS = ('text', 'content-desc')
 _DIGITS = re.compile(r'\d{1,8}')

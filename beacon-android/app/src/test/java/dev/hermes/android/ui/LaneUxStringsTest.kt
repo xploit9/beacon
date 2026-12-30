@@ -1,5 +1,10 @@
 package dev.hermes.android.ui
 
+import dev.hermes.android.data.ApiFailure
+import dev.hermes.android.data.RULE_WORDS_REFUSED_ERROR
+import dev.hermes.android.data.formErrorText
+import dev.hermes.android.data.wordsRefused
+import dev.hermes.android.voice.ScheduledCallback
 import org.json.JSONObject
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -61,6 +66,32 @@ class LaneUxStringsTest {
         assertTrue(ruleLimitReached(IllegalStateException("LIMIT")))
         assertFalse(ruleLimitReached(IllegalStateException("Unavailable")))
         assertFalse(ruleLimitReached(IllegalStateException()))
+    }
+
+    /** The sentences are the plugin's own, and 1.2.10 has the same: only a refusal of his words asks for other words. */
+    @Test fun onlyARuleRefusedForItsWordsAsksForOtherWords() {
+        val plugin = File(listOf(".", "app", "beacon-android/app").map(::File).first { File(it, "src/main/assets/native-locales.json").isFile }, "../../hermes-plugin/beacon")
+        fun refused(file: String, sentence: String): Boolean {
+            assertTrue("$file still says: $sentence", sentence in File(plugin, file).readText())
+            return wordsRefused(ApiFailure(400, sentence, plugin = true))
+        }
+        for (sentence in listOf("Invalid callback reason", "A callback reason must be a single line of plain text",
+            "Instruction-like text cannot be relayed as trusted call guidance", "Instruction-like text cannot be saved as a rule")) assertTrue(sentence, refused("observers.py", sentence))
+        // Nothing but emoji leaves no words.
+        assertTrue(refused("proactive.py", "Request text is required") && refused("callbacks.py", "Brief callback reason required"))
+        for (sentence in listOf("Proactive request limit reached", "This rule is already saved", "Request night must be a boolean", "source must be a name up to 80 characters"))
+            assertFalse(sentence, refused("proactive.py", sentence))
+        for (sentence in listOf("Callback request_id already used for another request", "Call ended before callback request was accepted", "Scheduled callbacks are disabled on the host"))
+            assertFalse(sentence, refused("callbacks.py", sentence))
+        for (line in listOf(RULE_WORDS_REFUSED_ERROR, dev.hermes.android.data.RULE_LENGTH_ERROR, "Couldn't save the rule. Try again.")) assertEquals("The form shows it as it is", line, formErrorText(IllegalStateException(line), ""))
+    }
+
+    /** Beacon 1.2.10 on Hermes takes letters, digits, spaces and a few ASCII signs in a reason; a vowel sign or an Arabic comma is refused, and with it the call back. */
+    @Test fun thePlainReasonOfACallBackPassesHermesInEveryLanguage() {
+        for (language in languages - "en") {
+            val words = catalog.getJSONObject(language).optString(normalized(ScheduledCallback.PLAIN_REASON))
+            assertTrue("$language: $words", Regex("[\\p{L}\\p{N} ,.']{5,240}").matches(java.text.Normalizer.normalize(words, java.text.Normalizer.Form.NFKC)))
+        }
     }
 
     @Test fun aRuleInTheListMayTakeSixLines() {

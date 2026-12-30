@@ -31,8 +31,10 @@ def drafts(harness, monkeypatch):
     module = sys.modules['beacon_email_drafts']
     module._SENDERS.clear()
     module._IDLE['until'] = 0.0
+    monkeypatch.setattr(module, 'UNDO_SECONDS', 0)
+    monkeypatch.setattr(module, 'UNDO_GRACE_SECONDS', 0, raising=False)
     monkeypatch.setattr(api.proactive, 'current_profile', lambda cfg: 'default')
-    monkeypatch.setattr(module, '_session_row', lambda profile, session: CHAT if session == 'chat' else {'user_id': 'basic:owner', 'source': 'cron'} if session == 'cron' else {'user_id': 'basic:other', 'source': 'tui'} if session == 'other' else None)
+    monkeypatch.setattr(sys.modules['beacon_phone_tools'], '_session_row', lambda profile, session: CHAT if session == 'chat' else {'user_id': 'basic:owner', 'source': 'cron'} if session == 'cron' else {'user_id': 'basic:other', 'source': 'tui'} if session == 'other' else None)
     return api, client, cfg, module
 
 
@@ -128,7 +130,7 @@ def test_a_draft_is_only_readable_by_its_owner_and_profile(drafts):
     assert get(client, draft_id, 'work').status_code == 404
     assert client.post(f'{BASE}/{draft_id}/revise?profile=work', json={'instruction': 'shorter', 'version': 1}).status_code == 404
     assert client.post(f'{BASE}/{draft_id}/send?profile=work', json={'version': 1}).status_code == 404
-    assert client.get(f'{BASE}/{draft_id}/history?profile=work').status_code == 404
+    assert client.post(f'{BASE}/{draft_id}/cancel?profile=work', json={'version': 1}).status_code == 404
     assert get(client, draft_id, 'stranger').status_code == 403
 
 

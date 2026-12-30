@@ -5,6 +5,15 @@ import org.junit.Assert.*
 import org.junit.Test
 
 class EditorDraftTest {
+    @Test fun aRefusedSaveKeepsTheOriginalRevisionForReviewAndUsesNoPathInItsNotice() {
+        val draft = editorDraftSnapshot("phone", "original", 3, 3, false)
+        val after = restoreEditorDraft(draft, "changed on computer")
+        assertEquals("phone", after.text)
+        assertEquals("original", after.base)
+        assertTrue(after.reviewRequired)
+        assertEquals("Couldn't confirm the save. Your edit is kept.", editorSaveError(readOnly = false))
+    }
+
     @Test fun cleanCheckpointNeverReplacesNewerServerContent() {
         assertNull(editorDraftSnapshot("old", "old", 1, 1, false))
         val oldClean = JSONObject().put("version", 1).put("text", "old").put("base", "old")

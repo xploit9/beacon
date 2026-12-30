@@ -227,8 +227,9 @@ def _github(path: str, accept: str) -> bytes:
 
 
 def _release_commit() -> tuple[str, str]:
-    """The commit the latest Beacon release was built from, found the way the app finds it, so the install runs exactly the published release,
-    and that release's version."""
+    """The latest Beacon release tag's commit and version, read from GitHub.
+
+    This PC path trusts GitHub, not Beacon's key: the script itself comes from unsigned main and the PC has no Beacon APK key."""
     try:
         release = json.loads(_github("/releases/latest", "application/vnd.github+json"))
         tag = release["tag_name"]
@@ -576,7 +577,7 @@ def _install(args: argparse.Namespace) -> int:
         _dry_run_summary(beacon_installed, running, _public_url(hermes, home, profile), _dashboard_port(hermes, home, profile))
         return 0
 
-    # Pinned like the app's own install and repair: Hermes refuses `plugins update` for a pinned plugin, and a pinned install is the published release.
+    # Hermes refuses `plugins update` for a pinned plugin; this PC path trusts GitHub, not Beacon's APK key.
     commit, release = _release_commit()
     if beacon_installed and _newer(plugins[PLUGIN], release):
         # An older release over a newer Beacon would be a downgrade (a candidate build, or a release not yet published here).

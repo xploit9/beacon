@@ -1,5 +1,12 @@
 package dev.hermes.android.ui
 
+import dev.hermes.android.data.COULDNT_FINISH_LINE
+import dev.hermes.android.data.MODEL_BUSY_ERROR
+import dev.hermes.android.data.MODEL_SIGN_IN_ERROR
+import dev.hermes.android.data.MODEL_TIMED_OUT_ERROR
+import dev.hermes.android.data.OUT_OF_CREDITS_ERROR
+import dev.hermes.android.data.SCHEDULE_PROVIDER_BLOCKED_LINE
+import dev.hermes.android.data.SCHEDULE_TOO_LONG_LINE
 import org.json.JSONObject
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -19,27 +26,92 @@ class VisualFixesV2bTest {
 
     // Item 3: a Failed chip shows a short reason.
 
-    @Test fun runErrorsFromAnAdapterUseTheDeliveryLine() {
-        assertEquals(dev.hermes.android.tasks.DELIVERY_FAILED_LINE, scheduleFailureReason(failed("live adapter send failed: That thread is no longer available")))
-        assertEquals(dev.hermes.android.tasks.DELIVERY_FAILED_LINE, scheduleFailureReason(failed("live adapter delivery to phone failed: That thread is no longer available")))
+    @Test fun theClosedScheduleCountIncludesTheDeliveryError() {
+        val gone = dev.hermes.android.data.CHAT_GONE_LINE
+        val maybe = dev.hermes.android.data.MAYBE_DELIVERED_LINE
+        val one = mapOf("phone:t" to gone)
+        assertEquals(null, scheduleCountFailure("phone:t", one, gone))
+        assertEquals(gone, scheduleCountFailure("phone:t2", one, gone))
+        assertEquals(maybe, scheduleCountFailure("phone:healthy", one, maybe))
+        assertEquals(maybe, scheduleCountFailure("phone:t", emptyMap(), maybe))
+        assertEquals(maybe, scheduleCountFailure("phone:t", one + ("phone:t2" to maybe), maybe))
+        assertTrue(source("TasksScreen.kt").contains("ScheduleDeliveryCount(chips.size - 1,"))
     }
 
-    @Test fun unrecognizedReasonsLeaveOnlyTheFailedChip() {
+    @Test fun collapsingCompletedDismissesOnlyACompletedWish() {
+        assertTrue(source("TasksScreen.kt").substringAfter("CompletedHeader(completed.size").substringBefore("if (showCompleted) items")
+            .contains("completed.any"))
+    }
+
+    @Test fun theScheduleTapFollowsTheRouteEvenWithoutTheDashboard() {
+        val vm = File(app, "src/main/java/dev/hermes/android/BeaconViewModel.kt").readText()
+        assertTrue(vm.contains("scheduleWishOnPage(") && vm.contains("it - SCHEDULE_ASKED_KEY"))
+    }
+
+    @Test fun runErrorsFromAnAdapterUseTheShortLine() {
+        assertEquals(dev.hermes.android.data.CHAT_GONE_LINE, scheduleFailureReason(failed("live adapter send failed: That thread is no longer available")))
+        assertEquals(dev.hermes.android.data.CHAT_GONE_LINE, scheduleFailureReason(failed("live adapter delivery to phone failed: That thread is no longer available")))
+        assertEquals(dev.hermes.android.data.NOT_DELIVERED_LINE, scheduleFailureReason(failed("live adapter send failed: the destination refused the result")))
+    }
+
+    @Test fun theDeliveryChipUsesTheCurrentLineAndTheOldKeyIsGone() {
+        val lists = source("AliveLists.kt")
+        assertEquals(mapOf("phone:fixture" to dev.hermes.android.data.NOT_DELIVERED_LINE),
+            dev.hermes.android.data.scheduleDeliveryTargets("delivery error: refused (target phone:fixture)", listOf("phone:fixture")))
+        assertTrue("only the named chip takes the line", lists.contains("ScheduleDeliveryChip(chip, failures[chip.id]"))
+        assertFalse("the delivery chip keeps the old line", lists.contains(listOf("Couldn't", "deliver", "this", "result.").joinToString(" ")))
+        val catalog = JSONObject(File(app, "src/main/assets/native-locales.json").readText(Charsets.UTF_8).removePrefix("\uFEFF"))
+        assertEquals(16, catalog.length())
+        for (language in catalog.keys().asSequence()) {
+            assertFalse("$language kept the replaced delivery key", catalog.getJSONObject(language).has("couldn't deliver this result."))
+        }
+    }
+
+    @Test fun recognizedRawReasonsUseTheScheduleLine() {
+        assertEquals(MODEL_TIMED_OUT_ERROR, scheduleFailureReason(failed("timeout")))
+        assertEquals(MODEL_SIGN_IN_ERROR, scheduleFailureReason(failed("RuntimeError: auth")))
+        assertEquals(OUT_OF_CREDITS_ERROR, scheduleFailureReason(failed("RuntimeError: billing")))
+        assertEquals(MODEL_BUSY_ERROR, scheduleFailureReason(failed("RuntimeError: rate_limit")))
+        assertEquals(SCHEDULE_TOO_LONG_LINE, scheduleFailureReason(failed("RuntimeError: context_overflow")))
+        assertEquals(SCHEDULE_PROVIDER_BLOCKED_LINE, scheduleFailureReason(failed("RuntimeError: provider_policy_blocked")))
+        assertEquals(MODEL_SIGN_IN_ERROR, scheduleFailureReason(failed("HTTP 401: invalid key")))
+    }
+
+    @Test fun providerStatusAndScriptErrorsAreClassifiedInScheduleContext() {
+        for ((code, line) in mapOf(
+            401 to MODEL_SIGN_IN_ERROR, 402 to OUT_OF_CREDITS_ERROR, 403 to SCHEDULE_PROVIDER_BLOCKED_LINE,
+            429 to MODEL_BUSY_ERROR, 408 to MODEL_TIMED_OUT_ERROR, 504 to MODEL_TIMED_OUT_ERROR,
+            503 to dev.hermes.android.data.MODEL_NO_ANSWER_ERROR, 400 to COULDNT_FINISH_LINE, 422 to COULDNT_FINISH_LINE,
+        )) assertEquals("HTTP $code", line, scheduleFailureReason(failed("HTTP $code: synthetic error")))
+        assertEquals("The model doesn't allow this reasoning level.",
+            scheduleFailureReason(failed("Error code: 403 - reasoning_effort_not_allowed")))
+        for (detail in listOf("HTTP 429", "429", "timed out")) {
+            assertEquals("Its script failed.", scheduleFailureReason(failed(detail).put("no_agent", true)))
+        }
+    }
+
+    @Test fun unrecognizedReasonsSayOnlyCouldntFinish() {
         for (reason in listOf(
             "Couldn't reach the server, it's down",
             "RuntimeError: The model stopped responding",
-            "Script exited with code 1\nNo report today",
             "delivery_platform_unknown",
             "agent's untagged error",
             "x".repeat(200),
         )) {
-            assertEquals(reason, "", scheduleFailureReason(failed(reason)))
+            assertEquals(reason, COULDNT_FINISH_LINE, scheduleFailureReason(failed(reason)))
         }
+        val translate: (String) -> String = { key -> when (key) {
+            COULDNT_FINISH_LINE -> "FR-FINISH"
+            SCHEDULE_TOO_LONG_LINE -> "FR-LONG"
+            else -> key
+        } }
+        assertEquals("FR-LONG", scheduleFailureReason(failed("context_overflow"), translate))
+        assertEquals("FR-FINISH", scheduleFailureReason(failed("synthetic provider prose"), translate))
     }
 
-    @Test fun noReasonIsShownWhenThereIsNoneOrTheJobDidNotFail() {
-        assertEquals("", scheduleFailureReason(failed("")))
-        assertEquals("", scheduleFailureReason(failed("   \n ")))
+    @Test fun onlyFailedSchedulesUseTheNeutralFallback() {
+        assertEquals(COULDNT_FINISH_LINE, scheduleFailureReason(failed("")))
+        assertEquals(COULDNT_FINISH_LINE, scheduleFailureReason(failed("   \n ")))
         assertEquals("", scheduleFailureReason(JSONObject().put("id", "j").put("state", "scheduled").put("next_run_at", "2026-11-01T08:00:00Z").put("last_status", "ok")))
         // A job that ran well since carries no error, whatever an old one said.
         assertEquals("", scheduleFailureReason(failed("Gateway timed out").put("last_status", "ok").put("last_error", "")))
@@ -66,6 +138,68 @@ class VisualFixesV2bTest {
         assertEquals("Didn't run.", scheduleFailureReason(failed("", status = "blocked_config").put("state", "error")))
     }
 
+    @Test fun onlyAFreshSuccessfulListCanSettleAScheduleJump() {
+        val result = JSONObject().put("jobs", org.json.JSONArray())
+        assertFalse(scheduleListAnswered(result.put("_cached_at", 50L), 40L))
+        assertFalse(scheduleListAnswered(result.put("_crons_read_at", 30L), 40L))
+        assertFalse(scheduleListAnswered(JSONObject(result.toString()).put("_error", "offline").put("_crons_read_at", 50L), 40L))
+        assertTrue(scheduleListAnswered(result.put("_crons_read_at", 50L), 40L))
+        assertFalse("a wish without a timestamp cannot judge an already loaded list", scheduleListAnswered(result, 0L))
+    }
+
+    @Test fun aScheduleReadCarriesItsTransportStartAndJoinsBeforeRetryingAnOlderMiss() {
+        val vm = File(app, "src/main/java/dev/hermes/android/BeaconViewModel.kt").readText()
+        val fetch = vm.substringAfter("val response = screens.fetch(scope, if (pcListing)").substringBefore("}.let { fresh")
+        assertTrue(fetch.contains("elapsedRealtimeNanos()"))
+        assertTrue(fetch.contains("_crons_read_at"))
+        assertTrue(source("TasksScreen.kt").contains("vm.load(\"crons\", \"/api/crons\", quiet = true).join()"))
+    }
+
+    @Test fun aQuietScheduleReadStillHandlesALoopbackSignInThatEnded() {
+        val vm = File(app, "src/main/java/dev/hermes/android/BeaconViewModel.kt").readText()
+        val failure = vm.substringAfter("val refused = error as? ScheduleListRefusal", "")
+            .substringBefore("} finally { if (loads[key]")
+        assertTrue(failure.contains("val e = refused?.original ?: error"))
+        assertTrue(failure.contains("refused != null && e is LoopbackSessionRefreshFailed)) fail(failure)"))
+    }
+
+    @Test fun scheduleWishesUseTheLogicalPageAndRetryRefusedOldReads() {
+        val page = source("TasksScreen.kt")
+        val vm = File(app, "src/main/java/dev/hermes/android/BeaconViewModel.kt").readText()
+        assertTrue("same page after rotation keeps its wish", page.contains("scheduleWishOnPage("))
+        assertTrue("refusals keep their transport start", vm.contains("_crons_attempt_at"))
+        assertTrue("a wish has only one follow-up", page.contains("scheduleListNeedsFollowUp("))
+    }
+
+    @Test fun aWishOutlivesCompositionOnlyOnItsProfileAndPage() {
+        assertTrue(scheduleWishOnPage("work", "work", "Tasks", "Schedules"))
+        assertFalse(scheduleWishOnPage("work", "work", "Tasks", "Board"))
+        assertFalse(scheduleWishOnPage("work", "work", "Chat", "Schedules"))
+        assertFalse(scheduleWishOnPage("work", "other", "Tasks", "Schedules"))
+    }
+
+    @Test fun onlyAPreTapReadGetsOneFollowUpEvenWhenItFoundTheCard() {
+        val miss = JSONObject().put("jobs", org.json.JSONArray()).put("_crons_read_at", 30L)
+        val refusal = JSONObject().put("_error", "refused").put("_crons_attempt_at", 30L)
+        val hit = JSONObject(miss.toString()).put("jobs", org.json.JSONArray().put(JSONObject().put("id", "task-a")))
+        assertTrue(scheduleListNeedsFollowUp(miss, 40L, false))
+        assertTrue(scheduleListNeedsFollowUp(refusal, 40L, false))
+        assertFalse(scheduleListNeedsFollowUp(refusal, 40L, true))
+        assertTrue(scheduleListNeedsFollowUp(hit, 40L, false))
+        assertFalse(scheduleListNeedsFollowUp(refusal.put("_crons_attempt_at", 50L), 40L, false))
+        assertFalse(scheduleListAnswered(hit, 40L))
+        assertTrue(scheduleListAnswered(miss.put("_crons_read_at", 50L), 40L))
+        assertFalse(scheduleListNeedsFollowUp(miss, 40L, false))
+        assertFalse(scheduleListAnswered(refusal, 40L))
+    }
+
+    @Test fun theFrenchGoneLinesUseTheSameApostrophe() {
+        val fr = JSONObject(File(app, "src/main/assets/native-locales.json").readText()).getJSONObject("fr")
+        for (key in listOf("that schedule is gone.", "its chat is gone.")) {
+            assertTrue(fr.getString(key).contains("n'existe plus"))
+        }
+    }
+
     @Test fun aShutdownOrStaleClaimSaysTheRunWasInterrupted() {
         for (reason in listOf(
             "Interrupted by shutdown before terminal completion.",
@@ -82,9 +216,9 @@ class VisualFixesV2bTest {
     }
 
     @Test fun aMissingScriptOrInterpreterPointsToTheSettings() {
-        assertEquals("Check the script settings.", scheduleFailureReason(failed("Script not found: /synthetic/scripts/report.py. Cron scripts are looked up only in this profile's folder")))
-        assertEquals("Check the script settings.", scheduleFailureReason(failed("Interpreter not found: /synthetic/bin/python")))
-        assertEquals("Check the script settings.", scheduleFailureReason(failed("Cannot run .sh/.bash script 'report.sh': bash not found on PATH. Install bash or use a different interpreter.")))
+        assertEquals("Its script failed.", scheduleFailureReason(failed("Script not found: /synthetic/scripts/report.py. Cron scripts are looked up only in this profile's folder")))
+        assertEquals("Its script failed.", scheduleFailureReason(failed("Interpreter not found: /synthetic/bin/python")))
+        assertEquals("Its script failed.", scheduleFailureReason(failed("Cannot run .sh/.bash script 'report.sh': bash not found on PATH. Install bash or use a different interpreter.")))
     }
 
     @Test fun anEmptyReplyHasItsOwnLine() {
@@ -108,20 +242,19 @@ class VisualFixesV2bTest {
     // 4 Nov 2026: Activity rows sit under a heading for their day, so each says its clock time ("3:00 PM") instead of how long ago.
     @Test fun phoneAccessActivitySaysTheClockTimeUnderItsDay() {
         val phone = source("PhoneAccessSettings.kt")
-        assertTrue(phone.contains("PhoneTime.clock(entry.at"))
+        assertTrue(phone.contains("messageTimeLabel(entry.at, java.util.TimeZone.getTimeZone(zone), uiLocale(), phoneIs24Hour())"))
         assertFalse("The phone's own abbreviation (\"2 hr. ago\") is gone", phone.contains("getRelativeTimeSpanString"))
-        assertEquals(Ago.Hours to 2L, deliveryAgo(2 * 3_600_000L + 5, 5))
-        assertEquals(Ago.Minutes to 5L, deliveryAgo(5 * 60_000L + 7, 7))
     }
 
     // Item 5: wording.
 
-    @Test fun notificationsSaysLastContactNotHeardFromHermes() {
+    @Test fun notificationsShowTheHeardStripWithoutPhoneContactWording() {
         val page = source("NotificationSettings.kt")
-        // Root, 13 Nov 2026 (slop list, UX P2-9): "Last contact" read like phone contacts, so the label names Hermes. The bare "Heard from Hermes" stays out.
-        assertTrue(page.contains("uiText(\"Last heard from Hermes\") to agoText(now, heardAt)"))
+        // Row 412 replaced the old "Never · Never" metric row with the 24-hour heard strip; phone-contact wording stays out.
+        assertTrue(page.contains("KeepConnectedHeardStrip(heardLine("))
         assertFalse(page.contains("uiText(\"Last contact\")"))
         assertFalse(page.contains("uiText(\"Heard from Hermes\")"))
+        assertFalse(page.contains("uiText(\"Last heard from Hermes\")"))
     }
 
     @Test fun keepConnectedBeingOffIsWordedOneWayWhereverItShows() {

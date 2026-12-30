@@ -27,16 +27,13 @@ class UiUsability19Test {
 
     @Test fun composerBlurCannotChangeTheDraftDuringCallOrAfterScopeChange() {
         val originalClient = Any()
-        assertTrue(acceptsComposerEdit(originalClient, originalClient, "owner/profile/session", "owner/profile/session", false))
-        assertFalse(acceptsComposerEdit(originalClient, originalClient, "owner/profile/session", "owner/profile/session", true))
-        val anotherCallActiveHere = true && "owner/profile/other-session" == "owner/profile/session"
-        assertTrue(acceptsComposerEdit(originalClient, originalClient, "owner/profile/session", "owner/profile/session", anotherCallActiveHere))
-        assertFalse(acceptsComposerEdit(originalClient, Any(), "owner/profile/session", "owner/profile/session", false))
+        assertTrue(acceptsComposerEdit(originalClient, originalClient, "owner/profile/session", "owner/profile/session"))
+        assertFalse(acceptsComposerEdit(originalClient, Any(), "owner/profile/session", "owner/profile/session"))
         for (changed in listOf("new-owner/profile/session", "owner/new-profile/session", "owner/profile/new-session")) {
-            assertFalse(acceptsComposerEdit(originalClient, originalClient, "owner/profile/session", changed, false))
+            assertFalse(acceptsComposerEdit(originalClient, originalClient, "owner/profile/session", changed))
         }
-        assertTrue(acceptsComposerEdit(originalClient, originalClient, null, null, false))
-        assertFalse(acceptsComposerEdit(originalClient, originalClient, null, "owner/profile/session", false))
+        assertTrue(acceptsComposerEdit(originalClient, originalClient, null, null))
+        assertFalse(acceptsComposerEdit(originalClient, originalClient, null, "owner/profile/session"))
     }
 
 }

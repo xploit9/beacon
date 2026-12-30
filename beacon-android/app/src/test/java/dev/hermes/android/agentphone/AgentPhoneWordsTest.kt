@@ -151,6 +151,17 @@ class AgentPhoneWordsTest {
         assertTrue(sources[0].contains("\"Apps on the phone can reach programs on your Hermes computer that don't ask for a sign-in.\""))
     }
 
+    @Test fun theAskBeforeRowSaysWhatEachLevelAsksAndOffersNoNewOption() {
+        // R2 #436, the owner's own words: "when i have it on payment only it actually asks me on payment only, not on everything".
+        // The review's Nice 4 shortened the hint: it says the same in one clause fewer, and no longer reads as a paragraph.
+        val page = sources[1]
+        val hint = "Asks before paying or sending, or before every step."
+        assertTrue("the choice must say what each level asks", page.contains("hint = uiText(\"$hint\")"))
+        assertFalse("the long form is gone", page.contains("Payments and sends asks before a payment or a send."))
+        assertEquals("the two levels the plugin knows are the only ones offered", listOf("payments_and_sends", "every_action"),
+            dev.hermes.android.data.AgentPhoneAsk.entries.map { it.wire })
+    }
+
     // REVIEW-FIX-UI-121 (lean): the checks page's title and line pairs are typed once, in one table.
     @Test fun theChecksWordsAreTypedOnce() {
         val setup = File(app, "src/main/java/dev/hermes/android/ui/AgentPhoneSetup.kt").readText(Charsets.UTF_8)

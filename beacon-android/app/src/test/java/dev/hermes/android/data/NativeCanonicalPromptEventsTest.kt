@@ -15,6 +15,25 @@ import org.junit.Test
  * The prompt shapes below are exactly PendingControls.register's.
  */
 class NativeCanonicalPromptEventsTest {
+    @Test fun helperEventsKeepTheirNativeTypeAndFieldsWithoutChangingTheirMappedNames() {
+        val events = delivered(2, emit = {
+            emitEvent("stored-a", 1, "subagent.start", json("subagent_id" to "helper", "goal" to "Research"))
+            emitEvent("stored-a", 2, "subagent.tool", json("subagent_id" to "helper", "tool_name" to "web_search", "tool_count" to 2))
+        })
+        assertEquals(listOf("background_activity_changed", "native_event"), events.map { it.type })
+        assertEquals(listOf("subagent.start", "subagent.tool"), events.map { it.payload().string("event") })
+        assertEquals("web_search", events[1].payload().string("tool_name"))
+        assertEquals(2, events[1].payload().optInt("tool_count"))
+    }
+    @Test fun terminalEventsRetainProcessIdentityAndOutput() {
+        val events = delivered(2, emit = {
+            emitEvent("stored-a", 1, "agent.terminal.output", json("process_id" to "process-a", "chunk" to "Synthetic output"))
+            emitEvent("stored-a", 2, "terminal.close", json("process_id" to "process-a"))
+        })
+        assertEquals(listOf("agent.terminal.output", "terminal.close"), events.map { it.payload().string("event") })
+        assertEquals("process-a", events[0].payload().string("process_id"))
+        assertEquals("Synthetic output", events[0].payload().string("chunk"))
+    }
     private val promptId = "0123456789abcdef0123456789abcdef"
     private val cardCommand = "Fill payment card 'Test card' on http://127.0.0.1:8793"
     private val cardWarning = "The agent wants to enter your saved card details into this checkout page. The card number and CVC never enter the conversation. Approve only if you intend to pay here."
@@ -133,6 +152,54 @@ class NativeCanonicalPromptEventsTest {
             withTimeout(5_000) { f.client.nativeStream("/api/chat/stream", mapOf("session_id" to "stored-a")) { replay += it } }
             assertFalse(replay.single { it.type == "done" }.payload().has("_live_completion_ms"))
         } finally { f.client.closeNative() }
+    }
+
+    /** Row 344: a frame Hermes sends again, and a thought that comes whole after the response, do not say when the model thought. */
+    @Test fun onlyAThoughtHeardAsItComesIsTimed() = runBlocking {
+        val live = delivered(3, emit = {
+            emitEvent("stored-a", 1, "reasoning.delta", json("text" to "A thought"))
+            emitEvent("stored-a", 2, "message.delta", json("text" to "Words"))
+            emitEvent("stored-a", 3, "reasoning.available", json("text" to "A whole thought"))
+        })
+        assertEquals(listOf("reasoning" to false, "token" to false, "reasoning" to true), live.map { it.type to it.payload().has(UNTIMED) })
+        val f = NativeOperationsTest.Fixture(canonical = true)
+        var requests = 0
+        f.onRpc = { method, _ ->
+            if (method != "session.events.since") null else {
+                val rows = JSONArray()
+                if (++requests > 1) for ((i, type) in listOf("reasoning.delta", "tool.start", "message.delta", "message.complete").withIndex())
+                    rows.put(json("session_id" to "stored-a", "seq" to i + 1, "type" to type, "replay_epoch" to "fixture", "payload" to json("text" to "Missed", "status" to "completed")))
+                json("epoch" to "fixture", "latest_seq" to rows.length(), "events" to rows, "open_requests" to JSONArray())
+            }
+        }
+        try {
+            val replay = mutableListOf<SseEvent>()
+            withTimeout(5_000) { f.client.nativeStream("/api/chat/stream", mapOf("session_id" to "stored-a")) { replay += it } }
+            assertEquals("a tool's row is saved, so it carries no mark", listOf("reasoning" to true, "tool" to false, "token" to true, "done" to true), replay.map { it.type to it.payload().has(UNTIMED) })
+        } finally { f.client.closeNative() }
+    }
+
+    /** Row 494: a message taken back before it started ends with a frame of its own. While another reply runs the stream goes on; with nothing running it ends. */
+    @Test fun theEndOfAMessageThatNeverStartedLeavesARunningReplyAlone() = runBlocking {
+        for (running in listOf(true, false)) {
+            val f = NativeOperationsTest.Fixture(canonical = true).apply { this.running = running }
+            var requests = 0
+            fun frame(seq: Int, admission: String, payload: JSONObject) = json("session_id" to "stored-a", "seq" to seq, "type" to "message.complete",
+                "replay_epoch" to "fixture", "admission_id" to admission, "payload" to payload)
+            f.onRpc = { method, _ ->
+                if (method != "session.events.since") null else {
+                    val rows = JSONArray()
+                    if (++requests > 1) rows.put(frame(1, "admission-taken-back", json("text" to "", "admission_id" to "admission-taken-back", "outcome" to "cancelled")))
+                        .put(frame(2, "admission-running", json("text" to "Synthetic reply", "status" to "completed")).put("execution_generation", 7))
+                    json("epoch" to "fixture", "latest_seq" to rows.length(), "events" to rows, "open_requests" to JSONArray())
+                }
+            }
+            try {
+                val seen = mutableListOf<SseEvent>()
+                withTimeout(5_000) { f.client.nativeStream("/api/chat/stream", mapOf("session_id" to "stored-a")) { seen += it } }
+                assertEquals("running $running", if (running) listOf("native_event", "done") else listOf("done"), seen.map { it.type })
+            } finally { f.client.closeNative() }
+        }
     }
 
     @Test fun canonicalQuestionFromTheStreamDoesNotWaitForAnotherSnapshotBeforeItsAnswer() = runBlocking {

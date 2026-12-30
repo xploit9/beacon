@@ -10,10 +10,12 @@ import dev.hermes.android.ui.pluginActionWord
 import dev.hermes.android.ui.settingsDescriptions
 import dev.hermes.android.ui.settingsFilled
 import dev.hermes.android.ui.settingsHost
+import dev.hermes.android.ui.settingsHubSections
+import dev.hermes.android.ui.settingsKeywordsOf
 import dev.hermes.android.ui.settingsLabel
 import dev.hermes.android.ui.settingsPillWords
+import dev.hermes.android.ui.settingsRowMatches
 import dev.hermes.android.ui.settingsRowSummary
-import dev.hermes.android.ui.settingsSearchMatches
 import dev.hermes.android.ui.settingsSearchRoutes
 import dev.hermes.android.ui.settingsSummary
 import dev.hermes.android.updates.PluginRow
@@ -48,10 +50,10 @@ class SettingsHubTest {
         assertEquals(SettingsRowSummary(), row("Voice & calls", SettingsSnapshot(voiceProviderId = "gemini")))
         assertEquals(SettingsRowSummary("", SettingsStatus.Ok, "Keep connected is on"), row("Notifications & Keep connected", SettingsSnapshot(keepConnectedEnabled = true)))
         assertEquals(SettingsRowSummary("", SettingsStatus.Off, "Keep connected is off"), row("Notifications & Keep connected", SettingsSnapshot(keepConnectedEnabled = false)))
-        assertEquals(SettingsRowSummary("", SettingsStatus.Ok, "Healthy"), row("Health", SettingsSnapshot(serverHealthy = true)))
-        assertEquals(SettingsRowSummary("", SettingsStatus.Attention, "Needs attention"), row("Health", SettingsSnapshot(serverHealthy = false)))
-        assertEquals(SettingsRowSummary("", SettingsStatus.Attention, "Update available"), row("Server updates", SettingsSnapshot(serverUpdateAvailable = true)))
-        assertEquals("An up-to-date server earns no pill here", SettingsRowSummary(), row("Server updates", SettingsSnapshot(serverUpdateAvailable = false)))
+        assertEquals(SettingsRowSummary("", SettingsStatus.Ok, "Healthy"), row("System", SettingsSnapshot(serverHealthy = true)))
+        assertEquals(SettingsRowSummary("", SettingsStatus.Attention, "Needs attention"), row("System", SettingsSnapshot(serverHealthy = false)))
+        assertEquals(SettingsRowSummary("", SettingsStatus.Attention, "Update available"), row("System", SettingsSnapshot(serverUpdateAvailable = true)))
+        assertEquals("An up-to-date server earns no pill here", SettingsRowSummary(), row("System", SettingsSnapshot(serverUpdateAvailable = false)))
     }
 
     @Test fun appUpdatesRowSurfacesTheAppUpdateBeforeAPendingPluginStep() {
@@ -133,8 +135,27 @@ class SettingsHubTest {
         assertEquals(settingsDescriptions.getValue("Voice & calls"), settingsDescriptions.getValue("Beacon"))
     }
 
+    @Test fun newSettingsDestinationsHaveExactCopyAndSearchKeywords() {
+        val expected = mapOf(
+            "Projects" to "Chats and files together",
+            "Files" to "Computer files",
+            "Usage" to "Token use over time",
+            "Learning" to "What your assistant learned",
+        )
+        for ((route, description) in expected) {
+            assertEquals(description, settingsDescriptions[route])
+            assertEquals(route, settingsLabel(route))
+            assertTrue("${route} needs search keywords", settingsKeywordsOf(route).isNotBlank())
+            assertTrue(settingsRowMatches(route, route, description, settingsKeywordsOf(route), description))
+        }
+        assertTrue("Projects" in settingsHubSections.getValue("Work"))
+        assertEquals(listOf("Usage", "Logs", "Terminal"), settingsHubSections.getValue("Server").takeLast(3))
+    }
+
     @Test fun theOldLongerWordsStillFindTheirRows() {
-        fun finds(route: String, query: String) = settingsSearchMatches(settingsLabel(route), settingsDescriptions.getValue(route), query)
+        fun finds(route: String, query: String) = settingsRowMatches(
+            route, settingsLabel(route), settingsDescriptions.getValue(route), settingsKeywordsOf(route), query,
+        )
         assertTrue(finds("Notifications & Keep connected", "delivery"))
         assertTrue(finds("Connection", "signed-in account"))
         assertTrue(finds("Connection", "server"))
@@ -176,6 +197,12 @@ class SettingsHubTest {
             "Check your network", "Couldn't load chat settings", "Display", "Follow new replies", "Signed out", "Can't reach Hermes", "Offline", "Update ready",
             "Update Beacon on Hermes", "Healthy", "{0} on", "{0} servers", "{0} profiles", "Server, account, phones", "Linked phones", "Voice and provider",
             "Alerts and calls", "Theme and colors", "Notes Hermes keeps", "Latest Beacon", "Defaults and behavior",
+            "Connection doctor", "Projects", "Files", "Usage", "Learning",
+            "Diagnose the connection", "Chats and files together", "Computer files", "Token use over time", "What your assistant learned",
+            "Chats folders workspaces project list",
+            "Computer files folders browse upload download edit", "Token use over time model usage analytics",
+            "What your assistant learned insights notes skills",
+            "Open page", "Show reasoning", "In the terminal and messaging apps", "Remember about you",
         )
         val languages = catalog.keys().asSequence().toList()
         assertEquals(16, languages.size)

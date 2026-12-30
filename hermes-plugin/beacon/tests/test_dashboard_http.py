@@ -40,8 +40,9 @@ def _probe(hosting, home):
     from fastapi import FastAPI, HTTPException
     from fastapi.testclient import TestClient
 
+    _plugin_module('bot_mode_api')
     native, files, admin = (_plugin_module(name) for name in ('native', 'files_api', 'admin_api'))
-    sys.modules['beacon_mobile'] = SimpleNamespace(home=lambda: home)
+    sys.modules['beacon_mobile'] = SimpleNamespace(home=lambda: home, read_plugin_version=lambda path: '')
     target = home / 'fixture.txt'
     target.write_text('synthetic file', encoding='utf-8')
     if hosting == 'dashboard':

@@ -1,5 +1,8 @@
 package dev.hermes.android.agentphone
 
+import androidx.compose.ui.unit.IntSize
+import dev.hermes.android.data.TeachAction
+import dev.hermes.android.data.TeachStage
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.test.StandardTestDispatcher
@@ -42,7 +45,7 @@ class ViewSessionTest {
         override suspend fun ticket(): ViewTicket { ticketCalls++; return answer() }
         override fun open(ticket: ViewTicket, listener: ViewListener): ViewConnection = Connection(now).also { opened += it to listener }
         override suspend fun start(): StartAnswer { starts++; startError?.let { throw it }; return start }
-        override suspend fun phone(): Pair<String, String> = phones.removeFirstOrNull() ?: ("on" to "")
+        override suspend fun phoneNow() = (phones.removeFirstOrNull() ?: ("on" to "")).let { PhoneNow(it.first, it.second, null) }
         override suspend fun handBack(epoch: Long) {
             handBackEpochs += epoch
             handBackError(handBacks - 1)?.let { throw it }
@@ -107,6 +110,92 @@ class ViewSessionTest {
         assertEquals("ready", rig.ui.helper)
     }
 
+    @Test fun teachTracksReceiptsAndClearsRecordingWhenTheControlSocketDrops() {
+        val rig = Rig(online = { false }).live()
+        fun receive(raw: String) { rig.listener.onText(raw); rig.run() }
+        assertFalse(rig.session.teach(TeachAction.Start)) // older plugin
+        val advertised = JSONObject(state()).put("teach", true)
+        receive(advertised.put("lease", "watch").toString())
+        assertFalse(rig.session.teach(TeachAction.Start))
+        receive(advertised.put("lease", "you").toString())
+        assertTrue(rig.session.teach(TeachAction.Start))
+        assertEquals("start", rig.messages().last().getString("action"))
+        assertEquals(TeachStage.Starting, rig.ui.teach.stage)
+        receive("""{"t":"teach","state":"recording","steps":2}""")
+        assertEquals(2, rig.ui.teach.steps)
+        receive("""{"t":"teach","state":"recording","steps":200}""")
+        assertEquals(200, rig.ui.teach.steps) // the plugin's own cap: a lower one would reject this count
+        receive("""{"t":"teach","state":"recording","steps":201}""")
+        assertEquals(200, rig.ui.teach.steps)
+        assertTrue(rig.session.teach(TeachAction.Finish))
+        receive("""{"t":"teach","state":"recording","steps":3}""")
+        assertEquals(TeachStage.Saving, rig.ui.teach.stage)
+        receive("""{"t":"teach","state":"saved","steps":0}""")
+        assertEquals(TeachStage.Saved, rig.ui.teach.stage)
+        assertTrue(rig.session.teach(TeachAction.Start))
+        receive("""{"t":"teach","state":"recording","steps":0,"reason":"unreadable"}""")
+        assertEquals("unreadable", rig.ui.teach.reason)
+        assertTrue(rig.session.teach(TeachAction.Cancel))
+        receive("""{"t":"teach","state":"cancelled","steps":0}""")
+        assertEquals(TeachStage.Cancelled, rig.ui.teach.stage)
+        assertTrue(rig.session.teach(TeachAction.Start))
+        rig.disconnect()
+        assertFalse(rig.ui.teachAvailable)
+        assertEquals(TeachStage.Failed, rig.ui.teach.stage)
+        assertEquals("offline", rig.ui.teach.reason)
+    }
+
+    @Test fun aFinishCarriesTheOwnersNameOnlyWhenTheyTypedOne() {
+        val plain = JSONObject(ClientMessage.teach(TeachAction.Finish))
+        assertEquals("finish", plain.getString("action"))
+        assertFalse(plain.has("name"))
+        assertEquals("Groceries", JSONObject(ClientMessage.teach(TeachAction.Finish, "Groceries")).getString("name"))
+        assertFalse(JSONObject(ClientMessage.teach(TeachAction.Finish, "  ")).has("name"))
+        assertEquals("cancel", JSONObject(ClientMessage.teach(TeachAction.Cancel)).getString("action"))
+    }
+
+    @Test fun aRefusedSaveKeepsItsStepsSoRetrySendsFinishAgain() {
+        val rig = Rig(online = { false }).live()
+        fun receive(raw: String) { rig.listener.onText(raw); rig.run() }
+        receive(JSONObject(state()).put("teach", true).toString())
+        assertTrue(rig.session.teach(TeachAction.Start))
+        receive("""{"t":"teach","state":"recording","steps":12}""")
+        assertTrue(rig.session.teach(TeachAction.Finish))
+        receive("""{"t":"teach","state":"failed","steps":12,"reason":"failed"}""")
+        assertEquals(TeachStage.Failed, rig.ui.teach.stage)
+        assertTrue(rig.ui.teach.retryable)
+        // The refused save is not a recording, so Retry is the one Finish the gate lets through.
+        assertTrue(rig.session.teach(TeachAction.Finish))
+        assertEquals("finish", rig.messages().last().getString("action"))
+        assertEquals(TeachStage.Saving, rig.ui.teach.stage)
+    }
+
+    @Test fun anUpdateEndsTheRecordingSoThereIsNothingToRetry() {
+        val rig = Rig(online = { false }).live()
+        fun receive(raw: String) { rig.listener.onText(raw); rig.run() }
+        receive(JSONObject(state()).put("teach", true).toString())
+        assertTrue(rig.session.teach(TeachAction.Start))
+        receive("""{"t":"teach","state":"recording","steps":12}""")
+        assertTrue(rig.session.teach(TeachAction.Finish))
+        receive("""{"t":"teach","state":"failed","steps":0,"reason":"update"}""")
+        assertEquals(TeachStage.Failed, rig.ui.teach.stage)
+        assertFalse(rig.ui.teach.retryable)  // the steps went with the recording an update throws away
+        assertFalse(rig.session.teach(TeachAction.Finish))  // and Finish is refused: there is no recording to send
+    }
+
+    @Test fun aDroppedConnectionTurnsARefusedSaveIntoNotSaved() {
+        val rig = Rig(online = { false }).live()
+        fun receive(raw: String) { rig.listener.onText(raw); rig.run() }
+        receive(JSONObject(state()).put("teach", true).toString())
+        assertTrue(rig.session.teach(TeachAction.Start))
+        receive("""{"t":"teach","state":"failed","steps":12,"reason":"failed"}""")
+        assertTrue(rig.ui.teach.retryable)
+        rig.disconnect()
+        assertEquals(TeachStage.Failed, rig.ui.teach.stage)
+        assertEquals("interrupted", rig.ui.teach.reason)  // the phone's new view holds no recording, so a Retry could not save it
+        assertFalse(rig.ui.teach.retryable)
+    }
+
     @Test fun eachFrameIsAckedOnlyAfterItIsDecoded() {
         val rig = Rig().live()
         rig.sink.decode = null
@@ -140,6 +229,32 @@ class ViewSessionTest {
         rig.session.touch(listOf(TouchPoint(0, .5, .6, "up")))
         rig.run()
         assertEquals(listOf("touch", "key", "text", "touch"), rig.types())
+    }
+
+    @Test fun aFingerOrAKeyOnTheScreenDropsTheElementsAtOnce() {
+        // Review 6: after input the screen has changed, so the previous screen's nodes must not stay under the finger (TalkBack can
+        // focus "Place order" from the screen that is gone, and a double-tap would send its old spot).
+        val elements = """{"t":"elements","w":1080,"h":2400,"items":[{"label":"Place order","role":"button","bounds":[0,0,10,10]}]}"""
+        val rig = Rig().live()
+        rig.listener.onText(elements)
+        rig.run()
+        assertEquals(1, rig.ui.elements.size)
+        rig.session.touch(down)
+        rig.run()
+        assertEquals("a tap drops the old screen's nodes", 0, rig.ui.elements.size)
+        rig.listener.onText(elements)
+        rig.run()
+        assertEquals(1, rig.ui.elements.size)
+        assertTrue(rig.session.key("back"))
+        rig.run()
+        assertEquals("a key drops them too", 0, rig.ui.elements.size)
+        assertEquals(IntSize.Zero, rig.ui.elementSize)
+        // A move alone changes nothing on the phone: the nodes stay.
+        rig.listener.onText(elements)
+        rig.run()
+        rig.session.touch(listOf(TouchPoint(0, .5, .6, "move")))
+        rig.run()
+        assertEquals("a move is not a new screen", 1, rig.ui.elements.size)
     }
 
     @Test fun nothingIsSentBeforeTheViewIsLive() {
@@ -438,6 +553,20 @@ class ViewSessionTest {
         assertEquals(ViewPhase.Live, rig.ui.phase)
     }
 
+    @Test fun theTimeAwayFromTheViewIsNoOutageHeWatched() {
+        val rig = Rig().live()
+        rig.transport.answer = { throw IOException("refused") }
+        rig.listener.onFailure(null)
+        rig.run()
+        rig.session.background(true)
+        rig.advance(600_000)
+        rig.session.background(false)
+        rig.run()
+        assertEquals("one failed try after ten minutes away", ViewPhase.BackSoon, rig.ui.phase)
+        rig.advance(190_000)
+        assertEquals("an outage he watches is still said", ViewPhase.HermesDown, rig.ui.phase)
+    }
+
     @Test fun hermesAwayIsBackInAMomentThenNotAnswering() {
         val rig = Rig().live()
         rig.transport.answer = { throw IOException("refused") }
@@ -454,7 +583,7 @@ class ViewSessionTest {
         assertEquals(calls, rig.transport.ticketCalls)
     }
 
-    @Test fun noConnectionOnThisPhoneSaysReconnectingAndKeepsTrying() {
+    @Test fun noConnectionOnThisPhoneSaysReconnectingAndKeepsTryingWithoutHammeringTheRadio() {
         val rig = Rig(online = { false }).live()
         rig.listener.onBinary(frame(1))
         rig.run()
@@ -464,7 +593,103 @@ class ViewSessionTest {
         assertEquals(ViewPhase.Reconnecting, rig.ui.phase)
         rig.advance(600_000)
         assertEquals(ViewPhase.Reconnecting, rig.ui.phase)
-        assertTrue(rig.transport.ticketCalls > 100)
+        // 600 s at 2, 4, 8 then 15 s between tries is about 43, not the 300 a fixed 2 s wait made (R2 #206).
+        val tries = rig.transport.ticketCalls
+        assertTrue("$tries tries", tries in 40..48)
+    }
+
+    @Test fun offlineWaitsTwoThenFourThenEightThenFifteenSecondsBetweenTries() {
+        val rig = Rig(online = { false }).live()
+        rig.listener.onBinary(frame(1))
+        rig.run()
+        rig.transport.answer = { throw IOException("offline") }
+        rig.listener.onFailure(null)
+        rig.run()
+        assertEquals(ViewPhase.Reconnecting, rig.ui.phase)
+        val waited = listOf(2_000L, 4_000L, 8_000L, 15_000L, 15_000L)
+        var tries = rig.transport.ticketCalls
+        waited.forEachIndexed { index, wait ->
+            rig.advance(wait - 1)
+            assertEquals("wait ${index + 1} is $wait ms", tries, rig.transport.ticketCalls)
+            rig.advance(1)
+            assertEquals("wait ${index + 1} is $wait ms", tries + 1, rig.transport.ticketCalls)
+            tries += 1
+        }
+    }
+
+    @Test fun theNetworkComingBackTriesAtOnceInsteadOfWaitingOutTheOfflineWait() {
+        val rig = Rig(online = { false }).live()
+        rig.listener.onBinary(frame(1))
+        rig.run()
+        rig.transport.answer = { throw IOException("offline") }
+        rig.listener.onFailure(null)
+        rig.run()
+        rig.advance(1_000)  // part-way into the first 2 s wait
+        val tries = rig.transport.ticketCalls
+        rig.transport.answer = { ViewTicket("t-after-the-network") }
+        rig.session.networkBack()
+        rig.run()
+        assertEquals(tries + 1, rig.transport.ticketCalls)
+        rig.accept()
+        assertEquals(ViewPhase.Live, rig.ui.phase)
+    }
+
+    @Test fun aNetworkBackFromTheSystemsOwnThreadDoesNothingOffTheViewsScope() {
+        /** ConnectivityManager calls onAvailable on its own thread. Everything in the session runs on [Rig.scope], so the call must
+         * only hand the work over: a connect on the caller's thread would reset the socket and bump the view's state there, racing a
+         * live socket event (the review's Should 2). A connect resets the text row at once, which is what this reads. */
+        val rig = Rig(online = { false }).live()
+        rig.listener.onBinary(frame(1))
+        rig.run()
+        rig.transport.answer = { throw IOException("offline") }
+        rig.listener.onFailure(null)
+        rig.run()
+        rig.advance(1_000)
+        val tries = rig.transport.ticketCalls
+        val resets = rig.ui.textReset
+        rig.transport.answer = { ViewTicket("t-from-the-system-thread") }
+        kotlin.concurrent.thread { rig.session.networkBack() }.join()
+        assertEquals("the system's thread reset the view's state", resets, rig.ui.textReset)
+        assertEquals("the system's thread took a ticket off the view's scope", tries, rig.transport.ticketCalls)
+        rig.run()
+        assertEquals(resets + 1, rig.ui.textReset)
+        assertEquals(tries + 1, rig.transport.ticketCalls)
+        rig.accept()
+        assertEquals(ViewPhase.Live, rig.ui.phase)
+    }
+
+    @Test fun comingBackToTheViewTriesAtOnceInsteadOfWaitingOutTheOfflineWait() {
+        val rig = Rig(online = { false }).live()
+        rig.listener.onBinary(frame(1))
+        rig.run()
+        rig.transport.answer = { throw IOException("offline") }
+        rig.listener.onFailure(null)
+        rig.run()
+        rig.advance(1_000)  // part-way into the first 2 s wait
+        val tries = rig.transport.ticketCalls
+        rig.session.background(true)
+        rig.session.background(false)
+        rig.run()
+        assertEquals(tries + 1, rig.transport.ticketCalls)
+    }
+
+    @Test fun aNetworkBackWhileTheViewIsAwayWaitsForTheOwnerRatherThanOpeningASocket() {
+        val rig = Rig(online = { false }).live()
+        rig.listener.onBinary(frame(1))
+        rig.run()
+        rig.transport.answer = { throw IOException("offline") }
+        rig.listener.onFailure(null)
+        rig.run()
+        rig.advance(1_000)
+        val tries = rig.transport.ticketCalls
+        rig.session.background(true)
+        rig.session.networkBack()
+        rig.run()
+        assertEquals(tries, rig.transport.ticketCalls)
+        rig.transport.answer = { ViewTicket("t-when-back") }
+        rig.session.background(false)
+        rig.run()
+        assertEquals(tries + 1, rig.transport.ticketCalls)
     }
 
     @Test fun aRefusedUpgradeGetsOneFreshTicketThenStops() {
@@ -691,6 +916,50 @@ class ViewSessionTest {
         rig.accept()
         assertEquals(listOf("quality"), rig.types().filter { it == "quality" })
         assertEquals("low", rig.messages().first { it.getString("t") == "quality" }.getString("level"))
+    }
+
+    @Test fun aSmallWindowAsksForASmallPictureAndTheFullViewGetsItsOwnBack() {
+        val rig = Rig()
+        fun levels() = rig.messages().filter { it.getString("t") == "quality" }.map { it.getString("level") }
+        fun accept() { rig.listener.onOpen(); rig.listener.onText(JSONObject(state()).put("small", true).toString()); rig.run() }
+        rig.session.open(); rig.run(); accept()
+        rig.session.smallWindow(true); rig.run()
+        assertEquals(listOf("small"), levels())
+        rig.listener.onFailure(null); rig.run(); accept()
+        assertEquals("a new socket is told again", listOf("small"), levels())
+        rig.session.smallWindow(false); rig.run()
+        assertEquals(listOf("small", "normal"), levels())
+    }
+
+    @Test fun onlyAHermesThatKnowsElementsIsAskedForThem() {
+        for (known in listOf(true, false)) {
+            val rig = Rig()
+            fun asked() = rig.messages().filter { it.getString("t") == "elements" }.map { it.getBoolean("on") }
+            fun accept() { rig.listener.onOpen(); rig.listener.onText(JSONObject(state()).apply { if (known) put("small", true) }.toString()); rig.run() }
+            rig.session.elements(true)
+            rig.session.open(); rig.run(); accept()
+            assertEquals("the first state, known=$known", if (known) listOf(true) else emptyList(), asked())
+            rig.session.elements(false); rig.session.elements(true); rig.run()
+            assertEquals("while live, known=$known", if (known) listOf(true, false, true) else emptyList(), asked())
+        }
+    }
+
+    @Test fun aLoweredPictureComesBackLowFromTheSmallWindow() {
+        val rig = Rig().live()
+        rig.listener.onText(JSONObject(state()).put("small", true).toString()); rig.run()
+        var seq = 0L
+        repeat(4) { rig.session.touch(down); rig.advance(700); rig.listener.onBinary(frame(++seq)); rig.run(); rig.advance(3_000) }
+        rig.session.smallWindow(true); rig.session.smallWindow(false); rig.run()
+        assertEquals(listOf("low", "small", "low"), rig.messages().filter { it.getString("t") == "quality" }.map { it.getString("level") })
+    }
+
+    @Test fun anOlderHermesIsNeverAskedForALevelItWouldCloseTheViewOn() {
+        val rig = Rig().live()
+        rig.session.smallWindow(true); rig.run()
+        rig.listener.onFailure(null); rig.run(); rig.accept()
+        rig.session.smallWindow(false); rig.run()
+        assertFalse("quality" in rig.types())
+        assertEquals(ViewPhase.Live, rig.ui.phase)
     }
 
     @Test fun closingAnErrorCardKeepsTheHoldAndDoneCannotReleaseAReplacement() {

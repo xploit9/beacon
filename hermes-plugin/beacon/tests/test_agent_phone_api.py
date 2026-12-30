@@ -16,6 +16,7 @@ from fastapi import FastAPI
 from fastapi.testclient import TestClient
 from starlette.websockets import WebSocketDisconnect
 
+from test_agent_phone_stream import read_frame_message
 from test_mobile import harness  # noqa: F401  (the fixture)
 
 PREFIX = '/api/plugins/beacon'
@@ -273,10 +274,7 @@ def add_done_notice(api, reason, label):
     return notice
 
 
-def test_a_step_that_paid_nothing_says_done_and_never_payment_done(harness):  # noqa: F811
-    """Q2 R5-F2: a scroll and a terms ticked box on a page Beacon takes for a checkout posted "Payment done". The notice's
-    reason was the approval's risk class, so the plugin had no reason to give for a step that paid nothing and claimed a
-    payment instead. Such a step now posts its own line, and the phone reads "Done on the assistant's phone", not a payment."""
+def test_approved_checkout_steps_name_their_activity_row(harness):  # noqa: F811
     api, client, cfg, tmp, app = harness
     import importlib.util
     spec = importlib.util.spec_from_file_location('beacon_agent_phone_approvals_x2d', Path(__file__).resolve().parents[1] / 'agent_phone_approvals.py')
@@ -287,30 +285,27 @@ def test_a_step_that_paid_nothing_says_done_and_never_payment_done(harness):  # 
                      'at REAL, app TEXT, action TEXT, label TEXT, approved INTEGER, outcome TEXT)')
     seq = approvals.add_activity('owner', 'default', 'Chrome', 'swipe', 'CATEGORIES', True, 'done')
     ticked = approvals.add_activity('owner', 'default', 'Chrome', 'tap', 'I agree with the terms of service', True, 'done')
-    notices = [approvals.notify_done('owner', 'default', '', row) for row in (seq, ticked)]
-    paid = approvals.notify_done('owner', 'default', 'payment', ticked)
+    notices = [approvals.notify_done('owner', 'default', row) for row in (seq, ticked)]
     events = {e['event_id']: e for e in client.get('/api/plugins/beacon/mobile/notifications/events').json()['events']}
     done_line = "Done on the assistant's phone"
-    assert [events[n]['title'] for n in notices] == [done_line, done_line] and events[paid]['title'] == 'Payment done'
+    assert [events[n]['title'] for n in notices] == [done_line, done_line]
     assert client.get('/api/plugins/beacon/mobile/notifications/events/' + notices[1]).json()['preview'] == {
         'title': done_line, 'body': 'I agree with the terms of service'}
 
 
-def test_the_done_notice_says_payment_done_or_sent_then_the_activity_label(harness, monkeypatch):  # noqa: F811
+def test_even_legacy_done_notices_describe_the_action_not_a_receipt(harness, monkeypatch):  # noqa: F811
     api, client, cfg, tmp, app = harness
-    assert api.notice_preview('agent_phone_done', 'payment') == ('Payment done', 'Open Beacon to see it.')
-    assert api.notice_preview('agent_phone_done', 'send') == ('Sent', 'Open Beacon to see it.')
+    title = "Done on the assistant's phone"
     assert api._visible_notice({'kind': 'agent_phone_done', 'conversation': 'agent-phone-done-' + 'a' * 32}, 'owner', 'basic',
                                'default', '') is True
     paid = add_done_notice(api, 'payment', 'Pay  £12.40\nnow')
     sent_notice = add_done_notice(api, 'send', 'Send to Sam')
     events = {e['event_id']: e for e in client.get('/api/plugins/beacon/mobile/notifications/events').json()['events']}
-    assert events[paid]['title'] == 'Payment done' and events[sent_notice]['title'] == 'Sent'
+    assert events[paid]['title'] == events[sent_notice]['title'] == title
     detail = client.get('/api/plugins/beacon/mobile/notifications/events/' + paid).json()
-    assert detail['preview'] == {'title': 'Payment done', 'body': 'Pay £12.40 now'}
+    assert detail['preview'] == {'title': title, 'body': 'Pay £12.40 now'}
     assert detail['activity_ref'].startswith('agent_phone_activity:')
-    assert client.get('/api/plugins/beacon/mobile/notifications/events/' + sent_notice).json()['preview'] == {'title': 'Sent',
-                                                                                                            'body': 'Send to Sam'}
+    assert client.get('/api/plugins/beacon/mobile/notifications/events/' + sent_notice).json()['preview'] == {'title': title, 'body': 'Send to Sam'}
     # The push says only which: the label stays on Hermes until the phone reads the detail.
     cfg['firebase_credentials'] = 'fixture-private-file'
     from test_mobile import phone
@@ -323,8 +318,8 @@ def test_the_done_notice_says_payment_done_or_sent_then_the_activity_label(harne
                                                                        messaging=messaging))
     api.push('owner', 'default')
     by_event = {d['event_id']: d for d in pushed}
-    assert (by_event[paid]['title'], by_event[paid]['body']) == ('Payment done', 'Open Beacon to see it.')
-    assert by_event[sent_notice]['title'] == 'Sent' and 'Sam' not in json.dumps(by_event[sent_notice]) and '12.40' not in json.dumps(pushed)
+    assert (by_event[paid]['title'], by_event[paid]['body']) == (title, 'Open Beacon to see it.')
+    assert by_event[sent_notice]['title'] == title and 'Sam' not in json.dumps(by_event[sent_notice]) and '12.40' not in json.dumps(pushed)
 
 
 def test_the_done_label_is_none_without_l3s_table_or_its_row(phone_api):
@@ -377,8 +372,35 @@ def test_start_runs_the_start_checks_first_and_refuses_on_a_failed_one(phone_api
     assert phone_api.host.started == 1
 
 
+def test_start_wakes_a_sleeping_phone_and_leaves_an_awake_one(phone_api, monkeypatch):
+    host, url = phone_api.host, f'{PREFIX}/mobile/agent-phone/start?beacon_profile=default'
+    awake = phone_api.client.post(url, json={})
+    assert awake.status_code == 200 and awake.json() == {'phone': 'on'} and host.started == 0
+    monkeypatch.setattr(host, 'state', lambda: {'running': True, 'paused': True, 'pid': 1, 'ports': {'console': 5640, 'grpc': 8554}})
+    asleep = phone_api.client.post(url, json={})
+    assert asleep.status_code == 202 and asleep.json() == {'phone': 'starting'}
+    until(lambda: host.started == 1)
+
+
+def test_a_view_of_a_phone_that_does_not_wake_sends_the_app_to_start_it(phone_api, monkeypatch):
+    host = phone_api.host
+    monkeypatch.setattr(host, 'state', lambda: {'running': True, 'paused': True, 'pid': 1, 'ports': {'console': 5640, 'grpc': 8554}})
+
+    def resume():
+        raise RuntimeError('no wake')
+    monkeypatch.setattr(host, 'resume', resume, raising=False)
+    issued = ticket(phone_api)
+    with phone_api.client.websocket_connect(issued['path'], subprotocols=[SUB, 'beacon-ticket.' + issued['ticket']]) as ws:
+        assert ws.receive_json() == {'t': 'bye', 'reason': 'off'}  # the app says "Starting" and asks /start
+    assert phone_api.lease.get().holder == 'agent'  # a view that never opened holds nothing
+    started = phone_api.client.post(f'{PREFIX}/mobile/agent-phone/start?beacon_profile=default', json={})
+    assert started.status_code == 202 and started.json() == {'phone': 'starting'}
+    until(lambda: host.started == 1)
+
+
 def test_a_failed_start_shows_its_plain_line(phone_api, monkeypatch):
-    hostm = SimpleNamespace(PhoneError=type('PhoneError', (Exception,), {}))
+    real_host = phone_api.apimod.need('agent_phone_host')
+    hostm = SimpleNamespace(PhoneError=type('PhoneError', (Exception,), {}), read_json=real_host.read_json)
     monkeypatch.setitem(sys.modules, 'beacon_agent_phone_host', hostm)
     phone_api.host.is_running = False
     phone_api.host.start_error = hostm.PhoneError("The phone didn't start.")
@@ -555,9 +577,9 @@ def test_watching_leaves_the_agent_in_control_and_rejects_input(phone_api):
     epoch = phone_api.lease.get().epoch
     with phone_api.client.websocket_connect(issued['path'], subprotocols=[SUB, 'beacon-ticket.' + issued['ticket']]) as ws:
         assert ws.receive_json()['lease'] == 'watch'
-        phone_api.lease.assert_agent_may_act()
+        assert phone_api.lease.get().holder == 'agent'
         frame = read_until(ws, lambda value: isinstance(value, bytes))[-1]
-        seq, *_ = phone_api.stream.read_frame_message(frame)
+        seq, *_ = read_frame_message(frame)
         ws.send_json({'t': 'ack', 'seq': seq})
         ws.send_json({'t': 'background'})
         ws.send_json({'t': 'foreground'})
@@ -566,7 +588,7 @@ def test_watching_leaves_the_agent_in_control_and_rejects_input(phone_api):
         assert refused == {'t': 'refused', 'what': 'key', 'reason': 'read_only'}
         ws.send_json({'t': 'done'})
         assert read_until(ws, lambda value: isinstance(value, dict) and value.get('t') == 'bye')[-1]['reason'] == 'done'
-    phone_api.lease.assert_agent_may_act()
+    assert phone_api.lease.get().holder == 'agent'
     assert phone_api.lease.get().epoch == epoch
     assert not phone_api.host.inputs
 
@@ -580,11 +602,10 @@ def test_watch_stops_at_takeover_and_cannot_hand_back_a_controllers_lease(phone_
             assert control.receive_json()['lease'] == 'you'
             assert read_until(ws, lambda v: isinstance(v, dict) and v.get('t') == 'bye')[-1]['reason'] == 'replaced'
             assert phone_api.lease.holds(viewer)
-            with pytest.raises(phone_api.lease_mod.OwnerHasPhone):
-                phone_api.lease.assert_agent_may_act()
+            assert phone_api.lease.get().holder == 'human'
             control.send_json({'t': 'done'})
             assert read_until(control, lambda v: isinstance(v, dict) and v.get('t') == 'bye')[-1]['reason'] == 'done'
-    phone_api.lease.assert_agent_may_act()
+    assert phone_api.lease.get().holder == 'agent'
 
 
 def test_the_view_takes_the_lease_streams_and_hands_back(phone_api, monkeypatch):
@@ -609,16 +630,15 @@ def test_the_view_takes_the_lease_streams_and_hands_back(phone_api, monkeypatch)
     with phone_api.client.websocket_connect(issued['path'], subprotocols=[SUB, 'beacon-ticket.' + issued['ticket']]) as ws:
         assert ws.accepted_subprotocol == SUB
         assert ws.receive_json() == {'t': 'state', 'keyboard': False, 'rotation': 0, 'helper': 'starting', 'prompt': None,
-                                     'lease': 'you', 'epoch': phone_api.lease.get().epoch}
+                                     'lease': 'you', 'epoch': phone_api.lease.get().epoch, 'open_app': True, 'teach': True, 'small': True}
         assert phone_api.lease.holds(viewer)
-        with pytest.raises(phone_api.lease_mod.OwnerHasPhone):
-            phone_api.lease.assert_agent_may_act()
+        assert phone_api.lease.get().holder == 'human'
         first = read_until(ws, lambda m: isinstance(m, bytes) or m.get('t') == 'bye')
         frame = first[-1]
         assert isinstance(frame, bytes), 'No MMAP frame from the emulator-approved directory'
         if not any(isinstance(m, dict) and m.get('helper') == 'off' for m in first):
             assert read_until(ws, lambda m: isinstance(m, dict))[-1]['helper'] == 'off'  # no helper channel in this fake
-        seq, width, height, rotation, jpeg = phone_api.stream.read_frame_message(frame)
+        seq, width, height, rotation, jpeg = read_frame_message(frame)
         assert (seq, width, height, rotation) == (1, 720, 1600, 0) and jpeg[:2] == b'\xff\xd8'
         path = phone_api.host.frame_paths[0]
         assert path.parent == approved and path.name.startswith('frames-5640-') and path.is_file()
@@ -915,6 +935,51 @@ def test_install_needs_checks_and_the_servers_own_terms(installing):
     until(lambda: c.get(f'{base}/install?beacon_profile=default').json()['state'] == 'done')
 
 
+def ready_notices(p):
+    with p.api.mobile.connect() as conn:
+        return [dict(row) for row in conn.execute("SELECT owner,profile,activity_key,expires-created AS lasts FROM notices "
+                                                  "WHERE kind='agent_phone_task_done' AND reason='ready'")]
+
+
+def test_246_a_finished_download_says_the_phone_is_ready_once(installing):
+    """The download runs for minutes while the owner is elsewhere; only the open page used to show that it had ended."""
+    p, install, checks = installing
+    c, base = p.client, f'{PREFIX}/mobile/agent-phone'
+    c.post(f'{base}/checks?beacon_profile=default', json={})
+    c.get(f'{base}/terms?beacon_profile=default')
+    c.post(f'{base}/install?beacon_profile=default', json={'accept': ['android-sdk-license'], 'continue': True})
+    until(lambda: install.runs)
+    assert ready_notices(p) == []
+    install.release.set()
+    until(lambda: ready_notices(p))
+    time.sleep(0.05)
+    [notice] = ready_notices(p)
+    assert (notice['owner'], notice['profile'], notice['lasts']) == ('owner', 'default', 86400)  # a night's download is read in the morning
+    folder = p.tmp / 'new-phone'
+    pointer = p.tmp / 'plugin-data' / 'beacon' / 'agent-phone.json'
+    assert p.apimod.task_done_summary(p.tmp, 'owner', 'basic', 'default', notice['activity_key']) is None  # removed again: nothing to set up
+    pointer.write_text(json.dumps({'version': 1, 'folder': str(folder), 'profile': 'default'}))
+    install.read_pointer = lambda home: json.loads(pointer.read_text())
+    detail = p.apimod.task_done_summary(p.tmp, 'owner', 'basic', 'default', notice['activity_key'])
+    assert detail == {'id': notice['activity_key'].split(':')[1], 'state': 'ready', 'steps': 0}
+    assert p.apimod.task_done_summary(p.tmp, 'owner', 'basic', 'other', notice['activity_key']) is None
+
+
+def test_252_the_page_reads_and_sets_the_memory(phone_api, monkeypatch):
+    import psutil
+    monkeypatch.setattr(psutil, 'virtual_memory', lambda: SimpleNamespace(total=16 * 2**30, available=8 * 2**30))
+    c, base = phone_api.client, f'{PREFIX}/mobile/agent-phone'
+    status = c.get(f'{base}?beacon_profile=default').json()
+    assert (status['memory_mb'], status['memory_choices_mb']) == (4096, [4096, 6144, 8192])
+    saved = c.put(f'{base}/memory?beacon_profile=default', json={'memory_mb': 6144})
+    assert saved.status_code == 200 and saved.json() == {'memory_mb': 6144, 'memory_choices_mb': [4096, 6144, 8192]}
+    assert c.get(f'{base}?beacon_profile=default').json()['memory_mb'] == 6144
+    for refused in ({'memory_mb': 12288}, {'memory_mb': 2048}, {'memory_mb': '6144'}, {'memory_mb': None}, {}, {'memory_mb': 4096, 'x': 1}):
+        assert c.put(f'{base}/memory?beacon_profile=default', json=refused).status_code == 400, refused
+    assert c.put(f'{base}/memory?beacon_profile=other', json={'memory_mb': 4096}).status_code == 403
+    assert c.get(f'{base}?beacon_profile=default').json()['memory_mb'] == 6144
+
+
 def test_install_pause_resume_and_cancel(installing):
     p, install, checks = installing
     c, base = p.client, f'{PREFIX}/mobile/agent-phone'
@@ -925,6 +990,7 @@ def test_install_pause_resume_and_cancel(installing):
     c.post(f'{base}/install/pause?beacon_profile=default', json={})
     install.release.set()
     until(lambda: c.get(f'{base}/install?beacon_profile=default').json()['state'] == 'paused')
+    assert ready_notices(p) == []
     resumed = c.post(f'{base}/install/resume?beacon_profile=default', json={})
     assert resumed.status_code == 202
     until(lambda: len(install.runs) == 2 and c.get(f'{base}/install?beacon_profile=default').json()['state'] == 'done')
@@ -1123,9 +1189,13 @@ def test_helper_update_reinstalls_the_pinned_helper_after_checking_its_file(phon
     monkeypatch.setitem(sys.modules, 'beacon_agent_phone_install', SimpleNamespace(
         read_pointer=lambda home: json.loads((Path(home) / 'plugin-data' / 'beacon' / 'agent-phone.json').read_text()),
         helper_package=lambda: dict(pin), helper_status=lambda folder: {'state': 'installed', 'line': None, 'on_phone': True}, apk_signers=real.apk_signers, InstallError=real.InstallError, write_pointer=real.write_pointer))
+    provided = []
     monkeypatch.setitem(sys.modules, 'beacon_agent_phone_host', SimpleNamespace(
         AUTOFILL_SERVICE='dev.hermes.agentphone.helper/.HelperAutofillService',
-        CODE_LISTENER='dev.hermes.agentphone.helper/dev.hermes.agentphone.helper.CodeListener', PhoneError=RuntimeError))
+        CODE_LISTENER='dev.hermes.agentphone.helper/dev.hermes.agentphone.helper.CodeListener', PhoneError=RuntimeError,
+        # the two the reinstall asks the phone about (R2-254); the real module answers from `cmd package query-services`
+        helper_declares_credential_provider=lambda shell: True,
+        enable_credential_provider=lambda shell: provided.append(shell) or True))
     # L1a fetches the pinned helper into the phone folder (Root, 17 Nov); here, the file it fetched
     monkeypatch.setattr(phone_api.Deps, 'fetch_helper', lambda self, folder: apk, raising=False)
     host = phone_api.host
@@ -1136,6 +1206,7 @@ def test_helper_update_reinstalls_the_pinned_helper_after_checking_its_file(phon
     assert started.status_code == 202 and started.json() == {'helper': 'updating'}
     value = wait_status(phone_api, lambda v: v['helper'] == 'ready')
     assert value['helper'] == 'ready' and value['error'] is None and host.helper_recorded == pin['sha256']
+    assert len(provided) == 1  # the APK declares the provider, so the reinstall enables it (through the session's own shell)
     assert host.installs == [apk.name, apk.name]  # refused (other signer), removed, installed again
     assert ['pm', 'uninstall', 'dev.hermes.agentphone.helper'] in host.adb_calls
     assert ['settings', 'put', 'secure', 'autofill_service', 'dev.hermes.agentphone.helper/.HelperAutofillService'] in host.adb_calls
@@ -1274,6 +1345,41 @@ def test_the_setup_channel_still_opens_when_the_vault_cannot_be_built(phone_api,
     assert calls == {'events': None, 'options': {'keepalive_seconds': 30}}  # text and Paste still work without the vault
 
 
+def test_the_elements_screen_takes_the_app_from_the_window_in_focus(phone_api, monkeypatch):
+    """Review 11: a dialog or the shade can lead the dump, so the screen the elements are read from is the app in the window in
+    focus, not the dump's first node: that package decides the masking a screen gets."""
+    made = {}
+
+    class FakePhone:
+        def __init__(self, host, state):
+            made['opened'] = (host, state)
+
+        def tree(self):
+            return '<hierarchy><node package="com.android.systemui" text=""/></hierarchy>'
+
+        def focus(self):
+            return 'dev.beacon.fixture.shop/.LoginActivity', 'dev.beacon.fixture.shop'
+
+        def close(self):
+            made['closed'] = True
+
+    def fake_screen(xml, package=None, masks=None, redact=None):
+        made.update(xml=xml, package=package)
+        return SimpleNamespace(accessibility_elements=lambda: {'w': 1, 'h': 2, 'items': []})
+
+    def cached_app_label(phone, folder, package):
+        made.update(app_package=package, app_folder=folder)
+        return 'Shop'
+
+    monkeypatch.setitem(sys.modules, 'beacon_agent_phone_tools', SimpleNamespace(
+        Phone=FakePhone, Screen=fake_screen, cached_app_label=cached_app_label, _masks_for=lambda profile, folder: 'masked:' + profile))
+    assert phone_api.apimod.screen_elements('host', 'state', 'folder', 'default') == {
+        'w': 1, 'h': 2, 'items': [], 'package': 'dev.beacon.fixture.shop', 'app': 'Shop'}
+    assert made['package'] == 'dev.beacon.fixture.shop'  # the window in focus, not the system UI's node
+    assert made['app_package'] == 'dev.beacon.fixture.shop' and made['app_folder'] == 'folder'
+    assert made['xml'].startswith('<hierarchy>') and made['opened'] == ('host', 'state') and made['closed'] is True
+
+
 def test_keyboard_and_size_helpers():
     apimod = sys.modules.get('beacon_agent_phone_api')
     if apimod is None:
@@ -1351,7 +1457,7 @@ def test_view_with_unconfirmed_keeper_delivers_inline_pixels_without_a_frame_fil
     with p.client.websocket_connect(issued['path'], subprotocols=[SUB, 'beacon-ticket.' + issued['ticket']]) as ws:
         frame = read_until(ws, lambda m: isinstance(m, bytes) or m.get('t') == 'bye')[-1]
         assert isinstance(frame, bytes)
-        seq, width, height, _, jpeg = p.stream.read_frame_message(frame)
+        seq, width, height, _, jpeg = read_frame_message(frame)
         with Image.open(io.BytesIO(jpeg)) as image:
             assert image.size == (width, height) == (720, 1600)
             assert max(abs(a-b) for a,b in zip(image.getpixel((8, 12)), (28, 95, 198))) <= 3

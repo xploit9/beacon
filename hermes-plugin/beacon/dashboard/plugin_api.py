@@ -1,5 +1,6 @@
 """Supported Hermes dashboard API; no archive/WebUI runtime dependencies."""
 import asyncio
+import base64
 import contextvars
 import gzip
 from concurrent.futures import ThreadPoolExecutor
@@ -9,6 +10,7 @@ from contextlib import asynccontextmanager,nullcontext
 from datetime import datetime,timedelta,timezone
 import hashlib
 import importlib.util
+import ipaddress
 import json
 import logging
 from pathlib import Path
@@ -18,7 +20,7 @@ import sys
 import time
 from urllib.parse import urlsplit
 import uuid
-from fastapi import APIRouter,HTTPException,Request
+from fastapi import APIRouter,BackgroundTasks,HTTPException,Request
 from fastapi.responses import JSONResponse, Response
 # Hermes loads this file by path rather than as a package. Load private sibling modules
 # under stable plugin-specific names so the native tool and dashboard share durable state.
@@ -31,7 +33,7 @@ def _stale(module):
     seen=getattr(module,'_beacon_mtime',None)
     try: return seen is not None and seen!=Path(module.__file__).stat().st_mtime_ns
     except (OSError,TypeError): return True
-_MODULE_NAMES=('session_store','mobile','native','voice_context','voice_models','activity','memory_api','skills_api','admin_api','files_api','call_updates','gateway_tools','gateway_api','bot_mode_api','observers','callbacks','callback_api','call_history_api','proactive','compat','health_api','phone_tools','email_drafts','email_drafts_api','checkups','voice_continuation','canonical_transport','lost_turns_api','agent_phone_api','atomic_write')
+_MODULE_NAMES=('session_store','mobile','native','voice_context','voice_models','voice_tokens','activity','memory_api','skills_api','admin_api','files_api','call_updates','gateway_tools','gateway_api','bot_mode_api','observers','callbacks','callback_api','call_history_api','proactive','compat','health_api','hermes_settings_api','phone_tools','email_drafts','email_drafts_api','checkups','voice_continuation','canonical_transport','lost_turns_api','agent_phone_api','host_terminal_api','atomic_write','chat_mutes','phone_delivery')
 # Only purge the siblings loaded here; other plugin entry points may still serve live work.
 if any(_stale(sys.modules.get('beacon_'+name)) for name in _MODULE_NAMES):
     for name in _MODULE_NAMES: sys.modules.pop('beacon_'+name,None)
@@ -44,20 +46,55 @@ for name in _MODULE_NAMES:
 mobile=sys.modules['beacon_mobile'];native=sys.modules['beacon_native'];voice_context=sys.modules['beacon_voice_context']
 activity=sys.modules['beacon_activity']
 voice_models=sys.modules['beacon_voice_models']
+voice_tokens=sys.modules['beacon_voice_tokens']
 proactive=sys.modules['beacon_proactive']
 phone_tools=sys.modules['beacon_phone_tools']
+chat_mutes=sys.modules['beacon_chat_mutes']
+phone_delivery=sys.modules['beacon_phone_delivery']
 # The version this dashboard process imported; /mobile/plugin/version reports it as `running`.
 _read_plugin_version=mobile.read_plugin_version
 _RUNNING_PLUGIN_VERSION=_read_plugin_version(ROOT/'plugin.yaml')
 @asynccontextmanager
 async def lifespan(app):
-    await start_watcher()
+    watcher=getattr(app.state,'gateway_runner',None) is None
+    if watcher: await start_watcher()
     try: yield
     finally:
-        await stop_watcher()
+        if watcher: await stop_watcher()
 router=APIRouter(lifespan=lifespan)
 router.include_router(sys.modules['beacon_voice_continuation'].build_owner_router(mobile,native))
+# One refusal for every feature that needs the assistant's chat: the app maps this sentence to "Send <assistant> a message first, then turn this on."
+NO_OWNED_CHAT='Choose an owned assistant conversation before enabling Proactive'
+# 268: a tailnet name is answered only over the tailnet. See tailnet_only.
+TAILNET_NETWORKS=tuple(ipaddress.ip_network(net) for net in ('100.64.0.0/10','fd7a:115c:a1e0::/48'))
+TAILNET_REFUSAL='Beacon works only over Tailscale'
+def _peer_address(request):
+    host=((request.client.host if request.client else '') or '').strip().strip('[]')
+    try: return ipaddress.ip_address(host)
+    except ValueError: return None
+def tailnet_only(request):
+    """Refuses a `*.ts.net` request that did not come over the tailnet.
+
+    With Funnel on, Tailscale's relay answers the same name from the public internet, so a phone with Tailscale off would send
+    its bearer through the relay. Two facts from Hermes and Tailscale make the origin decidable: serve adds
+    `Tailscale-User-Login` for tailnet users, never for Funnel traffic, and strips a copy a client sends itself
+    (https://tailscale.com/kb/1312/serve); and in gated mode Hermes takes the peer from X-Forwarded-For, but only from a
+    trusted loopback proxy (hermes_cli/web_server.py:1136-1140, web_server_lifecycle.py:490-520), so behind serve the peer is
+    the phone's own tailnet address. A host that is not `*.ts.net` (the demo, loopback, a LAN name) is untouched.
+    """
+    host=(request.headers.get('host') or '').split(':',1)[0].strip().rstrip('.').casefold()
+    if not host.endswith('.ts.net'): return
+    peer=_peer_address(request)
+    if peer is not None:
+        peer=getattr(peer,'ipv4_mapped',None) or peer
+        if any(peer in network for network in TAILNET_NETWORKS): return
+    # The local serve proxy answers on loopback (or a test client names no address at all); there the identity header is the
+    # only mark of a tailnet request, and a request through Funnel cannot carry one.
+    if peer is None or peer.is_loopback:
+        if (request.headers.get('tailscale-user-login') or '').strip(): return
+    raise HTTPException(403,TAILNET_REFUSAL)
 def enforce_request_policy(request):
+    tailnet_only(request)
     site=request.headers.get('sec-fetch-site')
     if site is not None and site.strip().casefold() not in ('same-origin','none'):
         raise HTTPException(403,'Cross-site requests are not allowed')
@@ -96,15 +133,22 @@ def dashboard_identity(request,allow_loopback=False,browser_only=False):
     if not owner or not provider: raise HTTPException(401,'Verified dashboard identity required')
     return owner,provider
 
+_names_listed=[None]  # 467: the profile names of the last look; a held poll ends when they change
+_former_names=[{}]  # 467: the names each of them had before, for a phone that still holds something under one
 def _native_profile_names():
     try:
-        from hermes_cli import profiles as native_profiles
-        names=[getattr(profile,'name',None) for profile in native_profiles.list_profiles(lazy_skill_count=True)]
+        listed=mobile.profile_rows()
+        names=[getattr(profile,'name',None) for profile in listed]
+        _former_names[0]={profile.name:former for profile in listed if (former:=list(getattr(profile,'previous_names',None) or ()))}
     except Exception:
         raise HTTPException(503,'Native profiles unavailable') from None
     if (not 1<=len(names)<=64 or any(not isinstance(name,str) or not name.strip() or len(name)>80 for name in names)
             or len(set(names))!=len(names)):
         raise HTTPException(503,'Native profiles unavailable')
+    mobile.apply_profile_renames(listed)  # 467: every request, socket and watcher pass asks here first, so all of them read after the move
+    if _names_listed[0]!=set(names):
+        _profiles_revision_held[0]=0.0  # the next answer to the phone says so, not one up to a minute later
+        _names_listed[0]=set(names)
     return names
 
 def _check_device_request(request,owner,provider,profile,update_seen=True):
@@ -150,6 +194,7 @@ def _contains_provider_key(value):
     if isinstance(value,dict):
         for name,item in value.items():
             normalized=str(name).casefold().replace('-','_')
+            if normalized=='voice_token' and type(item) is bool: continue
             if normalized!='client_key' and any(part in normalized for part in ('key','token','secret','credential','authorization')):
                 return True
             if _contains_provider_key(item): return True
@@ -172,7 +217,9 @@ def _bounded_event_wait(value):
     return min(MAX_EVENT_WAIT_SECONDS,max(0.0,value))
 
 # A phone that holds one request open gets its notices without a request every 25 s; the app's own timeout sits above this.
-MAX_EVENT_WAIT_SECONDS=240.0
+# 192: a steady link steps its hold 240 -> 480 -> 900 s after three clean ones each, so the cap allows the longest of them. An older app
+# still asks for 240 and is answered just the same.
+MAX_EVENT_WAIT_SECONDS=900.0
 
 @router.get('/connect-info')
 async def connect_info(request:Request):
@@ -188,20 +235,70 @@ async def link_device(request:Request):
     owner,provider,_,cfg=await identity_async(request,owner_only=True,allow_loopback=not bool(getattr(request.app.state,'auth_required',False)))
     value=await body(request,2048)
     if set(value)-{'device_name','device_id'}: raise HTTPException(400,'Invalid device link fields')
-    try: result=await asyncio.to_thread(mobile.link_device,owner,provider,value.get('device_name'),value.get('device_id'))
+    # The owner-level "a phone joined" notice lives in one authorized profile; every phone polls all of them. A name outside the
+    # owner's profiles would be written where no phone polls and nothing would report it, so it falls back to the first profile.
+    asked=request.query_params.get('beacon_profile')
+    notice_profile=asked if asked in cfg['profiles'] else cfg['profiles'][0]
+    try: result=await asyncio.to_thread(mobile.link_device,owner,provider,value.get('device_name'),value.get('device_id'),notice_profile)
     except mobile.DeviceLimitError as exc: raise HTTPException(409,str(exc)) from None
     except ValueError as exc: raise HTTPException(400,str(exc)) from None
     return JSONResponse({**result,'profiles':cfg['profiles']},headers={'Cache-Control':'no-store'})
 
+# 266: what signed in to this Hermes, read from Hermes' own audit log, one JSON object per line
+# (hermes_cli/dashboard_auth/audit.py:1-4, path at :63). Token-like fields never reach that file (:35-38) and are dropped again
+# here, so the phone can show the log without ever holding a credential.
+SIGN_IN_LINES=50
+SIGN_IN_BYTES=128*1024
+SIGN_IN_FIELDS=('provider','user','username','user_id','principal','display_name','ip','client_ip','remote_addr','method','reason','detail','kind','status')
+def sign_in_entry(raw):
+    """One audit line as the phone shows it: when, what happened, whether it failed, and who. Nothing else leaves."""
+    try: entry=json.loads(raw)
+    except (ValueError,TypeError): return None
+    if not isinstance(entry,dict): return None
+    event=str(entry.get('event') or '').strip()[:60]
+    if not event: return None
+    detail={name:str(entry[name])[:80] for name in SIGN_IN_FIELDS if name in entry}
+    who=detail.pop('user',detail.pop('username',detail.pop('user_id',detail.pop('principal',detail.pop('display_name','')))))
+    return {'at':str(entry.get('ts') or '')[:40],'event':event,'failed':event.endswith(('_failure','_rejected')),'who':who,'detail':detail}
+def tail_lines(path,limit):
+    """The last [limit] lines of a file that may be megabytes long, read from its end."""
+    with open(path,'rb') as handle:
+        handle.seek(0,2); size=handle.tell()
+        handle.seek(max(0,size-SIGN_IN_BYTES))
+        text=handle.read().decode('utf-8','replace')
+    return text.splitlines()[-limit:]
+@router.get('/security/sign-ins')
+async def recent_sign_ins(request:Request):
+    owner,provider,profile,_=await identity_async(request)
+    def read():
+        try: lines=tail_lines(mobile.home()/'logs'/'dashboard-auth.log',SIGN_IN_LINES)
+        except OSError: return []
+        return [entry for entry in (sign_in_entry(line) for line in lines) if entry]
+    return {'sign_ins':await asyncio.to_thread(read)}
 @router.get('/devices')
 async def devices(request:Request):
     owner,_,_,cfg=await identity_async(request,owner_only=True,allow_loopback=not bool(getattr(request.app.state,'auth_required',False)))
-    return {'devices':await asyncio.to_thread(mobile.list_devices,owner),'profiles':cfg['profiles']}
+    return {'devices':await asyncio.to_thread(mobile.list_devices,owner),'profiles':cfg['profiles'],'former_names':_former_names[0]}
+
+@router.delete('/devices')
+async def remove_other_devices(request:Request):
+    """265: one call removes every other phone of the owner. The caller's own phone stays, so it keeps its calls and alerts."""
+    owner,_,_,_=await identity_async(request,owner_only=True,allow_loopback=not bool(getattr(request.app.state,'auth_required',False)))
+    # Only a linked phone can ask, because only it can be kept: the browser dashboard has no phone of its own to spare.
+    device_id=(request.headers.get('x-beacon-device-id') or '').strip()
+    if not device_id: raise HTTPException(400,'This phone is not linked')
+    try: removed=await asyncio.to_thread(mobile.remove_other_devices,owner,device_id)
+    except LookupError: raise HTTPException(403,'device_required') from None
+    transport=sys.modules.get('beacon_canonical_transport')
+    if transport is not None: transport.close_other_device_sockets(owner,device_id)
+    return {'removed':removed}
 
 @router.delete('/devices/{device_id}')
 async def remove_device(device_id:str,request:Request):
     owner,_,_,_=await identity_async(request,owner_only=True,allow_loopback=not bool(getattr(request.app.state,'auth_required',False)))
     if not await asyncio.to_thread(mobile.remove_device,owner,device_id): raise HTTPException(404,'Device not found')
+    transport=sys.modules.get('beacon_canonical_transport')
+    if transport is not None: transport.close_device_sockets(owner,device_id)
     return {'removed':True,'device_id':device_id}
 
 async def body(request,limit=65536):
@@ -220,22 +317,37 @@ async def body(request,limit=65536):
     return value
 
 @router.put('/mobile/assistant-conversation')
-async def register_assistant_conversation(request:Request):
+async def register_assistant_conversation(request:Request,background:BackgroundTasks):
     value=await body(request,1024)
     if set(value)!={'profile','session_id'} or not isinstance(value.get('profile'),str) or not isinstance(value.get('session_id'),str):
         raise HTTPException(400,'Profile and session_id are required')
     owner,provider,profile,_=await identity_async(request,value['profile'])
     # A chat made under a canonical login belongs to that login's principal: verified without it, the phone's own Beacon chat is never "owned" and never registered.
-    principal=voice_principal(request,owner,provider)
-    try: await feature(verify_voice_stored,owner,provider,profile,value['session_id'],principal,timeout=8)
+    # The login saved with the chat is the one background work will prove it with (the chat's own when it has one, else this request's).
+    # Saving another one — or none — left a registration `native.verify_saved` refuses, so a ring went to a chat the phone's call list drops.
+    principal=await asyncio.to_thread(native.saved_login,owner,provider,profile,value['session_id']) or voice_principal(request,owner,provider) or ''
+    try: await feature(verify_voice_stored,owner,provider,profile,value['session_id'],principal or None,timeout=8)
     except HTTPException as exc:
         if exc.status_code==404: raise HTTPException(404,'Owned assistant conversation unavailable') from None
         raise
-    # A store write (its transaction up to 15 s under SQLite's own lock) must never hold the dashboard's event loop.
+    # A store write (its transaction up to 15 s under SQLite's own lock) must never hold the dashboard's event loop. The chat already
+    # saved for this profile is judged by the rule background work proves it with, so a phone that opens Beacon adopts the account's
+    # chat instead of replacing it.
     conversation_id=await asyncio.to_thread(mobile.register_assistant_conversation,owner,provider,profile,value['session_id'],
-                                            lambda o,p,pr,sid:verify_voice_stored(o,p,pr,sid,principal))
+                                            verify_voice_saved,principal=principal)
     if not conversation_id:
         raise HTTPException(409,'Assistant conversation registration unavailable')
+    # The registration is kept only while the rule that proves it for background work proves it now: one that rule refuses is a ring the
+    # phone's own call list drops, and the claim then flips back to a chat nothing can verify.
+    try: await feature(verify_voice_saved,owner,provider,profile,conversation_id,timeout=8)
+    except HTTPException as exc:
+        if exc.status_code!=404: raise
+        await asyncio.to_thread(mobile.clear_scheduled_callback_conversation,owner,provider,profile,conversation_id)
+        raise HTTPException(409,'Assistant conversation registration unavailable') from None
+    # The assistant's chat is called "Beacon chat", not by the first words the person sent (Hermes titles a chat from its first
+    # message). The name follows the answer, in a worker thread because a store write never holds the event loop, and it never fails
+    # the registration: a chat Hermes has not saved yet is named at the next start, and a name the person typed stays.
+    background.add_task(asyncio.to_thread,native.name_assistant_chat,profile,conversation_id)
     return {'registered':True,'conversation_id':conversation_id}
 
 @router.get('/mobile/assistant-conversation')
@@ -246,6 +358,44 @@ async def assistant_conversation(request:Request):
     if not isinstance(stored,str) or not stored: raise HTTPException(404,'No assistant conversation')
     await feature(verify_voice_stored,owner,provider,profile,stored,voice_principal(request,owner,provider),timeout=8,lookup_message='No assistant conversation')
     return JSONResponse({'conversation_id':stored},headers={'Cache-Control':'no-store'})
+
+# Row 116: chat mutes. The Android path is the plugin prefix plus these suffixes.
+# GET ?profile=<profile> -> {"mutes":[{"conversation_id":"...","expires_at":int|null}]}.
+# PUT {"profile":"...","conversation_id":"...","duration":"1h"|"8h"|"until_on"|"off"}.
+# Active reply: {"conversation_id":"...","muted":true,"expires_at":int|null}; off omits expires_at and sets muted:false.
+# Expiry is server-computed (1h=3600, 8h=28800). Safety/action-needed notices are never suppressed.
+MUTE_DURATIONS={'1h':3600,'8h':28800}
+MUTE_SESSION_ID=re.compile(r'[A-Za-z0-9][A-Za-z0-9_.:-]{0,255}\Z')
+
+@router.get('/mobile/chats/mute')
+async def list_chat_mutes(request:Request):
+    owner,provider,profile,cfg=await identity_async(request)
+    mutes=await asyncio.to_thread(chat_mutes.list_mutes,mobile,owner,profile)
+    return JSONResponse({'mutes':mutes},headers={'Cache-Control':'no-store'})
+
+@router.put('/mobile/chats/mute')
+async def set_chat_mute(request:Request):
+    value=await body(request,1024)
+    if set(value)!={'profile','conversation_id','duration'}:
+        raise HTTPException(400,'Profile, conversation_id and duration are required')
+    profile_value=value['profile'];conversation_id=value['conversation_id'];duration=value['duration']
+    if not isinstance(profile_value,str) or not isinstance(conversation_id,str) or not isinstance(duration,str):
+        raise HTTPException(400,'Profile, conversation_id and duration are required')
+    if not MUTE_SESSION_ID.fullmatch(conversation_id):
+        raise HTTPException(400,'Invalid conversation id')
+    owner,provider,profile,_=await identity_async(request,profile_value)
+    now=time.time()
+    if duration=='off':
+        await asyncio.to_thread(chat_mutes.clear_mute,mobile,owner,profile,conversation_id)
+        return {'conversation_id':conversation_id,'muted':False}
+    if duration=='until_on':
+        expires=None
+    elif duration in MUTE_DURATIONS:
+        expires=int(now)+MUTE_DURATIONS[duration]
+    else:
+        raise HTTPException(400,'Invalid duration')
+    await asyncio.to_thread(chat_mutes.set_mute,mobile,owner,profile,conversation_id,expires)
+    return {'conversation_id':conversation_id,'muted':True,'expires_at':expires}
 
 @router.post('/mobile/session/pin')
 async def pin_legacy_session(request:Request):
@@ -304,10 +454,11 @@ def skill_scope(profile,fn):
         return fn(get_hermes_home())
 
 router.include_router(sys.modules['beacon_memory_api'].build_router(identity,body,voice_context.scoped))
-router.include_router(sys.modules['beacon_skills_api'].build_router(identity,body,skill_scope),prefix='/mobile')
+router.include_router(sys.modules['beacon_skills_api'].build_router(identity,body,skill_scope,mobile.connect),prefix='/mobile')
 router.include_router(sys.modules['beacon_admin_api'].build_router(identity))
 router.include_router(sys.modules['beacon_files_api'].build_router(identity,body,native))
 router.include_router(sys.modules['beacon_bot_mode_api'].build_router(identity,body,native,lambda request,owner,provider:voice_principal(request,owner,provider)))  # voice_principal is defined further down; looked up per request
+router.include_router(sys.modules['beacon_hermes_settings_api'].build_router(identity))
 def safely(fn,*args,**kwargs):
     try: return fn(*args,**kwargs)
     except (KeyError,OSError,TypeError,RuntimeError) as error:
@@ -318,28 +469,65 @@ def safely(fn,*args,**kwargs):
     except LookupError: raise HTTPException(404,'Owned resource unavailable') from None
     except ValueError as exc: raise HTTPException(409,str(exc)) from None
 _NOT_OWNED_CONVERSATION='This chat is not linked to your Hermes sign-in, so Beacon cannot start a call from it. Start a new chat in Beacon.'
-def reject_unowned_conversation(owner,provider,profile,stored,principal=None):
+def owned_voice_lineage(owner,provider,profile,stored,principal,db,row,history=False):
+    selected=stored,row,(stored,)
+    root=(row or {}).get('chat_id')
+    if not principal or not root or not hasattr(db,'lineage_owner'):
+        return selected
+    if root==stored and (not history or row.get('end_reason')!='compression'):
+        return selected
+    if row.get('source')!='local' and row.get('source') not in native.session_store().LEGACY_LOCAL_SOURCES:
+        return selected
     try:
-        with native.profile_db({'profile':profile}) as db: row=db.get_session(stored) if db else None
+        if root!=stored and db.lineage_owner(stored)!=root: return selected
+        if db.lineage_root({'session_id':root})!=root: return selected
+        chain=db.get_compression_chain(root)
+        if not chain or chain[0]!=root or stored not in chain: return selected
+        if root==stored: return root,row,chain
+        root_row=db.get_session(root)
+        if native.owns_row(owner,provider,profile,root,root_row,principal,db): return root,root_row,chain
     except Exception:
-        return
+        pass  # An incomplete native proof cannot authorize an alias.
+    return selected
+
+
+def voice_conversation(owner,provider,profile,stored,principal):
+    if principal:
+        try:
+            with native.profile_db({'profile':profile}) as db:
+                return owned_voice_lineage(owner,provider,profile,stored,principal,db,db.get_session(stored) if db else None)[0]
+        except Exception:
+            pass  # The endpoint still has to verify the requested conversation.
+    return stored
+
+
+def reject_unowned_conversation(owner,provider,profile,stored,principal=None,resolve=False):
+    try:
+        with native.profile_db({'profile':profile}) as db:
+            row=db.get_session(stored) if db else None
+            if resolve:
+                root,_,_=owned_voice_lineage(owner,provider,profile,stored,principal,db,row)
+                if root!=stored: return root
+    except Exception:
+        return stored
     if row is not None and not native.owns_row(owner,provider,profile,stored,row,principal,db):
         raise HTTPException(404,_NOT_OWNED_CONVERSATION) from None
+    return stored
 # A call authorisation slower than this is logged with the seconds each step took (step names only, nothing about the call).
 SLOW_AUTHORISE_SECONDS=1.0
-# After the grant (or a call's first request) the slow half of a call's authorisation is held this long: the profile's
-# settings and phone are taken from the owner check and the duplicate ownership read is skipped. Every request still checks
-# the owner, the phone, the open call row, its principal and (one read) that the conversation is still the owner's.
+# After the grant (or a call's first request) the duplicate ownership read is skipped this long. Every request still checks the
+# owner, the phone, the profile, the open call row, its principal and (one read) that the conversation is still the owner's.
 CALL_AUTHORITY_SECONDS=60
 # The call row's last-seen time keeps an active call from the stale sweep; it is written at most this often.
 CALL_SEEN_SECONDS=10
 _call_authority={}
+_TABLES_LOCK=threading.Lock()  # the small in-memory tables of a call; never mobile.LOCK, which waits for the database
 def remember_call_authority(call_id,owner,provider,principal,profile):
-    with mobile.LOCK:
+    with _TABLES_LOCK:
         if len(_call_authority)>=1024: _call_authority.pop(next(iter(_call_authority)))
         _call_authority[(call_id,owner,provider,principal or '',profile)]=time.monotonic()+CALL_AUTHORITY_SECONDS
 def _call_authority_held(key):
-    with mobile.LOCK: return time.monotonic()<_call_authority.get(key,0)
+    return time.monotonic()<_call_authority.get(key,0)
 _contract_noted={}
 CALL_CONTRACT_NOTE_SECONDS=600
 def note_call_contract(request,owner):
@@ -377,13 +565,10 @@ async def call(request,call_id,writable=False):
             if selected and selected!=row['profile']: raise HTTPException(403,'Call profile mismatch')
             held=(call_id,owner,provider,saved,row['profile'])
             fresh=not _call_authority_held(held)
-            if fresh:
-                _,_,_,cfg=identity(request,row['profile']);took('profile')
-                reject_unowned_conversation(owner,provider,row['profile'],row['conversation'],saved or None);took('ownership')
-            else:
-                if row['profile'] not in cfg['profiles']: raise HTTPException(403,'Profile not authorized')
-                _check_device_request(request,owner,provider,row['profile'])
-                cfg={**mobile.settings(row['profile']),'profiles':cfg['profiles']};took('profile')
+            # identity() above proved the login and the phone for this very request; only the call's own profile is still to be allowed.
+            if row['profile'] not in cfg['profiles']: raise HTTPException(403,'Profile not authorized')
+            cfg={**mobile.profile_settings(cfg,row['profile']),'profiles':cfg['profiles']};took('profile')
+            if fresh: reject_unowned_conversation(owner,provider,row['profile'],row['conversation'],saved or None);took('ownership')
             if saved: safely(native.verify,owner,provider,row['profile'],row['conversation'],None,True,saved)
             else: safely(native.verify,owner,provider,row['profile'],row['conversation'])
             took('verify')
@@ -402,6 +587,7 @@ async def refuse_while_updating():
 router.include_router(sys.modules['beacon_gateway_api'].build_router(call,body,voice_context.scoped,mobile,refuse_while_updating))
 router.include_router(sys.modules['beacon_canonical_transport'].build_router(mobile,dashboard_identity,enforce_request_policy,_native_profile_names,_check_device_request,body,lambda:admin.update_in_progress()))
 router.include_router(sys.modules['beacon_agent_phone_api'].build_router(mobile,identity_async,body,dashboard_identity,enforce_request_policy,_native_profile_names,_check_device_request,lambda:admin.update_in_progress()))
+router.include_router(sys.modules['beacon_host_terminal_api'].build_router(mobile,dashboard_identity,enforce_request_policy,_native_profile_names,_check_device_request,body))
 
 # Call contract v3 (CALLS-CONTRACT.md section 0): the same values in the bootstrap and both call contexts. The app decides per
 # call from the context it builds the call with; a capability that is false keeps that one feature on its v2 route.
@@ -427,16 +613,16 @@ def call_tools(profile):
                if isinstance(key,tuple) and key[:1]==(profile,) and now-entry[0]<module.CATALOG_STALE_TTL]
         return max(built,key=lambda entry:entry[0])[1] if built else module.LAST_CATALOG.get(profile) or []
 _declared={}
-def call_contract_fields(profile,principal,declare=True):
+def call_contract_fields(profile,principal,declare=True,private=False):
     # The declarations change only when the background refresh stores a new list, so they are built once per list.
     module=sys.modules['beacon_gateway_tools']
     rows=call_tools(profile) if declare else []
-    held=_declared.get(profile)
+    held=_declared.get((profile,private))
     if held is None or held[0] is not rows:
-        declarations=module.tool_declarations(module.Gateway._call_tools(rows))
+        declarations=module.tool_declarations(module.call_rows(module.Gateway._call_tools(rows),private))
         if not declarations['tool_declarations']: declarations['tool_declarations_complete']=False
         if len(_declared)>=64: _declared.clear()
-        held=_declared[profile]=(rows,declarations)
+        held=_declared[(profile,private)]=(rows,declarations)
     return {'call_contract':CALL_CONTRACT,'call_capabilities':call_capabilities(principal),**held[1]}
 @router.get('/mobile/bootstrap')
 async def bootstrap(request:Request):
@@ -451,9 +637,34 @@ async def bootstrap(request:Request):
 async def voice_settings(request:Request):
     owner,_,profile,cfg=await identity_async(request)
     def read():
+        providers=voice_models.choices(cfg,mobile,owner,profile)
+        for choice in providers:
+            choice['key_source']='hermes' if voice_tokens.has_key(choice['id'],profile) else 'phone'
         return {'selected_provider':voice_models.selected(mobile,owner,profile,cfg)['provider'],
-                'providers':voice_models.choices(cfg,mobile,owner,profile),'applies_to':'next_call'}
+                'providers':providers,'applies_to':'next_call'}
     return await asyncio.to_thread(read)
+@router.get('/mobile/voice-catalog')
+async def voice_catalog(request:Request):
+    owner,_,profile,_=await identity_async(request)
+    provider=request.query_params.get('provider','')
+    if provider not in voice_models.TOKEN_PROVIDERS: raise HTTPException(400,'Unknown voice model')
+    key=await asyncio.to_thread(voice_tokens.key_for,provider,profile)
+    result=await asyncio.to_thread(voice_models.catalog,provider,key,mobile,owner,profile,wait=request.query_params.get('wait')=='1',
+                                   all_voices=request.query_params.get('all')=='1')
+    return JSONResponse(result,headers={'Cache-Control':'no-store'})
+@router.post('/mobile/voice-preview')
+async def voice_preview(request:Request):
+    value=await body(request,4096);owner,_,profile,_=await identity_async(request)
+    provider=value.get('provider')
+    if provider not in voice_models.TOKEN_PROVIDERS: raise HTTPException(400,'Unknown voice model')
+    key=await asyncio.to_thread(voice_tokens.key_for,provider,profile)
+    if not key: raise HTTPException(409,'No Hermes voice key')
+    try:
+        data=await asyncio.to_thread(voice_models.preview,provider,key,str(value.get('voice') or ''),
+                                     str(value.get('language') or 'en'),str(value.get('text') or ''),mobile,owner,profile)
+    except ValueError: raise HTTPException(400,'Invalid preview request') from None
+    if data is None: raise HTTPException(502,'Voice preview unavailable')
+    return JSONResponse({'audio':base64.b64encode(data).decode('ascii')},headers={'Cache-Control':'no-store'})
 @router.get('/mobile/history-retention')
 async def history_retention(request:Request):
     owner,_,_,_=await identity_async(request)
@@ -473,8 +684,8 @@ async def save_voice_settings(request:Request):
     owner,_,profile,cfg=await identity_async(request);value=await body(request,1024)
     if 'provider' not in value or set(value)-{'provider','voice','personality'} or value['provider'] not in voice_models.PROVIDERS:
         raise HTTPException(400,'Choose an available voice model')
-    options=safely(voice_models.validate_options,value['provider'],value)
     def save():
+        options=safely(voice_models.validate_options,value['provider'],value)
         current=voice_models.provider_selection(mobile,owner,profile,cfg,value['provider'])
         chosen={k:options.get(k,current[k]) for k in ('voice','personality')}
         with mobile.LOCK,mobile.connect() as conn:
@@ -520,7 +731,7 @@ def sweep_unended_calls(owner,provider,profile):
     with mobile.connect() as conn:
         rows=conn.execute("""SELECT c.id,c.profile,c.conversation,c.voice_config,c.principal FROM calls c
             WHERE c.owner=? AND c.profile=? AND c.closed=1 AND c.status='failed' AND c.ended>?
-              AND COALESCE(json_extract(c.receipt,'$.failed'),0)!=1
+              AND c.private=0 AND COALESCE(json_extract(c.receipt,'$.failed'),0)!=1
               AND EXISTS(SELECT 1 FROM timeline t WHERE t.call_id=c.id AND json_extract(t.payload,'$.type')='transcript')
               AND NOT EXISTS(SELECT 1 FROM timeline t WHERE t.call_id=c.id AND t.event_id='memory:handed-over')
             ORDER BY c.ended DESC,c.rowid DESC LIMIT 20""",(owner,profile,time.time()-86400)).fetchall()
@@ -528,6 +739,20 @@ def sweep_unended_calls(owner,provider,profile):
     # Each call is tried once per run (a provider that was down is not asked again every minute), at most three a minute.
     for row in [row for row in rows if row['id'] not in _swept_calls][:3]:
         _swept_calls.add(row['id']);hand_over(owner,provider,dict(row))
+_forget_until={}
+def forget_deleted_chats(owner,profile):
+    """What was said in the calls of a chat he deleted goes within the hour. Deleting is final: when Hermes' store cannot tell, or a batch
+    left some, the next pass looks again."""
+    key=(owner,profile);now=time.monotonic()
+    if now<_forget_until.get(key,0): return
+    try:
+        chats=mobile.chats_with_calls(owner,profile)
+        gone=native.gone_chats(profile,chats) if chats else ()
+        if gone is None: raise LookupError('Native store unavailable')
+        _forget_until[key]=now+3600 if not gone or mobile.forget_calls(owner,profile,sorted(gone)) else 0
+    except Exception as exc:
+        if _forget_until.get(key)!=-1: logging.getLogger(__name__).warning('Beacon could not look for deleted chats: %s',type(exc).__name__)
+        _forget_until[key]=-1  # said once, until a pass works again
 _posts_until={}
 _posts_logged=set()
 def flush_held_posts(owner,provider,profile):
@@ -537,8 +762,8 @@ def flush_held_posts(owner,provider,profile):
     _posts_until[key]=now+15
     for row in mobile.held_posts(owner,profile,limit=mobile.MAX_HELD_POSTS):
         try:
-            principal=native.verify_saved(owner,provider,profile,row['conversation'])
-            native.post(owner,provider,profile,row['conversation'],row['key'],row['text'],row['name'])
+            conversation,principal=native.saved_destination(owner,provider,profile,row['conversation'])
+            native.post(owner,provider,profile,conversation,row['key'],row['text'],row['name'],row['native_job_id'])
         except ValueError:
             logging.getLogger(__name__).warning('Beacon dropped scheduled post %s: it can never land',row['key'])
             mobile.drop_held_post(owner,profile,row['key']);continue
@@ -549,7 +774,12 @@ def flush_held_posts(owner,provider,profile):
                 _posts_logged.add(row['key'])
                 logging.getLogger(__name__).info('Beacon scheduled post %s waits: %s',row['key'],type(exc).__name__)
             continue
-        mobile.enqueue_task_result(owner,profile,row['conversation'],row['key'],row['text'][:4000],principal)
+        try:
+            mobile.enqueue_task_result(owner,profile,conversation,row['key'],row['text'][:4000],principal,row['native_job_id'],row['name'],notify=False if row.get('quiet') else None)
+        except ValueError:
+            logging.getLogger(__name__).warning('Beacon dropped invalid notice for scheduled post %s',row['key'])
+        except Exception:
+            continue
         mobile.drop_held_post(owner,profile,row['key'])
 @router.post('/mobile/calls')
 async def calls(request:Request):
@@ -563,6 +793,10 @@ async def calls_hedge(request:Request):
     if not client_request_id: raise HTTPException(400,'A hedged call start requires client_request_id')
     return await grant_call(request,value)
 async def grant_call(request:Request,value:dict):
+    canonical=sys.modules['beacon_canonical_transport']
+    wait_ms=request.query_params.get('proof_wait_ms','')
+    deadline=time.monotonic()+(min(int(wait_ms)/1000,canonical.BOUNDED_SECONDS)
+                               if re.fullmatch(r'[0-9]{1,5}',wait_ms) else canonical.BOUNDED_SECONDS)
     def grant():
         # One thread for the whole grant: reserve-only, nothing spoken or looked up for the model here.
         owner,provider,profile,cfg=identity(request,value.get('profile'))
@@ -572,22 +806,33 @@ async def grant_call(request:Request,value:dict):
         except ValueError: raise HTTPException(400,'Invalid client request id') from None
         requested=value['voice_provider']
         if requested not in voice_models.PROVIDERS: raise HTTPException(400,'Unknown voice model')
+        wants_token=value.get('voice_token') is True
+        selected=value.get('conversation_id')
         # A retried call start must not make a second chat. The same owner/profile/start id is serialized in
         # this process and answered from the stored call; the partial unique index covers other processes.
         lock=mobile.call_lock('client-request:'+owner+'\x00'+profile+'\x00'+client_request_id) if client_request_id else nullcontext()
         with lock:
             if client_request_id:
-                existing=mobile.existing_grant(owner,profile,client_request_id)
-                if existing is not None: return existing
+                try: existing=mobile.existing_grant(owner,profile,client_request_id,rejoin=True)
+                except ValueError as exc:
+                    raise HTTPException(409,str(exc)) from None
+                if existing is not None:
+                    if isinstance(selected,str) and selected and selected!=existing['conversation_id']:
+                        if safely(voice_conversation,owner,provider,profile,selected,principal)==existing['conversation_id']:
+                            existing['conversation_id']=selected
+                    if wants_token: existing=voice_tokens.attach(existing,existing.get('provider',''),profile)
+                    existing.pop('closed',None);existing.pop('ended',None)
+                    return existing
             native_home=safely(native.profile_fingerprint,profile) if principal else None
             selection=voice_models.provider_selection(mobile,owner,profile,cfg,requested)
-            conversation=value.get('conversation_id')
+            conversation=selected
             if conversation:
                 if principal:
                     # A create whose socket confirmation was lost is retired here, only on the owner's
                     # explicit call start and only from its exact native receipt.
                     safely(native.reconcile_created,mobile,owner,provider,profile,conversation,principal)
-                reject_unowned_conversation(owner,provider,profile,conversation,principal)
+                    canonical.wait_for_link(owner,provider,profile,native_home,principal,conversation,deadline=deadline)
+                conversation=reject_unowned_conversation(owner,provider,profile,conversation,principal,True)
                 safely(native.reserve_conversation,*(owner,provider,profile,conversation)+((principal,) if principal else ()))
             else:
                 with mobile.connect() as conn:
@@ -597,18 +842,23 @@ async def grant_call(request:Request,value:dict):
             if principal and safely(native.profile_fingerprint,profile)!=native_home:
                 raise HTTPException(409,'Native profile changed before call reservation')
             binding=(native_home,native.execution_subject(owner,provider,principal)) if principal else ()
-            result=safely(mobile.reserve,owner,profile,conversation,selection,principal or '',*binding,client_request_id=client_request_id)
+            # Decided once: everything the call does later reads this mark from its row.
+            private=activity.private_mark(native,profile,conversation) if selected else 0
+            result=safely(mobile.reserve,owner,profile,conversation,selection,principal or '',*binding,client_request_id=client_request_id,private=private)
+            if selected and result['conversation_id']==conversation: result['conversation_id']=selected
             # The conversation was verified just now: the call's own requests need not verify it again.
             remember_call_authority(result['call_id'],owner,provider,principal or '',profile)
             safely(note_phone_activity,profile)
-            return result
+            return voice_tokens.attach(result,requested,profile) if wants_token else result
     return await asyncio.to_thread(grant)
 @router.get('/mobile/calls/{call_id}')
 async def get_call(call_id:str,request:Request):
     owner,provider,row,cfg=await call(request,call_id)
-    safely(note_phone_activity,row['profile'])
-    await asyncio.to_thread(watch,owner,provider,row['profile'])
-    return await asyncio.to_thread(call_status,row,owner)
+    start_watch(owner,provider,row['profile'])
+    def read():
+        note_phone_activity(row['profile'])
+        return call_status(row,owner)
+    return await asyncio.to_thread(read)
 @router.delete('/mobile/calls/{call_id}')
 async def close_call(call_id:str,request:Request):
     owner,provider,row,cfg=await call(request,call_id)
@@ -627,24 +877,33 @@ async def close_call(call_id:str,request:Request):
                          (ended,current['receipt'],call_id,owner,current['profile']))
         return current
     row=await asyncio.to_thread(close)
-    await asyncio.to_thread(watch,owner,provider,row['profile'])
+    start_watch(owner,provider,row['profile'])
     row['closed']=1;row['ended']=row['ended'] or ended
     clear_lookup_counts(call_id)
     hand_over(owner,provider,row,bool(json.loads(row['receipt']).get('failed')))
     return mobile.status(row)
 @router.post('/mobile/calls/{call_id}/events')
 async def events(call_id:str,request:Request):
-    value=await body(request);owner,provider,row,_=await call(request,call_id,True)
-    result=await asyncio.to_thread(safely,mobile.events,call_id,owner,value)
-    safely(note_phone_activity,row['profile'])
-    warm_memory(owner,provider,row,value)
+    value=await body(request)
+    late=value.get('late_transcript') is True
+    owner,provider,row,_=await call(request,call_id,not late)
+    def store():
+        if late:
+            chat=value.get('conversation_id')
+            if row['private'] or not isinstance(chat,str) or (chat!=row['conversation'] and
+                    voice_conversation(owner,provider,row['profile'],chat,row.get('principal'))!=row['conversation']):
+                raise HTTPException(409,'Late captions do not belong to this call')
+        else: note_phone_activity(row['profile'])
+        return safely(mobile.events,call_id,owner,value,late_chat=row['conversation'] if late else None)
+    result=await asyncio.to_thread(store)
+    if not late: warm_memory(owner,provider,row,value)
     return result
 @router.post('/mobile/calls/{call_id}/finalize')
 async def finalize(call_id:str,request:Request):
     value=await body(request,1024);owner,provider,row,_=await call(request,call_id)
     result=await asyncio.to_thread(safely,mobile.finalize,call_id,owner,value)
     clear_lookup_counts(call_id)
-    await asyncio.to_thread(watch,owner,provider,row['profile'])
+    start_watch(owner,provider,row['profile'])
     hand_over(owner,provider,row,bool(result.get('failed')))
     return result
 @router.post('/mobile/calls/{call_id}/jobs')
@@ -664,8 +923,6 @@ async def jobs(call_id:str,request:Request):
     jid=uuid.uuid4().hex
     title=value.get('title','Hermes work')
     if not isinstance(title,str) or len(title)>120: raise HTTPException(400,'Invalid title')
-    try: await asyncio.to_thread(watch,owner,provider,row['profile'])
-    except Exception: pass  # The accepted native turn still needs its own watch.
     def register():
         with mobile.LOCK,mobile.connect() as conn:
             current=safely(mobile.owned,conn,call_id,owner,row['profile'])
@@ -693,7 +950,9 @@ async def jobs(call_id:str,request:Request):
             conn.execute('INSERT INTO jobs(id,call_id,owner,profile,stored,runtime,request,title,callback,epoch,seq,status,history_updated) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)',
                 (jid,call_id,owner,row['profile'],value['stored_session_id'],value['runtime_session_id'],value['request_id'],title,int(value.get('callback') is True),epoch,user_row_id,'watching',time.time()))
         return {'job_id':jid,'status':'working','user_row_id':user_row_id,'request_id':value['request_id'],'stored_session_id':value['stored_session_id'],'runtime_session_id':value['runtime_session_id']}
-    return await asyncio.to_thread(register)
+    result=await asyncio.to_thread(register)
+    start_watch(owner,provider,row['profile'])
+    return result
 
 def voice_principal(request,owner,provider):
     state=getattr(request,'state',None)
@@ -707,9 +966,15 @@ def voice_principal(request,owner,provider):
     expected=authenticated_subject({'user_id':owner,'provider':provider,'issuer':session.issuer})
     return principal if principal==expected else None
 
-def verify_voice_stored(owner,provider,profile,stored,principal=None):
+def verify_voice_stored(owner,provider,profile,stored,principal=None,resolve_stored=None):
+    if principal and resolve_stored is not None:
+        return native.verify(owner,provider,profile,stored,None,True,principal,resolve_stored)
     if principal: return native.verify(owner,provider,profile,stored,None,True,principal)
     return native.verify(owner,provider,profile,stored)
+
+def verify_voice_saved(owner,provider,profile,stored):
+    """The rule background work proves a saved chat with, asked about the chat this request just registered."""
+    return native.saved_destination(owner,provider,profile,stored)[1]
 
 @router.post('/mobile/calls/{call_id}/work')
 async def prepare_voice_work(call_id:str,request:Request):
@@ -719,8 +984,14 @@ async def prepare_voice_work(call_id:str,request:Request):
     principal=voice_principal(request,owner,provider)
     def verify_canonical(profile,stored,runtime):
         return sys.modules['beacon_canonical_transport'].verify_live_session(request,profile,stored,runtime)
-    return await feature(sys.modules['beacon_voice_continuation'].prepare,mobile,native,owner,provider,
-                         principal or '',row,value,verify_canonical,timeout=8)
+    def prepare():
+        stored=value.get('stored_session_id')
+        conversation=row['conversation']
+        if isinstance(stored,str) and stored!=conversation and value.get('runtime_session_id')==conversation:
+            if voice_conversation(owner,provider,row['profile'],stored,principal)==conversation:
+                value['stored_session_id']=conversation
+        return sys.modules['beacon_voice_continuation'].prepare(mobile,native,owner,provider,principal or '',row,value,verify_canonical)
+    return await feature(prepare,timeout=8)
 @router.post('/mobile/calls/{call_id}/callback')
 async def callback(call_id:str,request:Request):
     value=await body(request,1024);owner,provider,row,_=await call(request,call_id)
@@ -739,7 +1010,7 @@ async def callback(call_id:str,request:Request):
                                         (int(value.get('enabled',True)),'requested' if value.get('enabled',True) else 'declined',time.time(),r['id']))
         return found
     rows=await asyncio.to_thread(subscribe)
-    await asyncio.to_thread(watch,owner,provider,row['profile'])
+    start_watch(owner,provider,row['profile'])
     return {'subscribed':value.get('enabled',True),'job_ids':[r['id'] for r in rows]}
 _UNCONFIRMED_JOB_ERROR='Native Hermes turn outcome is unconfirmed; review the native session before retrying.'
 _PENDING_JOB_ERROR='Native Hermes outcome is unconfirmed; monitoring continues. Do not retry automatically.'
@@ -800,8 +1071,50 @@ def note_phone_activity(profile):
             pass
 
 
+PAIRING_PENDING='-pending.json'
+PAIRING_PLATFORM=re.compile(r'[a-z0-9_]{1,32}')
+PAIRING_REQUEST_ID=re.compile(r'[0-9a-f]{16}')
+
+def pairing_requests(profile=None):
+    """243: Hermes' own pending messaging pairing requests, read from the files its store keeps
+    (`gateway/pairing.py:364` `_pending_path`, `:588` `list_pending`), in the directory Hermes' own resolver names
+    (`hermes_constants.py:557` `get_hermes_dir`). Read only: nothing here creates, migrates or writes that directory, and only the
+    platform and the request id leave it — never the DM'd code (`gateway/pairing.py:507-527` stores its hash alone) and never the
+    stranger's id or name. A row Hermes itself would not approve (no hash and salt, or older than its own hour) is skipped.
+
+    A profile's own gateway keeps its requests in that profile's home (`gateway/pairing.py:344-351` `PairingStore(profile=…)`), so
+    [profile] reads there, the way `hermes -p <name> pairing list` does; without one, the launch home's store is the one read."""
+    try:
+        from hermes_constants import get_hermes_dir
+        home=mobile.home()
+        if profile:
+            from hermes_cli import profiles as native_profiles
+            home=native_profiles.get_profile_dir(profile)
+        directory=get_hermes_dir('platforms/pairing','pairing',home=home)
+        files=sorted(directory.glob('*'+PAIRING_PENDING))
+    except (ImportError,AttributeError,OSError,ValueError): return []
+    now=time.time();requests=[]
+    for path in files:
+        platform=path.name[:-len(PAIRING_PENDING)]
+        if not PAIRING_PLATFORM.fullmatch(platform): continue
+        try: rows=json.loads(path.read_text(encoding='utf-8'))
+        except (OSError,ValueError): continue
+        if not isinstance(rows,dict): continue
+        for entry_id,entry in rows.items():
+            if not isinstance(entry,dict): continue
+            created=entry.get('created_at')
+            if not isinstance(created,(int,float)) or now-created>mobile.PAIRING_NOTICE_SECONDS: continue
+            if not (isinstance(entry.get('hash'),str) and isinstance(entry.get('salt'),str)): continue
+            if not PAIRING_REQUEST_ID.fullmatch(str(entry_id)): continue
+            requests.append({'key':platform+':'+str(entry_id),'platform':platform,'request_id':str(entry_id)})
+    return requests
+
 def watch(owner,provider,profile):
     sys.modules['beacon_voice_continuation'].sync(mobile,native,owner,provider,profile)
+    # 243: someone new wrote to the bot on Telegram, Discord and their like, and Hermes holds their pairing request. Read first,
+    # announce once; a Hermes without the pairing store (or with none pending) says nothing, and nothing here drops a push.
+    try: mobile.note_pairing_requests(owner,profile,pairing_requests(profile))
+    except Exception as exc: logging.getLogger(__name__).warning('Beacon could not read Hermes pairing requests: %s',type(exc).__name__)
     try: activity.sync(mobile,native,owner,provider,profile)
     except (ImportError,AttributeError,RuntimeError) as exc:
         # Native runtime or store unavailable: never invent or settle activity. Said once per kind, never with its text.
@@ -922,9 +1235,30 @@ def watch(owner,provider,profile):
                     conn.execute("UPDATE jobs SET status='callback_pending',history_updated=? WHERE id=?",(time.time(),job['id']))
                     count+=1
     activate(owner,profile)
+_passes={}  # the passes start_watch has running, and whether another was asked for since
+def start_watch(owner,provider,profile):
+    """The pass the watcher makes, started and not waited for: with the dashboard inside Hermes' gateway there is no watcher. One runs at a
+    time for a profile; a request that comes meanwhile has it run once more, so what that request stored is seen."""
+    key=(owner,provider,profile)
+    with _TABLES_LOCK:
+        running=key in _passes;_passes[key]=running
+    if running: return
+    def run():
+        while True:
+            try: watch(owner,provider,profile)
+            except Exception: pass  # The next pass reads the same rows again.
+            with _TABLES_LOCK:
+                if not _passes[key]: del _passes[key];return
+                _passes[key]=False
+    asyncio.get_running_loop().run_in_executor(None,run)
 def task_clock(profile):
     now=proactive.profile_now(profile)
     return getattr(now.tzinfo,'key',None) or now.tzname()
+@router.get('/mobile/private-toolsets')
+async def private_toolsets(request:Request):
+    _,_,profile,_=await identity_async(request)
+    names=sys.modules['beacon_gateway_tools'].private_toolsets
+    return {'toolsets':await feature(voice_context.scoped,profile,lambda root:names(),timeout=8)}
 @router.get('/mobile/tasks/capabilities')
 async def task_capabilities(request:Request):
     owner,provider,profile,cfg=await identity_async(request)
@@ -946,7 +1280,10 @@ async def create_checkups(request:Request):
     owner,provider,profile,cfg=await identity_async(request)
     if cfg.get('scheduled_callbacks_enabled') is not True: raise HTTPException(409,'Scheduled callbacks are disabled on the host')
     stored=cfg.get('scheduled_callback_conversation_id')
-    await feature(native.verify,owner,provider,profile,stored,timeout=8)
+    try: await feature(native.saved_destination,owner,provider,profile,stored,voice_principal(request,owner,provider),timeout=8,lookup_message=NO_OWNED_CHAT)
+    except HTTPException as exc:
+        if exc.status_code==404: raise HTTPException(409,NO_OWNED_CHAT) from None
+        raise
     if not await feature(task_clock,profile,timeout=8): raise HTTPException(409,'The native profile timezone is unavailable')
     if 'cadence' in value: await feature(checkups.set_cadence,mobile,owner,profile,value['cadence'],timeout=8)
     every=await feature(checkups.cadence,mobile,owner,profile,timeout=8)
@@ -991,6 +1328,12 @@ def phone_device(request,owner,provider,profile):
     try: mobile.touch_device(owner,provider,profile,request.headers.get('x-beacon-device-id'),True,True)
     except LookupError as exc: raise HTTPException(403,str(exc)) from None
     return request.headers['x-beacon-device-id']
+@router.post('/mobile/cache/lease')
+async def cache_lease(request:Request):
+    owner,provider,_,_=await identity_async(request)
+    try: result=await asyncio.to_thread(mobile.renew_cache_lease,owner,provider,request.headers.get('x-beacon-device-id'))
+    except LookupError as exc: raise HTTPException(403,str(exc) or 'device_required') from None
+    return JSONResponse(result,headers={'Cache-Control':'no-store'})
 def phone_request_id(value):
     if not isinstance(value,str) or not re.fullmatch(r'[0-9a-f]{32}',value): raise HTTPException(404,'Phone request not found')
     return value
@@ -1008,6 +1351,11 @@ async def phone_requests(request:Request):
     owner,provider,profile,_=await identity_async(request)
     device=await asyncio.to_thread(phone_device,request,owner,provider,profile)
     rows=await asyncio.to_thread(mobile.phone_requests_open,owner,profile,device)
+    # The phone's activity list keeps no words of a private chat's request, nor of one whose chat cannot be read (None).
+    private=await asyncio.to_thread(activity.private_chats,native,profile,[row['session'] for row in rows])
+    for row in rows:
+        sid=row.pop('session')
+        if private is None or sid in private: row['private']=True
     return JSONResponse({'requests':rows},headers={'Cache-Control':'no-store'})
 @router.post('/mobile/phone/requests/{request_id}/decision')
 async def phone_decision(request_id:str,request:Request):
@@ -1021,7 +1369,8 @@ async def phone_decision(request_id:str,request:Request):
     return JSONResponse({'approved':value['approved']},headers={'Cache-Control':'no-store'})
 @router.post('/mobile/phone/requests/{request_id}/result')
 async def phone_result(request_id:str,request:Request):
-    value=await body(request,mobile.PHONE_RESULT_BYTES+1024)
+    # 16,384 characters at four UTF-8 bytes each, plus 11 bytes for the {"result":...} envelope.
+    value=await body(request,mobile.PHONE_RESULT_CHARS*4+11)
     if set(value)!={'result'} or not isinstance(value['result'],dict): raise HTTPException(400,'Invalid phone result')
     owner,provider,profile,_=await identity_async(request)
     device=await asyncio.to_thread(phone_device,request,owner,provider,profile)
@@ -1148,11 +1497,13 @@ async def notices(request:Request,after:str='0',wait:float=0):
         if not 1<=len(requested)<=64 or len(set(requested))!=len(requested): raise HTTPException(403,'Profile not authorized')
         owner,provider,_,cfg=await identity_async(request,owner_only=True)
         if any(p not in cfg['profiles'] for p in requested): raise HTTPException(403,'Profile not authorized')
-        await asyncio.to_thread(lambda: [_check_device_request(request,owner,provider,p) for p in requested])
         profile=requested[0]
     else:
         owner,provider,profile,_=await identity_async(request)
+    listed=_names_listed[0]
     principal=voice_principal(request,owner,provider)
+    # The phone reads who it is: a notice about this very phone is not for it (264).
+    device=request.headers.get('x-beacon-device-id') or ''
     if requested is None:
         try: cursors={profile:int(after)}
         except (TypeError,ValueError): raise HTTPException(400,'Invalid cursor') from None
@@ -1163,27 +1514,34 @@ async def notices(request:Request,after:str='0',wait:float=0):
         except (TypeError,ValueError): raise HTTPException(400,'Invalid cursor') from None
     if any(v<0 for v in cursors.values()): raise HTTPException(400,'Invalid cursor')
     duration=_bounded_event_wait(wait)
+    # 209: a phone asking for these profiles keeps them hot, so the slower idle pass never delays a notice a phone is waiting on.
+    for profile in ([profile] if requested is None else requested): mobile.note_profile_hot(owner,profile)
     def read_notices():
         if requested is None:
-            rows,reset,cursor=_notices_after(owner,provider,profile,cursors[profile],principal)
+            rows,reset,cursor=_notices_after(owner,provider,profile,cursors[profile],principal,device)
             return rows,{profile:cursor},{profile} if reset else set()
-        return _notices_after_profiles(owner,provider,requested,cursors,principal)
+        return _notices_after_profiles(owner,provider,requested,cursors,principal,device)
     async def snapshot():
-        # Long polls share one upkeep pass a minute: the 3 s watcher already does the same work for every poller.
+        # Polls and probes share one upkeep pass a minute: the 3 s watcher already does the same work for every poller, and a probe
+        # followed by its long poll would otherwise run the same pass twice (473).
         shared=(owner,tuple(sorted(cursors)))
-        if duration>0:
-            if time.monotonic()<_maintained_until.get(shared,0): return await asyncio.to_thread(read_notices)
-            if len(_maintained_until)>=64: _maintained_until.clear()
-            _maintained_until[shared]=time.monotonic()+POLL_MAINTENANCE_SECONDS
-        await asyncio.to_thread(mobile.prune_history,owner)
-        await asyncio.to_thread(sys.modules['beacon_callbacks'].prune_expired,mobile,native,owner)
-        # The 3 s watcher already visits every profile; this pass only keeps the poll route's own upkeep current.
-        await asyncio.to_thread(watch,owner,provider,next(iter(cursors)))
-        return await asyncio.to_thread(read_notices)
-    rows,next_cursors,resets=await snapshot()
-    if rows or resets or duration<=0:
-        key=await asyncio.to_thread(mobile.reference_key) if rows else None
-        result={'events':[notice_wire(r,owner,key) for r in rows],'next_cursor':max(next_cursors.values()) if next_cursors else 0}
+        if time.monotonic()<_maintained_until.get(shared,0): return await asyncio.to_thread(read_notices)
+        if len(_maintained_until)>=64: _maintained_until.clear()
+        _maintained_until[shared]=time.monotonic()+POLL_MAINTENANCE_SECONDS
+        def upkeep():
+            mobile.prune_history(owner)
+            sys.modules['beacon_callbacks'].prune_expired(mobile,native,owner)
+        if _watch_task is None or _watch_task.done():
+            # No watcher here (the dashboard inside Hermes' gateway): this pass is what finds the news.
+            await asyncio.to_thread(upkeep)
+            await asyncio.to_thread(watch,owner,provider,next(iter(cursors)))
+            return await asyncio.to_thread(read_notices)
+        found=await asyncio.to_thread(read_notices)
+        asyncio.get_running_loop().run_in_executor(None,upkeep)  # the answer never waits for it
+        return found
+    async def answer():
+        result={'events':await poll_events(rows,owner,provider),'next_cursor':max(next_cursors.values()) if next_cursors else 0,
+                'profiles_revision':await asyncio.to_thread(_profiles_revision)}
         if requested is None:
             if resets: result['reset']=True
         else:
@@ -1191,13 +1549,32 @@ async def notices(request:Request,after:str='0',wait:float=0):
             result['multi_profile']=True
             if resets: result['reset_profiles']=sorted(resets)
         return result
+    # 207: a notice this process wrote before this hold is the snapshot's own news; each poll counts the writes from where it started, so
+    # another phone's poll can neither take this one's wake nor leave it waiting for one.
+    seen_writes=await asyncio.to_thread(mobile.notice_writes)
+    rows,next_cursors,resets=await snapshot()
+    # A filtered page must not hide an eligible row behind it while the phone holds the poll open.
+    while not rows and not resets and next_cursors!=cursors:
+        cursors=next_cursors
+        rows,next_cursors,resets=await asyncio.to_thread(read_notices)
+    if resets or any(_wakes_phone(row) for row in rows) or duration<=0:
+        return await answer()
     loop=asyncio.get_running_loop();deadline=loop.time()+duration
     probe=None;seen=None
     try:
         while True:
             remaining=deadline-loop.time()
             if remaining<=0: break
-            await asyncio.sleep(min(POLL_INTERVAL_SECONDS,remaining))
+            woken=await loop.run_in_executor(_POLL_WAITS,mobile.wait_for_notice,seen_writes,min(POLL_INTERVAL_SECONDS,remaining))
+            if _names_listed[0]!=listed: break  # 467: the phone reads the list again and asks for the names there are now
+            if woken is not None:
+                # A notice this process just wrote: read it now rather than wait for the version check.
+                seen_writes=woken
+                rows,next_cursors,resets=await asyncio.to_thread(read_notices)
+                if resets or any(_wakes_phone(row) for row in rows): break
+                if not rows: cursors=next_cursors
+                if await request.is_disconnected(): break
+                continue
             if probe is None:
                 # Read the version before the query: a commit that lands before it is seen by the query, a later one by the version.
                 probe=await asyncio.to_thread(mobile.connect,True)
@@ -1210,26 +1587,60 @@ async def notices(request:Request,after:str='0',wait:float=0):
                     continue
                 seen=current
             rows,next_cursors,resets=await asyncio.to_thread(read_notices)
-            if rows or resets: break
-            cursors=next_cursors
+            if resets or any(_wakes_phone(row) for row in rows): break
+            if not rows: cursors=next_cursors
             if await request.is_disconnected(): break
     finally:
         if probe is not None:
             try: probe.close()
             except Exception: pass
-    key=await asyncio.to_thread(mobile.reference_key) if rows else None
-    result={'events':[notice_wire(r,owner,key) for r in rows],'next_cursor':max(next_cursors.values()) if next_cursors else 0}
-    if requested is None:
-        if resets: result['reset']=True
-    else:
-        result['cursors']=next_cursors
-        result['multi_profile']=True
-        if resets: result['reset_profiles']=sorted(resets)
-    return result
+    return await answer()
 
 _maintained_until={}
 POLL_MAINTENANCE_SECONDS=60.0
+# 193: a short stamp of the owner's profile list, so the phone re-reads Hermes' /api/profiles when it changes rather than on its own
+# five-minute timer. Names and display names are what the phone shows; one native listing a minute at most.
+PROFILES_REVISION_SECONDS=60.0
+_profiles_revision_held=[0.0,'']
+def _profiles_revision():
+    if _profiles_revision_held[0]>time.monotonic(): return _profiles_revision_held[1]
+    try:
+        text='\n'.join('%s\x1f%s'%(name,display) for name,display in sorted(
+            (str(getattr(profile,'name','')),str(getattr(profile,'display_name','') or ''))
+            for profile in mobile.profile_rows()))
+    except Exception:
+        try: text='\n'.join(sorted(str(name) for name in (mobile.settings().get('profiles') or [])))
+        except Exception: return ''
+    stamp=hashlib.sha1(text.encode('utf-8')).hexdigest()[:16]
+    _profiles_revision_held[:]=[time.monotonic()+PROFILES_REVISION_SECONDS,stamp]
+    return stamp
+# 207: a notice this process writes wakes a held poll at once (mobile.NOTICE_WAKE counts the writes); one another process writes is seen by
+# the version check, which is this poll interval: one `PRAGMA data_version` on an open connection, so every second costs the PC nothing and
+# the phone holds one request either way.
 POLL_INTERVAL_SECONDS=1.0
+# A thread per held poll would fill the server's shared pool: the waits get their own, and a ninth only wakes later.
+_POLL_WAITS=ThreadPoolExecutor(max_workers=8,thread_name_prefix='beacon-poll')
+# 182: five completions read one after another took about five seconds before any alert left. They are read at once inside this one budget;
+# a read that misses it leaves its row without `preview`, and the phone reads the detail route as before.
+PREVIEW_BUDGET_SECONDS=2.0
+# A row that posts nothing must not wake a held poll: the phone cancels a working activity at once, turns chat_changed into a chat and list
+# read, and an activity_end into a cancel. These go with the next alert, or at the hold's own 240 s end (181). The end of a background job
+# or of a request does wake it: its notice stands on the screen, and an answered "Schedule this job?" stood there for 83 s (25 Dec).
+SILENT_NOTICE_KINDS=frozenset({'working','chat_changed','activity_end'})
+NOTICE_TICKS=frozenset({'loop','heartbeat','loop_complete','tick_failure'})
+# The pushes Android may hold for the next wake: the two kinds above that still go out, because their effect is on the phone and not on
+# the screen. A completion or an incoming call is an alert and keeps FCM's high priority.
+QUIET_PUSH_PRIORITY={'working':'normal','activity_end':'normal'}
+
+def _reply_clock(row):
+    """255: the clock, or its end, of a reply one phone asked for (activity.reply_started)."""
+    return str(row.get('id') or '').startswith(('reply-','settled-reply-'))
+
+def _wakes_phone(row):
+    key = str(row.get('activity_key') or '')
+    # A turn's own clock ends under its bare sha256; a request inside a turn adds its id to it (activity.sync).
+    return row['kind'] not in SILENT_NOTICE_KINDS or _reply_clock(row) or (
+        row['kind'] == 'activity_end' and (key.startswith(('bg-', 'prompt-', 'human-', 'transport-')) or key[64:65] == '-'))
 
 
 @router.get('/mobile/session-notes')
@@ -1240,6 +1651,313 @@ async def session_notes(request:Request,session_id:str='',after:float=0):
     if not (0<=after<=4e9): raise HTTPException(400,'Invalid cursor')
     notes=await asyncio.to_thread(mobile.session_notes,owner,profile,session_id,after)
     return {'notes':notes,'profile':profile}
+PENDING_SUBSYSTEMS=('memory','skills')
+# A full default memory store can hold 550 one-character entries plus separators, or 1,100 ops to rewrite them all.
+MEMORY_REVIEW_OPS=2048
+MEMORY_REVIEW_CHARS=64_000
+
+
+def _memory_review(payload):
+    target=payload.get('target')
+    batched=payload.get('action')=='batch'
+    ops=payload.get('operations') if batched else [payload]
+    changes=[]
+    if target not in ('memory','user') or not isinstance(ops,list) or not ops:
+        return {'target':target if target in ('memory','user') else '', 'changes':changes, 'changes_incomplete':True}
+    remaining=MEMORY_REVIEW_CHARS
+    for item in ops[:MEMORY_REVIEW_OPS]:
+        if not isinstance(item,dict) or item.get('target') not in (None,target): break
+        action=item.get('action')
+        if action not in ('add','patch','replace','remove'): break
+        selector=item.get('old_text')
+        pinned=item.get('matched_entry')
+        new=item.get('content') or (item.get('new_text') if batched else None)
+        if action!='add':
+            if not isinstance(selector,str) or not selector.strip() or not isinstance(pinned,str) or not pinned.strip(): break
+            if action=='patch':
+                start=pinned.find(selector)
+                if start<0 or pinned.find(selector,start+1)>=0: break
+        old='' if action=='add' else pinned
+        if action=='remove': new=''
+        elif not isinstance(new,str) or not new.strip(): break
+        elif action!='patch': new=new.strip()
+        size=len(old)+len(new)
+        if action=='patch': size+=len(pinned)-len(selector)
+        remaining-=size
+        if remaining<0: break
+        if action=='patch': new=pinned.replace(selector,new,1)
+        changes.append({'op':'change' if action in ('patch','replace') else action, 'old':old, 'new':new})
+    return {'target':target, 'changes':changes, 'changes_incomplete':len(changes)!=len(ops)}
+
+
+def _skill_review(payload, action):
+    if action=='patch':
+        content=payload.get('content')
+        if isinstance(content,str) and content:
+            from agent.skill_utils import parse_frontmatter
+            metadata,_=parse_frontmatter(content[:4000])
+            description=metadata.get('description')
+            return {'description':description[:300] if isinstance(description,str) else ''},False
+        path=payload.get('file_path')
+        return {'description':path[:300] if isinstance(path,str) else ''},False
+    if action not in ('batch','remove_file','delete'): return None
+    ops=payload.get('operations') if action=='batch' else [payload]
+    touched={}
+    removed={}
+    incomplete=False
+    if isinstance(ops,list):
+        for op in ops[:20]:  # Hermes' skill batch cap on both supported versions.
+            if not isinstance(op,dict): continue
+            name=op.get('name') or payload.get('name')
+            if not isinstance(name,str) or not name: continue
+            kind=op.get('action') if action=='batch' else action
+            path=op.get('file_path')
+            if kind=='remove_file' and (not isinstance(path,str) or not path.strip()):
+                incomplete=True
+            elif kind in ('remove_file','delete'):
+                removed.setdefault(name,[]).append(path if kind=='remove_file' else '')
+            else:
+                path=path.strip() if isinstance(path,str) and kind not in ('create','edit') and not op.get('content') else ''
+                touched.setdefault(name,set()).add(path or 'SKILL.md')
+    skills=touched.keys()|removed.keys()
+    files=len(skills)==1
+    names=[f'{name}/{path}'[:120] for name,paths in touched.items() for path in sorted(paths)] if files else [name[:120] for name in touched]
+    count=len(names)+sum(map(len,removed.values())) if files else len(skills)
+    review={'names':names, 'count':count, 'files':files}
+    remaining=MEMORY_REVIEW_CHARS-sum(map(len,names))
+    for name,paths in removed.items():
+        for path in paths:
+            target=f'{name}/{path}' if path else name
+            remaining-=len(target)
+            if remaining<0: return review,True
+            review.setdefault('removals',[]).append(target)
+    return review,incomplete
+
+
+def _pending_home(profile):
+    """The Hermes home this profile's pending writes live in, read the way every native read resolves it."""
+    from tui_gateway import server
+    from hermes_constants import get_process_hermes_home
+    return server._profile_home(profile) or getattr(server,'_hermes_home',None) or get_process_hermes_home()
+
+
+def _waiting_changes(profile, *, reviews=True):
+    """Hermes' own pending memory and skill writes, read-only (round 3, idea 317).
+
+    ``approval/write_approval.py:95`` keeps each staged write as a record in
+    ``<Hermes home>/pending/<subsystem>/<id>.json`` and is the only reader of them; Beacon lists the
+    same records through ``list_pending`` so a card can offer Hermes' own ``/memory approve <id>``
+    and ``/skills approve <id>`` instead of telling the owner to type them. Nothing is staged,
+    approved or discarded here: this route only reads, and it resolves the profile's home under an
+    override so a multi-profile gateway lists the right one.
+    """
+    from hermes_constants import set_hermes_home_override, reset_hermes_home_override
+    from approval import write_approval as waiver
+    token=set_hermes_home_override(str(_pending_home(profile)))
+    try:
+        rows=[]
+        for subsystem in PENDING_SUBSYSTEMS:
+            for record in waiver.list_pending(subsystem):
+                if not isinstance(record,dict): continue
+                pending_id=record.get('id')
+                if not isinstance(pending_id,str) or not re.fullmatch(r'[A-Za-z0-9_-]{1,64}',pending_id): continue
+                payload=record.get('payload') if isinstance(record.get('payload'),dict) else {}
+                name=payload.get('name') if isinstance(payload.get('name'),str) else ''
+                created=record.get('created_at')
+                action=str(record.get('action') or payload.get('action') or '')
+                row={
+                    'id':pending_id,'subsystem':subsystem,
+                    'action':action[:40],
+                    'summary':str(record.get('summary') or '')[:300],
+                    'origin':str(record.get('origin') or 'foreground')[:40],
+                    'created_at':created if isinstance(created,(int,float)) and 0<=created<=4e9 else 0,
+                    'name':name[:120],
+                    # The gist Hermes itself prints for a skill write (write_approval.py:249): one line, no contents.
+                    'gist':waiver.skill_gist(action,name[:120],
+                                             content=str(payload.get('content') or '')[:10_000],
+                                             file_path=str(payload.get('file_path') or '')[:300],
+                                             old_string=str(payload.get('old_string') or ''),
+                                             new_string=str(payload.get('new_string') or ''))[:300] if subsystem=='skills' else '',
+                }
+                if reviews:
+                    if subsystem=='memory': row.update(_memory_review(payload))
+                    elif (review:=_skill_review(payload,action)) is not None:
+                        row['skill_review'],incomplete=review
+                        if incomplete: row['changes_incomplete']=True
+                rows.append(row)
+        rows.sort(key=lambda row:(row['created_at'],row['id']))
+        return rows
+    finally:
+        reset_hermes_home_override(token)
+
+
+@router.get('/mobile/pending-changes')
+async def pending_changes(request:Request):
+    """Read-only: the memory batches and skill changes Hermes is holding for this owner's approval."""
+    owner,provider,profile,_=await identity_async(request)
+    try: rows=await asyncio.to_thread(_waiting_changes,profile)
+    except Exception as exc:
+        logging.debug('Beacon pending read failed: %s',exc)
+        # Fail open on an older Hermes: a phone on 1.2.10 still reads its chats, it just sees no waiting list.
+        raise HTTPException(503,'Waiting changes unavailable') from None
+    return {'rows':rows,'profile':profile}
+
+
+PENDING_DECISION_LOCK=threading.Lock()
+
+
+def _decide_change(profile,subsystem,pending_id,decision):
+    """Approve or discard one staged write through Hermes' own review handler.
+
+    ``hermes_cli/write_approval_commands.py:35`` is what ``/memory approve <id>`` and ``/skills approve <id>`` run
+    in the CLI and the gateway: the same handler, the same applier (``tools/memory_tool.py:356`` for memory,
+    ``apply_skill_pending`` for skills) and the same discard. A memory store is loaded under the caller's home so the
+    approved batch lands in this profile's own MEMORY.md (``tui_gateway/methods_tools.py:924`` does the same).
+    """
+    from hermes_cli.write_approval_commands import handle_pending_subcommand
+    from hermes_constants import set_hermes_home_override, reset_hermes_home_override
+    token=set_hermes_home_override(str(_pending_home(profile)))
+    try:
+        # Hermes reads the staged file, applies it and only then deletes it, so two answers at once could both count.
+        with PENDING_DECISION_LOCK:
+            store=None
+            if subsystem=='memory':
+                from tools.memory_tool import load_on_disk_store
+                store=load_on_disk_store()
+            before={row['id'] for row in _waiting_changes(profile,reviews=False) if row['subsystem']==subsystem}
+            if pending_id not in before: raise HTTPException(404,'That change is no longer waiting')
+            detail=handle_pending_subcommand(subsystem,['approve' if decision=='approve' else 'reject',pending_id],
+                                              memory_store=store)
+        after={row['id'] for row in _waiting_changes(profile,reviews=False) if row['subsystem']==subsystem}
+        # Hermes' handler reports in words; the record's absence is the fact. Both are returned, neither is invented.
+        lines=_pending_lines(detail,subsystem)
+        ok=pending_id not in after
+        # On a failure Hermes says why in its own words ("Failed:" then "  <id>: <reason>"), and that reason is the answer.
+        reason=_pending_reason(lines)
+        if not ok and not reason: reason='Hermes did not apply that change'
+        return {'ok':ok,'detail':(lines[0][:200] if lines else ''),'lines':lines,'message':'' if ok else reason[:400],
+                'handled':pending_id in before}
+    finally:
+        reset_hermes_home_override(token)
+
+
+# A waiting change's answer is a handful of short lines. Hermes' approve text carries the entry a
+# memory 'replace' overwrote (write_approval_commands.py:91-99, #117952): the approver is the last
+# person who can notice a clause went missing, so those lines reach the phone rather than being cut.
+PENDING_LINE_MAX = 400
+PENDING_LINES_MAX = 20
+PENDING_TEXT_MAX = 2400
+
+
+def _pending_reason(lines):
+    """Hermes' own reason for a refused apply: the line under its 'Failed:' head, or its own complaint."""
+    for index,line in enumerate(lines):
+        if line.startswith('Failed:'):
+            under=lines[index+1] if index+1<len(lines) else ''
+            return under or line
+        if line.startswith(('Could not',"Can't","cannot","Cannot")):
+            return line
+    return ''
+
+
+# Hermes prefixes each changed entry with the pending id it staged it under (write_approval_commands.py:85-99); that id
+# is the record's own key, `uuid4().hex[:8]` (approval/write_approval.py:82), and the card is about the entry, not the key.
+PENDING_ID_PREFIX=re.compile(r'^[0-9a-f]{8}: ')
+
+
+def _pending_lines(detail,subsystem):
+    """Hermes' answer as bounded lines - what it applied, what it overwrote and why it failed - without each entry's id."""
+    text=str(detail or '').replace('\r\n','\n').replace('\r','\n')
+    lines=[]; used=0
+    for raw in text.split('\n'):
+        line=PENDING_ID_PREFIX.sub('',raw.strip())[:PENDING_LINE_MAX]
+        if not line: continue
+        # One pass, one running length: the per-line and whole-answer bounds are the same read.
+        if used+len(line)>PENDING_TEXT_MAX: break
+        lines.append(line); used+=len(line)+1
+        if len(lines)>=PENDING_LINES_MAX: break
+    return lines
+
+
+@router.post('/mobile/pending-changes/decision')
+async def decide_change(request:Request):
+    """One tap: approve or discard a waiting change. The waiting list comes back with the answer."""
+    owner,provider,profile,_=await identity_async(request)
+    # Hermes' plugin loader injects this reader as `body`; `read_body` is not a name this module has.
+    payload=await body(request,limit=4096)
+    subsystem=payload.get('subsystem'); pending_id=payload.get('id'); decision=payload.get('decision')
+    if subsystem not in PENDING_SUBSYSTEMS or not isinstance(pending_id,str) or not re.fullmatch(r'[A-Za-z0-9_-]{1,64}',pending_id) \
+       or decision not in ('approve','discard'):
+        raise HTTPException(400,'Choose a waiting change and what to do with it')
+    try: answer=await asyncio.to_thread(_decide_change,profile,subsystem,pending_id,decision)
+    except HTTPException: raise
+    except Exception as exc:
+        logging.debug('Beacon pending decision failed: %s',exc)
+        raise HTTPException(503,'Hermes did not answer; try again') from None
+    try: rows=await asyncio.to_thread(_waiting_changes,profile)
+    except Exception: rows=None
+    return {**answer,'rows':rows,'profile':profile}
+
+
+CRON_SUGGESTIONS_LOCK=threading.Lock()
+
+
+def _cron_suggestions(profile,suggestion_id=None,decision=None):
+    """Hermes' own suggested automations (cron/suggestions.py), read and decided in the profile's own cron store (236)."""
+    from hermes_cli.web_server_cron import _cron_profile_home
+    try:
+        from hermes_cli.web_server_cron import _cron_store_scope
+        from cron import suggestions
+        from cron.scheduler import CronSchedulerRegistrationError
+    except ImportError:  # a Hermes without suggestions; optional to compat.missing_private
+        raise HTTPException(503,'Suggestions unavailable') from None
+    _,home=_cron_profile_home(profile)
+    with _cron_store_scope(home):
+        message=''
+        if decision:
+            # Hermes checks, creates the schedule and only then marks the suggestion, so two Adds at once make two.
+            with CRON_SUGGESTIONS_LOCK:
+                # Hermes also resolves a number or a title; only the id of one still waiting is taken from the phone.
+                if not any(item.get('id')==suggestion_id for item in suggestions.list_pending()):
+                    raise HTTPException(404,'That suggestion is no longer waiting')
+                if decision=='dismiss': suggestions.dismiss_suggestion(suggestion_id)
+                else:
+                    # The origin is where a catalogue schedule reports; without one Hermes picks Telegram before the phone.
+                    try: suggestions.accept_suggestion(suggestion_id,origin={'platform':'phone','chat_id':'phone'})
+                    # The job is saved and the suggestion resolved; Hermes' own words say what did not happen.
+                    except CronSchedulerRegistrationError as exc: message=str(exc.user_message())[:400]
+        rows=[{'id':str(item.get('id') or ''),'title':str(item.get('title') or '')[:200],'description':str(item.get('description') or '')[:600]}
+              for item in suggestions.list_pending()]
+    return {'ok':True,'suggestions':rows,'message':message,'profile':profile}
+
+
+async def _cron_suggestions_answer(*args):
+    try: return await asyncio.to_thread(_cron_suggestions,*args)
+    except HTTPException: raise
+    except ValueError as exc: raise HTTPException(409,str(exc)[:400]) from None
+    except Exception as exc:
+        # An older Hermes has no suggestions: the phone then draws no section.
+        logging.debug('Beacon cron suggestions failed: %s',exc)
+        raise HTTPException(503,'Suggestions unavailable') from None
+
+
+@router.get('/mobile/cron/suggestions')
+async def cron_suggestions(request:Request):
+    owner,provider,profile,_=await identity_async(request)
+    return await _cron_suggestions_answer(profile)
+
+
+@router.post('/mobile/cron/suggestions')
+async def decide_cron_suggestion(request:Request):
+    """Add or Dismiss one suggestion, through Hermes' own accept and dismiss."""
+    owner,provider,profile,_=await identity_async(request)
+    payload=await body(request,limit=4096)
+    suggestion_id=payload.get('id'); decision=payload.get('decision')
+    if not isinstance(suggestion_id,str) or not re.fullmatch(r'[A-Za-z0-9_-]{1,64}',suggestion_id) or decision not in ('accept','dismiss'):
+        raise HTTPException(400,'Choose a suggestion and what to do with it')
+    return await _cron_suggestions_answer(profile,suggestion_id,decision)
+
+
 def _plan_todos(value):
     """Hermes' todo snapshot, bounded to what the chat block draws."""
     if not isinstance(value,dict) or not isinstance(value.get('todos'),list): return None
@@ -1253,33 +1971,71 @@ def _plan_todos(value):
     revision=value.get('revision')
     revision=int(revision) if isinstance(revision,(int,float)) and 0<=revision<2**31 else 0
     return {'todos':rows,'revision':revision} if rows or revision else None
+def _plan_goal(raw):
+    """Omit the goal field when the stored state cannot be read."""
+    if not raw:
+        return {'goal':None}
+    try:
+        from hermes_cli.goals import GoalState
+        from tui_gateway.methods_session_control import _safe_goal_snapshot
+        snapshot=_safe_goal_snapshot(GoalState.from_json(raw))
+    except (ImportError, ValueError, TypeError, AttributeError):
+        return {}
+    if snapshot is None:
+        return {'goal':None}
+    goal={key:snapshot[key] for key in ('title','status','turns_used','max_turns','wait_barrier') if key in snapshot}
+    goal['title']=goal['title'].strip()
+    # Why Hermes paused it, in Hermes' own string; the phone says it in the owner's words.
+    if goal.get('status')=='paused' and snapshot.get('paused_reason'):
+        goal['paused_reason']=str(snapshot['paused_reason'])[:500]
+    for key in ('created_at','updated_at'):
+        value=snapshot.get(key,0)
+        if math.isfinite(value) and value>0:
+            goal[key]=value
+    return {'goal':goal} if goal['title'] else {}
+
 def _session_plan(profile,session_id):
     """The stored goal and newest todo plan of one chat (Hermes' state_meta and message store), read-only."""
     with native.profile_db({'profile':profile}) as db:
         if db.get_session(session_id) is None: raise LookupError('Unknown conversation')
         # Compression carries the control state to the continuation: read the current segment.
         target=(db.get_compression_chain(session_id) or [session_id])[-1]
-        goal=None
-        raw=db.get_meta('goal:'+target)
-        if raw:
-            try: data=json.loads(raw)
-            except ValueError: data=None
-            if isinstance(data,dict) and data.get('status') not in (None,'cleared'):
-                title=str(data.get('goal') or '').strip()[:500]
-                if title: goal={'title':title,'status':str(data.get('status') or '')[:32],
-                                'turns_used':int(data.get('turns_used') or 0),'max_turns':int(data.get('max_turns') or 0)}
-        todos=None
+        goal=_plan_goal(db.get_meta('goal:'+target))
+        todos,unread=None,False
         store=getattr(db,'store',None)
         latest=getattr(getattr(store,'messages',None),'latest_todo_result',None)
         if callable(latest):
             try: content=latest(target,max_chars=512000)
-            except Exception: content=None
+            except Exception: content,unread=None,True
             try: todos=_plan_todos(json.loads(content)) if content else None
             except (TypeError,ValueError): todos=None
-        if todos is None:
-            from tui_gateway.tool_progress import _todo_state_from_history
-            todos=_plan_todos(_todo_state_from_history(db.get_messages_as_conversation(target,include_ancestors=True)))
-        return {'goal':goal,'todos':todos}
+        if not callable(latest):  # its None means no list; only an older Hermes needs the whole chat
+            try:
+                from tui_gateway.tool_progress import _todo_state_from_history
+            except ImportError:
+                pass
+            else:
+                todos=_plan_todos(_todo_state_from_history(db.get_messages_as_conversation(target,include_ancestors=True)))
+        automation = {}
+        try:
+            from hermes_cli.loops import LoopState
+            from hermes_cli.heartbeat import HeartbeatState
+            from tui_gateway.methods_session_control import _safe_loop_snapshot, _safe_heartbeat_snapshot
+        except ImportError:
+            pass  # Older Hermes may not provide these codecs; absent fields preserve the phone's cache.
+        else:
+            try:
+                loop_raw, heartbeat_raw = db.get_meta('loop:'+target), db.get_meta('heartbeat:'+target)
+                loop = LoopState.from_json(loop_raw) if loop_raw else None
+                heartbeat = HeartbeatState.from_json(heartbeat_raw) if heartbeat_raw else None
+                goal_view = goal.get('goal') or {}
+                deferred = bool(loop and loop.status == 'active' and goal_view.get('status') == 'active' and not goal_view.get('wait_barrier'))
+                automation = {'loop': _safe_loop_snapshot(loop, deferred_by_goal=deferred),
+                              'heartbeat': _safe_heartbeat_snapshot(heartbeat)}
+            except (AttributeError, TypeError, ValueError):
+                pass
+        # A failed read is not "no list": left out, the phone keeps the one it has.
+        return {**goal,**({} if unread else {'todos':todos}),**automation}
 @router.get('/mobile/session-plan')
 async def session_plan(request:Request,session_id:str=''):
     """The compact goal/todo block a chat shows on reopen, from Hermes' own stored control state."""
@@ -1295,25 +2051,44 @@ def _data_version(conn):
     # Changes whenever another connection commits to the database, which is how every notice is written.
     return conn.execute('PRAGMA data_version').fetchone()[0]
 
-def _visible_notice(row,owner,provider,profile,principal):
-    bound=row.get('principal') or ''
-    if bound and bound!=principal: return False
-    # A chat_changed notice names a chat the watcher found in the owner's own store; it is not a call or voice ownership claim.
-    if not row.get('conversation') or row.get('kind') in ('test','app_update','phone_request','agent_phone_approval','agent_phone_done','chat_changed'): return True
-    try: verify_voice_stored(owner,provider,profile,row['conversation'],bound or None)
+def _once(seen,key,ask):
+    """One answer asks Hermes about a chat once, however many of its rows tell of it. [seen] is made for that answer and goes with it."""
+    if seen is None: return ask()
+    if key not in seen: seen[key]=ask()
+    return seen[key]
+def _owned_chat(owner,provider,profile,stored,bound):
+    try: verify_voice_stored(owner,provider,profile,stored,bound)
     except Exception: return False
     return True
+def _visible_notice(row,owner,provider,profile,principal,device='',seen=None):
+    bound=row.get('principal') or ''
+    if bound and bound!=principal: return False
+    # 264: "a new phone was added" is for the owner's other phones; the phone it announces never reads it.
+    if device and (row.get('not_device') or '')==device: return False
+    # 255: a reply's clock belongs to the phone that sent the message, never to the owner's other phones.
+    if (row.get('only_device') or device)!=device: return False
+    # A chat_changed notice names a chat the watcher found in the owner's own store; it is not a call or voice ownership claim.
+    if not row.get('conversation') or row.get('kind') in ('test','app_update','phone_request','agent_phone_approval','agent_phone_done','agent_phone_task_done','chat_changed'): return True
+    return _once(seen,('owned',profile,row['conversation'],bound),
+                 lambda: _owned_chat(owner,provider,profile,row['conversation'],bound or None))
 
-def _notices_after(owner,provider,profile,after,principal):
+def _feed(rows,owner,provider,principal,device):
+    seen={}
+    # A reply that ended before its clock was read sends only the end.
+    return [row for row in rows if not (row['kind']=='working' and row['state']!='pending' and _reply_clock(row))
+            and _visible_notice(row,owner,provider,row['profile'],principal,device,seen)]
+
+def _notices_after(owner,provider,profile,after,principal,device=''):
     with mobile.connect() as conn:
         sequence=conn.execute("SELECT seq FROM sqlite_sequence WHERE name='notices'").fetchone()
         max_seq=sequence[0] if sequence else 0
         reset=after>max_seq
         rows=[dict(r) for r in conn.execute('SELECT * FROM notices WHERE owner=? AND profile=? AND seq>? ORDER BY seq LIMIT 100',(owner,profile,0 if reset else after))]
-    cursor=rows[-1]['seq'] if rows else max_seq if reset else after
-    return [row for row in rows if _visible_notice(row,owner,provider,profile,principal)],reset,cursor
+        cursor=rows[-1]['seq'] if rows else max_seq if reset else after
+        rows=chat_mutes.visible_rows(conn,rows)
+    return _feed(rows,owner,provider,principal,device),reset,cursor
 
-def _notices_after_profiles(owner,provider,profiles,cursors,principal):
+def _notices_after_profiles(owner,provider,profiles,cursors,principal,device=''):
     """One poll for every authorized profile: each keeps its own cursor, and a page never advances a profile past a row it left out."""
     with mobile.connect() as conn:
         sequence=conn.execute("SELECT seq FROM sqlite_sequence WHERE name='notices'").fetchone()
@@ -1325,25 +2100,33 @@ def _notices_after_profiles(owner,provider,profiles,cursors,principal):
             reset=after>max_seq
             if reset: resets.add(profile)
             selected[profile]=[dict(r) for r in conn.execute('SELECT * FROM notices WHERE owner=? AND profile=? AND seq>? ORDER BY seq LIMIT 100',(owner,profile,0 if reset else after))]
-    merged=sorted((row for rows in selected.values() for row in rows),key=lambda r:r['seq'])[:100]
-    ceiling=merged[-1]['seq'] if merged else -1
-    next_cursors={}
-    for profile in profiles:
-        returned=[r for r in selected[profile] if r['seq']<=ceiling]
-        if returned: next_cursors[profile]=returned[-1]['seq']
-        elif profile in resets: next_cursors[profile]=max_seq
-        else: next_cursors[profile]=cursors.get(profile,0)
-    return [row for row in merged if _visible_notice(row,owner,provider,row['profile'],principal)],next_cursors,resets
+        merged=sorted((row for rows in selected.values() for row in rows),key=lambda r:r['seq'])[:100]
+        ceiling=merged[-1]['seq'] if merged else -1
+        next_cursors={}
+        for profile in profiles:
+            returned=[r for r in selected[profile] if r['seq']<=ceiling]
+            if returned: next_cursors[profile]=returned[-1]['seq']
+            elif profile in resets: next_cursors[profile]=max_seq
+            else: next_cursors[profile]=cursors.get(profile,0)
+        merged=chat_mutes.visible_rows(conn,merged)
+    return _feed(merged,owner,provider,principal,device),next_cursors,resets
 def notice_preview(kind,reason=''):
+    # The phone names the phone that joined, from its own translated template (264): a name inside this sentence could never be
+    # matched by the app's dictionaries, so an Arabic phone would read English. One wording, and the page is "Phones".
+    if kind=='device_linked': return 'New phone added','A phone signed in to your Hermes. Open Phones to review it.'
     if kind=='test': return 'Beacon notification test','Synthetic test. Seeing this notification confirms arrival on this phone.'
     if kind=='approval': return 'Approval needed','Open Beacon to review the request.'
     if kind=='phone_request': return 'Phone request','Open Beacon to review the request.'
     if kind=='agent_phone_approval': return 'Approval needed','Open Beacon to review the request.'
-    if kind=='agent_phone_done': return {'payment':'Payment done','send':'Sent'}.get(reason,"Done on the assistant's phone"),'Open Beacon to see it.'
+    if kind=='agent_phone_done': return "Done on the assistant's phone",'Open Beacon to see it.'
+    if kind=='agent_phone_task_done': return 'Phone task finished','Open Beacon to see it.'
     if kind=='clarify': return 'Question for you','Open Beacon to answer.'
     if kind=='working': return 'Beacon working','Hermes is working on your chat.'
     if kind=='activity_end': return 'Activity ended','Open Beacon to review your session.'
     if kind=='task_result': return 'Task finished','A task finished.'
+    # 243/469: a stranger wrote to the bot on Telegram or Discord and Hermes holds their pairing request. The phone offers the
+    # owner Hermes' own approve and honest deny actions; the request id, never the DM'd code, is the action's identity.
+    if kind=='pairing_request': return 'Someone new wants to talk','Approve or deny it in Beacon.'
     if kind=='chat_changed': return 'Chat updated','Open Beacon to see the new messages.'
     if kind=='failure': return 'Beacon work failed','Open Beacon to see what went wrong.'
     if kind=='completion': return 'Reply ready','A reply is ready.'
@@ -1359,21 +2142,108 @@ def reply_preview(messages,limit=300):
         # Hermes' cleaned copy (think-blocks stripped, secrets redacted) first; its projection names the reply `text`.
         content=message.get('display_content') or message.get('text')
         if not isinstance(content,str) or not content.strip(): return ''
-        text=re.sub(r'```.*?```',' ',content,flags=re.S)
+        text=re.sub(r'```.*?```',' ',native.visible_reply_words(content),flags=re.S)
         # A file the reply delivers reads as its name, never its MEDIA: tag or the folders on the computer (a reply of files only: "📎 a.pdf").
         # Markdown marks go; an underscore inside a word stays (recv_notes.txt, snake_case).
         text=mobile.named_files(text,lambda words:re.sub(r'[*`#>]+|(?<!\w)_+|_+(?!\w)','',words),mobile.FILES_MARK)
         text=' '.join(text.split())
         return text[:limit-1]+'…' if len(text)>limit else text
     return ''
-def notice_wire(row,owner,key=None):
+def notice_conversation(row,seen=None):
+    """Use History's compression lineage for the saved assistant chat; other references stay unchanged."""
+    conversation=row['conversation']
+    if row['kind'] not in ('completion','task_result','approval','clarify') or not conversation: return conversation,False
+    profile=row['profile']
+    stored=_once(seen,('saved',profile),lambda: mobile.settings(profile).get('scheduled_callback_conversation_id'))
+    if stored==conversation: return conversation,True
+    if isinstance(stored,str):
+        def root():
+            try:
+                with native.profile_db({'profile':profile}) as db: return native.delivery_root(db,stored) or stored
+            except Exception: return stored  # A missing proof must not hide the notice.
+        root_id=_once(seen,('assistant-root',profile,stored),root)
+        if root_id==conversation or _once(seen,('continues',profile,root_id,conversation),lambda: native.continues_chat(profile,root_id,conversation)): return root_id,True
+    return conversation,False
+
+def notice_reference(row,conversation):
+    return mobile.notice_ref(row if row['kind'] in ('approval','clarify') else {**row,'conversation':conversation})
+
+def _cron_failure_preview(text):
+    return text.startswith(("⚠️ Cron '", "⚠ Cron '", "⛔ Cron '"))
+
+
+def notice_wire(row,owner,key=None,seen=None):
     state='expired' if row['state']=='pending' and row['expires']<=time.time() else row['state']
     title,body=notice_preview(row['kind'],row.get('reason') or '')
-    if row['kind']=='task_result' and row.get('reason'):
-        named=mobile.named_files(row['reason'],mark=mobile.FILES_MARK)
+    reason=row.get('reason') or ''
+    if row['kind']=='task_result' and reason:
+        named=mobile.named_files(reason,mark=mobile.FILES_MARK)
         body=named[:240]+('…' if len(named)>240 else '')
-    visible={key:value for key,value in row.items() if key not in ('principal','answer_claim')}
-    return {**visible,'event_id':row['id'],'callback_id':row['id'],'owner_id':owner,'conversation_id':row['conversation'],'session_id':row['conversation'] if row['kind']!='test' else '', 'expires_at':int(row['expires']),'state':state,'title':title,'body':body,'activity_ref':row.get('activity_key',''),'preview':{'title':title,'body':body},**mobile.refs(owner,row['profile'],row['conversation'],key)}
+    job=str(row.get('activity_key') or '').startswith('bg-')
+    visible={key:value for key,value in row.items() if key not in ('principal','answer_claim','not_device','only_device','turn_id')
+             and not (key == 'request_id' and row['kind'] == 'working')}
+    visible.pop('ended_at',None)
+    preview={'title':title,'body':body}
+    if row['kind']=='failure' and row.get('job_id') and _cron_failure_preview(reason):
+        preview['schedule_failure']=reason
+        visible.pop('reason',None)
+    # A quiet delivery says so on the poll answer too (the Keep-connected phone never sees the push), and a loud one carries no mark.
+    if not row.get('quiet'): visible.pop('quiet',None)
+    if job:
+        visible.pop('runtime', None); visible.pop('request_id', None)
+        created=_epoch_text(row.get('created'))
+        if created: visible['created_at']=created
+        if row['kind']=='activity_end':
+            ended=_epoch_text(row.get('ended_at') or row.get('created'))
+            if ended: visible['ended_at']=ended
+    conversation,assistant_chat=notice_conversation(row,seen)
+    if row['kind']=='activity_end':
+        outcome={'outcome': sys.modules['beacon_observers'].notice_outcome(row.get('reason'), job)}
+    else: outcome={}
+    tick = {'tick': row['reason']} if row['kind'] in ('completion', 'failure') and row.get('reason') in NOTICE_TICKS else {}
+    pairing = ({'pairing_platform':row.get('reason') or '','pairing_request_id':row.get('request_id') or ''}
+               if row['kind']=='pairing_request' else {})
+    # 264: the phone that joined, so Remove on this notice takes that phone and no other of the same name.
+    linked={'linked_device':row.get('not_device') or ''} if row['kind']=='device_linked' else {}
+    ref=notice_reference(row,conversation)
+    # 467: a notice that reached the phone before a rename is known there by these.
+    former=[mobile.refs(owner,name,ref,key) for name in _former_names[0].get(row['profile'],())]
+    return {**visible,**outcome,**tick,**pairing,**linked,**({'former_refs':former} if former else {}),'event_id':row['id'],'callback_id':row['id'],'owner_id':owner,'conversation_id':conversation,'session_id':conversation if row['kind']!='test' else '', 'assistant_chat':assistant_chat, 'expires_at':int(row['expires']),'state':state,'title':title,'body':body,'activity_ref':row.get('activity_key',''),'preview':preview,**mobile.refs(owner,row['profile'],ref,key)}
+def notice_chat(row,*args):
+    """The chat a notice tells of, as Hermes has it now; nothing of a private one, whose title and words stay off every phone's notices."""
+    return {} if activity.private_chat(native,row['profile'],row['conversation']) else native.conversation_snapshot(*args)
+
+async def poll_events(rows,owner,provider):
+    """The rows as one poll answer carries them. 182: a completion's title and reply ride along, so the phone's alert is final and asks for no
+    detail read.
+
+    Each chat is read once, at once with the answer's other chats, inside one budget for the whole answer, and only for a row that alerts: a
+    read that misses the budget leaves only the top-level generic title and body (no preview field), and the phone reads the detail route
+    exactly as before. Computed when the poll answers and never stored: the notices table keeps no reply text. An older app ignores the field."""
+    if not rows: return []
+    deadline=asyncio.get_running_loop().time()+PREVIEW_BUDGET_SECONDS
+    def wire():
+        key=mobile.reference_key();seen={}
+        return [notice_wire(row,owner,key,seen) for row in rows]
+    events=await asyncio.to_thread(wire)
+    chats={}
+    for row,event in zip(rows,events):
+        del event['preview']  # a poll answer carries preview only when the read below found real reply words
+        if row['kind']=='completion' and row['conversation'] and _wakes_phone(row):
+            chats.setdefault((row['profile'],row['conversation'],row.get('principal') or None),[]).append((row,event))
+    async def preview(chat,told):
+        budget=deadline-asyncio.get_running_loop().time()
+        if budget<=0: return
+        try:
+            snapshot=await feature(notice_chat,told[0][0],owner,provider,*chat,True,timeout=budget)
+            reply=reply_preview(snapshot.get('messages') or [])
+            if reply:
+                for _,event in told: event['preview']={'title':str(snapshot.get('title') or 'Reply ready')[:120],'body':reply}
+        except Exception as exc:
+            logging.getLogger(__name__).info('Beacon poll preview unavailable: %s',type(exc).__name__)
+    await asyncio.gather(*[preview(chat,told) for chat,told in chats.items()])
+    return events
+
 @router.get('/mobile/notifications/events/{event_id}')
 async def notice_detail(event_id:str,request:Request):
     owner,provider,profile,cfg=await identity_async(request)
@@ -1381,28 +2251,62 @@ async def notice_detail(event_id:str,request:Request):
     def load():
         with mobile.connect() as conn:
             found=conn.execute('SELECT * FROM notices WHERE id=? AND owner=? AND profile=?',(event_id,owner,profile)).fetchone()
-        if not found or not _visible_notice(dict(found),owner,provider,profile,principal): raise HTTPException(404,'Owned notification unavailable')
-        return dict(found),notice_wire(dict(found),owner)
-    row,result=await asyncio.to_thread(load)
+            found=dict(found) if found else None
+            if not found or not chat_mutes.visible_rows(conn,[found]): raise HTTPException(404,'Owned notification unavailable')
+            # A clock read after its reply ended says how it ended, as the end's own notice does.
+            end=conn.execute('SELECT reason FROM notices WHERE id=?',('settled-'+event_id,)).fetchone() if found['kind']=='working' and not str(found['activity_key'] or '').startswith('bg-') else None
+            turn=found.get('turn_id')
+            # A request stores no turn of its own: it waits inside the turn of its chat's running notice, whose tools place the mark on the bar.
+            if found['kind'] in ('approval','clarify'):
+                running=conn.execute("SELECT turn_id FROM notices WHERE owner=? AND profile=? AND conversation=? AND kind='working' AND state='pending' AND turn_id!='' ORDER BY seq DESC LIMIT 1",
+                                     (owner,profile,found['conversation'])).fetchone()
+                turn=running[0] if running else ''
+        if not _visible_notice(found,owner,provider,profile,principal,request.headers.get('x-beacon-device-id') or ''): raise HTTPException(404,'Owned notification unavailable')
+        wired=notice_wire(found,owner)
+        if end: wired['outcome']=sys.modules['beacon_observers'].notice_outcome(end[0])
+        if found['conversation']:  # null: the store cannot tell. A poll answer needs no such word: a private chat has no preview there.
+            private=activity.private_chats(native,found['profile'],[found['conversation']])
+            wired['private']=None if private is None else bool(private)
+        return found,wired,turn
+    row,result,turn=await asyncio.to_thread(load)
+    if turn:
+        count=await asyncio.to_thread(activity.tool_count,native,row.get('profile') or profile,row.get('conversation') or '',turn)
+        if isinstance(count,int) and not isinstance(count,bool) and count>=0:
+            result['tool_count']=count
     # The Beacon chat's own replies are titled with the assistant's name on the phone, not with the chat's title. After Hermes compresses the
     # chat it finishes turns under a continuation id; that is still the Beacon chat, and the phone opens and answers it by its saved id.
-    stored=cfg.get('scheduled_callback_conversation_id')
-    if isinstance(stored,str) and row['conversation'] and (row['conversation']==stored or await asyncio.to_thread(native.continues_chat,row['profile'],stored,row['conversation'])):
-        result.update(assistant_chat=True,session_id=stored,conversation_id=stored)
-    else: result['assistant_chat']=False
+    if row['kind'] not in ('completion','task_result','approval','clarify'):
+        stored=cfg.get('scheduled_callback_conversation_id')
+        if isinstance(stored,str) and row['conversation'] and (row['conversation']==stored or await asyncio.to_thread(native.continues_chat,row['profile'],stored,row['conversation'])):
+            result.update(assistant_chat=True,session_id=stored,conversation_id=stored)
     if row['kind']=='completion' and row['conversation']:
         # The notification shows what the reply says; Android's lock-screen setting still hides it when locked. The chat is read
         # under the profile the notice was stored for (the query above already requires it to be the selected one).
         try:
-            args=(owner,provider,row['profile'],row['conversation'])+((row['principal'],) if row.get('principal') else ())
-            snapshot=await feature(native.conversation_snapshot,*args,timeout=6)
+            # The fifth argument is the notice's principal; the sixth reads the newest page only, never the whole conversation (183).
+            args=(owner,provider,row['profile'],row['conversation'])+((row['principal'],) if row.get('principal') else (None,))+(True,)
+            snapshot=await feature(notice_chat,row,*args,timeout=6)
             reply=reply_preview(snapshot.get('messages') or [])
             if reply: result['preview']={'title':str(snapshot.get('title') or 'Reply ready')[:120],'body':reply}
         except Exception as exc:  # the generic text stays
             logging.getLogger(__name__).info('Beacon reply preview unavailable: %s',type(exc).__name__)
+    if row['kind'] in ('working', 'activity_end') and str(row.get('activity_key') or '').startswith('bg-') and row['conversation']:
+        # A job's chat title is read here over the authenticated route, never carried by the FCM push.
+        try:
+            args=(owner,provider,row['profile'],row['conversation'])+((row['principal'],) if row.get('principal') else (None,))+(True,)
+            snapshot=await feature(notice_chat,row,*args,timeout=6)
+            title=' '.join(str(snapshot.get('title') or '').split())[:512]
+            if title:
+                result.update(chat_title=title, chat_source=snapshot.get('source') or '',
+                              created_source=snapshot.get('created_source') or '')
+        except Exception as exc:
+            logging.getLogger(__name__).info('Beacon job title unavailable: %s',type(exc).__name__)
     if row['kind']=='agent_phone_done':  # the activity row's label, read here over Hermes only: the push itself carries none
         label=await asyncio.to_thread(sys.modules['beacon_agent_phone_api'].done_label,mobile.connect,owner,row.get('activity_key'))
         if label: result['preview']={'title':result['preview']['title'],'body':label}
+    if row['kind']=='agent_phone_task_done':
+        summary=await asyncio.to_thread(sys.modules['beacon_agent_phone_api'].task_done_summary,mobile.home(),owner,provider,profile,row.get('activity_key'))
+        if summary: result['task']=summary
     if row['kind']=='task_result':
         def email_marks():
             with mobile.connect() as conn:
@@ -1417,22 +2321,30 @@ async def notice_detail(event_id:str,request:Request):
         # shortcut: no code writes phone-hermes- ids since a9492d0, but older rows live up to 86400 s; remove once every install is past that.
         elif phone_job.startswith('phone-hermes-'):
             result['preview']={'title':'Hermes','body':result['preview']['body']}
-        elif phone_job.startswith('phone-cron-') and row['conversation']!=cfg.get('scheduled_callback_conversation_id'):
+        elif phone_job.startswith('phone-cron-') and not result['assistant_chat']:
             # A post into a thread reads like a channel message: the thread's name over the post.
             try:
                 args=(owner,provider,profile)+((row['principal'],) if row.get('principal') else ())
                 title=next((t['title'] for t in await feature(native.threads,*args,timeout=6) if t['id']==row['conversation']),'')
                 if title: result['preview']={'title':str(title)[:120],'body':result['preview']['body']}
             except Exception: pass  # the generic title stays
-    if row['request_id'] and result['state']=='pending':
-        frame=await asyncio.to_thread(safely,activity.pending,native,owner,provider,profile,dict(row),request,mobile)
+    if row['kind'] in ('approval', 'clarify') and row['request_id'] and result['state']=='pending':
+        chat = {}
+        frame=await asyncio.to_thread(safely,activity.pending,native,owner,provider,profile,dict(row),request,mobile,chat)
         if frame is None:
             result['state']='settled'
             return result
+        # A private chat's question is read and answered in the app; an approval's words stay, since Approve needs them.
+        if row['kind']=='clarify' and await asyncio.to_thread(safely,activity.private_chat,native,profile,row['conversation']): return result
+        if result.get('private') is False: result.update(chat)
         result['actions']=activity.request_actions(frame)
         result['preview']=activity.request_preview(frame)
         if not result['preview']['complete']: result['actions']=[a for a in result['actions'] if frame['method']=='approval' and a['value']=='deny']
         params=frame.get('params',{})
+        # 272: Hermes' own card consent, marked in the event so the phone keeps its one-tap yes out of the notification shade, where
+        # no unlock can be asked for. A plugin that cannot read the marker sends no mark, and an older app behaves as before.
+        transport_module=sys.modules.get('beacon_canonical_transport')
+        if transport_module is not None and transport_module.card_payment(transport_module.card_prompt_id(frame)): result['payment']=True
         # Legacy notifications bind a server-request frame. The in-chat approval card uses its queue ID.
         if row['id'].startswith('native-') and frame['method']=='approval':
             queue_id=params.get('request_id')
@@ -1442,16 +2354,59 @@ async def notice_detail(event_id:str,request:Request):
 
 @router.post('/mobile/notifications/events/{event_id}/answer')
 async def activity_answer(event_id:str,request:Request):
-    value=await body(request,4096);owner,provider,profile,_=await identity_async(request)
+    # A JSON escape can take six bytes per UTF-16 unit.
+    value=await body(request,6 * activity.CLARIFICATION_ANSWER_LIMIT + 4096);owner,provider,profile,_=await identity_async(request)
     principal=voice_principal(request,owner,provider)
     args=(mobile,native,owner,provider,profile,event_id,value.get('answer'),principal,request,value.get('request_id',...))
     return await asyncio.to_thread(safely,activity.answer,*args)
+
+@router.get('/mobile/transport-approvals')
+async def transport_approvals(request:Request):
+    """Pending plugin-transport approvals for one chat, shown in full on the in-app approval card."""
+    owner,provider,profile,_=await identity_async(request)
+    principal=voice_principal(request,owner,provider)
+    session=request.query_params.get('session_id','')
+    if not mobile.ID.fullmatch(session): raise HTTPException(400,'Invalid session')
+    def load():
+        from agent.redact import redact_sensitive_text
+        now=time.time()
+        with mobile.connect() as conn:
+            rows=[dict(row) for row in conn.execute(
+                "SELECT * FROM notices WHERE owner=? AND profile=? AND kind='approval' AND state='pending' AND expires>? "
+                "AND conversation=? AND id LIKE 'transport-%' ORDER BY seq", (owner,profile,now,session))]
+        device=request.headers.get('x-beacon-device-id') or ''
+        prompts=[]
+        for row in rows:
+            if not _visible_notice(row,owner,provider,profile,principal,device): continue
+            frame=activity.pending(native,owner,provider,profile,row,request,mobile)
+            if not isinstance(frame,dict) or frame.get('method')!='approval': continue
+            params=frame.get('params') or {}
+            command,description,choices=params.get('command'),params.get('description'),params.get('choices')
+            if not isinstance(command,str) or not isinstance(description,str) or not isinstance(choices,list): continue
+            prompts.append({'id':row['id'],'approval_id':row['request_id'],'request_id':row['request_id'],
+                'session_id':session, 'command':redact_sensitive_text(command,force=True,redact_url_credentials=True),
+                'description':redact_sensitive_text(description,force=True,redact_url_credentials=True),
+                'choices':choices,'_transport':True,'_notice_id':row['id']})
+        return {'pending':prompts[0] if prompts else None,'waiting':prompts[1:]}
+    return await asyncio.to_thread(load)
 
 @router.post('/mobile/callbacks/{invitation_id}/{action}')
 async def answer(invitation_id:str,action:str,request:Request):
     value=await body(request,1024);owner,provider,profile,cfg=await identity_async(request)
     if action not in ('answer','decline','missed'): raise HTTPException(404,'Unknown callback action')
-    if action=='answer': _client_key_mode(value)
+    wants_token=value.get('voice_token') is True
+    client_request_id=''
+    if action=='answer':
+        _client_key_mode(value)
+        try: client_request_id=mobile.client_request_id(value)
+        except ValueError: raise HTTPException(400,'Invalid client request id') from None
+        if client_request_id:
+            existing=await asyncio.to_thread(mobile.existing_grant,owner,profile,client_request_id)
+            if existing is not None:
+                if existing.get('callback_id')!=invitation_id: raise HTTPException(409,'Invitation already answered')
+                if wants_token: existing=await asyncio.to_thread(voice_tokens.attach,existing,existing.get('provider',''),profile)
+                existing.pop('closed',None);existing.pop('ended',None)
+                return existing
     def peek():
         with mobile.connect() as conn:
             row=conn.execute('SELECT * FROM notices WHERE id=? AND owner=? AND profile=?',(invitation_id,owner,profile)).fetchone()
@@ -1466,6 +2421,7 @@ async def answer(invitation_id:str,action:str,request:Request):
     if action=='answer':
         await asyncio.to_thread(reject_unowned_conversation,owner,provider,profile,initial['conversation'],bound or None)
         await asyncio.to_thread(safely,verify_voice_stored,owner,provider,profile,initial['conversation'],bound or None)
+        private=await asyncio.to_thread(activity.private_mark,native,profile,initial['conversation'])
     source=await asyncio.to_thread(mobile.refs,owner,profile)
     selection=await asyncio.to_thread(voice_models.selected,mobile,owner,profile,cfg)
     if action=='answer':
@@ -1491,11 +2447,15 @@ async def answer(invitation_id:str,action:str,request:Request):
             cid=uuid.uuid4().hex
             context={key:row[key] for key in ('id','reason','job_id','conversation')}
             voice_config={**selection,'client_key':True}
-            conn.execute('INSERT INTO calls(id,owner,profile,conversation,created,callback_context,voice_config,principal) VALUES(?,?,?,?,?,?,?,?)',(cid,owner,profile,row['conversation'],time.time(),json.dumps(context),json.dumps(voice_config),bound))
+            conn.execute('INSERT INTO calls(id,owner,profile,conversation,created,callback_context,voice_config,principal,client_request,private) VALUES(?,?,?,?,?,?,?,?,?,?)',(cid,owner,profile,row['conversation'],time.time(),json.dumps(context),json.dumps(voice_config),bound,client_request_id,private))
             conn.execute("UPDATE notices SET state='answered',call_id=? WHERE id=?",(cid,invitation_id))
-        return {'call_id':cid,'conversation_id':row['conversation'],'profile':profile,'recording_status':'disabled','transcript_status':'pending','callback_id':invitation_id,'kind':'incoming_call','state':'answered',**selection,**mobile.refs(owner,profile,row['conversation'])}
+        return {'call_id':cid,'conversation_id':row['conversation'],'profile':profile,'recording_status':'disabled','transcript_status':'pending','callback_id':invitation_id,'kind':'incoming_call','state':'answered',
+                **({'private':True} if private else {}),**selection,**mobile.refs(owner,profile,row['conversation'])}
     result=await asyncio.to_thread(consume)
-    if action=='answer': remember_call_authority(result['call_id'],owner,provider,bound,profile)
+    if action=='answer':
+        remember_call_authority(result['call_id'],owner,provider,bound,profile)
+        if not wants_token: return result
+        return await asyncio.to_thread(voice_tokens.attach,result,result.get('provider',''),profile)
     return result
 def activate(owner,profile):
     with mobile.LOCK:
@@ -1514,7 +2474,7 @@ def activate(owner,profile):
                     try:
                         options={'principal':row['principal']} if row.get('principal') else {}
                         observers._notice(mobile,owner,profile,row['conversation'],
-                                          'Missed scheduled callback: '+missed,
+                                          callbacks.missed_words(native,profile,row['conversation'],missed),
                                           'missed-callback:'+row['id'],now,**options)
                     except Exception:
                         continue
@@ -1550,7 +2510,7 @@ def activate(owner,profile):
                     with mobile.connect() as conn:
                         if conn.execute('SELECT COUNT(*) FROM notices').fetchone()[0]>=10000: break
                     observers._notice(mobile,owner,profile,row['conversation'],row['reason'],
-                                      'proactive-alert:deferred:'+row['id'],quiet_now)
+                                      'proactive-alert:deferred:'+row['id'],quiet_now,principal=row.get('principal') or '')
                     with mobile.connect() as conn: conn.execute('DELETE FROM deferred WHERE id=?',(row['id'],))
                     continue
             with mobile.connect() as conn:
@@ -1560,69 +2520,123 @@ def activate(owner,profile):
                     conn.execute('UPDATE call_log SET email_notice_id=? WHERE id=? AND owner=? AND profile=?',
                                  (row['id'],row['id'],owner,profile))
                 conn.execute('DELETE FROM deferred WHERE id=?',(row['id'],))
-def push(owner,profile):
+def push(owner,profile,ring=True):
     # A successful second device must not consume the first device's failed delivery.
     if not mobile.PUSH_LOCK.acquire(blocking=False): return
-    try: _push_devices(owner,profile)
+    try:
+        if ring: activate(owner,profile)
+        _push_devices(owner,profile)
     finally: mobile.PUSH_LOCK.release()
 
 def _epoch_text(value):
     try: return str(int(value))
     except (TypeError,ValueError,OverflowError): return ''
 def _push_devices(owner,profile):
-    activate(owner,profile)
     cfg=mobile.settings();credentials=cfg.get('firebase_credentials')
     if not credentials: return
-    with mobile.connect() as conn:
-        rows=[dict(r) for r in conn.execute("SELECT * FROM notices WHERE owner=? AND profile=? AND push='pending' AND state='pending' AND expires>? ORDER BY seq LIMIT 64",(owner,profile,time.time()))]
-        targets=[dict(r) for r in conn.execute('SELECT id,token,payload FROM targets WHERE owner=? AND profile=? AND expires>? AND '+mobile.ACTIVE_TARGET,(owner,profile,time.time()))]
-    if not targets: return
+    now=time.time()
+    with mobile.LOCK,mobile.connect() as conn:
+        targets=[dict(r) for r in conn.execute('SELECT id,token,payload FROM targets WHERE owner=? AND profile=? AND expires>? AND '+mobile.ACTIVE_TARGET,(owner,profile,now))]
+        if not targets: return
+        # Fill after mute filtering and make suppressed rows feed-only so the next pass skips them.
+        rows=[];after=0
+        while len(rows)<64:
+            batch=[dict(r) for r in conn.execute("SELECT * FROM notices WHERE owner=? AND profile=? AND push='pending' AND state='pending' AND expires>? AND seq>? ORDER BY seq LIMIT 64",(owner,profile,now,after))]
+            if not batch: break
+            after=batch[-1]['seq']
+            visible=chat_mutes.visible_rows(conn,batch,now=now)
+            visible_ids={row['id'] for row in visible}
+            suppressed=[row['id'] for row in batch if row['id'] not in visible_ids]
+            if suppressed:
+                conn.executemany("UPDATE notices SET push='none' WHERE id=? AND push='pending'",[(event_id,) for event_id in suppressed])
+            rows.extend(visible)
+            if len(batch)<64: break
+        rows=rows[:64]
     try:
         import firebase_admin
         from firebase_admin import credentials as fb_credentials,messaging
         try: app=firebase_admin.get_app('beacon')
         except ValueError: app=firebase_admin.initialize_app(fb_credentials.Certificate(credentials),options={'httpTimeout':10},name='beacon')
+        seen={}  # not for the owner check: the sends before a row can take long
         for row in rows:
-            if not _visible_notice(row,owner,cfg.get('owner_provider'),profile,row.get('principal') or None): continue
+            if not _visible_notice(row,owner,cfg.get('owner_provider'),profile,row.get('principal') or None,row.get('only_device') or ''):
+                # Left pending it would fill the batch. Only Hermes' delete mark is definite: a proof that failed may be a failed read.
+                if row['conversation'] in (native.gone_chats(profile,[row['conversation']]) or ()):
+                    with mobile.LOCK,mobile.connect() as conn: conn.execute("UPDATE notices SET push='none' WHERE id=?",(row['id'],))
+                continue
             if row.get('principal'):
                 def same_principal(target):
-                    try: return json.loads(target['payload']).get('principal')==row['principal']
+                    try:
+                        phone=json.loads(target['payload'])
+                        return phone.get('principal')==row['principal'] and row.get('only_device') in ('',None,phone.get('device_id'))
                     except (TypeError,ValueError,AttributeError): return False
                 selected=[target for target in targets if same_principal(target)]
             else: selected=targets
+            if row.get('only_device') and not selected:
+                # Its phone hears it through Keep connected; left pending, such rows would fill the batch and hold back the other phones' alerts.
+                with mobile.LOCK,mobile.connect() as conn: conn.execute("UPDATE notices SET push='none' WHERE id=?",(row['id'],))
+                continue
+            conversation,_=notice_conversation(row,seen)
+            preview=None
             for target in selected:
                 now=time.time()
                 with mobile.LOCK,mobile.connect() as conn:
-                    current=conn.execute("SELECT 1 FROM notices WHERE id=? AND state='pending' AND expires>?",(row['id'],now)).fetchone()
-                    device=conn.execute('SELECT 1 FROM targets WHERE id=? AND token=? AND expires>?',(target['id'],target['token'],now)).fetchone()
-                    receipt=conn.execute('SELECT * FROM notice_deliveries WHERE event=? AND target=?',(row['id'],target['id'])).fetchone()
-                if not current or not device or receipt and (receipt['accepted'] or receipt['next_attempt']>now): continue
-                attempts=(receipt['attempts'] if receipt else 0)+1
+                    receipt=conn.execute("SELECT d.accepted,d.next_attempt,d.attempts FROM notices n JOIN targets t ON t.id=? "
+                        "LEFT JOIN notice_deliveries d ON d.event=n.id AND d.target=t.id "
+                        "WHERE n.id=? AND n.state='pending' AND n.expires>? AND t.token=? AND t.expires>?",
+                        (target['id'],row['id'],now,target['token'],now)).fetchone()
+                if not receipt or receipt['accepted'] or (receipt['next_attempt'] or 0)>now: continue
+                attempts=(receipt['attempts'] or 0)+1
                 accepted=0;error=''
                 try:
-                    data={'type':row['kind'],'kind':row['kind'],'event_id':row['id'],'profile':profile,'owner_id':owner,'expires_at':str(int(row['expires'])),'activity_ref':row.get('activity_key',''),'title':notice_preview(row['kind'],row.get('reason') or '')[0],'body':notice_preview(row['kind'],row.get('reason') or '')[1],**mobile.refs(owner,profile,row['conversation'])}
+                    # 310: the owner and the profile travel only as the HMAC refs below, which the phone maps back to the account that
+                    # registered it; Google's servers carry no clear name. A 1.2.10 app reads `source_ref` and never these two, so it
+                    # still shows every push it gets.
+                    data={'type':row['kind'],'kind':row['kind'],'event_id':row['id'],'expires_at':str(int(row['expires'])),'activity_ref':row.get('activity_key',''),**mobile.refs(owner,profile,notice_reference(row,conversation))}
+                    if row['kind']!='agent_phone_task_done':
+                        if preview is None: preview=notice_preview(row['kind'],row.get('reason') or '')
+                        data['title'],data['body']=preview
+                    if row['kind']=='pairing_request' and PAIRING_PLATFORM.fullmatch(row.get('reason') or '') and PAIRING_REQUEST_ID.fullmatch(row.get('request_id') or ''):
+                        data['pairing_platform']=row['reason'];data['pairing_request_id']=row['request_id']
+                    if row['kind'] in ('completion', 'failure') and row.get('reason') in NOTICE_TICKS: data['tick']=row['reason']
+                    # cron.delivery.notify: false: the result is delivered, and the phone lists it without a sound.
+                    if row.get('quiet'): data['quiet']='1'
+                    if row['kind']=='activity_end':
+                        job=str(row.get('activity_key') or '').startswith('bg-')
+                        data['outcome']=sys.modules['beacon_observers'].notice_outcome(row.get('reason'), job)
+                        if job:
+                            ended=_epoch_text(row.get('ended_at'))
+                            if ended: data['ended_at']=ended
                     created=_epoch_text(row['created'])
                     if created: data['created_at']=created  # when it happened, so a late delivery is not shown as new
-                    messaging.send(messaging.Message(token=target['token'],data=data,android=messaging.AndroidConfig(priority='high',ttl=timedelta(seconds=max(1,row['expires']-time.time())))),app=app)
+                    # 175: Android may hold a normal-priority push until the phone next wakes. A turn start, a card's end and a silent
+                    # loop/heartbeat report add no alert content, so they use normal priority; failures, final replies and calls stay high.
+                    priority='normal' if row['kind']=='completion' and row.get('reason') in ('loop', 'heartbeat') else QUIET_PUSH_PRIORITY.get(row['kind'],'high')
+                    messaging.send(messaging.Message(token=target['token'],data=data,android=messaging.AndroidConfig(priority=priority,ttl=timedelta(seconds=max(1,row['expires']-time.time())))),app=app)
                     accepted=time.time()
                 except Exception as exc:
                     error=type(exc).__name__[:64]
                 with mobile.LOCK,mobile.connect() as conn:
                     # A revoked/replaced device may disappear while the provider request is in flight.
-                    if conn.execute('SELECT 1 FROM targets WHERE id=? AND token=?',(target['id'],target['token'])).fetchone() and conn.execute('SELECT 1 FROM notices WHERE id=?',(row['id'],)).fetchone():
+                    if conn.execute('SELECT 1 FROM targets t JOIN notices n ON n.id=? WHERE t.id=? AND t.token=?',(row['id'],target['id'],target['token'])).fetchone():
                         conn.execute('INSERT OR REPLACE INTO notice_deliveries VALUES(?,?,?,?,?,?)',(row['id'],target['id'],accepted,attempts,0 if accepted else time.time()+min(60,3*2**min(attempts-1,5)),error))
                         if error=='UnregisteredError': conn.execute('UPDATE targets SET expires=0 WHERE id=?',(target['id'],))
             with mobile.LOCK,mobile.connect() as conn:
-                remaining=sum(not conn.execute('SELECT 1 FROM notice_deliveries WHERE event=? AND target=? AND accepted>0',(row['id'],target['id'])).fetchone() for target in selected)
-                accepted=conn.execute('SELECT COUNT(*) FROM notice_deliveries WHERE event=? AND accepted>0',(row['id'],)).fetchone()[0]
-                if selected and not remaining and accepted: conn.execute("UPDATE notices SET push='sent' WHERE id=?",(row['id'],))
+                delivered={r[0] for r in conn.execute('SELECT target FROM notice_deliveries WHERE event=? AND accepted>0',(row['id'],))}
+                if selected and all(target['id'] in delivered for target in selected):
+                    conn.execute("UPDATE notices SET push='sent' WHERE id=?",(row['id'],))
     except Exception: return
 
 @router.get('/mobile/plugin/version')
 async def plugin_version(request:Request):
     await identity_async(request,owner_only=True)
-    installed,gateway=await asyncio.to_thread(lambda:(_read_plugin_version(ROOT/'plugin.yaml'),mobile.gateway_plugin_version()))
-    return JSONResponse({'running':_RUNNING_PLUGIN_VERSION,'installed':installed,'gateway':gateway},headers={'Cache-Control':'no-store'})
+    installed,gateway,target=await asyncio.to_thread(lambda:(_read_plugin_version(ROOT/'plugin.yaml'),mobile.gateway_plugin_version(),admin.restart_target(mobile.home())))
+    free=admin.idle_restart(request)
+    # 509: restart_profile, the profile whose gateway the restart route restarts and can tell is back; '' or absent: use Hermes' route.
+    # 303: whether "When Hermes is free" can be offered here, and whether Hermes is waiting for that moment now.
+    return JSONResponse({'running':_RUNNING_PLUGIN_VERSION,'installed':installed,'gateway':gateway,
+        'restart_profile':target,'can_wait':free is not None or admin.waiting_spawn(request) is not None,
+        'waiting':bool(free and getattr(free[0],'_restart_requested',False)) or admin.waiting()},headers={'Cache-Control':'no-store'})
 
 _watch_task=None
 _jobs_warming=set()
@@ -1668,8 +2682,17 @@ def _chat_index(home):
         signature.append((info.st_mtime_ns,info.st_size))
     return tuple(signature)
 
+# The sources the phone's own list never shows: Hermes' own non-client labels (persistence/authority/vocabulary.py:46), and the drawer
+# always leaves cron out (NativeOperations.sessionIndex). A worker's child session is a helper's, not a chat the owner opens.
+HIDDEN_CHAT_SOURCES=frozenset({'cron','subagent','kanban'})
+
 def _watch_chats(owner,profile):
-    """One read-only look at a profile's session index; emits a chat_changed notice for each chat whose activity moved since the last look."""
+    """One read-only look at a profile's session index; emits a chat_changed notice for each chat whose activity moved since the last look.
+
+    A chat the phone hides and a chat whose turn still runs are left out: the phone would read a chat its list never shows, and a running
+    chat's own completion refreshes it when the turn ends. A parent id is not a hidden chat: Hermes continues a compressed chat in a child
+    session that carries the parent's own source (agent/conversation_compression.py:3125), so filtering on it would leave a long chat
+    stale on the phone for good. The source filter already covers helpers (a delegate's child is `subagent`)."""
     from hermes_cli import profiles as native_profiles
     home=Path(native_profiles.get_profile_dir(profile));signature=_chat_index(home);now=time.monotonic()
     held=_chat_watch.get((owner,profile))
@@ -1684,21 +2707,120 @@ def _watch_chats(owner,profile):
         columns={row[1] for row in conn.execute('PRAGMA table_info(sessions)')}
         stamp='last_activity_at' if 'last_activity_at' in columns else 'started_at'
         if 'id' not in columns or stamp not in columns: return
-        read=f"SELECT id,COALESCE({stamp},started_at) AS changed FROM sessions"
+        # Older stores carry neither column; the read then says nothing about a source and keeps every chat.
+        sources="||','||".join("COALESCE("+name+",'')" for name in ('source','created_source') if name in columns) or "''"
+        read=f"SELECT id,COALESCE({stamp},started_at) AS changed,{sources} AS sources FROM sessions"
         if previous is None:
             row=conn.execute(f"SELECT MAX(COALESCE({stamp},started_at)) FROM sessions").fetchone()
             _chat_watch[(owner,profile)]=[signature,float(row[0] or 0.0),now+CHAT_WATCH_SECONDS];return
         rows=conn.execute(read+' WHERE COALESCE('+stamp+',started_at)>? ORDER BY changed DESC,rowid DESC LIMIT 50',(previous,)).fetchall()
     finally:
         conn.close()
-    changed=[(sid,changed_at) for sid,changed_at in rows if isinstance(sid,str) and 1<=len(sid)<=256]
+    changed=[(sid,changed_at) for sid,changed_at,sources in rows if isinstance(sid,str) and 1<=len(sid)<=256
+             and not HIDDEN_CHAT_SOURCES.intersection(str(sources or '').lower().split(','))]
     if changed:
         now_wall=time.time()
         with mobile.LOCK,mobile.connect() as conn:
+            # activity.sync keeps one pending working notice for every chat whose turn still runs: its own end tells the phone.
+            # Background jobs are independent: chat_changed still reaches the phone while their notice is open. A reply's clock is
+            # one phone's, so it holds nothing back from the owner's other phones either.
+            running={row[0] for row in conn.execute("SELECT conversation FROM notices WHERE owner=? AND profile=? AND kind='working' AND state='pending' AND COALESCE(activity_key,'') NOT LIKE 'bg-%' AND id NOT LIKE 'reply-%'",(owner,profile))}
             for sid,_ in changed:
+                if sid in running: continue
                 conn.execute("INSERT INTO notices(id,owner,profile,kind,conversation,created,expires,push) VALUES(?,?,?,?,?,?,?,'none')",
                              (uuid.uuid4().hex,owner,profile,'chat_changed',sid,now_wall,now_wall+300))
-    _chat_watch[(owner,profile)]=[signature,max(previous,max((value for _,value in rows),default=previous)),now+CHAT_WATCH_SECONDS]
+    _chat_watch[(owner,profile)]=[signature,max(previous,max((value for _,value,_ in rows),default=previous)),now+CHAT_WATCH_SECONDS]
+
+# A local cron result is a completion note, not a turn: no hook or session timestamp announces it. The growing message id bounds the walk;
+# an unchanged database keeps the two stats and opens nothing. Initial reconciliation filters by time and pages by id inside that set; later passes use ids alone.
+CHAT_RESULT_SECONDS=3600
+CHAT_RESULT_BATCH=500
+_chat_results={}
+
+def _chat_result_metadata(value):
+    try:
+        meta=json.loads(value) if isinstance(value,(str,bytes,bytearray)) else value
+        entries=meta.get('completion_note',()) if isinstance(meta,dict) else ()
+        for entry in entries:
+            try: note=json.loads(entry) if isinstance(entry,str) else entry
+            except (ValueError,TypeError): continue
+            if isinstance(note,list) and note and note[0]=='cron': return meta
+    except (ValueError,TypeError): pass
+    return None
+
+def _chat_result_job(home,conversation):
+    try:
+        path=home/'cron'/'jobs.json'
+        if path.is_symlink() or getattr(path,'is_junction',lambda:False)() or not path.is_file() or path.stat().st_size>4*1024*1024: return '',''
+        data=json.loads(path.read_text(encoding='utf-8-sig'))
+        jobs=data.get('jobs') if isinstance(data,dict) else data
+        if isinstance(jobs,dict): jobs=[{**row,'id':row.get('id') or key} for key,row in jobs.items() if isinstance(row,dict)]
+        found=[job for job in jobs if isinstance(job,dict) and isinstance(job.get('origin'),dict) and job['origin'].get('chat_id')==conversation] if isinstance(jobs,list) else []
+    except (OSError,ValueError,TypeError): return '',''
+    if len(found)!=1: return '',''
+    job=found[0];job_id=job.get('id');name=job.get('name')
+    return (job_id if isinstance(job_id,str) and mobile.ID.fullmatch(job_id) else ''),(name.replace('\x00','')[:120] if isinstance(name,str) else '')
+
+def _chat_result_notify(home):
+    try:
+        cfg=mobile.read_yaml(home/'config.yaml') or {};cron=cfg.get('cron') if isinstance(cfg,dict) else None
+        delivery=cron.get('delivery') if isinstance(cron,dict) else None
+        return False if isinstance(delivery,dict) and delivery.get('notify') is False else None
+    except Exception: return None
+
+def _watch_chat_results(owner,provider,profile):
+    """Turn recent local cron completion notes into the same durable schedule notices as phone delivery."""
+    from hermes_cli import profiles as native_profiles
+    home=Path(native_profiles.get_profile_dir(profile));key=(owner,profile);signature=_chat_index(home);held=_chat_results.get(key)
+    if held is not None and held[0]==signature: return
+    database=home/'state.db'
+    if not database.is_file():
+        _chat_results[key]=[signature,held[1] if held else None];return
+    now=time.time();cutoff=now-CHAT_RESULT_SECONDS
+    conn=sqlite3.connect(database.resolve().as_uri()+'?mode=ro',uri=True,timeout=1)
+    try:
+        columns={row[1] for row in conn.execute('PRAGMA table_info(messages)')}
+        if not {'id','session_id','content','timestamp','display_kind','display_metadata'}<=columns:
+            _chat_results[key]=[signature,held[1] if held else None];return
+        high=conn.execute('SELECT MAX(id) FROM messages').fetchone()[0] or 0
+        # An id below the last one seen: the store was replaced, or its newest rows went.
+        if held is not None and held[1] is not None and held[1]<=high:
+            last=held[1];reconcile_cutoff=held[2] if len(held)>2 else None
+        else:
+            last=0;reconcile_cutoff=cutoff
+        if reconcile_cutoff is None:
+            rows=conn.execute("SELECT id,session_id,content,timestamp,display_metadata FROM messages WHERE id>? AND id<=? "
+                              "AND display_kind='internal_notification' ORDER BY id LIMIT ?",(last,high,CHAT_RESULT_BATCH)).fetchall()
+        else:
+            rows=conn.execute("SELECT id,session_id,content,timestamp,display_metadata FROM messages WHERE timestamp>=? AND id>? AND id<=? "
+                              "AND display_kind='internal_notification' ORDER BY id LIMIT ?",(reconcile_cutoff,last,high,CHAT_RESULT_BATCH)).fetchall()
+    finally:
+        conn.close()
+    notify=_chat_result_notify(home) if rows else None
+    valid_from=cutoff if reconcile_cutoff is None else reconcile_cutoff
+    for message_id,session,content,stamp,raw in rows:
+        if not isinstance(stamp,(int,float)) or stamp<valid_from: continue
+        meta=_chat_result_metadata(raw)
+        if meta is None or not isinstance(session,str) or not mobile.ID.fullmatch(session) or not isinstance(content,str): continue # No notice can name such a chat.
+        content=content.replace('\x00','') # A script's output may hold it, and no notice takes it.
+        try: principal=native.verify_saved(owner,provider,profile,session)
+        except (LookupError,ValueError): continue
+        try: private=bool(activity.private_chat(native,profile,session))
+        except Exception: private=True
+        try: body,native_id,name=phone_delivery._strip_cron_header(content)
+        except ValueError: body=content;native_id,name=_chat_result_job(home,session)
+        # Shortening a long chat copies the row under a new id, so the note is told by Hermes' own name for it.
+        row_id='chat-note-'+str(meta.get('completion_admission') or message_id);diagnostic=meta.get('notification_category')=='diagnostic'
+        if not mobile.ID.fullmatch(row_id): row_id='chat-note-'+str(message_id)
+        if diagnostic:
+            preview=body[:4000] if not private and _cron_failure_preview(body) else ''
+            sys.modules['beacon_observers']._store_completion(mobile,owner,profile,session,row_id,'failure',principal,'',preview,native_id,at=stamp,cron_note=True)
+        else:
+            mobile.enqueue_task_result(owner,profile,session,row_id,'' if private else body[:4000],principal,native_id,name[:120],notify=notify,at=stamp)
+    if len(rows)<CHAT_RESULT_BATCH: _chat_results[key]=[signature,high]
+    elif reconcile_cutoff is not None: _chat_results[key]=[None,rows[-1][0],reconcile_cutoff]
+    else: _chat_results[key]=[None,rows[-1][0]]
+
 async def start_watcher():
     global _watch_task
     async def loop():
@@ -1717,24 +2839,38 @@ async def start_watcher():
                         profile_key=(cfg['owner_id'],profile)
                         if time.monotonic()>=_tools_next.get(profile_key,0):
                             _tools_next[profile_key]=time.monotonic()+TOOLS_REFRESH_SECONDS
-                            try: voice_context.prefetch_tools(profile)
-                            except Exception: pass
+                            # 208: only a profile a call came near in the last three minutes is warmed again; an idle PC never scans MCP.
+                            if voice_context.call_near(profile):
+                                try: voice_context.prefetch_tools(profile)
+                                except Exception: pass
+                    # 209: the marks a hook left in mobile.sqlite, read once for this pass, so a turn that ended in the gateway's own
+                    # process makes its profile hot here too.
+                    hot_marks=await asyncio.to_thread(mobile.profile_hot_marks,cfg['owner_id'])
                     for profile in profiles:
-                        profile_key=(cfg['owner_id'],profile)
-                        if (profile_key not in _jobs_warming and time.monotonic()>=_jobs_retry_after.get(profile_key,0)
-                                and await asyncio.to_thread(proactive._meta_get,mobile,proactive._key(*profile_key,'jobs-version'))!=proactive.JOBS_VERSION):
-                            # Native disable invalidates the durable version even while this dashboard stays alive.
-                            _jobs_warming.add(profile_key)
-                            asyncio.create_task(asyncio.to_thread(_warm_profile,cfg['owner_id'],profile))
-                        try: await asyncio.to_thread(watch,cfg['owner_id'],cfg['owner_provider'],profile)
+                        profile_key=(cfg['owner_id'],profile);watched=False
+                        # 209: only the two slow reads wait for a hot profile. Push, held posts and unended calls carry work already
+                        # done, so they run on every pass: a cron job's notice reaches a phone that lives on FCM without the idle wait.
+                        if await asyncio.to_thread(mobile.profile_pass_due,cfg['owner_id'],profile,hot_marks):
+                            await asyncio.to_thread(mobile.note_profile_pass,cfg['owner_id'],profile)
+                            if (profile_key not in _jobs_warming and time.monotonic()>=_jobs_retry_after.get(profile_key,0)
+                                    and await asyncio.to_thread(proactive._meta_get,mobile,proactive._key(*profile_key,'jobs-version'))!=proactive.JOBS_VERSION):
+                                # Native disable invalidates the durable version even while this dashboard stays alive.
+                                _jobs_warming.add(profile_key)
+                                asyncio.create_task(asyncio.to_thread(_warm_profile,cfg['owner_id'],profile))
+                            try: await asyncio.to_thread(watch,cfg['owner_id'],cfg['owner_provider'],profile);watched=True
+                            except Exception: pass
+                            try: await asyncio.to_thread(_watch_chats,cfg['owner_id'],profile)
+                            except Exception: pass
+                        try: await asyncio.to_thread(_watch_chat_results,cfg['owner_id'],cfg['owner_provider'],profile)
                         except Exception: pass
-                        try: await asyncio.to_thread(push,cfg['owner_id'],profile)
+                        # A watch that went through has just rung what was deferred.
+                        try: await asyncio.to_thread(push,cfg['owner_id'],profile,not watched)
                         except Exception: pass
                         try: await asyncio.to_thread(sweep_unended_calls,cfg['owner_id'],cfg['owner_provider'],profile)
                         except Exception: pass
-                        try: await asyncio.to_thread(flush_held_posts,cfg['owner_id'],cfg['owner_provider'],profile)
+                        try: await asyncio.to_thread(forget_deleted_chats,cfg['owner_id'],profile)
                         except Exception: pass
-                        try: await asyncio.to_thread(_watch_chats,cfg['owner_id'],profile)
+                        try: await asyncio.to_thread(flush_held_posts,cfg['owner_id'],cfg['owner_provider'],profile)
                         except Exception: pass
                     # A new Beacon release reaches the owner's phones within minutes, even when a phone's own GitHub check is late or refused.
                     if profiles and time.monotonic()>=_release_next:
@@ -1749,7 +2885,7 @@ async def start_watcher():
                 pass
             await asyncio.sleep(3)
     _watch_task=asyncio.create_task(loop())
-    asyncio.create_task(asyncio.to_thread(check_hermes))
+    asyncio.create_task(asyncio.to_thread(_prepare_tool_catalogue))
     # A store whose columns the fast thread read cannot rely on is named once, here, rather than discovered by a phone read.
     asyncio.create_task(asyncio.to_thread(native.check_thread_store,_watch_scope))
     # The direct chat/history read's one schema probe and imports run here, before the first phone request.
@@ -1757,6 +2893,13 @@ async def start_watcher():
 
 
 check_hermes = sys.modules['beacon_compat'].check_hermes
+
+
+def _prepare_tool_catalogue():
+    # Load the native tool registry before the compatibility scan competes for disk and CPU.
+    try: from model_tools import get_tool_definitions  # noqa: F401
+    except Exception: pass
+    check_hermes()
 
 
 async def stop_watcher():
@@ -1778,7 +2921,7 @@ _feature_live=threading.BoundedSemaphore(_FEATURE_WAITING)
 _feature_slots=threading.BoundedSemaphore(_FEATURE_WAITING+_FEATURE_ABANDONED)
 _feature_counts={}
 def clear_lookup_counts(call_id):
-    with mobile.LOCK:
+    with _TABLES_LOCK:
         for key in list(_feature_counts):
             if key[0]==call_id: _feature_counts.pop(key,None)
 async def feature(fn,*args,timeout=12,value_error_status=409,lookup_message='Owned native context unavailable'):
@@ -1814,7 +2957,7 @@ async def feature(fn,*args,timeout=12,value_error_status=409,lookup_message='Own
     finally: stop_waiting()
 def lookup_budget(call_id,kind):
     key=(call_id,kind)
-    with mobile.LOCK:
+    with _TABLES_LOCK:
         count=_feature_counts.get(key,0)
         if count>=60: raise HTTPException(429,'Call lookup limit reached')
         if len(_feature_counts)>=1024 and key not in _feature_counts:
@@ -1858,8 +3001,9 @@ async def get_context(call_id:str,request:Request):
     reason=callback.get('reason','') if isinstance(callback,dict) else ''
     result['reason']=reason if isinstance(reason,str) else ''
     if display: result['owner_display_name']=display
-    if not result.get('tool_catalogue'): result['tool_catalogue']=voice_context.ready_tools(row['profile'])
-    result.update(await asyncio.to_thread(call_contract_fields,row['profile'],row.get('principal') or None,backend=='direct'))
+    private=result.pop('private',False)
+    if not result.get('tool_catalogue'): result['tool_catalogue']=voice_context.ready_tools(row['profile'],private)
+    result.update(await asyncio.to_thread(call_contract_fields,row['profile'],row.get('principal') or None,backend=='direct',private))
     return result
 _SESSION_ID=re.compile(r'[A-Za-z0-9][A-Za-z0-9_.:-]{0,255}')
 @router.get('/mobile/voice/context')
@@ -1874,16 +3018,22 @@ async def voice_session_context(request:Request):
     display=getattr(request.state.session,'display_name',None)
     display=display[:120] if isinstance(display,str) else ''
     principal=voice_principal(request,owner,provider)
-    args=(owner,provider,profile,stored,display,owner_name.strip())+((principal,) if principal else ())
+    def resolve_stored(db,selected,row):
+        stored,owned,_=owned_voice_lineage(owner,provider,profile,selected,principal,db,row)
+        return stored,owned
     # A call entry is on screen: start the profile's tool list and give a just-restarted Hermes a moment to finish it.
     # The request still answers without a slow MCP scan; declarations and discover_tools remain the sources of truth.
+    voice_context.note_call_read(profile)
     voice_context.prefetch_tools(profile)
     await asyncio.to_thread(voice_context.await_tools,profile,1.5)
-    result=await feature(voice_context.session_context,*args,timeout=8)
-    if not result.get('tool_catalogue'): result['tool_catalogue']=voice_context.ready_tools(profile)
+    result=await feature(voice_context.session_context,owner,provider,profile,stored,display,owner_name.strip(),
+                         principal,resolve_stored if principal else None,timeout=8)
+    result['selected_session_id']=stored
+    private=result.pop('private',False)
+    if not result.get('tool_catalogue'): result['tool_catalogue']=voice_context.ready_tools(profile,private)
     result['reason']=''
     if display: result['owner_display_name']=display
-    result.update(await asyncio.to_thread(call_contract_fields,profile,principal))
+    result.update(await asyncio.to_thread(call_contract_fields,profile,principal,True,private))
     return result
 def _refusal(error):
     return sys.modules['beacon_gateway_api'].refusal(error)
@@ -1900,14 +3050,14 @@ def updates_cycle(row,owner,provider,after):
         waiting=[r[0] for r in conn.execute("SELECT request_id FROM tool_receipts WHERE owner=? AND provider=? AND profile=? AND call_id=? "
                  "AND json_extract(payload,'$.status') IN ('ready','running','needs_approval','transferred')",scope)]
         jobs=[job_status(dict(j)) for j in conn.execute('SELECT * FROM jobs WHERE call_id=? AND owner=? ORDER BY rowid',(row['id'],owner))]
-        current=conn.execute('SELECT closed FROM calls WHERE id=? AND owner=?',(row['id'],owner)).fetchone()
     gateway=_receipt_reader[0] or tools.Gateway(mobile,voice_context.scoped);_receipt_reader[0]=gateway
     for request_id in waiting:
         try: gateway._stored(scope,request_id)  # an approval that expired or a run past its deadline is saved, and so recorded
         except HTTPException: pass
-    closed=bool(current and current['closed'])
     with mobile.LOCK,mobile.connect() as conn:
         conn.execute('BEGIN IMMEDIATE')
+        current=conn.execute('SELECT closed FROM calls WHERE id=? AND owner=?',(row['id'],owner)).fetchone()
+        closed=bool(current and current['closed'])
         updates.record_jobs(conn,row['id'],jobs)
         if closed: updates.record_closed(conn,row['id'])
         return updates.page(conn,row['id'],after,closed)
@@ -1916,7 +3066,7 @@ async def call_updates_feed(call_id:str,request:Request):
     """Call contract v3 updates channel (CALLS-CONTRACT.md section 3): answers at once with new events, else waits for them."""
     try:
         owner,provider,row,_=await call(request,call_id)
-        safely(note_phone_activity,row['profile'])
+        await asyncio.to_thread(note_phone_activity,row['profile'])
         try:
             after=int(request.query_params.get('after','0'));wait_ms=int(request.query_params.get('wait_ms',str(UPDATES_WAIT_MS)))
         except ValueError: raise HTTPException(400,'after and wait_ms must be integers') from None
@@ -2117,6 +3267,7 @@ async def voice_skills(call_id:str,request:Request):
     await refuse_while_updating()
     lookup_budget(call_id,'skills')
     await feature(verify_voice_stored,owner,provider,row['profile'],row['conversation'],row.get('principal') or None,timeout=6)
+    if private:=await feature(mobile.private_call,call_id,timeout=6): return {'status':'empty','summary':voice_context.no_memory(private),'sources':[],'observed_at':int(time.time())}
     return await feature(voice_context.skills,row['profile'],query,name,skill_scope,timeout=12)
 @router.post('/mobile/calls/{call_id}/profile-context')
 async def current_voice_profile(call_id:str,request:Request):
@@ -2187,7 +3338,12 @@ def _save_list(key,signature,tag,value,owner_stamp,facts,token=None):
 
 def _read_list(owner,provider,profile,archived,principal,limit):
     # Stamps before rows: a write between them leaves the saved stamps older than the rows, so the next read re-checks.
-    return native.state_signature(profile),native.conversation_list(owner,provider,profile,archived,principal,limit)
+    stamps,result=native.state_signature(profile),native.conversation_list(owner,provider,profile,archived,principal,limit)
+    # The phone keeps no copy of a private chat, also of one another phone made: it has to know before it saves the list.
+    private=activity.private_chats(native,profile,[row['id'] for row in result.get('sessions',())]) or ()
+    for row in result.get('sessions',()):
+        if row['id'] in private: row['ignore_rules']=True
+    return stamps,result
 async def _profile_list(owner,provider,profile,archived,limit,principal):
     """One profile's chat list and its tag: saved while that store still looks the same (two stats), and re-read only
     when this owner's own chats moved under it.
@@ -2212,13 +3368,39 @@ async def _profile_list(owner,provider,profile,archived,limit,principal):
     if token is not None or principal is None:
         _save_list(key,((profile,stamps),),tag,result,provider+':'+owner,facts,token)
     return tag,result
-@router.get('/mobile/sessions')
-async def list_mobile_sessions(request:Request):
+# One search at a time: on a large store one can take seconds, and it must not hold the places chats, history and calls read through.
+_message_search=threading.Lock()
+def _search_once(*args):
+    if not _message_search.acquire(blocking=False): raise HTTPException(429,'Message search busy')
+    try: return native.search_messages(*args)
+    # 404 is a plugin without this route: the phone then asks for an update, which does not help a store that cannot say what is private.
+    except LookupError: raise HTTPException(503,'Message search is not available') from None
+    finally: _message_search.release()
+@router.get('/mobile/search-messages')
+async def search_mobile_messages(request:Request):
     owner,provider,profile,cfg=await identity_async(request)
-    hidden=request.query_params.get('include_archived')=='1'
-    principal=voice_principal(request,owner,provider)
-    tag,result=await _profile_list(owner,provider,profile,hidden,200,principal)
-    return await conditional_json(request,result,tag)
+    asked=request.query_params
+    try: limit=max(1,min(int(asked.get('limit') or 30),50))
+    except ValueError: raise HTTPException(400,'Choose a search window') from None
+    names=lambda key:[name.strip() for name in (asked.get(key) or '').split(',') if name.strip()] or None
+    deadline=time.monotonic()+FEATURE_WAIT_SECONDS
+    while True:
+        # A phone that typed on has gone: its old search must not take the turn of its new one.
+        if await request.is_disconnected(): raise HTTPException(499,'The phone stopped waiting')
+        if not _message_search.locked() or time.monotonic()>=deadline:
+            try:
+                found=await feature(_search_once,profile,(asked.get('q') or '')[:200],limit,names('sources'),names('exclude_sources'),asked.get('archived')=='1',timeout=8)
+                break
+            except HTTPException as busy:
+                if busy.status_code!=429 or time.monotonic()>=deadline: raise
+        await asyncio.sleep(0.02)
+    return JSONResponse({'results':found},headers={'Cache-Control':'no-store'})
+@router.get('/mobile/search-messages/{message}')
+async def read_mobile_message(message:int,request:Request):
+    owner,provider,profile,cfg=await identity_async(request)
+    found=await feature(native.messages_around,profile,message,timeout=8,lookup_message='Messages are not available')
+    if found is None: raise HTTPException(404,'Message not found')
+    return JSONResponse(found,headers={'Cache-Control':'no-store'})
 @router.get('/mobile/history')
 async def read_mobile_history(request:Request):
     """Every profile's chat list in one answer: History asked once per profile, in series, and waited on each."""
@@ -2231,9 +3413,7 @@ async def read_mobile_history(request:Request):
     configured=list(cfg['profiles'])
     profiles=configured if not asked or asked==['all'] else [name for name in asked if name in configured]
     if not profiles: raise HTTPException(403,'Profile not authorized')
-    # History answers the same caller the single-profile read does: a signed-in dashboard session sees the page its
-    # own ownership rule allows, an uncredentialed phone the owner's slice. Reading every profile as `None` listed
-    # different chats from /mobile/sessions for the same phone.
+    # A signed-in dashboard session sees the page its own ownership rule allows, an uncredentialed phone the owner's slice.
     principal=voice_principal(request,owner,provider)
     read=await asyncio.gather(*(_profile_list(owner,provider,name,archived,limit,principal) for name in profiles),
                               return_exceptions=True)
@@ -2246,27 +3426,29 @@ async def read_mobile_history(request:Request):
         tags.append(tag)
         value['profiles'][name]={'sessions':rows.get('sessions',[]),'tag':tag}
     return await conditional_json(request,value,read_tag(*tags,'missing',*value['missing']))
-@router.get('/mobile/sessions/{stored_id}')
-async def read_mobile_session(stored_id:str,request:Request):
-    owner,provider,profile,cfg=await identity_async(request)
-    if not re.fullmatch(r'[A-Za-z0-9_.:-]{1,256}',stored_id): raise HTTPException(400,'Choose an existing conversation')
-    principal=voice_principal(request,owner,provider)
-    args=(owner,provider,profile,stored_id)+((principal,) if principal else ())
-    result=await feature(native.conversation_snapshot,*args,timeout=8)
-    # The tag covers every field the answer carries: a rename, a model change or an archive moves it without a turn.
-    tag=rows_tag(profile,result)
-    return await conditional_json(request,result,tag)
 @router.get('/mobile/sessions/{stored_id}/voice-history')
 async def get_voice_history(stored_id:str,request:Request):
     owner,provider,profile,cfg=await identity_async(request)
     principal=voice_principal(request,owner,provider)
-    args=(owner,profile,stored_id)+( (200,1024*1024,None,principal) if principal else () )
+    window=request.query_params.get('caption_window')
+    bounds=None
+    if window is not None:
+        if not re.fullmatch(r'[0-9]{1,16}:[0-9]{1,16}',window): raise HTTPException(400,'Invalid caption window')
+        bounds=tuple(map(int,window.split(':')))
+        if bounds[0]>=bounds[1]: raise HTTPException(400,'Invalid caption window')
     # One lookup place for the chat's opening read: the proof and the history run together on that place, not one after another.
     def history():
-        verify_voice_stored(owner,provider,profile,stored_id,principal)
-        return mobile.voice_history(*args)
+        segments=(stored_id,)
+        def resolve_stored(db,selected,row):
+            nonlocal segments
+            stored,owned,segments=owned_voice_lineage(owner,provider,profile,selected,principal,db,row,history=True)
+            return stored,owned
+        verify_voice_stored(owner,provider,profile,stored_id,principal,resolve_stored)
+        return mobile.voice_history(owner,profile,stored_id,principal=principal,segments=segments,caption_window=bounds)
     result=await feature(history,timeout=8)
-    return JSONResponse(result,headers={'Cache-Control':'no-store'})
+    headers={'Cache-Control':'no-store'}
+    if window is not None: headers['X-Beacon-Caption-Window']=window
+    return JSONResponse(result,headers=headers)
 @router.get('/mobile/threads')
 async def list_threads(request:Request):
     # The chats a scheduled job can post into (`deliver: phone:<id>`); small and stable so the app can show a saved copy first.
@@ -2276,7 +3458,12 @@ async def list_threads(request:Request):
     try: limit=int(request.query_params.get('limit') or native.THREAD_PAGE)
     except ValueError: raise HTTPException(400,'Choose a thread window') from None
     # No saved answer here: a thread mark lives in Beacon's own store, not the profile's, so its stamp is no signal.
-    value={'threads':await feature(native.threads,owner,provider,profile,principal,limit,timeout=8)}
+    # Hermes' own list does not say which chats are private either: a phone that reads it asks here about the ones it has to know (`ids`).
+    ids=[sid for sid in (request.query_params.get('ids') or '').split(',') if sid]
+    def read(): return native.threads(owner,provider,profile,principal,limit),activity.private_chats(native,profile,ids,owner,provider,principal)
+    threads,private=await feature(read,timeout=8)
+    # None: the store could not tell. A phone that asked reads no `private` at all as an older plugin.
+    value={'threads':threads,**({'private':private} if ids else {})}
     return await conditional_json(request,value,read_tag(profile,json.dumps(value,sort_keys=True,separators=(',',':'),default=str)))
 async def _proactive_source_labels(profile):
     # Settings can wait for a cold discovery longer than a call's opening can (6 s of the 8 s budget).
@@ -2331,21 +3518,21 @@ async def proactive_enabled(request:Request):
         if type(value['enabled']) is not bool: raise HTTPException(400,'enabled must be a boolean')
     else:
         allowed={'enabled','delivery','check_minutes','quiet_start','quiet_end','model','provider','watch_model','watch_provider'}
-        if set(value)-allowed or type(value.get('enabled')) is not bool:
+        if not value or set(value)-allowed or type(value.get('enabled',False)) is not bool:
             raise HTTPException(400,'Invalid Proactive setup fields')
     owner,provider,profile,cfg=await identity_async(request)
     if not toggle:
-        try: proactive.validate_setup(value)
+        try: proactive.validate_setup({'enabled':False,**proactive.default_setup(),**value})
         except ValueError as exc: raise HTTPException(400,str(exc)) from None
     # The owned-conversation check is for turning the watch on; a full save of a watch that is already on only changes its choices. (A save racing a disable from another phone can pass this once; narrow, accepted.)
     if value.get('enabled') is True and (toggle or not await feature(proactive.enabled,mobile,owner,profile,timeout=8)):
         stored=cfg.get('scheduled_callback_conversation_id')
         if not isinstance(stored,str) or not stored.strip():
-            raise HTTPException(409,'Choose an owned assistant conversation before enabling Proactive')
-        try: await feature(native.verify,owner,provider,profile,stored,timeout=8)
+            raise HTTPException(409,NO_OWNED_CHAT)
+        try: await feature(native.saved_destination,owner,provider,profile,stored,voice_principal(request,owner,provider),timeout=8)
         except HTTPException as exc:
             if exc.status_code==404:
-                raise HTTPException(409,'Choose an owned assistant conversation before enabling Proactive') from None
+                raise HTTPException(409,NO_OWNED_CHAT) from None
             raise
     function=proactive.set_enabled if toggle else proactive.configure
     args=(mobile,owner,profile,value['enabled']) if toggle else (mobile,owner,profile,value)
@@ -2375,7 +3562,7 @@ async def proactive_suggestion(notice_id:str,verdict:str,request:Request):
 async def proactive_alerts(session_id:str,request:Request,before:int=0,limit:int=50):
     # The alerts Beacon posted into one owned chat, with the owner's verdict on each; the chat shows them as messages.
     owner,provider,profile,_=await identity_async(request)
-    await feature(native.verify,owner,provider,profile,session_id,timeout=6)
+    await feature(verify_voice_stored,owner,provider,profile,session_id,voice_principal(request,owner,provider),timeout=6)
     result=await feature(proactive.email_alerts,mobile,owner,profile,session_id,before or None,limit,timeout=8,value_error_status=400)
     return JSONResponse(result,headers={'Cache-Control':'no-store'})
 
@@ -2421,7 +3608,7 @@ async def proactive_request_delete(request_id:str,request:Request):
     return await feature(proactive.delete_request,mobile,owner,profile,request_id,timeout=30,lookup_message='This item is no longer available.')
 
 router.include_router(sys.modules['beacon_callback_api'].build_router(call,body,feature,mobile,native,sys.modules['beacon_callbacks']))
-router.include_router(sys.modules['beacon_call_history_api'].build_router(identity,mobile,voice_principal,verify_voice_stored))
+router.include_router(sys.modules['beacon_call_history_api'].build_router(identity,mobile,voice_principal,verify_voice_stored,native.saved_login))
 router.include_router(sys.modules['beacon_health_api'].build_router(identity))
 router.include_router(sys.modules['beacon_email_drafts_api'].build_router(identity,body,sys.modules['beacon_email_drafts']))
 router.include_router(sys.modules['beacon_lost_turns_api'].build_router(identity))  # WEDGE-121: which chats hold a reply lost in a Hermes restart (read-only)

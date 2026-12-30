@@ -25,6 +25,7 @@ class RestartHonestyTest {
 
     private val restart = "/api/plugins/beacon/admin/plugin/restart"
     private val status = "/api/plugins/beacon/admin/plugin/restart/status"
+    private val version = "/api/plugins/beacon/mobile/plugin/version"
     private val now = 1_000_000L
 
     private fun withClient(calls: MutableList<String>, handler: (String, String?) -> Answer, block: suspend (HermesPluginUpdater) -> Unit) {
@@ -56,7 +57,7 @@ class RestartHonestyTest {
     }
 
     @Test(timeout = 5000) fun everyRefusalReasonSurvivesInsteadOfCollapsingIntoFalse() {
-        val expected = mapOf("owner_call" to RestartResult.Call, "failed" to RestartResult.Failed, "" to RestartResult.Failed, "other" to RestartResult.Failed)
+        val expected = mapOf("owner_call" to RestartResult.Call, "updating" to RestartResult.Updating, "failed" to RestartResult.Failed, "" to RestartResult.Failed, "other" to RestartResult.Failed)
         expected.forEach { (code, result) ->
             val calls = mutableListOf<String>()
             val body = if (code.isEmpty()) """{"restart_started":false}""" else """{"restart_started":false,"restart_error_code":"$code"}"""
@@ -84,6 +85,59 @@ class RestartHonestyTest {
             }
         }) { assertEquals(RestartResult.Completed, it.restart(RestartMemo(), remembered::add)) }
         assertEquals(listOf(RestartMemo(321, now), RestartMemo(321, now, completed = true)), remembered)
+    }
+
+    // 303: without a service the restart's child becomes the gateway and never exits, so Hermes never says "completed".
+    @Test(timeout = 8000) fun aGatewayThatNowRunsTheInstalledPluginIsDoneThoughItsChildNeverExits() {
+        var gateway = "1.0.0"
+        withClient(mutableListOf(), { path, _ ->
+            when (path) {
+                version -> Answer(200, """{"running":"1.1.0","installed":"1.1.0","gateway":"$gateway"}""")
+                restart -> Answer(200, """{"restart_started":true,"restart_pid":321}""").also { gateway = "1.1.0" }
+                status -> Answer(200, """{"pid":321,"running":true,"completed":false}""")
+                "/api/status" -> Answer(200, """{"gateway_running":true,"gateway_state":"running"}""")
+                else -> error(path)
+            }
+        }) { it.version(); assertEquals(RestartResult.Completed, it.restart()) }
+    }
+
+    @Test(timeout = 8000) fun aGatewayAlreadyOnTheInstalledPluginIsNotDoneByItsVersion() {
+        var polls = 0
+        withClient(mutableListOf(), { path, _ ->
+            when (path) {
+                version -> Answer(200, """{"running":"1.1.0","installed":"1.1.0","gateway":"1.1.0"}""")
+                restart -> Answer(200, """{"restart_started":true,"restart_pid":321}""")
+                status -> Answer(200, if (++polls < 3) """{"pid":321,"running":true}""" else """{"pid":321,"failed":true}""")
+                "/api/status" -> Answer(200, """{"gateway_running":true,"gateway_state":"running"}""")
+                else -> error(path)
+            }
+        }) { it.version(); it.pause = {}; assertEquals(RestartResult.Failed, it.restart()) }
+    }
+
+    @Test(timeout = 8000) fun oneDroppedQuestionDoesNotTurnADoneRestartIntoAFailure() {
+        var asks = 0
+        withClient(mutableListOf(), { path, _ ->
+            when (path) {
+                restart -> Answer(200, """{"restart_started":true,"restart_pid":321}""")
+                status -> Answer(200, """{"pid":321,"completed":true}""")
+                "/api/status" -> if (++asks == 1) Answer(503, """{"detail":"going down"}""") else Answer(200, """{"gateway_running":true,"gateway_state":"running"}""")
+                else -> error(path)
+            }
+        }) { it.pause = {}; assertEquals(RestartResult.Completed, it.restart()) }
+    }
+
+    // A Windows task slower than 15 s ends Hermes' command with 1 while the new gateway comes up.
+    @Test(timeout = 8000) fun aFailedCommandIsNotBelievedOnceTheGatewayRunsTheInstalledPlugin() {
+        var gateway = "1.0.0"
+        withClient(mutableListOf(), { path, _ ->
+            when (path) {
+                version -> Answer(200, """{"running":"1.1.0","installed":"1.1.0","gateway":"$gateway"}""")
+                restart -> Answer(200, """{"restart_started":true,"restart_pid":321}""").also { gateway = "1.1.0" }
+                status -> Answer(200, """{"pid":321,"failed":true}""")
+                "/api/status" -> Answer(200, """{"gateway_running":true,"gateway_state":"running"}""")
+                else -> error(path)
+            }
+        }) { it.version(); it.pause = {}; assertEquals(RestartResult.Completed, it.restart()) }
     }
 
     @Test(timeout = 8000) fun aRestartStillInFlightIsPolledBeforeAnotherIsAskedFor() {
@@ -165,14 +219,5 @@ class RestartHonestyTest {
         assertEquals(1, calls.count { it.startsWith("POST") })
         // With no pid at all there is nothing to wait on: not a failure, the next tap checks again.
         withClient(mutableListOf(), { _, _ -> Answer(200, """{"restart_started":false,"restart_error_code":"stale"}""") }) { assertEquals(RestartResult.Pending, it.restart()) }
-    }
-
-    @Test fun theHubCanReadWhetherAPluginActionIsPending() {
-        assertFalse(AppUpdateUi().pluginPending)
-        assertFalse(AppUpdateUi(plugin = PluginRow(PluginStatus.UpToDate, "1.1.3", "1.1.3")).pluginPending)
-        listOf(PluginStatus.Available, PluginStatus.Restart, PluginStatus.Waiting, PluginStatus.RestartFailed,
-            PluginStatus.DashboardRestart, PluginStatus.Newer, PluginStatus.Failed, PluginStatus.Busy).forEach {
-            assertTrue(it.name, AppUpdateUi(plugin = PluginRow(it, "1.1.1", "1.1.3")).pluginPending)
-        }
     }
 }

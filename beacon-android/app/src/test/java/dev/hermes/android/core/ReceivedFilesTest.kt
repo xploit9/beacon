@@ -13,6 +13,11 @@ import org.junit.Test
 import java.io.File
 
 class ReceivedFilesTest {
+    @Test fun deliveredFileSizesUseTheActiveLocalesDecimalSeparator() {
+        assertEquals("PDF · 3,4 MB", receivedFileDetail("report.pdf", 3_400_000, java.util.Locale.FRANCE))
+        assertEquals("PDF · 3.4 MB", receivedFileDetail("report.pdf", 3_400_000, java.util.Locale.US))
+    }
+
     private val scope = Scope("https://hermes.example", "owner", "work", "stored-a")
 
     @Test fun aDeliveredUnixPathIsAFileOnHermesNotAnAddressOnItsOrigin() {
@@ -28,14 +33,20 @@ class ReceivedFilesTest {
         assertTrue(resolveMediaTag("javascript:alert(1)", scope) is NativeReference.Unsupported)
     }
 
+    @Test fun theReceivedFileCardSaysFileInTheAppsLanguage() {
+        val path = "src/main/java/dev/hermes/android/ui/ReceivedFileCard.kt"
+        val card = listOf(".", "app", "beacon-android/app").map { File(it, path) }.first { it.isFile }.readText()
+        assertTrue("a file with no ending is worded by the app's catalogue", card.contains("receivedFileDetail(name, state.size, uiLocale(), uiText(\"File\"))"))
+    }
+
     @Test fun nameTypeSizeAndMimeAreWhatAPersonAndOtherAppsExpect() {
         assertEquals("report.pdf", receivedFileName("/home/me/out/report.pdf"))
         assertEquals("plan v2.docx", receivedFileName("C:\\work\\plan v2.docx"))
         assertEquals("File", receivedFileName("/"))
-        assertEquals("PDF · 24 KB", receivedFileDetail("report.pdf", 24_000))
-        assertEquals("CSV", receivedFileDetail("data.csv", null))
-        assertEquals("File · 812 B", receivedFileDetail("Makefile", 812))
-        assertEquals("3.4 MB", formatFileSize(3_400_000)); assertEquals("1.2 GB", formatFileSize(1_200_000_000)); assertEquals("120 MB", formatFileSize(120_000_000))
+        assertEquals("PDF · 24 KB", receivedFileDetail("report.pdf", 24_000, java.util.Locale.ROOT))
+        assertEquals("CSV", receivedFileDetail("data.csv", null, java.util.Locale.ROOT))
+        assertEquals("File · 812 B", receivedFileDetail("Makefile", 812, java.util.Locale.ROOT))
+        assertEquals("3.4 MB", formatFileSize(3_400_000, java.util.Locale.ROOT)); assertEquals("1.2 GB", formatFileSize(1_200_000_000, java.util.Locale.ROOT)); assertEquals("120 MB", formatFileSize(120_000_000, java.util.Locale.ROOT))
         assertEquals("application/pdf", receivedFileMime("a.PDF", "application/octet-stream"))
         assertEquals("application/vnd.openxmlformats-officedocument.wordprocessingml.document", receivedFileMime("a.docx"))
         assertEquals("text/csv", receivedFileMime("a.csv", "text/csv; charset=utf-8"))
@@ -63,6 +74,18 @@ class ReceivedFilesTest {
         assertEquals("a sign-in problem is worth another try", ReceivedFileProblem.Offline, receivedFileProblem(401))
         assertEquals(ReceivedFileProblem.TooLarge, receivedFileProblem(413))
         assertEquals(ReceivedFileProblem.Offline, receivedFileProblem(502))
+    }
+
+    @Test fun onlyAnAbsoluteAsciiDriveIsAWindowsFileLink() {
+        for (path in listOf("z:/report.pdf", "A:\\report.pdf")) {
+            assertEquals(path, localFileLinkPath(path))
+            assertEquals(path, (resolveMediaTag(path, scope) as NativeReference.LocalMedia).path)
+        }
+        for (path in listOf("", "C", "C:", "C:report.pdf", "é:/report.pdf", "1:/report.pdf", "aa:/report.pdf")) {
+            assertNull(path, localFileLinkPath(path))
+        }
+        assertTrue(resolveMediaTag("a:report.pdf", scope) is NativeReference.Unsupported)
+        assertEquals("z:/report.pdf", (resolveMediaTag("file:///z:/report.pdf", scope) as NativeReference.LocalMedia).path)
     }
 
     @Test fun fileLinksAreFilesAndHermesRoutesStayLinks() {

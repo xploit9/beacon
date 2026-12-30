@@ -2,22 +2,22 @@
 
 ## Install the app
 
-Download the latest `Beacon-*.apk` from [GitHub Releases](https://github.com/xploit9/beacon/releases/latest), open it on your phone, paste your Hermes link and sign in with Hermes. Signing in links the phone. When the Beacon plugin is not on your Hermes yet, the setup wizard offers to install it ("Add Beacon to Hermes"): Hermes downloads it from GitHub and turns it on, and the wizard shows each step as it happens. Hermes loads a new plugin without restarting the dashboard; it asks for a Hermes restart only when it says one is needed. Then the wizard asks for your voice key, the permissions calls need, and Keep connected. If the install fails, the wizard says why and offers only what can help: Try again, Sign in again, Skip for now, or the PC steps below ("Set up from a computer (steps)").
+Download the latest `Beacon-*.apk` from [GitHub Releases](https://github.com/xploit9/beacon/releases/latest), open it on your phone, paste your Hermes link and sign in with Hermes. Signing in links the phone. When the Beacon plugin is not on your Hermes yet, the setup wizard offers to install it ("Add Beacon to Hermes"): Hermes downloads it from GitHub and turns it on, and the wizard shows each step as it happens. Hermes loads a new plugin without restarting the dashboard; it asks for a Hermes restart only when it says one is needed. Then the wizard sets up voice calls, the permissions calls need, and Keep connected. If the install fails, the wizard says why and offers only what can help: Try again, Sign in again, Skip for now, or the computer steps below ("Set up from a computer (steps)").
 
-The link is your dashboard's HTTPS address, such as `https://<your-pc>.<your-tailnet>.ts.net`. The dashboard's **Beacon** tab also shows it once Beacon is installed.
+The link is your dashboard's HTTPS address, such as `https://<your-pc>.<your-tailnet>.ts.net`. The dashboard's **Beacon** tab also shows it once Beacon is installed and Hermes has a public HTTPS address.
 
 ## No HTTPS address yet?
 
-Paste this prompt into your AI agent (Codex, Claude Code, or Hermes itself) on the PC that runs Hermes:
+Paste this prompt into your AI agent (Codex, Claude Code, or Hermes itself) on the computer that runs Hermes:
 
 ```text
-Get my PC ready for the Beacon app: put my Hermes dashboard on a private HTTPS address with Tailscale. Do each step yourself and ask me only when a step needs me. Do not install the Beacon plugin; the Beacon app does that on its own.
+Get my computer ready for the Beacon app: put my Hermes dashboard on a private HTTPS address with Tailscale. Do each step yourself and ask me only when a step needs me. Do not install the Beacon plugin; the Beacon app does that on its own.
 
-1. Install Tailscale on this PC unless `tailscale version` already works.
+1. Install Tailscale on this computer unless `tailscale version` already works.
    - Windows: `winget install -e --id Tailscale.Tailscale` (or https://tailscale.com/download/windows). If `tailscale` is not found afterwards, use `C:\Program Files\Tailscale\tailscale.exe`.
    - macOS: install the Tailscale app from https://tailscale.com/download/mac.
    - Linux: `curl -fsSL https://tailscale.com/install.sh | sh`, then `sudo tailscale up`.
-2. Sign this PC in to my Tailscale account (Windows and macOS: open the Tailscale app; Linux: the link `tailscale up` prints). Wait until `tailscale status` shows this PC connected.
+2. Sign this computer in to my Tailscale account (Windows and macOS: open the Tailscale app; Linux: the link `tailscale up` prints). Wait until `tailscale status` shows this computer connected.
 3. Ask me to open https://login.tailscale.com/admin/dns, make sure MagicDNS is on, and choose Enable HTTPS under HTTPS Certificates. Wait until I say it is done.
 4. Find the port my Hermes dashboard listens on (9119 unless I changed it) and check that http://127.0.0.1:<port>/api/status answers. If the dashboard is not running, tell me and stop.
 5. Run `tailscale serve --bg <port>`, then `tailscale serve status` to read the HTTPS address. It looks like https://<your-pc>.<your-tailnet>.ts.net
@@ -36,7 +36,7 @@ Use this when you want the Beacon plugin on your Hermes before the app, or when 
 
 ### Run the installer
 
-On the PC that runs Hermes, download [`beacon_install.py`](https://raw.githubusercontent.com/xploit9/beacon/main/hermes-plugin/beacon/install/beacon_install.py) and run it with Python 3.10 or newer:
+On the computer that runs Hermes, download [`beacon_install.py`](https://raw.githubusercontent.com/xploit9/beacon/main/hermes-plugin/beacon/install/beacon_install.py) and run it with Python 3.10 or newer:
 
 ```sh
 python beacon_install.py
@@ -46,7 +46,7 @@ The installer selects the Hermes home and profile (it asks when more than one co
 
 Or give your agent this prompt:
 
-> Install Beacon on my Hermes: download https://raw.githubusercontent.com/xploit9/beacon/main/hermes-plugin/beacon/install/beacon_install.py and run it with Python. Whenever it stops to ask something, it names a flag — ask me, then rerun it with that flag. Show me the link it prints at the end. Never print or store passwords, tokens or API keys, and never modify Hermes core.
+> Install Beacon on my Hermes: download https://raw.githubusercontent.com/xploit9/beacon/main/hermes-plugin/beacon/install/beacon_install.py and run it with Python. Whenever it stops to ask something, it names a flag; ask me, then rerun it with that flag. Show me the link it prints at the end. Never print or store passwords, tokens or API keys, and never modify Hermes core.
 
 ### Manual steps
 
@@ -59,7 +59,7 @@ Then install the app, paste the link and sign in with Hermes.
 
 ## Background alerts
 
-Enable **Keep connected** in Notifications and allow Android notifications and background use. This uses Android's foreground service and a renewable, time-bounded CPU wake lock while online, so the connection can receive alerts with the screen asleep. It does not keep the screen on. Turning Keep connected off or losing the network releases that protection; keeping a live connection uses battery.
+Enable **Keep connected** in Settings › Notifications & Keep connected and allow Android notifications and background use. This uses Android's foreground service and a short, time-bounded wake lock each time a poll answers, so the connection can receive alerts with the screen asleep. It does not keep the screen on. Turning Keep connected off or losing the network releases that protection; keeping a live connection uses battery.
 
 The connection indicator requires a recent valid response and expires when responses stop. Update checks retain their normal cadence; an already verified update whose notification was blocked can be announced after notifications are allowed without waiting for another network check. Pending installer confirmations remain protected. Android's notification permission, channel settings and force-stop rules remain authoritative.
 

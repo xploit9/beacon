@@ -34,10 +34,10 @@ class AssistLockGateTest {
 
     @Test fun theApprovalCardCaptionsAndTheToolLineAllReadTheSameValueOnTheFrame() {
         val overlay = source("assist/AssistOverlay.kt")
-        assertTrue(overlay.contains("val phoneLocked = overlayLocked(c.locked, keyguardLocked()) && !lockAccess"))
+        assertTrue(overlay.contains("val phoneLocked = c.heldBack()"))
         assertFalse("the card must not read the cached flag alone", overlay.contains("approvalShow(live, approval, c.locked)"))
         assertTrue(overlay.contains("approvalShow(live, approval, phoneLocked)"))
-        assertTrue(overlay.contains("phoneLocked = phoneLocked, onUnlock = c::unlock)"))
+        assertTrue(overlay.contains("phoneLocked = phoneLocked, onUnlock = c::unlock, unlockLine = state.line == OverlayLine.Unlock)"))
         assertTrue(overlay.contains("liveStatusLabel(call, phoneLocked)"))
         // The answer card and the chips take the same value as a parameter.
         assertTrue(overlay.contains("AnswerCard(it, vm, clock, motion, phoneLocked, c::closeCard, c::reveal)"))
@@ -45,7 +45,8 @@ class AssistLockGateTest {
         assertTrue(overlay.contains("val body = answerBody(locked, ask)"))
         assertTrue(overlay.contains("assistChips(c.screen != null, locked, last, waiting)"))
         // No other place in the overlay's window decides a private surface from the cached flag.
-        assertEquals(1, Regex("""\bc\.locked\b""").findAll(overlay).count())
+        assertEquals(0, Regex("""\bc\.locked\b""").findAll(overlay).count())
+        assertEquals(1, Regex("""\bc\.heldBack\(\)""").findAll(overlay).count())
     }
 
     /** Strix vuln-0005: the owner's typed question is a private surface like the reply: the card and the text box draw it through the lock value. */
@@ -60,12 +61,16 @@ class AssistLockGateTest {
 
     @Test fun everyLockReadIsTheOneHelperTheCountdownAndTheTapsUse() {
         assertTrue(source("ui/PhoneCallCountdown.kt").contains("deviceLockedNow(context)"))
+        assertTrue(source("phone/HermesPhoneRequests.kt").contains("if (deviceLockedNow(context)) 0 else PhoneTools.hermesCountdownSeconds("))
         assertFalse(source("ui/PhoneCallCountdown.kt").contains("isKeyguardLocked"))
         val controller = source("assist/AssistOverlayController.kt")
-        assertTrue(controller.contains("private fun keyguardLocked() = deviceLockedNow(session.context)"))
+        assertTrue(controller.contains("private fun keyguardLocked() = deviceLockedNow(session.context) || !screenOn()"))
         assertFalse(controller.contains("isKeyguardLocked"))
-        // A tap that approves reads the lock live, with the cached flag, through the same helper.
-        assertTrue(controller.contains("if (decision != \"deny\" && overlayLocked(locked, keyguardLocked()) && !dev.hermes.android.voice.LockScreenAccess.allowed(session.context)) return"))
+        // A tap that approves, sends or dictates reads the lock live, with the cached flag, and "Personal info when locked" at that moment, as the drawing does.
+        assertTrue(controller.contains("fun heldBack(): Boolean = heldBackWhileLocked(shut(), LockScreenAccess.allowed(session.context))"))
+        assertTrue(controller.contains("private fun shut() = overlayLocked(locked, keyguardLocked()) || beacon?.held == true"))
+        assertTrue(controller.contains("if (decision != \"deny\" && heldBack()) return"))
+        assertTrue(controller.contains("needsUnlock(OverlayAction.Ask, heldBack())") && controller.contains("needsUnlock(OverlayAction.Dictate, heldBack())"))
         // So does the decision to unlock before opening the app.
         assertTrue(controller.contains("needsUnlock(action, overlayLocked(locked, keyguardLocked()))"))
         assertTrue(controller.contains("needsUnlock(OverlayAction.Settings, overlayLocked(locked, keyguardLocked()))"))

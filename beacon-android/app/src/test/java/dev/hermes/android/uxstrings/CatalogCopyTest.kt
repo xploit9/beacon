@@ -22,7 +22,7 @@ class CatalogCopyTest {
         "add a voice key in beacon", "allow the microphone to talk", "ask about this screen", "ask beacon", "ask by voice",
         "attach screen", "beacon assistant", "busy", "calls", "check that beacon answers", "checking beacon on your hermes...",
         "continue: {0}", "couldn't restart the dashboard. try again.", "couldn't send. try again.", "couldn't start the call",
-        "dashboard", "didn't catch that", "do it on the pc instead", "hermes answered in {0} ms",
+        "dashboard", "didn't catch that", "hermes answered in {0} ms",
         "hermes didn't answer. try again.", "hermes is updating", "hermes took too long", "install beacon on your hermes",
         "installing", "needs restart", "not ready", "not set up", "not working", "open in beacon", "plugin", "plugin not installed",
         "question for you", "restarting dashboard", "restarting hermes", "screen attached",
@@ -57,7 +57,6 @@ class CatalogCopyTest {
             "The account changed. Refresh before resolving this action.",
             "The run was interrupted.",
             "The script timed out.",
-            "Check the script settings.",
             "No reply came back.",
             "Its tools were blocked.",
         )

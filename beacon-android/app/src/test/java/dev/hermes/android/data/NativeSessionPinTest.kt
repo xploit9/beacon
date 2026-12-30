@@ -225,6 +225,5 @@ class NativeSessionPinTest {
             conversationActionFailure("/api/session/pin", ApiFailure(4001, "not_found"), pinned = false).message)
         assertEquals("Couldn't unpin this chat. Refresh and try again.",
             conversationActionFailure("/api/session/pin", IllegalStateException("local comparison"), pinned = false).message)
-        assertEquals("Updating…", conversationPendingLabel("/api/session/pin"))
     }
 }

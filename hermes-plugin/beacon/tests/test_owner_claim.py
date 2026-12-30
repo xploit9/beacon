@@ -35,14 +35,8 @@ def _native_profiles(monkeypatch, names):
     monkeypatch.syspath_prepend(str(Path(sys.prefix).parent))
     from hermes_cli import profiles
 
-    calls = []
-
-    def list_profiles(*, lazy_skill_count=False):
-        calls.append(lazy_skill_count)
-        return [SimpleNamespace(name=name) for name in names]
-
-    monkeypatch.setattr(profiles, 'list_profiles', list_profiles)
-    return calls
+    monkeypatch.setattr(profiles, '_iter_named_profile_dirs',
+                        lambda: [Path('no-such-folder') / name for name in names if name != 'default'])
 
 
 def test_fresh_dashboard_open_binds_verified_owner_and_returns_connect_info(harness, monkeypatch):
@@ -113,11 +107,10 @@ def test_first_request_persists_owner_and_authorizes_native_profiles_including_n
     _write_config(home, {})
     _use_real_settings(api, monkeypatch)
     names = ['default', 'work']
-    calls = _native_profiles(monkeypatch, names)
+    _native_profiles(monkeypatch, names)
 
     path = '/api/plugins/beacon/mobile/history-retention'
     assert client.get(path + '?profile=default').status_code == 200
-    assert calls[0] is True
 
     settings = api.mobile.settings()
     assert settings.get('owner_id') == 'owner'
@@ -210,6 +203,8 @@ def test_assistant_conversation_registration_verifies_and_persists_per_profile(h
 
     second = client.put(path, json={'profile': 'work', 'session_id': '20261020_123457_abcd'})
     assert second.status_code == 200, second.text
+    # A newer registration gives way to the saved chat while the rule background work proves it with still proves it: two phones on
+    # one account converge on the chat the account saved instead of flipping it on every open.
     assert second.json() == {'registered': True, 'conversation_id': session}
     assert api.mobile.settings(profile='work').get('scheduled_callback_conversation_id') == session
 
@@ -267,25 +262,25 @@ def test_assistant_conversation_registration_replaces_a_gone_stored_chat(harness
     _use_real_settings(api, monkeypatch)
     _native_profiles(monkeypatch, ['default'])
     assert api.mobile.claim_owner('owner', 'basic')
-    gone_checks = 0
+    gone = [False]
 
     def verify(owner, provider, profile, session_id, **kwargs):
-        nonlocal gone_checks
-        if session_id == 'gone-chat':
-            gone_checks += 1
-            if gone_checks > 1:
-                raise LookupError('conversation no longer exists')
+        if session_id == 'gone-chat' and gone[0]:
+            raise LookupError('conversation no longer exists')
         return {'id': session_id}
 
     monkeypatch.setattr(api.native, 'verify', verify)
     path = '/api/plugins/beacon/mobile/assistant-conversation'
     first = client.put(path, json={'profile': 'default', 'session_id': 'gone-chat'})
     assert first.status_code == 200, first.text
+    # Hermes no longer holds it: a registration naming it would be a chat nothing can prove, so the newer one takes its place.
+    gone[0] = True
     replacement = client.put(path, json={'profile': 'default', 'session_id': 'replacement-chat'})
 
     assert replacement.status_code == 200, replacement.text
     assert replacement.json() == {'registered': True, 'conversation_id': 'replacement-chat'}
     assert api.mobile.settings(profile='default').get('scheduled_callback_conversation_id') == 'replacement-chat'
+    assert api.native.verify_saved('owner', 'basic', 'default', 'replacement-chat') is None
 
 
 def test_claimed_profile_call_delivery_uses_registered_assistant_conversation(harness, monkeypatch):
@@ -317,8 +312,8 @@ def test_claimed_profile_call_delivery_uses_registered_assistant_conversation(ha
     assert observers.source_observed(api.mobile, cfg, 'default', 'watch-run', 'mcp__mail__read_email',
                                      {'id': 'claimed-call'}, 'ok')
 
-    result = json.loads(plugin.email_notice(
-        {'item_id': 'claimed-call', 'reason': 'Important email'}, session_id='watch-run'))
+    result = json.loads(plugin.event_notice(
+        {'source': 'email', 'item_id': 'claimed-call', 'reason': 'Important email'}, session_id='watch-run'))
 
     assert result['status'] == 'pending'
     assert result['conversation_id'] == session

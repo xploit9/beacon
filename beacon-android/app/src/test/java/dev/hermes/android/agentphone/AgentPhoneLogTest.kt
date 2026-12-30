@@ -3,6 +3,7 @@ package dev.hermes.android.agentphone
 import dev.hermes.android.data.parseAgentPhoneActivity
 import dev.hermes.android.phone.PhoneDayName
 import dev.hermes.android.phone.PhoneLine
+import dev.hermes.android.phone.phoneDayName
 import org.json.JSONArray
 import org.json.JSONObject
 import org.junit.Assert.assertEquals
@@ -88,7 +89,7 @@ class AgentPhoneLogTest {
         assertEquals(listOf(LocalDate.of(2026, 11, 17), LocalDate.of(2026, 11, 16), LocalDate.of(2026, 11, 15)), days.map { it.day })
         assertEquals(listOf(listOf(7L, 6), listOf(5L, 4), listOf(3L, 2, 1)), days.map { day -> day.rows.map { it.seq } })
         val today = LocalDate.of(2026, 11, 17)
-        assertEquals(listOf(PhoneDayName.Today, PhoneDayName.Yesterday, PhoneDayName.Date), days.map { logDayName(it.day, today) })
+        assertEquals(listOf(PhoneDayName.Today, PhoneDayName.Yesterday, PhoneDayName.Date), days.map { phoneDayName(it.day, today) })
     }
 
     @Test fun everyActionThePluginWritesHasAVerb() {

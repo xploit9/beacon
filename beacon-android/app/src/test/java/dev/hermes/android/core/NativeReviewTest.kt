@@ -159,8 +159,8 @@ class NativeReviewTest {
     @Test fun allNativeSkinInkMeetsContrastOnActualContainersSelectionsAndGlassHighlights() {
         val file = requireNotNull(listOf(File("src/main/assets/native-skins.json"), File("app/src/main/assets/native-skins.json"), File("beacon-android/app/src/main/assets/native-skins.json")).firstOrNull { it.isFile }) { "Run this palette check from the Beacon app, Android project or repository root." }
         val palettes = JSONObject(file.readText(Charsets.UTF_8))
-        assertEquals(21, NativeSkins.size)
-        NativeSkins.forEach { skin -> listOf(false, true).forEach { dark ->
+        assertEquals(21, NativeSkins.count { it != "wallpaper" })
+        NativeSkins.filter { it != "wallpaper" }.forEach { skin -> listOf(false, true).forEach { dark ->
             val scheme = nativeSkinColorScheme(palettes.getJSONObject(skin).getJSONObject(if (dark) "dark" else "light"), dark)
             val backgrounds = nativeRoleBackgrounds(scheme)
             assertTrue(backgrounds.contains(scheme.secondaryContainer))
@@ -208,6 +208,33 @@ class NativeReviewTest {
             assertTrue(nativeContrast(scheme.onTertiary, scheme.tertiary) >= 4.5f)
             assertTrue("$label search mark ink", nativeContrast(scheme.onTertiaryContainer, scheme.tertiaryContainer) >= 4.5f)
         }
+    }
+
+    /**
+     * Row 492: the bar over a call ("On a call", the gold mark, the icons) is drawn with the theme's own inks. It is see-through and only ever
+     * lies over the app's backdrop, also when the call fills a folded phone: the call pane stands under the bar, never behind it.
+     */
+    @Test fun theBarOverACallReadsOnTheGlassInBothThemes() {
+        listOf(false, true).forEach { dark ->
+            val tokens = if (dark) DarkGlassTokens else LightGlassTokens
+            val scheme = glassColorScheme(tokens)
+            val bar = tokens.regular
+            val lights = listOf(tokens.auroraOne, tokens.auroraTwo, tokens.auroraThree, Color.White.copy(alpha = if (dark) .055f else .12f))
+            // Every stop of the backdrop under any of its lights at full strength; then the blurred bar and the solid one, with and without the shine.
+            val behind = listOf(tokens.backgroundTop, tokens.backgroundMid, tokens.backgroundBottom).flatMap { stop ->
+                (0 until 16).map { mask -> lights.filterIndexed { i, _ -> mask shr i and 1 == 1 }.fold(stop) { under, light -> light.compositeOver(under) } }
+            }
+            val bars = behind.flatMap { under -> listOf(listOfNotNull(bar.scrim, bar.tint).fold(under) { c, tint -> tint.color.compositeOver(c) }, bar.fallback.compositeOver(under)) }
+                .flatMap { listOf(it, bar.highlight.compositeOver(it)) }
+            for ((part, ink, least) in listOf(Triple("words", scheme.onSurfaceVariant, 4.5f), Triple("gold", scheme.primary, 4.5f), Triple("icons", scheme.onSurface, 3f))) {
+                val worst = bars.minOf { nativeContrast(ink, it) }
+                assertTrue("dark=$dark $part on the bar: $worst", worst >= least)
+            }
+        }
+        val main = requireNotNull(listOf(File("src/main/java"), File("app/src/main/java"), File("beacon-android/app/src/main/java")).firstOrNull { it.isDirectory })
+        assertFalse("the bar has no colours of its own", "MaterialTheme(" in File(main, "dev/hermes/android/ui/ChatScreen.kt").readText().substringBefore("testTag(\"chat-header\")").takeLast(600))
+        assertEquals("the glass sees the backdrop and nothing else", listOf("GlassTheme.kt"),
+            main.walk().filter { it.extension == "kt" && ".hazeSource(" in it.readText() }.map { it.name }.toList())
     }
 
     @Test fun messageMediaReferencesRetainExactSnapshotsAndCanonicalOriginatingSession() {

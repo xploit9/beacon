@@ -27,8 +27,8 @@ from pathlib import Path
 
 READY, WARN, FAIL, UNKNOWN = 'ready', 'warn', 'fail', 'unknown'
 GB = 1 << 30
-MIN_AVAILABLE_MEMORY = 6 * GB  # §3: to start with the host GPU (QEMU 1.3-2.3 GB private, up to 5.1 GB working set, S1/S4)
-MIN_AVAILABLE_MEMORY_HEADLESS = 8 * GB  # headless Linux runs the software renderer (QEMU 5.3-5.8 GB, S1)
+MIN_AVAILABLE_MEMORY = 6 * GB  # §3: to start; drawing with lavapipe QEMU has 1.6 GB private, 2.0 GB after 50 app starts (37.2.13)
+MIN_AVAILABLE_MEMORY_HEADLESS = 8 * GB  # headless Linux (QEMU 5.3-5.8 GB, S1)
 LOW_TOTAL_MEMORY = 16 * GB  # Google: the emulator wants 16 GB RAM
 MIN_FREE_DISK = 16 * GB  # Google: 16 GB disk
 LOW_FREE_DISK = 25 * GB

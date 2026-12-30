@@ -33,6 +33,7 @@ import androidx.compose.ui.unit.LayoutDirection
 import androidx.compose.ui.unit.dp
 import androidx.test.platform.app.InstrumentationRegistry
 import dev.hermes.android.BeaconTheme
+import dev.hermes.android.data.CHAT_GONE_LINE
 import dev.hermes.android.ui.ChatListRow
 import dev.hermes.android.ui.NativeLocalization
 import dev.hermes.android.ui.RowAction
@@ -40,8 +41,9 @@ import dev.hermes.android.ui.ScheduleDeliveryError
 import dev.hermes.android.ui.ScheduleStatusChip
 import dev.hermes.android.ui.SettingsTextFieldRow
 import dev.hermes.android.ui.SpaceListRow
-import dev.hermes.android.ui.UpNextRow
+import dev.hermes.android.ui.UpNextAgendaRow
 import dev.hermes.android.ui.nativeMetadataStyle
+import dev.hermes.android.ui.translateUi
 import dev.hermes.android.ui.uiText
 import dev.hermes.android.tasks.scheduleDeliveryError
 import org.json.JSONObject
@@ -119,7 +121,7 @@ class VisualFixesV2bUiTest {
 
     @Test fun inArabicTheUpNextAndSpaceRowsAlignToTheStartEdgeToo() {
         show(rtl = true) {
-            UpNextRow("Morning brief", "Bravo two", "bravo", "12:00", "up-next", {})
+            UpNextAgendaRow("Morning brief", "Bravo two", "bravo", "", "", false, "up-next") {}
             SpaceListRow("Charlie, Delta", listOf("Charlie" to "charlie", "Delta" to "delta"), "Bots: 2", "الخميس", false, emptyList<RowAction>(), "space-row", {})
         }
         compose.waitForIdle()
@@ -185,11 +187,11 @@ class VisualFixesV2bUiTest {
         compose.onNodeWithTag("schedule-failure:j").assertIsDisplayed().assertTextContains("The script timed out.")
     }
 
-    @Test fun aFailedChipWithoutAReasonIsJustTheChip() {
-        show(rtl = false) { ScheduleStatusChip(job("Gateway timed out")) }
+    @Test fun aFailureWithoutAnErrorUsesTheNeutralSentence() {
+        show(rtl = false) { ScheduleStatusChip(job("")) }
         compose.onNodeWithTag("schedule-status:j").assertIsDisplayed()
         compose.onNodeWithText("Failed").assertIsDisplayed()
-        compose.onAllNodesWithTag("schedule-failure:j").assertCountEquals(0)
+        compose.onNodeWithTag("schedule-failure:j").assertTextContains("Couldn't finish.")
     }
 
     @Test fun aFailedChipAndItsReasonStillShowAtLargeText() {
@@ -208,7 +210,7 @@ class VisualFixesV2bUiTest {
 
     private fun assertArabicScheduleReason(reason: String, expected: String) {
         val app = compose.activity.application as dev.hermes.android.BeaconApplication
-        app.readTranslations()
+        app.readTranslations("ar")
         show(rtl = true, fontScale = 1.3f) { NativeLocalization("ar") { ScheduleStatusChip(job(reason)) } }
         compose.onNodeWithTag("schedule-status:j").assertIsDisplayed()
         compose.onNodeWithTag("schedule-failure:j").assertIsDisplayed().assertTextContains(expected)
@@ -219,17 +221,19 @@ class VisualFixesV2bUiTest {
         val failed = JSONObject().put("id", "d").put("last_status", "delivery_failed")
             .put("last_delivery_error", "live adapter send failed: That thread is no longer available; live adapter delivery to phone:20261027_083206_0332e1 failed")
         show(rtl = false) { ScheduleDeliveryError(uiText(scheduleDeliveryError(failed))) }
-        compose.onNodeWithText("Couldn't deliver this result.").assertIsDisplayed()
+        compose.onNodeWithText(CHAT_GONE_LINE).assertIsDisplayed()
         compose.onAllNodesWithText("live adapter", substring = true).assertCountEquals(0)
         saveShot("schedule-delivery-en-dark-1.0")
     }
 
     @Test fun inArabicAtLargeTextTheDeliveryFailureIsOneShortLine() {
+        val app = compose.activity.application as dev.hermes.android.BeaconApplication
+        val expected = translateUi(app.readTranslations("ar"), CHAT_GONE_LINE, "ar")
         val failed = JSONObject().put("id", "d").put("last_status", "delivery_failed")
             .put("last_delivery_error", "live adapter send failed: That thread is no longer available")
         show(rtl = true, fontScale = 1.3f) { NativeLocalization("ar") { ScheduleDeliveryError(uiText(scheduleDeliveryError(failed))) } }
-        compose.waitUntil(10_000) { compose.onAllNodesWithText("تعذّر تسليم هذه النتيجة.").fetchSemanticsNodes().isNotEmpty() }
-        val text = compose.onNodeWithText("تعذّر تسليم هذه النتيجة.")
+        compose.waitUntil(10_000) { compose.onAllNodesWithText(expected).fetchSemanticsNodes().isNotEmpty() }
+        val text = compose.onNodeWithText(expected)
         text.assertIsDisplayed()
         compose.onAllNodesWithText("live adapter", substring = true).assertCountEquals(0)
         saveShot("schedule-delivery-ar-1.3")

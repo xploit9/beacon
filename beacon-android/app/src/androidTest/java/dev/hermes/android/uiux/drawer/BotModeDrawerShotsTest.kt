@@ -56,7 +56,7 @@ import java.io.File
 
 /**
  * Review screenshots of the drawer in normal chats and in Bot Mode, each in dark, light, Arabic dark (a real
- * right-to-left layout) and light at 1.3x text. Synthetic roster only; PNGs go under the app's external files `botmode-shots`.
+ * right-to-left layout), light at 1.3x and 2x text, Arabic at 1.3x, and at unfolded width. Synthetic roster only; PNGs go under the app's external files `botmode-shots`.
  * Run it with `--arg native_ui_probe=1` through device-test.py.
  */
 class BotModeDrawerShotsTest {
@@ -64,8 +64,11 @@ class BotModeDrawerShotsTest {
     private val app get() = ApplicationProvider.getApplicationContext<BeaconApplication>()
     private val shots by lazy { File(requireNotNull(app.getExternalFilesDir(null)), "botmode-shots").apply { mkdirs() } }
 
-    private enum class Look(val key: String, val dark: Boolean, val arabic: Boolean, val fontScale: Float) {
-        Dark("dark", true, false, 1f), Light("light", false, false, 1f), ArabicDark("ar-dark", true, true, 1f), LargeLight("large-light", false, false, 1.3f)
+    private enum class Look(val key: String, val dark: Boolean, val arabic: Boolean, val fontScale: Float, val widthDp: Int) {
+        Dark("dark", true, false, 1f, 340), Light("light", false, false, 1f, 340), ArabicDark("ar-dark", true, true, 1f, 340),
+        ArabicLargeLight("ar-large-light", false, true, 1.3f, 340),
+        LargeLight("large-light", false, false, 1.3f, 340), HugeLight("huge-light", false, false, 2f, 340),
+        Unfolded("unfolded", false, false, 1f, 600),
     }
     private enum class Screen(val key: String, val botMode: Boolean) { Normal("normal", false), BotMode("bot-mark", true) }
     private val look = mutableStateOf(Look.Dark)
@@ -79,7 +82,7 @@ class BotModeDrawerShotsTest {
     @Before fun prepare() {
         assumeTrue("Needs the synthetic UI probe flag", InstrumentationRegistry.getArguments().getString("native_ui_probe") == "1")
         // The Arabic catalog is read before the first frame, so a shot never catches the English fallback.
-        runBlocking { app.readTranslations() }
+        runBlocking { app.readTranslations("ar") }
         priorAnimatorScale = shell("settings get global animator_duration_scale")
         shell("settings put global animator_duration_scale 0")
     }
@@ -153,7 +156,7 @@ class BotModeDrawerShotsTest {
                             val state by vm.ui.collectAsState()
                             Surface(Modifier.fillMaxSize()) {
                                 Box(Modifier.fillMaxSize().statusBarsPadding()) {
-                                    Box(Modifier.width(340.dp).fillMaxHeight()) {
+                                    Box(Modifier.width(current.widthDp.dp).fillMaxHeight()) {
                                         if (state.botModeEnabled) NativeBotModeSidebar(vm, Modifier.fillMaxSize(), beforeRoster = { SidebarNavigation(vm) })
                                         else SessionList(vm, Modifier.fillMaxSize().testTag("navigation-menu"), beforeHistory = { SidebarNavigation(vm) })
                                     }

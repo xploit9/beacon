@@ -1,30 +1,30 @@
 package dev.hermes.android.ui
 
 import dev.hermes.android.Message
-import dev.hermes.android.data.VoiceKeyStore
-import kotlinx.coroutines.runBlocking
 import org.json.JSONArray
 import org.json.JSONObject
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
-import org.junit.Assert.assertNotSame
 import org.junit.Assert.assertTrue
 import org.junit.Test
-import java.util.concurrent.atomic.AtomicReference
 
 class ChatScreenVoicePreparationTest {
-    @Test fun voiceKeyDecryptionRunsAwayFromTheCallingThread() = runBlocking {
-        val decryptThread = AtomicReference<Thread?>()
-        val store = VoiceKeyStore(
-            mutableMapOf(),
-            encrypt = { bytes, _ -> bytes },
-            decrypt = { bytes, _ -> decryptThread.set(Thread.currentThread()); bytes },
-        )
-        store.saveKey("gemini", "test-key")
-        val caller = Thread.currentThread()
-
-        assertTrue(voiceKeyConfiguredOnIo { store })
-        assertNotSame(caller, decryptThread.get())
+    @Test fun openingAPlainConversationReadsEachStoredRoleOnlyForTheTitleCheck() {
+        var reads = 0
+        val rows = List(200) { index ->
+            object : JSONObject() {
+                init { put("role", if (index % 2 == 0) "user" else "assistant") }
+                override fun optString(key: String?, defaultValue: String?): String {
+                    if (key == "role") reads++
+                    return super.optString(key, defaultValue)
+                }
+            }
+        }
+        val cards = rows.mapIndexed { index, row -> Message(index.toString(), row.getString("role"), "words") }
+        val folded = foldToolResults(rows, cards)
+        assertTrue(folded.byCallId.isEmpty() && folded.foldedMessageIds.isEmpty())
+        assertTrue(toolResultTitles(rows).isEmpty())
+        assertEquals(rows.size, reads)
     }
 
     @Test fun matchedToolResultsFoldIntoCallsAndUnmatchedStayVisible() {
@@ -72,29 +72,28 @@ class ChatScreenVoicePreparationTest {
 
     @Test fun toolCallMetaToolShowsTheToolHermesRan() {
         fun call(name: String, arguments: String) = JSONObject().put("type", "function").put("function", JSONObject().put("name", name).put("arguments", arguments))
-        assertEquals("Beacon call user", toolDisplayName(call("tool_call", "{\"name\":\"beacon_call_user\",\"arguments\":{}}")))
-        assertEquals("List calendar events · Personal", humanToolName("mcp__personal__list_calendar_events"))
-        assertEquals("Search emails result", humanToolName("mcp__tool_gateway_meeting__search_emails", " result"))
-        assertEquals("Terminal", humanToolName("terminal"))
+        assertEquals("Call you", toolCardName(call("tool_call", "{\"name\":\"beacon_call_user\",\"arguments\":{}}")))
+        assertEquals("List calendar events · Personal", toolCardName(JSONObject().put("name", "mcp__personal__list_calendar_events")))
+        assertEquals("Search emails", toolCardName(JSONObject().put("name", "mcp__tool_gateway_meeting__search_emails")))
         // Hermes reports only its own server-held keys; a phone-held key still allows the call.
         assertTrue(voiceCallsOffered(JSONObject().put("optional_features", JSONObject().put("plugin", "available")).put("voice", JSONObject().put("available", false))))
         assertFalse(voiceCallsOffered(JSONObject().put("optional_features", JSONObject().put("plugin", "absent"))))
-        assertEquals("Tool describe", toolDisplayName(call("tool_describe", "{\"names\":[\"beacon_call_user\"]}")))
-        assertEquals("Tool call", toolDisplayName(call("tool_call", "not json")))
-        assertEquals("Tool call", toolDisplayName(call("tool_call", "{\"name\":\"<script>\"}")))
-        assertEquals("Web search", toolDisplayName(JSONObject().put("name", "web_search")))
+        assertEquals("Describe a tool", toolCardName(call("tool_describe", "{\"names\":[\"beacon_call_user\"]}")))
+        assertEquals("Tool call", toolCardName(call("tool_call", "not json")))
+        assertEquals("Tool call", toolCardName(call("tool_call", "{\"name\":\"<script>\"}")))
+        assertEquals("Web search", toolCardName(JSONObject().put("name", "web_search")))
     }
 
     @Test fun toolResultRowsAreTitledAfterTheStoredToolName() {
         val rows = listOf(
-            JSONObject().put("id", 19784).put("role", "tool").put("tool_name", "beacon_call_user"),
+            JSONObject().put("id", 19784).put("role", "tool").put("tool_name", "terminal"),
             JSONObject().put("id", 19776).put("role", "tool").put("tool_name", "hindsight_recall"),
             JSONObject().put("id", 19777).put("role", "tool").put("tool_name", "<b>x</b>"),
             JSONObject().put("id", 19778).put("role", "assistant").put("tool_name", "ignored"),
         )
-        val titles = toolResultTitles(rows)
-        assertEquals("Beacon call user result", titles["19784"])
-        assertEquals("Hindsight recall result", titles["19776"])
+        val titles = toolResultTitles(rows) { if (it == "Run command") "Ejecutar comando" else "Unexpected translation" }
+        assertEquals("Ejecutar comando", titles["19784"])
+        assertEquals("Hindsight recall", titles["19776"])
         assertEquals(setOf("19784", "19776"), titles.keys)
     }
 }

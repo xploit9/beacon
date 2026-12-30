@@ -1,5 +1,7 @@
 package dev.hermes.android.voice
 
+import dev.hermes.android.data.validVoiceOption
+
 import okhttp3.Request
 import org.json.JSONArray
 import org.json.JSONObject
@@ -25,53 +27,60 @@ internal class GrokWire(private val providerName: String = "Grok") {
     companion object {
         fun endpoint(value:String):String {
             val uri=URI(value)
-            require(uri.scheme=="wss"&&uri.host=="api.x.ai"&&uri.port in setOf(-1,443)&&uri.path=="/v1/realtime"&&uri.userInfo==null&&uri.rawQuery==null&&uri.fragment==null)
+            require(uri.scheme=="wss"&&uri.host=="api.grok.com"&&uri.port in setOf(-1,443)&&uri.path=="/v1/realtime"&&uri.userInfo==null&&uri.rawQuery==null&&uri.fragment==null)
             return value
         }
-        private const val REALTIME_URL = "wss://api.x.ai/v1/realtime"
+        private const val REALTIME_URL = "wss://api.grok.com/v1/realtime"
         private fun validProviderKey(value: String) = value.isNotBlank() && value.length <= 8192 && value.none { it.isWhitespace() || it.isISOControl() }
-        private fun safeModel(value: String) = value.matches(Regex("[A-Za-z0-9][A-Za-z0-9._-]{0,199}"))
-        private fun safeCatalogValue(value: String) = value.length in 1..200 && value.all { it.isLetterOrDigit() || it in "._/-" }
 
         fun request(apiKey: String, model: String): VoiceProviderRequest {
             require(validProviderKey(apiKey)) { "Invalid provider key" }
-            require(safeModel(model)) { "Invalid voice model" }
+            require(validVoiceOption(model)) { "Invalid voice model" }
             val url = Request.Builder().url(endpoint(REALTIME_URL)).build().url.newBuilder().addQueryParameter("model", model).build()
             return VoiceProviderRequest(Request.Builder().url(url).header("Authorization", "Bearer $apiKey").build(),"grok")
         }
 
         fun modelRequest(apiKey: String): VoiceProviderRequest {
             require(validProviderKey(apiKey)) { "Invalid provider key" }
-            return VoiceProviderRequest(Request.Builder().url("https://api.x.ai/v1/models").header("Authorization", "Bearer $apiKey").build(),"grok")
+            return VoiceProviderRequest(Request.Builder().url("https://api.grok.com/v1/models").header("Authorization", "Bearer $apiKey").build(),"grok")
         }
 
         fun voiceRequest(apiKey: String): VoiceProviderRequest {
             require(validProviderKey(apiKey)) { "Invalid provider key" }
-            return VoiceProviderRequest(Request.Builder().url("https://api.x.ai/v1/tts/voices").header("Authorization", "Bearer $apiKey").build(),"grok")
+            return VoiceProviderRequest(Request.Builder().url("https://api.grok.com/v1/tts/voices").header("Authorization", "Bearer $apiKey").build(),"grok")
         }
 
-        fun models(value: JSONObject): List<String> {
+        private fun modelGroups(value: JSONObject): List<List<String>> {
             val rows = value.optJSONArray("data") ?: value.optJSONArray("models") ?: return emptyList()
-            return buildList {
-                for (i in 0 until rows.length()) {
-                    val row = rows.optJSONObject(i) ?: continue
-                    val id = row.optString("id")
-                    if (id.startsWith("grok-voice") && "transcribe" !in id && safeCatalogValue(id)) add(id)
-                    val aliases = row.optJSONArray("aliases") ?: continue
-                    for (j in 0 until aliases.length()) {
-                        val alias = aliases.optString(j)
-                        if (alias.startsWith("grok-voice") && "transcribe" !in alias && safeCatalogValue(alias)) add(alias)
-                    }
-                }
-            }.distinct()
+            return (0 until rows.length()).mapNotNull(rows::optJSONObject).map { row ->
+                val aliases = row.optJSONArray("aliases")?.let { (0 until it.length()).map(it::optString) }.orEmpty()
+                (listOf(row.optString("id")) + aliases).filter(::validVoiceOption)
+            }
+        }
+
+        fun modelInventory(value: JSONObject): Pair<List<String>, Set<String>> {
+            val groups = modelGroups(value)
+            val (voice, other) = groups.partition { it.any(::realtimeModelId) }
+            return groups.flatten().distinct() to (other.flatten().toSet() - voice.flatten().toSet())
         }
 
         fun voices(value: JSONObject): List<String> {
             val rows = value.optJSONArray("voices") ?: return emptyList()
             return (0 until rows.length()).mapNotNull { i ->
-                rows.optJSONObject(i)?.optString("voice_id")?.takeIf(::safeCatalogValue)
+                rows.optJSONObject(i)?.optString("voice_id")?.takeIf(::validVoiceOption)
             }.distinct()
         }
+
+        fun voiceStyles(value: JSONObject): Map<String, String> {
+            val rows = value.optJSONArray("voices") ?: return emptyMap()
+            return (0 until rows.length()).mapNotNull(rows::optJSONObject).mapNotNull { row ->
+                row.optString("voice_id").takeIf(::validVoiceOption)?.let { it to providerVoiceStyle(row.optString("description")) }
+            }.toMap()
+        }
+
+        fun voiceNames(value: JSONObject): Map<String, String> = value.optJSONArray("voices")?.let { rows ->
+            (0 until rows.length()).mapNotNull(rows::optJSONObject).associate { it.optString("voice_id") to it.optString("name") }
+        }.orEmpty()
         /**
          * The session's functions as JSON Schema function tools. Each schema is the exact inverse of its Gemini form
          * ([ToolDeclarations.portable]), so a declared Hermes tool arrives with the portable schema its context carried.

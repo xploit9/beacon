@@ -15,7 +15,9 @@ import os
 from pathlib import Path
 import re
 import sys
+import threading
 import time
+from urllib.parse import urlencode
 import uuid
 
 ROOT = Path(__file__).resolve().parent
@@ -239,7 +241,8 @@ class Host:
     def probe(self, port, profile):
         """Beacon's manifest answers 200 on the loopback dashboard."""
         installer = _installer()
-        return installer._route_status(f'http://127.0.0.1:{port}{installer.PROBE_ROUTE}?profile={profile}') == 200
+        query = '?' + urlencode({'profile': profile}) if profile is not None else ''
+        return installer._route_status(f'http://127.0.0.1:{port}{installer.PROBE_ROUTE}{query}') == 200
 
 
 
@@ -318,6 +321,8 @@ def _run(spec, host, note):
     if not chain:
         return note(state='failed', error='foreign', finished=time.time())
     command, cwd = launch_of(chain)
+    if command_port(command) == 0 or any(row['pid'] == spec['pid'] and command_port(row['command']) == 0 for row in chain):
+        return note(state='failed', error='unsupported', finished=time.time())
     old = {row['pid'] for row in chain}
     note(step='stopping')
     for row in sorted(chain, key=lambda item: item['pid'] != spec['pid']):  # the dashboard first, its launchers after
@@ -359,6 +364,9 @@ def _run(spec, host, note):
 
 # ---- from the dashboard --------------------------------------------------------------------------------------------
 
+_BEGIN = threading.Lock()  # two phones asking at the same moment get one restart
+
+
 def begin(home, port, profile, host=None, helper=None):
     """Prepare a restart of the dashboard serving this request; returns (payload for the phone, start). Calling start() hands off to the helper.
 
@@ -370,15 +378,16 @@ def begin(home, port, profile, host=None, helper=None):
         me = host.info(os.getpid())
     except ImportError:
         return {'restart_started': False, 'restart_error_code': 'unsupported'}, None
-    if not me:
+    if not me or command_port(me['command']) == 0:
         return {'restart_started': False, 'restart_error_code': 'unsupported'}, None
-    current = read_status(path)
-    if in_flight(current, host):
-        return {'restart_started': False, 'restart_error_code': 'in_progress', 'restart_id': current.get('id', '')}, None
     port = int(port or command_port(me['command']))
     spec = {'id': uuid.uuid4().hex, 'pid': me['pid'], 'created': me['created'], 'home': str(home), 'port': port,
             'profile': profile, 'status': str(path)}
-    write_status(path, id=spec['id'], state='running', step='waiting', mode='', error='', pid=0, helper=0, started=time.time(), finished=0)
+    with _BEGIN:
+        current = read_status(path)
+        if in_flight(current, host):
+            return {'restart_started': False, 'restart_error_code': 'in_progress', 'restart_id': current.get('id', '')}, None
+        write_status(path, id=spec['id'], state='running', step='waiting', mode='', error='', pid=0, helper=0, started=time.time(), finished=0)
 
     def start():
         try:
@@ -442,7 +451,7 @@ def restart_stale(home, written, host=None, helper=None, call_open=lambda: False
 
 def spawn_helper(spec):
     """Run this file detached with [spec]; its command line names no dashboard, so no scan for dashboards can mistake it for one."""
-    specification = Path(spec['status']).with_name('dashboard-restart-spec.json')
+    specification = Path(spec['status']).with_name(f"dashboard-restart-spec-{spec['id']}.json")  # the gateway and the dashboard may each start one
     specification.write_text(json.dumps(spec), encoding='utf-8')
     _installer()._detached([sys.executable, str(Path(__file__).resolve()), str(specification)], Path(spec['home']), log_name='beacon-dashboard-restart.log')
 
@@ -450,6 +459,7 @@ def spawn_helper(spec):
 def main(argv=None):
     argv = sys.argv[1:] if argv is None else argv
     spec = json.loads(Path(argv[0]).read_text(encoding='utf-8'))
+    Path(argv[0]).unlink(missing_ok=True)
     return 0 if run(spec).get('state') == 'completed' else 1
 
 

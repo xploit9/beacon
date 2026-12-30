@@ -1,5 +1,7 @@
 package dev.hermes.android.ui
 
+import dev.hermes.android.phone.joinDots
+
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.heightIn
@@ -18,6 +20,7 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.style.TextOverflow
@@ -30,6 +33,8 @@ import dev.hermes.android.core.string
 import dev.hermes.android.data.AppPreferences
 import dev.hermes.android.data.ApiFailure
 import dev.hermes.android.data.BeaconClient
+import dev.hermes.android.data.RULE_WORDS_REFUSED_ERROR
+import dev.hermes.android.data.wordsRefused
 import dev.hermes.android.isMissingBeaconPluginRoute
 import dev.hermes.android.phone.isolateBidi
 import org.json.JSONObject
@@ -41,7 +46,6 @@ import java.time.format.DateTimeFormatter
 import java.util.Locale
 
 private val proactiveTimePattern = Regex("(?:[01]\\d|2[0-3]):[0-5]\\d")
-private val proactiveHealthTime = DateTimeFormatter.ofPattern("HH:mm")
 
 /** The plain words for a failed watch check (Ponytail review 1134, N2): a cause only when the note names it unambiguously. */
 internal const val WATCH_SOURCE_SIGN_IN = "A connected source needs you to sign in again in Hermes."
@@ -68,7 +72,7 @@ internal fun proactiveSettingsBody(
     "quiet_start" to quietStart,
     "quiet_end" to quietEnd,
 ).apply {
-    require(proactiveSettingsValid(this)) { "Choose a valid delivery, check interval, and quiet-hours time." }
+    require(proactiveSettingsValid(this)) { "Couldn't save this setting. Try again." }
     // model stays the assistant's: nightly memory upkeep keeps it, and the watch uses it until it has a model of its own.
     if (preferences.assistantModel.isNotBlank()) put("model", preferences.assistantModel)
     if (preferences.assistantProvider.isNotBlank()) put("provider", preferences.assistantProvider)
@@ -88,23 +92,26 @@ internal fun proactiveModelFromKey(key: String): Pair<String, String> =
 /** The row's choice for a saved model: "Same as assistant" (blank) when the saved model is the assistant's own, else the saved key. */
 internal fun proactiveWatchModelChoice(savedKey: String, assistantKey: String): String = if (savedKey == assistantKey) "" else savedKey
 
-/** The watch row's readable options from the profile's model list, keyed like the picker ("provider\tid"): the provider, then the model's name. */
-internal fun proactiveModelLabels(groups: List<JSONObject>): Map<String, String> = groups.flatMap { group ->
-    val provider = group.string("provider_id")
-    val providerLabel = shortProviderLabel(group.string("provider", group.string("label", provider)))
-    group.rows("models").map { model ->
-        val id = model.string("id")
-        proactiveModelKey(id, provider) to "$providerLabel · ${modelTitle(model.string("label"), id)}"
+/** The last listing wins, even for a blank model ID on the Watch row. */
+internal fun listedProactiveModel(groups: List<JSONObject>, choice: String): Pair<JSONObject, JSONObject>? {
+    for (group in groups.asReversed()) {
+        val prefix = group.string("provider_id") + "\t"
+        if (choice.isNotEmpty() && !choice.startsWith(prefix)) continue
+        val id = choice.removePrefix(prefix)
+        val models = group.optJSONArray("models") ?: continue
+        for (i in models.length() - 1 downTo 0) {
+            val model = models.optJSONObject(i) ?: continue
+            if (model.string("id").ifBlank { "" } == id) return group to model
+        }
     }
-}.toMap()
+    return null
+}
 
-/**
- * What the watch model row reads for each choice: [sameAsAssistant] for blank, each listed model as "provider · name", and a saved pick the list does not
- * hold (not loaded yet, or no longer offered) by its own readable name, so the row never shows a raw id.
- */
-internal fun proactiveWatchModelLabels(sameAsAssistant: String, listed: Map<String, String>, choice: String): Map<String, String> =
-    mapOf("" to sameAsAssistant) + listed +
-        (choice.takeIf { it.isNotBlank() && it !in listed }?.let { mapOf(it to modelTitle("", proactiveModelFromKey(it).first)) }.orEmpty())
+internal fun proactiveWatchModelLabel(sameAsAssistant: String, groups: List<JSONObject>, choice: String): String {
+    val (group, model) = listedProactiveModel(groups, choice) ?: return if (choice.isBlank()) sameAsAssistant else modelTitle("", proactiveModelFromKey(choice).first)
+    val provider = shortProviderLabel(group.string("provider", group.string("label", group.string("provider_id"))))
+    return joinDots(provider, modelTitle(model.string("label"), model.string("id")))
+}
 
 internal fun proactiveSettingsValid(settings: JSONObject): Boolean =
     settings.string("delivery") in setOf("notify", "call") &&
@@ -134,13 +141,13 @@ internal fun proactiveHealthState(proactive: JSONObject?, checking: Boolean): Pr
  * When the watch last checked, in Hermes' zone and the phone's clock (12 or 24 hours, its locale); null before the first check.
  * An old check carries its day, so an outage of days never reads as this afternoon.
  */
-internal fun proactiveLastCheck(proactive: JSONObject?, is24Hour: Boolean = true, locale: Locale = Locale.getDefault()): String? {
+internal fun proactiveLastCheck(proactive: JSONObject?, is24Hour: Boolean = true, locale: Locale): String? {
     val checkedAt = proactive?.optJSONObject("health")?.optLong("checked_at") ?: return null
     if (checkedAt <= 0) return null
     val timezone = runCatching { ZoneId.of(proactive.string("timezone")) }.getOrDefault(ZoneId.systemDefault())
     val checked = Instant.ofEpochSecond(checkedAt).atZone(timezone)
     val clock = nativeClockPattern(locale, is24Hour)
-    val time = runCatching { checked.format(DateTimeFormatter.ofPattern(clock, locale)) }.getOrElse { checked.format(proactiveHealthTime) }
+    val time = runCatching { checked.format(DateTimeFormatter.ofPattern(clock, locale)) }.getOrElse { checked.format(DateTimeFormatter.ofPattern("HH:mm", locale)) }
     return if (checked.toLocalDate() == java.time.LocalDate.now(timezone)) time
     else runCatching { checked.format(DateTimeFormatter.ofPattern("d MMM, $clock", locale)) }.getOrElse { "${checked.format(DateTimeFormatter.ofPattern("d MMM", locale))}, $time" }
 }
@@ -214,10 +221,14 @@ internal fun proactiveFailureReasonShown(state: ProactiveHealthState, reason: St
 /** The plugin refuses until Hermes has saved the assistant's chat, which happens at its first message; the error is built with the plugin's sentence already mapped. */
 private val noAssistantChatYet = setOf("Choose an owned assistant conversation before enabling Proactive", "Open your assistant's chat first.")
 
+/** The one line for "the assistant's chat is not saved yet", wherever the refusal is shown: the watch's bar, a form's dialog. */
+internal fun assistantChatRefusalLine(error: Throwable): String? =
+    if ((error as? ApiFailure)?.message in noAssistantChatYet)
+        "Send ${dev.hermes.android.data.currentAssistantName} a message first, then turn this on." else null
+
 internal fun proactiveErrorMessage(error: Throwable, fallback: String): String =
     beaconOwnerSetupMessage(error)
-        ?: if ((error as? ApiFailure)?.message in noAssistantChatYet)
-            "Send ${dev.hermes.android.data.currentAssistantName} a message first, then turn this on." else null
+        ?: assistantChatRefusalLine(error)
         ?: if (isMissingBeaconPluginRoute(error)) "Update Beacon on Hermes to use this."
         else {
             val kind = (error as? ApiFailure)?.status ?: error.javaClass.simpleName
@@ -282,22 +293,34 @@ internal fun proactiveSourcesAfterToggle(view: ProactiveSourcesView, name: Strin
 
 internal fun proactiveSourcesBody(names: List<String>): JSONObject = json("sources" to org.json.JSONArray(names))
 
-internal suspend fun saveProactiveSources(vm: BeaconViewModel, profile: String, names: List<String>): JSONObject {
-    val source = vm.client ?: throw IllegalStateException("Connect to Hermes to manage Proactive.")
+internal suspend fun saveProactiveSources(source: BeaconClient, profile: String, names: List<String>): JSONObject {
     val client = source.forAuthorizedProfile(profile)
     return try {
         client.call(PROACTIVE_SETTINGS_PATH, mapOf("profile" to profile), method = "PUT", data = proactiveSourcesBody(names))
     } finally { client.closeNative() }
 }
 
-internal suspend fun saveProactiveSettings(vm: BeaconViewModel, profile: String, body: JSONObject): JSONObject {
-    require(proactiveSettingsValid(body)) { "Choose a valid delivery, check interval, and quiet-hours time." }
-    val source = vm.client ?: throw IllegalStateException("Connect to Hermes to manage Proactive.")
+internal suspend fun saveProactiveSettings(source: BeaconClient, profile: String, body: JSONObject): JSONObject {
     val client = source.forAuthorizedProfile(profile)
     return try {
         client.call(PROACTIVE_SETTINGS_PATH, mapOf("profile" to profile), method = "PUT", data = body)
     } finally { client.closeNative() }
 }
+
+/** The switch's body. Switching on, a watch that is "Same as assistant" gets the assistant's model in the same save, so the page is true. */
+internal fun proactiveSwitchBody(on: Boolean, record: JSONObject?, preferences: AppPreferences): JSONObject = json("enabled" to on).apply {
+    // A 1.2.10 plugin refuses anything beside `enabled` short of the whole set, so it gets the switch alone.
+    if (!on || record?.optBoolean("one_value") != true) return@apply
+    val assistantKey = proactiveModelKey(preferences.assistantModel, preferences.assistantProvider)
+    if (proactiveWatchModelChoice(proactiveModelKey(record.string("watch_model"), record.string("watch_provider")), assistantKey).isNotEmpty()) return@apply
+    // Blank is "Profile default" and is sent too: a missing key would keep the older model.
+    put("model", preferences.assistantModel)
+    put("provider", preferences.assistantProvider)
+}
+
+/** The names of the sources the watch reads: the chosen ones, or every connected one from an older plugin that cannot say. */
+internal fun watchedSources(proactive: JSONObject): List<String> =
+    proactiveSourceChoices(proactive)?.filter { it.watched }?.map { it.name } ?: proactiveSources(proactive)
 
 internal suspend fun fetchProactiveSettings(source: BeaconClient, profile: String): JSONObject {
     val client = source.forAuthorizedProfile(profile)
@@ -306,8 +329,39 @@ internal suspend fun fetchProactiveSettings(source: BeaconClient, profile: Strin
     } finally { client.closeNative() }
 }
 
+/** The models the assistant and its watch may pick: those of the assistant's [profile], also while the open chat is another's ([own]). */
+internal fun assistantModelGroups(data: Map<String, JSONObject>, profile: String, own: String): List<JSONObject> =
+    data[providerModelsKey(profile, own)]?.rows("groups").orEmpty()
+
+/** Check-in calls are for the assistant, whichever profile the open chat uses. */
+internal suspend fun fetchCheckupCapabilities(source: BeaconClient, profile: String): JSONObject {
+    val client = source.forAuthorizedProfile(profile)
+    return try {
+        client.get(CHECKUP_CAPABILITIES_PATH, mapOf("profile" to profile))
+    } finally { client.closeNative() }
+}
+
+internal suspend fun fetchCheckupCrons(source: BeaconClient, profile: String): JSONObject {
+    val client = source.forAuthorizedProfile(profile)
+    return try {
+        client.get(CHECKUP_CRONS_PATH, mapOf("profile" to profile))
+    } finally { client.closeNative() }
+}
+
+/** The plugin installs or changes cadence; Hermes resumes or deletes the one check-up task. Both use the assistant's client. */
+internal suspend fun updateCheckups(source: BeaconClient, profile: String, path: String, body: JSONObject): JSONObject {
+    require(path == CHECKUP_ACTIONS_PATH || path == "/api/crons/resume" || path == "/api/crons/delete")
+    val client = source.forAuthorizedProfile(profile)
+    return try {
+        client.call(path, mapOf("profile" to profile), method = "POST", data = body)
+    } finally { client.closeNative() }
+}
+
+/** The "HH:mm" the plugin reads. LocalTime writes 0-9 in every region; String.format does not. */
+internal fun proactiveTimeValue(hour: Int, minute: Int): String = LocalTime.of(hour, minute).toString()
+
 /** A stored "HH:mm" as the phone writes a time of day (24-hour or 12-hour); anything that does not parse stays as it is. */
-internal fun proactiveClockLabel(value: String, pattern: String, locale: Locale = Locale.getDefault()): String =
+internal fun proactiveClockLabel(value: String, pattern: String, locale: Locale): String =
     runCatching { LocalTime.parse(value).format(DateTimeFormatter.ofPattern(pattern, locale)) }.getOrDefault(value)
 
 /** Beacon's check-in calls come between these times of day in the profile's clock (the plugin's checkups window). */
@@ -315,17 +369,9 @@ private const val CHECKIN_WINDOW_START = "10:00"
 private const val CHECKIN_WINDOW_END = "22:00"
 
 /** The check-in window ("10:00–22:00" or "10:00 AM–10:00 PM") written the way the phone writes times, so it reads like the quiet hours beside it. */
-internal fun checkinWindowLabel(is24Hour: Boolean, locale: Locale = Locale.getDefault()): String {
+internal fun checkinWindowLabel(is24Hour: Boolean, locale: Locale): String {
     val pattern = nativeClockPattern(locale, is24Hour)
     return isolateBidi(proactiveClockLabel(CHECKIN_WINDOW_START, pattern, locale) + "–" + proactiveClockLabel(CHECKIN_WINDOW_END, pattern, locale))
-}
-
-/** A translated sentence that names the window as "10:00" and "22:00", with those two times written the way the phone writes them. */
-internal fun checkinSentenceInPhoneClock(sentence: String, is24Hour: Boolean, locale: Locale = Locale.getDefault()): String {
-    val pattern = nativeClockPattern(locale, is24Hour)
-    // A time the phone writes the same way stays as the sentence has it; a changed one is isolated so "10:00 PM" keeps its order in right-to-left text.
-    fun written(time: String) = proactiveClockLabel(time, pattern, locale).let { if (it == time) it else isolateBidi(it) }
-    return sentence.replace(CHECKIN_WINDOW_START, written(CHECKIN_WINDOW_START)).replace(CHECKIN_WINDOW_END, written(CHECKIN_WINDOW_END))
 }
 
 /**
@@ -343,6 +389,7 @@ internal fun checkinSentenceInPhoneClock(sentence: String, is24Hour: Boolean, lo
 ) {
     var open by remember(label, value) { mutableStateOf(false) }
     val is24Hour = android.text.format.DateFormat.is24HourFormat(LocalContext.current)
+    val locale = uiLocale()
     val parts = value.split(':')
     val state = key(value) {
         rememberTimePickerState(
@@ -351,7 +398,7 @@ internal fun checkinSentenceInPhoneClock(sentence: String, is24Hour: Boolean, lo
             is24Hour = is24Hour,
         )
     }
-    val time = proactiveClockLabel(value, nativeClockPattern(Locale.getDefault(), is24Hour))
+    val time = proactiveClockLabel(value, nativeClockPattern(locale, is24Hour), locale)
     // Isolated, so "10:00 PM" keeps its order beside a right-to-left label instead of being reordered by it.
     SettingsNavRow(label, { open = true }, icon = icon, value = isolateBidi(time), enabled = enabled, testTag = "proactive-time-$tagLabel")
     if (open) AlertDialog(
@@ -360,7 +407,7 @@ internal fun checkinSentenceInPhoneClock(sentence: String, is24Hour: Boolean, lo
         text = { TimePicker(state = state) },
         confirmButton = {
             TextButton(onClick = {
-                onChange("%02d:%02d".format(state.hour, state.minute))
+                onChange(proactiveTimeValue(state.hour, state.minute))
                 open = false
             }, modifier = Modifier.testTag("proactive-time-confirm-$tagLabel")) { Text(uiText("OK")) }
         },
@@ -382,8 +429,8 @@ internal fun openProactiveRuleForm(vm: BeaconViewModel, profile: String, explana
         actionLabel = "Add rule",
         onResult = onResult@{ form ->
             val text = form.string("text").trim()
-            require(text.isNotBlank() && text.codePointCount(0, text.length) <= 300) { "Add a rule of 300 characters or fewer." }
-            val source = vm.client ?: throw IllegalStateException("Reconnect before adding a rule.")
+            require(text.isNotBlank() && text.codePointCount(0, text.length) <= 300) { dev.hermes.android.data.RULE_LENGTH_ERROR }
+            val source = vm.client ?: throw IllegalStateException("Reconnect before saving changes.")
             val client = source.forAuthorizedProfile(profile)
             try {
                 try {
@@ -398,9 +445,9 @@ internal fun openProactiveRuleForm(vm: BeaconViewModel, profile: String, explana
                         onMissingPlugin()
                         return@onResult
                     }
-                    throw IllegalStateException(proactiveErrorMessage(error, "Couldn't save the rule. Try again."))
+                    if (error is java.io.IOException && error !is ApiFailure) throw error // The form says a lost answer was not confirmed.
+                    throw IllegalStateException(proactiveErrorMessage(error, if (wordsRefused(error)) RULE_WORDS_REFUSED_ERROR else "Couldn't save the rule. Try again."))
                 }
-                vm.notice("Rule added.")
                 onCreated()
             } finally { client.closeNative() }
         },

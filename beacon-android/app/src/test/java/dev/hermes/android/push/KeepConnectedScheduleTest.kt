@@ -17,10 +17,7 @@ class KeepConnectedScheduleTest {
 
     @Test fun `the intervals between polls are pinned`() {
         assertEquals(240, KEEP_CONNECTED_LONG_POLL_SECONDS)
-        assertEquals(260_000L, KEEP_CONNECTED_POLL_TIMEOUT_MILLIS)
-        assertTrue(KEEP_CONNECTED_POLL_TIMEOUT_MILLIS > KEEP_CONNECTED_LONG_POLL_SECONDS * 1_000L)
-        assertTrue("the read timeout outlives the hold and stays under the call timeout",
-            KEEP_CONNECTED_READ_TIMEOUT_MILLIS > KEEP_CONNECTED_LONG_POLL_SECONDS * 1_000L && KEEP_CONNECTED_READ_TIMEOUT_MILLIS < KEEP_CONNECTED_POLL_TIMEOUT_MILLIS)
+        assertEquals(260_000L, keepConnectedHoldTimeoutMillis(KEEP_CONNECTED_LONG_POLL_SECONDS))
         assertEquals(500L, KEEP_CONNECTED_MIN_CYCLE_MILLIS)
         assertEquals(30_000L, KEEP_CONNECTED_HELD_RETRY_MILLIS)
         assertEquals(60_000L, KEEP_CONNECTED_DELIVERY_LEASE_MILLIS)

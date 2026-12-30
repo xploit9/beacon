@@ -41,7 +41,6 @@ class OwnerBotsLiveTest {
             try {
                 compose.runOnIdle { vm.tab("Chat") }
                 compose.onNodeWithTag("navigation-toggle").performClick()
-                if (compose.onAllNodesWithTag("navigation-bots").fetchSemanticsNodes().isEmpty()) compose.onNodeWithTag("navigation-more").performClick()
                 entered = true
                 compose.onNodeWithTag("navigation-bots").performClick()
                 await { vm.ui.value.botModeEnabled && !vm.ui.value.botModeSwitching }

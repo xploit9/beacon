@@ -17,10 +17,10 @@ class LanternThemeTest {
     private fun scheme(skin: String, dark: Boolean): ColorScheme = nativeSkinColorScheme(palettes.getJSONObject(skin).getJSONObject(if (dark) "dark" else "light"), dark)
     private fun argb(color: Color): Long = color.toArgb().toLong() and 0xFFFFFFFFL
     private fun ratio(a: Color, b: Color): Double = contrastRatio(argb(a), argb(b))
-    private val looks = NativeSkins.flatMap { skin -> listOf(skin to false, skin to true) }
+    private val looks = NativeSkins.filter { it != "wallpaper" }.flatMap { skin -> listOf(skin to false, skin to true) }
 
     @Test fun surfacesAndBubblesUseTheirOriginalSkinRoles() {
-        assertEquals(21, NativeSkins.size)
+        assertEquals(21, NativeSkins.count { it != "wallpaper" })
         for ((skin, dark) in looks) {
             val s = scheme(skin, dark)
             val label = "$skin dark=$dark"

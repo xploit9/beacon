@@ -25,9 +25,9 @@ internal const val BEACON_PLUGIN_SOURCE = "xploit9/beacon/hermes-plugin/beacon"
 internal enum class PluginInstallStage { Idle, Installing, Checking, NeedsRestart, Restarting, Done, Failed }
 
 /** Why a step stopped. [NotYet]: Beacon did not answer in time. [GatewayDown]: Hermes did not come back after the restart in time. */
-/** [NoRelease]: the latest Beacon release, or the commit its tag names, could not be read from GitHub, so nothing was installed. [GitHubBusy]: GitHub's rate limit. */
+/** [NoRelease]: the latest Beacon release, or the commit its tag names, could not be read from GitHub, or it is older than this app, so nothing was installed. [GitHubBusy]: GitHub's rate limit. */
 /** [Blocked]: Hermes' own security scan refused the plugin; a forced install never overrides that. */
-internal enum class PluginInstallFailure { SignIn, Denied, Offline, Unsupported, Busy, Error, NotYet, GatewayDown, NoRelease, GitHubBusy, Blocked }
+internal enum class PluginInstallFailure { SignIn, Denied, Offline, Unsupported, Busy, Error, NotYet, GatewayDown, NoRelease, GitHubBusy, Blocked, NotSigned }
 
 /**
  * [busy]: Hermes is working on a reply or task right now. [failure] with [PluginInstallStage.NeedsRestart]: the restart did not start,
@@ -90,8 +90,16 @@ internal class HermesPluginInstaller(
 ) : RepairEndpoint {
     private var resolved: PublishedCommit? = null
     /** The latest release, read once per install so a repair shows and installs the same one. */
-    override suspend fun published(): PublishedCommit = resolved ?: (known()?.takeIf { COMMIT_SHA.matches(it.commit) }?.let { PublishedCommit(it.pluginVersion, it.commit) }
-        ?: releases.latestCommit()).also { resolved = it }
+    override suspend fun published(): PublishedCommit {
+        resolved?.let { return it }
+        val release = known()?.takeIf { COMMIT_SHA.matches(it.commit) }?.let { PublishedCommit(it.pluginVersion, it.commit) }
+            ?: releases.latestCommit()
+        // 279: Add Beacon and Repair never install a release older than this app; the message is the one "nothing new to install" has.
+        if (refusesOlderRelease(release.version, BuildConfig.VERSION_NAME, BuildConfig.DEBUG))
+            throw UpdateException(UpdateException.Kind.Verification, "Release ${release.version} is older than this app")
+        resolved = release
+        return release
+    }
     override suspend fun install(): JSONObject =
         client.nativeRequest("/api/dashboard/agent-plugins/install", "POST", pluginInstallBody(published().commit))
     override suspend fun hub(): HubPlugin? = hubPluginOf(client.nativeRequest("/api/dashboard/plugins/hub"))
@@ -118,7 +126,12 @@ internal fun scanBlocked(error: Exception): Boolean =
 
 internal fun installFailure(error: Exception): PluginInstallFailure = when {
     error is NativeAuthExpiredException -> PluginInstallFailure.SignIn
-    error is UpdateException -> if (error.kind == UpdateException.Kind.Busy) PluginInstallFailure.GitHubBusy else PluginInstallFailure.NoRelease
+    error is UpdateException -> when (error.kind) {
+        UpdateException.Kind.Busy -> PluginInstallFailure.GitHubBusy
+        // 279: nothing Beacon asks Hermes to run was signed by Beacon's release key, so nothing is asked of it.
+        UpdateException.Kind.Signature -> PluginInstallFailure.NotSigned
+        else -> PluginInstallFailure.NoRelease
+    }
     scanBlocked(error) -> PluginInstallFailure.Blocked
     error is ApiFailure -> when (error.status) {
         401 -> PluginInstallFailure.SignIn

@@ -44,6 +44,27 @@ class AgentPhoneEndpointTest {
         }
     }
 
+    /** The plugin answers a removal only once it is done, up to 600 s, and Google's terms take their time too: the read waits as long as the call does. */
+    @Test fun aLongCallWaitsForHermesAnswerAsLongAsItIsAllowed() = runBlocking {
+        val read = mutableMapOf<String, Int>()
+        val origin = "https://hermes.example"
+        val bearer = NativeBearerRecord("fixture-access", "fixture-refresh", 4_000_000_000L, origin, "alice", "default", "basic")
+        val auth = AuthContext(origin, emptyList(), "alice", "default", backend = "hermes-dashboard", nativeProvider = "basic", bearer = bearer)
+        val client = BeaconClient(auth, null, persistContext = false) { builder ->
+            builder.addInterceptor { chain ->
+                read[chain.request().url.pathSegments.last()] = chain.readTimeoutMillis()
+                Response.Builder().request(chain.request()).protocol(Protocol.HTTP_1_1).code(200).message("Fixture")
+                    .body("""{"removed": true}""".toResponseBody("application/json".toMediaType())).build()
+            }
+        }
+        try {
+            val api = AgentPhoneApi(ClientAgentPhoneEndpoint(client))
+            assertTrue(api.remove(false) is AgentPhoneResult.Done)
+            api.terms()  // the other way through the client (nativeResponse)
+            assertTrue("read timeouts $read", read.getValue("remove") > 600_000 && read.getValue("terms") >= AgentPhoneApi.TERMS_MS)
+        } finally { client.closeNative() }
+    }
+
     @Test fun everyRouteCarriesTheProfileAndItsOwnMethodAndBody() = runBlocking {
         val seen = mutableListOf<Seen>()
         val client = client(seen) { method, route ->

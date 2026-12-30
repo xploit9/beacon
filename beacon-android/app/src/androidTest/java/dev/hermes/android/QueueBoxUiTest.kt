@@ -2,13 +2,37 @@ package dev.hermes.android
 
 import dev.hermes.android.data.changeBox
 
+import android.app.Activity
+import android.content.Intent
+import android.os.Handler
+import android.os.Looper
 import androidx.activity.ComponentActivity
+import androidx.activity.compose.LocalActivityResultRegistryOwner
+import androidx.activity.result.ActivityResultRegistry
+import androidx.activity.result.ActivityResultRegistryOwner
+import androidx.activity.result.contract.ActivityResultContract
 import androidx.compose.foundation.background
+import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.safeDrawingPadding
+import androidx.compose.material3.SnackbarHost
+import androidx.compose.material3.SnackbarHostState
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.collectAsState
+import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.semantics.SemanticsActions
+import androidx.compose.ui.semantics.SemanticsProperties
+import androidx.compose.ui.semantics.getOrNull
 import androidx.compose.ui.test.*
 import androidx.compose.ui.test.junit4.createAndroidComposeRule
+import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.input.TextFieldValue
+import androidx.core.app.ActivityOptionsCompat
 import androidx.datastore.preferences.core.edit
 import androidx.datastore.preferences.core.stringPreferencesKey
 import androidx.lifecycle.SavedStateHandle
@@ -19,12 +43,15 @@ import androidx.lifecycle.viewmodel.viewModelFactory
 import androidx.test.core.app.ApplicationProvider
 import androidx.test.platform.app.InstrumentationRegistry
 import dev.hermes.android.core.*
-import dev.hermes.android.data.APP_CIPHER_OVERHEAD
-import dev.hermes.android.data.MAX_PROJECTION_BYTES
+import dev.hermes.android.data.admissionReceipt
+import dev.hermes.android.ui.BeaconSnackbar
 import dev.hermes.android.ui.ChatScreen
+import dev.hermes.android.ui.assertReadingStops
 import dev.hermes.android.ui.fixUx3bLook
 import dev.hermes.android.ui.LocalBeaconSettings
+import dev.hermes.android.ui.LocalAssistantName
 import dev.hermes.android.ui.NativeLocalization
+import dev.hermes.android.voice.CallState
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -33,6 +60,7 @@ import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withTimeout
+import org.json.JSONObject
 import org.junit.Assert.*
 import org.junit.Rule
 import org.junit.Test
@@ -48,6 +76,7 @@ class QueueBoxUiTest {
     private val app get() = ApplicationProvider.getApplicationContext<BeaconApplication>()
     private val rendered = mutableStateOf<BeaconViewModel?>(null)
     private val profileSettings = mutableStateOf(org.json.JSONObject())
+    private val offlineBar = mutableStateOf(false)
     private val checkpointOwner = "synthetic-checkpoint-process"
     private val checkpointReceipt get() = java.io.File(app.cacheDir, "fix14a-checkpoint-process.json")
 
@@ -61,13 +90,14 @@ class QueueBoxUiTest {
 
     private fun withFixture(canonical: Boolean = false, light: Boolean = false, skin: String = "default", language: String = "en",
         fontScale: Float = 1f, paintBackground: Boolean = false, owner: String = "synthetic-owner", keepCheckpoint: Boolean = false,
+        profile: String = "default", assistantName: String = "Beacon", registryOwner: ActivityResultRegistryOwner? = null, feedback: Boolean = false,
         block: ViewModelStore.(BeaconViewModel, NativeExperienceFixture) -> Unit) {
         check(!app.calls.state.value.active && app.calls.service == null) { "Never replace an active real call" }
         val prior = runBlocking { app.preferences.data.first() }
         val fixture = NativeExperienceFixture(owner).apply { canonicalAuthority = canonical }
         val store = ViewModelStore()
-        val scope = fixture.scope.session("chat-a")
-        val cacheScopes = listOf(scope, fixture.scope.session("chat-b"))
+        val scope = fixture.scope.copy(profile = profile).session("chat-a")
+        val cacheScopes = listOf(scope, fixture.scope.session("chat-a"), fixture.scope.session("chat-b")).distinct()
         val cacheKinds = listOf("pending", "draft", "session", "running-turn", "live:runtime-chat-a", "live:chat-a", "live:runtime-chat-b", "live:chat-b")
         val cacheEntries = cacheScopes.flatMap { savedScope -> cacheKinds.map { savedScope to it } } +
             listOf(fixture.scope to OFFLINE_OUTBOX_KIND, fixture.scope to QUEUED_OUTBOX_KIND)
@@ -91,7 +121,7 @@ class QueueBoxUiTest {
                 field(vm, "cachedOwnerAdmission", admission)
                 field(vm, "profileSwitchClientFactoryForTest", { auth: dev.hermes.android.data.AuthContext -> fixture.freshClientFor(auth, app.auth) })
                 field(vm, "sourceScope", scope)
-                flow<AppState>(vm, "_ui").value = AppState(origin = scope.origin, owner = scope.owner, profile = scope.profile, authenticated = true, connected = true, restoringSession = false)
+                flow<AppState>(vm, "_ui").value = AppState(origin = scope.origin, owner = scope.owner, profile = profile, authenticated = true, connected = true, restoringSession = false)
                 val snapshot = fixture.snapshot("chat-a").apply { remove("runtime_session_id"); put("model_provider", string("provider")) }
                 flow<ChatState>(vm, "_chat").value = ChatState(sessionId = "chat-a", title = "Travel planning", raw = snapshot,
                     messages = snapshot.rows("messages").mapIndexed { index, row -> Message.from(row, index, "chat-a") })
@@ -100,18 +130,35 @@ class QueueBoxUiTest {
             rendered.value = vm
             compose.setContent {
                 val density = androidx.compose.ui.platform.LocalDensity.current
-                androidx.compose.runtime.CompositionLocalProvider(androidx.compose.ui.platform.LocalDensity provides androidx.compose.ui.unit.Density(density.density, fontScale),
-                    // Arabic is drawn right to left, as the app does under an Arabic locale.
-                    androidx.compose.ui.platform.LocalLayoutDirection provides if (language == "ar") androidx.compose.ui.unit.LayoutDirection.Rtl else androidx.compose.ui.unit.LayoutDirection.Ltr) {
-                    NativeLocalization(language) { BeaconTheme(dark = !light, skin = skin) {
-                        // The capture tests paint the theme's background the app's root gives the chat (the bare harness leaves the window's light base).
-                        androidx.compose.foundation.layout.Box(if (paintBackground) androidx.compose.ui.Modifier.fillMaxSize().background(androidx.compose.material3.MaterialTheme.colorScheme.background) else androidx.compose.ui.Modifier) {
-                            androidx.compose.runtime.CompositionLocalProvider(LocalBeaconSettings provides profileSettings.value) {
-                                rendered.value?.let { current -> ChatScreen(current) }
-                            }
-                        }
-                    } }
+                val snackbar = remember { SnackbarHostState() }
+                if (feedback) {
+                    val ui by vm.ui.collectAsState()
+                    NativeFeedbackEffect("", ui.notice, false, snackbar, clearMessage = { vm.clearMessage() })
                 }
+                val screen: @Composable () -> Unit = {
+                    androidx.compose.runtime.CompositionLocalProvider(androidx.compose.ui.platform.LocalDensity provides androidx.compose.ui.unit.Density(density.density, fontScale),
+                        // Arabic is drawn right to left, as the app does under an Arabic locale.
+                        androidx.compose.ui.platform.LocalLayoutDirection provides if (language == "ar") androidx.compose.ui.unit.LayoutDirection.Rtl else androidx.compose.ui.unit.LayoutDirection.Ltr) {
+                        NativeLocalization(language) { BeaconTheme(dark = !light, skin = skin) {
+                            // The capture tests paint the theme's background the app's root gives the chat (the bare harness leaves the window's light base).
+                            androidx.compose.foundation.layout.Box(if (paintBackground) androidx.compose.ui.Modifier.fillMaxSize().background(androidx.compose.material3.MaterialTheme.colorScheme.background) else androidx.compose.ui.Modifier) {
+                                androidx.compose.runtime.CompositionLocalProvider(LocalBeaconSettings provides profileSettings.value, LocalAssistantName provides assistantName,
+                                    dev.hermes.android.ui.LocalOfflineBannerShown provides offlineBar.value) {
+                                    Box(Modifier.fillMaxSize()) {
+                                        rendered.value?.let { current ->
+                                            androidx.compose.runtime.CompositionLocalProvider(LocalCallSharing provides rememberCallSharing(current)) { ChatScreen(current) }
+                                        }
+                                        if (feedback) Box(Modifier.fillMaxSize().safeDrawingPadding(), contentAlignment = Alignment.BottomCenter) {
+                                            SnackbarHost(snackbar, Modifier.testTag("native-feedback")) { BeaconSnackbar(it) }
+                                        }
+                                    }
+                                }
+                            }
+                        } }
+                    }
+                }
+                if (registryOwner != null) androidx.compose.runtime.CompositionLocalProvider(LocalActivityResultRegistryOwner provides registryOwner) { screen() }
+                else screen()
             }
             store.block(vm, fixture)
             finished = true
@@ -203,6 +250,92 @@ class QueueBoxUiTest {
         }
     }
     private fun tickIn(id: String, tick: String) = hasTestTag("send-tick:$tick") and hasAnyAncestor(hasTestTag("queued-message:$id"))
+
+    @Test fun anOfflineSaveTakesItsPhotoAndKeepsTheNextPhotoAndComposerSelection() = withFixture { vm, fixture ->
+        val scope = fixture.scope.session("chat-a")
+        val writing = CompletableDeferred<Unit>()
+        val commit = CompletableDeferred<Unit>()
+        val first = json("id" to "first-file", "name" to "first.jpg", "mime" to "image/jpeg", "scope_key" to scope.key)
+        val next = json("id" to "next-file", "name" to "next.jpg", "mime" to "image/jpeg", "scope_key" to scope.key)
+        vm.beforeUnsentBoxCommitForTest = { writing.complete(Unit); commit.await() }
+        try {
+            val send = compose.runOnIdle {
+                field(vm, "cachedOwnerScope", fixture.scope)
+                field(vm, "client", null)
+                vm.composer(TextFieldValue("first"))
+                flow<List<org.json.JSONObject>>(vm, "_attachments").value = listOf(first)
+                vm.send()
+            }
+            runBlocking { withTimeout(15_000) { writing.await() } }
+            compose.runOnIdle {
+                vm.composer(TextFieldValue("first next", androidx.compose.ui.text.TextRange(10, 7), androidx.compose.ui.text.TextRange(6, 10)))
+                flow<List<org.json.JSONObject>>(vm, "_attachments").value = listOf(first.copy().put("state", "ready"), next)
+            }
+            commit.complete(Unit)
+            runBlocking { withTimeout(15_000) { send.join(); vm.checkpointNow() } }
+            assertEquals(" next", vm.composer.value.text)
+            assertEquals(androidx.compose.ui.text.TextRange(5, 2), vm.composer.value.selection)
+            assertEquals(androidx.compose.ui.text.TextRange(1, 5), vm.composer.value.composition)
+            assertEquals(listOf("next-file"), vm.attachments.value.map { it.string("id") })
+            val saved = savedDraft(scope)
+            assertEquals(" next", saved.text)
+            assertEquals(listOf("next-file"), saved.attachments.map { it.string("id") })
+            assertEquals(listOf("first-file"), saved.queued.single().attachments.map { it.string("id") })
+        } finally {
+            commit.complete(Unit)
+            vm.beforeUnsentBoxCommitForTest = null
+        }
+    }
+
+    /** Audit 204: without a connection a typed /queue leaves the box with its words, so a second tap has nothing to send again. */
+    @Test fun aQueueCommandWithoutAConnectionLeavesTheBoxWithItsWords() = withFixture { vm, fixture ->
+        compose.runOnIdle { field(vm, "cachedOwnerScope", fixture.scope); field(vm, "client", null) }
+        compose.onNodeWithTag("message-input").performTextInput("/queue Buy milk")
+        compose.onNodeWithTag("message-send").performClick()
+        compose.waitUntil(15_000) { vm.chat.value.queued.isNotEmpty() && vm.savingQueueRow() == null }
+        compose.waitForIdle()
+        assertEquals("", vm.composer.value.text)
+        assertEquals(listOf("Buy milk"), vm.chat.value.queued.map { it.text })
+        runBlocking { vm.checkpointNow() }
+        val saved = savedDraft(fixture.scope.session("chat-a"))
+        assertEquals("" to listOf("Buy milk"), saved.text to saved.queued.map { it.text })
+        compose.onNodeWithTag("message-input").performTextInput("/queue /queue")
+        compose.onNodeWithTag("message-send").performClick()
+        compose.waitUntil(15_000) { vm.chat.value.queued.size == 2 && vm.savingQueueRow() == null }
+        assertEquals("" to listOf("Buy milk", "/queue"), vm.composer.value.text to vm.chat.value.queued.map { it.text })
+    }
+
+    /** He types on while the waiting row is saved, and the keyboard's next letters come before the box without the sent words is drawn. */
+    @Test fun lettersTypedAsASavedRowTakesItsWordsNeverBringThemBack() = withFixture { vm, fixture ->
+        val saving = CompletableDeferred<Unit>()
+        val save = CompletableDeferred<Unit>()
+        vm.beforeUnsentBoxCommitForTest = { saving.complete(Unit); save.await() }
+        try {
+            compose.runOnIdle { field(vm, "cachedOwnerScope", fixture.scope); field(vm, "client", null) }
+            val box = compose.onNodeWithTag("message-input")
+            box.performTextInput("Buy milk")
+            compose.onNodeWithTag("message-send").performClick()
+            compose.waitUntil(15_000) { saving.isCompleted }
+            box.performTextInput(" and")
+            assertEquals("Buy milk and", vm.composer.value.text)
+            val keyboard = box.fetchSemanticsNode().config[SemanticsActions.InsertTextAtCursor].action!!
+            compose.mainClock.autoAdvance = false
+            save.complete(Unit)
+            compose.waitUntil(15_000) { vm.composer.value.text == " and" }
+            compose.runOnUiThread { for (letters in listOf(" t", "ea")) assertTrue(keyboard(AnnotatedString(letters))) }
+        } finally { save.complete(Unit); compose.mainClock.autoAdvance = true; vm.beforeUnsentBoxCommitForTest = null }
+        compose.waitForIdle()
+        assertEquals(" and tea" to listOf("Buy milk"), vm.composer.value.text to vm.chat.value.queued.map { it.text })
+    }
+
+    @Test fun aLetterTypedAsAnOfflineQueueCommandIsTappedStays() = withFixture { vm, fixture ->
+        compose.runOnIdle {
+            field(vm, "cachedOwnerScope", fixture.scope); field(vm, "client", null)
+            vm.composer(TextFieldValue("/queue Buy milk")); vm.queue("Buy mil")
+        }
+        compose.waitUntil(15_000) { vm.chat.value.queued.isNotEmpty() && vm.savingQueueRow() == null }
+        assertEquals("/queue Buy milk" to listOf("Buy mil"), vm.composer.value.text to vm.chat.value.queued.map { it.text })
+    }
 
     @Test fun aProvenUnsentDirectSendJoinsTheReopenedChat() = offlineSendDuringSameChatReopen(withClient = true)
 
@@ -315,6 +448,11 @@ class QueueBoxUiTest {
             "mime" to "image/png", "staged_base64" to data, "scope_key" to scope.key)
         val older = QueuedMessage("Older saved words", listOf(file("first.png")), outcome = OFFLINE_OUTCOME)
         val later = QueuedMessage("Later saved words", listOf(file("second.png")), outcome = OFFLINE_OUTCOME, createdAt = older.createdAt + 1)
+        val secondImage = java.util.concurrent.atomic.AtomicLong()
+        fixture.stagedImageMime = { name ->
+            if (name == "second.png") secondImage.set(android.os.SystemClock.elapsedRealtime())
+            "image/png"
+        }
         val writing = CompletableDeferred<Unit>()
         val resume = CompletableDeferred<Unit>()
         vm.beforeUnsentBoxCommitForTest = { if (writing.complete(Unit)) resume.await() }
@@ -351,9 +489,22 @@ class QueueBoxUiTest {
                 fixture.setCanonicalAdmission(fixture.canonicalAdmissions.keys.single(), "terminal", "completed")
                 runCatching { fixture.emitNativeEvent("message.complete", json("status" to "completed")) }
                 compose.waitUntil(60_000) { submitted(fixture).size >= 2 }
+                val submitSeen = android.os.SystemClock.elapsedRealtime()
+                compose.waitUntil(60_000) {
+                    savedDraft(scope).queued.none { it.id == later.id && it.state in setOf("queued", "sending", "unknown") }
+                }
+                assertTrue(secondImage.get() > 0)
+                android.util.Log.i("QD", "QD_LATENCY closed_upload_to_submit_ms=${submitSeen - secondImage.get()} " +
+                    "closed_submit_to_settlement_ms=${android.os.SystemClock.elapsedRealtime() - submitSeen}")
             } catch (e: androidx.compose.ui.test.ComposeTimeoutException) {
                 val methods = fixture.requests.takeLast(16).map { it.string("method") }
-                throw AssertionError("A rejected enqueue blocked delivery of the older rows: ${submitted(fixture)}. Requests: $methods", e)
+                val staged = secondImage.get().takeIf { it > 0 }?.let { "${android.os.SystemClock.elapsedRealtime() - it} ms ago" } ?: "unseen"
+                val pendingPhase = runBlocking {
+                    kotlinx.coroutines.withTimeoutOrNull(2_000) {
+                        app.cache.read(scope, "pending")?.let { org.json.JSONObject(it).optString("state") } ?: "absent"
+                    }
+                } ?: "cache busy"
+                throw AssertionError("A rejected enqueue blocked delivery of the older rows: ${submitted(fixture)}. Requests: $methods. Second upload received: $staged. Pending phase: $pendingPhase", e)
             }
             assertEquals(listOf(older.text, later.text), submitted(fixture).map { it.substringBefore('\n') })
         } finally {
@@ -361,6 +512,19 @@ class QueueBoxUiTest {
             vm.beforeUnsentBoxCommitForTest = null
             runBlocking { app.cache.delete(fixture.scope, OFFLINE_OUTBOX_KIND) }
         }
+    }
+
+    @Test fun aFailedFileLeavesTheComposerOnSend() = withFixture(canonical = true) { vm, fixture ->
+        val scope = fixture.scope.session("chat-a")
+        val failed = QueuedMessage("The failed picture", listOf(json("id" to "test-picture", "name" to "picture.png", "mime" to "image/png")),
+            outcome = FILE_NOT_SENT_OUTCOME)
+        runBlocking { app.cache.changeBox(scope) { Draft(queued = listOf(failed)) } }
+        openWatchedChat(vm)
+        compose.waitUntil(10_000) { vm.chat.value.queued.any { it.id == failed.id } }
+        compose.onNodeWithTag("message-input").performTextInput("New words without a file")
+        compose.onNodeWithTag("message-send").assertContentDescriptionEquals("Send").performClick()
+        compose.waitUntil(15_000) { "New words without a file" in submitted(fixture) }
+        assertTrue(vm.chat.value.queued.any { it.id == failed.id && it.fileNotSent() })
     }
 
     @Test fun aSavedFileTooLargeForThisConnectionDoesNotStopTheNextMessage() = withFixture(canonical = true) { vm, fixture ->
@@ -387,7 +551,7 @@ class QueueBoxUiTest {
         }
     }
 
-    @Test fun aNewMessageTooLargeForItsReceiptStaysInTheComposer() = withFixture { vm, fixture ->
+    @Test fun aMessageLongerThanTheBoxTakesStaysInTheComposer() = withFixture { vm, fixture ->
         val scope = fixture.scope.session("chat-a")
         val words = "\"".repeat(4_300_000)
         val saved = QueuedMessage("Previously saved words", outcome = OFFLINE_OUTCOME)
@@ -406,12 +570,236 @@ class QueueBoxUiTest {
         assertEquals(listOf(saved.id), savedDraft(scope).queued.map { it.id })
         assertTrue("Oversized words stay in the composer", words == vm.composer.value.text)
         assertEquals(listOf(file), vm.attachments.value)
-        assertEquals("Too large to send.", vm.ui.value.notice)
+        assertTrue("The box says it is too long", words == vm.composerLimit.value)
         assertTrue(submitted(fixture).isEmpty())
     }
 
     @Test fun anUnclaimableSavedHeadDoesNotBlockTheOpenChat() = unclaimableSavedHead(closed = false)
     @Test fun anUnclaimableSavedHeadDoesNotBlockTheClosedChat() = unclaimableSavedHead(closed = true)
+
+    @Test fun aProvenSavedHeadDoesNotBlockTheOpenChat() = withFixture(canonical = true) { vm, fixture ->
+        val scope = fixture.scope.session("chat-a")
+        val taken = QueuedMessage("Already in History", outcome = OFFLINE_OUTCOME, createdAt = 1)
+        val next = QueuedMessage("After the proven message", outcome = OFFLINE_OUTCOME, createdAt = 2)
+        val row = json("role" to "user", "row_id" to 9001, "content" to taken.text,
+            "display_metadata" to json("submission_id" to taken.submissionId))
+        runBlocking {
+            app.cache.write(scope, "draft", Draft(queued = listOf(taken, next)).encode(), true)
+            app.cache.write(fixture.scope, OFFLINE_OUTBOX_KIND, org.json.JSONArray(listOf(scope.session)).toString(), true)
+        }
+        compose.runOnIdle {
+            val chat = vm.chat.value
+            flow<ChatState>(vm, "_chat").value = chat.copy(queued = listOf(taken, next),
+                raw = JSONObject(chat.raw.toString()).put("messages", org.json.JSONArray(listOf(row))))
+        }
+        startSavedDrain(vm, scope, closed = false)
+        compose.waitUntil(20_000) { next.text in submitted(fixture) }
+        assertEquals("sent" to "9001", savedDraft(scope).queued.first().let { it.state to it.rowId })
+        assertEquals(listOf(next.text), submitted(fixture))
+    }
+
+    @Test fun retrySettlesProofForTheOldSubmissionBeforeGivingItANewId() = withFixture(canonical = true) { vm, fixture ->
+        val scope = fixture.scope.session("chat-a")
+        val taken = QueuedMessage("Already delivered before Retry", state = "settled", outcome = NOT_SENT_OUTCOMES.first())
+        val row = json("role" to "user", "row_id" to 9001, "content" to taken.text,
+            "display_metadata" to json("submission_id" to taken.submissionId))
+        runBlocking { app.cache.changeBox(scope) { Draft(queued = listOf(taken)) } }
+        var retry: kotlinx.coroutines.Job? = null
+        compose.runOnIdle {
+            val chat = vm.chat.value
+            flow<ChatState>(vm, "_chat").value = chat.copy(queued = listOf(taken),
+                raw = JSONObject(chat.raw.toString()).put("messages", org.json.JSONArray(listOf(row))))
+            retry = vm.retryQueued(taken.id)
+        }
+        runBlocking { withTimeout(25_000) { checkNotNull(retry).join() } }
+        val saved = savedDraft(scope).queued.single()
+        assertEquals("sent" to "9001", saved.state to saved.rowId)
+        assertEquals(taken.submissionId, saved.submissionId)
+        assertTrue(submitted(fixture).isEmpty())
+    }
+
+    @Test fun aStampedHeadOutsideHistorySettlesFromTheStoredReceipt() = withFixture(canonical = true) { vm, fixture ->
+        val scope = fixture.scope.session("chat-a")
+        val taken = QueuedMessage("Already taken before the History window", id = "row-1", submissionId = "sub-1",
+            admissionId = "adm-1", state = "sending", createdAt = 1)
+        val next = QueuedMessage("After the proven head", outcome = OFFLINE_OUTCOME, createdAt = 2)
+        fixture.sessions.getValue("chat-a").put("messages", org.json.JSONArray())
+        fixture.localAdmissionReceipts["adm-1"] = json("status" to "terminal", "outcome" to "completed", "admission_id" to "adm-1",
+            "ref" to json("profile_id" to "synthetic-authority-alpha", "session_id" to "chat-a"),
+            "result" to json("persisted_turn" to json("complete" to false, "user_row_id" to 9001L,
+                "user_row_ids" to org.json.JSONArray(listOf(9001L)), "row_ids" to org.json.JSONArray(listOf(9001L)))))
+        runBlocking {
+            app.cache.write(scope, "draft", Draft(queued = listOf(taken, next)).encode(), true)
+            app.cache.write(fixture.scope, OFFLINE_OUTBOX_KIND, org.json.JSONArray(listOf(scope.session)).toString(), true)
+        }
+        compose.runOnIdle {
+            val chat = vm.chat.value
+            flow<ChatState>(vm, "_chat").value = chat.copy(queued = listOf(taken, next),
+                raw = JSONObject(chat.raw.toString()).put("messages", org.json.JSONArray()))
+        }
+        startSavedDrain(vm, scope, closed = true)
+        compose.waitUntil(20_000) { next.text in submitted(fixture) }
+        assertTrue("the taken message is never posted again", taken.text !in submitted(fixture))
+        val saved = savedDraft(scope).queued.single { it.id == taken.id }
+        assertEquals("sent" to "9001", saved.state to saved.rowId)
+        assertTrue("the proven head left the box", !saved.inBox())
+        showSavedQueue(vm, fixture, scope)
+        captureShot("queue-proven-aged-out-head")
+    }
+
+    /** Words alone are asked again under their saved id (62cac3157; BusyTurnSendUiTest covers it). A head with a file never is. */
+    @Test fun aStampedHeadWithAFileAndNoAdmissionNeverRequeuesFromMissingHistory() = withFixture(canonical = true) { vm, fixture ->
+        val scope = fixture.scope.session("chat-a")
+        val taken = QueuedMessage("Stamped but unresolvable", listOf(json("id" to "file-1", "name" to "notes.txt", "mime" to "text/plain")), id = "row-1", submissionId = "sub-2",
+            admissionId = "", state = "sending", createdAt = 1)
+        val next = QueuedMessage("After the unprovable head", outcome = OFFLINE_OUTCOME, createdAt = 2)
+        fixture.sessions.getValue("chat-a").put("messages", org.json.JSONArray())
+        runBlocking {
+            app.cache.write(scope, "draft", Draft(queued = listOf(taken, next)).encode(), true)
+            app.cache.write(fixture.scope, OFFLINE_OUTBOX_KIND, org.json.JSONArray(listOf(scope.session)).toString(), true)
+        }
+        compose.runOnIdle {
+            val chat = vm.chat.value
+            flow<ChatState>(vm, "_chat").value = chat.copy(queued = listOf(taken, next),
+                raw = JSONObject(chat.raw.toString()).put("messages", org.json.JSONArray()))
+        }
+        startSavedDrain(vm, scope, closed = true)
+        compose.waitUntil(20_000) { next.text in submitted(fixture) }
+        assertTrue("the unprovable message is never reposted", taken.text !in submitted(fixture))
+        val saved = savedDraft(scope).queued.single { it.id == taken.id }
+        assertEquals("settled" to UNCONFIRMED_OUTCOME, saved.state to saved.outcome)
+        showSavedQueue(vm, fixture, scope)
+        compose.onNodeWithTag("queued-message:${taken.id}").assertIsDisplayed()
+        compose.onNode(tickIn(taken.id, "pending"), useUnmergedTree = true).assertExists()
+        captureShot("queue-unconfirmed-aged-out-head")
+    }
+
+    /** Asked again under its saved id only (62cac3157): Hermes answers with the turn it finished, so nothing runs twice and the next message goes. */
+    @Test fun aStampedHeadWithNoUsableReceiptProofIsNeverRunTwiceAndTheNextGoes() = withFixture(canonical = true) { vm, fixture ->
+        val scope = fixture.scope.session("chat-a")
+        val taken = QueuedMessage("Receipt without row proof", id = "row-1", submissionId = "sub-3",
+            admissionId = "adm-3", state = "sending", createdAt = 1)
+        val next = QueuedMessage("After the receiptless head", outcome = OFFLINE_OUTCOME, createdAt = 2)
+        fixture.sessions.getValue("chat-a").put("messages", org.json.JSONArray())
+        fixture.localAdmissionReceipts["adm-3"] = json("status" to "terminal", "outcome" to "completed", "admission_id" to "adm-3", "request_id" to "sub-3",
+            "ref" to json("profile_id" to "synthetic-authority-alpha", "session_id" to "chat-a"),
+            "result" to json("persisted_turn" to json("complete" to false)))
+        runBlocking {
+            app.cache.write(scope, "draft", Draft(queued = listOf(taken, next)).encode(), true)
+            app.cache.write(fixture.scope, OFFLINE_OUTBOX_KIND, org.json.JSONArray(listOf(scope.session)).toString(), true)
+        }
+        compose.runOnIdle {
+            val chat = vm.chat.value
+            flow<ChatState>(vm, "_chat").value = chat.copy(queued = listOf(taken, next),
+                raw = JSONObject(chat.raw.toString()).put("messages", org.json.JSONArray()))
+        }
+        startSavedDrain(vm, scope, closed = true)
+        compose.waitUntil(20_000) { next.text in submitted(fixture) }
+        assertEquals("asked once, under its saved id", listOf("sub-3"), fixture.requests.filter { it.string("method") == "prompt.submit" }
+            .map { it.getJSONObject("params") }.filter { it.string("text") == taken.text }.map { it.string("submission_id") })
+        assertEquals("Hermes runs no second turn for it", 0, fixture.canonicalAdmissionsFor("sub-3"))
+        assertTrue("it left the box", savedDraft(scope).queued.none { it.id == taken.id })
+    }
+
+    @Test fun aSteeredTurnsStoredReceiptProvesItsCommittedRowsWithoutRetainedReplay() = withFixture(canonical = true) { _, fixture ->
+        val scope = fixture.scope.session("chat-a")
+        val steer = QueuedMessage("Steer from the aged turn", id = "steer-1", submissionId = "steer-sub", state = "settled",
+            kind = "steer", outcome = UNCONFIRMED_OUTCOME, steeredTurn = "adm-steer")
+        fixture.localAdmissionReceipts["adm-steer"] = json("status" to "terminal", "outcome" to "completed", "admission_id" to "adm-steer",
+            "ref" to json("profile_id" to "synthetic-authority-alpha", "session_id" to "chat-a"),
+            "result" to json("persisted_turn" to json("complete" to false, "user_row_id" to 9001L,
+                "user_row_ids" to org.json.JSONArray(listOf(9001L, 9002L)), "final_assistant_row_id" to 9003L,
+                "row_ids" to org.json.JSONArray(listOf(9001L, 9002L, 9003L)))))
+        val receipt = runBlocking { fixture.client.admissionReceipt(scope, steer.submissionId, steer.steeredTurn, completedProof = true)?.first }
+        val proof = receipt?.optJSONObject("_confirmed_persisted_turn")
+        assertEquals(steer.submissionId, proof?.string("submission_id"))
+        assertEquals(proof?.toString(), receipt?.optJSONObject("_confirmed_persisted_input")?.toString())
+        assertEquals(listOf(9001L, 9002L), proof?.optJSONArray("user_row_ids")?.let { rows ->
+            (0 until rows.length()).map { rows.optLong(it) }
+        })
+    }
+
+    @Test fun aProfileChatNamesTheComposerAfterItsProfile() = withFixture(profile = "coder", assistantName = "Cypher") { vm, _ ->
+        compose.runOnIdle {
+            vm.storeData("navigation-profiles", json("profiles" to org.json.JSONArray()
+                .put(json("name" to "coder", "display_name" to "Academic"))
+                .put(json("name" to "default", "display_name" to "Home"))))
+        }
+        compose.waitUntil(10_000) { vm.data.value["navigation-profiles"]?.rows("profiles")?.any { it.string("display_name") == "Academic" } == true }
+        compose.waitForIdle()
+        compose.onNodeWithText("Message Academic").assertExists()
+        compose.onNodeWithText("Message Cypher").assertDoesNotExist()
+        captureShot("profile-chat-message-academic")
+    }
+
+    @Test fun theAssistantsOwnProfileKeepsItsNameInTheComposer() = withFixture(profile = "default", assistantName = "Cypher") { vm, _ ->
+        compose.runOnIdle {
+            vm.storeData("navigation-profiles", json("profiles" to org.json.JSONArray()
+                .put(json("name" to "default", "display_name" to "Home"))
+                .put(json("name" to "coder", "display_name" to "Academic"))))
+        }
+        compose.waitUntil(10_000) { vm.data.value["navigation-profiles"] != null }
+        compose.waitForIdle()
+        compose.onNodeWithText("Message Cypher").assertExists()
+    }
+
+    @Test fun shortenHistoryPendingNoticeUsesTheChatProfileName() {
+        val previous = dev.hermes.android.data.currentAssistantName
+        dev.hermes.android.data.currentAssistantName = "Cypher"
+        try {
+            withFixture(profile = "coder", assistantName = "Cypher", feedback = true) { vm, fixture ->
+                val profileClient = fixture.freshClientFor(fixture.client.auth.copy(profile = "coder"), app.auth)
+                compose.runOnIdle { field(vm, "client", profileClient) }
+                fixture.compressStatus = "pending"
+                compose.runOnIdle {
+                    vm.storeData("navigation-profiles", json("profiles" to org.json.JSONArray()
+                        .put(json("name" to "coder", "display_name" to "Academic"))
+                        .put(json("name" to "default", "display_name" to "Home"))))
+                }
+                compose.waitUntil(10_000) { vm.data.value["navigation-profiles"]?.rows("profiles")?.any { it.string("display_name") == "Academic" } == true }
+                compose.onNodeWithContentDescription("Chat actions").performClick()
+                compose.onNodeWithTag("conversation-more").performScrollTo().performClick()
+                compose.onNodeWithTag("conversation-action:Compress context").performScrollTo().performClick()
+                compose.waitUntil(10_000) { vm.ui.value.notice == "Academic is still working. Refresh the chat to check." }
+                assertEquals("Academic is still working. Refresh the chat to check.", vm.ui.value.notice)
+                compose.waitUntil(10_000) { compose.onAllNodesWithText("Academic is still working. Refresh the chat to check.").fetchSemanticsNodes().isNotEmpty() }
+                captureShot("profile-chat-shorten-history-notice")
+            }
+        } finally {
+            dev.hermes.android.data.currentAssistantName = previous
+        }
+    }
+
+    @Test fun theCameraPermissionNoticeUsesTheChatProfileName() {
+        val before = app.calls.state.value
+        val denied = object : ActivityResultRegistry() {
+            override fun <I : Any?, O : Any?> onLaunch(requestCode: Int, contract: ActivityResultContract<I, O>, input: I, options: ActivityOptionsCompat?) {
+                Handler(Looper.getMainLooper()).post { dispatchResult(requestCode, Activity.RESULT_CANCELED, Intent()) }
+            }
+        }
+        val owner = object : ActivityResultRegistryOwner {
+            override val activityResultRegistry: ActivityResultRegistry = denied
+        }
+        try {
+            withFixture(profile = "coder", assistantName = "Cypher", registryOwner = owner, feedback = true) { vm, fixture ->
+                val scope = fixture.scope.copy(profile = "coder").session("chat-a")
+                compose.runOnIdle {
+                    vm.storeData("navigation-profiles", json("profiles" to org.json.JSONArray()
+                        .put(json("name" to "coder", "display_name" to "Academic"))
+                        .put(json("name" to "default", "display_name" to "Home"))))
+                    app.calls.update { CallState(active = true, state = "listening", callId = "call-1", conversationScope = scope) }
+                }
+                compose.waitUntil(10_000) { compose.onAllNodesWithTag("beacon-camera").fetchSemanticsNodes().isNotEmpty() }
+                compose.onNodeWithTag("beacon-camera").performClick()
+                compose.waitUntil(10_000) { vm.ui.value.notice == "Allow camera access to share your camera with Academic." }
+                assertEquals("Allow camera access to share your camera with Academic.", vm.ui.value.notice)
+                compose.waitUntil(10_000) { compose.onAllNodesWithText("Allow camera access to share your camera with Academic.").fetchSemanticsNodes().isNotEmpty() }
+                captureShot("profile-chat-camera-notice")
+            }
+        } finally {
+            compose.runOnIdle { app.calls.update { before } }
+        }
+    }
 
     private fun unclaimableSavedHead(closed: Boolean) = withFixture(canonical = true) { vm, fixture ->
         val scope = fixture.scope.session("chat-a")
@@ -430,37 +818,31 @@ class QueueBoxUiTest {
         assertEquals(listOf(next.text), submitted(fixture))
     }
 
-    @Test fun queueAcceptsWordsAtTheLimitWithTheVisibleBoundary() = queueAtReceiptLimit(extraBytes = 0)
-    @Test fun queueRejectsWordsOverTheLimitWithTheVisibleBoundary() = queueAtReceiptLimit(extraBytes = 1)
+    @Test fun queueTakesWordsAtTheBoxLimit() = queueAtBoxLimit(50_000)
+    /** An older saved draft can hold more than the box takes. The receipt's own limit (16 MB) is covered by PickedChatAttachmentTest. */
+    @Test fun queueRefusesWordsOverTheBoxLimitAndKeepsThem() = queueAtBoxLimit(50_001)
 
-    private fun queueAtReceiptLimit(extraBytes: Int) = withFixture { vm, fixture ->
+    private fun queueAtBoxLimit(length: Int) = withFixture { vm, fixture ->
         val scope = fixture.scope.session("chat-a")
-        val boundary = "1234567"
+        val words = "a".repeat(length)
         val state = vm.chat.value
-        val row = QueuedMessage("", model = state.raw.string("model"), provider = state.raw.string("model_provider"))
-        val emptyReceipt = PendingSend.create(scope, Draft(), row).copy(state = SEND_PREPARING, afterRowId = boundary)
-        val available = MAX_PROJECTION_BYTES - APP_CIPHER_OVERHEAD - emptyReceipt.encode().toByteArray().size
-        // A quote is escaped inside the draft and then again in the receipt. Fill the last few bytes with plain text.
-        val words = "\"".repeat(available / 4) + "a".repeat(available % 4 + extraBytes)
-        assertEquals(MAX_PROJECTION_BYTES + extraBytes,
-            emptyReceipt.copy(draft = Draft(words)).encode().toByteArray().size + APP_CIPHER_OVERHEAD)
         val job = compose.runOnIdle {
             rendered.value = null
             flow<ChatState>(vm, "_chat").value = state.copy(streamId = "runtime-chat-a",
-                messages = state.messages + Message(boundary, "assistant", "The latest visible row"))
+                messages = state.messages + Message("1234567", "assistant", "The latest visible row"))
             flow<TextFieldValue>(vm, "_composer").value = TextFieldValue(words)
             vm.queue()
         }
         runBlocking { withTimeout(45_000) { job.join() } }
         val savedRows = runBlocking { app.cache.read(scope, "draft") }?.let(Draft::decode)?.queued.orEmpty()
-        if (extraBytes == 0) {
-            assertEquals(boundary, pendingSendBoundary(vm.chat.value.messages))
+        if (length <= 50_000) {
             assertTrue(words == savedRows.single().text)
             assertTrue(vm.composer.value.text.isEmpty())
+            assertNull(vm.composerLimit.value)
         } else {
-            assertTrue("The oversized message stayed out of the queue", savedRows.isEmpty())
+            assertTrue("The long message stayed out of the queue", savedRows.isEmpty())
             assertTrue(words == vm.composer.value.text)
-            assertEquals("Too large to send.", vm.ui.value.notice)
+            assertTrue("The box says it is too long", words == vm.composerLimit.value)
         }
         assertTrue(submitted(fixture).isEmpty())
     }
@@ -604,7 +986,7 @@ class QueueBoxUiTest {
             val pickedBytes = heic.readBytes()
             fun assertLegacyUploads(count: Int) {
                 val uploads = fixture.requests.filter { it.string("path") == "/api/files/upload" && it.string("method") == "POST" }
-                assertEquals("Legacy HEIC upload count", count, uploads.size)
+                assertEquals("Legacy HEIC upload count, in " + fixture.requests.map { it.string("method") + " " + it.string("path") }.takeLast(40), count, uploads.size)
                 uploads.forEachIndexed { index, upload ->
                     val body = upload.getJSONObject("body")
                     assertTrue("HEIC upload ${index + 1} keeps the original suffix", body.getString("path").endsWith("-synthetic.heic"))
@@ -627,8 +1009,10 @@ class QueueBoxUiTest {
             for (words in listOf("Look at the offline HEIC", "Send these later words")) {
                 val send = compose.runOnIdle { vm.composer(TextFieldValue(words)); vm.send() }
                 runBlocking { withTimeout(15_000) { send.join() } }
+                assertEquals("The sent words and photo left the box", "" to 0, vm.composer.value.text to vm.attachments.value.size)
             }
             val (first, next) = savedDraft(scope).queued
+            assertEquals("The photo goes with its own message only", 0, next.attachments.size)
             assertEquals(listOf("Look at the offline HEIC", "Send these later words"), listOf(first.text, next.text))
             assertEquals("image/heic", first.attachments.single().string("mime"))
             assertTrue(submitted(fixture).isEmpty())
@@ -865,15 +1249,14 @@ class QueueBoxUiTest {
                 assertTrue(retirement.removed)
                 val fail = vm.javaClass.getDeclaredMethod("fail", Throwable::class.java).apply { isAccessible = true }
                 compose.runOnIdle { fail.invoke(vm, dev.hermes.android.data.NativeAuthExpiredException(retirement.authority)) }
-                assertTrue(vm.ui.value.setupWizard)
-                assertTrue(vm.composer.value.text.isEmpty())
                 null
             }
             failWrite.complete(Unit)
             runBlocking { withTimeout(15_000) { send.join(); signOut?.join() } }
-            assertTrue(vm.ui.value.setupWizard)
+            // Row 218 (7c147e5aa): an expired sign-in keeps the chat and its words on screen behind the sign-in bar; a logout clears them.
+            assertEquals(explicit to !explicit, vm.ui.value.setupWizard to vm.ui.value.signInLapsed)
             assertFalse(vm.ui.value.authenticated)
-            assertTrue(vm.chat.value.sessionId.isEmpty() && vm.composer.value.text.isEmpty())
+            assertEquals(if (explicit) "" to "" else "chat-a" to words, vm.chat.value.sessionId to vm.composer.value.text)
             assertTrue(vm.chat.value.queued.isEmpty())
             val original = savedDraft(scope)
             assertEquals(words, original.text)
@@ -1032,11 +1415,20 @@ class QueueBoxUiTest {
     @Test fun aBackgroundCallSavePreservesDurableRowsAndTheComposer() = withFixture { _, fixture ->
         val scope = fixture.scope.session("chat-a")
         val waiting = QueuedMessage("Already saved", outcome = OFFLINE_OUTCOME)
+        val handover = QueuedMessage("Words held after a call", submissionId = "synthetic-call-request")
         runBlocking { app.cache.changeBox(scope) { Draft("Saved draft", queued = listOf(waiting)) } }
-        assertTrue(runBlocking { dev.hermes.android.voice.keepUnsentWork(app.cache, scope, listOf("Words held after a call")) { true } })
+        assertTrue(runBlocking { dev.hermes.android.voice.keepUnsentWork(app.cache, scope, listOf(handover)) { true } })
         val saved = runBlocking { app.cache.read(scope, "draft")?.let(Draft::decode) }
         assertEquals("Saved draft", saved?.text)
-        assertEquals(listOf(waiting.text, "Words held after a call"), saved?.queued?.map { it.text })
+        assertEquals(listOf(waiting.text, handover.text), saved?.queued?.map { it.text })
+        assertEquals(handover.submissionId, saved?.queued?.last()?.submissionId)
+        val transcript = fixture.snapshot(scope.session)
+        transcript.getJSONArray("messages").put(json("row_id" to 9001, "role" to "user", "text" to handover.text,
+            "display_metadata" to json("submission_id" to handover.submissionId)))
+        runBlocking { app.cache.writeSession(scope, transcript.toString()) }
+        val reconciled = savedDraft(scope).queued
+        assertEquals(listOf(waiting), queueBoxItems(reconciled))
+        assertEquals("sent" to "9001", reconciled.last().let { it.state to it.rowId })
     }
 
     @Test fun aQueuedMessageIsInTheBoxNotTheChatWhileTheReplyRuns() = withFixture { vm, fixture ->
@@ -1053,7 +1445,7 @@ class QueueBoxUiTest {
         val id = vm.chat.value.queued.single().id
         // On screen: in the box, once, and not a chat bubble.
         compose.onNodeWithTag("queue-box").assertIsDisplayed()
-        compose.onNodeWithTag("queue-text:$id").assertTextEquals("Wait for the reply")
+        compose.onNodeWithTag("queue-text:$id", useUnmergedTree = true).assertTextEquals("Wait for the reply")
         // While a reply runs the button is Steer; a waiting message never says Retry.
         compose.onNodeWithTag("queue-steer:$id").assertIsDisplayed()
         compose.onAllNodesWithTag("queue-retry:$id").assertCountEquals(0)
@@ -1069,6 +1461,37 @@ class QueueBoxUiTest {
         // proven (1.1.34), so the message waits for a reopen (BusyTurnSendUiTest.identicalQueuedSendsKeepIdsAndDrainWhileANewerDraftExists). On the canonical
         // fixture the whole path (box, reply ends, sent once, in the chat with its ticks) is BusyTurnSendUiTest.aMessageQueuedWhileAReplyRunsIsSentOnceByItselfWhenTheReplyEndsAndMovesFromTheBoxIntoTheChat.
         // What happens once a box message is sent is also covered by retryOnANotSentMessageSendsItExactlyOnce_andItMovesIntoTheChat.
+    }
+
+    @Test fun scrollingToTheOldestLoadedRowsAsksForThePreviousPageOnlyThen() = withFixture { vm, fixture ->
+        val rows = (1..501).map { id -> json("id" to id, "message_uid" to "uid-$id", "role" to "user",
+            "content" to "Synthetic history entry $id.", "timestamp" to 1_798_418_000 + id) }
+        fixture.compactedHistory["chat-a"] = org.json.JSONArray(rows)
+        compose.runOnIdle { vm.selectSession("chat-a") }
+        compose.waitUntil(15_000) { vm.chat.value.messages.size == 500 }
+        assertEquals(0, fixture.olderHistoryReads.get())
+        val transcript = compose.onNodeWithTag("conversation-transcript")
+        // The opening goes to the end of the chat; a finger takes the list from there, and near the end nothing older is read.
+        compose.waitUntil(15_000) { compose.onAllNodesWithText("Synthetic history entry 501.").fetchSemanticsNodes().isNotEmpty() }
+        transcript.performTouchInput { swipeDown() }
+        assertEquals(0, fixture.olderHistoryReads.get())
+        fun shown(row: Int) = compose.onAllNodesWithText("Synthetic history entry $row.").fetchSemanticsNodes().isNotEmpty()
+        fun swipeUpTo(there: () -> Boolean) { for (swipe in 1..40) { if (there()) return; transcript.performTouchInput { swipeDown() } } }
+        swipeUpTo { fixture.olderHistoryReads.get() > 0 }
+        compose.waitUntil(15_000) { fixture.olderHistoryReads.get() == 1 }
+        swipeUpTo { shown(1) }
+        compose.onNodeWithText("Synthetic history entry 1.").assertIsDisplayed()
+        assertEquals(1, fixture.olderHistoryReads.get())
+    }
+
+    @Test fun anUnresolvedSendHidesAnAlreadyOfferedBoxSteer() = withFixture { vm, _ ->
+        val row = QueuedMessage("A queued instruction", state = "queued")
+        compose.runOnIdle {
+            flow<ChatState>(vm, "_chat").value = vm.chat.value.copy(queued = listOf(row), streamId = "runtime-chat-a", status = "Working")
+        }
+        compose.onNodeWithTag("queue-steer:${row.id}").assertIsDisplayed()
+        compose.runOnIdle { flow<ChatState>(vm, "_chat").value = vm.chat.value.copy(uncertain = "unresolved") }
+        compose.onNodeWithTag("queue-steer:${row.id}").assertDoesNotExist()
     }
 
     @Test fun theSteerButtonSendsTheQueuedMessageNowAsASteer_andTheChatMarksIt() = withFixture { vm, fixture ->
@@ -1281,6 +1704,66 @@ class QueueBoxUiTest {
         compose.onAllNodes(tickIn(id, "delivered"), useUnmergedTree = true).assertCountEquals(0)
     }
 
+    /** Row 211 on the screen: Hermes' loading and retry lines are short states in the phone's language, with the share and a countdown. */
+    @Test fun hermesWaitLinesReadAsShortStatesInEnglish() = waitWords("en", "Loading the model · 42%", "Model busy · trying again in 0:", "Model busy")
+
+    @Test fun hermesWaitLinesReadAsShortStatesInGerman() = waitWords("de", "Modell wird geladen · 42 %", "Modell ausgelastet · neuer Versuch in 0:", "Modell ausgelastet")
+
+    @Test fun networkWaitShowsShortStateAndEndsWhenNetworkReturns() = withFixture(canonical = true) { vm, fixture ->
+        openWatchedChat(vm)
+        compose.waitUntil(15_000) { vm.preferences.value.busySendLoaded }
+        typeAndSend("Begin a synthetic turn")
+        compose.waitUntil(15_000) { vm.chat.value.streamId == "chat-a" && fixture.liveCollectorSubscriptions.get() > 0 }
+        val waiting = "🌐 Waiting for network — can't reach example.com:443. The turn continues by itself when it's back (up to 360 min); press Esc to stop"
+        fixture.emitNativeEvent("status.update", json("kind" to "lifecycle", "text" to waiting))
+        compose.waitUntil(15_000) { vm.chat.value.status == "Hermes is waiting for the network" }
+        compose.onNodeWithTag("message-activity-status", useUnmergedTree = true).assertTextEquals("Hermes is waiting for the network")
+        compose.onAllNodesWithText("example.com", substring = true, useUnmergedTree = true).assertCountEquals(0)
+
+        fixture.emitNativeEvent("status.update", json("kind" to "lifecycle", "text" to "🌐 Network back after 12s — continuing."))
+        compose.waitUntil(15_000) { vm.chat.value.status.isEmpty() }
+        compose.onNodeWithTag("message-activity-status", useUnmergedTree = true).assertTextEquals("Thinking")
+
+        fixture.emitNativeEvent("status.update", json("kind" to "lifecycle", "text" to "🌐 Network wait limit reached after 360 min — giving up the wait."))
+        compose.waitUntil(15_000) { vm.chat.value.status == "Hermes gave up waiting for the network." }
+        compose.onNodeWithTag("message-activity-status", useUnmergedTree = true).assertTextEquals("Hermes gave up waiting for the network.")
+    }
+
+    @Test fun statusUpdateDropsHermesLogMarkInChat() = withFixture(canonical = true) { vm, fixture ->
+        openWatchedChat(vm)
+        compose.waitUntil(15_000) { vm.preferences.value.busySendLoaded }
+        typeAndSend("Begin a synthetic turn")
+        compose.waitUntil(15_000) { vm.chat.value.streamId == "chat-a" && fixture.liveCollectorSubscriptions.get() > 0 }
+        fixture.emitNativeEvent("status.update", json("kind" to "lifecycle", "text" to "\u274c Synthetic failed line"))
+        compose.waitUntil(15_000) { vm.chat.value.status == "Synthetic failed line" }
+        compose.onNodeWithTag("message-activity-status", useUnmergedTree = true).assertTextEquals("Synthetic failed line")
+    }
+
+    private fun waitWords(language: String, loading: String, busy: String, reason: String) = withFixture(canonical = true, language = language) { vm, fixture ->
+        openWatchedChat(vm)
+        compose.waitUntil(15_000) { vm.preferences.value.busySendLoaded }
+        typeAndSend("Begin a synthetic turn")
+        compose.waitUntil(15_000) { vm.chat.value.queued.singleOrNull()?.let { it.state == "accepted" && it.admissionId.isNotBlank() } == true }
+        compose.waitUntil(15_000) { vm.chat.value.streamId == "chat-a" && fixture.liveCollectorSubscriptions.get() > 0 }
+        // A line with a running clock is spoken once, as its content description; a still one is its text.
+        fun said() = compose.onAllNodesWithTag("message-activity-status", useUnmergedTree = true).fetchSemanticsNodes().joinToString {
+            (it.config.getOrNull(SemanticsProperties.ContentDescription) ?: it.config.getOrNull(SemanticsProperties.Text).orEmpty()).joinToString()
+        }
+        // The header says the state with no clock (it was cut off there); the reply line under the messages says all of it.
+        fun reads(event: String, raw: String, words: String, header: String, shot: String) {
+            fixture.emitNativeEvent(event, json("kind" to "lifecycle", "text" to raw))
+            runCatching { compose.waitUntil(15_000) { said().startsWith(words) } }
+            // The reply line sits under the keyboard: close it so the picture shows both places.
+            androidx.test.espresso.Espresso.closeSoftKeyboard()
+            captureShot("$shot-$language")
+            assertTrue("The screen says \"${said()}\", not \"$words\"", said().startsWith(words))
+            compose.onNodeWithTag("message-activity-status", useUnmergedTree = true).assertIsDisplayed()
+            compose.onNodeWithTag("chat-header-subtitle", useUnmergedTree = true).assertTextEquals(header)
+        }
+        reads("thinking.delta", "⏳ loading synthetic-9b into memory — 42% (responses start once the model is loaded)", loading, loading, "wait-loading")
+        reads("status.update", "⏳ Provider temporarily unavailable — retrying automatically in 30s (cycle 2/5); send /stop to cancel", busy, reason, "wait-retry")
+    }
+
     /** The other half: another client's turn runs, Hermes holds this send queued behind it. Grey while that reply streams, blue once Hermes starts THIS message. */
     @Test fun aSendBehindAnotherTurnStaysGreyUntilItsOwnTurnStarts() = withFixture(canonical = true) { vm, fixture ->
         openWatchedChat(vm)
@@ -1404,8 +1887,31 @@ class QueueBoxUiTest {
         compose.waitForIdle()
     }
 
+    @Test fun offlineLineLeavesBeforeTheSavedRowDrains() = withFixture { vm, _ ->
+        val row = QueuedMessage("Running late", state = "queued", outcome = OFFLINE_OUTCOME)
+        compose.runOnIdle { offlineBar.value = true }
+        showChat(vm, vm.chat.value.messages, listOf(row))
+        compose.onNodeWithTag("queue-not-sent:${row.id}", true).assertTextEquals("Offline")
+        compose.runOnIdle { offlineBar.value = false }
+        compose.onNodeWithTag("queue-text:${row.id}", true).assertExists()
+        compose.onNodeWithTag("queue-not-sent:${row.id}", true).assertTextEquals("Waiting")
+        assertEquals(row, vm.chat.value.queued.single())
+    }
+
+    private fun showSavedQueue(vm: BeaconViewModel, fixture: NativeExperienceFixture, scope: Scope) {
+        val snapshot = fixture.snapshot("chat-a").apply { remove("runtime_session_id"); put("model_provider", string("provider")) }
+        val queued = savedDraft(scope).queued
+        compose.runOnIdle {
+            field(vm, "sourceScope", scope)
+            flow<ChatState>(vm, "_chat").value = ChatState(sessionId = "chat-a", title = "Travel planning", raw = snapshot, queued = queued)
+        }
+        compose.waitForIdle()
+    }
+
     private fun captureShot(name: String) {
         compose.waitForIdle()
+        InstrumentationRegistry.getInstrumentation().waitForIdleSync()
+        Thread.sleep(500)
         val directory = java.io.File(compose.activity.filesDir, "native-experience/queue-box").apply { mkdirs() }
         val bitmap = requireNotNull(androidx.test.platform.app.InstrumentationRegistry.getInstrumentation().uiAutomation.takeScreenshot())
         java.io.File(directory, "$name.png").outputStream().use { bitmap.compress(android.graphics.Bitmap.CompressFormat.PNG, 100, it) }
@@ -1458,6 +1964,7 @@ class QueueBoxUiTest {
         compose.onAllNodesWithTag("queue-send:${notSent.id}").assertCountEquals(0)
         compose.onNodeWithTag("queue-send:${waiting[0].id}").assertIsDisplayed()
         compose.onAllNodesWithTag("queue-retry:${waiting[0].id}").assertCountEquals(0)
+        compose.assertReadingStops("Queue with a not-sent row")
         capture("3-not-sent-in-the-box")
     }
 
@@ -1474,11 +1981,11 @@ class QueueBoxUiTest {
         compose.waitForIdle()
         compose.onNodeWithTag("conversation-transcript").performScrollToNode(hasTestTag("queued-bubble:${unknown.id}"))
         // No dots button, for either bubble.
-        listOf(unknown, settled).forEach { compose.onAllNodesWithTag("queued-actions:${it.id}").assertCountEquals(0) }
+        compose.onAllNodesWithContentDescription("Message actions").assertCountEquals(0)
         // TalkBack: a long-click label naming the menu, one custom action per item in the menu's order, then the one that opens the menu.
         val words = listOf("Copy", "Select text")
         for (item in listOf(unknown, settled)) {
-            val config = compose.onNodeWithTag("queued-bubble:${item.id}").fetchSemanticsNode().config
+            val config = compose.onNodeWithTag("message-heading:${item.id}", useUnmergedTree = true).fetchSemanticsNode().config
             assertEquals("Message actions", config[androidx.compose.ui.semantics.SemanticsActions.OnLongClick].label)
             assertEquals(words + "More message actions", config[androidx.compose.ui.semantics.SemanticsActions.CustomActions].map { it.label })
         }
@@ -1513,9 +2020,6 @@ class QueueBoxUiTest {
         compose.onNode(hasTestTag("send-tick:delivered") and hasAnyAncestor(hasTestTag("message-row:3")), useUnmergedTree = true).assertExists()
         compose.onNode(tickIn(unconfirmed.id, "pending"), useUnmergedTree = true).assertExists()
         compose.onNode(hasTestTag("steer-marker:${steer.id}") and hasAnyAncestor(hasTestTag("queued-message:${steer.id}")), useUnmergedTree = true).assertExists()
-        // No dots button beside own bubbles: the menu opens by long-press.
-        compose.onAllNodesWithTag("queued-actions:${unconfirmed.id}").assertCountEquals(0)
-        compose.onAllNodesWithTag("unconfirmed-actions").assertCountEquals(0)
         captureShot("1-ticks-and-steer-light")
         showChat(vm, rows, listOf(unconfirmed, steer, notSent, waiting))
         compose.onNodeWithTag("conversation-transcript").performScrollToNode(hasTestTag("queued-message:${steer.id}"))
@@ -1605,6 +2109,7 @@ class QueueBoxUiTest {
         // At 2x the box holds about two rows on a phone, so Arabic shows the reasons in three shots.
         val shots = if (english) listOf(listOf(offline, file, notTaken), listOf(chatGone)) else listOf(listOf(offline, notTaken), listOf(file), listOf(chatGone))
         shots.forEachIndexed { index, shown ->
+            compose.runOnIdle { offlineBar.value = offline in shown }
             showChat(vm, rows, shown)
             shown.forEach { compose.onNodeWithTag("queue-not-sent:${it.id}", useUnmergedTree = true).assertExists() }
             // queue-design-129 (Root msg_79062e2ac91f): "Not sent" alone when Hermes cancelled it, "Not sent · why" for a file or a deleted chat, "Offline" for one that never left.

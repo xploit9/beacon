@@ -39,6 +39,7 @@ class AssistHandOffTest {
         }
         assertEquals(AssistAction.OpenAssistant, assistAction(AssistStep.Call, AssistPurpose.OpenAssistant))
         assertEquals(AssistAction.OpenChat, assistAction(AssistStep.Call, AssistPurpose.OpenChat))
+        listOf(AssistStep.Call, AssistStep.OpenChat).forEach { assertEquals(AssistAction.VoiceSettings, assistAction(it, AssistPurpose.VoiceSettings)) }
         // Open call after the call ended: the assistant's chat, which holds what was said.
         assertEquals(AssistAction.OpenAssistant, assistAction(AssistStep.Call, AssistPurpose.ShowCall))
     }

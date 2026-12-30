@@ -14,10 +14,6 @@ class NativeSessionPinBeforeAfterTest {
             conversationActionFailure("/api/session/pin", ApiFailure(4001, "permission_denied")).message)
     }
 
-    @Test fun thePendingLineDoesNotSayPinWhileTheActionMayBeUnpin() {
-        assertEquals("Updating…", conversationPendingLabel("/api/session/pin"))
-    }
-
     @Test fun aLegacyNumericPinnedRowReadsAsPinned() {
         val row = json("session_id" to "chat-1", "profile" to "default", "pinned" to 1)
         assertTrue(openChatPinned(listOf(row), ChatState(sessionId = "chat-1"), "default"))

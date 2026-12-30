@@ -103,18 +103,24 @@ def execution_subject(owner,provider,principal):
     return subject
 
 
+def _binding_owns_stamp(binding,stamp,principal,label):
+    if stamp==session_store().CRON_PRINCIPAL_ID:
+        return bool(binding and binding['kind']=='canonical' and binding['execution']==stamp)
+    return bool(binding and binding['execution'] in (stamp,principal,label))
+
+
 def owns_row(owner,provider,profile,stored,row,principal=None,db=None):
     """Host execution stamps need Beacon provenance; native owner equivalence loses the login."""
     principal=_principal(owner,provider,principal)
     if not row: return False
     value=row.get('user_id')
     if value==provider+':'+owner or principal is not None and value==principal: return True
-    if principal is None or value!=execution_subject(owner,provider,principal): return False
+    if principal is None or value not in (execution_subject(owner,provider,principal),session_store().CRON_PRINCIPAL_ID): return False
     mobile=sys.modules.get('beacon_mobile')
     binding=mobile.native_conversation(owner,provider,profile,profile_fingerprint(profile),stored,principal) if mobile else None
-    if binding is None and mobile is not None:
+    if binding is None and mobile is not None and value!=session_store().CRON_PRINCIPAL_ID:
         binding=prior_call_binding(mobile,owner,provider,profile,stored,principal,db)
-    return bool(binding and binding['execution'] in (value,principal,provider+':'+owner))
+    return _binding_owns_stamp(binding,value,principal,provider+':'+owner)
 
 
 def prior_call_binding(mobile,owner,provider,profile,stored,principal,db=None):
@@ -191,15 +197,16 @@ def prior_call_binding(mobile,owner,provider,profile,stored,principal,db=None):
         return None
 
 
-def bind_conversation(mobile,owner,provider,profile,stored,principal,execution,kind,request,runtime='',home=None):
+def bind_conversation(mobile,owner,provider,profile,stored,principal,execution,kind,request,runtime='',home=None,*,adoption=(),conn=None):
     _principal(owner,provider,principal)
     current_home=profile_fingerprint(profile)
     if home is not None and current_home!=home: raise LookupError('Native profile changed')
-    if not principal or execution!=execution_subject(owner,provider,principal) and kind!='legacy':
+    if (not principal or execution!=execution_subject(owner,provider,principal) and kind!='legacy'
+            and not (adoption and execution==session_store().CRON_PRINCIPAL_ID)):
         raise LookupError('Native execution identity changed')
-    return mobile.bind_native_conversation({'owner':owner,'provider':provider,'profile':profile,
-        'home':home or current_home,'session':stored,'principal':principal,'execution':execution,
-        'kind':kind,'request':request,'runtime':runtime})
+    value={'owner':owner,'provider':provider,'profile':profile,'home':home or current_home,'session':stored,
+           'principal':principal,'execution':execution,'kind':kind,'request':request,'runtime':runtime}
+    return mobile.bind_native_conversation(value,adoption=adoption,conn=conn)
 
 
 def find_admission(db,owner,provider,stored,principal,request):
@@ -232,7 +239,7 @@ def profile_db(params,writer=False):
     """Hermes' session store for params['profile'] (tui_gateway.server._profile_db), read through session_store on both generations.
 
     Read callers that may browse a fresh sibling profile test ``profile_store`` first (``listing_rows``,
-    ``principal_rows``, ``slice_facts``, ``slice_changed``, ``thread_store`` and the readiness checks): Hermes'
+    ``principal_rows``, ``slice_changed``, ``thread_store`` and the readiness checks): Hermes'
     ``_profile_db`` seeds a missing store for a served profile home, and a Beacon read must not create it.
     """
     from tui_gateway import server
@@ -258,10 +265,16 @@ def remote_payload(params):
     from gateway.session_cli_turn import admit_cli_turn
     allowed={'profile','session_id','text','submission_id','input_id','queued','finite','unattended',
              'surface','voice_context','interrupted','voice_turn','display_kind','title_preview',
-             'turn_author','api_text','model_override','clarify_batch'}
+             'turn_author','api_text','goal_resume','model_override','clarify_batch','attachments'}
     if set(params)-allowed or not isinstance(params.get('text'),str) or params.get('unattended') is True:
         raise ValueError('Remote admission payload unavailable')
-    # Media capture writes native storage; this read-only proof refuses media-bearing turns.
+    if 'attachments' in params:
+        attachments=params['attachments']
+        if (not isinstance(attachments,list) or not 1<=len(attachments)<=10 or
+                any(not isinstance(part,dict) or set(part)!={'path','mime'} or
+                    not isinstance(part['path'],str) or not part['path'] or
+                    part['mime'] not in ('image/jpeg','image/png','image/gif','image/webp') for part in attachments)):
+            raise ValueError('Remote admission attachments unavailable')
     return {'text':params['text'],**admit_finite(params),**admit_surface(params),
             **admit_display(params),**admit_cli_turn(params)}
 
@@ -324,14 +337,14 @@ def confirm_created(mobile,pending,receipt):
 
 
 def confirm_remote_receipt(mobile,pending,receipt,media=False):
-    """Record current remote authorization only after its matching native response. `media`: the submitter staged an image
-    for this turn on its own socket, so the admitted payload also holds Hermes' attachments_v1, which is not compared."""
+    """Record a matched native admission. The relay supplies explicit image refs; the already-owned call hand-over supplies a bool."""
     try:
         names={'owner','provider','profile','principal','home','session','request','payload_digest','wire_digest'}
-        if set(pending)!=names or not isinstance(receipt,dict): return False
+        if set(pending)-{'device'}!=names or not isinstance(receipt,dict): return False
         principal=_principal(pending['owner'],pending['provider'],pending['principal'])
         if profile_fingerprint(pending['profile'])!=pending['home']: return False
         if not all(isinstance(pending[k],str) and re.fullmatch(r'[A-Za-z0-9_.:-]{1,256}',pending[k]) for k in ('session','request')): return False
+        if not isinstance(pending['wire_digest'],str) or not re.fullmatch(r'[0-9a-f]{64}',pending['wire_digest']): return False
         ref=receipt.get('ref')
         admission=receipt.get('admission_id')
         epoch=receipt.get('authority_epoch')
@@ -340,21 +353,44 @@ def confirm_remote_receipt(mobile,pending,receipt,media=False):
                 home_fingerprint(ref.get('profile_id'))!=pending['home'] or
                 not isinstance(admission,str) or not re.fullmatch(r'[A-Za-z0-9_-]{1,160}',admission) or
                 type(epoch) is not int or epoch<=0 or receipt.get('status') not in ('queued','started','terminal')): return False
-        with profile_db({'profile':pending['profile']}) as db:
+        owner,provider,profile,session=(pending[k] for k in ('owner','provider','profile','session'))
+        with profile_db({'profile':profile}) as db:
             if db is None: return False
-            stored=db.get_session(pending['session'])
-            execution=execution_subject(pending['owner'],pending['provider'],principal)
-            row=find_admission(db,pending['owner'],pending['provider'],pending['session'],principal,pending['request'])
-        if (not owns_row(pending['owner'],pending['provider'],pending['profile'],pending['session'],stored,principal) or
-                not row or row.get('admission_id')!=admission or
-                row.get('principal_id') not in (execution,principal) or row.get('target_session_id')!=pending['session'] or
-                row.get('request_id')!=pending['request'] or row.get('owner_epoch')!=epoch or
-                row.get('status') not in ('queued','started','terminal') or not isinstance(row.get('payload'),dict) or
-                media is not ('attachments_v1' in row['payload']) or
-                _payload_fingerprint({k:v for k,v in row['payload'].items() if k!='attachments_v1'})!=pending['payload_digest']): return False
-        value={key:pending[key] for key in ('owner','provider','profile','home','session','request','principal','wire_digest')}
-        value.update(admission_id=admission,epoch=epoch,payload_digest=_payload_fingerprint(row['payload']),execution=row['principal_id'])
-        if not mobile.confirm_remote_admission(value): return False
+            stored=db.get_session(session)
+            execution=execution_subject(owner,provider,principal)
+            row=find_admission(db,owner,provider,session,principal,pending['request'])
+            if (not stored or not row or row.get('admission_id')!=admission or
+                    row.get('principal_id') not in (execution,principal) or row.get('target_session_id')!=session or
+                    row.get('request_id')!=pending['request'] or row.get('owner_epoch')!=epoch or
+                    row.get('status') not in ('queued','started','terminal') or not isinstance(row.get('payload'),dict) or
+                    bool(media)!=('attachments_v1' in row['payload'])): return False
+            payload=dict(row['payload'])
+            saved_media=payload.pop('attachments_v1',None)
+            if isinstance(media,list) and (
+                    [part['mime'] for part in media]!=saved_media['media_types'] or
+                    [Path(part['path']).name for part in media]!=[Path(part['path']).name for part in saved_media['media']]): return False
+            cron=stored.get('user_id')==session_store().CRON_PRINCIPAL_ID
+            if cron:
+                from gateway.session_inbox import CONTINUED, CONTINUE_SOURCES
+                if payload.pop('local_operator_v1',None)!={
+                        'profile_id':ref['profile_id'],'session_id':session,'principal_id':row['principal_id']}: return False
+                # Hermes marks the physical tip before committing its interactive policy at the root.
+                saved=session_store().local_receipt(db,session)
+                tip=db.get_session(saved['entry']['session_id'])
+                config=(tip or {}).get('model_config') or {}
+                if (saved['policy'].get('source') not in CONTINUE_SOURCES or
+                        (json.loads(config) if isinstance(config,str) else config).get(CONTINUED) is not True): return False
+            if _payload_fingerprint(payload)!=pending['payload_digest']: return False
+            owned=owns_row(owner,provider,profile,session,stored,principal,db)
+            value={key:pending[key] for key in ('owner','provider','profile','home','session','request','principal','wire_digest')}
+            value.update(admission_id=admission,epoch=epoch,payload_digest=_payload_fingerprint(row['payload']),execution=row['principal_id'])
+            with mobile.LOCK,mobile.connect() as conn:
+                conn.execute('BEGIN IMMEDIATE')
+                if not owned and not adopt_host_stamped(owner,provider,profile,session,principal,db=db,row=stored,
+                                                       home=pending['home'],cron=cron,conn=conn): return False
+                if not mobile.confirm_remote_admission(value,pending.get('device'),conn=conn):
+                    conn.rollback()
+                    return False
         generation=row.get('generation')
         if row.get('status')=='started' and type(generation) is int:
             if not confirm_remote_start(mobile,admission,pending['profile'],pending['session'],epoch,generation): return False
@@ -529,8 +565,11 @@ def remote_admission_active(binding):
         return None
 
 
-def current_principal(owner,provider,profile,stored,wait=0.4):
-    """An executing native row needs this exact remote authorization, never an inferred issuer. [wait] covers a turn that just started."""
+def current_principal(owner,provider,profile,stored,wait=0.4,ended=False):
+    """An executing native row needs this exact remote authorization, never an inferred issuer. [wait] covers a turn that just started.
+
+    [ended]: only the finished turn's alert is left to send. A Hermes that is shutting down may still name its login, and a turn Hermes
+    started itself (a job's end, a loop, a heartbeat: nobody typed it) goes to the login its chat is saved under."""
     try:
         call=call_principal.get()
         if call is not None and call[:4]==(owner,provider,profile,stored) and call[4]==profile_fingerprint(profile):
@@ -547,24 +586,28 @@ def current_principal(owner,provider,profile,stored,wait=0.4):
         if runner is None or mobile is None or not profile_matches_home(profile,home): return None
         authority=authority_for_home(runner,home)
         descriptor=getattr(runner,'session_runtime_descriptor',{})
-        if (authority is None or getattr(runner,'_draining',True) or descriptor.get('state')!='ready' or
+        if (authority is None or not ended and (getattr(runner,'_draining',True) or descriptor.get('state')!='ready') or
                 descriptor.get('instance_id')!=authority.instance_id or
                 getattr(authority,'retiring',False) or getattr(authority,'retired',False) or
                 home_fingerprint(authority.profile_id)!=home_fingerprint(home)):
             return None
-        live=authority.sessions.get(stored)
-        if live is None or not executing_admission.get() or viewer_turn.get() is not live: return None
+        live,viewer=authority.sessions.get(stored),viewer_turn.get()
+        if live is None or not executing_admission.get() or viewer is not live and not ended: return None
         deadline=time.monotonic()+wait
         while True:
             for row in list_session_admissions(session_store().authority_db(authority),stored):
                 if (row['target_session_id']!=stored or row['status']!='started' or row['owner_epoch']!=authority.epoch or
                         authority.executing.get(stored)!=row.get('generation')): continue
+                # No client sent it: Hermes did, or someone typed it in Telegram and reads the answer there.
+                if viewer is None: return 'local_automation_v1' in row['payload'] and saved_login(owner,provider,profile,stored) or None
                 try: binding=confirmed_admission(mobile,row,owner,provider,profile,stored)
                 except LookupError: continue
                 principal=binding['principal']
                 saved=session_store().authority_db(authority).get_session(stored)
                 subject=binding.get('execution') or principal
-                if (owns_row(owner,provider,profile,stored,saved,principal) and live.source.user_id in (subject,principal) and
+                live_owner=live.source.user_id
+                if ((live_owner in (subject,principal) or live_owner==session_store().CRON_PRINCIPAL_ID and
+                     saved and saved.get('user_id')==live_owner) and owns_row(owner,provider,profile,stored,saved,principal) and
                         authority.sessions.get(stored) is live and viewer_turn.get() is live and
                         authority.executing.get(stored)==row['generation']): return principal
             if time.monotonic()>=deadline: return None
@@ -573,15 +616,44 @@ def current_principal(owner,provider,profile,stored,wait=0.4):
         return None
 
 
-def verify(owner,provider,profile,stored,runtime=None,history=True,principal=None):
+def own_turn(stored,profile):
+    """What Hermes started the running turn for, as its own queue names it (['goal-continuation', ...]); [] when somebody typed it, or typed during it."""
+    try:
+        from gateway.session_authorities import authority_for_home
+        from hermes_constants import get_hermes_home
+        authority=authority_for_home(sys.modules['gateway.run_api']._ACTIVE_RUNNER,get_hermes_home())
+        store=session_store()
+        own=next(list(json.loads(row['payload']['local_automation_v1']['identity'])) for row in
+                 store.list_admissions(store.authority_db(authority),stored) if row['status']=='started' and
+                 row['owner_epoch']==authority.epoch and authority.executing.get(stored)==row['generation'])
+    except Exception:
+        return []
+    try:
+        from session_rules.turns import user_originated_turn_view
+        # As the chat shows it: a compaction repeats an older request at the end, and only this view puts it back in its place.
+        with profile_db({'profile':profile}) as db: rows=db.get_messages(stored,latest=True,limit=1000,include_compacted=True)
+        for row in reversed(rows):
+            if user_originated_turn_view(row): return []
+            if row.get('display_kind')=='internal_notification': break  # what Hermes started this turn with
+    except Exception: pass  # a Hermes without that check: only its queue answers
+    return own
+
+
+class StoredConversationMissing(LookupError):
+    pass
+
+
+def verify(owner,provider,profile,stored,runtime=None,history=True,principal=None,resolve_stored=None):
     from tui_gateway import server
     principal=_principal(owner,provider,principal)
     with profile_db({'profile':profile}) as db:
         # A store that cannot be opened says nothing about ownership: the caller may try again.
         if db is None: raise RuntimeError('Native conversation store unavailable')
         stored_row=db.get_session(stored)
+        if resolve_stored is not None and not runtime:
+            stored,stored_row=resolve_stored(db,stored,stored_row)
         if not stored_row:
-            raise LookupError('Native stored conversation not owned')
+            raise StoredConversationMissing('Native stored conversation not owned')
         row_owner=stored_row.get('user_id')
         if principal is not None and row_owner==principal:
             if runtime: raise LookupError('Canonical runtime proof unavailable')
@@ -630,16 +702,108 @@ def verify(owner,provider,profile,stored,runtime=None,history=True,principal=Non
     return result
 
 
-def verify_saved(owner,provider,profile,stored):
-    """Verify a saved chat for work that brings no login of its own (a scheduled post), under the one login Beacon bound the chat
-    to (a chat made in the app is stamped with the host's owner, which proves no login). Returns that login, or None."""
+def saved_login(owner,provider,profile,stored):
+    """The login a saved chat is proved under by work that brings no login of its own (a scheduled post, a ring's own row).
+
+    The chat's own binding names the login that made or admitted it; a chat with none was saved under the login its registration
+    recorded. The registration that writes that field asks here too, so no registration is saved under a login this cannot prove it
+    with — a chat saved without the login it needs is one `verify_saved` refuses, and the phone's own call list drops its rings."""
     mobile=sys.modules.get('beacon_mobile')
-    binding=mobile.native_conversation(owner,provider,profile,profile_fingerprint(profile),stored,None) if mobile else None
-    principal=binding['principal'] if binding and binding['principal'] else None
+    if not mobile or not isinstance(stored,str) or not stored: return ''
+    binding=mobile.native_conversation(owner,provider,profile,profile_fingerprint(profile),stored,None)
+    principal=(binding.get('principal') or '') if binding else ''
+    return principal or mobile.scheduled_callback_principal(owner,provider,profile,stored,profile_fingerprint(profile)) or ''
+
+def verify_saved(owner,provider,profile,stored):
+    """Verify a saved chat for work that brings no login of its own (a scheduled post), under the one login Beacon saved the chat with
+    (a chat made in the app is stamped with that login, not the host's owner). Returns that login, or None."""
+    principal=saved_login(owner,provider,profile,stored)
     if principal: verify(owner,provider,profile,stored,None,True,principal)
     else: verify(owner,provider,profile,stored)
-    return principal
+    return principal or None
 
+
+def delivery_root(db,stored):
+    """Only the preferred, same-stamped compression chain can lend its root's link to a segment."""
+    ancestors=_store_sql(db,f'''WITH RECURSIVE chain(id,depth) AS (
+        SELECT id,0 FROM sessions WHERE id=? AND parent_session_id IS NOT NULL
+        UNION ALL
+        SELECT parent.id,c.depth+1 FROM chain c JOIN sessions child ON child.id=c.id
+        JOIN sessions parent ON parent.id=child.parent_session_id
+        WHERE c.depth<1000 AND child.user_id=parent.user_id AND {_child_filter()}
+        AND COALESCE(child.source,'')!='subagent' AND COALESCE(child.created_source,'')!='subagent')
+        SELECT id FROM chain ORDER BY depth DESC LIMIT 1''',(stored,))
+    if ancestors:
+        root=ancestors[0][0]
+        if root!=stored and stored in db.get_compression_chain(root): return root
+    return None if ancestors is None else stored
+
+
+def saved_destination(owner,provider,profile,stored,principal=...):
+    """The logical destination for a saved post or ring, and the exact login that can receive it."""
+    with profile_db({'profile':profile}) as db:
+        root=delivery_root(db,stored) or stored
+    if principal is ...:
+        if root==stored: return root,verify_saved(owner,provider,profile,stored)
+        principal=(saved_login(owner,provider,profile,stored) or saved_login(owner,provider,profile,root)) or None
+    if root!=stored:
+        # Prove the requested segment again in the same read that verifies the root's stamp and login.
+        def resolve(db,asked,row):
+            if not row or delivery_root(db,asked)!=root:
+                raise LookupError('Native compression lineage not owned')
+            return root,db.get_session(root)
+        verify(owner,provider,profile,stored,principal=principal,resolve_stored=resolve)
+    elif principal: verify(owner,provider,profile,stored,None,True,principal)
+    else: verify(owner,provider,profile,stored)
+    return root,principal
+
+
+ASSISTANT_CHAT_TITLE='Beacon chat'
+
+def _our_title(title):
+    """Whether a title is this plugin's own name for the assistant's chat ("Beacon chat", or Hermes' numbered next free one)."""
+    return isinstance(title,str) and re.fullmatch(re.escape(ASSISTANT_CHAT_TITLE)+r'( #\d+)?',title) is not None
+
+def _named_by_person(db,ids):
+    """Whether the person named this chat themselves: Hermes' ``user`` title on any row of its own lineage (a compaction's rows
+    included) outranks anything written here, so the chat is left alone. A row a compression transfer cleared keeps its ``user``
+    provenance with no name (titles.py clears the title alone): no name there, nothing of the person's to keep."""
+    for sid in ids:
+        row=db.get_session(sid) or {}
+        title=row.get('title')
+        if row.get('title_source')=='user' and title and not _our_title(title): return True
+    return False
+
+def name_assistant_chat(profile,stored):
+    """Name the registered assistant chat "Beacon chat" with Hermes' own rename, whatever title its first message earned.
+
+    Hermes ranks titles derived < llm < user, so a name written here (``user`` provenance) is the one its titler never replaces,
+    and a name the person typed stays. A compacted chat is named on the row its lists and search show (the resume tip), never
+    renamed while the person's own name stands anywhere in it. Hermes keeps titles unique: the plain name is claimed first, so a
+    chat of ours that took a number while another chat held it goes back to the plain one once that name is free; while it is
+    held, our number stays as it is (an app registers its chat at every start, so a name that climbed would climb daily) and only
+    a chat without our name takes Hermes' next number. Naming never fails a registration — a chat Hermes has not saved yet, a
+    store that refuses, a hidden canonical Bot Chat whose name is its identity: the next registration tries again."""
+    if not isinstance(stored,str) or not stored: return
+    try:
+        with profile_db({'profile':profile},writer=True) as db:
+            if db is None: return
+            resume=getattr(db,'resolve_resume_session_id',None)
+            tip=(resume(stored) or stored) if resume else stored
+            row=db.get_session(tip) or {}
+            ours=row.get('title_source')=='user' and _our_title(row.get('title'))
+            if ours and row.get('title')==ASSISTANT_CHAT_TITLE: return  # the plain name already: one local read
+            chain=getattr(db,'get_compression_chain',None)
+            ids=list(chain(stored) or ()) if chain else [stored]
+            if tip not in ids: ids.append(tip)
+            if _named_by_person(db,ids): return
+            try: db.set_session_title(tip,ASSISTANT_CHAT_TITLE)
+            except ValueError:
+                if ours: return  # Hermes keeps titles unique: our own number stays as it is rather than climbing
+                numbered=getattr(db,'next_title_in_lineage',None) or getattr(db,'get_next_title_in_lineage')
+                db.set_session_title(tip,numbered(ASSISTANT_CHAT_TITLE))
+    except Exception as exc:
+        logging.getLogger(__name__).info('assistant chat left unnamed (%s)',type(exc).__name__)
 
 def reserve_conversation(owner,provider,profile,stored,principal=None):
     """Persist an already-owned live draft without changing its conversation identity."""
@@ -689,8 +853,15 @@ def continues_chat(profile, stored, session_id):
     return isinstance(chain, list) and bool(chain) and chain[0] == stored and session_id in chain
 
 
-def conversation_snapshot(owner, provider, profile, stored,principal=None):
-    """Read native history without resuming, attaching or prewarming an agent."""
+# A reply notification reads the newest rows only: one line of preview never needs the whole chat with its ancestors (and that read costs
+# the PC seconds on a long one). 40 rows cover a turn's own tool calls above its reply.
+REPLY_PREVIEW_ROWS = 40
+
+
+def conversation_snapshot(owner, provider, profile, stored,principal=None,reply_page=False):
+    """Read native history without resuming, attaching or prewarming an agent.
+
+    ``reply_page`` reads the newest page only (the reply notification's preview), never the whole conversation."""
     from tui_gateway import server
     # Newer Hermes rebinds session_history's functions onto server (method_ctx.bind_module); the module's own copy then
     # lacks server's names and raises NameError, which left every reply notification on its generic text.
@@ -722,8 +893,10 @@ def conversation_snapshot(owner, provider, profile, stored,principal=None):
             raise LookupError('Native conversation not owned')
         if row is None and not active:
             raise LookupError('Native conversation not owned')
-        history = db.get_messages_as_conversation(stored, include_ancestors=True, include_row_ids=True) if row else ephemeral
-    base = {key: row[key] for key in ('title', 'model', 'provider', 'cwd', 'reasoning_effort', 'hidden') if row and key in row}
+        if not row: history = ephemeral[-REPLY_PREVIEW_ROWS:] if reply_page else ephemeral
+        elif reply_page: history = db.get_messages(stored, limit=REPLY_PREVIEW_ROWS, latest=True, include_compacted=True)
+        else: history = db.get_messages_as_conversation(stored, include_ancestors=True, include_row_ids=True, include_compacted=True)
+    base = {key: row[key] for key in ('title', 'model', 'provider', 'cwd', 'reasoning_effort', 'hidden', 'source', 'created_source') if row and key in row}
     base.update(info)
     messages = _history_to_messages(history, profile_home=expected_home)
     return dict(base, session_id=stored, stored_session_id=stored, runtime_session_id=sid,
@@ -746,6 +919,20 @@ def profile_store(profile):
     try:
         database = profile_state_db(profile)
         return database if database.is_file() and database.stat().st_size else None
+    except Exception:
+        return None
+
+
+def gone_chats(profile, ids):
+    """Which of the chats ``ids`` are gone from Hermes for sure, or None when its store cannot tell. Hermes leaves a mark for every id of a chat in
+    the write that deletes it; one with ``expires`` is of its own clean-up, which he did not ask for.
+    No row alone proves nothing: a store made new or an older one put back has none for any chat."""
+    try:
+        if profile_store(profile) is None: return None
+        with profile_db({'profile': profile}) as db:
+            rows = None if db is None else _store_sql(db, "SELECT c.value FROM json_each(?) c WHERE EXISTS (SELECT 1 FROM state_meta "
+                "WHERE key='gateway.retired_session.v1.'||c.value AND json_valid(value) AND json_extract(value,'$.expires') IS NULL) AND NOT EXISTS (SELECT 1 FROM sessions WHERE c.value IN (id,chat_id))", (json.dumps(ids),))
+        return None if rows is None else {row[0] for row in rows}
     except Exception:
         return None
 
@@ -900,6 +1087,28 @@ def _store_has_children(db):
     return bool(_store_sql(db, 'SELECT 1 FROM sessions WHERE parent_session_id IS NOT NULL LIMIT 1'))
 
 
+def _child_filter():
+    """Hermes' own continuation edge from `parent` to `child`: the parent ended compression, and the child is no branch, delegate, reset or tool session."""
+    from persistence.sqlite._schema_ddl import _RESET_CHILD_SQL, _sql_json_extract
+    return ("parent.end_reason='compression' "
+            f"AND {_sql_json_extract('child.model_config','$._branched_from')} IS NULL "
+            f"AND {_sql_json_extract('child.model_config','$._delegate_from')} IS NULL "
+            f"AND NOT ({_RESET_CHILD_SQL.format(a='child')}) "
+            "AND COALESCE(child.source,'')!='tool'")
+
+
+# The chain's surfaced title: the tip's, else the newest one along the chain, else the root's.
+_CHAIN_TITLE = ("COALESCE(ts.title,(SELECT t2.title FROM chain c2 JOIN sessions t2 ON t2.id=c2.cur_id "
+                "WHERE c2.root_id=s.id AND t2.title IS NOT NULL AND COALESCE(t2.title,'')!='' "
+                "ORDER BY c2.depth DESC LIMIT 1),s.title)")
+
+
+def _preview_sql(column):
+    """Hermes' preview of the session id in [column], without the alias Hermes gives it."""
+    from persistence.sqlite.conversation._store.sql_common import _sql_preview_raw
+    return _sql_preview_raw(column).removesuffix(' AS _preview_raw')
+
+
 def _chain_page_sql(owner_stamp, include_hidden, limit, token_only=False):
     """The owner's page over a store with compression children, surfaced at each root's own tip.
 
@@ -908,25 +1117,14 @@ def _chain_page_sql(owner_stamp, include_hidden, limit, token_only=False):
     own edge: the parent ended ``compression`` and the child is not a branch, reset, delegate or tool session.
     Ownership is applied to the surfaced row before ``LIMIT``, so another identity's rows never fill the window.
     """
-    from persistence.sqlite._schema_ddl import _RESET_CHILD_SQL, _sql_json_extract
     from persistence.sqlite.conversation._store.sql_common import (
-        _LISTABLE_CHILD_SQL, _sql_preview_raw, _sql_session_last_active, _sql_session_last_active_by_id)
+        _LISTABLE_CHILD_SQL, _sql_session_last_active, _sql_session_last_active_by_id)
     where, params = _session_where(include_hidden)
     where.append(_LISTABLE_CHILD_SQL)
     recency = _sql_session_last_active('s')
     tip_recency = _sql_session_last_active('ts')
     by_id = _sql_session_last_active_by_id('c.cur_id')
-    child_filter = ("parent.end_reason='compression' "
-                    f"AND {_sql_json_extract('child.model_config','$._branched_from')} IS NULL "
-                    f"AND {_sql_json_extract('child.model_config','$._delegate_from')} IS NULL "
-                    f"AND NOT ({_RESET_CHILD_SQL.format(a='child')}) "
-                    "AND COALESCE(child.source,'')!='tool'")
-    title = ("COALESCE(ts.title,(SELECT t2.title FROM chain c2 JOIN sessions t2 ON t2.id=c2.cur_id "
-             "WHERE c2.root_id=s.id AND t2.title IS NOT NULL AND COALESCE(t2.title,'')!='' "
-             "ORDER BY c2.depth DESC LIMIT 1),s.title)")
-    preview = _sql_preview_raw('page.id')
-    suffix = ' AS _preview_raw'
-    if preview.endswith(suffix): preview = preview[:-len(suffix)]
+    preview = _preview_sql('page.id')
     body = f"""chain(root_id,cur_id,depth) AS (
             SELECT seed.id,seed.id,0 FROM sessions seed
             WHERE seed.user_id=? AND EXISTS(SELECT 1 FROM sessions c WHERE c.parent_session_id=seed.id)
@@ -935,7 +1133,7 @@ def _chain_page_sql(owner_stamp, include_hidden, limit, token_only=False):
             FROM chain c
             JOIN sessions parent ON parent.id=c.cur_id
             JOIN sessions child ON child.parent_session_id=c.cur_id
-            WHERE c.depth<1000 AND {child_filter}
+            WHERE c.depth<1000 AND {_child_filter()}
         ),
         info AS (SELECT c.root_id,MAX(c.depth) AS depth,MAX({by_id}) AS last_active FROM chain c GROUP BY c.root_id),
         top AS (SELECT c.root_id,MAX(c.cur_id) AS cur_id FROM chain c JOIN info i
@@ -944,7 +1142,7 @@ def _chain_page_sql(owner_stamp, include_hidden, limit, token_only=False):
             SELECT s.id AS root_id,s.started_at AS root_started_at,t.cur_id AS tip_id,
                    COALESCE(i.last_active,{recency}) AS effective_last_active,
                    COALESCE(ts.id,s.id) AS id,
-                   {title} AS title,
+                   {_CHAIN_TITLE} AS title,
                    s.user_id AS user_id,
                    s.source AS source,
                    s.created_source AS created_source,
@@ -990,7 +1188,7 @@ def _session_page_sql(owner_stamp, include_hidden, limit, token_only=False, chai
     """
     if chain:
         return _chain_page_sql(owner_stamp, include_hidden, limit, token_only)
-    from persistence.sqlite.conversation._store.sql_common import _sql_preview_raw, _sql_session_last_active
+    from persistence.sqlite.conversation._store.sql_common import _sql_session_last_active
     where, params = _session_where(include_hidden)
     store = 'WITH store AS (SELECT EXISTS(SELECT 1 FROM sessions WHERE parent_session_id IS NOT NULL) AS children)'
     recency = _sql_session_last_active('s')
@@ -1001,9 +1199,7 @@ def _session_page_sql(owner_stamp, include_hidden, limit, token_only=False, chai
             'WHERE s.user_id=? AND ' + ' AND '.join(where) +
             ' ORDER BY last_active DESC,s.started_at DESC,s.id DESC LIMIT ?)')
     page_params = [owner_stamp, *params, limit]
-    preview = _sql_preview_raw('s.id')
-    suffix = ' AS _preview_raw'
-    if preview.endswith(suffix): preview = preview[:-len(suffix)]
+    preview = _preview_sql('s.id')
     previewed = f"previewed AS (SELECT page.*,{preview} AS preview FROM page JOIN sessions s ON s.id=page.id)"
     if token_only:
         part = _session_token_part('page', 'preview')
@@ -1037,14 +1233,13 @@ def _session_rows(found, profile):
     return rows, parts
 
 
-def _principal_stamps_sql(include_hidden, stamps, chain=False):
-    """Every human-facing row this caller could own, in Hermes' order, without previews.
+def _principal_stamps(owner, provider, principal):
+    return tuple(dict.fromkeys((provider + ':' + owner, principal, execution_subject(owner, provider, principal),
+                                session_store().CRON_PRINCIPAL_ID)))
 
-    Only the owner label, the caller's principal and its execution subject can be owned, so those are the only
-    rows the scan has to read. Filtering by them first also keeps Hermes' message-recency subquery off the whole
-    store, which was the principal read's 60 ms floor on the demo. A store with children ranks and surfaces each
-    root at its compression tip, while the root's own stamp carries ownership (Hermes' projection keeps it).
-    """
+
+def _principal_stamps_sql(include_hidden, stamps, chain=False):
+    """Every candidate stamp in Hermes' order, without previews or the rest of the store's recency scan."""
     from persistence.sqlite.conversation._store.sql_common import _sql_session_last_active
     where, params = _session_where(include_hidden)
     recency = _sql_session_last_active('s')
@@ -1052,22 +1247,13 @@ def _principal_stamps_sql(include_hidden, stamps, chain=False):
     if not chain:
         from persistence.sqlite.conversation._store.sql_common import _LISTABLE_CHILD_SQL
         statement = ('WITH store AS (SELECT 1 AS children) '
-                     'SELECT s.id,s.id,s.user_id,s.model_config,' + recency + ',s.started_at,s.title FROM sessions s CROSS JOIN store '
+                     'SELECT s.id,s.id,s.user_id,s.model_config,s.title FROM sessions s CROSS JOIN store '
                      f'WHERE s.user_id IN ({marks}) AND ' + ' AND '.join(where + [_LISTABLE_CHILD_SQL]) +
                      f' ORDER BY {recency} DESC,s.started_at DESC,s.id DESC')
         return statement, list(stamps) + params
-    from persistence.sqlite._schema_ddl import _RESET_CHILD_SQL, _sql_json_extract
     from persistence.sqlite.conversation._store.sql_common import (
         _LISTABLE_CHILD_SQL, _sql_session_last_active_by_id)
     by_id = _sql_session_last_active_by_id('c.cur_id')
-    child_filter = ("parent.end_reason='compression' "
-                    f"AND {_sql_json_extract('child.model_config','$._branched_from')} IS NULL "
-                    f"AND {_sql_json_extract('child.model_config','$._delegate_from')} IS NULL "
-                    f"AND NOT ({_RESET_CHILD_SQL.format(a='child')}) "
-                    "AND COALESCE(child.source,'')!='tool'")
-    title = ("COALESCE(ts.title,(SELECT t2.title FROM chain c2 JOIN sessions t2 ON t2.id=c2.cur_id "
-             "WHERE c2.root_id=s.id AND t2.title IS NOT NULL AND COALESCE(t2.title,'')!='' "
-             "ORDER BY c2.depth DESC LIMIT 1),s.title)")
     statement = f"""WITH RECURSIVE
         chain(root_id,cur_id,depth) AS (
             SELECT seed.id,seed.id,0 FROM sessions seed
@@ -1077,33 +1263,29 @@ def _principal_stamps_sql(include_hidden, stamps, chain=False):
             FROM chain c
             JOIN sessions parent ON parent.id=c.cur_id
             JOIN sessions child ON child.parent_session_id=c.cur_id
-            WHERE c.depth<1000 AND {child_filter}
+            WHERE c.depth<1000 AND child.user_id=parent.user_id AND {_child_filter()}
         ),
         info AS (SELECT c.root_id,MAX(c.depth) AS depth,MAX({by_id}) AS last_active FROM chain c GROUP BY c.root_id),
         top AS (SELECT c.root_id,MAX(c.cur_id) AS cur_id FROM chain c JOIN info i
                 ON i.root_id=c.root_id AND i.depth=c.depth GROUP BY c.root_id)
-        SELECT s.id,COALESCE(ts.id,s.id),s.user_id,s.model_config,
-               COALESCE(i.last_active,{recency}),s.started_at,{title}
+        SELECT s.id,COALESCE(ts.id,s.id),s.user_id,s.model_config,{_CHAIN_TITLE}
         FROM sessions s
         LEFT JOIN info i ON i.root_id=s.id
         LEFT JOIN top t ON t.root_id=s.id
         LEFT JOIN sessions ts ON ts.id=t.cur_id
         WHERE s.user_id IN ({marks}) AND {' AND '.join(where + [_LISTABLE_CHILD_SQL])}
-          AND s.user_id IN ({marks})
         ORDER BY COALESCE(i.last_active,{recency}) DESC,s.started_at DESC,s.id DESC"""
-    return statement, [*stamps, *stamps, *params, *stamps]
+    return statement, [*stamps, *stamps, *params]
 
 
 def _principal_page(owner, provider, profile, include_hidden, limit, principal):
-    """The caller's newest ``limit`` owned rows: ``(ids, stamps, cacheable, starts, titles)`` or None.
+    """The caller's newest ``limit`` owned rows: ``(root-tip pairs, titles)`` or None.
 
     The old release read could answer a short page while older rows of the caller's sat beyond its window. Root's
     rule (10 Dec) is that a page is complete: every human-facing row is considered, ownership is decided once, and
     the first ``limit`` owned ids are the page. An empty or short page is only answered when the store ends.
     """
-    execution = execution_subject(owner, provider, principal)
-    candidates = [provider + ':' + owner, principal]
-    if execution not in candidates: candidates.append(execution)
+    candidates = _principal_stamps(owner, provider, principal)
     with profile_db({'profile': profile}) as db:
         if not isinstance(db, session_store().StoreSessions): return None
         chain = _store_has_children(db)
@@ -1111,64 +1293,34 @@ def _principal_page(owner, provider, profile, include_hidden, limit, principal):
         found = _store_sql(db, statement, params)
     if found is None: return None
     if any('_reset_from' in (row[3] or '') for row in found): return None
-    stamps = {row[1]: row[2] for row in found}
-    owned = page_owned(owner, provider, profile, stamps, principal)
-    kept = [(row[1], row[5]) for row in found if row[1] in owned][:limit]
-    ids = [sid for sid, _ in kept]
-    starts = dict(kept)
-    titles = {row[1]: row[6] or '' for row in found}
-    # The page token carries the plugin's binding counter, so an execution-stamped page is safe to save: a new,
-    # removed or changed binding moves the token even though the profile's store did not move at all.
-    cacheable = not include_hidden
-    return ids, stamps, cacheable, starts, titles
+    owned = page_owned(owner, provider, profile, {row[0]: row[2] for row in found}, principal)
+    kept = [row for row in found if row[0] in owned][:limit]
+    return [(row[0],row[1]) for row in kept], [row[4] or '' for row in kept]
 
 
-def _principal_rows_sql(include_hidden, ids, starts, titles):
-    """The owned page's rows, previews and token parts by id, in the page's own order."""
-    from persistence.sqlite.conversation._store.sql_common import _sql_preview_raw, _sql_session_last_active
+def _principal_rows_sql(include_hidden, pairs, titles=None):
+    """The page and its cheap token use the same root columns and display at the same tip."""
+    from persistence.sqlite.conversation._store.sql_common import _sql_session_last_active
     where, params = _session_where(include_hidden)
-    recency = _sql_session_last_active('s')
-    preview = _sql_preview_raw('s.id')
-    suffix = ' AS _preview_raw'
-    if preview.endswith(suffix): preview = preview[:-len(suffix)]
-    # The row answers the chain's surfaced title; the token carries the tip's raw title, and the pool digest
-    # covers every ancestor, so a rename anywhere in the lineage still moves it.
+    recency = _sql_session_last_active('tip')
+    preview = _preview_sql('tip.id')
     part = _session_token_part('page', 'preview', 'raw_title')
-    pairs = json.dumps([[sid, starts.get(sid) or 0, titles.get(sid) or ''] for sid in ids], separators=(',', ':'))
-    statement = (f'WITH page AS (SELECT je.key AS ord,s.id,'
-                 f"COALESCE(json_extract(je.value,'$[2]'),s.title) AS title,s.title AS raw_title,"
-                 f's.user_id,s.source,s.created_source,s.model,s.pinned,'
-                 f's.archived,s.hidden,s.message_count,COALESCE(json_extract(je.value,\'$[1]\'),s.started_at) AS started_at,'
-                 f's.end_reason,s.parent_session_id,s.model_config,'
-                 f'{recency} AS last_active,{preview} AS preview '
-                 f'FROM json_each(?) je JOIN sessions s ON s.id=json_extract(je.value,\'$[0]\') '
-                 f'WHERE ' + ' AND '.join(where) + ') '
-                 f'SELECT page.id,page.title,page.user_id,page.source,page.created_source,page.model,page.pinned,'
-                 f'page.archived,page.hidden,page.message_count,page.started_at,page.end_reason,page.parent_session_id,'
-                 f'page.model_config,page.last_active,0 AS children,page.preview,{part} AS token_part,NULL AS lineage_root '
-                 'FROM page ORDER BY page.ord')
-    return statement, [pairs, *params]
-
-
-def _principal_token_sql(include_hidden, ids, starts):
-    """One row's worth of the change token for exactly the ids the page answered, in its order."""
-    from persistence.sqlite.conversation._store.sql_common import _sql_preview_raw, _sql_session_last_active
-    where, params = _session_where(include_hidden)
-    recency = _sql_session_last_active('s')
-    preview = _sql_preview_raw('s.id')
-    suffix = ' AS _preview_raw'
-    if preview.endswith(suffix): preview = preview[:-len(suffix)]
-    part = _session_token_part('page', 'preview')
-    pairs = json.dumps([[sid, starts.get(sid) or 0] for sid in ids], separators=(',', ':'))
-    statement = (f'WITH page AS (SELECT je.key AS ord,s.id,s.title AS title,'
-                 f's.user_id,s.source,s.created_source,s.model,s.pinned,'
-                 f's.archived,s.hidden,s.message_count,COALESCE(json_extract(je.value,\'$[1]\'),s.started_at) AS started_at,'
-                 f'{recency} AS last_active,{preview} AS preview '
-                 f'FROM json_each(?) je JOIN sessions s ON s.id=json_extract(je.value,\'$[0]\') '
-                 f'WHERE ' + ' AND '.join(where) + ') '
-                 f'SELECT group_concat(token_part,char(30)) FROM (SELECT {part} AS token_part FROM page '
-                 'ORDER BY page.ord)')
-    return statement, [pairs, *params]
+    values = json.dumps([(*pair, titles[i] if titles is not None else None) for i,pair in enumerate(pairs)])
+    statement = (f"WITH page AS (SELECT je.key AS ord,tip.id,s.id AS root_id,tip.title AS raw_title,"
+                 f"COALESCE(json_extract(je.value,'$[2]'),tip.title) AS title,"
+                 f"s.user_id,s.source,s.created_source,COALESCE(tip.model,s.model) AS model,s.pinned,"
+                 f"s.archived,s.hidden,tip.message_count,s.started_at,tip.end_reason,s.parent_session_id,"
+                 f"s.model_config,{recency} AS last_active,{preview} AS preview "
+                 f"FROM json_each(?) je JOIN sessions s ON s.id=json_extract(je.value,'$[0]') "
+                 f"JOIN sessions tip ON tip.id=json_extract(je.value,'$[1]') AND tip.user_id=s.user_id "
+                 f"WHERE " + ' AND '.join(where) + ') ')
+    if titles is None:
+        return (statement + f'SELECT group_concat(token_part,char(30)) FROM (SELECT {part} AS token_part '
+                'FROM page ORDER BY page.ord)'), [values, *params]
+    return (statement + 'SELECT page.id,page.title,page.user_id,page.source,page.created_source,page.model,page.pinned,'
+            'page.archived,page.hidden,page.message_count,page.started_at,page.end_reason,page.parent_session_id,'
+            f'page.model_config,page.last_active,0 AS children,page.preview,{part} AS token_part,NULLIF(page.root_id,page.id) '
+            'FROM page ORDER BY page.ord'), [values, *params]
 
 
 def _fresh_session_rows(owner, provider, profile, include_hidden, limit, principal=None):
@@ -1200,17 +1352,18 @@ def _fresh_principal_rows(owner, provider, profile, include_hidden, limit, princ
         if not session_store_ready(profile): return None
         page = _principal_page(owner, provider, profile, include_hidden, limit, principal)
         if page is None: return None
-        ids, stamps, cacheable, starts, titles = page
-        if not ids:
-            token = _principal_page_token(profile, include_hidden, owner, provider, principal, [], [], {})
+        pairs, titles = page
+        cacheable = not include_hidden
+        if not pairs:
+            token = _principal_page_token(profile, owner, provider, principal, [], [])
             return [], token, cacheable
-        statement, params = _principal_rows_sql(include_hidden, ids, starts, titles)
+        statement, params = _principal_rows_sql(include_hidden, pairs, titles)
         with profile_db({'profile': profile}) as db:
             if not isinstance(db, store.StoreSessions): return None
             found = _store_sql(db, statement, params)
-        if found is None or len(found) != len(ids): return None
+        if found is None or len(found) != len(pairs): return None
         rows, parts = _session_rows(found, profile)
-        token = _principal_page_token(profile, include_hidden, owner, provider, principal, ids, starts, parts)
+        token = _principal_page_token(profile, owner, provider, principal, pairs, parts)
         return rows, (token if cacheable else None), cacheable
     except Exception:
         logging.getLogger(__name__).debug('Beacon direct principal list refused this store', exc_info=True)
@@ -1262,16 +1415,14 @@ def _principal_pool_digest(profile, ids, stamps):
         return None
 
 
-def _principal_page_token(profile, include_hidden, owner, provider, principal, ids, starts, parts):
-    """The composite principal token: the page's own fields, the page's candidate pool, and the binding counter."""
+def _principal_page_token(profile, owner, provider, principal, pairs, parts):
+    """The composite principal token: the page's own fields, the candidate pool and the binding counter."""
     if isinstance(parts, (list, tuple)): parts = '\x1e'.join(parts)
-    execution = execution_subject(owner, provider, principal)
-    candidates = [provider + ':' + owner, principal]
-    if execution not in candidates: candidates.append(execution)
-    pool = _principal_pool_digest(profile, ids, candidates)
+    # Keep both compressed endpoints in the pool to catch changes to the continuation edge.
+    pool = _principal_pool_digest(profile, [root for root,tip in pairs if root==tip], _principal_stamps(owner, provider, principal))
     version = _binding_version()
     if pool is None or version is None: return None
-    return _fresh_token([json.dumps([parts, pool, str(version)], separators=(',', ':'))])
+    return _fresh_token([json.dumps([pairs, parts, pool, str(version)], separators=(',', ':'))])
 
 
 def session_token(profile, owner_stamp, include_hidden, limit, principal=None, rows=None):
@@ -1285,14 +1436,13 @@ def session_token(profile, owner_stamp, include_hidden, limit, principal=None, r
         if not owner or not provider or not session_store_ready(profile): return None
         if principal is not None:
             if rows is None: return None
-            ids = [row.get('stored_session_id') or row.get('id') for row in rows]
-            starts = {sid: row.get('started_at') or 0 for sid, row in zip(ids, rows)}
-            statement, params = _principal_token_sql(include_hidden, ids, starts)
+            pairs = [(row.get('_lineage_root_id') or row['id'],row['id']) for row in rows]
+            statement, params = _principal_rows_sql(include_hidden, pairs)
             with profile_db({'profile': profile}) as db:
                 found = _store_sql(db, statement, params)
             if found is None or len(found) != 1: return None
             parts = [found[0][0] or '']
-            return _principal_page_token(profile, include_hidden, owner, provider, principal, ids, starts, parts)
+            return _principal_page_token(profile, owner, provider, principal, pairs, parts)
         with profile_db({'profile': profile}) as db:
             chain = _store_has_children(db)
             statement, params = _session_page_sql(owner_stamp, include_hidden, limit, token_only=True, chain=chain)
@@ -1372,17 +1522,6 @@ def _facts(found):
     return int(count or 0), int(newest or 0), float(activity or 0.0)
 
 
-def slice_facts(profile):
-    """What this profile's store looks like right now, as ``listing_rows`` reports it: (rows, newest rowid, newest
-    activity), or None when it cannot be read."""
-    try:
-        if profile_store(profile) is None: return None
-        with profile_db({'profile': profile}) as db:
-            return None if db is None else _facts(_store_sql(db, SLICE_FACTS_SQL))
-    except Exception:
-        return None
-
-
 def slice_changed(profile, rows, owner_stamp, facts):
     """Whether anything a saved slice shows has moved since it was read at ``facts``: False only when it provably has not.
 
@@ -1444,8 +1583,8 @@ def _slice_row_moved(row, stamp, owner_stamp):
 def page_owned(owner, provider, profile, stamps, principal):
     """Which of a page's chats ``owns_row`` accepts, decided per stamp instead of per chat.
 
-    The owner's label and the caller's own principal need no lookup. A row stamped with the caller's execution
-    subject consults Beacon's bindings once for the whole page; only a chat with no recorded binding takes the
+    The owner's label and the caller's own principal need no lookup. Host and cron stamps consult Beacon's
+    bindings once for the whole page; only a host-stamped chat with no recorded binding takes the
     per-chat rule itself, which is where a prior call's provenance lives. Same rule, same refusals, one page.
     """
     label = provider + ':' + owner
@@ -1453,15 +1592,15 @@ def page_owned(owner, provider, profile, stamps, principal):
     if len(owned) == len(stamps): return owned
     # The execution subject is one signed parse; computing it per row cost ~0.06 ms x 197 on the demo's page.
     execution = execution_subject(owner, provider, principal)
-    candidates = {sid: stamp for sid, stamp in stamps.items() if sid not in owned and stamp == execution}
+    bound_stamps = (execution, session_store().CRON_PRINCIPAL_ID)
+    candidates = {sid: stamp for sid, stamp in stamps.items() if sid not in owned and stamp in bound_stamps}
     if not candidates: return owned
     mobile = sys.modules.get('beacon_mobile')
     if mobile is None: return owned
     bindings = mobile.native_conversations(owner, provider, profile, profile_fingerprint(profile), list(candidates), principal)
     for sid, stamp in candidates.items():
-        binding = (bindings or {}).get(sid)
-        if binding and binding.get('execution') in (stamp, principal, label): owned.add(sid)
-    rest = {sid: stamp for sid, stamp in candidates.items() if sid not in owned}
+        if _binding_owns_stamp((bindings or {}).get(sid),stamp,principal,label): owned.add(sid)
+    rest = {sid: stamp for sid, stamp in candidates.items() if sid not in owned and stamp == execution}
     if not rest: return owned
     # A prior call is the one provenance rule that needs more than a binding row: only a chat that has one can reach it.
     calls = mobile.prior_calls(owner, profile, list(rest), principal)
@@ -1490,10 +1629,161 @@ def principal_rows(owner, provider, profile, include_hidden, limit, principal):
                                                      SessionWindow(limit=max(limit * 2, 200)), compact_rows=True)
             rows = [entry.as_list_row() for entry in entries]
             page = [row for row in rows if (row.get('source') or '').strip().lower() not in denied][:limit]
-            owned = page_owned(owner, provider, profile, {row.get('id'): row.get('user_id') for row in page}, principal)
-            return [_list_row(row) for row in page if row.get('id') in owned]
+            owned = page_owned(owner, provider, profile, {row.get('_lineage_root_id') or row['id']: row.get('user_id') for row in page}, principal)
+            return [_list_row(row) for row in page if (row.get('_lineage_root_id') or row['id']) in owned]
     except Exception:
         return None
+
+
+# A row is a person's or the assistant's words only when Hermes typed it as none of its own lines, saved typed or not.
+SPOKEN_DISPLAY_KINDS = ('', 'steer', 'skill_invocation', 'content_refused', 'cron_delivery')
+HERMES_LINE_PREFIXES = ('[System:', '[System note', '[IMPORTANT: Background', '[Your active task list',
+                        '[Planning state preserved', '[ASYNC DELEGATION', '[OUT-OF-BAND', '[Runtime note:', '[SYSTEM]', 'Cronjob Response:')
+
+# What of a stored row says whose words it holds, and that its session is no helper: one can carry its parent's source, so its marks count too.
+SPOKEN_COLUMNS = 'm.role,m.display_kind,m.content,m.display_metadata,m._compressed_summary'
+NOT_A_HELPER = "INSTR(COALESCE(s.model_config,''),'_delegate_from')=0 AND COALESCE(s.created_source,'')<>'subagent'"
+
+
+# What tells a messenger chat several people share.
+MESSENGER_FACTS = ('source', 'chat_id', 'chat_type', 'thread_id', 'session_key')
+
+
+def _row_text(content):
+    """A stored row's words: the plain string, or the text parts of a turn saved as a list (a photo with its prompt)."""
+    content = str(content or '')
+    if not content.startswith('\x00json:'): return content
+    try: parts = json.loads(content[6:])
+    except ValueError: return content
+    return '\n'.join(p['text'] for p in parts if isinstance(p, dict) and isinstance(p.get('text'), str)) if isinstance(parts, list) else ''
+
+
+_FINAL_LOOP_MARKER = re.compile(r'(?im)^[^\S\r\n]*LOOP_COMPLETE\s*[.!]?\s*\Z')
+
+
+def visible_reply_words(text):
+    return _FINAL_LOOP_MARKER.sub('', text)
+
+
+def _spoken_words(role, kind, content, metadata, summary):
+    """The kind and the words of a stored row as Hermes' own chat shows them, or None when Hermes wrote it as one of its own lines."""
+    from session_rules.turns import project_compaction_message_for_display, steer_marker_text
+    metadata = json.loads(metadata or '{}')
+    shown = project_compaction_message_for_display({'role': role, 'content': _row_text(content), 'display_kind': kind,
+                                                    'display_metadata': metadata, '_compressed_summary': bool(summary)})
+    if shown is None: return None
+    kind, text = shown.get('display_kind') or '', shown['content']
+    # With a photo Hermes saves the turn's context behind his words in the same row, and the words alone as its "typed_ask".
+    typed = metadata.get('typed_ask') if role == 'user' and isinstance(metadata, dict) else None
+    if isinstance(typed, str) and typed.strip() and text.startswith(typed): text = typed
+    if kind == 'steer': text = steer_marker_text(text) or text
+    if role == 'assistant': text = visible_reply_words(text)
+    return (kind, text) if kind in SPOKEN_DISPLAY_KINDS and not text.lstrip().startswith(HERMES_LINE_PREFIXES) else None
+
+
+def _shown_cut(snippet, text, query):
+    """Hermes' cut of a row. Its index also covers what the chat does not show, as tool calls and the wording around a correction: a cut
+    from those gives way to one of the row's own words around a found word, and to None when no found word stands in them."""
+    found = re.findall(r'>>>(.*?)<<<', snippet, re.S)
+    if found and snippet.replace('>>>', '').replace('<<<', '').removeprefix('...').removesuffix('...') in text: return snippet
+    for word in found or re.findall(r'\w+', query):
+        at = re.search(re.escape(word), text, re.I)
+        if at:
+            begin, end = max(0, at.start() - 60), at.end() + 140
+            return f"{'...' if begin else ''}{text[begin:at.start()]}>>>{at.group()}<<<{text[at.end():end]}{'...' if len(text) > end else ''}"
+    return None
+
+
+# How many hits of one chat are shown, so a page of them reaches many chats.
+PER_CHAT = 3
+
+
+def search_messages(profile, query, limit, sources=None, exclude_sources=(), archived=False):
+    """The words said in the profile's chats that hold ``query``, best first and at most PER_CHAT of a chat; never those of a private chat or of
+    a helper. The reach is Hermes' own search: only the dashboard's verified owner gets here. LookupError when private chats cannot be told apart."""
+    if not query.strip() or profile_store(profile) is None: return []
+    from persistence.conversation.sessions import INTERNAL_LISTING_SOURCES
+    # Part of a word finds it, by the rule of Hermes' own search route; a single letter would find nearly every message, and slowly.
+    starts = ' '.join(word if len(word) == 1 or word.startswith('"') or word.endswith('*') else word + '*' for word in re.findall(r'"[^"]*"|\S+', query))
+    with profile_db({'profile': profile}) as db:
+        if db is None: raise LookupError('The conversation store is unavailable.')
+        # A helper's first row is the asking chat's own words, private ones too, and Hermes names no chat on it.
+        hidden = {*INTERNAL_LISTING_SOURCES, 'subagent', *(exclude_sources or ())}
+        results, chats, lines = {}, {}, {}
+        # Hermes cuts before anything is dropped here, and one long chat can fill its cut: a second look reaches the others.
+        # shortcut: one look more, so a chat with a thousand better hits still hides the rest.
+        for past, more in ((0, 200), (200, 800)):
+            found = db.store.search.search_messages(starts, source_filter=sources, exclude_sources=sorted(hidden), role_filter=['user', 'assistant'],
+                                                   limit=more, offset=past, fields=('id', 'session_id', 'role', 'snippet', 'timestamp', 'source'))
+            private = sys.modules['beacon_activity'].private_chats(sys.modules[__name__], profile, list({hit.session_id for hit in found}))
+            if private is None: raise LookupError('Private chats cannot be told apart on this Hermes.')
+            hits = [hit for hit in found if hit.session_id not in private]
+            rows = _store_sql(db, f"SELECT m.id,m.message_uid,{SPOKEN_COLUMNS} FROM messages m JOIN sessions s ON s.id=m.session_id "
+                                  f"WHERE m.id IN ({','.join('?' * len(hits))}) AND {NOT_A_HELPER}", [hit.message_id for hit in hits])
+            if rows is None: raise LookupError('Notes and helpers cannot be told apart on this Hermes.')
+            spoken = {number: (uid, *said) for number, uid, *row in rows if (said := _spoken_words(*row))}
+            for hit in hits:
+                if hit.message_id not in spoken: continue
+                uid, kind, text = spoken[hit.message_id]
+                snippet = _shown_cut(hit.snippet, text, query)
+                if snippet is None: continue
+                sid = hit.session_id
+                if sid not in chats:
+                    if len(results) == limit: continue
+                    # A compacted chat goes on under a newer id: that row is the chat the phone lists and opens.
+                    tip = db.resolve_resume_session_id(sid) or sid
+                    row = db.get_session(tip) or {}
+                    chats[sid] = (bool(row.get('archived') or row.get('hidden')), {'chat_id': tip, 'title': row.get('title') or '', 'created_source': row.get('created_source') or ''},
+                                  {key: row.get(key) for key in MESSENGER_FACTS} if row.get('chat_type') else None)
+                put_away, chat, messenger = chats[sid]
+                if put_away != archived: continue
+                # Hermes copies a compacted chat's last messages into its continuation, with their time, and repeats an unfinished request under its
+                # own id: one line for them, the newest row.
+                said = (chat['chat_id'], hit.role, hit.timestamp, text)
+                same = lines.setdefault(said, lines.get((chat['chat_id'], uid), said) if uid else said)
+                if uid: lines.setdefault((chat['chat_id'], uid), same)
+                if same in results and results[same]['id'] > hit.message_id: continue
+                if same not in results and (len(results) == limit or sum(kept['chat_id'] == chat['chat_id'] for kept in results.values()) == PER_CHAT): continue
+                results[same] = {'id': hit.message_id, 'session_id': sid, 'role': hit.role, 'snippet': snippet, 'timestamp': hit.timestamp,
+                                 'source': hit.source, 'kind': kind, **chat}
+                # The phone takes Hermes' own notes off the whole owner's row, as its chat does, and names who wrote it in a shared messenger chat.
+                # shortcut: a word only past 16000 characters of an owner's row is no hit on the phone; send the cut around the match if that shows.
+                if hit.role == 'user': results[same].update(text=text[:16000], **({'messenger': messenger} if messenger else {}))
+            if len(results) == limit or len(found) < more: break
+        return list(results.values())
+
+
+def messages_around(profile, message, each_side=5):
+    """The stored message with the words said just before and after it in its session, oldest first; for a message the phone's own history no
+    longer reaches. None when there is no such message, or it is a private chat's, a helper's or Hermes' own line."""
+    if profile_store(profile) is None: return None
+    from persistence.conversation.sessions import INTERNAL_LISTING_SOURCES
+    with profile_db({'profile': profile}) as db:
+        if db is None: raise LookupError('The conversation store is unavailable.')
+        found = _store_sql(db, "SELECT m.session_id,s.source,m.display_order FROM messages m JOIN sessions s ON s.id=m.session_id "
+                               f"WHERE m.id=? AND {NOT_A_HELPER}", [message])
+        if found is None: raise LookupError('Helpers cannot be told apart on this Hermes.')
+        if not found or found[0][1] in {*INTERNAL_LISTING_SOURCES, 'subagent'}: return None
+        sid, source, place = found[0]
+        # A compacted chat holds some messages twice; Hermes' own chat stands them in one place. A chat it never drew has no places yet.
+        by, place = ('m.id', message) if place is None else ('m.display_order', place)
+        private = sys.modules['beacon_activity'].private_chats(sys.modules[__name__], profile, [sid])
+        if private is None: raise LookupError('Private chats cannot be told apart on this Hermes.')
+        if sid in private: return None
+        def said(side, order, count):
+            # shortcut: tool calls and Hermes' own lines are left out after this cut; a long run of them shortens that side.
+            rows = _store_sql(db, f"SELECT m.id,m.timestamp,{by},{SPOKEN_COLUMNS} FROM messages m WHERE m.session_id=? AND m.role IN ('user','assistant') "
+                                  f"AND (m.active=1 OR m.compacted=1) AND {by}{side}? ORDER BY {by} {order},m.id=? DESC,m.active DESC,m.id DESC LIMIT 60", [sid, place, message])
+            shown = {}
+            for number, at, stands, *row in rows: shown.setdefault(stands, (number, at, row[0], _spoken_words(*row)))
+            return [{'id': number, 'role': role, 'display_kind': said[0], 'content': said[1][:16000], 'timestamp': at}
+                    for number, at, role, said in shown.values() if said and said[1].strip()][:count]
+        before = said('<=', 'DESC', each_side + 1)
+        if not before or before[0]['id'] != message: return None
+        tip = db.resolve_resume_session_id(sid) or sid
+        chat = db.get_session(tip) or {}
+        return {'chat_id': tip, 'title': chat.get('title') or '', 'source': chat.get('source') or source, 'messages': before[::-1] + said('>', 'ASC', each_side),
+                **({'messenger': {key: chat.get(key) for key in MESSENGER_FACTS}} if chat.get('chat_type') else {})}
 
 
 def conversation_list(owner, provider, profile, archived=False,principal=None,limit=200):
@@ -1580,7 +1870,6 @@ def mark_thread(owner, profile, stored):
 
 def _thread_mark_ids(owner, profile):
     """The chats the owner marked as threads in this profile. A read never creates or migrates the store, so a plugin that never marked one reads none."""
-    import sqlite3
     mobile = sys.modules.get('beacon_mobile')
     database = mobile.home() / 'plugin-data' / 'beacon' / 'mobile.sqlite' if mobile else None
     if database is None or not database.is_file(): return set()
@@ -1611,16 +1900,8 @@ def marked_threads(owner, profile, listed, marked=None):
 # reads: Hermes' own filters, its own order, and the cells a thread row shows.
 THREAD_COLUMNS = ('id','title','user_id','source','created_source','parent_session_id','archived','hidden',
                   'started_at','ended_at','end_reason','last_activity_at','model_config','session_key')
-THREAD_PAGE = 200  # the hard ceiling on a thread page, the same one /mobile/sessions and /mobile/history keep
+THREAD_PAGE = 200  # the hard ceiling on a thread page, the same one /mobile/history keeps
 _THREAD_READY = {}  # profile store path -> whether its sessions table has THREAD_COLUMNS
-
-
-def thread_recency():
-    """Hermes' own recency expression for a ``sessions s`` row: ``last_activity_at`` is a rate-limited heartbeat, so
-    the newest message counts too and a damaged cell is skipped. Imported, never re-derived: a Hermes that redefines
-    it is followed, and a Hermes without it cannot prove the list's order, so the fast read does not answer."""
-    from persistence.sqlite.conversation._store.sql_common import _sql_session_last_active
-    return _sql_session_last_active('s')
 
 
 def thread_store(profile):
@@ -1675,7 +1956,6 @@ def thread_statement(stamps, sources, denied, marks, limit, lineage=True):
     rows fill the caller's remaining window. Every unknown schema or JSON shape raises to the caller, which keeps
     the release-branch read.
     """
-    from persistence.sqlite._schema_ddl import _RESET_CHILD_SQL, _sql_json_extract
     from persistence.sqlite.conversation._store.sql_common import _LISTABLE_CHILD_SQL, _sql_session_last_active_by_id
     bind = lambda values: ','.join('?' * len(values))
     listable = _LISTABLE_CHILD_SQL.replace('{a}', 's')
@@ -1699,11 +1979,6 @@ def thread_statement(stamps, sources, denied, marks, limit, lineage=True):
             ORDER BY marked DESC,last_active DESC,s.started_at DESC,s.id DESC LIMIT ?)
         SELECT id,title,user_id,id AS root_id,marked FROM chosen ORDER BY last_active DESC,started_at DESC,id DESC"""
         return statement, [marks_json, *params, *sources, *sources, marks_json, limit]
-    child_filter = ("parent.end_reason='compression' "
-                    f"AND {_sql_json_extract('child.model_config','$._branched_from')} IS NULL "
-                    f"AND {_sql_json_extract('child.model_config','$._delegate_from')} IS NULL "
-                    f"AND NOT ({_RESET_CHILD_SQL.format(a='child')}) "
-                    "AND COALESCE(child.source,'')!='tool'")
     by_id = _sql_session_last_active_by_id('c.cur_id')
     statement = f"""WITH RECURSIVE
         chain(root_id,cur_id,depth) AS (
@@ -1714,7 +1989,7 @@ def thread_statement(stamps, sources, denied, marks, limit, lineage=True):
             FROM chain c
             JOIN sessions parent ON parent.id=c.cur_id
             JOIN sessions child ON child.parent_session_id=c.cur_id
-            WHERE c.depth<64 AND {child_filter}
+            WHERE c.depth<64 AND child.user_id=parent.user_id AND {_child_filter()}
         ),
         info AS (
             SELECT c.root_id,MAX(c.depth) AS depth,MAX({by_id}) AS last_active
@@ -1758,7 +2033,7 @@ def thread_page(owner, provider, profile, marked, principal=None, limit=THREAD_P
     One statement filtered by the caller's own owner stamps and Beacon's thread sources answers the page, and the
     caller's marked chats are answered by id beside it (Root, 10 Dec): a mark is taken first and a source row fills
     what is left of ``limit``, so a thread older than the newest page is still a thread. ``limit`` is the caller's own
-    ask, clamped to ``THREAD_PAGE`` — the same hard ceiling ``/mobile/sessions`` and ``/mobile/history`` keep, so no
+    ask, clamped to ``THREAD_PAGE`` — the same hard ceiling ``/mobile/history`` keeps, so no
     caller can be sent an unbounded body.
 
     It refuses — and the caller then reads the long way — wherever Hermes' own listing could answer differently: a
@@ -1770,8 +2045,7 @@ def thread_page(owner, provider, profile, marked, principal=None, limit=THREAD_P
         store = session_store()
         limit = THREAD_PAGE if not isinstance(limit, int) or limit < 1 else min(limit, THREAD_PAGE)
         if not thread_store(profile): return None
-        stamps = [provider + ':' + owner]
-        if principal is not None: stamps += [principal, execution_subject(owner, provider, principal)]
+        stamps = (provider + ':' + owner,) if principal is None else _principal_stamps(owner, provider, principal)
         denied = sorted({name.strip().lower() for name in INTERNAL_LISTING_SOURCES})
         with profile_db({'profile': profile}) as db:
             if not isinstance(db, store.StoreSessions): return None
@@ -1782,15 +2056,15 @@ def thread_page(owner, provider, profile, marked, principal=None, limit=THREAD_P
             found = _store_sql(db, *thread_statement(stamps, list(THREAD_SOURCES), denied, marked, window, lineage))
             if found is None: return None
         if principal is not None:
-            owned = page_owned(owner, provider, profile, {row[0]: row[2] for row in found}, principal)
-            found = [row for row in found if row[0] in owned][:limit]
+            owned = page_owned(owner, provider, profile, {row[3]: row[2] for row in found}, principal)
+            found = [row for row in found if row[3] in owned][:limit]
         return [{'id': row[0], 'title': row[1] or ''} for row in found]
     except Exception:
         logging.getLogger(__name__).debug('Beacon direct thread list refused this store', exc_info=True)
         return None
 POST_KIND = 'cron_delivery'
 # Hermes refuses a row while the thread's own turn runs or its context is being compressed; the post waits instead.
-POST_BUSY = ('SessionTurnLeaseLostError', 'SessionCompressionInProgressError')
+POST_BUSY = ('SessionTurnLeaseLostError', 'SessionCompressionInProgressError', 'TurnLeaseLost', 'CompressionInProgress')
 
 
 def threads(owner, provider, profile,principal=None,limit=THREAD_PAGE):
@@ -1809,7 +2083,7 @@ def threads(owner, provider, profile,principal=None,limit=THREAD_PAGE):
             if row.get('source') in THREAD_SOURCES or row.get('created_source') in THREAD_SOURCES or row['id'] in marked][:limit]
 
 
-def post(owner, provider, profile, stored, key, text, name):
+def post(owner, provider, profile, stored, key, text, name, job_id=''):
     """Record a scheduled result in an owned conversation, as Hermes records any result that arrives between turns.
 
     The row is a user turn labelled like Hermes' own cron mirror ("[Cron delivery: ...]"), so alternation holds and
@@ -1823,7 +2097,12 @@ def post(owner, provider, profile, stored, key, text, name):
         # A compressed thread continues under a new id; a row on the closed parent would be refused for good, as Hermes' own delivery rows are.
         try: target = db.resolve_resume_session_id(stored) or stored
         except Exception: target = stored
-        return add(target, key, '[Cron delivery: ' + name + ']\n' + text, POST_KIND, {'job': name})
+        if target != stored and delivery_root(db,target)!=stored:
+            raise LookupError('Native compression lineage not owned')
+        metadata = {'job': name}
+        if isinstance(job_id, str) and job_id.strip():
+            metadata['job_id'] = job_id.strip()[:160]
+        return add(target, key, '[Cron delivery: ' + name + ']\n' + text, POST_KIND, metadata)
 
 
 def provision(owner,provider,profile):
@@ -1836,28 +2115,23 @@ def provision(owner,provider,profile):
     return stored
 
 
-def adopt_unused(owner,provider,profile,stored,principal):
-    """Give the exact login Beacon's record of a conversation the host stamped for every login, while it holds nothing.
-
-    The host stamps a conversation made through a login with its owner subject, which proves no login. A Bot Chat whose
-    first open stopped before Beacon recorded it stays behind like that, empty; only such a row is adopted, never one
-    with history and never one stamped for another subject."""
+def adopt_host_stamped(owner,provider,profile,stored,principal,*,db=None,row=None,home=None,cron=False,conn=None):
+    """Only Hermes' exact-title answer or a matched phone admission may link a host-stamped chat."""
     if not principal: return False
-    execution=execution_subject(owner,provider,principal)
-    with profile_db({'profile':profile}) as db:
-        if db is None: raise RuntimeError('Native conversation store unavailable')
-        row=db.get_session(stored)
-        if not row or row.get('user_id')!=execution or row.get('message_count'):
-            return False
-        if isinstance(db,session_store().StoreSessions):
-            if db.get_messages(stored,include_inactive=True,limit=1):
-                return False
-        else:
-            count=getattr(db,'message_count',None)
-            if not callable(count) or count(stored):
-                return False
+    if db is None:
+        with profile_db({'profile':profile}) as db:
+            if db is None: raise RuntimeError('Native conversation store unavailable')
+            return adopt_host_stamped(owner,provider,profile,stored,principal,db=db,row=db.get_session(stored))
+    stamp=session_store().CRON_PRINCIPAL_ID if cron else execution_subject(owner,provider,principal)
+    if not row or row.get('user_id')!=stamp: return False
+    lineage=(stored,)
+    if row.get('parent_session_id') or row.get('end_reason')=='compression':
+        chain=db.store.lineage.lineage(stored) if isinstance(db,session_store().StoreSessions) else db.get_compression_lineage(stored)
+        if stored in chain: lineage=chain
     mobile=sys.modules.get('beacon_mobile')
-    return bool(mobile and bind_conversation(mobile,owner,provider,profile,stored,principal,execution,'legacy','adopt:'+stored))
+    kind='legacy' if stamp==principal else 'canonical'
+    return bool(mobile and bind_conversation(mobile,owner,provider,profile,stored,principal,stamp,kind,'adopt:'+stored,
+                                             home=home,adoption=lineage,conn=conn))
 
 
 def create(owner,provider,profile,principal=None,title='Beacon voice call',params=None,named=None):

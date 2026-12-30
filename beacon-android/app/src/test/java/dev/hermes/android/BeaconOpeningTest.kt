@@ -1,5 +1,6 @@
 package dev.hermes.android
 
+import dev.hermes.android.core.Scope
 import dev.hermes.android.data.ApiFailure
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -17,6 +18,17 @@ import java.io.File
  */
 class BeaconOpeningTest {
     private val earlier = "6c1d0b2a-9e8f-4a7b-b6c5-d4e3f2a1b0c9"
+
+    @Test fun aProvisionalProfilesRollbackKeepsThePageButNotTheProvisionalProfile() {
+        val before = AppState(tab = "Beacon", profile = "old", beaconOpening = true)
+        val settings = before.copy(tab = "More", morePage = "Appearance", profile = "provisional", beaconOpening = false)
+        val restored = restoredProfilePage(before, settings, Scope("https://hermes.example", "old-owner", "old"))
+        assertEquals("More", restored.tab)
+        assertEquals("Appearance", restored.morePage)
+        assertEquals("old", restored.profile)
+        assertEquals("old-owner", restored.owner)
+        assertFalse(restored.beaconOpening)
+    }
 
     @Test fun aCreateCutOffBeforeItsAnswerIsRepeatedWithItsOwnRequestId() {
         assertEquals("the same create, so Hermes returns the chat it made", earlier, beaconOpeningKept(BEACON_OPENING_REQUEST + earlier))
@@ -62,7 +74,7 @@ class BeaconOpeningTest {
         assertFalse(vm.contains("opening outcome is unknown"))
         val request = resolve.indexOf("val kept = beaconOpeningKept(readBeaconOpening(c.scope))")
         val marker = resolve.indexOf("app.cache.write(c.scope, \"beacon-opening\", BEACON_OPENING_REQUEST + request, true)")
-        val create = resolve.indexOf("c.post(\"/api/beacon/open\", open(request))")
+        val create = resolve.indexOf("it.post(\"/api/beacon/open\", open(request))")
         assertTrue("the marker names the request before the create goes out", request in 0 until marker && marker < create)
         assertTrue("the create carries it", resolve.contains("put(\"request_id\", request)"))
         assertTrue("only a kept id Hermes refused starts over, once", resolve.contains("if (kept == null || !beaconOpeningRetryRefused(e)) throw e"))

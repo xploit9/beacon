@@ -15,6 +15,7 @@ import kotlin.math.cos
 import kotlin.math.sin
 
 private const val DustCoreSpecks = 10
+internal fun dustCoreSpecksFor(tier: MotionTier): Int = if (tier == MotionTier.Calm) DustCoreSpecks / 2 else DustCoreSpecks
 
 /**
  * A turning core of gold dust: Beacon's one "working" glyph. It shows on the update step that is running, a Settings status that is
@@ -25,6 +26,7 @@ private const val DustCoreSpecks = 10
 @Composable
 fun BeaconDustCore(size: Dp, modifier: Modifier = Modifier, color: Color = MaterialTheme.colorScheme.primary) {
     val clock = rememberBeaconClock(rememberNativeMotionEnabled())
+    val specksCount = dustCoreSpecksFor(rememberMotionTier())
     val specks = remember { val random = kotlin.random.Random(11); FloatArray(DustCoreSpecks * 3) { random.nextFloat() } }
     Canvas(modifier.size(size)) {
         // Read the clock only here, so a frame redraws without recomposing.
@@ -33,7 +35,7 @@ fun BeaconDustCore(size: Dp, modifier: Modifier = Modifier, color: Color = Mater
         val unit = this.size.minDimension / 24.dp.toPx()
         drawCircle(color.copy(alpha = .16f), r)
         drawCircle(color.copy(alpha = .45f), r - .75.dp.toPx() * unit, style = Stroke(1.5.dp.toPx() * unit))
-        for (i in 0 until DustCoreSpecks) {
+        for (i in 0 until specksCount) {
             val orbit = r * (.32f + .5f * specks[i * 3])
             val angle = specks[i * 3 + 1] * 6.2832f + t * (1.2f + 1.4f * (1f - specks[i * 3]))
             val twinkle = .5f + .5f * (.5f + .5f * sin(t * 3.2f + specks[i * 3 + 2] * 6.2832f))

@@ -24,6 +24,21 @@ class ProactiveSettingsTest {
         assertEquals(9, body.length())
     }
 
+    @Test fun switchingOnCarriesTheAssistantsModelWhenTheWatchHasNoneOfItsOwn() {
+        val preferences = AppPreferences(assistantModel = "model", assistantProvider = "provider")
+        fun body(on: Boolean = true, record: JSONObject? = json("one_value" to true), with: AppPreferences = preferences) = proactiveSwitchBody(on, record, with)
+        fun keys(body: JSONObject) = body.keys().asSequence().toSet()
+
+        assertEquals("model", body().getString("model"))
+        assertEquals("provider", body().getString("provider"))
+        // "Profile default" is sent blank, so the older model does not stay.
+        assertEquals("", body(with = AppPreferences()).getString("model"))
+        assertEquals(setOf("enabled", "model", "provider"), keys(body(record = json("one_value" to true, "watch_model" to "model", "watch_provider" to "provider"))))
+        // Its own watch model, a 1.2.10 plugin, nothing read yet and switching off: the switch alone.
+        listOf(body(record = json("one_value" to true, "watch_model" to "own", "watch_provider" to "provider")), body(record = json()), body(record = null), body(on = false))
+            .forEach { assertEquals(setOf("enabled"), keys(it)) }
+    }
+
     @Test fun settingsValidationAcceptsOnlySupportedDeliveryIntervalsAndTimes() {
         fun valid(delivery: String = "notify", minutes: Int = 15, start: String = "22:00", end: String = "07:00") =
             proactiveSettingsValid(json("enabled" to true, "delivery" to delivery, "check_minutes" to minutes, "quiet_start" to start, "quiet_end" to end))
@@ -45,11 +60,11 @@ class ProactiveSettingsTest {
         val quiet = json("timezone" to "Asia/Dubai", "health" to json("state" to "quiet", "checked_at" to 1792497600L, "last_state" to "ok"))
         assertEquals(ProactiveHealthState.Quiet, proactiveHealthState(quiet, false))
         // 1792497600 is 20 Oct 2026, 16:00 in Dubai: not today, so it carries its day.
-        assertEquals("20 Oct, 16:00", proactiveLastCheck(quiet))
+        assertEquals("20 Oct, 16:00", proactiveLastCheck(quiet, locale = java.util.Locale.ROOT))
         val now = java.time.Instant.now().epochSecond
         assertEquals(java.time.Instant.ofEpochSecond(now).atZone(java.time.ZoneId.of("Asia/Dubai")).format(java.time.format.DateTimeFormatter.ofPattern("HH:mm")),
-            proactiveLastCheck(json("timezone" to "Asia/Dubai", "health" to json("state" to "ok", "checked_at" to now))))
-        assertEquals(null, proactiveLastCheck(json("health" to json("state" to "unknown"))))
+            proactiveLastCheck(json("timezone" to "Asia/Dubai", "health" to json("state" to "ok", "checked_at" to now)), locale = java.util.Locale.ROOT))
+        assertEquals(null, proactiveLastCheck(json("health" to json("state" to "unknown")), locale = java.util.Locale.ROOT))
     }
 
     @Test fun learnedNotesIgnoreBlankEntriesAndMissingLists() {

@@ -103,22 +103,22 @@ class SignInRetiredDeviceTest {
         }
     }
 
-    /** Waits for the sign-in step the setup shows; the failure names what the screen still says. */
+    /** Waits for the signed-out bar over the chat; the failure names what the screen still says. */
     private fun awaitSignInPrompt(vm: BeaconViewModel, fixture: NativeExperienceFixture, from: Long, withinMs: Long, label: String) {
         val deadline = from + withinMs
         while (android.os.SystemClock.elapsedRealtime() < deadline) {
             compose.waitForIdle()
-            if (vm.ui.value.setupWizard && !vm.ui.value.authenticated) break
+            if (vm.ui.value.signInLapsed) break
             android.os.SystemClock.sleep(100)
         }
         val ui = vm.ui.value
         val waited = android.os.SystemClock.elapsedRealtime() - from
-        println("SIGNIN_RETIRED $label prompt=${ui.setupWizard && !ui.authenticated} after=${waited}ms status='${vm.chat.value.status}' error='${ui.error}' " +
+        println("SIGNIN_RETIRED $label prompt=${ui.signInLapsed} after=${waited}ms status='${vm.chat.value.status}' error='${ui.error}' " +
             "requestsAfterMove=${fixture.requests.drop(afterMove).map { it.string("path") }}")
         assertTrue("$label: no sign-in prompt within ${withinMs}ms (authenticated=${ui.authenticated} wizard=${ui.setupWizard} status='${vm.chat.value.status}' error='${ui.error}' " +
             "requests after the move=${fixture.requests.drop(afterMove).map { it.string("path") }})",
-            ui.setupWizard && !ui.authenticated)
-        compose.onNodeWithTag("setup-signin", useUnmergedTree = true).assertIsDisplayed()
+            ui.signInLapsed)
+        compose.onNodeWithTag("signin-lapsed-bar", useUnmergedTree = true).assertIsDisplayed()
     }
 
     /** As seen live: the agent-phone page read (BeaconViewModel.prefetchAgentPhone, on a detached copy of the app's client) meets the refusal first. */

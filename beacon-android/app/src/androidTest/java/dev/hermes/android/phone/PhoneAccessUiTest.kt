@@ -47,8 +47,13 @@ import androidx.compose.ui.unit.dp
 import androidx.test.platform.app.InstrumentationRegistry
 import dev.hermes.android.BeaconApplication
 import dev.hermes.android.BeaconTheme
+import dev.hermes.android.agentphone.AgentApprovals
+import dev.hermes.android.agentphone.ApprovalLink
+import dev.hermes.android.data.AgentPhoneAnswer
+import dev.hermes.android.data.AgentPhoneEndpoint
 import dev.hermes.android.ui.NativeLocalization
 import dev.hermes.android.ui.PhoneAccessBody
+import org.json.JSONObject
 import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -68,18 +73,20 @@ class PhoneAccessUiTest {
     private val logBefore = log.recent().reversed()
 
     @Before fun setUp() {
+        AgentApprovals.testLink = ApprovalLink("phone-access-ui-${System.nanoTime()}", object : AgentPhoneEndpoint {
+            override suspend fun call(method: String, route: String, body: JSONObject?, timeoutMillis: Long) = AgentPhoneAnswer(404, JSONObject())
+        })
         PhoneCapability.entries.forEach { PhoneAccess.setSwitchedOn(context, it, false) }
         PhoneAccess.setHermesAllowed(context, false)
-        PhoneAccess.setAskBeforeHermesReads(context, true)
-        PhoneAccess.setAskBeforeHermesActs(context, true)
+        PhoneAccess.setApprovalChoice(context, ApprovalChoice.Always)
         log.clear()
     }
 
     @After fun tearDown() {
+        AgentApprovals.testLink = null
         before.forEach { (capability, on) -> PhoneAccess.setSwitchedOn(context, capability, on) }
         PhoneAccess.setHermesAllowed(context, hermesBefore.first)
-        PhoneAccess.setAskBeforeHermesReads(context, hermesBefore.second)
-        PhoneAccess.setAskBeforeHermesActs(context, actsBefore)
+        PhoneAccess.setApprovalChoice(context, ApprovalChoice.of(hermesBefore.second, actsBefore))
         log.clear()
         logBefore.forEach(log::add)
     }
@@ -156,7 +163,7 @@ class PhoneAccessUiTest {
                 if (permission == Manifest.permission.CALL_PHONE) PackageManager.PERMISSION_GRANTED
                 else super.checkPermission(permission, pid, uid)
         }
-        if (language == "ar") (context.applicationContext as BeaconApplication).readTranslations()
+        if (language == "ar") (context.applicationContext as BeaconApplication).readTranslations(language)
         val direction = if (language == "ar") LayoutDirection.Rtl else LayoutDirection.Ltr
         compose.setContent {
             NativeLocalization(language) {

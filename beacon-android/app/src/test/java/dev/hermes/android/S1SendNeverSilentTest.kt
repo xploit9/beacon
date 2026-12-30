@@ -19,12 +19,6 @@ class S1SendNeverSilentTest {
         return vm.substring(start, vm.indexOf("\n    fun cancel()", start))
     }
 
-    @Test fun aTapOnTheBoxSendTakesOverARunningDrainInsteadOfReturningSilently() {
-        val drain = drainSource()
-        assertFalse("no bare return while a drain runs", drain.contains("if (queueDrains[scope.key]?.isActive == true) return\n"))
-        assertTrue("the owner's tap (or a proven turn end, steer-129) cancels the passive drain and runs its own", drain.contains("if (explicit || ended) it.cancel() else return"))
-    }
-
     /**
      * The turn look's own socket resumed the chat, so Hermes sends it every frame of the turn, and the stream runs on a copy of its own: after a
      * successful attach the look's socket stayed open until 256 frames overflowed it, or for good after a short turn (one per follow).
@@ -65,16 +59,19 @@ class S1SendNeverSilentTest {
         val module = requireNotNull(listOf(".", "app", "beacon-android/app").map { File(it) }.firstOrNull { File(it, "src/main/assets/native-locales.json").isFile })
         val vm = File(module, "src/main/java/dev/hermes/android/BeaconViewModel.kt").readText().replace("\r\n", "\n")
         val send = vm.substring(vm.indexOf("    fun send(queued: QueuedMessage? = null"), vm.indexOf("val model = queued?.model ?: _chat.value.raw.string(\"model\")"))
-        val stop = send.substring(send.indexOf("if (!request.current() || !foreground || queued != null && !queuedMayWrite()) {"))
+        val stop = send.substring(send.indexOf("if (!request.current() || !foreground && ownsBox || queued != null && !queuedMayWrite()) {"))
         assertTrue("a direct send stopped here waits in the box and goes by itself", stop.contains("else try { returnUnsentWords(scope, send, offline = true, slash = slash) }"))
-        assertTrue("and the chat says so", stop.contains("notice(\"Couldn't send it now. It's in the queue.\")"))
+        assertTrue("the original foreground visit says why its send is waiting",
+            stop.contains("if (request.current() && foreground) notice(\"Couldn't send it now. It's in the queue.\") else drainOfflineOutbox()"))
+        assertTrue("the send's marker clears even when the same chat was selected again",
+            stop.contains("if (sourceScope == scope && _chat.value.uncertain == send.id)"))
         val unsent = vm.substring(vm.indexOf("private suspend fun returnUnsentWords("), vm.indexOf("private suspend fun queueOffline("))
         assertFalse("never back into the composer", unsent.contains("toComposer"))
         assertTrue("only the Beacon-off page, which says why with its Retry (G3H), keeps them in the composer",
             unsent.contains("back = page && ") && vm.contains("returnUnsentWords(scope, send, offline, page = sendFailureView(e) == SendFailureView.BeaconOffPage, gone = gone, slash = slash)"))
-        assertTrue("words the send still held leave the composer after durable save", unsent.contains("if (composerEdits == edits &&") &&
-            unsent.contains("leaves && textUnchanged && filesUnchanged") &&
-            unsent.contains("_composer.value = TextFieldValue(next.text, TextRange(next.selectionEnd))"))
+        assertTrue("the claimed receipt already took the draft", unsent.contains("if (send.composerTaken || unconfirmed) return box"))
+        assertTrue("otherwise the waiting row is visible before the live draft is settled",
+            unsent.indexOf("queued = state.queued + item") in 0 until unsent.indexOf("releaseSentComposer(current, remainder(current, open = true))"))
     }
 
     /**
@@ -99,14 +96,15 @@ class S1SendNeverSilentTest {
         assertTrue("the setter closes the client it replaces", setter.contains("if (previous != null && previous !== value && previous !== settingsClient && !ownSendsOnTheirWay.containsKey(previous)) previous.closeNative()"))
         assertTrue("after the new one is in place", setter.indexOf("field=value") < setter.indexOf("previous.closeNative()"))
         // R3's case: a new chat's first send rides that client; closing it under the send lost the answer and left the message unknown for good.
-        assertTrue("a send on it holds the close", vm.contains("if (c === active) { ownHeld = true; ownSendsOnTheirWay.merge(c, 1, Int::plus) }\n            val o = c.post(\"/api/chat/start\""))
+        assertTrue("a send on it holds the close", vm.contains("if (c === active) { ownHeld = true; ownSendsOnTheirWay.merge(c, 1, Int::plus) }\n                val o = c.post(\"/api/chat/start\""))
         assertEquals("and lets go once answered or failed", 2, vm.split("if (ownHeld) { ownHeld = false; ownSendDone(c) }").size - 1)
-        assertTrue("closing it then if it was replaced", vm.contains("== null && c !== client && c !== settingsClient) c.closeNative()"))
+        assertTrue("closing the replaced client once no send or stream needs it",
+            vm.contains("== null &&\n            c !== client && c !== settingsClient && streamClients.values.none { it === c }) c.closeNative()"))
     }
 
     @Test fun theTapsTurnLookIsBoundedAndATimeoutSaysWhy() {
         val drain = drainSource()
-        assertTrue("the explicit look has its own bound", drain.contains("withTimeoutOrNull(if (explicit) EXPLICIT_DRAIN_LOOK_MS else Long.MAX_VALUE)"))
+        assertTrue("the explicit look has its own bound", drain.contains("withTimeoutOrNull(if (explicit || sendIfHeld && _chat.value.queueHeld) EXPLICIT_DRAIN_LOOK_MS else Long.MAX_VALUE)"))
         assertTrue("a look that did not answer counts as unreachable, which the tap says", drain.contains("val unreachable = !looked"))
         assertTrue(EXPLICIT_DRAIN_LOOK_MS in 5_000L..15_000L)
     }

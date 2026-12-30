@@ -52,7 +52,8 @@ class ReattachRunTest {
         val prompt = json("role" to "user", "row_id" to 51, "display_metadata" to json("submission_id" to "ours"))
         val reply = json("role" to "assistant", "row_id" to 52, "text" to "Saved answer")
         assertTrue(recoveredReplySaved(shown, listOf(prompt, reply)))
-        assertFalse(recoveredReplySaved(shown.copy(acknowledgedPrompt = "ours" to "41"), listOf(prompt, reply)))
+        // Summarizing writes the kept messages again under new row numbers: the send's own id decides.
+        assertTrue(recoveredReplySaved(shown.copy(acknowledgedPrompt = "ours" to "41"), listOf(prompt, reply)))
         assertFalse(recoveredReplySaved(shown, listOf(prompt.put("display_metadata", json("submission_id" to "another")), reply)))
     }
 

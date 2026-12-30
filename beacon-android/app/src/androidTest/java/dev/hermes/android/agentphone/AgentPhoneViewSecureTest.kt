@@ -21,7 +21,12 @@ import java.util.concurrent.TimeUnit
 class AgentPhoneViewSecureTest {
     private val app get() = InstrumentationRegistry.getInstrumentation().targetContext.applicationContext as Application
 
-    @Test fun theWindowIsSecureAndKeptOnBeforeAnyContent() {
+    @Test fun aBlockedWindowIsSecureAndKeptOnBeforeAnyContent() = opens(blocked = true)
+
+    /** Row 315, the owner's decision: the phone itself may be captured. */
+    @Test fun thePhoneMayBeCapturedWhileNothingBlocksIt() = opens(blocked = false)
+
+    private fun opens(blocked: Boolean) {
         // onActivityCreated is dispatched from inside Activity.onCreate (super.onCreate), before setContent: whatever the window has
         // then, it had before its first frame of content.
         var flagsAtCreate = -1
@@ -41,22 +46,25 @@ class AgentPhoneViewSecureTest {
             override fun onActivitySaveInstanceState(activity: Activity, outState: Bundle) = Unit
             override fun onActivityDestroyed(activity: Activity) = Unit
         }
+        val before = blockScreenshots
+        setBlockScreenshots(blocked)
         app.registerActivityLifecycleCallbacks(watch)
         try {
             ActivityScenario.launch(AgentPhoneActivity::class.java).use { scenario ->
                 assertTrue(created.await(10, TimeUnit.SECONDS))
-                assertTrue("FLAG_SECURE before content", flagsAtCreate and WindowManager.LayoutParams.FLAG_SECURE != 0)
+                assertEquals("FLAG_SECURE before content", blocked, flagsAtCreate and WindowManager.LayoutParams.FLAG_SECURE != 0)
                 assertTrue("FLAG_KEEP_SCREEN_ON before content", flagsAtCreate and WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON != 0)
                 assertEquals("no content yet when the flags were checked", 0, childrenAtCreate)
                 scenario.onActivity { activity ->
                     val flags = activity.window.attributes.flags
-                    assertTrue(flags and WindowManager.LayoutParams.FLAG_SECURE != 0)
+                    assertEquals(blocked, flags and WindowManager.LayoutParams.FLAG_SECURE != 0)
                     assertTrue(flags and WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON != 0)
                     assertTrue("the view has its content now", (activity.findViewById<ViewGroup>(android.R.id.content)?.childCount ?: 0) > 0)
                 }
             }
         } finally {
             app.unregisterActivityLifecycleCallbacks(watch)
+            setBlockScreenshots(before)
         }
     }
 

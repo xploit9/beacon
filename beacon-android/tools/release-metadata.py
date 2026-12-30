@@ -13,6 +13,8 @@ import sys
 import uuid
 
 MAX_APK_BYTES = 256 * 1024 * 1024
+# 279: the metadata names the plugin commit a release installs, and only a full lowercase id is a commit.
+COMMIT_SHA = re.compile(r'[0-9a-f]{40}')
 
 
 class ReleaseMetadataError(ValueError):
@@ -78,7 +80,7 @@ def _plugin_version():
     raise ReleaseMetadataError('The Beacon plugin version is invalid.')
 
 
-def metadata_for_apk(apk_path, aapt, apksigner):
+def metadata_for_apk(apk_path, aapt, apksigner, plugin_commit):
     apk=Path(apk_path).expanduser()
     if not apk.is_file() or apk.is_symlink(): raise ReleaseMetadataError('Choose a built stable APK file.')
     size=apk.stat().st_size
@@ -93,6 +95,8 @@ def metadata_for_apk(apk_path, aapt, apksigner):
     if version_code<=20 or not re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9._-]{0,63}',version_name):
         raise ReleaseMetadataError('The stable APK version is invalid.')
     if len(digests)!=1: raise ReleaseMetadataError('The stable APK must have one verified signing identity.')
+    if not COMMIT_SHA.fullmatch(str(plugin_commit)):
+        raise ReleaseMetadataError('The plugin commit is not a full 40-character commit id.')
     # One release version: the APK and the Beacon plugin it ships with are always published under the same number.
     plugin_version=_plugin_version()
     if version_name!=plugin_version:
@@ -106,6 +110,7 @@ def metadata_for_apk(apk_path, aapt, apksigner):
         'certificate_sha256':digests[0].lower(),
         'sha256':_sha256(apk),
         'size_bytes':size,
+        'plugin_commit':plugin_commit,
     }
 
 
@@ -140,11 +145,11 @@ def _atomic_write(destination, content):
         except FileNotFoundError: pass
 
 
-def write_release_metadata(apk_path, output_dir=None, *, aapt=None, apksigner=None):
+def write_release_metadata(apk_path, output_dir=None, *, aapt=None, apksigner=None, plugin_commit):
     source=Path(apk_path).expanduser()
     if source.is_symlink(): raise ReleaseMetadataError('Choose a built stable APK file.')
     apk=source.resolve(strict=True)
-    metadata=metadata_for_apk(apk,find_tool('aapt',aapt),find_tool('apksigner',apksigner))
+    metadata=metadata_for_apk(apk,find_tool('aapt',aapt),find_tool('apksigner',apksigner),plugin_commit)
     output=Path(output_dir).expanduser() if output_dir else apk.parent
     output.mkdir(parents=True,exist_ok=True)
     artifact=output/metadata['artifact_filename']
@@ -161,9 +166,10 @@ def main(argv=None):
     parser.add_argument('--output-dir',type=Path,help='asset output directory (defaults to the APK directory)')
     parser.add_argument('--aapt',help='Android aapt executable; defaults to ANDROID_SDK_ROOT build-tools')
     parser.add_argument('--apksigner',help='Android apksigner executable; defaults to ANDROID_SDK_ROOT build-tools')
+    parser.add_argument('--plugin-commit',required=True,help='commit of the Beacon plugin this release installs (40 hex digits)')
     args=parser.parse_args(argv)
     try:
-        artifact,manifest,_=write_release_metadata(args.apk,args.output_dir,aapt=args.aapt,apksigner=args.apksigner)
+        artifact,manifest,_=write_release_metadata(args.apk,args.output_dir,aapt=args.aapt,apksigner=args.apksigner,plugin_commit=args.plugin_commit.lower())
     except (OSError,ReleaseMetadataError):
         parser.error('Could not create release metadata. Check the stable APK and Android signing tools.')
     print(f'Created {artifact.name} and {manifest.name}')

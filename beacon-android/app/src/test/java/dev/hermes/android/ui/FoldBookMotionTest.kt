@@ -169,6 +169,52 @@ class FoldBookMotionTest {
         assertEquals(after(List(30) { .016f }), after(List(4) { .12f }), .01f)
     }
 
+    /** Row 149, the owner's Honor: a fold gives angles, an unfold gives none and flat is never reported. */
+    @Test fun theListStandsBesideOnlyWhereTheHingeIsHeldAndEachWayOutIsEnough() {
+        val hold = FoldHold { log += it }
+        fun stop(degrees: Float, wait: Long = 900): Boolean { hold.angle(degrees, now); now += wait; hold.rest(now); return hold.held }
+        now += 5_000; hold.rest(now)
+        assertFalse("half open with no reading is no book", hold.held)
+        listOf(148f, 130f, 114f).forEach { assertFalse("passing $it", stop(it, 200)) }
+        assertFalse("not yet at rest", stop(110f, 600))
+        assertTrue("a hand's tremble is rest", stop(111f, 300))
+        assertTrue("moving on part way keeps it", stop(75f, 0))
+        assertTrue("150 is still held", stop(150f, 0))
+        assertFalse("opened", stop(151f))
+        assertFalse("a tremble at the end is no rest", stop(149f))
+        assertFalse("too far shut to use", stop(56f))
+        assertTrue(stop(60f))
+
+        hold.sendAway()
+        assertFalse("sent away while still held", stop(62f))
+        assertFalse("and while it moves on", stop(80f))
+        assertFalse("flat, unsaid, then folded again: passing", stop(140f, 100))
+        assertTrue("the next fold from flat", stop(100f))
+        hold.flat()
+        assertFalse(hold.held)
+        now += 5_000; hold.rest(now)
+        assertFalse("flat waits for a new reading", hold.held)
+        assertEquals(listOf("list beside, held at 110", "list gone, at 151", "list beside, held at 60", "list gone, sent away", "list beside, held at 100", "list gone, flat"), log)
+        log.forEach { assertEquals(it, AppLog.redacted(it)) }
+    }
+
+    /** The list held at 100 and sent away there, then the hinge as given; whether the list is back once it rests. */
+    private fun backAfterSentAway(vararg degrees: Float): Boolean {
+        val hold = FoldHold()
+        hold.angle(100f, now); now += 900; hold.rest(now)
+        assertTrue(hold.held)
+        hold.sendAway()
+        degrees.forEach { now += 5_000; hold.angle(it, now) }
+        now += 900; hold.rest(now)
+        return hold.held
+    }
+
+    @Test fun openedWiderAfterBeingSentAwayTheListStaysAway() = assertFalse(backAfterSentAway(125f))
+    @Test fun openedWiderAndFoldedAgainTheListIsBack() = assertTrue(backAfterSentAway(125f, 110f))
+    /** The owner's phone is silent while it opens. */
+    @Test fun afterASilentOpeningTheNextFoldBringsTheListBack() = assertTrue(backAfterSentAway(140f, 105f))
+    @Test fun foldedFurtherAfterBeingSentAwayTheListStaysAway() = assertFalse(backAfterSentAway(80f))
+
     @Test fun theLogLineIsAFoldRowTheAppLogKeepsWhole() {
         assertTrue("fold" in AppLog.EVENTS)
         listOf("unfold hinge 34-180", "fold posture, no hinge sensor", "fold posture, hinge quiet").forEach { assertEquals(it, AppLog.redacted(it)) }

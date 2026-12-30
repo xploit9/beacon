@@ -1,8 +1,13 @@
 package dev.hermes.android.agentphone
 
-import dev.hermes.android.phone.PhoneDayName
+import dev.hermes.android.core.rows
+import dev.hermes.android.core.sessionRowId
+import dev.hermes.android.core.string
+import dev.hermes.android.data.AgentPhoneRecentTask
 import dev.hermes.android.phone.PhoneLine
-import dev.hermes.android.phone.phoneDayName
+import dev.hermes.android.phone.groupActivityByDay
+import dev.hermes.android.share.shortcutChatInIndex
+import org.json.JSONObject
 import java.time.Instant
 import java.time.LocalDate
 import java.time.ZoneId
@@ -132,18 +137,47 @@ internal fun filterLog(rows: List<AgentPhoneLogRow>, filter: LogFilter, text: (A
 /** One day of the list, its rows newest first. */
 internal data class LogDay(val day: LocalDate, val rows: List<AgentPhoneLogRow>)
 
-internal fun groupLogByDay(rows: List<AgentPhoneLogRow>, zone: ZoneId): List<LogDay> {
-    val days = ArrayList<LogDay>()
-    for (row in rows) {
-        val day = Instant.ofEpochMilli(row.atMillis).atZone(zone).toLocalDate()
-        val last = days.lastOrNull()
-        if (last != null && last.day == day) days[days.lastIndex] = last.copy(rows = last.rows + row) else days += LogDay(day, listOf(row))
+/** Rows from one task, or one chat when the plugin did not record a task, newest first. */
+internal data class ActivityFold(val session: String, val task: String, val rows: List<AgentPhoneLogRow>)
+
+/** Folds non-adjacent rows too; groups keep the newest row's place while old rows with empty ids remain singletons. */
+internal fun foldAgentActivity(rows: List<AgentPhoneLogRow>): List<ActivityFold> {
+    val grouped = linkedMapOf<String, MutableList<AgentPhoneLogRow>>()
+    rows.sortedByDescending { it.seq }.forEachIndexed { index, row ->
+        val session = row.session.trim()
+        val task = row.task.trim()
+        val key = when {
+            task.isNotEmpty() -> "t\u0000$session\u0000$task"
+            session.isNotEmpty() -> "c\u0000$session"
+            else -> "r\u0000$index\u0000${row.seq}"
+        }
+        grouped.getOrPut(key) { mutableListOf() }.add(row)
     }
-    return days
+    return grouped.values.map { list ->
+        val first = list.first()
+        ActivityFold(first.session.trim(), first.task.trim(), list)
+    }
 }
 
-/** Today, Yesterday or a date, as Phone access's list names its days. */
-internal fun logDayName(day: LocalDate, today: LocalDate): PhoneDayName = phoneDayName(day, today)
+/** What a group is called: the task given from this phone in its own words, else the chat's title (the assistant's own chat goes by its
+ *  name); null when neither is known here. [opens]: Beacon can open that chat. */
+internal class ActivityNames(private val index: JSONObject? = null, tasks: List<AgentPhoneRecentTask> = emptyList(),
+                             private val assistantChat: String = "", private val assistantName: String = "") {
+    private val given = tasks.flatMap { task -> task.ids.map { GIVEN_TASK + it to task.text } }.toMap()
+    private val titles = index?.rows("sessions").orEmpty().associate { sessionRowId(it) to it.string("title").trim() }
+
+    fun of(fold: ActivityFold): String? = given[fold.task]
+        ?: assistantName.takeIf { fold.session.isNotEmpty() && fold.session == assistantChat }
+        ?: titles[fold.session]?.takeIf(String::isNotEmpty)
+
+    fun opens(fold: ActivityFold): Boolean = shortcutChatInIndex(fold.session, index, assistantChat) != null
+}
+
+/** How the plugin writes the id of a task given from the phone page. */
+private const val GIVEN_TASK = "mobile-phone-"
+
+internal fun groupLogByDay(rows: List<AgentPhoneLogRow>, zone: ZoneId): List<LogDay> =
+    groupActivityByDay(rows, zone, AgentPhoneLogRow::atMillis).map { (day, group) -> LogDay(day, group) }
 
 /** The list's fixed words that reach uiText through a variable. */
 internal val AgentPhoneLogWords: List<String> by lazy {

@@ -102,7 +102,7 @@ class VoiceContinuationLiveTest {
             save("qa_guard"); qa()
             save("draft_guard"); check(vm.composer.value.text.isBlank() && vm.attachments.value.isEmpty())
             val voice = VoiceKeyStore(app)
-            val previousVoice = voice.settings()
+            val previousVoice = voice.settings(scope.profile)
             save("voice_guard"); check(voice.hasKey("grok"))
             suspend fun recipient(sourceHint: String? = null): String? {
                 current(); save("recipient_status")
@@ -219,7 +219,7 @@ class VoiceContinuationLiveTest {
                 }
             }
             try {
-                voice.setSelection(voice.settings("grok"))
+                voice.setSelection(scope.profile, voice.settings(scope.profile, "grok"))
                 val previous = vm.chat.value.sessionId
                 val chatBody = liveTestChatBody(client, "Voice continuation $runId")
                 withContext(Dispatchers.Main.immediate) { vm.newChat(chatBody) }.join()
@@ -234,7 +234,7 @@ class VoiceContinuationLiveTest {
                     val binding = draft.nativeSession(session)
                     check(binding.scope == scope && binding.storedSessionId == session && binding.runtimeSessionId == session)
                     check(draft.nativeTurnLease(session, session).authority)
-                    val snapshot = draft.nativeSessionSnapshot()
+                    val snapshot = draft.nativeSessionSnapshot().put("messages", draft.get("/api/session", mapOf("session_id" to session)).getJSONArray("messages"))
                     check(nativeSessionBinding(scope, snapshot) == binding && snapshot.opt("running") == false)
                     val messages = snapshot.getJSONArray("messages")
                     check(snapshot.opt("message_count") is Number && snapshot.optDouble("message_count") == messages.length().toDouble() && snapshot.rows("messages").size == messages.length())
@@ -373,7 +373,7 @@ class VoiceContinuationLiveTest {
                 val notice = checkNotNull(invitation); val event = notice.getString("event_id"); id("qa_callback_event", event)
                 val source = notice.getString("source_ref")
                 check(source.isNotBlank() && (initialSource == null || source == initialSource) && notice.string("profile") == scope.profile && notice.string("owner_id") == scope.owner && notice.string("conversation_id") == session)
-                requireIncomingRoute(notice, source, scope.profile); evidence.put("callback_invitation", true); save("callback_invitation")
+                requireIncomingRoute(notice, source, scope.profile, scope.origin); evidence.put("callback_invitation", true); save("callback_invitation")
                 // The first notice also establishes the local source binding; the invitation store only
                 // permits this source after that binding exists, so verify the recipient before waiting.
                 check(recipient(source) == source)
@@ -432,8 +432,8 @@ class VoiceContinuationLiveTest {
                 }
                 // Calls/jobs/answered invitations have no per-record public purge API; leave their exact QA IDs for Root.
                 evidence.put("cleanup_pending", true).put("status", if (complete) "passed_with_cleanup_pending" else "failed_or_blocked")
-                voice.setSelection(previousVoice)
-                check(voice.settings() == previousVoice)
+                voice.setSelection(scope.profile, previousVoice)
+                check(voice.settings(scope.profile) == previousVoice)
                 save(evidence.string("phase"))
             }
         }

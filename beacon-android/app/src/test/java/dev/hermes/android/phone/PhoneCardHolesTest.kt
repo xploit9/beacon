@@ -88,9 +88,10 @@ class PhoneCardHolesTest {
         assertTrue(all[0].first.headline.shown(), all[0].first.headline.shown().startsWith("Add '$open{1}$close' "))
         assertTrue(all[0].first.headline.shown(), all[0].first.headline.shown().endsWith(" to $open{2}$close"))
         assertEquals("Call $open{1}$close", all[5].first.headline.shown())
-        // The quick line a notification starts from is the same one pass.
-        val quick = rig.engine.describeQuick("phone_calendar_create", obj("title" to "{1}", "start" to start))
-        assertTrue(quick, quick.startsWith("Add '{1}' Tue 4 Nov 3:00 PM"))
+        // The log line made from the arguments alone is the same one pass.
+        runBlocking { rig.engine.run("phone_calendar_create", obj("title" to "{1}", "start" to start), PhoneOrigin.LiveCall, null) }
+        val logged = rig.log.entries.last().line.text()
+        assertTrue(logged, logged.startsWith("Add '{1}' Tue 4 Nov 3:00 PM"))
     }
 
     @Test fun aTranslatedTemplateThatMovesTheHolesStillFillsThemOnce() {

@@ -756,12 +756,12 @@ def test_the_marker_is_visible_to_another_process(approvals):
     announcing, hooks = card_with_hooks()
     relay = load_card()
     prompt = approvals.queue(CARD_COMMAND)
-    assert not relay.has_surfaces()
+    assert not relay.active_markers()
     hooks['pre_approval_request'][0](**hook_kwargs(prompt))
-    assert relay.has_surfaces() and relay.surface_for(prompt.data['request_id']) == 'vault-payment'
+    assert relay.active_markers() and relay.surface_for(prompt.data['request_id']) == 'vault-payment'
     approvals.queues[KEY].remove(prompt)
     hooks['post_approval_response'][0](session_key=KEY, choice='once')
-    assert not relay.has_surfaces() and relay.surface_for(prompt.data['request_id']) is None
+    assert not relay.active_markers() and relay.surface_for(prompt.data['request_id']) is None
 
 
 @pytest.mark.parametrize('surface', ['gateway', 'cli', 'mcp-elicitation/evil', 'mcp-trust/evil', 'vault-payment/extra', '', None])
@@ -770,7 +770,7 @@ def test_only_hermes_card_surface_is_marked(approvals, surface):
     # Text that reads like a card fill, from any other surface, is an ordinary approval.
     prompt = approvals.queue(CARD_COMMAND)
     hooks['pre_approval_request'][0](**hook_kwargs(prompt, surface=surface))
-    assert card.surface_for(prompt.data['request_id']) is None and not card.has_surfaces()
+    assert card.surface_for(prompt.data['request_id']) is None and not card.active_markers()
 
 
 def test_a_prompt_that_is_not_waiting_in_hermes_queue_is_not_marked(approvals):
@@ -779,7 +779,7 @@ def test_a_prompt_that_is_not_waiting_in_hermes_queue_is_not_marked(approvals):
     hooks['pre_approval_request'][0](**hook_kwargs(prompt))  # announced for KEY, queued for another session
     hooks['pre_approval_request'][0](command='x', description='y', session_key=None, surface='vault-payment')
     hooks['pre_approval_request'][0](surface='vault-payment')
-    assert not card.has_surfaces()
+    assert not card.active_markers()
 
 
 def test_each_marker_belongs_to_one_prompt(approvals):
@@ -801,7 +801,7 @@ def test_a_marker_ends_when_its_prompt_is_answered(approvals):
     assert card.surface_for(prompt.data['request_id']) == 'vault-payment', 'a prompt Hermes still holds keeps its marker'
     approvals.queues[KEY].remove(prompt)
     hooks['post_approval_response'][0](session_key=KEY, choice='once')
-    assert card.surface_for(prompt.data['request_id']) is None and not card.has_surfaces() and markers(card) == {}
+    assert card.surface_for(prompt.data['request_id']) is None and not card.active_markers() and markers(card) == {}
 
 
 def test_a_marker_never_outlives_hermes_wait_and_the_store_stays_small(approvals, monkeypatch):
@@ -810,10 +810,10 @@ def test_a_marker_never_outlives_hermes_wait_and_the_store_stays_small(approvals
     monkeypatch.setattr(card, '_wall', lambda: now[0])
     prompt = approvals.queue(CARD_COMMAND)
     hooks['pre_approval_request'][0](**hook_kwargs(prompt))
-    now[0] += card.SURFACE_SECONDS - 1
+    now[0] += card.surface_seconds() - 1
     assert card.surface_for(prompt.data['request_id']) == 'vault-payment'
     now[0] += 2
-    assert card.surface_for(prompt.data['request_id']) is None and not card.has_surfaces()
+    assert card.surface_for(prompt.data['request_id']) is None and not card.active_markers()
     assert markers(card) == {}, 'an expired marker is deleted as soon as it is seen'
     ids = []
     for number in range(card.MAX_SURFACES + 40):
@@ -825,6 +825,41 @@ def test_a_marker_never_outlives_hermes_wait_and_the_store_stays_small(approvals
     assert card.surface_for(ids[-1]) == 'vault-payment' and card.surface_for(ids[0]) is None
 
 
+def test_the_marker_lasts_hermes_own_approval_wait_plus_a_moment():
+    """272 S7: Hermes' setting decides the lifetime, not a fixed 330 that a longer wait outgrows. The wait is read here, not from the
+    function under test, so a surface_seconds that ignored the setting fails instead of agreeing with itself."""
+    card = load_card()
+    try:
+        from approval.context import _get_approval_timeout
+    except ImportError:
+        from tools.approval_context import _get_approval_timeout
+    seconds = int(_get_approval_timeout())
+    expected = seconds if seconds > 0 else 300
+    assert card.surface_seconds() == expected + 30 == card.approval_wait_seconds() + card.SURFACE_EXTRA_SECONDS
+
+
+def test_a_wait_of_a_day_keeps_the_mark_for_a_day(approvals, monkeypatch):
+    card, hooks = card_with_hooks()
+    try: import approval.context as context
+    except ImportError: import tools.approval_context as context
+    monkeypatch.setattr(context, '_get_approval_timeout', lambda: 86400)
+    assert card.surface_seconds() == 86430
+
+
+def test_a_longer_hermes_wait_keeps_the_mark_past_the_old_fixed_three_hundred_and_thirty(approvals, monkeypatch):
+    card, hooks = card_with_hooks()
+    monkeypatch.setattr(card, 'approval_wait_seconds', lambda: 600)
+    assert card.surface_seconds() == 630
+    now = [1000.0]
+    monkeypatch.setattr(card, '_wall', lambda: now[0])
+    prompt = approvals.queue(CARD_COMMAND)
+    hooks['pre_approval_request'][0](**hook_kwargs(prompt))
+    now[0] += 331
+    assert card.surface_for(prompt.data['request_id']) == 'vault-payment', 'a 600 s wait outgrew the fixed 330'
+    now[0] += 300
+    assert card.surface_for(prompt.data['request_id']) is None and not card.active_markers()
+
+
 def test_only_a_real_prompt_id_can_name_a_file(approvals):
     card, hooks = card_with_hooks()
     for bad in ('../../escape', 'x' * 32, '', 'A' * 32, '0' * 31):
@@ -832,7 +867,7 @@ def test_only_a_real_prompt_id_can_name_a_file(approvals):
     entry = approvals.queue(CARD_COMMAND)
     entry.data['request_id'] = '../../escape'
     hooks['pre_approval_request'][0](**hook_kwargs(entry))
-    assert not card.has_surfaces() and list(card._store_dir().parent.glob('*escape*')) == []
+    assert not card.active_markers() and list(card._store_dir().parent.glob('*escape*')) == []
 
 
 def test_a_hermes_that_cannot_list_its_queue_marks_nothing_and_never_breaks_the_approval(approvals, monkeypatch):
@@ -842,7 +877,7 @@ def test_a_hermes_that_cannot_list_its_queue_marks_nothing_and_never_breaks_the_
     monkeypatch.delattr(approval, 'list_gateway_approvals')
     hooks['pre_approval_request'][0](**hook_kwargs(prompt))
     hooks['post_approval_response'][0](session_key=KEY, choice='once')
-    assert not card.has_surfaces()
+    assert not card.active_markers()
 
 
 def test_an_unwritable_data_folder_marks_nothing_and_never_breaks_the_approval(approvals, monkeypatch):
@@ -851,7 +886,7 @@ def test_an_unwritable_data_folder_marks_nothing_and_never_breaks_the_approval(a
     monkeypatch.setattr(card, '_store_dir', lambda: None)
     hooks['pre_approval_request'][0](**hook_kwargs(prompt))
     hooks['post_approval_response'][0](session_key=KEY, choice='once')
-    assert card.surface_for(prompt.data['request_id']) is None and not card.has_surfaces()
+    assert card.surface_for(prompt.data['request_id']) is None and not card.active_markers()
 
 
 def test_hermes_still_announces_the_surface_after_it_queues_the_prompt(source):

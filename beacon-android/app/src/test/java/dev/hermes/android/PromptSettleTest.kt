@@ -9,6 +9,14 @@ import org.junit.Test
  * (follow-scroll, the live row, a notice making room, a new row, the keyboard) must never put Allow where the finger was heading. The window is the phone's real clock, passed in.
  */
 class PromptSettleTest {
+    @org.junit.Test fun clarificationReceiptsKeepExpiryAndUnconfirmedRepliesDistinctFromAnswers() {
+        val oldGateway = org.json.JSONObject().put("ok", true)
+        org.junit.Assert.assertTrue(dev.hermes.android.acceptedClarificationAnswer(oldGateway))
+        org.junit.Assert.assertTrue(dev.hermes.android.acceptedClarificationAnswer(org.json.JSONObject().put("status", "resolved")))
+        org.junit.Assert.assertFalse(dev.hermes.android.acceptedClarificationAnswer(oldGateway.put("status", "unconfirmed")))
+        org.junit.Assert.assertFalse(dev.hermes.android.acceptedClarificationAnswer(oldGateway.put("status", "ended")))
+    }
+
     private val W = 400L
     private fun settle() = PromptSettle { W }
     private fun PromptSettle.at(y: Float, now: Long) = placed(16f, y, 300, 120, now)
@@ -24,6 +32,13 @@ class PromptSettleTest {
     @Test fun theFirstPlaceIsNotAMove() {
         val card = settle(); card.at(500f, 5_000)
         assertTrue("a card that has just been laid out is answered as it always was", card.admits(5_001))
+    }
+
+    /** Row 475: for a moment after a chat switch the old chat's picture still covers the card. */
+    @Test fun aCardThatCameWithAnotherChatWaitsUntilItsPictureIsGone() {
+        val card = PromptSettle(turnedIn = true) { W }; card.at(500f, 5_000)
+        assertFalse(card.admits(5_001)); assertFalse(card.admits(5_399))
+        assertTrue(card.admits(5_400))
     }
 
     @Test fun aMoveStopsTapsUntilTheWindowHasPassedThenTheyGoThrough() {
@@ -120,4 +135,5 @@ class PromptSettleTest {
         assertEquals("", promptAnswerNotice("resolved"))
         assertEquals("", promptAnswerNotice(""))
     }
+
 }

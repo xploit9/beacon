@@ -12,6 +12,8 @@ import dev.hermes.android.core.string
 import dev.hermes.android.data.NativeServerState
 import dev.hermes.android.ui.SlashCommandStrings
 import dev.hermes.android.ui.codeDirection
+import dev.hermes.android.ui.contentDirection
+import dev.hermes.android.ui.fileDirection
 import dev.hermes.android.ui.isBuiltInCommand
 import dev.hermes.android.ui.mobileSlashCommands
 import dev.hermes.android.ui.nativeAliases
@@ -48,6 +50,11 @@ class ServerAndCommandTextTest {
         assertEquals(TextAlign.Left, style.textAlign)
     }
 
+    @Test fun aTextFileFollowsItsLinesAndEveryOtherFileReadsAsCode() {
+        for (prose in listOf("txt", "md", "markdown", "docx")) assertEquals(prose, TextStyle().contentDirection(), TextStyle().fileDirection(prose))
+        for (code in listOf("kt", "json", "csv", "log", "")) assertEquals(code, TextStyle().codeDirection(), TextStyle().fileDirection(code))
+    }
+
     @Test fun storageAndPlatformsHaveTheirOwnIconsAndNoOtherComponentSharesThem() {
         assertSame(Icons.Rounded.Storage, serverComponentIcon("storage"))
         assertSame(Icons.Rounded.Hub, serverComponentIcon("platforms"))
@@ -76,7 +83,7 @@ class ServerAndCommandTextTest {
     }
 
     @Test fun theHeroIsCurrentOnlyWhenAResultWasReadAndNothingIsWaitingOrRunning() {
-        val current = NativeServerState(update = json("update_available" to false, "message" to "You're on the latest version."))
+        val current = NativeServerState(update = json("update_available" to false, "current_version" to "1.2.10", "message" to "You're on the latest version."))
         assertTrue(serverUpdateIsCurrent(current))
         assertFalse(serverUpdateIsCurrent(NativeServerState()))
         assertFalse(serverUpdateIsCurrent(current.copy(update = json("update_available" to true))))
@@ -107,7 +114,7 @@ class ServerAndCommandTextTest {
     @Test fun theStringsThisPassAddedHaveARealTranslationInAllFifteenOtherLanguages() {
         val added = listOf(
             "Hasn't checked yet", "Tokens in", "Tokens out", "Hermes didn't report usage for this chat.", "Show full path",
-            "{0} in {1}", "{0} ({1})", "Storage", "Platforms", "{0} of {1} connected",
+            "{0} ({1})", "Storage", "Platforms", "{0} of {1} connected",
         )
         assertEquals(15, languages.size)
         val missing = languages.flatMap { language -> added.filter { translated(language, it).isBlank() }.map { "$language \"$it\"" } }

@@ -72,6 +72,10 @@ internal class ClientAgentPhoneEndpoint(private val client: BeaconClient) : Agen
         } catch (error: NativeAuthExpiredException) {
             // Hermes refused the sign-in: not an offline Hermes (the app asks to sign in again from the store's retirement signal).
             AgentPhoneAnswer(401, json("detail" to error.message))
+        } catch (error: DeviceRemovedFailure) {
+            AgentPhoneAnswer(403, json("detail" to error.message))
+        } catch (error: LoopbackSessionRefreshFailed) {
+            AgentPhoneAnswer(401, json("detail" to error.message))
         } catch (_: IOException) {
             AgentPhoneAnswer(0, JSONObject())
         }
@@ -85,7 +89,7 @@ internal class ClientAgentPhoneEndpoint(private val client: BeaconClient) : Agen
 
 // -- what the routes answer ------------------------------------------------------------------------------------------------------
 
-internal enum class AgentPhonePower { Off, Starting, On, Stopping }
+internal enum class AgentPhonePower { Off, Starting, On, Stopping, Paused }
 
 /** The Beacon helper on the phone: [Off] is installed but not Android's autofill service (logins won't fill); [Missing] is not on the phone yet. */
 internal enum class AgentPhoneHelper { Ready, Update, Off, Missing }
@@ -122,7 +126,9 @@ internal enum class AgentPhoneDriverState(val wire: String, val label: String) {
     Running("running", "Running"), Completed("completed", "Done"), Failed("failed", "Failed"), Cancelled("cancelled", "Cancelled"),
 }
 
-internal data class AgentPhoneDriverTask(val id: String, val state: AgentPhoneDriverState, val steps: Int, val message: String?)
+internal data class AgentPhoneDriverTask(val id: String, val state: AgentPhoneDriverState, val steps: Int, val message: String?,
+                                         /** Admission time in epoch seconds, when the plugin reports it. */
+                                         val startedAt: Long? = null)
 
 internal data class AgentPhoneStatus(
     val installed: Boolean = false,
@@ -147,6 +153,9 @@ internal data class AgentPhoneStatus(
     /** The plugin implements the PhoneDriver task route. Its runtime readiness comes from a task result. */
     val supportsPhoneDriver: Boolean = false,
     val driverTask: AgentPhoneDriverTask? = null,
+    /** 252: the computer's memory the phone uses, and the sizes this computer can give; none from an older plugin. */
+    val memoryMb: Int? = null,
+    val memoryChoicesMb: List<Int> = emptyList(),
 )
 
 private val DRIVER_TASK_ID = Regex("[A-Za-z0-9_-]{1,80}")
@@ -168,14 +177,36 @@ internal data class AgentPhoneChecks(val ok: Boolean, val needsContinue: Boolean
 /** Google's licence text exactly as the server fetched it: shown verbatim, never translated or changed. */
 internal data class AgentPhoneLicence(val id: String, val text: String)
 
-internal data class AgentPhoneTerms(val licences: List<AgentPhoneLicence>, val downloadBytes: Long?, val installedBytes: Long?, val peakBytes: Long?)
+internal data class AgentPhoneTerms(val licences: List<AgentPhoneLicence>, val downloadBytes: Long?)
 
 internal enum class AgentPhoneAsk(val wire: String) { PaymentsAndSends("payments_and_sends"), EveryAction("every_action") }
 
-internal data class AgentPhonePolicy(val enabled: Boolean = true, val ask: AgentPhoneAsk = AgentPhoneAsk.PaymentsAndSends)
+internal enum class AgentPhoneAppsMode(val wire: String) { Any("any"), Only("only") }
+
+internal data class AgentPhoneApp(val label: String, val packageName: String)
+
+internal data class AgentPhonePolicy(val enabled: Boolean = true, val ask: AgentPhoneAsk = AgentPhoneAsk.PaymentsAndSends,
+                                     val appsMode: AgentPhoneAppsMode = AgentPhoneAppsMode.Any, val apps: List<String> = emptyList())
+
+internal enum class TeachStage {
+    Idle, Starting, Recording, Saving, Cancelling, Saved, Cancelled, Failed;
+
+    val inSession: Boolean get() = this == Starting || this == Recording || this == Saving || this == Cancelling
+}
+
+internal enum class TeachAction(val wire: String, val pending: TeachStage) {
+    Start("start", TeachStage.Starting), Finish("finish", TeachStage.Saving), Cancel("cancel", TeachStage.Cancelling)
+}
+
+internal data class TeachProgress(val stage: TeachStage = TeachStage.Idle, val steps: Int = 0, val reason: String? = null) {
+    /** A save Hermes refused: its steps and name are still on the phone to retry. An update ends the view within seconds, so the
+     * recording goes with it and there is nothing left to retry. */
+    val retryable: Boolean get() = stage == TeachStage.Failed && reason == "failed"
+}
 
 /** One line of "What {name} did on its phone" (approvals v1 §3): labels only. [seq] is the row's number, the one a done notice names (rev 3). */
-internal data class AgentPhoneActivity(val atMillis: Long, val app: String, val action: String, val label: String, val approved: Boolean, val outcome: String, val seq: Long = 0)
+internal data class AgentPhoneActivity(val atMillis: Long, val app: String, val action: String, val label: String, val approved: Boolean, val outcome: String,
+                                       val seq: Long = 0, val session: String = "", val task: String = "")
 
 /** An open `needs_you` notice (approvals v1 §2): something only the owner can do on the phone. */
 internal data class AgentPhoneNeedsYou(val id: String, val line: String, val app: String)
@@ -219,6 +250,7 @@ internal fun parseAgentPhoneInstall(body: JSONObject?): AgentPhoneInstall {
 internal fun parseAgentPhoneStatus(body: JSONObject): AgentPhoneStatus {
     val power = when (body.text("phone")) {
         "on" -> AgentPhonePower.On
+        "paused" -> AgentPhonePower.Paused
         "starting" -> AgentPhonePower.Starting
         "stopping" -> AgentPhonePower.Stopping
         else -> AgentPhonePower.Off
@@ -244,6 +276,8 @@ internal fun parseAgentPhoneStatus(body: JSONObject): AgentPhoneStatus {
         warningCode = body.code("warning_reason"), errorCode = body.code("error_reason"), errorArgs = body.lineArgs("error_args"),
         supportsPhoneDriver = supportsPhoneDriver,
         driverTask = if (supportsPhoneDriver && installed && yours) body.optJSONObject("driver_task")?.let(::parseAgentPhoneDriverTask) else null,
+        memoryMb = body.whole("memory_mb")?.toInt(),
+        memoryChoicesMb = body.optJSONArray("memory_choices_mb")?.let { sizes -> (0 until sizes.length()).mapNotNull { (sizes.opt(it) as? Number)?.toInt() } }.orEmpty(),
     )
 }
 
@@ -252,7 +286,10 @@ internal fun parseAgentPhoneDriverTask(body: JSONObject): AgentPhoneDriverTask? 
     val state = AgentPhoneDriverState.entries.firstOrNull { it.wire == body.opt("state") } ?: return null
     val count = (body.opt("steps") as? Number)?.toDouble() ?: return null
     val steps = count.toInt().takeIf { it >= 0 && it.toDouble() == count } ?: return null
-    return AgentPhoneDriverTask(id, state, steps, body.text("message", 240))
+    val startedAt = (body.opt("started_at") as? Number)?.toDouble()?.takeIf {
+        it.isFinite() && it >= 1 && it.toLong().toDouble() == it
+    }?.toLong()
+    return AgentPhoneDriverTask(id, state, steps, body.text("message", 240), startedAt)
 }
 
 internal fun parseAgentPhoneChecks(body: JSONObject): AgentPhoneChecks {
@@ -279,17 +316,63 @@ internal fun parseAgentPhoneTerms(body: JSONObject): AgentPhoneTerms? {
     }
     if (licences.isEmpty()) return null
     val sizes = body.optJSONObject("sizes") ?: JSONObject()
-    return AgentPhoneTerms(licences, sizes.whole("download_bytes"), sizes.whole("installed_bytes"), sizes.whole("peak_bytes"))
+    return AgentPhoneTerms(licences, sizes.whole("download_bytes"))
 }
 
-internal fun parseAgentPhonePolicy(body: JSONObject): AgentPhonePolicy =
-    AgentPhonePolicy(body.flag("enabled") != false, if (body.text("ask") == AgentPhoneAsk.EveryAction.wire) AgentPhoneAsk.EveryAction else AgentPhoneAsk.PaymentsAndSends)
+private val AGENT_PHONE_PACKAGE = Regex("[A-Za-z][A-Za-z0-9_]*(?:\\.[A-Za-z][A-Za-z0-9_]*)+")
+
+internal fun parseAgentPhonePolicy(body: JSONObject): AgentPhonePolicy {
+    val appsList = body.optJSONArray("apps")
+    val packages = appsList?.let { list ->
+        if (list.length() > 64) return@let null
+        val out = linkedSetOf<String>()
+        for (i in 0 until list.length()) {
+            val packageName = (list.opt(i) as? String)?.takeIf { it.length <= 150 && AGENT_PHONE_PACKAGE.matches(it) } ?: return@let null
+            out += packageName
+        }
+        out.toList()
+    }
+    val only = body.text("app_mode", 16) == AgentPhoneAppsMode.Only.wire && packages != null
+    return AgentPhonePolicy(body.flag("enabled") != false,
+        if (body.text("ask") == AgentPhoneAsk.EveryAction.wire) AgentPhoneAsk.EveryAction else AgentPhoneAsk.PaymentsAndSends,
+        if (only) AgentPhoneAppsMode.Only else AgentPhoneAppsMode.Any, if (only) packages.orEmpty() else emptyList())
+}
+
+internal fun parseAgentPhoneApps(body: JSONObject): List<AgentPhoneApp> {
+    val apps = body.optJSONArray("apps") ?: return emptyList()
+    return apps.objects().take(64).mapNotNull { item ->
+        val packageName = item.text("package", 150)?.takeIf(AGENT_PHONE_PACKAGE::matches) ?: return@mapNotNull null
+        AgentPhoneApp(item.text("label", 80) ?: packageName, packageName)
+    }.distinctBy { it.packageName }
+}
+
+internal fun parseAgentPhoneGlimpse(body: JSONObject): ByteArray? {
+    val encoded = body.opt("glimpse") as? String ?: return null
+    if (encoded.isBlank() || encoded.length > 48_000) return null
+    val bytes = runCatching { java.util.Base64.getDecoder().decode(encoded) }.getOrNull() ?: return null
+    return bytes.takeIf { it.size in 3..32_000 && it[0] == 0xFF.toByte() && it[1] == 0xD8.toByte() && it[2] == 0xFF.toByte() }
+}
+
+internal fun parseTeachProgress(body: JSONObject): TeachProgress? {
+    val stage = when (body.opt("state")) {
+        "recording" -> TeachStage.Recording
+        "saved" -> TeachStage.Saved
+        "cancelled" -> TeachStage.Cancelled
+        "failed" -> TeachStage.Failed
+        else -> return null
+    }
+    val steps = (body.opt("steps") as? Int)?.takeIf { it in 0..200 } ?: return null
+    val reason = body.text("reason", 20)?.takeIf {
+        it in setOf("empty", "unreadable", "off", "update", "failed", "full", "inactive", "removed", "replaced", "unavailable")
+    }
+    return TeachProgress(stage, steps, reason)
+}
 
 internal fun parseAgentPhoneActivity(body: JSONObject): List<AgentPhoneActivity> = body.optJSONArray("activity").objects().mapNotNull { row ->
     val at = (row.opt("at") as? Number)?.toDouble()?.takeIf { it.isFinite() && it > 0 } ?: return@mapNotNull null
     AgentPhoneActivity((at * 1000).toLong(), row.text("app", 80).orEmpty(), row.text("action", 40).orEmpty(), row.text("label", 200).orEmpty(),
         row.opt("approved") == true || row.opt("approved") == 1, row.text("outcome", 40).orEmpty(),
-        (row.opt("seq") as? Number)?.toLong()?.takeIf { it > 0 } ?: 0)
+        (row.opt("seq") as? Number)?.toLong()?.takeIf { it > 0 } ?: 0, row.text("session", 256).orEmpty(), row.text("task", 100).orEmpty())
 }
 
 private val APPROVAL_ID = Regex("[0-9a-f]{32}")
@@ -377,7 +460,7 @@ private val SUMMARIZED_LINES: Map<String, AgentPhoneLine> = mapOf(
         AgentPhoneLine(AGENT_PHONE_DEV_TOOLS, action = AgentPhoneAction.CheckAgain),
 )
 
-internal const val AGENT_PHONE_DEV_TOOLS = "Close Android developer tools on this computer."
+internal const val AGENT_PHONE_DEV_TOOLS = "Close Android developer tools on the Hermes computer."
 
 /** The host's code for a known template (the contract writes {n} where L4's lines write {0}), so Details can say it in the app's words. */
 private fun codeOf(template: String): String? = template.replace("{0}", "{n}").let { words -> AgentPhoneLines.templates.entries.firstOrNull { it.value == words }?.key }
@@ -474,7 +557,7 @@ internal class AgentPhoneApi(private val endpoint: AgentPhoneEndpoint) {
         ask("GET", "", null, CALL_MS, wentWrong) { parseAgentPhoneStatus(it.body) to it.body }
 
     suspend fun start(): AgentPhoneResult<AgentPhonePower> = ask("POST", "/start", null, CALL_MS, didntStart) { answer ->
-        if (answer.body.opt("phone") == "on") AgentPhonePower.On else AgentPhonePower.Starting
+        when (answer.body.opt("phone")) { "on" -> AgentPhonePower.On; "stopping" -> AgentPhonePower.Stopping; else -> AgentPhonePower.Starting }
     }
 
     suspend fun stop(): AgentPhoneResult<AgentPhonePower> = ask("POST", "/stop", null, CALL_MS, wentWrong) { AgentPhonePower.Stopping }
@@ -530,10 +613,26 @@ internal class AgentPhoneApi(private val endpoint: AgentPhoneEndpoint) {
 
     suspend fun policy(): AgentPhoneResult<AgentPhonePolicy> = ask("GET", "/policy", null, CALL_MS, wentWrong) { parseAgentPhonePolicy(it.body) }
 
-    suspend fun setPolicy(enabled: Boolean? = null, ask: AgentPhoneAsk? = null): AgentPhoneResult<AgentPhonePolicy> {
-        val body = JSONObject().apply { enabled?.let { put("enabled", it) }; ask?.let { put("ask", it.wire) } }
+    suspend fun setPolicy(enabled: Boolean? = null, ask: AgentPhoneAsk? = null,
+                          appsMode: AgentPhoneAppsMode? = null, apps: List<String>? = null): AgentPhoneResult<AgentPhonePolicy> {
+        val body = JSONObject().apply {
+            enabled?.let { put("enabled", it) }
+            ask?.let { put("ask", it.wire) }
+            appsMode?.let { put("app_mode", it.wire) }
+            apps?.let { list -> put("apps", JSONArray(list)) }
+        }
         return ask("PUT", "/policy", body, CALL_MS, wentWrong) { parseAgentPhonePolicy(it.body) }
     }
+
+    /** The phone's memory from its next start on; the answer is the size Hermes kept. */
+    suspend fun setMemory(mb: Int): AgentPhoneResult<Int> =
+        ask("PUT", "/memory", json("memory_mb" to mb), CALL_MS, wentWrong) { it.body.whole("memory_mb")?.toInt() }
+
+    suspend fun apps(): AgentPhoneResult<List<AgentPhoneApp>> =
+        ask("GET", "/apps", null, CALL_MS, wentWrong) { parseAgentPhoneApps(it.body) }
+
+    suspend fun glimpse(): AgentPhoneResult<ByteArray?> =
+        ask("GET", "/glimpse", null, CALL_MS, wentWrong) { parseAgentPhoneGlimpse(it.body) }
 
     suspend fun activity(limit: Int = 50): AgentPhoneResult<List<AgentPhoneActivity>> =
         ask("GET", "/activity?limit=${limit.coerceIn(1, 200)}", null, CALL_MS, wentWrong) { parseAgentPhoneActivity(it.body) }
@@ -563,7 +662,7 @@ internal class AgentPhoneApi(private val endpoint: AgentPhoneEndpoint) {
         const val CALL_MS = 20_000L
         const val CHECKS_MS = 135_000L
         const val TERMS_MS = 100_000L
-        const val REMOVE_MS = 195_000L
+        const val REMOVE_MS = 630_000L
     }
 }
 
@@ -585,4 +684,65 @@ internal class AgentPhoneTicks(private val prefs: SharedPreferences, private val
         const val PREFS = "agent-phone"
         fun key(scope: Scope, profile: String): String = "ticks:" + NativePairing.accountKey(scope) + ":" + profile
     }
+}
+
+/**
+ * The last five tasks sent to the phone, per account and profile (row 248), each with the ids Hermes gave its runs: a finished task
+ * runs again and the activity list names it by them. They stay on this phone only and are kept after a successful send; a task's own
+ * words are never logged or sent anywhere else by this store.
+ */
+internal data class AgentPhoneRecentTask(val text: String, val ids: List<String> = emptyList())
+
+internal class AgentPhoneRecentTasks(private val prefs: SharedPreferences, private val key: String) {
+    fun read(): List<AgentPhoneRecentTask> = parseRecentAgentPhoneTasks(prefs.getString(key, null))
+    fun add(task: String, id: String): List<AgentPhoneRecentTask> {
+        val before = read()
+        val after = addRecentAgentPhoneTask(before, task, id)
+        if (after != before) prefs.edit().putString(key, JSONArray(after.map { json("task" to it.text, "ids" to JSONArray(it.ids)) }).toString()).apply()
+        return after
+    }
+
+    companion object {
+        fun key(scope: Scope, profile: String): String = "tasks:" + NativePairing.accountKey(scope) + ":" + profile
+    }
+}
+
+/** Row 467: the ticks and tasks of [old]'s phone under its profile's [new] name. */
+internal fun renameAgentPhoneNotes(prefs: SharedPreferences, old: Scope, new: String, late: Boolean) {
+    val ticks = AgentPhoneTicks.key(old, old.profile)
+    val tasks = AgentPhoneRecentTasks.key(old, old.profile)
+    val edit = prefs.edit().remove(ticks).remove(tasks)
+    // A late move leaves what the new name has by now.
+    fun free(key: String) = !late || !prefs.contains(key)
+    AgentPhoneTicks.key(old, new).let { if (free(it)) edit.putStringSet(it, prefs.getStringSet(ticks, null)?.toSet()) }
+    AgentPhoneRecentTasks.key(old, new).let { if (free(it)) edit.putString(it, prefs.getString(tasks, null)) }
+    edit.apply()
+}
+
+internal const val AGENT_PHONE_RECENT_TASKS = 5
+/** The runs of one task whose ids are kept: more than the activity list's 200 rows show. */
+private const val AGENT_PHONE_TASK_RUNS = 20
+
+/** Newest first, duplicates moved to the front with their earlier runs, and anything past the fifth task dropped. */
+internal fun addRecentAgentPhoneTask(tasks: List<AgentPhoneRecentTask>, task: String, id: String): List<AgentPhoneRecentTask> {
+    val clean = task.trim()
+    if (!validAgentPhoneTask(clean)) return tasks
+    val runs = (listOf(id) + tasks.firstOrNull { it.text == clean }?.ids.orEmpty()).distinct().take(AGENT_PHONE_TASK_RUNS)
+    return (listOf(AgentPhoneRecentTask(clean, runs)) + tasks.filterNot { it.text == clean }).take(AGENT_PHONE_RECENT_TASKS)
+}
+
+/** Reads only valid tasks from the stored JSON list; a corrupt entry is skipped rather than shown or sent. A bare string is a task kept
+ *  before its runs were. */
+internal fun parseRecentAgentPhoneTasks(raw: String?): List<AgentPhoneRecentTask> {
+    val array = runCatching { JSONArray(raw.orEmpty()) }.getOrNull() ?: return emptyList()
+    val tasks = mutableListOf<AgentPhoneRecentTask>()
+    for (i in 0 until array.length()) {
+        val entry = array.opt(i)
+        val text = ((entry as? JSONObject)?.opt("task") ?: entry) as? String
+        val task = text?.trim()?.takeIf(::validAgentPhoneTask) ?: continue
+        val ids = (entry as? JSONObject)?.optJSONArray("ids")?.let { list -> (0 until list.length()).mapNotNull { list.opt(it) as? String } }.orEmpty()
+        if (tasks.none { it.text == task }) tasks.add(AgentPhoneRecentTask(task, ids))
+        if (tasks.size == AGENT_PHONE_RECENT_TASKS) break
+    }
+    return tasks
 }

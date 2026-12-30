@@ -24,10 +24,6 @@ internal interface PhoneSettings {
 }
 
 /**
- * The owner's Phone access choices, kept on this phone only. Every capability starts off, and so does Hermes access; a revoked
- * Android permission makes the capability read as off even while its switch is stored on.
- */
-/**
  * Whether Hermes asks before it uses the phone: [Always] for reads and changes, [Changes] for changes only, [Never] at all (a phone
  * call still waits for the tap or its countdown, and nothing changes on a locked phone). A pair the menu cannot make (reads asked,
  * changes not) reads as [Always], the stricter one.
@@ -43,6 +39,10 @@ enum class ApprovalChoice(val asksReads: Boolean, val asksChanges: Boolean) {
     }
 }
 
+/**
+ * The owner's Phone access choices, kept on this phone only. Every capability starts off, and so does Hermes access; a revoked
+ * Android permission makes the capability read as off even while its switch is stored on.
+ */
 object PhoneAccess {
     private const val FILE = "beacon_phone_access"
     private const val HERMES = "hermes_allowed"
@@ -74,11 +74,9 @@ object PhoneAccess {
 
     /** "Ask before Hermes reads": on until the owner turns it off. */
     fun askBeforeHermesReads(context: Context): Boolean = prefs(context).getBoolean(HERMES_ASK, true)
-    fun setAskBeforeHermesReads(context: Context, on: Boolean) { prefs(context).edit().putBoolean(HERMES_ASK, on).apply() }
 
     /** "Ask before Hermes acts": on until the owner turns it off. */
     fun askBeforeHermesActs(context: Context): Boolean = prefs(context).getBoolean(HERMES_ASK_ACTS, true)
-    fun setAskBeforeHermesActs(context: Context, on: Boolean) { prefs(context).edit().putBoolean(HERMES_ASK_ACTS, on).apply() }
 
     /** Approvals (Manual, Auto, Full access), the one choice the owner sees: the two stored switches below, read and written together. */
     fun approvalChoice(context: Context): ApprovalChoice = ApprovalChoice.of(askBeforeHermesReads(context), askBeforeHermesActs(context))
@@ -100,10 +98,19 @@ object PhoneAccess {
 }
 
 /** One line of Settings > Phone access > Activity. */
-data class PhoneActivityEntry(val at: Long, val origin: PhoneOrigin, val tool: String, val line: PhoneLine, val outcome: String)
+internal data class PhoneActivityEntry(
+    val at: Long, val origin: PhoneOrigin, val tool: String, val line: PhoneLine, val outcome: String,
+    val target: PhoneActivityTarget? = null, val undo: PhoneUndo? = null, val undone: Boolean = false,
+)
 
 /** Where the executor writes what it did. */
-internal interface PhoneLog { fun add(entry: PhoneActivityEntry) }
+internal interface PhoneLog {
+    fun add(entry: PhoneActivityEntry)
+    /** Atomically claims the matching entry's one Undo before the provider runs; false when it is unknown or already claimed. */
+    fun claimUndo(entry: PhoneActivityEntry): Boolean = false
+    /** Releases a claim after the provider refused the undo, so the owner can try again. */
+    fun releaseUndo(entry: PhoneActivityEntry): Boolean = false
+}
 
 /** The last 200 requests, newest last, kept in a private file on this phone and nowhere else. */
 internal class PhoneActivityLog internal constructor(private val file: File?, private val limit: Int = LIMIT) : PhoneLog {
@@ -119,8 +126,10 @@ internal class PhoneActivityLog internal constructor(private val file: File?, pr
             for (i in 0 until array.length()) {
                 val row = array.optJSONObject(i) ?: continue
                 val origin = PhoneOrigin.entries.firstOrNull { it.name == row.optString("origin") } ?: continue
-                entries += PhoneActivityEntry(row.optLong("at"), origin, row.optString("tool").take(40), PhoneLine(row.optString("line").take(LINE),
-                    row.optJSONArray("args")?.let { a -> (0 until minOf(a.length(), 6)).map { a.optString(it).take(LINE) } }.orEmpty()), row.optString("outcome").take(24))
+                val entry = PhoneActivityEntry(row.optLong("at"), origin, row.optString("tool").take(40), PhoneLine(row.optString("line").take(LINE),
+                    row.optJSONArray("args")?.let { a -> (0 until minOf(a.length(), 6)).map { a.optString(it).take(LINE) } }.orEmpty()), row.optString("outcome").take(24),
+                    target = phoneActivityTargetFrom(row.optJSONObject("target")), undo = phoneUndoFrom(row.optJSONObject("undo")), undone = row.optBoolean("undone"))
+                entries += entry.copy(undo = entry.undo?.takeIf { System.currentTimeMillis() - entry.at < PHONE_UNDO_WINDOW_MS })
             }
         }
         while (entries.size > limit) entries.removeAt(0)
@@ -130,7 +139,14 @@ internal class PhoneActivityLog internal constructor(private val file: File?, pr
         val target = file ?: return
         runCatching {
             val array = JSONArray()
-            entries.forEach { array.put(JSONObject().put("at", it.at).put("origin", it.origin.name).put("tool", it.tool).put("line", it.line.template).put("args", JSONArray(it.line.args)).put("outcome", it.outcome)) }
+            entries.forEach { entry ->
+                val row = JSONObject().put("at", entry.at).put("origin", entry.origin.name).put("tool", entry.tool).put("line", entry.line.template)
+                    .put("args", JSONArray(entry.line.args)).put("outcome", entry.outcome)
+                entry.target?.let { row.put("target", phoneActivityTargetJson(it)) }
+                entry.undo?.let { row.put("undo", phoneUndoJson(it)) }
+                if (entry.undone) row.put("undone", true)
+                array.put(row)
+            }
             val temporary = File(target.parentFile, target.name + ".tmp")
             temporary.writeText(array.toString())
             if (!temporary.renameTo(target)) { target.writeText(array.toString()); temporary.delete() }
@@ -139,9 +155,31 @@ internal class PhoneActivityLog internal constructor(private val file: File?, pr
 
     @Synchronized override fun add(entry: PhoneActivityEntry) {
         load()
-        entries += entry.copy(line = PhoneLine(entry.line.template.take(LINE), entry.line.args.take(6).map { it.take(LINE) }), outcome = entry.outcome.take(24))
+        // An older change of the same event would write its own old copy over this one, and a deleted event has nothing left to take back.
+        entry.undo?.let { newer -> entries.replaceAll { if (it.undo?.eventId == newer.eventId && (it.undo.kind == PhoneUndoKind.CalendarUpdate || newer.kind == PhoneUndoKind.CalendarDelete)) it.copy(undo = null) else it } }
+        entries += entry.copy(line = PhoneLine(entry.line.template.take(LINE), entry.line.args.take(6).map { it.take(LINE) }), outcome = entry.outcome.take(24), undone = false)
         while (entries.size > limit) entries.removeAt(0)
         save()
+    }
+
+    private fun sameEntry(entry: PhoneActivityEntry): PhoneActivityEntry = entry.copy(undone = false)
+
+    @Synchronized override fun claimUndo(entry: PhoneActivityEntry): Boolean {
+        load()
+        val index = entries.indexOfLast { sameEntry(it) == sameEntry(entry) && !it.undone }
+        if (index < 0) return false
+        entries[index] = entries[index].copy(undone = true)
+        save()
+        return true
+    }
+
+    @Synchronized override fun releaseUndo(entry: PhoneActivityEntry): Boolean {
+        load()
+        val index = entries.indexOfLast { sameEntry(it) == sameEntry(entry) && it.undone }
+        if (index < 0) return false
+        entries[index] = entries[index].copy(undone = false)
+        save()
+        return true
     }
 
     /** Newest first. */

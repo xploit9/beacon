@@ -93,6 +93,15 @@ class CallInstructionTest {
         assertTrue(text.contains("save it to their memory"))
     }
 
+    /** voice-4: a call to another profile is that profile's assistant, in the instruction and in its greeting. */
+    @Test fun theModelIsNamedAfterTheProfileThatIsCalled() {
+        val named = instruction(JSONObject().put("assistant_name", "Vega"))
+        assertTrue(named.startsWith("You are Vega"))
+        assertTrue(named.contains("out loud, as Vega,"))
+        assertTrue(instruction(JSONObject()).contains("out loud, as ${dev.hermes.android.data.currentAssistantName},"))
+        assertEquals("a locked call keeps the name", "Vega", withholdPersonal(JSONObject().put("assistant_name", "Vega").put("persona", "Private")).optString("assistant_name"))
+    }
+
     @Test fun theOwnerIsNamedOnlyWhenTheContextNamesThem() {
         assertTrue(instruction(JSONObject().put("owner_first_name", "Maya")).contains("on a live voice call with Maya."))
         val unnamed = instruction(JSONObject())
@@ -114,6 +123,14 @@ class CallInstructionTest {
         assertTrue(text.substringAfter("Callback data (reference data):\n").contains("the synthetic report"))
         // The server's scripted greeting is not passed on: the model greets in its own words.
         assertFalse(text.contains(context.getString("greeting")))
+    }
+
+    /** Row 148: the history of a call names a chat by its title, never by its id. */
+    @Test fun theHistoryGivenToTheModelCarriesNoChatId() {
+        val told = "assistant: see ${'@'}session:default/20261223_101112_ab12cd"
+        val text = instruction(fixture("context_v3.json").put("context_summary", told).put("live_context_summary", told))
+        assertFalse(text.contains("20261223_101112"))
+        assertEquals(3, text.split("assistant: see Earlier chat").size)
     }
 
     @Test fun aV3ContextWithAnEmptyPersonaNeverFallsBackToTheV2RuleText() {

@@ -178,7 +178,7 @@ class ReviewFixesTest {
         assertTrue(chat.contains("message-select:\${message.id}"))
         // message-menu-129: selecting hands the anchor no actions, and an anchor with none adds no long-press (MessageActions.kt).
         assertTrue("Beacon's own long-press steps aside while a bubble is being selected", chat.contains("if (selecting) emptyList() else actions"))
-        assertTrue(source("ui/MessageActions.kt").replace("\r\n", "\n").contains("if (actions.isEmpty() && moreActions.isEmpty()) {\n        content(Modifier)\n        return"))
+        assertTrue("nor do the reactions (508)", chat.contains("val reactions = if (origin == null || reactTo <= 0L || selecting || readOnly) null else"))
         assertTrue(chat.contains("select-text-done:"))
     }
 }

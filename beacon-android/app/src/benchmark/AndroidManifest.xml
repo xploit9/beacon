@@ -1,0 +1,8 @@
+<?xml version="1.0" encoding="utf-8"?>
+<manifest xmlns:android="http://schemas.android.com/apk/res/android">
+    <!-- 203: the benchmark build is the one :benchmark and the profile generator drive. Shell profiling lets Macrobenchmark read
+         frame and startup timings from it; a release build carries neither tag. -->
+    <application>
+        <profileable android:shell="true" />
+    </application>
+</manifest>

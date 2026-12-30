@@ -42,8 +42,13 @@ class SocketScanTest {
         assertEquals(listOf("android.permission.INTERNET", "android.permission.FOREGROUND_SERVICE", "android.permission.QUERY_ALL_PACKAGES"), permissions)
         assertTrue(Regex("""android:name="\.ChannelService"\s+android:exported="true"\s+android:permission="android.permission.DUMP"""").containsMatchIn(manifest))
         assertTrue(manifest.contains("android:allowBackup=\"false\""))
-        assertEquals(1, Regex("""<activity""").findAll(manifest).count())
+        // Two screens, neither open to other apps: autofill's release (AuthActivity) and the sign-in sheet's (CredentialActivity, 254).
+        assertEquals(2, Regex("""<activity""").findAll(manifest).count())
         assertTrue(Regex("""android:name="\.AuthActivity"[^>]*android:exported="false"""").containsMatchIn(manifest))
+        assertTrue(Regex("""android:name="\.CredentialActivity"[^>]*android:exported="false"""").containsMatchIn(manifest))
+        // The sheet's service: only the system binds it.
+        assertTrue(Regex("""android:name="\.HelperCredentialService"[^>]*android:permission="android.permission.BIND_CREDENTIAL_PROVIDER_SERVICE"""")
+            .containsMatchIn(manifest))
         // The phone's keyboard without keys (EMU-JOIN fu2): only the system binds it.
         assertTrue(Regex("""android:name="\.HelperInputMethod"[^>]*android:permission="android.permission.BIND_INPUT_METHOD"""")
             .containsMatchIn(manifest))

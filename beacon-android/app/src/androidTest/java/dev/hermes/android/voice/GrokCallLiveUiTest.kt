@@ -9,6 +9,7 @@ import androidx.test.platform.app.InstrumentationRegistry
 import dev.hermes.android.*
 import dev.hermes.android.core.*
 import dev.hermes.android.data.*
+import dev.hermes.android.liveTestProfile
 import kotlinx.coroutines.*
 import org.json.JSONArray
 import org.json.JSONObject
@@ -32,8 +33,8 @@ class GrokCallLiveUiTest {
         require(app.packageName.endsWith(".debug")&&!app.calls.state.value.active)
         val auth=JSONObject(File(app.filesDir,"live-auth.json").readText(Charsets.UTF_8))
         val voiceStore=VoiceKeyStore(app)
-        val previousProvider=voiceStore.settings().provider
-        val previousSelections=listOf("gemini","grok","openai").map(voiceStore::settings)
+        val previousProvider=voiceStore.settings(liveTestProfile).provider
+        val previousSelections=listOf("gemini","grok","openai").map { voiceStore.settings(liveTestProfile, it) }
         lateinit var vm:BeaconViewModel
         rule.runOnIdle { vm=ViewModelProvider(rule.activity)[BeaconViewModel::class.java] }
         var reader:BeaconClient?=null;var session="";var runtime="";var call=""
@@ -49,7 +50,7 @@ class GrokCallLiveUiTest {
                 if(condition()) { rule.mainClock.advanceTimeBy(32);rule.waitForIdle();break }
                 delay(100)
             } } }
-            catch(error:TimeoutCancellationException) { throw AssertionError("Grok QA phase=$phase authenticated=${vm.ui.value.authenticated} connected=${vm.ui.value.connected} loading=${vm.ui.value.loading} page=${vm.ui.value.morePage} call=${app.calls.state.value.state}/${app.calls.state.value.active}/${app.calls.state.value.voiceProvider} visible=${app.calls.uiVisible} bound=${app.calls.state.value.conversationScope==vm.authenticatedScope()} service=${app.calls.service!=null} handoff=${vm.voiceHandoff.value?.media}/${vm.voiceHandoff.value?.targetCall?.isNotBlank()} notice=${vm.ui.value.error} voice=${voiceStore.settings()}",error) }
+            catch(error:TimeoutCancellationException) { throw AssertionError("Grok QA phase=$phase authenticated=${vm.ui.value.authenticated} connected=${vm.ui.value.connected} loading=${vm.ui.value.loading} page=${vm.ui.value.morePage} call=${app.calls.state.value.state}/${app.calls.state.value.active}/${app.calls.state.value.voiceProvider} visible=${app.calls.uiVisible} bound=${app.calls.state.value.conversationScope==vm.authenticatedScope()} service=${app.calls.service!=null} handoff=${vm.voiceHandoff.value?.media}/${vm.voiceHandoff.value?.targetCall?.isNotBlank()} notice=${vm.ui.value.error} voice=${voiceStore.settings(liveTestProfile)}",error) }
         }
         try {
             await { !vm.ui.value.restoringSession }
@@ -66,15 +67,15 @@ class GrokCallLiveUiTest {
             rule.onNodeWithTag("voice-model-grok").performScrollTo().performClick()
             rule.onNodeWithTag("setup-voice-continue").performScrollTo().performClick()
             phase="settings-save"
-            await { voiceStore.settings().provider=="grok" }
+            await { voiceStore.settings(liveTestProfile).provider=="grok" }
             rule.onNodeWithTag("voice-model-grok").assertIsSelected()
-            val grokBefore=voiceStore.settings("grok")
+            val grokBefore=voiceStore.settings(liveTestProfile, "grok")
             val targetVoice=if(grokBefore.voice=="ara") "eve" else "ara"
             val targetPersonality=if(grokBefore.personality=="warm") "balanced" else "warm"
             rule.onNodeWithTag("voice-option-voice-$targetVoice").performScrollTo().performClick()
-            await { voiceStore.settings("grok").voice==targetVoice }
+            await { voiceStore.settings(liveTestProfile, "grok").voice==targetVoice }
             rule.onNodeWithTag("voice-option-personality-$targetPersonality").performScrollTo().performClick()
-            await { voiceStore.settings("grok").personality==targetPersonality }
+            await { voiceStore.settings(liveTestProfile, "grok").personality==targetPersonality }
             phase="create-chat"
             withContext(Dispatchers.Main.immediate) { vm.newChat(json("title" to "Grok call verification")) }.join()
             await { vm.chat.value.sessionId.isNotBlank()&&!vm.ui.value.newChatOpening }
@@ -111,13 +112,6 @@ class GrokCallLiveUiTest {
             assertNotNull("The phone-key Grok admission must be captured",admission)
             assertTrue(admission!!.optBoolean("client_key"))
             assertFalse(admission.has("api_key")||admission.has("token"))
-            for(control in listOf("beacon-camera","beacon-share-screen")) {
-                rule.onNodeWithTag(control).assertIsEnabled().performClick()
-                rule.onNodeWithTag("beacon-cancel-vision-switch").performClick()
-                assertEquals(call,app.calls.state.value.callId)
-                assertEquals("grok",app.calls.state.value.voiceProvider)
-                assertTrue(app.calls.state.value.active)
-            }
             val service=requireNotNull(app.calls.service)
             val direct=BeaconCallService::class.java.getDeclaredField("directVoice").apply { isAccessible=true }.get(service) as DirectVoice
             val callCredentials=DirectVoice::class.java.getDeclaredField("credentials").apply { isAccessible=true }.get(direct) as dev.hermes.android.data.VoiceSessionCredentials
@@ -142,7 +136,7 @@ class GrokCallLiveUiTest {
             val toolMs=(System.nanoTime()-started)/1000000
             phase="spoken-tool-result"
             await(30000) { app.calls.state.value.transcripts.any { it.role=="assistant"&&it.final&&it.text.contains("documentation",true) } }
-            voiceStore.setSelection(voiceStore.settings("gemini"))
+            voiceStore.setSelection(liveTestProfile, voiceStore.settings(liveTestProfile, "gemini"))
             assertEquals("grok",app.calls.state.value.voiceProvider)
             InstrumentationRegistry.getInstrumentation().uiAutomation.performGlobalAction(android.accessibilityservice.AccessibilityService.GLOBAL_ACTION_HOME)
             phase="background"
@@ -175,7 +169,7 @@ class GrokCallLiveUiTest {
             val handoffs=JSONArray()
             for(media in listOf("camera","screen","failure")) {
                 phase="handoff-$media-start"
-                voiceStore.setSelection(voiceStore.settings("grok"))
+                voiceStore.setSelection(liveTestProfile, voiceStore.settings(liveTestProfile, "grok"))
                 withContext(Dispatchers.Main.immediate) { vm.tab("Chat");app.calls.start(requireNotNull(vm.client),session) }
                 await(45000) { app.calls.state.value.active&&app.calls.state.value.voiceProvider=="grok"&&app.calls.state.value.state in setOf("listening","speaking") }
                 val oldId=app.calls.state.value.callId;val oldService=requireNotNull(app.calls.service)
@@ -184,7 +178,6 @@ class GrokCallLiveUiTest {
                 val oldHttp=DirectVoice::class.java.getDeclaredField("providerHttp").apply { isAccessible=true }.get(oldVoice) as okhttp3.OkHttpClient
                 rejectGemini.set(media=="failure")
                 rule.onNodeWithTag(if(media=="screen") "beacon-share-screen" else "beacon-camera").performClick()
-                rule.onNodeWithTag("beacon-confirm-vision-switch").performClick()
                 phase="handoff-$media-connect"
                 if(media=="failure") {
                     withTimeout(45000) { while(vm.voiceHandoff.value!=null||app.calls.service!=null) delay(100) }
@@ -206,20 +199,20 @@ class GrokCallLiveUiTest {
                 assertTrue(oldHttp.dispatcher.executorService.isShutdown)
                 assertEquals(0,oldHttp.dispatcher.runningCallsCount());assertEquals(0,oldHttp.connectionPool.connectionCount())
                 assertTrue(reader!!.nativeRequest("/api/plugins/beacon/mobile/calls/$oldId").optBoolean("closed"))
-                assertEquals("grok",voiceStore.settings().provider)
+                assertEquals("grok",voiceStore.settings(liveTestProfile).provider)
                 handoffs.put(json("media" to media,"old_closed" to true,"old_socket_closed" to true,"same_conversation" to true,"gemini_capture_sent" to true,"default_unchanged" to true))
                 rule.onNodeWithTag("beacon-hang-up").performClick()
                 await(45000) { !app.calls.state.value.active&&app.calls.service==null }
             }
-            File(app.filesDir,"vision-handoff-proof.json").writeText(json("cancel_preserved_grok" to true,"handoffs" to handoffs,"no_active_recorder" to app.getSystemService(android.media.AudioManager::class.java).activeRecordingConfigurations.isEmpty(),"version_code" to BuildConfig.VERSION_CODE).toString(),Charsets.UTF_8)
+            File(app.filesDir,"vision-handoff-proof.json").writeText(json("tap_switches_directly" to true,"handoffs" to handoffs,"no_active_recorder" to app.getSystemService(android.media.AudioManager::class.java).activeRecordingConfigurations.isEmpty(),"version_code" to BuildConfig.VERSION_CODE).toString(),Charsets.UTF_8)
             File(app.filesDir,"voice-settings-proof.json").writeText(json("voice_and_personality_ui_saved" to true,"grok_connected_with_selected_settings" to true,"phone_key_admission" to true,"client_key" to admission.optBoolean("client_key"),"phone_voice" to callCredentials.voice,"phone_personality" to callCredentials.personality,"session_update_voice" to sessionUpdate.getString("voice"),"personality_instructions_sent" to sessionUpdate.getString("instructions").contains(callCredentials.personalityInstruction),"version_code" to BuildConfig.VERSION_CODE).toString(),Charsets.UTF_8)
         } catch(error:Throwable) { primary=error;throw error }
         finally { withContext(NonCancellable) {
             val cleanup=mutableListOf<Throwable>()
             suspend fun attempt(block:suspend ()->Unit) { try { block() } catch(error:Throwable) { cleanup+=error } }
             attempt { withContext(Dispatchers.Main.immediate) { app.calls.hangup() };withTimeout(45000) { while(app.calls.service!=null) delay(100) } }
-            previousSelections.forEach { selection -> attempt { voiceStore.setSelection(selection) } }
-            previousSelections.firstOrNull { it.provider==previousProvider }?.let { selection -> attempt { voiceStore.setSelection(selection) } }
+            previousSelections.forEach { selection -> attempt { voiceStore.setSelection(liveTestProfile, selection) } }
+            previousSelections.firstOrNull { it.provider==previousProvider }?.let { selection -> attempt { voiceStore.setSelection(liveTestProfile, selection) } }
             attempt { if(call.isNotBlank()) reader?.nativeRequest("/api/plugins/beacon/mobile/calls/$call","DELETE") }
             attempt { if(runtime.isNotBlank()) reader?.nativeRpc("session.close",json("session_id" to runtime)) }
             attempt { if(session.isNotBlank()) reader?.nativeRpc("session.set_hidden",json("session_id" to session,"hidden" to true)) }

@@ -9,10 +9,14 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.SideEffect
+import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
+import androidx.compose.runtime.mutableLongStateOf
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.staticCompositionLocalOf
 import androidx.compose.runtime.withFrameNanos
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.drawWithCache
@@ -24,8 +28,11 @@ import androidx.compose.ui.graphics.drawscope.DrawScope
 import androidx.compose.ui.graphics.drawscope.clipRect
 import androidx.compose.ui.graphics.layer.GraphicsLayer
 import androidx.compose.ui.graphics.layer.drawLayer
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.window.layout.FoldingFeature
 import dev.hermes.android.data.AppLog
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.first
 import kotlin.math.PI
@@ -175,6 +182,56 @@ internal class FoldBookMotion(val hinge: Boolean, private val onEnd: (String) ->
     }
 }
 
+/**
+ * Whether the phone is held half open like a book, with the list on one page and the chat on the other (row 149). Only a hinge at rest
+ * opens it: every unfold passes half open, and a phone may never say it is flat again (the owner's Honor), so the posture alone moves
+ * nothing. An angle near flat, a flat posture or the owner's Back or menu button ends it, each by itself.
+ */
+internal class FoldHold(private val log: (String) -> Unit = {}) {
+    var held by mutableStateOf(false); private set
+    /** Where the pages meet, in window pixels; null without an upright fold. */
+    var spine by mutableStateOf<Float?>(null)
+    /** When the hinge last moved. */
+    var stillSince by mutableLongStateOf(0L); private set
+    private var still = Float.NaN
+    /** The angle at which the owner sent the list away; NaN when they did not. */
+    private var away = Float.NaN
+    /** The widest reading since then. */
+    private var widest = Float.NaN
+
+    fun angle(degrees: Float, now: Long) {
+        // Open: the next rest starts afresh.
+        if (degrees > UNTIL) { leave("at ${degrees.roundToInt()}"); away = Float.NaN; still = Float.NaN; return }
+        // For a phone that never says it is flat: opened well past where the list was sent away, then folded again.
+        widest = maxOf(widest, degrees)
+        if (widest > away + REOPENED && degrees <= widest - FOLDED) away = Float.NaN
+        if (still.isNaN() || abs(degrees - still) > FoldBookMotion.REST_DEGREES) { still = degrees; stillSince = now }
+    }
+
+    fun rest(now: Long) {
+        // Not so near the end that a hand's tremble would send the list away again.
+        if (held || !away.isNaN() || still.isNaN() || still !in FoldBookMotion.REST_FROM..UNTIL - FoldBookMotion.REST_DEGREES || now - stillSince < FoldBookMotion.REST_MILLIS) return
+        held = true
+        log("list beside, held at ${still.roundToInt()}")
+    }
+
+    fun flat() { leave("flat"); away = Float.NaN; still = Float.NaN }
+
+    /** The owner's Back or menu button: the list stays away until the next fold from flat. */
+    fun sendAway() { if (held) { away = still; widest = still }; leave("sent away") }
+
+    private fun leave(why: String) { if (held) { held = false; log("list gone, $why") } }
+
+    companion object {
+        const val UNTIL = 150f
+        const val REOPENED = 20f
+        const val FOLDED = 5f
+    }
+}
+
+/** The window's [FoldHold]; null outside [NativeWindowLayout]. */
+internal val LocalFoldHold = staticCompositionLocalOf<FoldHold?> { null }
+
 /** Process-wide fold memory: whether Beacon just left a much narrower window, so the relaunched activity opens as a book. */
 internal object FoldBook {
     private var leftAt = Long.MIN_VALUE
@@ -202,6 +259,7 @@ internal object FoldBook {
 }
 
 internal class FoldBookState(val motion: FoldBookMotion) {
+    val hold = FoldHold { AppLog.record("fold", it) }
     var drawn by mutableFloatStateOf(0f)
     /** Where the pages meet and which way they turn; a vertical fold at the middle until the window reports one. */
     var vertical = true
@@ -223,7 +281,7 @@ private fun nowMillis() = System.nanoTime() / 1_000_000
 
 /**
  * The book's state for this window: posture from [fold] (null when the window has none), the hinge sensor only while Beacon is in
- * front on the inner screen and not flat, and a frame loop only while the book moves. [layoutKnown] is false until the first report.
+ * front on the inner screen and not flat (with motion off too, for [FoldHold]), and a frame loop only while the book moves. [layoutKnown] is false until the first report.
  */
 @Composable internal fun rememberFoldBook(activity: ComponentActivity, layoutKnown: Boolean, fold: FoldingFeature?, smallestDp: Float, backdrop: Color): FoldBookState {
     // System animations on and the activity started; Root, 11 Dec: the book follows only the system setting.
@@ -252,6 +310,8 @@ private fun nowMillis() = System.nanoTime() / 1_000_000
             book.vertical = fold.orientation == FoldingFeature.Orientation.VERTICAL
             book.spine = (if (book.vertical) fold.bounds.exactCenterX() else fold.bounds.exactCenterY())
         }
+        book.hold.spine = book.spine.takeIf { fold != null && book.vertical }
+        if (flat) book.hold.flat()
         if (motionOn) {
             book.shown = true
             // Without a hinge sensor, only the first fold report can say this is the inner screen just after the cover.
@@ -276,19 +336,26 @@ private fun nowMillis() = System.nanoTime() / 1_000_000
             book.motion.reset()
         }
     }
-    val listen = motionOn && book.motion.hinge && inner && !flat
+    val lifecycle by LocalLifecycleOwner.current.lifecycle.currentStateFlow.collectAsState()
+    val listen = lifecycle.isAtLeast(Lifecycle.State.STARTED) && book.motion.hinge && inner && !flat
     DisposableEffect(book, listen) {
         val sensors = activity.getSystemService(SensorManager::class.java)
         val sensor = sensors?.getDefaultSensor(Sensor.TYPE_HINGE_ANGLE)
         if (!listen || sensors == null || sensor == null) return@DisposableEffect onDispose {}
         val listener = object : SensorEventListener {
-            override fun onSensorChanged(event: SensorEvent) { book.motion.angle(event.values[0], nowMillis()); book.poke() }
+            override fun onSensorChanged(event: SensorEvent) {
+                val now = nowMillis()
+                book.hold.angle(event.values[0], now)
+                // Shown means with motion on; without it the pages never turn.
+                if (book.shown) { book.motion.angle(event.values[0], now); book.poke() }
+            }
             override fun onAccuracyChanged(sensor: Sensor?, accuracy: Int) = Unit
         }
         sensors.registerListener(listener, sensor, SensorManager.SENSOR_DELAY_GAME)
         FoldBook.listening++
         onDispose { sensors.unregisterListener(listener); FoldBook.listening-- }
     }
+    if (listen) LaunchedEffect(book, book.hold.stillSince) { delay(FoldBookMotion.REST_MILLIS); book.hold.rest(nowMillis()) }
     LaunchedEffect(book) {
         var last = 0L
         while (true) {

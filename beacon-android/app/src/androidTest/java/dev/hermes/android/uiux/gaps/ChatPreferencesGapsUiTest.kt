@@ -34,16 +34,22 @@ class ChatPreferencesGapsUiTest {
             compose.runOnIdle { vm.tab("More"); vm.more("Settings") }
             compose.waitUntil(5_000) { vm.ui.value.morePage == "Settings" }
             compose.showPage { MoreScreen(vm) }
-            for ((tag, key) in listOf("chat-pref-follow" to "auto_scroll_follow", "chat-pref-animation" to "animate_background")) {
+            // "Calm motion" (idea 320) is the one row whose stored key means the opposite of its on state, so each row carries
+            // what its key reads when the row is off.
+            for ((tag, key, storedWhenOff) in listOf(
+                Triple("chat-pref-follow", "auto_scroll_follow", false),
+                Triple("chat-pref-animation", "animate_background", true),
+            )) {
                 repeat(2) {
                     compose.onNodeWithTag("chat-preferences").performScrollToNode(hasTestTag(tag))
                     val before = isOn(tag)
+                    val wanted = if (storedWhenOff) before else !before
                     compose.onNodeWithTag(tag).performClick()
-                    compose.waitUntil(5_000) { vm.data.value["profile-settings"]?.let { record -> record.has(key) && record.getBoolean(key) == !before } == true }
+                    compose.waitUntil(5_000) { vm.data.value["profile-settings"]?.let { record -> record.has(key) && record.getBoolean(key) == wanted } == true }
                     compose.onNodeWithTag("chat-preferences").performScrollToNode(hasTestTag(tag))
                     assertEquals("$tag flips on tap", !before, isOn(tag))
                     val saved = JSONObject(requireNotNull(runBlocking { app.cache.read(scope, "chat-preferences") }) { "The choice was not saved for the account" })
-                    assertEquals("$key is saved as $before's opposite", !before, saved.getBoolean(key))
+                    assertEquals("$key follows the row's new state", wanted, saved.getBoolean(key))
                 }
             }
         } finally {

@@ -2,7 +2,6 @@ package dev.hermes.android.chatsteer
 
 import dev.hermes.android.ui.ChatStrings
 import dev.hermes.android.ui.SettingsStrings
-import dev.hermes.android.ui.busyComposerCaption
 import dev.hermes.android.ui.normalized
 import org.json.JSONObject
 import org.junit.Assert.assertEquals
@@ -35,7 +34,6 @@ class ChatSteerStringsTest {
     }
 
     @Test fun everyOwnerFacingLabelSaysSteer() {
-        assertEquals("Steer", busyComposerCaption(slash = false, hasFiles = false, busyAction = "steer", explicitQueue = false))
         assertTrue("the chat's fixed labels carry Steer", "Steer" in ChatStrings)
         assertFalse("the chat's fixed labels dropped Send now", "Send now" in ChatStrings)
         assertTrue("Settings carries the owner's word", "Steer" in SettingsStrings)
@@ -46,8 +44,10 @@ class ChatSteerStringsTest {
         // queue-design-129: the box, its row action and the steer mark live in SteerQueue.kt.
         val steerQueue = File(app, "src/main/java/dev/hermes/android/ui/SteerQueue.kt").readText()
         assertTrue("the queue box action reads Steer", steerQueue.contains("QueueBoxAction.Steer -> QueueChip(Icons.AutoMirrored.Rounded.AltRoute, uiText(\"Steer\")") && steerQueue.contains("vm.steerQueued(item.id)"))
-        assertTrue("a steer bubble's marker reads Steer", steerQueue.contains("Text(uiText(\"Steer\"), style = nativeMetadataStyle()") && chat.contains("if (steer) SteerMark(messageId)"))
-        assertTrue("the composer label reads Steer", chat.contains("val streaming = chat.replyRunning()") && chat.contains("else if (streaming) \"Steer\" else \"Send\""))
+        val meta = File(app, "src/main/java/dev/hermes/android/ui/ChatMessageMeta.kt").readText()
+        assertTrue("a steer bubble's marker reads Steer", steerQueue.contains("Text(uiText(\"Steer\"), style = nativeMetadataStyle()") && meta.contains("if (steer) SteerMark(messageId)"))
+        assertTrue("the composer label reads Steer during a reply", chat.contains("val streaming = chat.replyRunning()") &&
+            chat.contains("streaming -> \"Steer\"") && chat.contains("else -> \"Send\""))
         assertTrue("search still knows the owner's word", File(app, "src/main/java/dev/hermes/android/ui/SettingsSearch.kt").readText().contains("\"Steer\""))
     }
 

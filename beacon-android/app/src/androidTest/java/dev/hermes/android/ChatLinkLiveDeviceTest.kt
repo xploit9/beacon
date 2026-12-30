@@ -89,7 +89,8 @@ class ChatLinkLiveDeviceTest {
     private val quietStatuses = setOf("", "Working", "Sending", "Responding")
     @Suppress("UNCHECKED_CAST")
     private fun BeaconViewModel.linkTries(submission: String): Int = runCatching {
-        (BeaconViewModel::class.java.getDeclaredField("linkFailures").apply { isAccessible = true }.get(this) as Map<String, Int>)[submission] ?: 0
+        val tries = BeaconViewModel::class.java.getDeclaredField("waitingTries").apply { isAccessible = true }.get(this)
+        (tries.javaClass.getDeclaredField("tries").apply { isAccessible = true }.get(tries) as Map<String, Int>)[submission] ?: 0
     }.getOrDefault(0)
     private fun CoroutineScope.sample(vm: BeaconViewModel, seen: Timeline, text: String = "") = launch(Dispatchers.Default) {
         val began = SystemClock.elapsedRealtime()
@@ -278,13 +279,13 @@ class ChatLinkLiveDeviceTest {
      */
     @Test(timeout = 600_000) fun aCallTheProviderRefusesForMoneySaysSoOnceAndStops() = live { vm, tag, chats ->
         val voice = VoiceKeyStore(app)
-        val previous = voice.settings()
-        voice.setSelection(voice.settings("gemini"))
+        val previous = voice.settings(vm.ui.value.profile)
+        voice.setSelection(vm.ui.value.profile, voice.settings(vm.ui.value.profile, "gemini"))
         val automation = InstrumentationRegistry.getInstrumentation().uiAutomation
         listOf(android.Manifest.permission.RECORD_AUDIO, android.Manifest.permission.POST_NOTIFICATIONS).forEach { runCatching { automation.grantRuntimePermission(app.packageName, it) } }
         var callId = ""
         try {
-            check(voice.session()?.provider == "gemini") { "This phone holds no Gemini key" }
+            check(voice.session(vm.ui.value.profile)?.provider == "gemini") { "This phone holds no Gemini key" }
             newChat(vm, "Link check refused $tag").also(chats::add)
             val before = link("now").optDouble("t")
             app.calls.stageLog.clear()
@@ -305,7 +306,7 @@ class ChatLinkLiveDeviceTest {
         } finally { withContext(NonCancellable) {
             runCatching { app.calls.hangup() }
             if (callId.isNotBlank()) runCatching { vm.client?.detached()?.let { c -> try { withTimeoutOrNull(20_000) { c.nativeRequest("/api/plugins/beacon/mobile/calls/$callId", "DELETE") } } finally { c.closeNative() } } }
-            runCatching { voice.setSelection(previous) }
+            runCatching { voice.setSelection(vm.ui.value.profile, previous) }
         } }
     }
 }

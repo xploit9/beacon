@@ -2,11 +2,55 @@ package dev.hermes.android.tasks
 import dev.hermes.android.core.json
 import dev.hermes.android.core.rows
 import dev.hermes.android.core.string
+import dev.hermes.android.data.AuthContext
+import dev.hermes.android.data.BeaconClient
+import dev.hermes.android.data.CHAT_GONE_LINE
+import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withTimeout
+import okhttp3.mockwebserver.Dispatcher
+import okhttp3.mockwebserver.MockResponse
+import okhttp3.mockwebserver.MockWebServer
+import okhttp3.mockwebserver.RecordedRequest
+import okhttp3.mockwebserver.SocketPolicy
+import java.util.concurrent.TimeUnit
 import org.json.JSONArray
 import org.json.JSONObject
 import org.junit.Assert.*
 import org.junit.Test
 class NativeSchedulesTest {
+    @Test fun pausingFutureRunsDoesNotPauseTheCurrentExecution() {
+        val job = JSONObject().put("state", "paused").put("enabled", false).put("live_execution", JSONObject())
+            .put("next_run_at", "2026-12-26T08:00:00+04:00")
+        assertEquals("Running", scheduleState(job))
+        assertTrue(schedulePaused(job))
+        assertEquals("", scheduleNextRunAt(job))
+        job.remove("live_execution")
+        assertEquals("Paused", scheduleState(job))
+    }
+    @Test fun aPauseTimestampKeepsAnOtherwiseEnabledScheduleFromRunning() {
+        val job = JSONObject().put("state", "scheduled").put("enabled", true)
+            .put("paused_at", "2026-12-26T07:59:00+04:00").put("next_run_at", "2026-12-26T08:00:00+04:00")
+        assertTrue(schedulePaused(job))
+        job.put("paused_at", JSONObject.NULL)
+        assertFalse(schedulePaused(job))
+    }
+
+    @Test fun staleNextRunBelongsOnlyToAnEnabledUnfinishedJob() {
+        val next = "2026-12-26T08:00:00+04:00"
+        val job = JSONObject().put("enabled", false).put("state", "paused").put("next_run_at", next)
+            .put("paused_at", "2026-12-26T07:59:00+04:00").put("last_status", "ok")
+        assertEquals("", scheduleNextRunAt(job))
+        assertEquals("", scheduleNextRunAt(job.put("enabled", true)))
+        assertEquals("", scheduleNextRunAt(job.put("state", "completed")))
+        assertEquals("", scheduleNextRunAt(job.put("state", "scheduled").put("enabled", false)))
+        assertEquals(next, scheduleNextRunAt(job.put("enabled", true).put("paused_at", JSONObject.NULL)))
+    }
+
+    @Test fun renamingProviderOnlyJobPreservesItsPin() {
+        val original = json("name" to "Old", "provider" to "openrouter", SCHEDULE_MODEL_FIELD to "")
+        val body = json("name" to "New", "provider" to "openrouter", SCHEDULE_MODEL_FIELD to "", "_original" to original)
+        assertEquals(setOf("name"), scheduleUpdates(applyScheduleModel(body, SCHEDULE_MODEL_FIELD)).keys().asSequence().toSet())
+    }
     @Test fun nativeSchedulesUseEditableCanonicalValuesInsteadOfDisplayLabels() {
         fun job(kind: String, key: String, value: Any) = JSONObject().put("schedule",JSONObject().put("kind",kind).put(key,value).put("display","once at an unparseable display label"))
         assertEquals("0 10-22/2 * * *",nativeScheduleInput(job("cron","expr","0 10-22/2 * * *")))
@@ -22,6 +66,157 @@ class NativeSchedulesTest {
         assertEquals("new", payload.getString("name"))
         assertFalse(schedulePayload(body).has("script"))
     }
+
+    @Test fun aMovedProfileZoneRefusesClockEditsButNotJobsWithTheirOwnZone() {
+        fun body(mode: String, zone: String, pinned: Boolean, vararg more: Pair<String, Any?>) = json(
+            "_schedule_mode" to mode, "_timezone" to zone, "_timezone_pinned" to pinned,
+            "_original" to json("schedule" to "0 10 * * *"), *more,
+        )
+        val daily = body("Daily", "Asia/Dubai", false, "_hour" to 11L, "_minute" to 0L)
+        val dailySchedule = formSchedule(daily)
+        val failure = runCatching { requireCurrentScheduleZone(daily, dailySchedule, "Asia/Tokyo") }.exceptionOrNull()
+        assertEquals("The time zone changed. Reopen this form to save.", failure?.message)
+        requireCurrentScheduleZone(daily, dailySchedule, "Asia/Dubai")
+        assertFalse(schedulePayload(json("timezone" to "America/New_York", "_timezone_pinned" to true)).has("timezone"))
+
+        val pinned = body("Daily", "America/New_York", true, "_hour" to 11L, "_minute" to 0L)
+        requireCurrentScheduleZone(pinned, formSchedule(pinned), "Asia/Tokyo")
+        val fixedPinned = body("Fixed window", "America/New_York", true,
+            "_start_hour" to 11, "_end_hour" to 21, "_every_hours" to 2, "_include_end" to false)
+            .put("_original", json("schedule" to "0 10-21/2 * * *"))
+        requireCurrentScheduleZone(fixedPinned, formSchedule(fixedPinned), "Asia/Tokyo")
+
+        val every = body("Every", "Asia/Dubai", false, "_every_n" to 2L, "_every_unit" to "hours")
+        assertFalse(scheduleZoneCheckNeeded(every, formSchedule(every)))
+        val customInterval = body("Custom schedule", "Asia/Dubai", false, "schedule" to "every 2h")
+        assertFalse(scheduleZoneCheckNeeded(customInterval, formSchedule(customInterval)))
+        for (typed in listOf("30m", "in 30m", "every 2 hours", "in 1 day")) {
+            val form = body("Custom schedule", "Asia/Dubai", false, "schedule" to typed)
+            assertFalse(typed, scheduleZoneCheckNeeded(form, formSchedule(form)))
+        }
+        val customCron = body("Custom schedule", "Asia/Dubai", false, "schedule" to "0 11 * * *")
+        assertTrue(scheduleZoneCheckNeeded(customCron, formSchedule(customCron)))
+    }
+    /** A Hermes without the Beacon plugin answers no capabilities, and a schedule is Hermes' own, so it is saved all the same. */
+    @Test fun aScheduleSavesWhenTheCapabilitiesReadFails() = runBlocking<Unit> {
+        val server = formServer(MockResponse().setResponseCode(404).setBody("""{"detail":"Not Found"}"""))
+        val client = formClient(server)
+        try {
+            NativeSchedules(client).call("/api/crons/create", emptyMap(), "POST", dailyForm("Asia/Dubai"))
+            val requests = sent(server)
+            assertEquals(listOf(capabilities, "/api/cron/jobs"), requests.map { it.requestUrl!!.encodedPath })
+            assertEquals("POST", requests[1].method)
+            assertEquals("0 11 * * *", JSONObject(requests[1].body.readUtf8()).getString("schedule"))
+        } finally {
+            client.closeNative()
+            client.http.connectionPool.evictAll()
+            server.shutdown()
+        }
+    }
+    /** A plugin route that takes the question and never answers holds the save for a few seconds, not for the connection's whole minute. */
+    @Test fun aScheduleSavesWhenTheCapabilitiesReadHangs() = runBlocking<Unit> {
+        val server = formServer(MockResponse().setSocketPolicy(SocketPolicy.NO_RESPONSE))
+        val client = formClient(server)
+        try {
+            withTimeout(20_000) { NativeSchedules(client).call("/api/crons/create", emptyMap(), "POST", dailyForm("Asia/Dubai")) }
+            // A silent route makes the app ask whether Hermes is there at all, so that question may stand between the two.
+            assertEquals(listOf(capabilities, "/api/cron/jobs"), sent(server).map { it.requestUrl!!.encodedPath }.filter { it != "/api/status" })
+        } finally {
+            client.closeNative()
+            client.http.connectionPool.evictAll()
+            server.shutdown()
+        }
+    }
+    /** The phone has no profile zone yet, so the form carries none: there is nothing to compare, and nothing is asked. */
+    @Test fun aScheduleWithNoFormZoneSavesWithoutAskingTheCapabilities() = runBlocking<Unit> {
+        val server = formServer()
+        val client = formClient(server)
+        try {
+            NativeSchedules(client).call("/api/crons/create", emptyMap(), "POST", dailyForm(""))
+            assertEquals("an unknown form zone asks Hermes nothing", listOf("/api/cron/jobs"), sent(server).map { it.requestUrl!!.encodedPath })
+        } finally {
+            client.closeNative()
+            client.http.connectionPool.evictAll()
+            server.shutdown()
+        }
+    }
+    /** Two known zones that differ still refuse a Daily edit, before the update is sent. */
+    @Test fun aDailyEditFromAStaleProfileZoneIsRefusedBeforeTheUpdate() = runBlocking<Unit> {
+        val server = formServer(MockResponse().setBody("""{"timezone":"Asia/Tokyo"}"""))
+        val client = formClient(server)
+        try {
+            val form = dailyForm("Asia/Dubai").put("job_id", "schedule-1").put("_original", json("schedule" to "0 10 * * *"))
+            val failure = runCatching { NativeSchedules(client).call("/api/crons/update", emptyMap(), "POST", form) }.exceptionOrNull()
+            assertTrue("expected the stale-zone refusal", failure is IllegalArgumentException)
+            assertEquals("The time zone changed. Reopen this form to save.", failure?.message)
+            assertEquals("the refused form stops before the update request", listOf(capabilities), sent(server).map { it.requestUrl!!.encodedPath })
+        } finally {
+            client.closeNative()
+            client.http.connectionPool.evictAll()
+            server.shutdown()
+        }
+    }
+    /** [capabilitiesAnswer] for the capabilities path, an empty reply for every other, so a request the form makes on its own is served. */
+    private fun formServer(capabilitiesAnswer: MockResponse = MockResponse().setBody("{}")) = MockWebServer().apply {
+        dispatcher = object : Dispatcher() {
+            override fun dispatch(request: RecordedRequest) =
+                if (request.requestUrl?.encodedPath == capabilities) capabilitiesAnswer else MockResponse().setBody("{}")
+        }
+        start()
+    }
+    private val capabilities = "/api/plugins/beacon/mobile/tasks/capabilities"
+    /** Every request the form sent, in order, once it has stopped sending. */
+    private fun sent(server: MockWebServer): List<RecordedRequest> = generateSequence { server.takeRequest(1, TimeUnit.SECONDS) }.toList()
+    private fun dailyForm(zone: String) = json("_schedule_mode" to "Daily", "_hour" to 11, "_minute" to 0, "_timezone" to zone)
+    private fun formClient(server: MockWebServer) = BeaconClient(AuthContext("https://schedule.example.com", emptyList(), "owner", "default", backend = "hermes-dashboard"), null) { builder ->
+        builder.addInterceptor { chain ->
+            val request = chain.request()
+            val destination = server.url(request.url.encodedPath).newBuilder().encodedQuery(request.url.encodedQuery).build()
+            chain.proceed(request.newBuilder().url(destination).build())
+        }
+    }
+    @Test fun editingAJobWithoutAModelSendsOnlyTheChangedField() = runBlocking<Unit> {
+        val server = MockWebServer().apply { enqueue(MockResponse().setBody("{}")); start() }
+        val client = BeaconClient(AuthContext("https://schedule.example.com", emptyList(), "owner", "default", backend = "hermes-dashboard"), null) { builder ->
+            builder.addInterceptor { chain ->
+                val request = chain.request()
+                val destination = server.url(request.url.encodedPath).newBuilder().encodedQuery(request.url.encodedQuery).build()
+                chain.proceed(request.newBuilder().url(destination).build())
+            }
+        }
+        try {
+            val original = json("name" to "Old name", "schedule" to "every 2h", "deliver" to "local", SCHEDULE_MODEL_FIELD to "")
+            val body = JSONObject(original.toString()).put("name", "New name").put("job_id", "schedule-1")
+                .put("_schedule_mode", "Custom schedule").put("_original", original).put(SCHEDULE_MODEL_FIELD, "")
+            NativeSchedules(client).call("/api/crons/update", emptyMap(), "POST", applyScheduleModel(body, SCHEDULE_MODEL_FIELD))
+            val request = server.takeRequest(3, TimeUnit.SECONDS) ?: error("Missing schedule update")
+            assertEquals("PUT", request.method)
+            assertEquals("/api/cron/jobs/schedule-1", request.requestUrl!!.encodedPath)
+            val updates = JSONObject(request.body.readUtf8()).getJSONObject("updates")
+            assertEquals(setOf("name"), updates.keys().asSequence().toSet())
+            assertEquals("New name", updates.getString("name"))
+            assertEquals(1, server.requestCount)
+        } finally {
+            client.closeNative()
+            client.http.connectionPool.evictAll()
+            server.shutdown()
+        }
+    }
+    @Test fun changingOrClearingAModelStillSendsItsFields() {
+        val noModel = json("name" to "Old", SCHEDULE_MODEL_FIELD to "")
+        val nullModel = json("name" to "Old", SCHEDULE_MODEL_FIELD to "").put("provider", JSONObject.NULL).put("model", JSONObject.NULL)
+        val unchanged = applyScheduleModel(json("name" to "Old", "_original" to nullModel, SCHEDULE_MODEL_FIELD to ""), SCHEDULE_MODEL_FIELD)
+        assertEquals(0, scheduleUpdates(unchanged).length())
+        val picked = applyScheduleModel(json("name" to "Old", "_original" to noModel, SCHEDULE_MODEL_FIELD to scheduleModelValue("openai", "model-a")), SCHEDULE_MODEL_FIELD)
+        assertEquals("openai", scheduleUpdates(picked).getString("provider"))
+        assertEquals("model-a", scheduleUpdates(picked).getString("model"))
+        val original = json("name" to "Old", "provider" to "openai", "model" to "model-a", SCHEDULE_MODEL_FIELD to scheduleModelValue("openai", "model-a"))
+        val cleared = applyScheduleModel(json("name" to "Old", "_original" to original, SCHEDULE_MODEL_FIELD to ""), SCHEDULE_MODEL_FIELD)
+        val updates = scheduleUpdates(cleared)
+        assertEquals(setOf("provider", "model"), updates.keys().asSequence().toSet())
+        assertEquals("", updates.getString("provider"))
+        assertEquals("", updates.getString("model"))
+    }
     @Test fun fixedWindowHasExplicitEndInclusivityAndRejectsRanges() {
         val body=JSONObject().put("_start_hour",10).put("_end_hour",22).put("_every_hours",2)
         assertEquals("0 10-21/2 * * *", fixedWindowSchedule(body))
@@ -32,7 +227,8 @@ class NativeSchedulesTest {
     @Test fun aRefusedDeliveryIsAFailureWithOnePlainLine() {
         val refused = JSONObject().put("last_status", "delivery_failed").put("last_delivery_error", "That thread is no longer available").put("next_run_at", "2026-10-27T08:00:00+04:00")
         assertEquals("Failed", scheduleState(refused))
-        assertEquals(DELIVERY_FAILED_LINE, scheduleDeliveryError(refused))
+        assertEquals(CHAT_GONE_LINE, scheduleDeliveryError(refused))
+        assertEquals(dev.hermes.android.data.NOT_DELIVERED_LINE, scheduleDeliveryError(JSONObject(refused.toString()).put("last_delivery_error", "connection refused")))
         assertEquals("A delivery failure with no error text shows nothing", "", scheduleDeliveryError(JSONObject().put("last_status", "delivery_failed")))
         assertEquals("An older error is not shown after a good run", "", scheduleDeliveryError(JSONObject(refused.toString()).put("last_status", "ok")))
     }
@@ -68,13 +264,22 @@ class NativeSchedulesTest {
         assertEquals(listOf("local", "telegram", "phone:t1"), ids(native, listOf(json("id" to "t1", "title" to "News"))))
         assertEquals(listOf("phone:t1"), ids(JSONObject(), listOf(json("id" to "t1", "title" to "News"), json("title" to "no id"))))
     }
-    @Test fun aJobNamesItsTargetAndAGoneThreadStillReadsAsOne() {
-        val names = deliveryNames(listOf(json("id" to "phone", "name" to "Beacon chat"), json("id" to "phone:t1", "name" to "Cybersecurity news"), json("id" to "telegram", "name" to "Telegram")))
-        assertEquals("Save result in Beacon", deliveryLabel("local", names))
-        assertEquals("Save result in Beacon", deliveryLabel("", names))
-        assertEquals("Cybersecurity news", deliveryLabel("phone:t1", names))
-        assertEquals("Beacon chat, Telegram", deliveryLabel("phone, telegram", names))
-        assertEquals("A thread", deliveryLabel("phone:gone", names))
+    @Test fun aJobNamesItsTarget() {
+        val names = deliveryNames(listOf(json("id" to "phone", "name" to "Beacon chat"), json("id" to "phone:t1", "name" to "Cybersecurity news"), json("id" to "local", "name" to "Local (save only)")))
+        assertEquals("Save result in Beacon", names["local"])
+        assertEquals("Cybersecurity news", names["phone:t1"])
+        assertEquals("a job asked for in a chat", "Its chat", deliveryNames(emptyList(), json("origin" to json("platform" to "telegram", "chat_id" to "1")))["origin"])
+        // Hermes sends a job made without a chat to its first home channel, and without one it keeps the result and reports nothing (cron/scheduler_delivery.py).
+        val threads = listOf(json("id" to "phone", "home_target_set" to false), json("id" to "phone:t1", "home_target_set" to true), json("id" to "bot_chat:default", "home_target_set" to true))
+        assertEquals("nowhere to send it", "Save result in Beacon", deliveryNames(threads)["origin"])
+        assertEquals("a job made without a chat", "Default chat", deliveryNames(threads + json("id" to "telegram", "home_target_set" to true))["origin"])
+        assertEquals("the places are not read yet", "Default chat", deliveryNames(emptyList())["origin"])
+    }
+    @Test fun aRepeatingJobThatHadItsLastRunNoLongerSaysHowOftenItRuns() {
+        val every = json("kind" to "interval", "minutes" to 1)
+        assertTrue(scheduleRepeatsOver(json("state" to "completed", "schedule" to every)))
+        assertFalse(scheduleRepeatsOver(json("state" to "scheduled", "schedule" to every)))
+        assertFalse("a one-time job keeps the time it ran at", scheduleRepeatsOver(json("state" to "completed", "schedule" to json("kind" to "once"))))
     }
     @Test fun aThreadIsFoundInAJobsTargetsByItsExactId() {
         assertTrue(deliversTo(json("deliver" to "telegram, phone:t1"), threadTarget("t1")))
@@ -172,6 +377,7 @@ class NativeSchedulesTest {
         assertEquals("Looks through your connected sources and lets you know when something needs you.", scheduleBody(watch, ""))
         assertEquals("Tidies up what Beacon remembers about you.", scheduleBody(json("prompt" to "<!-- BEACON_PROACTIVE_JOB:nightly_memory -->\nReview only this profile's memory."), ""))
         assertEquals("Runs in the background for Beacon.", scheduleBody(json("prompt" to "<!-- BEACON_PROACTIVE_JOB:future_kind -->\nx"), ""))
+        assertEquals("Runs in the background for Beacon.", scheduleBody(json("script" to "beacon-checkups.py", "prompt" to "Internal checkup instructions"), ""))
         assertFalse(scheduleBody(watch, "").contains("<!--"))
         assertEquals("Summarize the news.", scheduleBody(json("prompt" to "<!-- note -->\nSummarize the news.\n<!-- two\nlines -->"), ""))
         assertEquals("", scheduleBody(json("prompt" to "<!-- only a comment -->"), ""))
@@ -220,14 +426,6 @@ class NativeSchedulesTest {
         renamed.put("schedule", formSchedule(renamed))
         assertEquals("every 120m", renamed.getString("schedule"))
         assertEquals(setOf("name"), scheduleUpdates(renamed).keys().asSequence().toSet())
-    }
-
-    @Test fun aThreadTargetNeverShowsItsRawIdOnACard() {
-        val thread = "phone:$hash"
-        assertEquals("A thread", deliveryLabel(thread, deliveryNames(listOf(json("id" to "phone", "name" to "Beacon chat")))))
-        assertEquals("Cybersecurity news", deliveryLabel(thread, deliveryNames(listOf(json("id" to thread, "name" to "Cybersecurity news")))))
-        assertEquals("Beacon chat, A thread", deliveryLabel("phone, $thread", deliveryNames(listOf(json("id" to "phone", "name" to "Beacon chat")))))
-        assertEquals("Untitled thread", deliveryLabel(thread, deliveryNames(listOf(json("id" to thread, "name" to "Untitled thread")))))
     }
 
     @Test fun hermesDisplayTextIsOnlyAFallbackForTheScheduleLine() {

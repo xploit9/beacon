@@ -110,6 +110,81 @@ class NativeBotModeTest {
         } finally { controller.clear() }
     }
 
+    @Test fun aVanishedRoomKeepsOnlyItsOwnDraftThroughBackAndSavedState() = runBlocking {
+        var rooms = listOf("room", "other")
+        var partial = false
+        var posts = 0
+        val fake = BeaconClient(AuthContext("https://native.example", emptyList(), "owner", "default"), null) { builder ->
+            builder.addInterceptor { chain ->
+                val request = chain.request()
+                if (request.method == "POST") posts++
+                val body = if (request.url.encodedPath.endsWith("/bot-mode")) json(
+                    "bots" to org.json.JSONArray(), "has_more_spaces" to partial,
+                    "spaces" to org.json.JSONArray(rooms.map { json("room_id" to it, "name" to "Same name") }),
+                ) else json("room" to json("room_id" to request.url.pathSegments.last()), "events" to org.json.JSONArray().put(
+                    json("event_id" to "old", "kind" to "message.user", "payload" to json("text" to "Old conversation")),
+                ))
+                Response.Builder().request(request).protocol(Protocol.HTTP_1_1).code(200).message("Fixture")
+                    .body(body.toString().toResponseBody("application/json".toMediaType())).build()
+            }
+        }
+        val saved = SavedStateHandle()
+        val first = NativeBotModeController(this, saved, { _, _ -> }) { fake }
+        try {
+            first.refresh(); awaitIdle(first)
+            first.selectSpace("room"); awaitIdle(first)
+            first.draft("These are my words")
+            rooms = listOf("other")
+            partial = true
+            first.refresh(); awaitIdle(first)
+            assertEquals("Old conversation", first.state.value.events.single().text)
+            partial = false
+            first.refresh(); awaitIdle(first)
+            assertEquals("room", first.state.value.selectedSpace)
+            assertEquals("These are my words", first.state.value.draft)
+            assertTrue(first.state.value.events.isEmpty())
+            first.send(); awaitIdle(first)
+            assertEquals(0, posts)
+            first.home()
+            first.selectSpace("other"); awaitIdle(first)
+            assertEquals("", first.state.value.draft)
+            first.home()
+            first.selectSpace("room"); awaitIdle(first)
+            assertEquals("These are my words", first.state.value.draft)
+            assertTrue(first.state.value.events.isEmpty())
+            first.home()
+            val copy = SavedStateHandle(saved.keys().associateWith { saved.get<Any>(it) })
+            val restored = NativeBotModeController(this, copy, { _, _ -> }) { fake }
+            try {
+                restored.refresh(); awaitIdle(restored)
+                restored.selectSpace("room"); awaitIdle(restored)
+                assertEquals("These are my words", restored.state.value.draft)
+                assertTrue(restored.state.value.events.isEmpty())
+                rooms += "room"
+                restored.refresh(); awaitIdle(restored)
+                assertEquals("These are my words", restored.state.value.draft)
+                assertEquals("Old conversation", restored.state.value.events.single().text)
+                rooms = listOf("other")
+                restored.refresh(); awaitIdle(restored)
+                restored.discardVanishedDraft()
+                assertEquals("", restored.state.value.selectedSpace)
+                assertTrue(restored.state.value.vanishedDrafts.isEmpty())
+                rooms += "room"
+                restored.refresh(); awaitIdle(restored)
+                restored.selectSpace("room"); awaitIdle(restored)
+                assertEquals("", restored.state.value.draft)
+            } finally { restored.clear() }
+            first.clear() // Profile switch or a ViewModel being retired is not sign-out.
+            first.refresh(); awaitIdle(first)
+            first.selectSpace("room"); awaitIdle(first)
+            assertEquals("These are my words", first.state.value.draft)
+            first.forgetDrafts(fake.scope)
+            first.refresh(); awaitIdle(first)
+            first.selectSpace("room"); awaitIdle(first)
+            assertEquals("", first.state.value.draft)
+        } finally { first.clear(); fake.closeNative() }
+    }
+
     private suspend fun awaitIdle(controller: NativeBotModeController) {
         yield()
         withTimeout(5000) { while (controller.state.value.loading) delay(5) }
@@ -209,6 +284,8 @@ class NativeBotModeTest {
         assertTrue(runCatching { actions[0].payload() }.isFailure)
         assertEquals(listOf("once", "deny"), actions[1].choices)
         assertEquals("request", actions[1].payload("once").getString("request_id"))
+        data.getJSONObject("driver_status").getJSONArray("pending_actions").getJSONObject(1).put("approval", JSONObject("""{"description":"A new job","command":"<cronjob_manage> (schedule \"Morning news\")"}"""))
+        assertEquals("no tool's own name in the room either", "A new job\n\"Morning news\"", botModeActions(data)[1].description)
         data.getJSONObject("capabilities").put("approval", false)
         assertTrue(botModeActions(data).none { it.kind == "approval" })
         data.getJSONObject("capabilities").put("approval", true)
@@ -216,7 +293,7 @@ class NativeBotModeTest {
         assertTrue(botModeActions(data).none { it.kind == "approval" })
     }
 
-    @Test fun deletionRetainsDraftAndIntentUntilNativeTombstoneIsConfirmed() = runBlocking {
+    @Test fun deletionRetainsTheIntentUntilNativeTombstoneIsConfirmedAndTheWordsAfterIt() = runBlocking {
         val sent = mutableListOf<JSONObject>()
         var allowDelete = false
         var readsAfterFailure = 0
@@ -256,6 +333,9 @@ class NativeBotModeTest {
             allowDelete = true
             controller.deleteSpace(); awaitIdle(controller)
             assertEquals(sent[0].getString("event_id"), sent[1].getString("event_id"))
+            assertTrue("the deleted space only shows its unsent words", controller.state.value.draftOnly)
+            assertEquals("Keep this draft", controller.state.value.draft)
+            controller.discardVanishedDraft()
             assertEquals("", controller.state.value.selectedSpace)
             assertEquals("", controller.state.value.draft)
             assertFalse(saved.contains("bot-mode:${client.scope.key}:room"))
@@ -358,10 +438,12 @@ class NativeBotModeTest {
         controller.refresh(); awaitIdle(controller)
         assertTrue(controller.state.value.events.isEmpty())
         assertTrue(controller.state.value.actions.isEmpty())
-        assertEquals("", controller.state.value.selectedSpace)
-        assertEquals("", controller.state.value.draft)
+        assertEquals("room", controller.state.value.selectedSpace)
+        assertTrue(controller.state.value.draftOnly)
+        assertEquals("Keep privately", controller.state.value.draft)
         roomsVisible = true
-        controller.selectSpace("room"); awaitIdle(controller)
+        controller.refresh(); awaitIdle(controller)
+        assertFalse(controller.state.value.draftOnly)
         assertEquals("Keep privately", controller.state.value.draft)
         live = account("another-owner", "writer")
         controller.refresh(); awaitIdle(controller)

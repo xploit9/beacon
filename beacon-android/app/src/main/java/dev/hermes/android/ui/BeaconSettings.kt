@@ -1,9 +1,10 @@
-@file:OptIn(androidx.compose.foundation.layout.ExperimentalLayoutApi::class)
+@file:OptIn(androidx.compose.foundation.layout.ExperimentalLayoutApi::class, androidx.compose.material3.ExperimentalMaterial3Api::class)
 package dev.hermes.android.ui
 
+import dev.hermes.android.phone.joinDots
+
 import android.net.Uri
-import android.text.format.DateUtils
-import androidx.activity.compose.BackHandler
+import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.selection.toggleable
@@ -18,8 +19,10 @@ import androidx.compose.material.icons.rounded.Bedtime
 import androidx.compose.material.icons.rounded.Call
 import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.DeleteOutline
+import androidx.compose.material.icons.rounded.Edit
 import androidx.compose.material.icons.rounded.Face
-import androidx.compose.material.icons.rounded.Lightbulb
+import androidx.compose.material.icons.rounded.GppBad
+import androidx.compose.material.icons.rounded.GppGood
 import androidx.compose.material.icons.rounded.Memory
 import androidx.compose.material.icons.rounded.Notifications
 import androidx.compose.material.icons.rounded.NotificationsActive
@@ -30,6 +33,7 @@ import androidx.compose.material.icons.rounded.Sensors
 import androidx.compose.material.icons.rounded.SmartToy
 import androidx.compose.material.icons.rounded.Smartphone
 import androidx.compose.material.icons.rounded.Timer
+import androidx.compose.material.icons.rounded.VerifiedUser
 import androidx.compose.material.icons.rounded.WbSunny
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
@@ -37,6 +41,7 @@ import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.alpha
+import androidx.compose.ui.draw.clip
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.semantics.Role
@@ -46,6 +51,7 @@ import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import androidx.lifecycle.compose.LifecycleResumeEffect
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import dev.hermes.android.BeaconViewModel
 import dev.hermes.android.isMissingBeaconPluginRoute
@@ -53,13 +59,17 @@ import dev.hermes.android.core.Scope
 import dev.hermes.android.core.rows
 import dev.hermes.android.core.string
 import dev.hermes.android.core.json
-import dev.hermes.android.core.copy
+import dev.hermes.android.core.shallowCopy
 import dev.hermes.android.core.recordedMessageTime
 import dev.hermes.android.data.*
+import dev.hermes.android.preferences
 import dev.hermes.android.tasks.schedulePaused
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import org.json.JSONObject
 
@@ -78,11 +88,67 @@ internal fun voiceModelDisplayName(model: String): String = model.substringAfter
 /** The plugin's capabilities sit at the top of the merged bootstrap (mergeOptionalFeatures), not under optional_features. */
 internal fun callbacksAvailable(bootstrap: org.json.JSONObject): Boolean = bootstrap.optJSONObject("capabilities")?.optBoolean("callbacks") == true
 internal const val PROACTIVE_SETTINGS_PATH = "/api/plugins/beacon/mobile/proactive"
+/** A save outlives its page and reads before it writes, so this phone's writes take turns: a later one is never undone by an earlier one. */
+private val proactiveWrites = Mutex()
+/**
+ * Saves still out and their answers, by settings key: a save outlives its page, so a reopened one shows the taps and no older read lands.
+ * [ruleWords]: his unsaved words by rule as it read when he opened it, so a rule changed on the computer opens without them.
+ */
+internal class ProactiveSaves { var ruleWords by mutableStateOf(emptyMap<EmailRuleRequest, String>()); var ruleWordsRead = false; var tapped by mutableStateOf(emptyMap<String, Any>()); var refresh by mutableIntStateOf(0); var out = 0; var answered = 0 }
+internal val proactiveSaves = mutableMapOf<String, ProactiveSaves>()
+internal fun proactiveSaves(key: String) = proactiveSaves.getOrPut(key, ::ProactiveSaves)
+internal const val RULE_WORDS_KIND = "proactive-rule-words"
+private fun ruleRequest(rule: JSONObject) = EmailRuleRequest("", rule.string("action"), rule.string("id"), rule.string("text"))
+internal fun ruleWordsFrom(saved: String?): Map<EmailRuleRequest, String> =
+    saved?.let { runCatching { JSONObject(it) }.getOrNull() }?.let { store ->
+        store.keys().asSequence().mapNotNull { id ->
+            val entry = store.optJSONObject(id) ?: return@mapNotNull null
+            val words = entry.optString("words")
+            if (words.isBlank()) null else EmailRuleRequest("", entry.optString("action"), id, entry.optString("text")) to words
+        }.toMap()
+    }.orEmpty()
+internal fun ruleWordsJson(words: Map<EmailRuleRequest, String>) = JSONObject().also { out -> words.forEach { (rule, text) -> out.put(rule.ruleId.orEmpty(), json("action" to rule.verdict, "text" to rule.ruleText, "words" to text)) } }.toString()
+internal suspend fun writeRuleWords(cache: ProjectionCache, scope: Scope, words: Map<EmailRuleRequest, String>) {
+    val saved = words.filterValues(String::isNotBlank)
+    if (saved.isEmpty()) cache.delete(scope, RULE_WORDS_KIND)
+    else cache.write(scope, RULE_WORDS_KIND, ruleWordsJson(saved), protected = true)
+}
+internal suspend fun syncRuleWords(cache: ProjectionCache, scope: Scope, saves: ProactiveSaves, rules: List<JSONObject>) {
+    val current = rules.map(::ruleRequest).toSet()
+    val stored = if (saves.ruleWordsRead) null else try { cache.read(scope, RULE_WORDS_KIND) } catch (e: CancellationException) { throw e } catch (_: Exception) { return }
+    val first = !saves.ruleWordsRead
+    saves.ruleWordsRead = true
+    val read = ruleWordsFrom(stored)
+    val before = saves.ruleWords
+    saves.ruleWords = (read + before).filterKeys { it in current }
+    val changed = if (first) saves.ruleWords.filterValues(String::isNotBlank) != read else saves.ruleWords != before
+    if (!changed) return
+    try { writeRuleWords(cache, scope, saves.ruleWords) } catch (e: CancellationException) { throw e } catch (_: Exception) {}
+}
+/** The settings as Hermes has them, or null when a save was answered while the read was out: that answer is newer. */
+internal suspend fun readProactiveSettings(source: BeaconClient, profile: String, key: String): JSONObject? {
+    val saves = proactiveSaves(key)
+    val answered = saves.answered
+    return fetchProactiveSettings(source, profile).takeIf { answered == saves.answered }
+}
+/** Saved What needs you settings to show: a failed refresh keeps them, a missing plugin does not. */
+internal fun proactiveSettingsKnown(record: JSONObject?): Boolean = record?.has("enabled") == true
+/** The record after a failed read: what was saved stays, with the failure beside it, a lost connection by its own line. An older plugin without the route has no settings to keep. */
+internal fun proactiveAfterFailure(previous: JSONObject?, error: Throwable, fallback: String): JSONObject {
+    val missing = isMissingBeaconPluginRoute(error)
+    val kept = previous?.takeIf { !missing && proactiveSettingsKnown(it) }?.shallowCopy() ?: JSONObject()
+    return kept.put("_error", true).put("_pluginUpdateRequired", missing).put("_message", appErrorText(error).takeIf { it in LostConnectionErrors } ?: proactiveErrorMessage(error, fallback))
+}
 internal fun proactiveSettingsKey(scope: Scope) = "proactive-settings:${scope.copy(session = "").key}"
+internal const val CHECKUP_CAPABILITIES_PATH = "/api/plugins/beacon/mobile/tasks/capabilities"
+internal const val CHECKUP_ACTIONS_PATH = "/api/plugins/beacon/mobile/tasks/checkups"
+internal const val CHECKUP_CRONS_PATH = "/api/crons"
+internal fun checkupCapabilitiesKey(scope: Scope) = "checkup-capabilities:${scope.copy(session = "").key}"
+internal fun checkupCronsKey(scope: Scope) = "checkup-crons:${scope.copy(session = "").key}"
 
 /** The script the plugin installs for check-up calls (hermes-plugin/beacon/dashboard/plugin_api.py, _install_checkup_task). */
 internal const val CHECKUP_SCRIPT = "beacon-checkups.py"
-/** The check-up task in this profile's schedules, if the plugin installed one. */
+/** The check-up task in the assistant's schedules, if the plugin installed one. */
 internal fun checkupJob(crons: JSONObject?): JSONObject? = crons?.rows("jobs").orEmpty().firstOrNull { it.string("script").endsWith(CHECKUP_SCRIPT) }
 /** How often Beacon calls to check in (the plugin's checkups.CADENCES), in the order How often lists them. */
 internal val CHECKIN_CADENCES = listOf("hourly", "every_2h", "every_3h", "random", "daily")
@@ -96,8 +162,6 @@ internal fun checkinCadenceLabel(id: String): String = when (id) {
 /** The choices a plugin offers (none from one before 1.1.30, which only knows a few times a day). */
 internal fun checkinCadences(capabilities: JSONObject?): List<String> =
     capabilities?.optJSONArray("checkup_cadences")?.let { a -> (0 until a.length()).map(a::optString) }.orEmpty().let { offered -> CHECKIN_CADENCES.filter { it in offered } }
-/** Check-in calls are on while their task exists and is not paused. */
-internal fun checkupsOn(crons: JSONObject?): Boolean = checkupJob(crons)?.let { !schedulePaused(it) } == true
 /** A capabilities answer worth showing: one came back (fresh or saved), not only the first-load placeholder or a bare failure. */
 internal fun checkupCapabilitiesKnown(record: JSONObject?): Boolean =
     record != null && (record.has("checkups_ready") || !record.optBoolean("_loading") && recordError(record).isBlank())
@@ -115,10 +179,11 @@ internal suspend fun <T> runCatchingCancellable(block: suspend () -> T): Result<
 }
 
 /** The watch switch: the whole row toggles; under its label, how the watch is doing and when it last looked. */
-@Composable private fun WatchSwitchRow(checked: Boolean, enabled: Boolean, busy: Boolean, onChange: (Boolean) -> Unit, health: ProactiveHealthState?, lastCheck: String?, reason: String = "", onRetry: () -> Unit = {}) {
+@Composable private fun WatchSwitchRow(checked: Boolean, enabled: Boolean, busy: Boolean, onChange: (Boolean) -> Unit, health: ProactiveHealthState?, lastCheck: String?, reason: String = "", modifier: Modifier, onRetry: () -> Unit) {
     val active = enabled && !busy
-    Row(Modifier.fillMaxWidth().heightIn(min = SettingsKit.RowMinHeightTwoLine).alpha(if (enabled) 1f else .38f)
-        .toggleable(checked, enabled = active, role = Role.Switch, onValueChange = onChange).testTag("assistant-proactive-toggle")
+    val haptics = rememberBeaconHaptics()
+    Row(modifier.fillMaxWidth().heightIn(min = SettingsKit.RowMinHeightTwoLine).alpha(if (enabled) 1f else .38f)
+        .toggleable(checked, enabled = active, role = Role.Switch, onValueChange = { value -> haptics.toggled(value); onChange(value) }).testTag("assistant-proactive-toggle")
         .padding(horizontal = 16.dp, vertical = 12.dp),
         verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(16.dp)) {
         SettingsIconTile(Icons.Rounded.NotificationsActive)
@@ -130,39 +195,39 @@ internal suspend fun <T> runCatchingCancellable(block: suspend () -> T): Result<
             }
             health?.let { ProactiveFailureDetail(it, reason, onRetry) }
         }
-        if (busy) CircularProgressIndicator(Modifier.size(18.dp), strokeWidth = 2.dp)
-        Switch(checked, onCheckedChange = null, enabled = active)
+        if (busy) BeaconWorkingCore(18.dp)
+        BeaconSwitch(checked, null, enabled = active)
     }
 }
 
-/** One rule: what the owner wrote with its own switch, then how it reaches them (Notify or Call), its source, night and delete. */
-@Composable private fun ProactiveRuleBlock(rule: JSONObject, enabled: Boolean, onUpdate: (JSONObject) -> Unit, onDelete: () -> Unit, callsOff: Boolean = false) {
-    // An Important / Not important rule has a verdict instead of a delivery: it is shown, edited and deleted from the same list.
-    if (rule.string("action") in importanceActions) {
-        ImportanceRuleBlock(rule, enabled, onUpdate, onDelete)
-        return
-    }
+/** Importance rules have a verdict and Edit instead of a delivery choice and night switch. */
+@Composable internal fun ProactiveRuleBlock(rule: JSONObject, enabled: Boolean, onUpdate: (JSONObject) -> Unit, onEdit: () -> Unit, onDelete: () -> Unit, callsOff: Boolean = false) {
+    val action = rule.string("action", "notify")
+    val importance = action in importanceActions
     val id = rule.string("id")
     val text = rule.string("text")
     val on = rule.optBoolean("enabled")
     val night = rule.optBoolean("night")
     val scheme = MaterialTheme.colorScheme
+    val haptics = rememberBeaconHaptics()
     Column(Modifier.fillMaxWidth().testTag("proactive-rule-$id").padding(horizontal = 16.dp, vertical = 12.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
         Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(16.dp)) {
             Text(text, Modifier.weight(1f).testTag("proactive-rule-text-$id"), style = MaterialTheme.typography.bodyLarge,
                 color = if (on) scheme.onSurface else scheme.onSurfaceVariant, maxLines = RULE_TEXT_LINES, overflow = TextOverflow.Ellipsis)
-            Switch(on, { onUpdate(json("enabled" to it)) }, enabled = enabled, modifier = Modifier.testTag("proactive-rule-enabled-$id").semantics { contentDescription = text })
+            BeaconSwitch(on, { haptics.toggled(it); onUpdate(json("enabled" to it)) }, enabled = enabled, modifier = Modifier.testTag("proactive-rule-enabled-$id").semantics { contentDescription = text })
         }
-        SegmentedChoice("When it matches", rule.string("action", "notify"), listOf("notify", "call"), listOf(uiText("Notify"), uiText("Call")), { onUpdate(json("action" to it)) },
+        if (!importance) SegmentedChoice("When it matches", action, listOf("notify", "call"), listOf(uiText("Notify"), uiText("Call")), { onUpdate(json("action" to it)) },
             enabled = enabled, icons = mapOf("notify" to Icons.Rounded.Notifications, "call" to Icons.Rounded.Call))
         // A rule that calls, on a Hermes that cannot place calls, says so on its own row: it will notify instead.
-        if (callsOff && rule.string("action") == "call") SettingsStatusPill(SettingsStatus.Attention, uiText("Calls off on this Hermes"), testTag = "proactive-rule-calls-off-$id")
+        if (callsOff && action == "call") SettingsStatusPill(SettingsStatus.Attention, uiText("Calls off on this Hermes"), testTag = "proactive-rule-calls-off-$id")
         Row(verticalAlignment = Alignment.CenterVertically) {
             Row(Modifier.weight(1f), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                if (importance) SettingsBadge(verdictLabel(action), testTag = "proactive-rule-kind-$id")
                 SettingsBadge(ruleSourceLabel(rule.opt("signal") as? String), Modifier.weight(1f, fill = false), testTag = "proactive-rule-source-$id")
-                FilterChip(night, { onUpdate(json("night" to !night)) }, label = { Text(uiText("Even at night"), maxLines = 1) }, enabled = enabled,
+                if (!importance) FilterChip(night, { onUpdate(json("night" to !night)) }, label = { Text(uiText("Even at night"), maxLines = 1) }, enabled = enabled,
                     leadingIcon = { Icon(Icons.Rounded.Bedtime, null, Modifier.size(FilterChipDefaults.IconSize)) }, modifier = Modifier.testTag("proactive-rule-night-$id"))
             }
+            if (importance) SettingsIconButton(Icons.Rounded.Edit, uiText("Edit rule"), onEdit, Modifier.testTag("proactive-rule-edit-$id"), enabled = enabled)
             SettingsIconButton(Icons.Rounded.DeleteOutline, uiText("Delete"), onDelete, Modifier.testTag("proactive-rule-delete-$id"), enabled = enabled, tint = scheme.error)
         }
     }
@@ -172,50 +237,76 @@ internal suspend fun <T> runCatchingCancellable(block: suspend () -> T): Result<
 @Composable internal fun AssistantSettings(vm: BeaconViewModel) {
     val prefs by vm.preferences.collectAsStateWithLifecycle()
     val data by vm.data.collectAsStateWithLifecycle()
-    val refreshing by vm.refreshing.collectAsStateWithLifecycle()
     val ui by vm.ui.collectAsStateWithLifecycle()
     var name by remember(prefs.assistantName) { mutableStateOf(prefs.assistantName) }
     // The draft keeps a space being typed between names; the saved name is cleaned on save.
     var ownerName by remember(prefs.ownerName) { mutableStateOf(prefs.ownerName) }
     val profile = prefs.assistantProfile
-    val proactiveKey = proactiveSettingsKey((vm.pcScope() ?: Scope(ui.origin, ui.owner, profile)).copy(profile = profile, session = ""))
+    val assistantScope = (vm.pcScope() ?: Scope(ui.origin, ui.owner, profile)).copy(profile = profile, session = "")
+    val proactiveKey = proactiveSettingsKey(assistantScope)
     val proactive = data[proactiveKey]
-    val proactiveLoaded = proactive != null && proactive.has("enabled") && !proactive.has("_error")
+    val proactiveLoaded = proactive != null && proactiveSettingsKnown(proactive)
     val proactiveEnabled = proactiveLoaded && proactive?.optBoolean("enabled") == true
+    // Values a failed refresh left on screen may be old, so they are read only until a good one.
+    val proactiveFresh = proactiveLoaded && proactive?.has("_error") != true
     val pluginStatus = ui.bootstrap.optJSONObject("optional_features")?.optString("plugin").orEmpty()
     val callbacksAvailable = callbacksAvailable(ui.bootstrap)
     val scope = rememberCoroutineScope()
     // Every time on this screen is written in the phone's own 12/24-hour clock.
     val is24Hour = android.text.format.DateFormat.is24HourFormat(LocalContext.current)
+    val locale = uiLocale()
     var savingProactive by remember(profile) { mutableStateOf(false) }
     var proactiveFetching by remember(profile) { mutableStateOf(false) }
-    var proactiveRefresh by remember(profile) { mutableIntStateOf(0) }
-    val proactiveVersion = proactive?.toString()
-    var proactiveDelivery by remember(proactiveVersion) { mutableStateOf(proactive?.string("delivery").orEmpty().ifBlank { "notify" }) }
-    var proactiveCheckMinutes by remember(proactiveVersion) { mutableIntStateOf(proactive?.optInt("check_minutes", 15) ?: 15) }
-    var proactiveQuietStart by remember(proactiveVersion) { mutableStateOf(proactive?.string("quiet_start").orEmpty().ifBlank { "22:00" }) }
+    var checkupFetching by remember(profile) { mutableStateOf(false) }
+    var checkupReadGeneration by remember(profile) { mutableIntStateOf(0) }
+    var savingCheckups by remember(profile) { mutableStateOf(false) }
+    // Choices tapped and not yet answered show over the saved settings, so a tap never waits for the save before it.
+    val saves = proactiveSaves(proactiveKey)
+    // Kept with the saves, not the page: an action that lands after Back makes the page open then read again.
+    var proactiveRefresh by saves::refresh
+    fun chosen(key: String, default: String = "") = saves.tapped[key]?.toString() ?: proactive?.string(key).orEmpty().ifBlank { default }
+    val proactiveDelivery = chosen("delivery", "notify")
+    val proactiveCheckMinutes = chosen("check_minutes").toIntOrNull() ?: 15
+    val proactiveQuietStart = chosen("quiet_start", "22:00")
+    val proactiveQuietEnd = chosen("quiet_end", "07:00")
     // The watch's own model as saved (watch_model/watch_provider); "" (Same as assistant) when none is chosen or it is the assistant's model.
     val assistantWatchKey = proactiveModelKey(prefs.assistantModel, prefs.assistantProvider)
-    var watchModelChoice by remember(proactiveVersion, prefs.assistantModel, prefs.assistantProvider) { mutableStateOf(proactiveWatchModelChoice(
-        proactiveModelKey(proactive?.string("watch_model").orEmpty(), proactive?.string("watch_provider").orEmpty()), assistantWatchKey)) }
-    var proactiveQuietEnd by remember(proactiveVersion) { mutableStateOf(proactive?.string("quiet_end").orEmpty().ifBlank { "07:00" }) }
+    val watchModelChoice = proactiveWatchModelChoice(proactiveModelKey(chosen("watch_model"), chosen("watch_provider")), assistantWatchKey)
     var ruleToDelete by remember(profile) { mutableStateOf<Pair<String, String>?>(null) }
+    // With the settings key it was opened under: no other account or profile gets it.
+    var ruleToEdit by rememberSaveable { mutableStateOf<Pair<String, EmailRuleRequest>?>(null) }
     var earlierSheet by remember(profile) { mutableStateOf(false) }
     var earlierError by remember(profile) { mutableStateOf("") }
     var confirmClear by remember(profile) { mutableStateOf(false) }
     var sourcesSheet by remember(profile) { mutableStateOf(false) }
+    var modelSheet by rememberSaveable(ui.origin, ui.owner, profile, ui.profile) { mutableStateOf("") }
     // The owner's latest tap in the Sources sheet (empty is All sources) shows until Hermes answers; a failed save drops it and the switches go back.
     var sourcePick by remember(profile) { mutableStateOf<List<String>?>(null) }
     var savingSources by remember(profile) { mutableStateOf(false) }
-    var queuedSources by remember(profile) { mutableStateOf<List<String>?>(null) }
+    var queuedSources by remember(profile) { mutableStateOf(emptyList<(ProactiveSourcesView) -> List<String>?>()) }
     // Words the callbacks below show are translated here, where uiText can run.
     val loadFailed = uiText("Couldn't load What needs you. Try again.")
     val updateFailed = uiText("Couldn't save. Try again.")
     val ruleFailed = uiText("Couldn't update the rule. Try again.")
+    val ruleRefused = uiText(RULE_WORDS_REFUSED_ERROR)
+    val ruleGone = uiText("This item is no longer available. Refresh and try again.")
     val noteFailed = uiText("Couldn't clear earlier ratings. Try again.")
     val earlierFailed = uiText("Couldn't save the rule. Try again.")
     val earlierFull = uiText("Rules are full. Delete one first.")
+    val checkupLoadFailed = uiText("Couldn't load check-in calls")
     val ruleExplanation = assistantText("Tell Beacon what needs your attention.")
+    fun keepRuleWords(words: Map<EmailRuleRequest, String>) {
+        saves.ruleWords = words
+        vm.viewModelScope.launch {
+            try { writeRuleWords(vm.app.cache, assistantScope, words) }
+            catch (e: Exception) { if (e is CancellationException) throw e; vm.notice(updateFailed) }
+        }
+    }
+    LaunchedEffect(proactiveKey, proactive) {
+        // A reply without a rules array cannot say which of his words are gone.
+        val loaded = proactive?.takeIf { proactiveLoaded && it.optJSONArray("rules") != null } ?: return@LaunchedEffect
+        syncRuleWords(vm.app.cache, assistantScope, saves, loaded.rows("rules"))
+    }
     fun reportProactiveError(error: Throwable, fallback: String) {
         if (isMissingBeaconPluginRoute(error)) vm.storeData(proactiveKey, JSONObject().put("_pluginUpdateRequired", true))
         else vm.notice(proactiveErrorMessage(error, fallback))
@@ -227,16 +318,20 @@ internal suspend fun <T> runCatchingCancellable(block: suspend () -> T): Result<
         if (!proactiveLoaded) vm.storeData(proactiveKey, JSONObject().put("_loading", true))
         proactiveFetching = true
         try {
-            val response = fetchProactiveSettings(source, profile)
-            if (vm.client === source && vm.client?.scope?.origin == ui.origin && vm.client?.scope?.owner == ui.owner && vm.preferences.value.assistantProfile == profile)
+            val response = readProactiveSettings(source, profile, proactiveKey)
+            if (response != null && vm.client === source && vm.client?.scope?.origin == ui.origin && vm.client?.scope?.owner == ui.owner && vm.preferences.value.assistantProfile == profile)
                 vm.keepScreen(source.scope, proactiveKey, response)
         } catch (error: Throwable) {
             if (error is CancellationException) throw error
             if (vm.client === source && vm.client?.scope?.origin == ui.origin && vm.client?.scope?.owner == ui.owner && vm.preferences.value.assistantProfile == profile)
-                vm.storeData(proactiveKey, JSONObject().put("_error", true)
-                    .put("_pluginUpdateRequired", isMissingBeaconPluginRoute(error))
-                    .put("_message", proactiveErrorMessage(error, loadFailed)))
+                vm.storeData(proactiveKey, proactiveAfterFailure(vm.data.value[proactiveKey], error, loadFailed))
         } finally { proactiveFetching = false }
+    }
+    /** Hermes' answer to a save is the whole of its state. */
+    fun showSaved(response: JSONObject) {
+        if (vm.client?.scope?.origin != ui.origin || vm.client?.scope?.owner != ui.owner || vm.preferences.value.assistantProfile != profile) return
+        saves.answered++
+        vm.storeData(proactiveKey, response)
     }
     fun setProactive(enabled: Boolean) {
         if (savingProactive) return
@@ -247,79 +342,106 @@ internal suspend fun <T> runCatchingCancellable(block: suspend () -> T): Result<
             return
         }
         savingProactive = true
-        scope.launch {
+        vm.viewModelScope.launch {
             try {
-                val response = client.call(PROACTIVE_SETTINGS_PATH, mapOf("profile" to profile), method = "PUT", data = json("enabled" to enabled))
-                if (vm.client?.scope?.origin == ui.origin && vm.client?.scope?.owner == ui.owner && vm.preferences.value.assistantProfile == profile)
-                    vm.storeData(proactiveKey, response)
+                showSaved(proactiveWrites.withLock { client.call(PROACTIVE_SETTINGS_PATH, mapOf("profile" to profile), method = "PUT", data = proactiveSwitchBody(enabled, proactive, prefs)) })
             } catch (error: Throwable) {
                 if (error is CancellationException) throw error
                 reportProactiveError(error, updateFailed)
             } finally { client.closeNative(); savingProactive = false }
         }
     }
-    /** A changed choice is saved at once; if the save fails the controls go back to what Hermes has. */
-    fun saveProactiveChoices(delivery: String = proactiveDelivery, checkMinutes: Int = proactiveCheckMinutes, quietStart: String = proactiveQuietStart, quietEnd: String = proactiveQuietEnd, modelChoice: String = watchModelChoice) {
-        if (savingProactive || !proactiveLoaded) return
-        if (delivery == proactiveDelivery && checkMinutes == proactiveCheckMinutes && quietStart == proactiveQuietStart && quietEnd == proactiveQuietEnd && modelChoice == watchModelChoice) return
-        val wasDelivery = proactiveDelivery
-        val wasCheckMinutes = proactiveCheckMinutes
-        val wasQuietStart = proactiveQuietStart
-        val wasQuietEnd = proactiveQuietEnd
-        val wasModelChoice = watchModelChoice
-        proactiveDelivery = delivery; proactiveCheckMinutes = checkMinutes; proactiveQuietStart = quietStart; proactiveQuietEnd = quietEnd; watchModelChoice = modelChoice
-        savingProactive = true
-        scope.launch {
+    /** Sends one tap after the saves before it. [assistant] is the assistant's model as of this tap. */
+    fun sendChoices(tap: Map<String, Any>, assistant: AppPreferences = prefs, onFailed: suspend () -> Unit = {}) {
+        val source = vm.client
+        val oneValue = proactive?.optBoolean("one_value") == true
+        saves.tapped = saves.tapped + tap
+        saves.out++
+        // Not the page's scope: leaving meanwhile must not drop the tap.
+        vm.viewModelScope.launch {
             try {
-                // Every save carries the watch's current model, so changing one choice never resets another.
-                val body = proactiveSettingsBody(proactiveEnabled, delivery, checkMinutes, quietStart, quietEnd, prefs, watchModelKey = modelChoice)
-                val response = saveProactiveSettings(vm, profile, body)
-                if (vm.client?.scope?.origin == ui.origin && vm.client?.scope?.owner == ui.owner && vm.preferences.value.assistantProfile == profile)
-                    vm.storeData(proactiveKey, response)
+                showSaved(proactiveWrites.withLock {
+                    // A 1.2.10 plugin takes only the whole set and this phone's copy may be old: Hermes' is read and the tap goes on top.
+                    val body = if (oneValue) JSONObject(tap) else fetchProactiveSettings(checkNotNull(source), profile).let { now ->
+                        tap.forEach { (key, value) -> now.put(key, value) }
+                        proactiveSettingsBody(now.getBoolean("enabled"), now.getString("delivery"), now.getInt("check_minutes"),
+                            now.getString("quiet_start"), now.getString("quiet_end"), assistant, proactiveModelKey(now.string("watch_model"), now.string("watch_provider")))
+                    }
+                    saveProactiveSettings(checkNotNull(source), profile, body)
+                })
             } catch (error: Throwable) {
                 if (error is CancellationException) throw error
-                proactiveDelivery = wasDelivery; proactiveCheckMinutes = wasCheckMinutes; proactiveQuietStart = wasQuietStart; proactiveQuietEnd = wasQuietEnd; watchModelChoice = wasModelChoice
+                onFailed()
                 reportProactiveError(error, updateFailed)
-            } finally { savingProactive = false }
+            } finally { if (--saves.out == 0) saves.tapped = emptyMap() }
         }
     }
-    /** A switch in the Sources sheet is saved at once; taps made while a save is out wait, and the last one goes after it. */
-    fun saveProactiveSourceChoice(names: List<String>) {
-        if (vm.client == null || !ui.connected || pluginStatus == "absent") return
-        sourcePick = names
-        queuedSources = names
+    /** A changed choice shows at once and is sent on its own; a tap during another save goes after it, in order. */
+    fun saveProactiveChoices(delivery: String = proactiveDelivery, checkMinutes: Int = proactiveCheckMinutes, quietStart: String = proactiveQuietStart, quietEnd: String = proactiveQuietEnd, modelChoice: String = watchModelChoice) {
+        // Only a time picker or menu left open can still be tapped after a failed refresh, so it is told that nothing was saved.
+        if (!proactiveFresh) { vm.notice(updateFailed); return }
+        val tap = mutableMapOf<String, Any>()
+        if (delivery != proactiveDelivery) tap["delivery"] = delivery
+        if (checkMinutes != proactiveCheckMinutes) tap["check_minutes"] = checkMinutes
+        if (quietStart != proactiveQuietStart) tap["quiet_start"] = quietStart
+        if (quietEnd != proactiveQuietEnd) tap["quiet_end"] = quietEnd
+        if (modelChoice != watchModelChoice) {
+            val (model, provider) = proactiveModelFromKey(modelChoice)
+            // The assistant's model goes only with the watch's, so that "Same as assistant" follows it.
+            tap += mapOf("watch_model" to model, "watch_provider" to provider, "model" to prefs.assistantModel, "provider" to prefs.assistantProvider)
+        }
+        if (tap.isNotEmpty()) sendChoices(tap)
+    }
+    /** A switch in the Sources sheet is saved at once; taps made while a save is out wait, and go together after it. */
+    fun saveProactiveSourceChoice(view: ProactiveSourcesView, change: (ProactiveSourcesView) -> List<String>?) {
+        val source = vm.client
+        if (!proactiveFresh || source == null || !ui.connected || pluginStatus == "absent") return
+        sourcePick = change(view) ?: return
+        queuedSources = queuedSources + change
         if (savingSources) return
         savingSources = true
-        scope.launch {
+        vm.viewModelScope.launch {
             try {
-                while (true) {
-                    val next = queuedSources ?: break
-                    queuedSources = null
-                    val response = saveProactiveSources(vm, profile, next)
-                    if (vm.client?.scope?.origin == ui.origin && vm.client?.scope?.owner == ui.owner && vm.preferences.value.assistantProfile == profile)
-                        vm.storeData(proactiveKey, response)
+                while (queuedSources.isNotEmpty()) {
+                    // The list travels whole, so the waiting taps go on top of what Hermes watches now.
+                    val response = proactiveWrites.withLock {
+                        val now = fetchProactiveSettings(source, profile)
+                        // Just after a Hermes restart the sources can still be loading: an empty list is a failed read.
+                        var latest = checkNotNull(proactiveSourcesView(now)?.takeIf { it.sources.isNotEmpty() })
+                        var names: List<String>? = null
+                        queuedSources.forEach { tap -> tap(latest)?.let { names = it; latest = checkNotNull(proactiveSourcesView(now, it)) } }
+                        queuedSources = emptyList()
+                        names?.let { saveProactiveSources(source, profile, it) } ?: now
+                    }
+                    showSaved(response)
                 }
             } catch (error: Throwable) {
                 if (error is CancellationException) throw error
-                queuedSources = null
+                queuedSources = emptyList()
+                sourcesSheet = false // the reason and Retry are on the page underneath
                 reportProactiveError(error, updateFailed)
             } finally { sourcePick = null; savingSources = false }
         }
     }
-    fun updateProactiveRule(id: String, method: String, body: JSONObject? = null) {
+    /** A rule or ratings action. It waits its turn behind a choice still saving, and leaving the page does not drop it. */
+    fun proactiveAction(failed: (Throwable) -> Unit, call: suspend (BeaconClient) -> Unit) {
         if (savingProactive) return
         val source = vm.client ?: return
-        val client = try { source.forAuthorizedProfile(profile) } catch (_: Throwable) { vm.notice(ruleFailed); return }
+        val client = try { source.forAuthorizedProfile(profile) } catch (error: Throwable) { failed(error); return }
         savingProactive = true
-        scope.launch {
+        // Not the page's scope.
+        vm.viewModelScope.launch {
             try {
-                client.call("$PROACTIVE_SETTINGS_PATH/requests/${Uri.encode(id)}", mapOf("profile" to profile), method = method, data = body)
+                proactiveWrites.withLock { call(client) }
                 if (vm.client?.scope?.origin == ui.origin && vm.client?.scope?.owner == ui.owner && vm.preferences.value.assistantProfile == profile) proactiveRefresh++
             } catch (error: Throwable) {
                 if (error is CancellationException) throw error
-                reportProactiveError(error, ruleFailed)
+                failed(error)
             } finally { client.closeNative(); savingProactive = false }
         }
+    }
+    fun updateProactiveRule(id: String, method: String, body: JSONObject? = null) = proactiveAction({ reportProactiveError(it, ruleFailed) }) {
+        it.call("$PROACTIVE_SETTINGS_PATH/requests/${Uri.encode(id)}", mapOf("profile" to profile), method = method, data = body)
     }
     fun addProactiveRule() {
         openProactiveRuleForm(vm, profile, ruleExplanation,
@@ -329,91 +451,162 @@ internal suspend fun <T> runCatchingCancellable(block: suspend () -> T): Result<
         )
     }
     /** The earlier ratings go (Clear); the list does not come back, so the card leaves with the next status. */
-    fun clearEarlierRatings() {
-        if (savingProactive) return
-        val source = vm.client ?: return
-        val client = try { source.forAuthorizedProfile(profile) } catch (_: Throwable) { vm.notice(noteFailed); return }
-        savingProactive = true
-        scope.launch {
-            try {
-                client.call("$PROACTIVE_SETTINGS_PATH/learned", mapOf("profile" to profile), method = "DELETE", data = json("all" to true))
-                if (vm.client?.scope?.origin == ui.origin && vm.client?.scope?.owner == ui.owner && vm.preferences.value.assistantProfile == profile) proactiveRefresh++
-            } catch (error: Throwable) {
-                if (error is CancellationException) throw error
-                reportProactiveError(error, noteFailed)
-            } finally { client.closeNative(); savingProactive = false }
-        }
+    fun clearEarlierRatings() = proactiveAction({ reportProactiveError(it, noteFailed) }) {
+        it.call("$PROACTIVE_SETTINGS_PATH/learned", mapOf("profile" to profile), method = "DELETE", data = json("all" to true))
     }
     /** The rules the owner reviewed are saved together, and the earlier ratings go with them. */
     fun convertEarlierRatings(drafts: List<EarlierRuleDraft>) {
         if (savingProactive) return
-        val source = vm.client ?: return
-        val client = try { source.forAuthorizedProfile(profile) } catch (_: Throwable) { earlierError = earlierFailed; return }
-        savingProactive = true
         earlierError = ""
-        scope.launch {
-            try {
-                client.call("$PROACTIVE_SETTINGS_PATH/learned/rules", mapOf("profile" to profile), method = "POST",
-                    data = json("rules" to org.json.JSONArray(drafts.map { json("verdict" to it.verdict, "rule" to it.text, "source" to it.source) })))
-                earlierSheet = false
-                if (vm.client?.scope?.origin == ui.origin && vm.client?.scope?.owner == ui.owner && vm.preferences.value.assistantProfile == profile) proactiveRefresh++
-            } catch (error: Throwable) {
-                if (error is CancellationException) throw error
-                if (isMissingBeaconPluginRoute(error)) vm.storeData(proactiveKey, JSONObject().put("_pluginUpdateRequired", true))
-                else earlierError = if (ruleLimitReached(error)) earlierFull else earlierFailed
-            } finally { client.closeNative(); savingProactive = false }
+        proactiveAction({
+            if (isMissingBeaconPluginRoute(it)) vm.storeData(proactiveKey, JSONObject().put("_pluginUpdateRequired", true))
+            else earlierError = if (ruleLimitReached(it)) earlierFull else if (wordsRefused(it)) ruleRefused else earlierFailed
+        }) {
+            it.call("$PROACTIVE_SETTINGS_PATH/learned/rules", mapOf("profile" to profile), method = "POST",
+                data = json("rules" to org.json.JSONArray(drafts.map { draft -> json("verdict" to draft.verdict, "rule" to draft.text, "source" to draft.source) })))
+            earlierSheet = false
         }
     }
-    LaunchedEffect(Unit) { vm.load("navigation-profiles", "/api/profiles", force = false); vm.load("picker:models", "/api/models", force = false) }
+    LaunchedEffect(Unit) { vm.load("navigation-profiles", "/api/profiles", force = false) }
+    LaunchedEffect(profile, ui.profile, ui.connected, vm.client) {
+        if (ui.connected) vm.loadModelCatalog(profile)
+    }
+    val modelCatalog = data[providerModelsKey(profile, ui.profile)]
+    val modelGroups = remember(modelCatalog, profile, ui.profile) { assistantModelGroups(data, profile, ui.profile) }
     val profileCatalog = data["navigation-profiles"]
-    val profileRows = profileCatalog?.rows("profiles").orEmpty()
+    val profileRows = remember(profileCatalog) { profileCatalog?.rows("profiles").orEmpty() }
     val profileLoading = ui.connected && (profileCatalog == null || profileCatalog.optBoolean("_loading"))
     val loadingProfile = uiText("Loading profile…")
-    val profileLabel = if (profileLoading) loadingProfile else profileDisplayName(profile, profileRows)
-    val profiles = profileRows.map { it.string("name") }.filter(String::isNotBlank)
-    // "provider\tmodel" keys; blank = the profile's default. The saved pick stays listed even before the list loads.
-    val models = data["picker:models"]?.rows("groups").orEmpty().flatMap { group -> group.rows("models").map { group.string("provider_id") + "\t" + it.string("id") to group.string("provider") + " · " + it.string("label", it.string("id")) } }.toMap()
-    val selectedModel = if (prefs.assistantModel.isBlank()) "" else prefs.assistantProvider + "\t" + prefs.assistantModel
-    // The watch's model options: the same list as the assistant's, with readable names (the watch row only).
-    val watchModelOptions = proactiveModelLabels(data["picker:models"]?.rows("groups").orEmpty())
-    // Check-ups stay bound to the active client, independently of the assistant chat profile.
-    val activeScope = vm.client?.scope?.takeIf { it.origin == ui.origin && it.owner == ui.owner && it.profile == ui.profile }
-    val checkupKey = activeScope?.let { "checkup-capabilities:${it.key}" }
-    val checkupCapabilities = checkupKey?.let { data[it] }
-    val checkupTask = checkupJob(data["crons"])
-    val checkupsActive = checkupsOn(data["crons"])
-    fun refreshCheckups() {
-        if (checkupKey != null) {
-            // A saved answer stays on screen while it refreshes; only nothing at all, or a failure, shows the placeholder.
-            if (!checkupCapabilitiesKnown(checkupCapabilities)) vm.storeData(checkupKey, JSONObject().put("_loading", true))
-            vm.load(checkupKey, "/api/plugins/beacon/mobile/tasks/capabilities", quiet = true)
+    val profileLabel = remember(profile, profileRows, profileLoading, loadingProfile) { if (profileLoading) loadingProfile else profileDisplayName(profile, profileRows) }
+    val profileOptions = remember(profileRows, profile) { voiceOptionsWithSelected(profileRows.map { it.string("name") }.filter(String::isNotBlank), profile) }
+    // Check the New badge against the clock, not the remembered choice.
+    val selected = remember(modelGroups, assistantWatchKey) { if (assistantWatchKey.isEmpty()) null else listedProactiveModel(modelGroups, assistantWatchKey) }
+    val selectedTitle = selected?.let { (group, model) ->
+        listOfNotNull(group.string("provider"), modelTitle(model.string("label"), model.string("id")), uiText("New").takeIf { isNewCatalogModel(model) }).joinDots()
+    }
+    /** The assistant's Model row. A watch that is on and "Same as assistant" is sent the new model too, so it follows. */
+    fun pickAssistantModel(key: String) {
+        val (model, provider) = proactiveModelFromKey(key)
+        // Read now: `prefs` is live and holds the new pick by the time a send fails.
+        val before = prefs
+        val saving = vm.setAssistantModel(model, provider)
+        if (key == assistantWatchKey || proactive?.optBoolean("enabled") != true || watchModelChoice.isNotEmpty()) return
+        val tap = mutableMapOf<String, Any>("model" to model, "provider" to provider)
+        // A watch model saved as the old assistant's reads "Same as assistant" and would stay behind.
+        if (chosen("watch_model").isNotBlank()) tap += mapOf("watch_model" to "", "watch_provider" to "")
+        sendChoices(tap, prefs.copy(assistantModel = model, assistantProvider = provider)) {
+            // The pick the watch did not take goes back, so that picking it again sends it. Not over a later pick.
+            // shortcut: after two failed picks in a row the first one stays; keep the last model the watch took if that shows up.
+            // A send can fail before the pick is written.
+            saving.join()
+            if (AppPreferences.read(vm.app.preferences.data.first()).let { it.assistantModel == model && it.assistantProvider == provider })
+                vm.setAssistantModel(before.assistantModel, before.assistantProvider)
         }
     }
-    // Check-ups are the plugin's; the schedules list says whether their task is there.
-    LaunchedEffect(checkupKey, ui.connected, vm.client, pluginStatus) { if (ui.connected && pluginStatus != "absent") { refreshCheckups(); vm.ensureLoaded("crons", "/api/crons") } }
-    val activeProfileLabel = if (profileLoading) loadingProfile else profileDisplayName(ui.profile, profileRows)
+    // Check-in calls belong to the assistant, like Watch for me, whatever profile the open chat uses.
+    val checkupKey = checkupCapabilitiesKey(assistantScope)
+    val checkupCronsKey = checkupCronsKey(assistantScope)
+    val checkupCapabilities = data[checkupKey]
+    val checkupCrons = data[checkupCronsKey]
+    val checkupTask = remember(checkupCrons) { checkupJob(checkupCrons) }
+    val checkupsActive = remember(checkupTask) { checkupTask?.let { !schedulePaused(it) } == true }
+
+    fun checkupsCurrent(source: BeaconClient) =
+        vm.client === source && source.scope.origin == ui.origin && source.scope.owner == ui.owner &&
+            vm.preferences.value.assistantProfile == profile
+
+    fun storeCheckupError(source: BeaconClient, key: String, previous: JSONObject?, error: Throwable) {
+        if (!checkupsCurrent(source)) return
+        vm.storeData(key, (previous?.shallowCopy() ?: JSONObject()).put("_loading", false)
+            .put("_error", proactiveErrorMessage(error, checkupLoadFailed)))
+    }
+
+    fun refreshCheckups() {
+        val source = vm.client ?: return
+        if (!ui.connected || pluginStatus == "absent") return
+        val generation = ++checkupReadGeneration
+        val previousCapabilities = vm.data.value[checkupKey]
+        val previousCrons = vm.data.value[checkupCronsKey]
+        // A saved answer stays on screen while it refreshes; the placeholder is only for a first load.
+        if (!checkupCapabilitiesKnown(previousCapabilities)) vm.storeData(checkupKey, JSONObject().put("_loading", true))
+        if (previousCrons?.has("jobs") != true) vm.storeData(checkupCronsKey, JSONObject().put("_loading", true))
+        checkupFetching = true
+        scope.launch {
+            try {
+                val capabilities = fetchCheckupCapabilities(source, profile)
+                val crons = fetchCheckupCrons(source, profile)
+                if (generation == checkupReadGeneration && checkupsCurrent(source)) {
+                    vm.keepScreen(source.scope, checkupKey, capabilities) { generation == checkupReadGeneration && checkupsCurrent(source) }
+                    vm.keepScreen(source.scope, checkupCronsKey, crons) { generation == checkupReadGeneration && checkupsCurrent(source) }
+                }
+            } catch (error: Throwable) {
+                if (error is CancellationException) throw error
+                if (generation == checkupReadGeneration && checkupsCurrent(source)) {
+                    storeCheckupError(source, checkupKey, previousCapabilities, error)
+                    storeCheckupError(source, checkupCronsKey, previousCrons, error)
+                }
+            } finally {
+                if (generation == checkupReadGeneration) checkupFetching = false
+            }
+        }
+    }
+    LaunchedEffect(profile, ui.connected, vm.client, pluginStatus) {
+        if (ui.connected && pluginStatus != "absent") refreshCheckups()
+    }
     // Owner, 4 Nov 2026: "Check-in calls", and how often they come is a choice.
     val checkupTitle = assistantText("Check-in calls")
-    val checkupExplanation = checkinSentenceInPhoneClock(assistantText("Beacon calls you to check in between 10:00 and 22:00. Do Not Disturb applies."), is24Hour)
-    val checkupAction = uiText("Turn on")
-    val checkupOffTitle = uiText("Turn off check-in calls?")
-    val checkupOffExplanation = assistantText("Beacon stops these calls.")
-    val checkupOffAction = uiText("Turn off")
-    /** On runs the plugin's own install (or resumes a paused task); off deletes the task. Both ask first. */
+    fun changeCheckups(path: String, body: JSONObject) {
+        if (savingCheckups) return
+        val source = vm.client ?: return
+        if (!ui.connected || pluginStatus == "absent") return
+        savingCheckups = true
+        vm.viewModelScope.launch {
+            try {
+                updateCheckups(source, profile, path, body)
+                if (checkupsCurrent(source)) refreshCheckups()
+            } catch (error: Throwable) {
+                if (error is CancellationException) throw error
+                if (checkupsCurrent(source)) vm.notice(proactiveErrorMessage(error, updateFailed))
+            } finally { savingCheckups = false }
+        }
+    }
+    /** On installs or resumes; off deletes the task. The switch is the decision. */
     fun setCheckups(on: Boolean) {
-        val after: suspend (JSONObject) -> Unit = { refreshCheckups(); refreshSchedules(vm) }
         val paused = checkupTask?.takeIf(::schedulePaused)
         when {
-            on && paused != null -> vm.openForm(ActionForm(checkupTitle, "/api/crons/resume", emptyList(), json("job_id" to paused.string("id")), explanation = checkupExplanation, actionLabel = checkupAction, onResult = after))
-            on -> vm.openForm(ActionForm(checkupTitle, "/api/plugins/beacon/mobile/tasks/checkups", emptyList(), explanation = checkupExplanation, actionLabel = checkupAction, onResult = after))
-            checkupTask != null -> vm.openForm(ActionForm(checkupOffTitle, "/api/crons/delete", emptyList(), json("job_id" to checkupTask.string("id")), explanation = checkupOffExplanation, actionLabel = checkupOffAction, onResult = after, destructive = true))
+            on && paused != null -> changeCheckups("/api/crons/resume", json("job_id" to paused.string("id")))
+            on -> changeCheckups(CHECKUP_ACTIONS_PATH, JSONObject())
+            checkupTask != null -> changeCheckups("/api/crons/delete", json("job_id" to checkupTask.string("id")))
         }
     }
     val connected = ui.connected && vm.client != null
-    val controlsEnabled = connected && !savingProactive && !savingSources
+    val controlsEnabled = connected && proactiveFresh && !savingProactive
     val pluginMissing = pluginStatus == "absent" || proactive?.optBoolean("_pluginUpdateRequired") == true
-    val checkupRefreshing = checkupKey != null && checkupKey in refreshing && checkupCapabilitiesKnown(checkupCapabilities)
+    val checkupLoaded = checkupCapabilitiesKnown(checkupCapabilities) && checkupCrons?.has("jobs") == true
+    val checkupRefreshing = checkupFetching && checkupLoaded
     val phoneAssistant = dev.hermes.android.assist.rememberPhoneAssistantState()
+    // Read with the page, so the sheet opens with its Pinned rows already in place.
+    val pinHistory by vm.modelPickerHistory.state.collectAsStateWithLifecycle()
+    LaunchedEffect(assistantScope.key) { vm.modelPickerHistory.open(assistantScope.key) }
+    if (modelSheet.isNotEmpty()) {
+        val watch = modelSheet == "proactive-model"
+        val selection = if (watch) proactiveModelFromKey(watchModelChoice) else prefs.assistantModel to prefs.assistantProvider
+        var query by rememberSaveable(modelSheet, profile) { mutableStateOf("") }
+        ModalBottomSheet(onDismissRequest = { modelSheet = "" }, sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)) {
+            Column(Modifier.fillMaxWidth().fillMaxHeight(.88f).testTag("$modelSheet:sheet")) {
+                Text(uiText("Model"), Modifier.padding(horizontal = 20.dp, vertical = 8.dp), style = MaterialTheme.typography.titleLarge)
+                ModelPickerBody(modelGroups, selection.second, selection.first, query, { query = it }, enabled = !watch || controlsEnabled,
+                    sameAsMain = true, sameLabel = if (watch) "Same as assistant" else "Profile default", tagPrefix = modelSheet,
+                    loaded = modelCatalogLoaded(modelCatalog),
+                    onRetry = if (ui.connected) ({ vm.retryModelCatalog(profile) }) else null,
+                    pickerMemory = pinHistory[assistantScope.key], onPin = { vm.modelPickerHistory.togglePin(assistantScope.key, it) }, closeOnSelected = true) { provider, model ->
+                    val choice = proactiveModelKey(model, provider)
+                    if (watch) saveProactiveChoices(modelChoice = proactiveWatchModelChoice(choice, assistantWatchKey)) else if (choice != assistantWatchKey) pickAssistantModel(choice)
+                    modelSheet = ""
+                }
+            }
+        }
+    }
     SettingsList(refreshing = (proactiveFetching && proactiveLoaded) || checkupRefreshing, testTag = "assistant-settings") {
         item {
             SettingsSection(footer = assistantText("Only for Beacon's chat")) {
@@ -425,15 +618,14 @@ internal suspend fun <T> runCatchingCancellable(block: suspend () -> T): Result<
                     placeholder = uiText("Optional"), saveLabel = uiText("Save"), onSave = { vm.setOwnerName(ownerName) }, dirty = ownerNameOf(ownerName) != prefs.ownerName,
                     fieldTestTag = "owner-name", saveTestTag = "owner-name-save")
                 SettingsDivider()
-                val profileOptions = voiceOptionsWithSelected(profiles, prefs.assistantProfile)
-                SettingsChoiceRow(uiText("Profile"), prefs.assistantProfile, profileOptions, { vm.setAssistantProfile(it) }, icon = Icons.Rounded.SmartToy, style = ChoiceStyle.Menu,
-                    anchorTestTag = "assistant-profile",
-                    optionLabels = profileOptions.associateWith { id -> if (profileLoading && id == prefs.assistantProfile) loadingProfile else profileDisplayName(id, profileRows) })
+                SettingsChoiceRow(uiText("Profile"), profile, profileOptions, { vm.setAssistantProfile(it) }, icon = Icons.Rounded.SmartToy, style = ChoiceStyle.Menu, labelsReady = true,
+                    anchorTestTag = "assistant-profile", optionLabels = profileOptions.associateWith { id ->
+                        // Only a profile nobody named ("default") goes through the dictionary.
+                        (if (id == profile) profileLabel else profileDisplayName(id, profileRows)).let { if (it == "default") uiText(it) else it }
+                    })
                 SettingsDivider()
-                SettingsChoiceRow(uiText("Model"), selectedModel, voiceOptionsWithSelected(listOf("") + models.keys, selectedModel),
-                    { key -> vm.setAssistantModel(key.substringAfter('\t', ""), if (key.isBlank()) "" else key.substringBefore('\t')) },
-                    icon = Icons.Rounded.Memory, style = ChoiceStyle.Menu, anchorTestTag = "assistant-model",
-                    optionLabels = mapOf("" to "Profile default") + models + (selectedModel to (models[selectedModel] ?: prefs.assistantModel)).takeIf { selectedModel.isNotBlank() }.let { listOfNotNull(it).toMap() })
+                SettingsNavRow(uiText("Model"), { modelSheet = "assistant-model" }, icon = Icons.Rounded.Memory, valueMaxLines = 2, testTag = "assistant-model",
+                    value = if (assistantWatchKey.isBlank()) uiText("Profile default") else selectedTitle ?: prefs.assistantModel)
             }
         }
         if (phoneAssistant != dev.hermes.android.assist.PhoneAssistantState.Unavailable) item {
@@ -446,30 +638,38 @@ internal suspend fun <T> runCatchingCancellable(block: suspend () -> T): Result<
                 SettingsSwitchRow(uiText("Personal info when locked"), personalWhileLocked,
                     { on -> dev.hermes.android.voice.LockScreenAccess.set(context, on); personalWhileLocked = on },
                     icon = Icons.Rounded.Lock,
-                    summary = if (personalWhileLocked) uiText("Memory and tools work while locked") else uiText("Asks you to unlock first"),
+                    summary = if (personalWhileLocked) uiText("Memory and tools work while locked") else uiText("Asks you to unlock first"), fullSummary = true,
                     testTag = "lock-screen-access")
             }) { if (!dev.hermes.android.assist.openAssistantSettings(context)) vm.notice("Open Beacon’s app settings in Android") }
         }
         item {
-            // Whether Hermes asks before it acts, in chats, calls and from the side button (Phone access shows the same choice).
+            // Phone access owns the live choice; this row shows its current value and opens that page.
             val approvalContext = LocalContext.current
-            var approvals by remember { mutableStateOf(dev.hermes.android.phone.PhoneAccess.approvalChoice(approvalContext)) }
+            var approvals by remember(approvalContext) { mutableStateOf(dev.hermes.android.phone.PhoneAccess.approvalChoice(approvalContext)) }
+            LifecycleResumeEffect(approvalContext) {
+                approvals = dev.hermes.android.phone.PhoneAccess.approvalChoice(approvalContext)
+                onPauseOrDispose {}
+            }
             SettingsSection(footer = uiText(approvalChoiceMeaning(approvals)), testTag = "approval-choice-section") {
-                ApprovalChoiceRow { approvals = it }
+                SettingsNavRow(uiText("Phone actions"), { vm.more("Phone access") }, icon = Icons.Rounded.VerifiedUser,
+                    value = uiText(approvalChoiceLabel(approvals)), testTag = "assistant-phone-actions")
             }
         }
         item {
-            SettingsSection(uiText("What needs you"), trailing = { SettingsBadge(profileLabel, Modifier.padding(end = 4.dp)) }) {
+            SettingsSection(uiText("What needs you"), chip = profileLabel) {
                 if (pluginMissing) MissingBeaconPluginState(compact = true, update = pluginStatus != "absent")
                 else {
                     val checking = proactive?.optBoolean("_loading") == true || connected && proactive == null
-                    if (!connected) SettingsErrorRow(uiText("Connect to manage alerts"), { vm.connect(ui.origin) }, uiText("Reconnect"))
-                    else if (proactive?.has("_error") == true) SettingsErrorRow(uiText(proactive.string("_message", "Couldn't load What needs you. Try again.")),
-                        { proactiveRefresh++ }, uiText("Retry"), Modifier.testTag("proactive-load-error"))
+                    if (!connected) SettingsErrorRow(uiText("Connect to manage alerts"), if (LocalOfflineBannerShown.current) null else ({ vm.connect(ui.origin) }), uiText("Reconnect"))
+                    else if (proactive?.has("_error") == true) ReadErrorRow(proactive.string("_message", "Couldn't load What needs you. Try again."),
+                        { proactiveRefresh++ }, "proactive-load-error", saved = proactiveLoaded)
                     WatchSwitchRow(proactiveEnabled, enabled = proactiveLoaded && connected, busy = savingProactive, onChange = ::setProactive,
                         health = when { checking && !proactiveLoaded -> ProactiveHealthState.Checking; proactiveEnabled -> proactiveHealthState(proactive, false); else -> null },
-                        lastCheck = if (proactiveEnabled) proactiveLastCheck(proactive, is24Hour = is24Hour) else null,
-                        reason = proactiveFailureReason(proactive), onRetry = { proactiveRefresh++ })
+                        lastCheck = if (proactiveEnabled) proactiveLastCheck(proactive, is24Hour = is24Hour, locale = locale) else null,
+                        reason = proactiveFailureReason(proactive),
+                        modifier = Modifier.settingsLookupTarget(uiText("Watch for me"), *if (!proactiveLoaded || proactiveEnabled) emptyArray() else
+                            arrayOf(uiText("Delivery"), uiText("Check every"), uiText("Quiet from"), uiText("Quiet until"), uiText("Add a rule"))),
+                        onRetry = { proactiveRefresh++ })
                     if (proactiveLoaded && proactiveEnabled) {
                         SettingsDivider()
                         SettingsChoiceRow(uiText("Delivery"), proactiveDelivery, listOf("notify", "call"), { saveProactiveChoices(delivery = it) }, icon = Icons.Rounded.Notifications,
@@ -479,9 +679,9 @@ internal suspend fun <T> runCatchingCancellable(block: suspend () -> T): Result<
                             SettingsStatusPill(SettingsStatus.Attention, uiText("Calls off on this Hermes"), Modifier.padding(start = 16.dp, end = 16.dp, bottom = 12.dp), testTag = "proactive-calls-off")
                         SettingsDivider()
                         // The watch's own model for this profile; the assistant's model is the default, and the list is the profile's models.
-                        SettingsChoiceRow(uiText("Model"), watchModelChoice, voiceOptionsWithSelected(listOf("") + watchModelOptions.keys, watchModelChoice),
-                            { key -> saveProactiveChoices(modelChoice = proactiveWatchModelChoice(key, assistantWatchKey)) }, icon = Icons.Rounded.Memory, style = ChoiceStyle.Menu, enabled = controlsEnabled, anchorTestTag = "proactive-model",
-                            optionLabels = proactiveWatchModelLabels(uiText("Same as assistant"), watchModelOptions, watchModelChoice))
+                        val same = uiText("Same as assistant")
+                        SettingsNavRow(uiText("Model"), { modelSheet = "proactive-model" }, icon = Icons.Rounded.Memory, enabled = controlsEnabled, testTag = "proactive-model",
+                            value = remember(same, modelGroups, watchModelChoice) { proactiveWatchModelLabel(same, modelGroups, watchModelChoice) })
                         SettingsDivider()
                         SettingsChoiceRow(uiText("Check every"), proactiveCheckMinutes.toString(), listOf("5", "15", "30"), { saveProactiveChoices(checkMinutes = it.toInt()) }, icon = Icons.Rounded.Timer,
                             optionLabels = mapOf("5" to "5 min", "15" to "15 min", "30" to "30 min"), enabled = controlsEnabled, anchorTestTag = "proactive-check-minutes")
@@ -509,7 +709,9 @@ internal suspend fun <T> runCatchingCancellable(block: suspend () -> T): Result<
                 rules.forEachIndexed { index, rule ->
                     if (index > 0) HorizontalDivider(Modifier.padding(horizontal = 16.dp), color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = .45f))
                     val id = rule.string("id")
-                    ProactiveRuleBlock(rule, controlsEnabled, onUpdate = { updateProactiveRule(id, "PATCH", it) }, onDelete = { ruleToDelete = id to rule.string("text") }, callsOff = !callbacksAvailable)
+                    // Keyed, so a deleted rule's switch never moves under the next one.
+                    key(id) { ProactiveRuleBlock(rule, controlsEnabled, onUpdate = { updateProactiveRule(id, "PATCH", it) },
+                        onEdit = { ruleToEdit = proactiveKey to ruleRequest(rule) }, onDelete = { ruleToDelete = id to rule.string("text") }, callsOff = !callbacksAvailable) }
                 }
                 SettingsDivider()
                 SettingsActionRow(uiText("Add a rule"), ::addProactiveRule, icon = Icons.Rounded.Add, value = if (rules.size >= 20) uiText("Delete one to add another") else "",
@@ -530,32 +732,44 @@ internal suspend fun <T> runCatchingCancellable(block: suspend () -> T): Result<
         }
         // Without the plugin there is nothing to schedule; the section above already offers the install.
         if (pluginStatus != "absent") item {
-            SettingsSection(checkupTitle, trailing = { SettingsBadge(activeProfileLabel, Modifier.padding(end = 4.dp)) }) {
+            SettingsSection(checkupTitle, chip = prefs.assistantName, testTag = "settings-section:Check-in calls") {
                 val ready = checkupCapabilities?.optBoolean("checkups_ready") == true
-                val known = checkupCapabilitiesKnown(checkupCapabilities)
-                val failed = !ui.connected || activeScope == null || (recordError(checkupCapabilities).isNotBlank() && !(checkupKey in refreshing))
-                if (failed) SettingsErrorRow(uiText("Couldn't load check-in calls"), if (ui.connected && activeScope != null) ({ refreshCheckups() }) else null, uiText("Retry"), retryTestTag = "checkups-retry")
-                if (!known && !failed) SettingsSkeletonRows(1)
+                val failed = !connected && !checkupLoaded || (connected && !checkupFetching && (recordError(checkupCapabilities).isNotBlank() || recordError(checkupCrons).isNotBlank()))
+                if (failed) ReadErrorRow(checkupLoadFailed, if (connected) ({ refreshCheckups() }) else null, "checkups-retry")
+                if (!checkupLoaded && !failed) SettingsSkeletonRows(1)
                 val cadences = checkinCadences(checkupCapabilities)
                 val cadence = checkupCapabilities?.optString("checkup_cadence")?.takeIf { it in CHECKIN_CADENCES } ?: "random"
-                if (known) SettingsSwitchRow(assistantText("Beacon calls you"), checkupsActive, ::setCheckups, icon = Icons.AutoMirrored.Rounded.PhoneCallback,
-                    summary = uiText(checkinCadenceLabel(cadence)) + ", " + checkinWindowLabel(is24Hour),
+                if (checkupLoaded) SettingsSwitchRow(assistantText("Beacon calls you"), checkupsActive, ::setCheckups,
+                    if (checkupsActive && cadences.isNotEmpty()) Modifier else Modifier.settingsLookupTarget(uiText("How often")), icon = Icons.AutoMirrored.Rounded.PhoneCallback,
+                    summary = uiText(checkinCadenceLabel(cadence)) + ", " + checkinWindowLabel(is24Hour, locale),
                     status = if (!ready && !checkupsActive) SettingsStatus.Attention else null, statusLabel = uiText("Set up on your computer"),
-                    enabled = connected && (ready || checkupsActive), testTag = "assistant-checkups-toggle")
-                if (known && checkupsActive && cadences.isNotEmpty()) {
+                    enabled = connected && !savingCheckups && (ready || checkupsActive), testTag = "assistant-checkups-toggle")
+                if (checkupLoaded && checkupsActive && cadences.isNotEmpty()) {
                     SettingsDivider()
-                    // The choice shows at once; Hermes keeps it for this profile and names the schedule after it.
                     SettingsChoiceRow(label = uiText("How often"), selected = cadence, options = cadences,
-                        onSelect = { id -> if (id != cadence && checkupKey != null) {
-                            vm.storeData(checkupKey, JSONObject(checkupCapabilities.toString()).put("checkup_cadence", id))
-                            vm.action("/api/plugins/beacon/mobile/tasks/checkups", json("cadence" to id), refresh = false, successNotice = "Saved") { _, _ -> refreshCheckups(); refreshSchedules(vm) }
-                        } },
+                        onSelect = { id -> if (id != cadence) changeCheckups(CHECKUP_ACTIONS_PATH, json("cadence" to id)) },
                         icon = Icons.Rounded.Timer, optionLabels = cadences.associateWith { uiText(checkinCadenceLabel(it)) },
                         optionTestTags = cadences.associateWith { "checkin-cadence-$it" }, style = ChoiceStyle.Menu,
-                        anchorTestTag = "checkin-cadence", valueTestTag = "checkin-cadence-value", enabled = connected)
+                        anchorTestTag = "checkin-cadence", valueTestTag = "checkin-cadence-value", enabled = connected && !savingCheckups)
                 }
             }
         }
+    }
+    ruleToEdit?.takeIf { it.first == proactiveKey }?.second?.let { rule ->
+        fun close(words: String?) {
+            if (words != null) keepRuleWords(saves.ruleWords + (rule to words.ifBlank { "" }))
+            ruleToEdit = null
+        }
+        EmailRuleSheetHost(rule.copy(ruleText = saves.ruleWords[rule]?.takeIf(String::isNotBlank) ?: rule.ruleText), fetch = { JSONObject() }, send = { _, words ->
+            val source = vm.client?.takeIf { proactiveSettingsKey(it.scope.copy(profile = profile)) == proactiveKey } ?: throw IllegalStateException("Reconnect first.")
+            try { proactiveWrites.withLock { sendMatchedRule(source, profile, checkNotNull(rule.ruleId), checkNotNull(words)) } }
+            catch (error: ApiFailure) {
+                // Trying again helps neither with a plugin too old for this, his words wait for the update, nor with a rule deleted on the computer.
+                if (error.pluginBehind) { close(words); vm.storeData(proactiveKey, JSONObject().put("_pluginUpdateRequired", true)) }
+                else if (error.status == 404) { close(""); proactiveRefresh++; vm.notice(ruleGone) }
+                throw error
+            }
+        }, onChosen = { close(""); proactiveRefresh++ }, onDismiss = ::close)
     }
     ruleToDelete?.let { (id, text) ->
         SettingsConfirmDialog(uiText("Delete this rule?"), text, uiText("Delete"), { ruleToDelete = null; updateProactiveRule(id, "DELETE") }, { ruleToDelete = null },
@@ -572,10 +786,12 @@ internal suspend fun <T> runCatchingCancellable(block: suspend () -> T): Result<
     if (sourcesSheet) {
         // The sheet opens on the saved list and the sources are read again behind it.
         LaunchedEffect(Unit) { proactiveRefresh++ }
+        // A failed refresh closes the sheet: its reason and Retry are on the page underneath.
+        if (proactive?.has("_error") == true) LaunchedEffect(Unit) { sourcesSheet = false }
         val view = proactive?.let { proactiveSourcesView(it, sourcePick) }?.takeIf { it.sources.isNotEmpty() }
         if (view != null) ProactiveSourcesSheet(view, enabled = connected,
-            onAll = { saveProactiveSourceChoice(proactiveSourcesAfterAll(view, it)) },
-            onToggle = { name, on -> proactiveSourcesAfterToggle(view, name, on)?.let(::saveProactiveSourceChoice) },
+            onAll = { on -> saveProactiveSourceChoice(view) { if (it.all == on) null else proactiveSourcesAfterAll(it, on) } },
+            onToggle = { name, on -> saveProactiveSourceChoice(view) { proactiveSourcesAfterToggle(it, name, on) } },
             onDismiss = { sourcesSheet = false })
     }
 }
@@ -589,9 +805,15 @@ internal fun ownerNameDraft(raw: String): String = raw.filter { it.isLetter() ||
     val store = remember(context) { VoiceKeyStore(context) }
     val call by vm.app.calls.state.collectAsStateWithLifecycle()
     val page by vm.voicePage.collectAsStateWithLifecycle()
+    val data by vm.data.collectAsStateWithLifecycle()
+    val ui by vm.ui.collectAsStateWithLifecycle()
+    val fromHermes: (String) -> Boolean = { provider -> voiceKeyFromHermes(data["voice-settings"], provider) }
+    // Nothing saved and Hermes didn't say which keys it holds: the page says that, not that a key is missing.
+    val keysUnread = data["voice-settings"]?.takeUnless { it.has("providers") }?.let(::recordError).orEmpty()
+    val pluginVoice = remember(vm) { PluginVoice { vm.client } }
+    LaunchedEffect(ui.origin, ui.owner, ui.profile, ui.connected) { vm.ensureLoaded("voice-settings", "/api/plugins/beacon/mobile/voice-settings") }
     var keyProvider by rememberSaveable { mutableStateOf("") }
     var managingKey by rememberSaveable { mutableStateOf(false) }
-    var verifiedProvider by remember { mutableStateOf<String?>(null) }
     fun openKey(provider: String, saved: Boolean = false) {
         keyProvider = provider
         managingKey = saved
@@ -600,33 +822,42 @@ internal fun ownerNameDraft(raw: String): String = raw.filter { it.isLetter() ||
     // A call, an incoming call or a screen share that is waiting for a key opens straight on the key page.
     LaunchedEffect(Unit) {
         val requested = vm.pendingVoiceKeyProvider() ?: return@LaunchedEffect
-        val provider = requested.ifBlank { store.settings().provider }
-        if (!withContext(Dispatchers.IO) { store.hasKey(provider) }) openKey(provider)
+        val provider = requested.ifBlank { store.settings(ui.profile).provider }
+        if (requested.isNotBlank() || !withContext(Dispatchers.IO) { store.hasKey(provider) || store.hermesKey(ui.profile, provider) } &&
+            !voiceKeyFromHermes(vm.data.value["voice-settings"], provider)) openKey(provider)
     }
-    DisposableEffect(Unit) { onDispose { vm.setVoicePage("home") } }
-    BackHandler(page != "home") { vm.setVoicePage("home") }
-    val keyFor = keyProvider.ifBlank { store.settings().provider }
+    rememberPredictiveBackState(page != "home", { vm.setVoicePage("home") })
+    val keyFor = if (page == "key" && keyProvider.isBlank()) store.settings(ui.profile).provider else keyProvider
     val voicePage = when (page) {
         "provider" -> voiceProviderPage(
+            profile = ui.profile,
             onContinue = { provider, hasKey -> if (hasKey) vm.setVoicePage("home") else openKey(provider) },
             onBack = { vm.setVoicePage("home") },
+            keyFromHermes = fromHermes,
         )
         "key" -> voiceKeyPage(
-            provider = keyFor, onKeySaved = vm::voiceKeyConfigured,
-            onVerified = { verifiedProvider = keyFor; vm.setVoicePage("home") }, onContinueAnyway = { vm.setVoicePage("home") },
-            onBack = { vm.setVoicePage("home") }, removable = true, onRemoved = { verifiedProvider = null; vm.setVoicePage("home") },
+            profile = ui.profile, provider = keyFor, onKeySaved = vm::voiceKeyConfigured,
+            onVerified = { vm.setVoicePage("home") }, onContinueAnyway = { vm.setVoicePage("home") },
+            onBack = { vm.setVoicePage("home") }, removable = true, hermesHoldsKey = fromHermes(keyFor),
+            onRemoved = { vm.setVoicePage("home") },
         )
         else -> voiceChoicesPage(
-            settingsMode = true, keyWorks = verifiedProvider == store.settings().provider, callActive = call.active,
+            profile = ui.profile, settingsMode = true, callActive = call.active,
             onChange = { vm.setVoicePage("provider") }, onOpenKey = ::openKey,
+            keyFromHermes = fromHermes,
+            keysUnread = keysUnread.isNotBlank(),
+            pluginVoice = pluginVoice,
+            onOpenPhoneActions = { vm.more("Phone access") },
         )
     }
-    Column(Modifier.fillMaxSize().imePadding().verticalScroll(rememberScrollState()).padding(start = SettingsKit.PagePadding, end = SettingsKit.PagePadding, top = 8.dp, bottom = 32.dp),
+    Column(Modifier.fillMaxSize().testTag("settings-voice-page").imePadding().verticalScroll(rememberScrollState()).padding(start = SettingsKit.PagePadding, end = SettingsKit.PagePadding, top = 8.dp, bottom = 32.dp),
         verticalArrangement = Arrangement.spacedBy(SettingsKit.SectionGap)) {
         when (page) {
             "provider" -> Text(uiText("Choose a voice provider"), Modifier.padding(start = 4.dp).semantics { heading() }, style = MaterialTheme.typography.titleLarge)
             "key" -> if (!managingKey) Text(uiText("Add your {0} key").replace("{0}", voiceProviderInfo(keyFor).short), Modifier.padding(start = 4.dp).semantics { heading() }, style = MaterialTheme.typography.titleLarge)
-            else -> VoiceSettingsPluginNote(pluginAbsent)
+            else -> if (pluginAbsent) SettingsSection { MissingBeaconPluginState(compact = true) } else if (keysUnread.isNotBlank()) SettingsSection(testTag = "voice-settings-error") {
+                ReadErrorRow(keysUnread, { vm.load("voice-settings", dev.hermes.android.data.VOICE_SETTINGS_PATH, quiet = true) }, "voice-settings-retry", saved = false)
+            }
         }
         voicePage.content(this)
         Column(Modifier.fillMaxWidth(), horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.spacedBy(8.dp)) { voicePage.actions(this) }
@@ -648,21 +879,32 @@ internal fun DevicesSettingsSection(vm: BeaconViewModel, pluginAbsent: Boolean) 
     var loading by remember(scopeKey) { mutableStateOf(false) }
     var busy by remember(scopeKey) { mutableStateOf(false) }
     var error by remember(scopeKey) { mutableStateOf("") }
+    var staleError by remember(scopeKey) { mutableStateOf("") }
     var removed by remember(scopeKey) { mutableStateOf(false) }
     var refresh by remember(scopeKey) { mutableIntStateOf(0) }
     var pendingRemoval by remember(scopeKey) { mutableStateOf<PairedDevice?>(null) }
+    // 265: one confirm for every other phone at once, beside the one-by-one removal.
+    var pendingRemoveOthers by remember(scopeKey) { mutableStateOf(false) }
+    var pendingRemoveStale by remember(scopeKey) { mutableStateOf(false) }
+    // 266: what signed in to this Hermes, read from its own audit log on the same visit and refresh as the phones.
+    var signIns by remember(scopeKey) { mutableStateOf<List<SignInRow>?>(null) }
+    var signInsError by remember(scopeKey) { mutableStateOf("") }
+    var signInsBehind by remember(scopeKey) { mutableStateOf(false) }
     val requests = rememberCoroutineScope()
     // Words the callbacks below show are translated here, where uiText can run.
     val tooManyPhones = uiText("Too many phones. Remove one below.")
     val couldntAddPhone = uiText("Couldn't add this phone. Try again.")
     val finishSetup = uiText("Finish setting up Beacon on Hermes, then retry.")
-    // The devices route is missing: a Beacon plugin older than this app.
-    val pluginMissing = uiText("Update Beacon on Hermes")
-    val couldntLoad = uiText("Couldn't load phones. Check your connection.")
     val couldntRemove = uiText("Couldn't remove this phone. Try again.")
+    val couldntRemoveOthers = uiText("Couldn't remove the other phones. Try again.")
+    val couldntRemoveStalePhones = uiText("Couldn't remove the old phones. Try again.")
+    val signInsFailedWords = uiText(SignInsLoadFailed)
 
     fun linkFailure(failure: Throwable) = if ((failure as? ApiFailure)?.status == 409) tooManyPhones else couldntAddPhone
 
+    // 264: a list read before the phone joined does not name it, so Remove on its notice reads the list again.
+    val asked by vm.phoneToRemove.collectAsStateWithLifecycle()
+    LaunchedEffect(asked) { if (asked != null) refresh++ }
     LaunchedEffect(source, scopeKey, refresh, pluginAbsent) {
         val client = vm.client ?: return@LaunchedEffect
         if (pluginAbsent || client.auth.owner.isBlank()) return@LaunchedEffect
@@ -687,6 +929,7 @@ internal fun DevicesSettingsSection(vm: BeaconViewModel, pluginAbsent: Boolean) 
                 if (thisDevice != null && result.none { it.id == thisDevice }) {
                     markRemoved(permit)
                 } else { devices = result; vm.keepScreen(client.scope, PAIRED_DEVICES_KEY, pairedDevicesJson(result)) }
+                vm.phoneToRemove.value?.let { id -> vm.phoneToRemove.value = null; pendingRemoval = phoneAskedToRemove(result, id, thisDevice) }
             }
         } catch (cancelled: CancellationException) {
             throw cancelled
@@ -695,14 +938,28 @@ internal fun DevicesSettingsSection(vm: BeaconViewModel, pluginAbsent: Boolean) 
         } catch (failure: ApiFailure) {
             if (vm.client === client) error = when {
                 failure.status == 403 -> finishSetup
-                isMissingBeaconPluginRoute(failure) -> pluginMissing
-                else -> couldntLoad
+                isMissingBeaconPluginRoute(failure) -> PLUGIN_BEHIND_ERROR
+                else -> appErrorText(failure)
             }
-        } catch (_: Exception) {
-            if (vm.client === client) error = couldntLoad
+        } catch (failure: Exception) {
+            if (vm.client === client) error = appErrorText(failure)
         } finally {
             if (vm.client === client) loading = false
         }
+    }
+
+    // 266: Hermes logs every sign-in to this computer, failures included; the page shows the newest lines and nothing else.
+    LaunchedEffect(source, scopeKey, refresh, pluginAbsent) {
+        val client = vm.client ?: return@LaunchedEffect
+        if (pluginAbsent || client.auth.owner.isBlank()) return@LaunchedEffect
+        signInsError = ""
+        try { signIns = signInRows(client.nativeRequest(SIGN_INS_PATH)) }
+        catch (cancelled: CancellationException) { throw cancelled }
+        catch (failure: ApiFailure) {
+            // An older plugin has no such route: the block stays away rather than claiming there were no sign-ins.
+            if (vm.client === client) signInsBehind = failure.pluginBehind
+            if (vm.client === client && !isMissingBeaconPluginRoute(failure)) signInsError = signInsFailedWords
+        } catch (_: Exception) { if (vm.client === client) signInsError = signInsFailedWords }
     }
 
     fun addThisPhone() {
@@ -723,13 +980,50 @@ internal fun DevicesSettingsSection(vm: BeaconViewModel, pluginAbsent: Boolean) 
     }
 
     val thisDeviceId = owner?.let { NativePairing.deviceId(context, it) }
+    val stalePhones = stalePairedDevices(devices.orEmpty(), thisDeviceId, System.currentTimeMillis())
+    fun removeStalePhones() {
+        val active = vm.client ?: return
+        if (stalePhones.isEmpty()) return
+        busy = true
+        error = ""
+        staleError = ""
+        requests.launch {
+            var stalePermit: StallPermit? = null
+            try {
+                // Read the list and this phone's id again at removal time, so a phone that came back meanwhile is left alone.
+                val allRemoved = removeStalePairedDevices(
+                    fetch = {
+                        val permit = active.stallPermit()
+                        stalePermit = permit
+                        val fresh = NativePairing.devices(active, permit)
+                        fresh to (permit.deviceId ?: NativePairing.deviceId(context, active.scope))
+                    },
+                    now = { System.currentTimeMillis() },
+                    remove = { id -> NativePairing.remove(active, id) },
+                )
+                if (vm.client === active) {
+                    if (!allRemoved) staleError = couldntRemoveStalePhones
+                    refresh++
+                }
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (_: DeviceRemovedFailure) {
+                stalePermit?.let { vm.markRemovedDevice(active, it) }
+            } catch (_: Exception) {
+                if (vm.client === active) staleError = couldntRemoveStalePhones
+            } finally {
+                busy = false
+            }
+        }
+    }
     val title = uiText("Phones")
     val refreshLabel = uiText("Refresh devices")
     // Refresh sits beside the heading; a spinner next to it says a read or a change is running.
     val refreshAction: @Composable RowScope.() -> Unit = {
-        if (loading || busy) CircularProgressIndicator(Modifier.size(18.dp), strokeWidth = 2.dp)
+        if (loading || busy) BeaconWorkingCore(18.dp)
         SettingsIconButton(Icons.Rounded.Refresh, refreshLabel, { refresh++ }, Modifier.testTag("settings-devices-refresh"), enabled = !loading && !busy)
     }
+    val shownError = staleError.ifBlank { error }
     Column(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(SettingsKit.SectionGap)) {
         when {
             pluginAbsent -> SettingsSection(title, testTag = DEVICES_SECTION_TAG) { MissingBeaconPluginState(compact = true) }
@@ -746,16 +1040,20 @@ internal fun DevicesSettingsSection(vm: BeaconViewModel, pluginAbsent: Boolean) 
             }
             loading && devices == null -> SettingsSection(title, trailing = refreshAction, testTag = DEVICES_SECTION_TAG) { SettingsSkeletonRows(2) }
             error.isNotBlank() && devices == null -> SettingsSection(title, trailing = refreshAction, testTag = DEVICES_SECTION_TAG) {
-                SettingsErrorRow(error, { refresh++ }, uiText("Retry"), retryTestTag = "settings-devices-retry")
+                ReadErrorRow(error, { refresh += 1 }, "settings-devices-retry", saved = false)
             }
-            else -> DevicesList(devices.orEmpty(), thisDeviceId, enabled = !busy, trailing = refreshAction, error = error,
-                onAddThisPhone = ::addThisPhone) { pendingRemoval = it }
+            else -> DevicesList(devices.orEmpty(), thisDeviceId, enabled = !busy, trailing = refreshAction, error = shownError, onRetry = if (shownError in LostConnectionErrors) ({ refresh += 1 }) else null,
+                onAddThisPhone = ::addThisPhone, onRemoveOthers = if (thisDeviceId.isNullOrBlank()) null else ({ pendingRemoveOthers = true }), staleDevices = stalePhones, onRemoveStale = { pendingRemoveStale = true }) { pendingRemoval = it }
+        }
+        if (!pluginAbsent && source != null && ui.authenticated && !removed) {
+            if (signInsBehind) SettingsSection(uiText("Recent sign-ins"), testTag = "settings-sign-ins") { PluginBehindRow() }
+            else SignInsBlock(signIns, signInsError) { refresh++ }
         }
     }
 
     pendingRemoval?.let { device ->
         SettingsConfirmDialog(
-            uiText("Remove {0}?").replace("{0}", device.name), uiText("It stops getting calls and alerts from Beacon."), uiText("Remove"),
+            uiText("Remove {0}?").replace("{0}", device.name), uiText("It is removed from Beacon now and signs out the next time it connects."), uiText("Remove"),
             onConfirm = {
                 val active = vm.client
                 if (active != null) {
@@ -779,10 +1077,74 @@ internal fun DevicesSettingsSection(vm: BeaconViewModel, pluginAbsent: Boolean) 
             confirmTestTag = "settings-device-remove-confirm",
         )
     }
+
+    if (pendingRemoveStale) SettingsConfirmDialog(
+        uiText("Remove {0}?").replace("{0}", stalePhones.joinToString { it.name }), uiText("They are removed from Beacon now and sign out the next time they connect."), uiText("Remove"),
+        onConfirm = { pendingRemoveStale = false; removeStalePhones() },
+        onDismiss = { pendingRemoveStale = false },
+        confirmTestTag = "settings-device-remove-stale-confirm",
+    )
+
+    // 265: after a loss or a sale, every other phone goes at once. Removing phones is irreversible, so it asks once.
+    if (pendingRemoveOthers) {
+        SettingsConfirmDialog(
+            uiText("Remove all other phones"), uiText("The other phones are removed from Beacon now and sign out the next time they connect."), uiText("Remove"),
+            onConfirm = {
+                val active = vm.client
+                if (active != null) {
+                    pendingRemoveOthers = false
+                    busy = true
+                    requests.launch {
+                        try {
+                            NativePairing.removeOthers(active)
+                            if (vm.client === active) refresh++
+                        } catch (cancelled: CancellationException) {
+                            throw cancelled
+                        } catch (failure: Exception) {
+                            if (vm.client === active) error = if (removeOtherPhonesNeedsPluginUpdate(failure)) PLUGIN_BEHIND_ERROR else couldntRemoveOthers
+                        } finally {
+                            if (vm.client === active) busy = false
+                        }
+                    }
+                }
+            },
+            onDismiss = { if (!busy) pendingRemoveOthers = false },
+            confirmTestTag = "settings-devices-remove-others-confirm",
+        )
+    }
 }
 
 /** Other phones shown before "Show all": every one up to four, else the first three. */
 internal fun <T> devicesShown(others: List<T>, showAll: Boolean): List<T> = if (showAll || others.size <= 4) others else others.take(3)
+
+internal fun removeOtherPhonesNeedsPluginUpdate(failure: Throwable): Boolean =
+    (failure is ApiFailure && failure.plugin && failure.status == 405) || isMissingBeaconPluginRoute(failure)
+
+/**
+ * 266: the newest sign-ins to this Hermes, from its own log. Read-only, so there is nothing to tap: a failure says so and offers a
+ * retry, and a Hermes with no sign-ins yet says that instead of showing an empty card.
+ */
+@Composable
+internal fun SignInsBlock(rows: List<SignInRow>?, error: String, onRetry: () -> Unit) {
+    if (rows == null && error.isBlank()) return
+    val locale = uiLocale()
+    val is24Hour = phoneIs24Hour()
+    Column(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(SettingsKit.SectionGap)) {
+        SettingsSection(uiText("Recent sign-ins"), testTag = "settings-sign-ins") {
+            when {
+                failedAndEmpty(error, rows) -> ReadErrorRow(error, onRetry, "settings-sign-ins-retry")
+                rows.isNullOrEmpty() -> SettingsValueRow(uiText("No sign-ins yet"), icon = Icons.Rounded.Lock)
+                else -> rows.forEachIndexed { index, row ->
+                    if (index > 0) SettingsDivider()
+                    // A failure is the row's own line, in the phone's language: the pill would repeat it, untranslatable beside it.
+                    SettingsValueRow(uiText(signInWords(row.event)), icon = if (row.failed) Icons.Rounded.GppBad else Icons.Rounded.GppGood,
+                        value = signInRowDetail(row, locale = locale, is24Hour = is24Hour), status = if (row.failed) SettingsStatus.Error else null,
+                        testTag = "settings-sign-in-$index")
+                }
+            }
+        }
+    }
+}
 
 /** The names two or more rows share: only those rows also show when each was added, so phones of one model can be told apart. */
 internal fun deviceSharedNames(devices: List<PairedDevice>): Set<String> =
@@ -801,7 +1163,8 @@ internal fun deviceSharedNames(devices: List<PairedDevice>): Set<String> =
 
 /**
  * This phone first (no Remove: Sign out does that), then each other phone with when it was last seen and Remove. Without this phone
- * in the list, [onAddThisPhone] offers to link it; [error] is the last failure, shown above the rows.
+ * in the list, [onAddThisPhone] offers to link it; [error] is the last failure, shown above the rows. [onRemoveOthers] is 265's one
+ * call for every other phone, offered under them.
  */
 @Composable
 internal fun DevicesList(
@@ -810,7 +1173,11 @@ internal fun DevicesList(
     enabled: Boolean = true,
     trailing: (@Composable RowScope.() -> Unit)? = null,
     error: String = "",
+    onRetry: (() -> Unit)? = null,
     onAddThisPhone: (() -> Unit)? = null,
+    onRemoveOthers: (() -> Unit)? = null,
+    staleDevices: List<PairedDevice> = emptyList(),
+    onRemoveStale: (() -> Unit)? = null,
     onRemove: (PairedDevice) -> Unit,
 ) {
     val thisPhone = devices.firstOrNull { it.id == thisDeviceId }
@@ -821,7 +1188,7 @@ internal fun DevicesList(
     Column(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(SettingsKit.SectionGap)) {
         if (thisPhone != null || onAddThisPhone != null || error.isNotBlank()) SettingsSection(uiText("Phones"), trailing = trailing,
             footer = if (thisPhone != null && others.isEmpty()) uiText("No other phones") else "", testTag = DEVICES_SECTION_TAG) {
-            if (error.isNotBlank()) SettingsErrorRow(error, null, "")
+            if (error.isNotBlank()) ReadErrorRow(error, onRetry, saved = true)
             if (thisPhone != null) DeviceSettingsRow(thisPhone, current = true, enabled = enabled, onRemove = null, sharedNames = sharedNames)
             else if (onAddThisPhone != null) SettingsActionRow(uiText("Add this phone"), onAddThisPhone, icon = Icons.Rounded.Add, value = uiText("Not linked"),
                 enabled = enabled, testTag = "devices-link-this-phone")
@@ -834,26 +1201,103 @@ internal fun DevicesList(
             if (shown.size < others.size) TextButton(onClick = { showAll = true }, modifier = Modifier.fillMaxWidth().heightIn(min = SettingsKit.TouchMin).testTag("devices-show-all")) {
                 Text(uiText("Show all ({0})").replace("{0}", "${others.size}"))
             }
+            if (staleDevices.isNotEmpty() && onRemoveStale != null) {
+                SettingsDivider()
+                SettingsDestructiveRow(pluralTextLookup()("{n} phones not seen in 30 days · Remove", staleDevices.size), onRemoveStale,
+                    icon = Icons.Rounded.RemoveCircleOutline, enabled = enabled, testTag = "devices-remove-stale")
+            }
+            if (onRemoveOthers != null) {
+                SettingsDivider()
+                SettingsDestructiveRow(uiText("Remove all other phones"), onRemoveOthers, icon = Icons.Rounded.RemoveCircleOutline,
+                    enabled = enabled, testTag = "devices-remove-others")
+            }
         }
     }
 }
+
+/**
+ * 394: how fresh a phone is, in four states rather than a sentence: working now, seen minutes ago, seen today, and older than
+ * that. An unread stamp is unknown, never old.
+ */
+internal enum class DeviceFreshness { Now, Minutes, Today, Older, Unknown }
+
+/**
+ * A phone still counts as working for five minutes. Hermes' plugin writes `last_seen` at most once a minute (mobile.py:38
+ * `DEVICE_SEEN_SECONDS`, :739), so a one-minute "Now" would flip a live phone between today and this minute on every other minute.
+ */
+internal const val DeviceNowSeconds = 300L
+
+/**
+ * The age is [deviceSeenSeconds], which never goes below zero: the stamp comes from the Hermes host's clock and the reader from
+ * this phone's, so a phone further behind the host than the stamp is old still reads Now rather than a grey Older. Past the
+ * window the three states are the app's own buckets ([agoSeconds]), so minutes, hours and days are decided in one place.
+ */
+internal fun deviceFreshness(lastSeen: Long, now: Long): DeviceFreshness {
+    if (lastSeen <= 0L || now <= 0L) return DeviceFreshness.Unknown
+    val seconds = deviceSeenSeconds(lastSeen, now)
+    if (seconds < DeviceNowSeconds) return DeviceFreshness.Now
+    return when (agoSeconds(seconds).kind) {
+        AgoKind.Hours -> DeviceFreshness.Today
+        AgoKind.Days -> DeviceFreshness.Older
+        else -> DeviceFreshness.Minutes
+    }
+}
+
+/** The dot's ink: sage for a phone working now, amber for one seen minutes or hours ago, quiet grey for anything older. */
+internal fun deviceFreshnessStatus(freshness: DeviceFreshness): SettingsStatus? = when (freshness) {
+    DeviceFreshness.Now -> SettingsStatus.Ok
+    DeviceFreshness.Minutes, DeviceFreshness.Today -> SettingsStatus.Attention
+    DeviceFreshness.Older -> SettingsStatus.Off
+    DeviceFreshness.Unknown -> null
+}
+
+/**
+ * The short chip the row wears instead of "Seen 3 days ago": Now, then minutes, hours and days in the app's one unit helper
+ * ([agoSeconds]/[agoFigure]). The word stays a catalogue key so the phone says it in its own language, and [deviceSeenCount]
+ * carries the figure the row puts into it.
+ */
+internal fun deviceSeenChip(lastSeen: Long, now: Long): String = when (deviceFreshness(lastSeen, now)) {
+    DeviceFreshness.Unknown -> ""
+    DeviceFreshness.Now -> "Now"
+    else -> agoFigure(agoSeconds(deviceSeenSeconds(lastSeen, now)))
+}
+
+/** The figure [deviceSeenChip]'s "{0}" stands for, in the chip's own unit; null for a phone seen this minute or not at all. */
+internal fun deviceSeenCount(lastSeen: Long, now: Long): Long? = when (deviceFreshness(lastSeen, now)) {
+    DeviceFreshness.Now, DeviceFreshness.Unknown -> null
+    else -> agoSeconds(deviceSeenSeconds(lastSeen, now)).count
+}
+
+/** Whole seconds since a phone was last seen, for the chip; 0 for a stamp that is not one, which the chip reads as "Now". */
+internal fun deviceSeenSeconds(lastSeen: Long, now: Long): Long = agoSecondsBetween(now, lastSeen)
 
 @Composable
 private fun DeviceSettingsRow(device: PairedDevice, current: Boolean, enabled: Boolean, onRemove: (() -> Unit)?, sharedNames: Set<String>) {
     val added = deviceAddedLine(device, sharedNames)
     if (current) {
-        SettingsValueRow(device.name, icon = Icons.Rounded.PhoneAndroid, value = listOf(uiText("This phone"), added).filter(String::isNotBlank).joinToString(" · "), status = SettingsStatus.Ok, statusLabel = uiText("Linked"),
+        // 394: this phone is the one the reader is holding, so its tile is Beacon's own held-still dust, not a stock phone glyph.
+        SettingsValueRow(device.name, mark = { SettingsIconTile { BeaconDustMarkIdle(SettingsKit.TileSize * .525f) } },
+            value = listOf(uiText("This phone"), added).filter(String::isNotBlank).joinDots(), status = SettingsStatus.Ok, statusLabel = uiText("Linked"),
             valueMaxLines = if (added.isBlank()) 1 else 2, testTag = "settings-device-${device.id}")
         return
     }
     val lastSeen = recordedMessageTime(device.lastSeen).takeIf { it > 0 }
     val now = System.currentTimeMillis()
-    val seen = lastSeen?.let { uiText("Seen {0}").replace("{0}", DateUtils.getRelativeTimeSpanString(minOf(it, now), now, DateUtils.MINUTE_IN_MILLIS).toString()) }
-        ?: uiText("Last seen unavailable")
-    val secondLine = if (added.isBlank()) seen else "$seen · $added"
+    val freshness = deviceFreshness(lastSeen ?: 0L, now)
+    val freshnessStatus = deviceFreshnessStatus(freshness)
+    val chip = uiText(deviceSeenChip(lastSeen ?: 0L, now)).replace("{0}", "${deviceSeenCount(lastSeen ?: 0L, now) ?: 0L}")
+    val seen = if (chip.isBlank()) uiText("Last seen unavailable") else uiText("Seen {0}").replace("{0}", chip)
+    val secondLine = if (added.isBlank()) seen else joinDots(seen, added)
     Row(Modifier.fillMaxWidth().heightIn(min = SettingsKit.RowMinHeightTwoLine).testTag("settings-device-${device.id}").padding(start = 16.dp, end = 4.dp, top = 12.dp, bottom = 12.dp),
         verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(16.dp)) {
-        SettingsIconTile(Icons.Rounded.Smartphone)
+        // 394: the tile carries the freshness, so the state reads before the row is read.
+        Box {
+            SettingsIconTile(Icons.Rounded.Smartphone)
+            freshnessStatus?.let { status ->
+                Box(Modifier.align(Alignment.TopEnd).size(8.dp).clip(androidx.compose.foundation.shape.CircleShape)
+                    .background(rememberSettingsStatusPalette().ink(status)).testTag("settings-device-fresh:${freshness.name.lowercase()}:${device.id}"))
+            }
+        }
         Column(Modifier.weight(1f).semantics(mergeDescendants = true) {}, verticalArrangement = Arrangement.spacedBy(4.dp)) {
             Text(device.name, style = MaterialTheme.typography.bodyLarge, fontWeight = FontWeight.Medium, maxLines = 1, overflow = TextOverflow.Ellipsis)
             Text(secondLine, style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant, maxLines = if (added.isBlank()) 1 else 2, overflow = TextOverflow.Ellipsis)
@@ -863,8 +1307,4 @@ private fun DeviceSettingsRow(device: PairedDevice, current: Boolean, enabled: B
                 enabled = enabled, tint = MaterialTheme.colorScheme.error)
         }
     }
-}
-
-@Composable internal fun VoiceSettingsPluginNote(pluginAbsent: Boolean) {
-    if (pluginAbsent) SettingsSection { MissingBeaconPluginState(compact = true) }
 }

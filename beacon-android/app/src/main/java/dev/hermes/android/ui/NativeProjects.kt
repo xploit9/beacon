@@ -5,8 +5,13 @@ import androidx.compose.foundation.clickable
 import androidx.compose.animation.animateContentSize
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.LazyListScope
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.itemsIndexed
+import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.shape.CornerSize
+import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.KeyboardArrowRight
 import androidx.compose.material.icons.rounded.*
@@ -15,7 +20,6 @@ import androidx.compose.material3.pulltorefresh.PullToRefreshBox
 import androidx.compose.runtime.*
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.draw.clip
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.heading
@@ -23,8 +27,11 @@ import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import dev.hermes.android.BeaconViewModel
+import dev.hermes.android.historyChatPresence
 import dev.hermes.android.core.*
+import dev.hermes.android.data.NativeBoards
 import dev.hermes.android.data.projectMembershipKey
+import dev.hermes.android.data.validGitRepoPath
 import kotlinx.coroutines.launch
 import org.json.JSONObject
 
@@ -81,23 +88,41 @@ internal fun projectChatRows(projectId: String, detailAt: Long, data: Map<String
     val added = history.filter { row ->
         membership[sessionRowId(row)] == projectId && row.string("profile", profile) == profile && !row.optBoolean("archived")
     }
-    return (kept + added).distinctBy(::sessionRowId)
+    // Hermes groups them by folder; he reads them newest first, by the time the row shows.
+    val newest = history.associateBy(::sessionRowId)
+    return (kept + added).distinctBy(::sessionRowId).sortedByDescending { rowActivityMillis(newest[sessionRowId(it)] ?: it) }
 }
 
-private data class ProjectEditDraft(val id: String, val originalName: String, val originalDescription: String, val name: String, val description: String) : java.io.Serializable {
-    val dirty get() = name != originalName || description != originalDescription
+internal fun projectTreeChats(tree: JSONObject?, profile: String): List<JSONObject> {
+    val allowed = tree?.optJSONArray("sessionIds")?.strings().orEmpty().toSet()
+    return (tree?.rows("repos").orEmpty().flatMap { it.rows("groups").flatMap { group -> group.rows("sessions") } } + tree?.rows("previewSessions").orEmpty())
+        .filter { nativeProjectSessionAllowed(sessionRowId(it), it.string("profile"), profile, allowed, it.optBoolean("archived")) }
+}
+
+private fun LazyListScope.projectSection(key: String? = null, content: @Composable () -> Unit) {
+    item(key) { Box(Modifier.padding(bottom = 12.dp)) { content() } }
+}
+
+private data class ProjectEditDraft(
+    val id: String, val originalName: String, val originalDescription: String, val name: String, val description: String,
+    val icon: String = "", val originalIcon: String = "", val color: String = "", val originalColor: String = "",
+) : java.io.Serializable {
+    val dirty get() = name != originalName || description != originalDescription || icon != originalIcon || color != originalColor
 }
 
 @OptIn(ExperimentalMaterial3Api::class)
-@Composable internal fun NativeProjectsScreen(vm: BeaconViewModel) {
+@Composable internal fun NativeProjectsScreen(vm: BeaconViewModel, onBack: (() -> Unit)? = null) {
     val ui by vm.ui.collectAsStateWithLifecycle()
     val data by vm.data.collectAsStateWithLifecycle()
     val refreshing by vm.refreshing.collectAsStateWithLifecycle()
+    val glances by vm.glances.collectAsStateWithLifecycle()
+    val workingChats by vm.workingChats.collectAsStateWithLifecycle()
     // A chat's project name opens this tab on that project.
     val requested = projectOpenRequest(data[PROJECT_OPEN_KEY], System.currentTimeMillis())
     var selected by rememberSaveable(ui.origin, ui.owner, ui.profile) { mutableStateOf(requested) }
     LaunchedEffect(requested) { if (requested.isNotBlank()) { selected = requested; vm.storeData(PROJECT_OPEN_KEY, JSONObject()) } }
     var folderPicker by rememberSaveable(ui.origin, ui.owner, ui.profile, selected) { mutableStateOf(false) }
+    var changesPath by rememberSaveable(ui.origin, ui.owner, ui.profile, selected) { mutableStateOf("") }
     var menu by remember(selected) { mutableStateOf(false) }
     var editDraft by rememberSaveable { mutableStateOf<ProjectEditDraft?>(null) }
     var discardEdit by rememberSaveable { mutableStateOf(false) }
@@ -105,12 +130,11 @@ private data class ProjectEditDraft(val id: String, val originalName: String, va
     var updatedHeader by rememberSaveable { mutableStateOf<Pair<String, String>?>(null) }
     val editScope = rememberCoroutineScope()
     // The actions below run outside composition, so their words are looked up here.
-    val projectUpdated = uiText("Project updated")
-    val folderLinked = uiText("Folder linked")
     val deleteConsequence = uiText("Its chats and files stay.")
     val removedFrom = uiText("Removed from {0}")
     val you = uiText("You"); val oneMessage = uiText("1 message"); val manyMessages = uiText("{0} messages")
     val is24Hour = android.text.format.DateFormat.is24HourFormat(androidx.compose.ui.platform.LocalContext.current)
+    val locale = uiLocale()
     LaunchedEffect(ui.origin, ui.owner, ui.profile, ui.connected, vm.client, selected) { vm.loadNativeProjects(selected) }
     BackHandler(selected.isNotBlank()) { selected = "" }
     val key = if (selected.isBlank()) "native-projects" else "native-project:$selected"
@@ -118,6 +142,16 @@ private data class ProjectEditDraft(val id: String, val originalName: String, va
     val project = record?.optJSONObject("project")?.takeIf { nativeProjectDetailCurrent(selected, it.string("id")) }
         ?: data.asSequence().filter { it.key.startsWith("project-of:") }.mapNotNull { it.value.optJSONObject("project") }
             .firstOrNull { nativeProjectDetailCurrent(selected, it.string("id")) }
+    val tree = record?.optJSONObject("tree")
+    val history = ui.sessions
+    val profile = ui.profile
+    val membership = remember(data) { data.filterKeys { it.startsWith("project-of:") } }
+    val detailAt = record?.optLong("_cached_at") ?: 0L
+    val listed = remember(tree, profile) { projectTreeChats(tree, profile) }
+    val rows = remember(selected, detailAt, membership, listed, history, profile) {
+        if (selected.isBlank()) emptyList() else projectChatRows(selected, detailAt, membership, listed, history, profile)
+    }
+    val known = remember(history) { history.associateBy(::sessionRowId) }
     val headerName = updatedHeader?.takeIf { it.first == selected }?.second ?: project?.string("name") ?: uiText("Projects")
     LaunchedEffect(selected, project?.string("name"), updatedHeader) {
         val override = updatedHeader
@@ -128,7 +162,9 @@ private data class ProjectEditDraft(val id: String, val originalName: String, va
         if (id.isNotBlank()) {
             val name = value?.string("name").orEmpty()
             val description = value?.string("description").orEmpty()
-            editDraft = ProjectEditDraft(id, name, description, name, description)
+            val icon = value?.string("icon").orEmpty()
+            val color = value?.string("color").orEmpty()
+            editDraft = ProjectEditDraft(id, name, description, name, description, icon, icon, color, color)
             return
         }
         vm.openForm(newProjectForm { created -> selected = created.getString("id"); vm.loadNativeProjects(selected) })
@@ -143,16 +179,19 @@ private data class ProjectEditDraft(val id: String, val originalName: String, va
         editSaving = true
         val job = vm.action(
             "/api/projects/update",
-            json("id" to draft.id, "name" to draft.name.trim(), "description" to draft.description.trim()),
+            json("id" to draft.id, "name" to draft.name.trim(), "description" to draft.description.trim()).put("icon", draft.icon).put("color", draft.color),
             refresh = false,
-            successNotice = projectUpdated,
             onSuccess = { _, result ->
                 val updated = result.getJSONObject("project")
                 val id = updated.getString("id")
                 updatedHeader = id to updated.getString("name")
                 selected = id
-                editDraft = null
-                discardEdit = false
+                // What he typed while it saved is not on Hermes yet: the editor stays open with it.
+                if (editDraft == draft) { editDraft = null; discardEdit = false }
+                else editDraft = editDraft?.takeIf { it.id == id }?.copy(
+                    originalName = updated.string("name"), originalDescription = updated.string("description"),
+                    originalIcon = updated.string("icon"), originalColor = updated.string("color"),
+                ) ?: editDraft
                 vm.loadNativeProjects(id)
                 refreshOpenChatProject(vm)
             },
@@ -163,28 +202,57 @@ private data class ProjectEditDraft(val id: String, val originalName: String, va
         }
     }
     fun detach(row: JSONObject) {
+        // 433: the tap is the decision; the notice that follows carries Undo, and nothing is deleted.
         val id = row.string("session_id", row.string("id"))
-        val owner = vm.client?.scope ?: return
+        if (vm.client == null) return
         val from = project ?: return
-        vm.openForm(ActionForm("Remove chat from project?", "", emptyList(),
-            explanation = "The chat stays in your history.", actionLabel = "Remove from project", onResult = {
-                require(vm.client?.scope == owner) { "Reconnect before changing this chat." }
-                removeChatFromProject(vm, id, from, removedFrom)
-            }))
+        removeChatFromProject(vm, id, from, removedFrom)
     }
     BackHandler(editDraft != null) {
         if (!editSaving) {
             if (discardEdit) discardEdit = false else requestEditDismiss()
         }
     }
+    // The list keeps its place while a project is open, and a project opens at its own top.
+    val projectsListState = rememberLazyListState()
+    val place = if (selected.isBlank()) projectsListState else key(selected) { rememberLazyListState() }
+    val client = vm.client
+    val chatIds = remember(rows, project != null) { if (project == null) emptyList() else rows.map(::sessionRowId) }
+    LaunchedEffect(client, client?.scope, chatIds) { if (chatIds.isNotEmpty()) vm.refreshLostChats(chatIds) }
+    val repo = remember(client, client?.scope?.key) { client?.let { active -> NativeBoards(active) { key, document -> vm.keepScreen(active.scope, key, document) } } }
+    val taskRetry = remember(ui.origin, ui.owner, ui.profile, selected) { mutableIntStateOf(0) }
+    var detailTask by key(ui.origin, ui.owner, ui.profile, selected) { rememberTaskDetail() }
+    detailTask?.let { task -> key(ui.origin, ui.owner, ui.profile, selected, task.board, task.card.id) {
+        val preferences by vm.preferences.collectAsStateWithLifecycle()
+        val profileRows = data["navigation-profiles"]?.rows("profiles").orEmpty()
+        if (repo != null) KanbanTaskDetailDialog(
+            repo = repo, board = task.board, card = task.card,
+            label = { profile ->
+                if (profile.isBlank()) uiText("Unassigned") else profileRows.firstOrNull { it.string("name") == profile }
+                    ?.let { distinctProfileTitle(profile, profileRows, LocalAssistantName.current, preferences.assistantProfile) } ?: profile
+            },
+            onDismiss = { detailTask = null },
+            onRefreshBoard = { taskRetry.intValue++ },
+        )
+    } }
+    if (changesPath.isNotBlank() && project != null) {
+        val changesFolder = project.rows("folders").firstOrNull { it.string("path") == changesPath }
+        if (changesFolder != null) {
+            key(ui.origin, ui.owner, ui.profile, selected, changesPath) {
+                ChangesScreen(vm, changesPath, projectFolderName(changesFolder), onBack = { changesPath = "" })
+            }
+            return
+        }
+        LaunchedEffect(changesPath) { changesPath = "" }
+    }
     if (folderPicker && project != null) PcFolderPicker(vm, "Link computer folder", onDismiss = { folderPicker = false }, onChoose = { path ->
         folderPicker = false
-        vm.action("/api/projects/folders/add", json("id" to selected, "path" to path), refresh = false, successNotice = folderLinked, onSuccess = { _, _ -> vm.loadNativeProjects(selected); refreshOpenChatProject(vm) })
+        vm.action("/api/projects/folders/add", json("id" to selected, "path" to path), refresh = false, onSuccess = { _, _ -> vm.loadNativeProjects(selected); refreshOpenChatProject(vm) })
     })
+    Box(Modifier.fillMaxSize()) {
     Column(Modifier.fillMaxSize().testTag("projects-screen")) {
-        Header(headerName, back = if (selected.isBlank()) null else ({ selected = "" }), menu = LocalOpenNavigationMenu.current) {
-            if (selected.isBlank()) IconButton(onClick = { edit() }) { Icon(Icons.Rounded.Add, uiText("New project")) }
-            else if (project != null) Box {
+        Header(headerName, back = if (selected.isBlank()) onBack else ({ selected = "" }), menu = LocalOpenNavigationMenu.current) {
+            if (selected.isNotBlank() && project != null) Box {
                 IconButton(onClick = { menu = true }) { Icon(Icons.Rounded.MoreVert, uiText("Project actions")) }
                 GlassDropdownMenu(menu, { menu = false }) {
                     DropdownMenuItem({ Text(uiText("Edit project")) }, onClick = { menu = false; edit(project) })
@@ -203,81 +271,119 @@ private data class ProjectEditDraft(val id: String, val originalName: String, va
             modifier = Modifier.weight(1f).widthIn(max = 720.dp).fillMaxWidth()
                 .align(androidx.compose.ui.Alignment.CenterHorizontally),
         ) {
-            LazyColumn(Modifier.fillMaxSize(), contentPadding = PaddingValues(16.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
+            LazyColumn(Modifier.fillMaxSize().testTag("projects-list"), state = place, contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 16.dp, bottom = 76.dp)) {
+                // A failed refresh says so above the saved list, never in its place.
+                val unread = project == null && record?.string("_error").orEmpty().isNotBlank()
+                val projects = record?.rows("projects").orEmpty().filterNot { it.optBoolean("archived") }
+                if (unread) projectSection { ReadErrorRow(recordError(record), { vm.loadNativeProjects(selected, force = true) }, "projects-retry", saved = projects.isNotEmpty()) { Glass { it() } } }
                 when {
-                (record == null || record.optBoolean("_loading")) && project == null -> item { Glass(Modifier.testTag("projects-skeleton")) { SettingsSkeletonRows(3) } }
-                record?.string("_error").orEmpty().isNotBlank() && project == null -> item { Glass { SettingsErrorRow(uiText("Couldn't load projects. Check your connection and try again."), { vm.loadNativeProjects(selected) }, uiText("Retry"), retryTestTag = "projects-retry") } }
+                (record == null || record.optBoolean("_loading")) && project == null -> projectSection { Glass(Modifier.testTag("projects-skeleton")) { SettingsSkeletonRows(3) } }
+                unread && projects.isEmpty() -> Unit
                 selected.isBlank() -> {
-                    val projects = record?.rows("projects").orEmpty().filterNot { it.optBoolean("archived") }
-                    if (projects.isEmpty()) item {
+                    if (projects.isEmpty()) projectSection {
                         Glass(Modifier.fillMaxWidth()) {
                             Column(Modifier.fillMaxWidth().padding(24.dp), horizontalAlignment = androidx.compose.ui.Alignment.CenterHorizontally, verticalArrangement = Arrangement.spacedBy(12.dp)) {
-                                BeaconDustCore(56.dp)
+                                // An empty page is not a busy one (idea 322): the dust holds still here.
+                                BeaconDustMark(56.dp)
                                 Text(uiText("Your projects"), Modifier.semantics { heading() }, style = MaterialTheme.typography.titleLarge)
-                                Button(onClick = { edit() }) { Text(uiText("New project")) }
                             }
                         }
                     }
-                    if (projects.isNotEmpty()) item(key = "project-rows") {
+                    if (projects.isNotEmpty()) projectSection(key = "project-rows") {
+                        val plural = pluralTextLookup()
                         SettingsSection(testTag = "project-list") {
                             projects.forEachIndexed { index, value ->
                                 if (index > 0) SettingsDivider()
-                                SettingsNavRow(value.string("name").ifBlank { uiText("Project") }, { selected = value.getString("id") }, icon = Icons.Rounded.FolderOpen,
-                                    value = value.string("description").ifBlank { folderSummary(value.rows("folders").size) }, testTag = "project-row:${value.getString("id")}")
+                                val summary = projectTreeSummary(data["native-project-tree"], value.string("id"))
+                                val time = summary?.latestActivityMs?.takeIf { it > 0 }?.let { chatListTime(it, locale = locale, is24Hour = is24Hour) }.orEmpty()
+                                val line = summary?.let { projectSummaryLine(it, if (it.count > 0) plural("{n} chats", it.count) else "", time) }
+                                    ?: value.string("description").ifBlank { folderSummary(value.rows("folders").size) }
+                                ProjectRow(value, { selected = value.getString("id") }, line, "project-row:${value.getString("id")}")
                             }
                         }
                     }
                 }
-                project == null -> item { EmptyState(uiText("Project not found"), "", action = uiText("All projects"), onAction = { selected = "" }) }
+                project == null -> projectSection { EmptyState(uiText("Project not found"), "", action = uiText("All projects"), onAction = { selected = "" }) }
                 else -> {
-                    if (project.string("description").isNotBlank()) item { Text(project.string("description"), color = MaterialTheme.colorScheme.onSurfaceVariant) }
-                    item { SettingsSection(uiText("Linked folders")) {
+                    if (project.string("description").isNotBlank()) projectSection { Text(project.string("description"), color = MaterialTheme.colorScheme.onSurfaceVariant) }
+                    val workspace = projectChatWorkspace(project)
+                    projectSection { SettingsSection { SettingsActionRow(uiText("New chat here"), {
+                        vm.newChat(json("project_id" to selected, "workspace" to workspace))
+                    }, icon = Icons.Rounded.Add, testTag = "project-new-chat") } }
+                    projectSection { SettingsSection(uiText("Linked folders")) {
                         project.rows("folders").forEach { folder ->
                             val path = folder.getString("path")
                             val primary = folder.optBoolean("is_primary")
-                            ProjectFolderRow(folder.string("label").ifBlank { path.replace('\\', '/').trimEnd('/').substringAfterLast('/').ifBlank { path } }, path, primary,
+                            ProjectFolderRow(projectFolderName(folder), path, primary,
                                 onOpen = { vm.browsePcFolder(path) },
                                 onMakeMain = if (primary) null else ({ vm.action("/api/projects/folders/primary", json("id" to selected, "path" to path), refresh = false, onSuccess = { _, _ -> vm.loadNativeProjects(selected) }) }),
                                 onUnlink = {
-                                    vm.openForm(ActionForm("Unlink folder?", "/api/projects/folders/remove", emptyList(), seed = json("id" to selected, "path" to path),
-                                        explanation = "Files stay on your computer.", actionLabel = "Unlink", onResult = { vm.loadNativeProjects(selected); refreshOpenChatProject(vm) }, destructive = true))
+                                    // 433: nothing is deleted (the files stay on the computer), so the tap is the decision.
+                                    vm.action("/api/projects/folders/remove", json("id" to selected, "path" to path), refresh = false,
+                                        onSuccess = { _, _ -> vm.loadNativeProjects(selected); refreshOpenChatProject(vm) })
                                 })
+                            if (validGitRepoPath(path)) SettingsNavRow(uiText("Changes"), { changesPath = path },
+                                icon = Icons.Rounded.Code, value = path, testTag = "project-changes:$path")
                             SettingsDivider()
                         }
                         SettingsActionRow(uiText("Link computer folder"), { folderPicker = true }, icon = Icons.Rounded.Add, testTag = "project-link-folder-row")
                     } }
-                    val tree = record?.optJSONObject("tree")
-                    val allowed = tree?.optJSONArray("sessionIds")?.strings().orEmpty().toSet()
-                    val listed = (tree?.rows("repos").orEmpty().flatMap { it.rows("groups").flatMap { group -> group.rows("sessions") } } + tree?.rows("previewSessions").orEmpty())
-                        .filter { nativeProjectSessionAllowed(it.string("id", it.string("session_id")), it.string("profile"), ui.profile, allowed, it.optBoolean("archived")) }
-                    val rows = projectChatRows(selected, record?.optLong("_cached_at") ?: 0, data, listed, ui.sessions, ui.profile)
-                    item { SettingsSection(uiText("Chats"), testTag = "project-conversations") {
-                        // A project's chat whose reply Hermes lost in a restart gets "Reply cut off", from the same read as the chat list.
-                        val ids = rows.map { it.string("id", it.string("session_id")) }
-                        LaunchedEffect(ids) { vm.refreshLostChats(ids) }
-                        if (rows.isEmpty()) SettingsEmpty(uiText("No chats yet"), Icons.Rounded.ChatBubbleOutline)
-                        rows.forEach { row ->
-                            val sessionId = row.string("id", row.string("session_id"))
+                    item(key = "project-conversations") {
+                        if (rows.isEmpty()) SettingsSection(uiText("Chats"), Modifier.padding(bottom = 12.dp), testTag = "project-conversations") {
+                            if (failedAndEmpty(record?.string("_error"), rows)) ReadErrorRow(recordError(record), { vm.loadNativeProjects(selected, force = true) }, "project-chats-retry", saved = false)
+                            else SettingsEmpty(uiText("No chats yet"), Icons.Rounded.ChatBubbleOutline)
+                        } else Text(uiText("Chats"), Modifier.fillMaxWidth().testTag("project-conversations")
+                            .padding(start = 4.dp, bottom = SettingsKit.HeaderGap).semantics { heading() },
+                            style = MaterialTheme.typography.titleSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                    }
+                    itemsIndexed(rows, key = { _, row -> "project-chat:${sessionRowId(row)}" }, contentType = { _, _ -> "project-chat" }) { index, row ->
+                            val translate = uiTextLookup()
+                            val sessionId = sessionRowId(row)
                             var actions by remember(sessionId) { mutableStateOf(false) }
                             // The drawer's History row for this chat, when the phone has it, gives the same preview and time.
-                            val history = ui.sessions.firstOrNull { it.string("id", it.string("session_id")) == sessionId } ?: row
-                            val preview = chatPreviewLine(history, null, you, oneMessage, manyMessages)
-                            val time = rowActivityMillis(history).takeIf { it > 0 }?.let { chatListTime(it, is24Hour = is24Hour) }.orEmpty()
+                            val history = known[sessionId] ?: row
+                            val rowProfile = history.string("profile", ui.profile)
+                            val activity = rowActivityMillis(history)
+                            val preview = chatPreviewLine(history, null, you, oneMessage, manyMessages, translate)
+                            val time = activity.takeIf { it > 0 }?.let { chatListTime(it, locale = locale, is24Hour = is24Hour) }.orEmpty()
+                            val chatTitle = hermesPromptLine(row.string("title"), translate).ifBlank { uiText("Untitled chat") }
+                            val presence = historyChatPresence(workingChats[rowProfile], sessionId, history.string("active_stream_id", row.string("active_stream_id")))
+                            val unread = chatUnread(activity, glances.rows["$rowProfile:$sessionId"], glances.base[rowProfile] ?: Long.MAX_VALUE, open = false)
                             // The same row as the drawer's chat list, with the project's own menu beside it.
-                            Row(verticalAlignment = androidx.compose.ui.Alignment.CenterVertically) {
-                                ChatListRow(sessionId, row.string("title").ifBlank { uiText("Untitled chat") }, preview = preview, time = time,
-                                    cutOff = "${ui.profile}:$sessionId" in ui.lostChats, modifier = Modifier.weight(1f).clickable { vm.tab("Chat"); vm.selectSession(sessionId) })
-                                Box {
-                                    SettingsIconButton(Icons.Rounded.MoreVert, uiText("Chat project actions"), { actions = true })
-                                    GlassDropdownMenu(actions, { actions = false }) { DropdownMenuItem({ Text(uiText("Remove from project")) }, { actions = false; detach(row) }) }
+                            val large = MaterialTheme.shapes.large as? RoundedCornerShape
+                            val square = CornerSize(0.dp)
+                            val top = if (index == 0) large?.topStart ?: CornerSize(16.dp) else square
+                            val last = index == rows.lastIndex
+                            val bottom = if (last) large?.bottomEnd ?: CornerSize(16.dp) else square
+                            Surface(Modifier.fillMaxWidth().padding(bottom = if (last) 12.dp else 0.dp),
+                                shape = RoundedCornerShape(top, top, bottom, bottom), color = nativeGlassFill(MaterialTheme.colorScheme)) {
+                                Column {
+                                    if (index > 0) SettingsDivider()
+                                    Row(verticalAlignment = androidx.compose.ui.Alignment.CenterVertically) {
+                                        ChatListRow(sessionId, chatTitle, preview = preview, time = time,
+                                            unread = unread, presence = presence,
+                                            cutOff = "$rowProfile:$sessionId" in ui.lostChats, modifier = Modifier.weight(1f).combinedClickable(
+                                                onLongClick = { actions = true }, onClick = { vm.goToChat(sessionId) }))
+                                        Box {
+                                            SettingsIconButton(Icons.Rounded.MoreVert, uiText("Actions for {name}").replace("{name}", chatTitle), { actions = true })
+                                            GlassDropdownMenu(actions, { actions = false }) { DropdownMenuItem({ Text(uiText("Remove from project")) }, { actions = false; detach(row) }) }
+                                        }
+                                    }
                                 }
                             }
-                        }
-                    } }
+                    }
+                    projectSection(key = "project-hub") { ProjectHubSections(vm, project, repo, taskRetry) { detailTask = it } }
                 }
                 }
             }
         }
+    }
+    if (selected.isBlank()) BeaconCreateFab(
+        label = uiText("New project"),
+        onClick = { edit() },
+        modifier = Modifier.align(androidx.compose.ui.Alignment.BottomEnd).padding(16.dp),
+        testTag = "projects-create",
+    )
     }
     if (discardEdit) AlertDialog(
         onDismissRequest = { discardEdit = false },
@@ -291,21 +397,26 @@ private data class ProjectEditDraft(val id: String, val originalName: String, va
             title = { Text(uiText("Edit project")) },
             text = {
                 Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    var name by rememberTyped(draft.name)
+                    var description by rememberTyped(draft.description)
                     OutlinedTextField(
-                        value = draft.name,
-                        onValueChange = { editDraft = draft.copy(name = it) },
-                        label = { Text(uiText("Name") + " *") },
+                        value = name,
+                        onValueChange = { name = it; editDraft = editDraft?.copy(name = it) },
+                        label = { Text(uiText("Name")) },
+                        supportingText = if (draft.name.isBlank()) ({ Text(uiText("Required")) }) else null,
                         singleLine = true,
                         modifier = Modifier.fillMaxWidth().testTag("project-edit-name"),
                     )
                     OutlinedTextField(
-                        value = draft.description,
-                        onValueChange = { editDraft = draft.copy(description = it) },
+                        value = description,
+                        onValueChange = { description = it; editDraft = editDraft?.copy(description = it) },
                         label = { Text(uiText("Description")) },
                         minLines = 3,
                         maxLines = 6,
                         modifier = Modifier.fillMaxWidth().testTag("project-edit-description"),
                     )
+                    ProjectAppearancePicker(draft.icon, draft.color,
+                        onIcon = { editDraft = editDraft?.copy(icon = it) }, onColor = { editDraft = editDraft?.copy(color = it) })
                     if (vm.client == null) Text(uiText("Reconnect to save this project."), color = MaterialTheme.colorScheme.error)
                     else if (ui.error.isNotBlank()) Text(uiText(ui.error), color = MaterialTheme.colorScheme.error)
                 }
@@ -322,16 +433,43 @@ private data class ProjectEditDraft(val id: String, val originalName: String, va
     }
 }
 
+/**
+ * A project as a list row (row 369): its own icon on the quiet tile, its name with its colour as a 6 dp dot after it (never a tile),
+ * and its description or folder count under it. The whole row opens the project.
+ */
+@Composable private fun ProjectRow(project: JSONObject, onOpen: () -> Unit, value: String, testTag: String) {
+    Row(
+        Modifier.fillMaxWidth().heightIn(min = 72.dp).clickable(role = Role.Button, onClick = onOpen).padding(horizontal = 16.dp, vertical = 12.dp).testTag(testTag),
+        verticalAlignment = androidx.compose.ui.Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(16.dp),
+    ) {
+        ProjectIconTile(project)
+        Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+            Row(verticalAlignment = androidx.compose.ui.Alignment.CenterVertically) {
+                Text(project.string("name").ifBlank { uiText("Project") }, style = MaterialTheme.typography.bodyLarge.contentDirection(),
+                    fontWeight = androidx.compose.ui.text.font.FontWeight.Medium, maxLines = 2, overflow = androidx.compose.ui.text.style.TextOverflow.Ellipsis)
+                ProjectColorDot(projectColor(project))
+            }
+            if (value.isNotBlank()) Text(value, style = MaterialTheme.typography.bodyMedium.contentDirection(), color = MaterialTheme.colorScheme.onSurfaceVariant, maxLines = 2, overflow = androidx.compose.ui.text.style.TextOverflow.Ellipsis)
+        }
+        Icon(Icons.AutoMirrored.Rounded.KeyboardArrowRight, null, Modifier.size(20.dp), tint = MaterialTheme.colorScheme.onSurfaceVariant)
+    }
+}
+
+private fun projectFolderName(folder: JSONObject): String {
+    val path = folder.string("path")
+    return folder.string("label").ifBlank { path.replace('\\', '/').trimEnd('/').substringAfterLast('/').ifBlank { path } }
+}
+
 /** A linked folder by its name, with a Main chip on the main one. Tapping the row shows the path and a way to open it in Files. */
 @Composable private fun ProjectFolderRow(name: String, path: String, primary: Boolean, onOpen: () -> Unit, onMakeMain: (() -> Unit)?, onUnlink: () -> Unit) {
     var showPath by rememberSaveable(path) { mutableStateOf(false) }
     var actions by remember(path) { mutableStateOf(false) }
     val reveal = uiText("Show path")
-    Column(Modifier.fillMaxWidth().animateContentSize(androidx.compose.animation.core.tween(if (rememberNativeMotionEnabled()) 200 else 0)).testTag("project-folder:$name")) {
+    Column(Modifier.fillMaxWidth().animateContentSize(androidx.compose.animation.core.tween(if (rememberNativeMotionEnabled()) BeaconMotion.Standard else 0)).testTag("project-folder:$name")) {
         Row(Modifier.fillMaxWidth().heightIn(min = SettingsKit.RowMinHeight).clickable(onClickLabel = reveal, role = Role.Button) { showPath = !showPath }.padding(start = 16.dp, top = 4.dp, end = 4.dp, bottom = 4.dp),
             verticalAlignment = androidx.compose.ui.Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(16.dp)) {
             SettingsIconTile(Icons.Rounded.Folder)
-            Text(name, Modifier.weight(1f), style = MaterialTheme.typography.bodyLarge, fontWeight = androidx.compose.ui.text.font.FontWeight.Medium, maxLines = 2, overflow = androidx.compose.ui.text.style.TextOverflow.Ellipsis)
+            BoxWithConstraints(Modifier.weight(1f)) { FileName(name, style = MaterialTheme.typography.bodyLarge.copy(fontWeight = androidx.compose.ui.text.font.FontWeight.Medium), wordsWidth = constraints.maxWidth) }
             if (primary) SettingsBadge(uiText("Main"), testTag = "project-folder-main")
             Box {
                 SettingsIconButton(Icons.Rounded.MoreVert, uiText("Folder actions"), { actions = true })
@@ -350,39 +488,36 @@ private data class ProjectEditDraft(val id: String, val originalName: String, va
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable internal fun PcFolderPicker(vm: BeaconViewModel, title: String, onDismiss: () -> Unit, onChoose: (String) -> Unit) {
-    val ui by vm.ui.collectAsStateWithLifecycle()
-    val data by vm.data.collectAsStateWithLifecycle()
-    var directory by rememberSaveable(ui.origin, ui.owner, ui.profile) { mutableStateOf("") }
-    var address by rememberSaveable(ui.origin, ui.owner, ui.profile) { mutableStateOf("") }
-    var showHidden by rememberSaveable(ui.origin, ui.owner, ui.profile) { mutableStateOf(false) }
-    val record = data["project-folder"]?.takeIf { it.string("_requested_path") == directory || it.has("_error") }
-    LaunchedEffect(ui.origin, ui.owner, ui.profile, ui.connected, vm.client, directory) { vm.load("project-folder", "/api/pc/files", mapOf("path" to directory)) }
-    ModalBottomSheet(onDismissRequest = onDismiss) {
-        Column(Modifier.fillMaxWidth().imePadding().fillMaxHeight(.85f).padding(horizontal = 20.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-            Text(uiText(title), Modifier.semantics { heading() }, style = MaterialTheme.typography.titleLarge)
-            Row(verticalAlignment = androidx.compose.ui.Alignment.CenterVertically) {
-                OutlinedTextField(address, { address = it }, label = { Text(uiText("Computer folder path")) }, singleLine = true, modifier = Modifier.weight(1f).testTag("pc-folder-address"))
-                TextButton(onClick = { val target = address.trim(); if (target == directory) vm.load("project-folder", "/api/pc/files", mapOf("path" to target)) else directory = target }) { Text(uiText("Go")) }
-            }
-            Row(verticalAlignment = androidx.compose.ui.Alignment.CenterVertically) {
-                IconButton(onClick = { directory = ""; address = "" }) { Icon(Icons.Rounded.Home, uiText("Home folder")) }
-                IconButton(onClick = { directory = record?.string("parent").orEmpty(); address = directory }, enabled = !record?.string("parent").isNullOrBlank()) { Icon(Icons.Rounded.ArrowUpward, uiText("Parent folder")) }
-                Text(record?.string("path").orEmpty(), Modifier.weight(1f), style = MaterialTheme.typography.bodySmall)
-                IconButton(onClick = { showHidden = !showHidden }, modifier = Modifier.testTag("project-folders-show-hidden")) {
-                    Icon(if (showHidden) Icons.Rounded.Visibility else Icons.Rounded.VisibilityOff, uiText(if (showHidden) "Hide hidden folders" else "Show hidden folders"))
-                }
-            }
-            Button(onClick = { record?.getString("path")?.let(onChoose) }, enabled = record != null && !record.has("_error") && record.string("path").isNotBlank(), modifier = Modifier.fillMaxWidth().padding(bottom = 20.dp)) { Text(uiText("Use this folder")) }
-            LazyColumn(Modifier.weight(1f)) {
-                if (record == null) item { Glass { SettingsSkeletonRows(3) } }
-                else if (record.has("_error")) item { Glass { SettingsErrorRow(uiText("Couldn't load this folder. Check your connection and try again."), { vm.load("project-folder", "/api/pc/files", mapOf("path" to directory)) }, uiText("Retry")) } }
-                else {
-                    val allFolders = record.rows("entries").filter { it.optBoolean("is_directory") }
-                    val folders = if (showHidden) allFolders else allFolders.filterNot { it.string("name").startsWith(".") }
-                    if (allFolders.isEmpty()) item { Text(uiText("No subfolders"), Modifier.padding(vertical = 16.dp), color = MaterialTheme.colorScheme.onSurfaceVariant) }
-                    else if (folders.isEmpty()) item { Text(uiText("Only hidden folders here. Show hidden folders to see them."), Modifier.padding(vertical = 16.dp), color = MaterialTheme.colorScheme.onSurfaceVariant) }
-                    items(folders, key = ::fileRowKey) { row -> ActionRow(row.getString("name"), icon = Icons.Rounded.Folder) { directory = row.getString("path"); address = directory } }
-                }
+    val scope = vm.pcScope()
+    val clearPickerNotice = {
+        if (scope != null) vm.updateFilesExplorer(FilesExplorerHost.Picker, scope) { it.clearNotice() }
+    }
+    LaunchedEffect(scope) {
+        clearPickerNotice()
+    }
+    ModalBottomSheet(onDismissRequest = { clearPickerNotice(); onDismiss() }, sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)) {
+        key(scope?.copy(session = "")?.key.orEmpty()) {
+            BeaconScene(Modifier.fillMaxWidth().imePadding().fillMaxHeight(.85f).padding(horizontal = 20.dp)) {
+                FilesExplorerBrowser(
+                    vm = vm,
+                    scope = scope,
+                    host = FilesExplorerHost.Picker,
+                    loadKey = "project-folder",
+                    initialPath = "",
+                    title = title,
+                    allowFiles = false,
+                    onBackHost = onDismiss,
+                    footer = { listing ->
+                        Box(Modifier.fillMaxWidth()) {
+                            Button(
+                                onClick = { if (listing != null) { clearPickerNotice(); onChoose(listing.resolvedPath) } },
+                                enabled = listing != null,
+                                modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp).testTag("project-folders-confirm"),
+                            ) { Text(uiText("Use this folder")) }
+                        }
+                    },
+                    modifier = Modifier.fillMaxSize(),
+                )
             }
         }
     }
@@ -401,8 +536,9 @@ private data class ProjectEditDraft(val id: String, val originalName: String, va
     var newProject by remember(scope) { mutableStateOf<JSONObject?>(null) }
     var selectedId by remember(ui.origin, ui.owner, ui.profile, sessionId) { mutableStateOf<String?>(null) }
     LaunchedEffect(ui.origin, ui.owner, ui.profile, ui.connected, vm.client) { vm.loadNativeProjects() }
-    LaunchedEffect(sessionId) { vm.loadConversationProject(sessionId, force = false, quiet = true) }
-    val current = chatProjectOf(data["project-of:$sessionId"], sessionId)
+    LaunchedEffect(sessionId, ui.connected, vm.client) { vm.loadConversationProject(sessionId, force = false, quiet = true) }
+    val filing = data["project-of:$sessionId"]
+    val current = chatProjectOf(filing, sessionId)
     val record = data["native-projects"]
     // Read from the latest list each time, so a folder linked just now shows.
     val selected = selectedId?.let { id -> record?.rows("projects")?.firstOrNull { it.string("id") == id }
@@ -420,14 +556,24 @@ private data class ProjectEditDraft(val id: String, val originalName: String, va
     }
     if (form?.id == createForm) return
     ModalBottomSheet(onDismissRequest = onDismiss) {
+        DialogEscapeHandler(onDismiss = onDismiss)
         Column(Modifier.fillMaxWidth().padding(horizontal = 20.dp).heightIn(max = 520.dp)) {
             Text(uiText(if (current != null) "Move to project" else "Add to project"), style = MaterialTheme.typography.titleLarge, modifier = Modifier.padding(bottom = 12.dp).semantics { heading() })
             if (scope == null) Text(reconnect, color = MaterialTheme.colorScheme.error, modifier = Modifier.padding(bottom = 12.dp))
+            if (current != null) TextButton({
+                onDismiss()
+                vm.toggleSessions(false)
+                openProjectFromChat(vm, current.string("id"))
+            }, modifier = Modifier.heightIn(min = 48.dp).testTag("conversation-project-open")) { Icon(Icons.Rounded.FolderOpen, null); Text(uiText("Open") + " " + current.string("name"), Modifier.padding(start = 8.dp)) }
             if (scope != null && current != null) TextButton({
                 onDismiss()
                 removeChatFromProject(vm, sessionId, current, removedFrom)
-            }, enabled = !saving, modifier = Modifier.heightIn(min = 48.dp)) { Icon(Icons.Rounded.FolderOff, null); Text(uiText("Remove from {0}").replace("{0}", current.string("name")), Modifier.padding(start = 8.dp)) }
-            LazyColumn(Modifier.weight(1f, fill = false)) {
+            }, enabled = !saving, modifier = Modifier.heightIn(min = 48.dp).testTag("conversation-project-remove")) { Icon(Icons.Rounded.FolderOff, null); Text(uiText("Remove from {0}").replace("{0}", current.string("name")), Modifier.padding(start = 8.dp)) }
+            // Open and Remove stand above the list, so the list waits until Hermes has said which project the chat is in.
+            if (filing?.has("project") != true) {
+                if (filing?.string("_error").isNullOrBlank()) GoldThread(true, Modifier.fillMaxWidth())
+                else TextButton({ vm.loadConversationProject(sessionId) }, modifier = Modifier.heightIn(min = 48.dp).testTag("conversation-project-retry")) { Text(uiText("Couldn’t load project. Try again")) }
+            } else LazyColumn(Modifier.weight(1f, fill = false)) {
                 if (selected == null && scope != null) item {
                     ActionRow(uiText("New project")) {
                         if (!saving) {
@@ -441,8 +587,8 @@ private data class ProjectEditDraft(val id: String, val originalName: String, va
                         }
                     }
                 }
-                if (selected == null && (record == null || record.optBoolean("_loading"))) item { LinearProgressIndicator(Modifier.fillMaxWidth()) }
-                else if (selected == null && record?.let { it.has("_error") && !it.has("projects") } == true) item { Text(uiText("Couldn't load projects. Check your connection and try again."), color = MaterialTheme.colorScheme.error); TextButton(onClick = { vm.loadNativeProjects() }, modifier = Modifier.heightIn(min = 48.dp)) { Text(uiText("Retry")) } }
+                if (selected == null && (record == null || record.optBoolean("_loading"))) item { GoldThread(true, Modifier.fillMaxWidth()) }
+                else if (selected == null && failedAndEmpty(record?.string("_error"), record?.rows("projects")?.filterNot { it.optBoolean("archived") })) item { Text(uiText(recordError(record)), color = MaterialTheme.colorScheme.error); TextButton(onClick = { vm.loadNativeProjects(force = true) }, modifier = Modifier.heightIn(min = 48.dp)) { Text(uiText("Retry")) } }
                 else if (selected == null) {
                     val projects = record?.rows("projects").orEmpty().filterNot { it.optBoolean("archived") }
                     if (projects.isEmpty()) item { Text(uiText("No projects yet")) }

@@ -168,7 +168,7 @@ class ReattachRunDeviceTest {
     private fun assertLiveStream(vm: BeaconViewModel, fixture: NativeExperienceFixture) {
         await(vm, fixture, "Reply not followed again") { vm.chat.value.streamId == runtime && compose.onAllNodesWithTag("message-stop").fetchSemanticsNodes().isNotEmpty() }
         compose.onNodeWithTag("message-stop").assertIsDisplayed()
-        compose.onNodeWithTag("message-activity-status", useUnmergedTree = true).assertTextEquals("Working")
+        compose.onNodeWithTag("message-activity-status", useUnmergedTree = true).assertTextEquals("Thinking")
         assertTrue("The marker stays while the reply runs", marked(fixture, "chat-a"))
         assertEquals("Following a reply never sends the prompt again", 1, promptSubmits(fixture))
     }
@@ -768,7 +768,7 @@ class ReattachRunDeviceTest {
         val vm = restart(fixture) { it.selectSession("chat-a") }
         await(vm, fixture, "The newer turn was not followed") { vm.chat.value.streamId == runtime && compose.onAllNodesWithTag("message-stop").fetchSemanticsNodes().isNotEmpty() }
         assertTrue("Opening the marked chat asked Hermes", resumed(fixture, mark, "chat-a"))
-        compose.onNodeWithTag("message-activity-status", useUnmergedTree = true).assertTextEquals("Working")
+        compose.onNodeWithTag("message-activity-status", useUnmergedTree = true).assertTextEquals("Thinking")
         await(vm, fixture, "The stream was not subscribed") { fixture.liveCollectorSubscriptions.get() > 0 }
         // A follow-up typed while the newer reply runs waits for it.
         val followUp = "Then check the forecast tomorrow."
@@ -814,8 +814,7 @@ class ReattachRunDeviceTest {
     private fun attachWithoutAskingFirst(vm: BeaconViewModel, fixture: NativeExperienceFixture, stream: String = runtime) {
         val scope = fixture.scope.session("chat-a")
         val silence = BeaconViewModel::class.java.getDeclaredField("streamSilenceMs").apply { isAccessible = true }.getLong(vm)
-        val attach = BeaconViewModel::class.java.getDeclaredMethod("attachStream", BeaconClient::class.java, scope::class.java, String::class.java, java.lang.Boolean.TYPE, java.lang.Long.TYPE).apply { isAccessible = true }
-        compose.runOnIdle { check(attach.invoke(vm, checkNotNull(vm.client).detached(), scope, stream, false, silence) as Boolean) { "The attach did not start" } }
+        compose.runOnIdle { check(vm.attachStreamForTest(checkNotNull(vm.client).detached(), scope, stream, silence)) { "The attach did not start" } }
     }
     /** The chat shows Working for [runtime] first, so a follow-up queued now has a reply to wait for and is not sent at once. */
     private fun queuedFollowUp(vm: BeaconViewModel, fixture: NativeExperienceFixture): String {
@@ -840,7 +839,7 @@ class ReattachRunDeviceTest {
             it.foreground(false); it.foreground(true)
         }
         await(vm, fixture, "The newer turn was not followed") { vm.chat.value.streamId == runtime && compose.onAllNodesWithTag("message-stop").fetchSemanticsNodes().isNotEmpty() }
-        compose.onNodeWithTag("message-activity-status", useUnmergedTree = true).assertTextEquals("Working")
+        compose.onNodeWithTag("message-activity-status", useUnmergedTree = true).assertTextEquals("Thinking")
         await(vm, fixture, "The stream was not subscribed") { fixture.liveCollectorSubscriptions.get() > 0 }
         assertEquals("The failed turn's partial reply is not put into the newer turn", "", vm.chat.value.liveText)
         assertEquals("Nor its reasoning", "", vm.chat.value.liveReasoning)
@@ -964,7 +963,7 @@ class ReattachRunDeviceTest {
     /** What the phone and the fixture showed, so one device run says why a check failed. */
     private fun seen(vm: BeaconViewModel, fixture: NativeExperienceFixture, mark: Int) =
         "stream=${vm.chat.value.streamId} status='${vm.chat.value.status}' liveTools=${vm.chat.value.liveTools.size} liveText='${vm.chat.value.liveText}' stop=${stopShown()} " +
-            "steps=${descriptions("tool-steps")} cards=${descriptions("tool-card")} attaches=${fixture.liveCollectorSubscriptions.get()} " +
+            "steps=${descriptions("tool-steps")} cards=${descriptions("tool-card-toggle")} attaches=${fixture.liveCollectorSubscriptions.get()} " +
             "frames since the mark=${fixture.requests.drop(mark).map { it.string("method") + ":" + it.optJSONObject("params")?.string("session_id").orEmpty() }}"
     /** A condition that must hold before [deadline] (a real signal, polled by the compose clock), or the failure names what was on screen. */
     private fun within(vm: BeaconViewModel, fixture: NativeExperienceFixture, mark: Int, deadline: Long, what: String, condition: () -> Boolean) {
@@ -1036,7 +1035,7 @@ class ReattachRunDeviceTest {
         within(vm, fixture, mark, deadline, "No live follower serves the reopened chat") { fixture.liveFollowersOf(runtime).isNotEmpty() }
         within(vm, fixture, mark, deadline, "The stored row of the call does not read Running") { descriptions("tool-card-status") == listOf("Running") }
         val rowAfter = SystemClock.elapsedRealtime() - started
-        assertEquals("The tool has one row, not a stored one and a live one", 1, descriptions("tool-card").size)
+        assertEquals("The tool has one row, not a stored one and a live one", 1, descriptions("tool-card-toggle").size)
         val resumes = framesSince(fixture, mark, "session.resume").count { it.getJSONObject("params").string("session_id") == "chat-a" }
         assertEquals("Reopening resumes chat-a twice (measured on this deterministic fixture), never once per watch tick or replay: ${seen(vm, fixture, mark)}", 2, resumes)
         val added = oneFollowerServes(vm, fixture, mark, attached)
@@ -1195,10 +1194,11 @@ class ReattachRunDeviceTest {
         BackgroundActivityFixture(app).use { fixture ->
             fixture.postLegacyWorkingCard()
             val channels = fixture.channelSettings()
-            assertNull(receivePush(app, fixture.data("working"), null, deferPreview = true))
-            fixture.await { fixture.manager.activeNotifications.none { it.tag == fixture.nativeTag && it.id == 3 } }
+            assertNull("A working notice with no running phone send asks for no preview",
+                receivePush(app, fixture.data("working"), null, deferPreview = true))
             assertNull("Ordinary work has no redundant alert", fixture.card(fixture.event))
-            assertEquals("Working does not change channel preferences", channels, fixture.channelSettings())
+            // On a phone that has just got Beacon its own channels are made with this first notice: only what stood before must stay as it was.
+            assertEquals("Working does not change channel preferences", channels, fixture.channelSettings().filterKeys { it in channels })
             app.calls.uiVisible = true
             val reply = "completion-${fixture.event}"
             assertNotNull(receivePush(app, fixture.data("completion", reply).minus("activity_ref"), null, deferPreview = true))

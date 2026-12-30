@@ -43,7 +43,7 @@ class S3ComposerUiTest {
     @get:Rule val compose = createAndroidComposeRule<ComponentActivity>()
     private val app get() = ApplicationProvider.getApplicationContext<BeaconApplication>()
 
-    private companion object { const val GONE_SHELL = "new-gone" }
+    private companion object { const val GONE_SHELL = "new-gone"; const val LATE = "late-chat" }
 
     private fun creates(fixture: NativeExperienceFixture) = fixture.requests.count { it.string("method") == "session.create" }
     private fun createFrames(fixture: NativeExperienceFixture) = fixture.requests.filter { it.string("method") == "session.create" }.map { it.optJSONObject("params") ?: JSONObject() }
@@ -73,7 +73,7 @@ class S3ComposerUiTest {
             }
             // Other classes share these chats and scopes on the device (the cache is not set aside by --isolated): a reply left running or a held draft would make the app ask Hermes on open.
             val chatKinds = listOf("pending", "draft", "session", "running-turn", "side-question", "alerts", "live:runtime-chat-a", "live:chat-a", "live:runtime-chat-b", "live:chat-b")
-            listOf("chat-a", "chat-b", "gone-chat").forEach { id -> owners.forEach { owner -> chatKinds.forEach { kind -> app.cache.delete(owner.session(id), kind) } } }
+            listOf("chat-a", "chat-b", "gone-chat", LATE).forEach { id -> owners.forEach { owner -> chatKinds.forEach { kind -> app.cache.delete(owner.session(id), kind) } } }
             owners.forEach { app.cache.delete(it.session(GONE_SHELL), "client-created-shell") }
         }
         val animatorScale = shell("settings get global animator_duration_scale")
@@ -176,9 +176,12 @@ class S3ComposerUiTest {
 
     /** Branch 2 (S6): signed in with a saved chat selected that Hermes no longer has. */
     @Test fun signingInWithASavedChatThatNoLongerExistsLeavesAChatTheComposerCanWriteTo() = withSignedOutPhone({ fixture -> mapOf("session:${fixture.scope.key}" to "gone-chat") }) { vm, fixture ->
+        fixture.holdEveryHistoryFor = "gone-chat"
         signIn(vm, fixture)
-        compose.waitUntil(15_000) { vm.chat.value.projectionReady || vm.ui.value.error.isNotBlank() }
+        compose.waitUntil(15_000) { vm.chat.value.sessionId == "gone-chat" || vm.ui.value.error.isNotBlank() }
+        // The wizard's last step opens Chat while Hermes is still asked about it.
         finishSetup(vm)
+        letRead(fixture)
         compose.waitUntil(10_000) { vm.ui.value.tab == "Chat" }
         val live = try { compose.waitUntil(10_000) { runCatching { compose.onNodeWithTag("composer-attach").assertIsEnabled() }.isSuccess }; true } catch (_: Throwable) { false }
         assertTrue("The composer stayed dimmed: ${describe(vm, fixture)}", live)
@@ -191,6 +194,154 @@ class S3ComposerUiTest {
         // Root msg_d0c217d048b7: this fixture has no draft to keep.
         assertEquals("With its line: ${describe(vm, fixture)}", "Chat unavailable", vm.chat.value.status)
         assertEquals("It stays the saved selection, as the screen shows it: ${describe(vm, fixture)}", "gone-chat", runBlocking { app.cache.read(fixture.scope, "selected-session") })
+    }
+
+    private fun letRead(fixture: NativeExperienceFixture) { fixture.holdEveryHistoryFor = null; fixture.releaseHeldHistory.countDown() }
+
+    /** On chat-a, with a chat made elsewhere that this phone has no copy of and whose read Hermes holds back. */
+    private fun withALateChat(block: (BeaconViewModel, NativeExperienceFixture) -> Unit) = withSignedOutPhone({ fixture -> mapOf("session:${fixture.scope.key}" to "chat-a") }) { vm, fixture ->
+        signIn(vm, fixture)
+        finishSetup(vm)
+        awaitChat(vm, fixture, "chat-a")
+        fixture.addListedChat(LATE, "Late chat", 1_766_000_400.0)
+        fixture.holdEveryHistoryFor = LATE
+        try { block(vm, fixture) } finally { letRead(fixture) }
+    }
+    private fun open(vm: BeaconViewModel, id: String) = vm.openConversation(JSONObject().put("session_id", id))
+    private fun awaitChat(vm: BeaconViewModel, fixture: NativeExperienceFixture, id: String, last: String = "") {
+        val stands = runCatching { compose.waitUntil(15_000) { vm.chat.value.run { sessionId == id && projectionReady && messages.isNotEmpty() && messages.last().text.contains(last) } } }.isSuccess
+        assertTrue("$id does not stand there: ${describe(vm, fixture)}", stands)
+    }
+    /** Red before the repair: the page stood empty, without a word, until he opened the chat again. */
+    @Test fun aChatThatStillLoadsStandsThereWhenHeComesBackFromSettings() = withALateChat { vm, fixture ->
+        compose.runOnUiThread { open(vm, LATE) }
+        assertTrue(fixture.historyReadHeld.await(10, java.util.concurrent.TimeUnit.SECONDS))
+        compose.runOnUiThread { vm.more("Appearance") }
+        letRead(fixture)
+        awaitChat(vm, fixture, LATE, "Synthetic answer")
+        assertEquals("he is taken off his page: ${describe(vm, fixture)}", "More" to "Appearance", vm.ui.value.run { tab to morePage })
+        compose.runOnUiThread { vm.backFromSettings() }
+        compose.waitUntil(10_000) { vm.ui.value.tab == "Chat" }
+        awaitChat(vm, fixture, LATE, "Synthetic answer")
+    }
+
+    /** The page changes before anything of the chat is drawn. */
+    @Test fun aChatLeftForSettingsAtTheTapStandsThereWhenHeComesBack() = withALateChat { vm, fixture ->
+        compose.runOnUiThread { open(vm, LATE); vm.more("Appearance") }
+        letRead(fixture)
+        compose.runOnUiThread { vm.backFromSettings() }
+        awaitChat(vm, fixture, LATE, "Synthetic answer")
+    }
+
+    @Test fun aChatWithAnOldCopyIsReadToTheEndWhileHeIsInSettings() = withALateChat { vm, fixture ->
+        fixture.holdEveryHistoryFor = null
+        compose.runOnUiThread { open(vm, LATE) }
+        awaitChat(vm, fixture, LATE, "Synthetic answer")
+        compose.runOnUiThread { open(vm, "chat-a") }
+        awaitChat(vm, fixture, "chat-a")
+        fixture.holdEveryHistoryFor = LATE
+        fixture.answerListedChat(LATE, "The newest reply", 1_766_000_500.0)
+        compose.runOnUiThread { open(vm, LATE) }
+        awaitChat(vm, fixture, LATE, "Synthetic answer")
+        compose.runOnUiThread { vm.more("Appearance") }
+        letRead(fixture)
+        awaitChat(vm, fixture, LATE, "The newest reply")
+    }
+
+    /** Hermes deleted it meanwhile: its own page says so, and nothing opens or speaks over Settings. */
+    @Test fun aGoneChatLeftForSettingsSaysSoOnItsPage() = withALateChat { vm, fixture ->
+        compose.runOnUiThread { open(vm, LATE) }
+        assertTrue(fixture.historyReadHeld.await(10, java.util.concurrent.TimeUnit.SECONDS))
+        compose.runOnUiThread { vm.more("Appearance") }
+        fixture.sessions.remove(LATE)
+        letRead(fixture)
+        val said = runCatching { compose.waitUntil(15_000) { vm.chat.value.status == "Chat unavailable" } }.isSuccess
+        assertTrue("its page says nothing: ${describe(vm, fixture)}", said)
+        assertEquals("More" to false, vm.ui.value.run { tab to showSessions })
+        assertEquals("" to "", vm.ui.value.run { error to notice })
+        compose.runOnUiThread { vm.backFromSettings() }
+        assertEquals(LATE to "Chat unavailable", vm.chat.value.run { sessionId to status })
+    }
+
+    /** Hermes refuses the chat while he is busy on another page: the file and the form he has open there stay, and the chat's own page says it. */
+    @Test fun aChatRefusedWhileHeIsOnAnotherPageLeavesHisFileAndFormOpen() = withALateChat { vm, fixture ->
+        compose.runOnUiThread { open(vm, LATE) }
+        assertTrue(fixture.historyReadHeld.await(10, java.util.concurrent.TimeUnit.SECONDS))
+        compose.waitUntil(10_000) { vm.chat.value.sessionId == LATE }
+        val editor = BeaconViewModel::class.java.getDeclaredField("_editor").apply { isAccessible = true }
+        compose.runOnUiThread {
+            vm.more("Appearance")
+            @Suppress("UNCHECKED_CAST")
+            (editor.get(vm) as kotlinx.coroutines.flow.MutableStateFlow<EditorState>).value = EditorState(fixture.scope, "notes.txt", TextFieldValue("Synthetic file words"), opened = true)
+            vm.openForm(ActionForm("Synthetic form", "", listOf(Field("name"))))
+        }
+        fixture.historyRefusalCode = 403
+        letRead(fixture)
+        val said = runCatching { compose.waitUntil(15_000) { vm.chat.value.status == ACCESS_DENIED_RETAINED } }.isSuccess
+        assertTrue("its page says nothing: ${describe(vm, fixture)}", said)
+        assertEquals("notes.txt" to "Synthetic file words", vm.editor.value.run { path to text.text })
+        assertEquals("Synthetic form", vm.form.value?.title)
+        assertEquals("More" to "", vm.ui.value.run { tab to error })
+    }
+
+    /** The Beacon tab draws on the same page: a chat that still loads never appears there, and stands in Chat when he comes back. */
+    @Test fun aChatThatStillLoadsNeverAppearsOnTheBeaconTab() = withALateChat { vm, fixture ->
+        compose.runOnUiThread { open(vm, LATE) }
+        assertTrue(fixture.historyReadHeld.await(10, java.util.concurrent.TimeUnit.SECONDS))
+        fixture.holdCreateAcknowledgement = true
+        compose.runOnUiThread { vm.tab("Beacon") }
+        compose.waitUntil(15_000) { fixture.hasHeldAcknowledgement() }
+        letRead(fixture)
+        Thread.sleep(1_500)
+        assertTrue("it was drawn on the Beacon tab: ${describe(vm, fixture)}", vm.ui.value.tab == "Beacon" && !(vm.chat.value.sessionId == LATE && vm.chat.value.messages.isNotEmpty()))
+        compose.runOnUiThread { fixture.releaseCreateAcknowledgement() }
+        compose.runOnUiThread { vm.tab("Chat") }
+        awaitChat(vm, fixture, LATE, "Synthetic answer")
+    }
+
+    private fun awaitBeacon(vm: BeaconViewModel, fixture: NativeExperienceFixture) {
+        val opened = runCatching { compose.waitUntil(15_000) { vm.ui.value.tab == "Beacon" && vm.isBeaconConversation() && vm.chat.value.projectionReady } }.isSuccess
+        assertTrue("Beacon does not open: ${describe(vm, fixture)} beaconOpening=${vm.ui.value.beaconOpening} beaconError='${vm.ui.value.beaconError}'", opened)
+    }
+
+    /** Red before the repair: "Opening Beacon…" stood there until he tapped Beacon again. */
+    @Test fun aBeaconLeftForSettingsWhileItOpensOpensWhenHeComesBack() = withALateChat { vm, fixture ->
+        fixture.holdCreateAcknowledgement = true
+        compose.runOnUiThread { vm.tab("Beacon") }
+        compose.waitUntil(15_000) { fixture.hasHeldAcknowledgement() }
+        compose.runOnUiThread { vm.more("Appearance") }
+        compose.runOnUiThread { fixture.releaseCreateAcknowledgement() }
+        Thread.sleep(1_500)
+        assertEquals("something came over Settings: ${describe(vm, fixture)}", "More" to "Appearance", vm.ui.value.run { tab to morePage })
+        compose.runOnUiThread { vm.backFromSettings() }
+        awaitBeacon(vm, fixture)
+    }
+
+    /** He leaves before the opening has read anything; and Back to a Beacon that stands there opens nothing again. */
+    @Test fun aBeaconLeftForSettingsAtTheTapOpensOnceWhenHeComesBack() = withALateChat { vm, fixture ->
+        compose.runOnUiThread { vm.tab("Beacon"); vm.more("Appearance") }
+        Thread.sleep(500)
+        compose.runOnUiThread { vm.backFromSettings() }
+        awaitBeacon(vm, fixture)
+        compose.waitUntil(15_000) { !vm.ui.value.beaconOpening }
+        val openings = BeaconViewModel::class.java.getDeclaredField("beaconGeneration").apply { isAccessible = true }
+        // Leaving moves this counter itself; only what Back adds is an opening.
+        compose.runOnUiThread { vm.more("Appearance") }
+        val before = openings.getInt(vm)
+        compose.runOnUiThread { vm.backFromSettings() }
+        awaitBeacon(vm, fixture)
+        assertEquals(before, openings.getInt(vm))
+    }
+
+    /** The chat he opens later wins over the one that still loads. */
+    @Test fun aChatOpenedFromSettingsWinsOverTheOneThatStillLoads() = withALateChat { vm, fixture ->
+        compose.runOnUiThread { open(vm, LATE) }
+        assertTrue(fixture.historyReadHeld.await(10, java.util.concurrent.TimeUnit.SECONDS))
+        compose.runOnUiThread { vm.more("Appearance") }
+        compose.runOnUiThread { open(vm, "chat-a") }
+        letRead(fixture)
+        Thread.sleep(1_500)
+        awaitChat(vm, fixture, "chat-a")
     }
 
     /** The guard for "which chat opens": a saved chat that exists is the one on screen after sign-in, and no other chat is made. */

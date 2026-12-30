@@ -32,7 +32,7 @@ class R7bLogsSourceTest {
         assertTrue("the expired sign-in drops its rows inside its own branch", expired >= 0 && expired < first)
         assertTrue("so does the return to sign-in", relinked >= 0 && relinked < second && first < second)
         assertTrue("nothing else in fail() drops them by accident", fail.indexOf("forgetAppLog()", second + 1) < 0)
-        val out = body(vm, "fun logout() = viewModelScope.launch", "reachProbe?.cancel()")
+        val out = body(vm, "fun logout(erase: Boolean = false)", "reachProbe?.cancel()")
         assertTrue("an explicit sign-out clears them as it did", out.contains("forgetAppLog()"))
         val helper = body(vm, "private fun forgetAppLog() {", "}")
         assertTrue("the sender goes with them", helper.contains("AppLog.detachSender()"))

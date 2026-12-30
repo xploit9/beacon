@@ -48,7 +48,7 @@ class NativeVaultShotsUiTest {
 
     private fun openVault(vm: BeaconViewModel) {
         compose.runOnIdle { vm.navigate("Vault") }
-        await { shown("vault-page") && shown("vault-add-login") }
+        await { shown("vault-page") && shown("vault-add") }
     }
 
     // One test per frame set: a Compose rule sets its content once per test.

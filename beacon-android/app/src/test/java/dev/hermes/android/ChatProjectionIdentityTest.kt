@@ -30,6 +30,7 @@ class ChatProjectionIdentityTest {
 
     @Test fun theTurnIdentitySurvivesTheSequenceThatLeftTheChatStuck() {
         val afterStream = mergeChatProjection(running, json("session_id" to "chat-a"))
+        assertEquals("a copy without a profile keeps the open chat's", "default", afterStream.getString("profile"))
         val afterHistory = mergeChatProjection(afterStream, json("session_id" to "chat-a", "profile" to "default", "messages" to org.json.JSONArray()))
         assertEquals("turn-1", afterHistory.getString("_display_submission_id"))
     }

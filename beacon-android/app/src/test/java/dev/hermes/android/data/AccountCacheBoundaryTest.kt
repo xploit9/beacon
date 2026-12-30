@@ -80,22 +80,25 @@ class AccountCacheBoundaryTest {
         assertTrue("the first frame is restored for the scope the signed-in auth resolved",
             connect.contains("val trustedCache = auth.cachedScopeFor(origin, replacingAccount = false)"))
         assertTrue("the restore reads that scope with its admission, after checking for a retired screen",
-            connect.contains("if (trustedCache != null && !replacedScreen) restoreCachedOwner(trustedCache, generation, auth.signInAdmission)"))
+            connect.contains("if (trustedCache != null && !replacedScreen) restoreCachedOwner(trustedCache, generation, auth.signInAdmission, paintMode = !modePainted)"))
         assertTrue("an account change keeps the chats (Root, msg_22d0d3997a27)", vm.contains("forgetScreens(it, chats = false)"))
-        val restore = vm.substringAfter("private suspend fun restoreCachedOwner(").substringBefore("private suspend fun restoreInitialDraft")
+        val restore = vm.substringAfter("private suspend fun restoreCachedOwner(").substringBefore("private suspend fun readNewChatPage")
         // REVIEW-FIX6-129 NIT 1: the exact read, scope and arguments, so a second read or a reordered list fails here.
         val reads = Regex("""app\.cache\.readMany\(([^,]+), listOf\(([^)]*)\)\)""").findAll(restore).toList()
         assertEquals("the first frame's saved rows are read in exactly one pass", 1, reads.size)
         assertEquals("and that pass reads the signed-in scope itself", "scope", reads.single().groupValues[1])
-        assertEquals("for the first frame's four kinds, in order", "\"conversation-index\", \"profile-settings\", \"selected-session\", \"new-chat-shell\"",
+        assertEquals("for the first frame's six kinds, in order", "\"conversation-index\", UNSENT_CHATS_KIND, \"profile-settings\", \"selected-session\", \"new-chat-shell\", \"initial-draft\"",
             reads.single().groupValues[2])
         assertTrue("the transcript is read for the chat under that same scope", restore.contains("restoreCachedConversation(scope.session(id)"))
         val indexRead = vm.substringAfter("fun refreshSessions(").substringBefore("private fun watchSessions(")
         assertTrue("the chat list asks the signed-in client's scope", indexRead.contains("val scope = c.scope"))
-        assertTrue("and stores under it", indexRead.contains("app.cache.write(scope, \"conversation-index\""))
+        assertTrue("and stores under it", indexRead.contains("app.cache.write(scope, \"conversation-index\", index)"))
         val share = File(module, "src/main/java/dev/hermes/android/share/ShareActivity.kt").readText().replace("\r\n", "\n")
         val load = share.substringAfter("private suspend fun loadShareState(")
-        assertTrue("the share sheet reads the saved sign-in at the current origin", load.contains("app.auth.read(origin).cachedScopeFor(origin, replacingAccount = false)"))
+        assertTrue("the share sheet takes its account from shareScope", load.contains("val scope = shareScope(app)"))
+        val shareScope = File(module, "src/main/java/dev/hermes/android/share/SharedContent.kt").readText().replace("\r\n", "\n")
+            .substringAfter("internal suspend fun shareScope(", "").substringBefore("\n}\n")
+        assertTrue("which reads the saved sign-in at the current origin", shareScope.contains("app.auth.read(origin).cachedScopeFor(origin, replacingAccount = false)"))
         assertTrue("and its chat list is that scope's own", load.contains("app.cache.read(scope, \"conversation-index\")"))
     }
 }

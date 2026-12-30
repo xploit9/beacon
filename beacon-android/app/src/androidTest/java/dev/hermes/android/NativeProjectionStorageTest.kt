@@ -26,11 +26,59 @@ import okhttp3.Response
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.ResponseBody.Companion.toResponseBody
 
-private const val LEGACY_SESSION_KIND = "xara-session" // This test verifies the released cache kind is migrated.
-private const val LEGACY_OPENING_KIND = "xara-opening" // This test verifies the released cache kind is migrated.
 
 /** Real Android SQLite + keystore regression; never touches the owner's installed database. */
 class NativeProjectionStorageTest {
+    @Test fun anAcceptedEmptyChatCopyTakesOnlyItsProvedSettledAttemptOutOfTheSavedBox() = runBlocking {
+        val db = database()
+        try {
+            val cache = ProjectionCache(db, AppCipher())
+            val scope = Scope("https://outbox.example.com", "synthetic-owner", "default", "synthetic-chat")
+            val sent = QueuedMessage("Undone question", state = "settled", outcome = "completed", rowId = "41")
+            val waiting = QueuedMessage("Still waiting", rowId = "41")
+            val unconfirmed = QueuedMessage("Unconfirmed", state = "settled", outcome = UNCONFIRMED_OUTCOME, rowId = "43")
+            val other = QueuedMessage("No proof of undo", state = "sent", rowId = "45")
+            val prior = json("session_id" to scope.session, "profile" to scope.profile, "messages" to org.json.JSONArray(listOf(
+                json("id" to 41, "role" to "user", "content" to sent.text, "display_metadata" to json("submission_id" to sent.submissionId)),
+                json("id" to 42, "role" to "assistant", "content" to "Undone answer"),
+                json("id" to 43, "role" to "user", "content" to unconfirmed.text))))
+            cache.writeSession(scope, prior.toString())
+            cache.changeBox(scope) { Draft(text = "Keep this draft", queued = listOf(sent, waiting, unconfirmed, other)) }
+            val source = object : ChatCopySource {
+                override suspend fun newestRows() = json("session_id" to scope.session, "messages" to org.json.JSONArray())
+                override suspend fun wholeChat(): org.json.JSONObject? = error("The empty page already proves the rewind")
+            }
+            assertNotNull(writeNewestChatCopy(chatCopyStore(cache), source, scope, ended = false))
+            val cold = ProjectionCache(db, AppCipher()).readMany(scope, listOf("session", "draft"))
+            assertTrue(confirmedEmptyHistory(org.json.JSONObject(cold.getValue("session"))))
+            val box = Draft.decodeStored(cold.getValue("draft"))
+            assertEquals("Keep this draft", box.text)
+            assertEquals(listOf(waiting.id, unconfirmed.id, other.id), box.queued.map { it.id })
+        } finally { db.close() }
+    }
+
+    @Test fun aCompressedChatsStampedHeadIsSettledByTheRealClaim() = runBlocking {
+        val db = database()
+        try {
+            val cache = ProjectionCache(db, AppCipher())
+            val scope = Scope("https://outbox.example.com", "synthetic-owner", "default", "synthetic-chat")
+            val taken = QueuedMessage("One saved row", createdAt = 1)
+            val next = QueuedMessage("The next waiting row", createdAt = 2)
+            val send = PendingSend.create(scope, Draft(taken.text), taken).copy(state = SEND_PREPARING)
+            val row = json("role" to "user", "row_id" to 41, "display_metadata" to json("submission_id" to taken.submissionId))
+            val history = json("session_id" to scope.session, "stored_session_id" to "synthetic-child",
+                "profile" to scope.profile, "messages" to org.json.JSONArray(listOf(row)))
+            cache.changeBox(scope) { Draft(queued = listOf(taken, next)) }
+
+            val claim = checkNotNull(cache.claimQueued(send, closed = true, rows = queueProofRows(scope, history)))
+            assertFalse("The stamped head needs no post", claim.ready)
+            assertNull("The claim did not write a pending send", cache.read(scope, "pending"))
+            val saved = Draft.decodeStored(checkNotNull(cache.read(scope, "draft")))
+            assertEquals("sent" to "41", saved.queued.first().let { it.state to it.rowId })
+            assertEquals(listOf(next), queueBoxItems(saved.queued))
+        } finally { db.close() }
+    }
+
     @Test fun twoCachesShareOneClaimAndAStaleAnswerLeavesTheNewAttempt() = runBlocking {
         val db = database()
         try {
@@ -371,24 +419,6 @@ class NativeProjectionStorageTest {
         ApplicationProvider.getApplicationContext(), ProjectionDb::class.java
     ).build()
 
-    @Test fun legacyAssistantCacheKindsMigrateWithoutLosingProtectedPointers() = runBlocking {
-        val db = database()
-        try {
-            val cache = ProjectionCache(db, AppCipher())
-            val scope = Scope("https://native.example", "fixture-owner", "default", "fixture-chat")
-            // Released builds stored the assistant pointer and unresolved-open marker under these kinds.
-            cache.write(scope, LEGACY_SESSION_KIND, "pinned-session", protected = true)
-            cache.write(scope, LEGACY_OPENING_KIND, "unknown", protected = true)
-
-            assertEquals("pinned-session", cache.readMigrating(scope, "beacon-session", LEGACY_SESSION_KIND))
-            assertEquals("unknown", cache.readMigrating(scope, "beacon-opening", LEGACY_OPENING_KIND))
-            assertEquals("pinned-session", cache.read(scope, "beacon-session"))
-            assertEquals("unknown", cache.read(scope, "beacon-opening"))
-            assertNull(cache.read(scope, LEGACY_SESSION_KIND))
-            assertNull(cache.read(scope, LEGACY_OPENING_KIND))
-        } finally { db.close() }
-    }
-
     @Test fun existingLargeEncryptedDraftReadsMigratesAndOverwritesWithoutCursorOverflow() = runBlocking {
         val db = database()
         try {
@@ -487,7 +517,7 @@ class NativeProjectionStorageTest {
             val now = System.currentTimeMillis() + 1000
             // Real large BLOBs trigger the old SELECT * CursorWindow failure in oldest()/get().
             repeat(13) { n -> db.openHelper.writableDatabase.execSQL(
-                "INSERT INTO projections (`key`,scope,encrypted,updated,protected,bytes) VALUES (?,?,zeroblob(?),?,0,?)",
+                "INSERT INTO projections (`key`,scope,encrypted,updated,protected,bytes,account) VALUES (?,?,zeroblob(?),?,0,?,'')",
                 arrayOf<Any>("cache-$n", "fixture", 11 * 1024 * 1024, now + n, 11 * 1024 * 1024)
             ) }
             assertTrue(db.rows().total() > ProjectionCache.LIMIT)

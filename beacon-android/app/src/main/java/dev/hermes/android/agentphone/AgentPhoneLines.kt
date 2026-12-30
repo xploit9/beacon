@@ -68,6 +68,7 @@ internal object AgentPhoneLines {
         "phone.needs_update" to "{name}'s phone needs a Beacon update.",
         "phone.none" to "{name}'s phone isn't set up yet.",
         "phone.other_profile" to "{name}'s phone belongs to another profile.",
+        "app.policy" to "{label} isn't in the apps it may use.",
         "hermes.busy" to "Busy, try again.",
         "hermes.updating" to "Update in progress",
         "vault.saved" to "Saved: {label} · {identifier}",

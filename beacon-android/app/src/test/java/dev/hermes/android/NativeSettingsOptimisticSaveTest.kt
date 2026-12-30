@@ -4,7 +4,6 @@ import androidx.lifecycle.SavedStateHandle
 import dev.hermes.android.data.AuthContext
 import dev.hermes.android.core.json
 import dev.hermes.android.data.BeaconClient
-import dev.hermes.android.ui.SkillInstructionsSavedNotice
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -83,7 +82,8 @@ class NativeSettingsOptimisticSaveTest {
         assertEquals("New notes", state.documents.single().content)
         assertEquals("b".repeat(64), state.documents.single().revision)
         assertEquals("", state.editing); assertEquals("", state.draft); assertFalse(state.saving)
-        assertEquals("Notes saved. New chats use this change.", state.message); assertEquals("", state.error)
+        // 433: the editor shows the saved notes; nothing above it repeats that.
+        assertEquals("", state.message); assertEquals("", state.error)
     }
 
     @Test(timeout = 15_000) fun aRefusedMemorySavePutsTheOldNoteAndDraftBack() = memoryScenario(true) { editor, _ ->
@@ -93,10 +93,23 @@ class NativeSettingsOptimisticSaveTest {
         assertFalse(state.saving); assertTrue(state.error.isNotBlank()); assertEquals("", state.message)
     }
 
-    private class SkillsServer(private val refuse: Boolean) {
+    @Test(timeout = 15_000) fun emptyMemoryVisitKeepsItsBaseline() = runBlocking {
+        val server = MemoryServer(false)
+        val client = server.client()
+        val worker = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+        try {
+            val editor = NativePhoneSettings(worker, SavedStateHandle()) { client }
+            editor.memorySeen("memory", emptySet())
+            assertTrue("an empty visit is a known baseline", editor.memory.value.seen.containsKey("memory"))
+            assertEquals(emptySet<String>(), editor.memory.value.seen["memory"])
+        } finally { worker.cancel(); client.closeNative() }
+    }
+
+    private class SkillsServer(private val refuse: Boolean, private val receiptIncludesDocument: Boolean) {
         @Volatile var content = "Original instructions"
         @Volatile var revision = "a".repeat(64)
         @Volatile var seen: String? = null
+        @Volatile var readBacks = 0
         val gate = CountDownLatch(1)
         private val skill = json("name" to "mail", "description" to "Read mail", "category" to "work", "enabled" to false, "essential" to false, "requirements" to JSONArray())
 
@@ -110,9 +123,22 @@ class NativeSettingsOptimisticSaveTest {
                         seen = input.getString("content")
                         check(gate.await(5, TimeUnit.SECONDS)) { "the test never released the answer" }
                         if (refuse) 500 to """{"detail":"Hermes is busy"}"""
-                        else { content = input.getString("content"); revision = "b".repeat(64); 200 to json("success" to true).toString() }
+                        else {
+                            content = input.getString("content")
+                            revision = "b".repeat(64)
+                            val receipt = json("success" to true)
+                            if (receiptIncludesDocument) receipt.put("document", json("name" to "mail", "content" to content, "revision" to revision))
+                            200 to receipt.toString()
+                        }
                     }
-                    request.url.encodedPath.endsWith("/skills/content") -> 200 to json("name" to "mail", "content" to content, "revision" to revision).toString()
+                    request.url.encodedPath.endsWith("/skills/content") -> {
+                        if (seen != null) readBacks++
+                        if (receiptIncludesDocument && seen != null) {
+                            500 to """{"detail":"The follow-up read is unavailable"}"""
+                        } else {
+                            200 to json("name" to "mail", "content" to content, "revision" to revision).toString()
+                        }
+                    }
                     else -> 404 to "{}"
                 }
                 Response.Builder().request(request).protocol(Protocol.HTTP_1_1).code(code).message("Fixture").body(body.toResponseBody("application/json".toMediaType())).build()
@@ -120,8 +146,8 @@ class NativeSettingsOptimisticSaveTest {
         }
     }
 
-    private fun skillsScenario(refuse: Boolean, verify: (NativePhoneSettings, SkillsServer) -> Unit) = runBlocking {
-        val server = SkillsServer(refuse)
+    private fun skillsScenario(refuse: Boolean, receiptIncludesDocument: Boolean = false, verify: (NativePhoneSettings, SkillsServer) -> Unit) = runBlocking {
+        val server = SkillsServer(refuse, receiptIncludesDocument)
         val client = server.client()
         val worker = CoroutineScope(SupervisorJob() + Dispatchers.Default)
         try {
@@ -144,7 +170,8 @@ class NativeSettingsOptimisticSaveTest {
         assertEquals("New instructions", state.content?.content)
         assertEquals("b".repeat(64), state.content?.revision)
         assertFalse(state.editing); assertFalse(state.saving); assertEquals("", state.draft)
-        assertEquals(SkillInstructionsSavedNotice, state.notice); assertEquals(null, state.error)
+        // 433: the editor shows the saved instructions; the list behind it no longer adds a line above it.
+        assertEquals("", state.notice); assertEquals(null, state.error)
     }
 
     @Test(timeout = 15_000) fun aRefusedSkillSavePutsTheEditorAndDraftBack() = skillsScenario(true) { editor, _ ->
@@ -154,5 +181,26 @@ class NativeSettingsOptimisticSaveTest {
         assertTrue(state.editing); assertEquals("New instructions", state.draft)
         assertFalse(state.saving); assertNotNull(state.error); assertEquals(null, state.notice)
         println("PERF_B_SETTINGS_SAVES_OK")
+    }
+
+    @Test(timeout = 15_000) fun aSkillSaveSettlesFromTheWrittenDocumentWithoutASecondRead() = skillsScenario(
+        refuse = false, receiptIncludesDocument = true,
+    ) { editor, server ->
+        val state = editor.skills.value
+        assertEquals("New instructions", state.content?.content)
+        assertEquals("b".repeat(64), state.content?.revision)
+        assertEquals(0, server.readBacks)
+        assertFalse(state.saving)
+        assertFalse(state.editing)
+        assertEquals("", state.notice) // 433: no saved line above the editor
+    }
+
+    @Test(timeout = 15_000) fun aSkillSaveWithAnOlderPluginReadsBackTheMissingDocumentOnce() = skillsScenario(
+        refuse = false, receiptIncludesDocument = false,
+    ) { editor, server ->
+        val state = editor.skills.value
+        assertEquals(1, server.readBacks)
+        assertEquals("b".repeat(64), state.content?.revision)
+        assertEquals("", state.notice) // 433: no saved line above the editor
     }
 }

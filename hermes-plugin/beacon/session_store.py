@@ -129,6 +129,10 @@ class StoreSessions:
     def set_session_title(self, session_id, title):
         return self.store.sessions.set_title(session_id, title)
 
+    def next_title_in_lineage(self, base_title):
+        """The next free name in a lineage ("Beacon chat" -> "Beacon chat #2"), as Hermes numbers it."""
+        return self.store.sessions.next_title_in_lineage(base_title)
+
     def set_session_pinned(self, session_id, pinned):
         return self.store.sessions.set_pinned(session_id, pinned)
 
@@ -146,6 +150,9 @@ class StoreSessions:
 
     def get_compression_chain(self, session_id):
         return list(self.store.lineage.chain(session_id))
+
+    def resume_lineage(self, session_id):
+        return list(self.store.lineage.resume_lineage_ids(session_id))
 
     def resolve_resume_session_id(self, session_id):
         return self.store.lineage.resolve_resume_target(session_id)

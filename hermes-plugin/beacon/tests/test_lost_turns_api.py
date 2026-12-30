@@ -6,8 +6,10 @@ through Hermes' state API. Synthetic ids only.
 from contextlib import closing
 import hashlib
 import importlib.util
+import json
 from pathlib import Path
 import sqlite3
+import time
 
 import pytest
 from fastapi import FastAPI, HTTPException
@@ -57,6 +59,20 @@ def _digest(path):
     return hashlib.sha256(Path(path).read_bytes()).hexdigest()
 
 
+def _prompt_meta(path, chat, records):
+    with closing(sqlite3.connect(path)) as conn, conn:
+        conn.execute('INSERT OR REPLACE INTO state_meta(key,value) VALUES(?,?)',
+                     ('gateway.prompts.v1.' + chat, json.dumps(records)))
+
+
+def _restorable_prompt_ledger():
+    try:
+        import gateway.session_prompt_ledger  # noqa: F401
+    except ImportError:
+        return False
+    return True
+
+
 def test_a_lost_reply_is_listed_with_what_waits_behind_it(tmp_path):
     db = _store(tmp_path / 'state.db', [
         ('chat-lost-waiting', 'a1', 'terminal'), ('chat-lost-waiting', 'a2', 'unknown'), ('chat-lost-waiting', 'a3', 'queued'),
@@ -99,6 +115,53 @@ def test_the_read_never_writes_the_store_and_opens_it_read_only(tmp_path, monkey
     assert _client(db).get('/mobile/lost-turns', params={'ids': 'chat-lost-alone'}).json()['lost']['chat-lost-alone']['waiting'] == 0
     assert opened == [True]
     assert (_digest(db), db.stat().st_mtime_ns) == before
+
+
+def test_a_lost_turn_with_a_restorable_question_says_so(tmp_path):
+    db = _store(tmp_path / 'state.db', [('chat-lost', 'b1', 'unknown')])
+    _prompt_meta(db, 'chat-lost', [{'kind': 'clarify', 'prompt_id': 'q1', 'execution_generation': 3,
+                                   'owner_epoch': 1, 'state': 'open', 'deadline_at': time.time() + 60}])
+    answer = _client(db).get('/mobile/lost-turns', params={'ids': 'chat-lost'})
+    assert answer.status_code == 200
+    lost = answer.json()['lost']['chat-lost']
+    if _restorable_prompt_ledger():
+        assert lost['restored'] is True
+    else:
+        assert 'restored' not in lost, 'old Hermes never restores prompts'
+
+
+def test_only_an_open_unexpired_clarify_for_a_lost_generation_is_restored(tmp_path):
+    db = _store(tmp_path / 'state.db', [('chat-lost', 'b1', 'unknown')])
+    now = time.time()
+    base = {'kind': 'clarify', 'prompt_id': 'q1', 'execution_generation': 3,
+            'owner_epoch': 1, 'state': 'open', 'deadline_at': now + 60}
+    cases = [
+        ([{**base, 'kind': 'approval'}], False),
+        ([{**base, 'state': 'answered'}], False),
+        ([{**base, 'execution_generation': 2}], False),
+        ([{**base, 'deadline_at': now - 1}], False),
+        ([base], True),
+    ]
+    for records, expected in cases:
+        _prompt_meta(db, 'chat-lost', records)
+        lost = _client(db).get('/mobile/lost-turns', params={'ids': 'chat-lost'}).json()['lost']['chat-lost']
+        assert ('restored' in lost) is (expected and _restorable_prompt_ledger()), records
+
+
+def test_a_prompt_ledger_that_cannot_be_read_is_not_restored_and_keeps_the_route_working(caplog):
+    class Broken:
+        def current_epoch(self):
+            raise RuntimeError('schema changed')
+
+        def get_meta(self, key):
+            raise RuntimeError('schema changed')
+
+    rows = [{'execution_generation': 3}]
+    with caplog.at_level('WARNING'):
+        assert api._restored(Broken(), 'chat-lost', rows) is False
+        assert api._restored(object(), 'chat-lost', rows) is False
+    if _restorable_prompt_ledger():
+        assert sum('restored question' in record.getMessage() for record in caplog.records) == 2
 
 
 def test_the_read_is_the_callers_own_profile_and_a_refused_caller_reads_nothing(tmp_path):

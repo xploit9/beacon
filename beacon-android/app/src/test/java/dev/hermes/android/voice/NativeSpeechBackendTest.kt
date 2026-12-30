@@ -24,242 +24,6 @@ import kotlin.coroutines.intrinsics.suspendCoroutineUninterceptedOrReturn
 
 /** Network doubles preserve the real DirectVoice, native gateway and provider event paths. */
 class NativeSpeechBackendTest {
-    @Test(timeout = 15000) fun retryableSpeechCloseQuarantinesOldFramesAndPlaysOnlyTheCompletedRetry() = runBlocking {
-        for (code in listOf(1011, 1012, 1013, 1014)) {
-            val f = RenderFixture()
-            try {
-                f.start(); f.receive(renderPcm())
-                f.closeWithCode(code, "SYNTHETIC_PRIVATE_CLOSE_DETAIL")
-                assertTrue("Close $code must reach the bounded speech retry", waitFor { f.requestCount("Verified reply.") == 2 })
-                f.receive(renderTranscript(text = "Wrong old reply."), 0); f.receive(renderDone(), 0)
-                assertTrue(f.audio.isEmpty())
-                f.receive(renderPcm()); f.receive(renderTranscript()); f.receive(renderDone())
-                assertTrue(waitFor { f.events.any { it.optString("text") == "Verified reply." } })
-                assertEquals(1, f.audio.size); assertEquals(2, f.requestCount("Verified reply."))
-                val diagnostic = f.events.single { it.optString("turn_id") == "speech-close" }
-                assertEquals(code, diagnostic.getInt("close_code")); assertEquals("assistant", diagnostic.getString("stream"))
-                assertFalse(f.events.toString().contains("SYNTHETIC_PRIVATE_CLOSE_DETAIL"))
-            } finally { f.close() }
-        }
-    }
-
-    @Test(timeout = 8000) fun repeatedSpeechCloseStopsAfterTwoAttemptsAndPolicyCloseDoesNotRetry() = runBlocking {
-        val f = RenderFixture()
-        try {
-            f.start(); f.closeWithCode(1011)
-            assertTrue(waitFor { f.requestCount("Verified reply.") == 2 })
-            f.closeWithCode(1011)
-            assertTrue(waitFor { f.events.any { it.optString("type") == "warning" } })
-            assertEquals(2, f.requestCount("Verified reply.")); assertTrue(f.audio.isEmpty())
-            assertFalse(f.events.any { it.optString("message").contains("Your reply is in") })
-        } finally { f.close() }
-        val policy = RenderFixture()
-        try {
-            policy.start(); policy.closeWithCode(1008, "SYNTHETIC_PRIVATE_POLICY_DETAIL")
-            assertTrue(waitFor { policy.events.any { it.optString("type") == "warning" } })
-            assertEquals(1, policy.requestCount("Verified reply.")); assertTrue(policy.audio.isEmpty())
-            assertFalse(policy.events.toString().contains("SYNTHETIC_PRIVATE_POLICY_DETAIL"))
-        } finally { policy.close() }
-    }
-
-    @Test(timeout = 8000) fun speechBackoffCannotOpenANewSocketAfterOwnershipEnds() = runBlocking {
-        val f = RenderFixture()
-        try {
-            f.start(); f.closeWithCode(1011); f.owner.set(false)
-            delay(600)
-            assertEquals(1, f.requestCount("Verified reply.")); assertTrue(f.audio.isEmpty())
-        } finally { f.close() }
-    }
-
-    @Test(timeout = 8000) fun speechMismatchHasPrivateDiagnosticAndSuccessfulCancellationHasNone() = runBlocking {
-        val mismatch = RenderFixture()
-        try {
-            mismatch.start("Good afternoon, Maya. What can I do for you?"); mismatch.receive(renderPcm())
-            mismatch.receive(renderTranscript(text = "Good afternoon Maya. What can I do for you?")); mismatch.receive(renderDone()); mismatch.closeSocket()
-            assertTrue(waitFor { mismatch.warned() }); assertTrue(mismatch.audio.isEmpty())
-            assertTrue(mismatch.events.any { it.optString("turn_id") == "speech-close" })
-            val diagnostic = mismatch.events.single { it.optString("turn_id") == "speech-close" }
-            assertFalse(diagnostic.has("text")); assertFalse(diagnostic.has("message")); assertFalse(diagnostic.has("hash"))
-            assertEquals("invalid_response", diagnostic.getString("error_code"))
-        } finally { mismatch.close() }
-        val good = RenderFixture()
-        try {
-            good.start(); good.receive(renderPcm()); good.receive(renderTranscript()); good.receive(renderDone())
-            assertTrue(waitFor { good.audio.size == 1 })
-            good.fail(java.io.IOException("Synthetic completed socket cancel"))
-            assertTrue(good.events.none { it.optString("stage") in setOf("provider_error", "voice_error") })
-            assertEquals(1, good.requestCount("Verified reply."))
-        } finally { good.close() }
-    }
-
-    @Test(timeout = 8000) fun temporarySpeechDisconnectRetriesOnlyTheUnplayedRenderOnce() = runBlocking {
-        val f = RenderFixture()
-        try {
-            f.start(); f.receive(renderPcm())
-            f.fail(java.io.IOException("Synthetic speech disconnect"))
-            assertTrue("A temporary socket failure must retry the isolated speech read", waitFor { f.requestCount("Verified reply.") == 2 })
-            assertTrue("An incomplete attempt must never play", f.audio.isEmpty())
-            f.receive(renderPcm()); f.receive(renderTranscript()); f.receive(renderDone())
-            assertTrue(waitFor { f.events.any { it.optString("text") == "Verified reply." } })
-            assertEquals(1, f.audio.size)
-            assertEquals(2, f.requestCount("Verified reply."))
-            assertFalse(f.warned())
-        } finally { f.close() }
-    }
-
-    @Test(timeout = 8000) fun speechRateLimitRetriesOnceThenExplainsTheProviderLimit() = runBlocking {
-        val f = RenderFixture()
-        try {
-            f.start(); f.fail(java.io.IOException("Synthetic upgrade refusal"), 429)
-            assertTrue(waitFor { f.requestCount("Verified reply.") == 2 })
-            f.fail(java.io.IOException("Synthetic upgrade refusal"), 429)
-            assertTrue(waitFor { f.events.any { it.optString("message").contains("Voice is busy") } })
-            assertEquals(2, f.requestCount("Verified reply.")); assertTrue(f.audio.isEmpty())
-        } finally { f.close() }
-    }
-
-    @Test(timeout = 8000) fun rejectedSpeechCredentialsAreNotRetriedOrExposed() = runBlocking {
-        val f = RenderFixture()
-        try {
-            f.start(); f.fail(java.io.IOException("SYNTHETIC_PRIVATE_PROVIDER_DETAIL"), 401)
-            assertTrue(waitFor { f.events.any { it.optString("message").contains("Voice didn't start") } })
-            assertEquals(1, f.requestCount("Verified reply.")); assertTrue(f.audio.isEmpty())
-            assertFalse(f.events.toString().contains("SYNTHETIC_PRIVATE_PROVIDER_DETAIL"))
-            assertFalse(f.events.filter { it.optString("type") == "warning" }.toString().contains("401"))
-            assertEquals("http_401", f.events.single { it.optString("turn_id") == "speech-transport" }.getString("error_code"))
-        } finally { f.close() }
-    }
-
-    @Test(timeout = 8000) fun speechRetryStillRejectsChangedWordsAndCertificateFailures() = runBlocking {
-        val f = RenderFixture()
-        try {
-            f.start(); f.fail(java.io.IOException("Synthetic disconnect"))
-            assertTrue(waitFor { f.requestCount("Verified reply.") == 2 })
-            f.receive(renderPcm()); f.receive(renderTranscript(text = "Unverified reply.")); f.receive(renderDone()); f.closeSocket()
-            assertTrue(waitFor { f.warned() }); assertTrue(f.audio.isEmpty())
-            assertEquals(2, f.requestCount("Verified reply."))
-        } finally { f.close() }
-        val rejected = RenderFixture()
-        try {
-            rejected.start(); rejected.fail(javax.net.ssl.SSLPeerUnverifiedException("Synthetic certificate refusal"))
-            assertTrue(waitFor { rejected.warned() }); assertTrue(rejected.audio.isEmpty())
-            assertEquals(1, rejected.requestCount("Verified reply."))
-        } finally { rejected.close() }
-    }
-
-    @Test(timeout = 12000) fun proseEmphasisIsNotSpokenButLiteralStarsRemainRequired() = runBlocking {
-        for ((native,spoken,allowed) in listOf(
-            Triple("One available skill is **hermes-agent**.","One available skill is hermes-agent.",true),
-            Triple("One available skill is _hermes-agent_.","One available skill is hermes-agent.",true),
-            Triple("Keep `**literal**` unchanged.","Keep `literal` unchanged.",false),
-            Triple("Calculate 2**3.","Calculate 2*3.",false),
-        )) {
-            val f=RenderFixture("grok")
-            try {
-                f.start(native);f.receive(renderPcm("grok"));f.receive(renderTranscript("grok",text=spoken));f.receive(renderDone("grok","completed"))
-                if(allowed) {
-                    assertTrue(native,waitFor { f.events.any { it.optString("text")==native } })
-                    assertEquals(1,f.audio.size)
-                } else { delay(100);assertTrue(native,f.audio.isEmpty()) }
-            } finally { f.close() }
-        }
-    }
-    @Test(timeout = 8000) fun apostropheTypographyKeepsTheNativeReplyAndMeasurementMark() = runBlocking {
-        val f=RenderFixture("grok")
-        try {
-            val native="Your preferred name is Maya. I didn\u2019t change anything."
-            f.start(native);f.receive(renderPcm("grok"))
-            f.receive(renderTranscript("grok",text="Your preferred name is Maya. I didn't change anything."))
-            f.receive(renderDone("grok","completed"))
-            assertTrue(waitFor { f.events.any { it.optString("text")==native } })
-            assertEquals(1,f.audio.size)
-            assertNotEquals(normalizeVoiceText("Height 6\u2019"),normalizeVoiceText("Height 6"))
-        } finally { f.close() }
-    }
-    @Test(timeout = 8000) fun straightAndCurlyProseQuotesRenderTheSameNativeWords() = runBlocking {
-        val f=RenderFixture()
-        try {
-            val native="One available skill is \u201chermes-agent.\u201d"
-            f.start(native);f.receive(renderPcm())
-            f.receive(renderTranscript(text=" One available skill is \"hermes-agent.\""));f.receive(renderDone())
-            assertTrue("Quote typography must not reject the same native words",waitFor { f.audio.size==1 })
-            assertTrue(waitFor { f.events.any { it.optString("text")==native } })
-        } finally { f.close() }
-    }
-
-    @Test(timeout = 8000) fun doubleMeasurementMarksAreNotProseQuotes() = runBlocking {
-        val f=RenderFixture()
-        try {
-            f.start("Width 6\" and height 8\".");f.receive(renderPcm())
-            f.receive(renderTranscript(text="Width 6 and height 8."));f.receive(renderDone()); f.closeSocket()
-            assertTrue(waitFor { f.warned() });assertTrue(f.audio.isEmpty())
-        } finally { f.close() }
-    }
-
-    private class RenderFixture(private val provider: String = "grok") {
-        val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
-        val sockets = CopyOnWriteArrayList<Pair<WebSocket, WebSocketListener>>()
-        val frames = CopyOnWriteArrayList<JSONObject>()
-        val audio = CopyOnWriteArrayList<ByteArray>()
-        val events = CopyOnWriteArrayList<JSONObject>()
-        val owner = java.util.concurrent.atomic.AtomicBoolean(true)
-        @Volatile var autoPlay = true
-        lateinit var renderer: NativeSpeechRenderer
-
-        private val factory = WebSocket.Factory { request, listener ->
-            val socket = object : WebSocket {
-                override fun request() = request
-                override fun queueSize() = 0L
-                override fun send(bytes: ByteString) = false
-                override fun close(code: Int, reason: String?) = true
-                override fun cancel() = Unit
-                override fun send(text: String): Boolean {
-                    val frame = JSONObject(text)
-                    frames += frame
-                    if (frame.has("setup")) listener.onMessage(this, json("setupComplete" to json()).toString())
-                    else if (frame.optString("type") == "session.update") listener.onMessage(this, json("type" to "session.updated").toString())
-                    return true
-                }
-            }
-            sockets += socket to listener
-            listener.onOpen(socket, Response.Builder().request(request).protocol(Protocol.HTTP_1_1).code(101).message("Fixture").build())
-            socket
-        }
-
-        init {
-            renderer = NativeSpeechRenderer(
-                VoiceSessionCredentials(provider, "fixture-key", defaultVoiceModel(provider), defaultVoiceName(provider), "balanced"),
-                factory, scope, { owner.get() },
-                { bytes -> audio += bytes; if (autoPlay) renderer.played(bytes.size) },
-                { events += it }, {},
-            )
-        }
-
-        suspend fun start(text: String = "Verified reply.") {
-            assertTrue(renderer.say(text))
-            assertTrue("The isolated socket must receive the supplied text", waitFor { requestCount(text) > 0 })
-        }
-        fun requestCount(text: String) = frames.count {
-            it.optJSONObject("realtimeInput")?.optString("text") == text ||
-                it.optJSONObject("item")?.optJSONArray("content")?.optJSONObject(0)?.optString("text") == text
-        }
-        fun receive(frame: JSONObject, index: Int = sockets.lastIndex) {
-            val (socket, listener) = sockets[index]
-            listener.onMessage(socket, frame.toString())
-        }
-        fun closeSocket() { val (socket, listener) = sockets.last(); listener.onClosed(socket, 1000, "Fixture") }
-        fun closeWithCode(code: Int, reason: String = "Fixture") {
-            val (socket, listener) = sockets.last()
-            listener.onClosing(socket, code, reason); listener.onClosed(socket, code, reason)
-        }
-        fun fail(error: Throwable, code: Int? = null) {
-            val (socket, listener) = sockets.last()
-            val response = code?.let { Response.Builder().request(socket.request()).protocol(Protocol.HTTP_1_1).code(it).message("Fixture").build() }
-            listener.onFailure(socket, error, response)
-        }
-        fun warned() = events.any { it.optString("message").contains("Couldn't read this aloud") }
-        fun close() { renderer.close(); scope.cancel() }
-    }
     private class Fixture(private val provider: String = "gemini", private val authority: Boolean = false, stallAfterMs: Long = 20000, sendGatewayReady: Boolean = true,
         private val ownerFence: Any = Any(), private val ownerActive: () -> Boolean = { true }) {
         val runtime = if (authority) "stored" else "runtime"
@@ -496,71 +260,6 @@ class NativeSpeechBackendTest {
         private fun openAiFinal(id: String, text: String) = json("type" to "conversation.item.input_audio_transcription.completed", "item_id" to id, "content_index" to 0, "transcript" to text)
     }
 
-    private fun renderPcm(provider: String = "grok", data: String = "AAE=") =
-        json("type" to "response.output_audio.delta", "delta" to data)
-
-    private fun renderTranscript(provider: String = "grok", text: String = "Verified reply.") =
-        json("type" to "response.output_audio_transcript.done", "item_id" to "output-one", "transcript" to text)
-
-    private fun renderDone(provider: String = "grok", status: String? = "completed") =
-        json("type" to "response.done", "response" to JSONObject().apply { if (status != null) put("status", status) })
-
-    @Test(timeout = 15000) fun otherProviderUnsuccessfulResponseDoneCannotReleaseMatchingAudio() = runBlocking {
-        for (provider in listOf("grok", "openai")) for (status in listOf(null, "incomplete", "in_progress", "cancelled", "failed")) {
-            val f = RenderFixture(provider)
-            try {
-                f.start(); f.receive(renderPcm(provider)); f.receive(renderTranscript(provider)); f.receive(renderDone(provider, status))
-                withTimeoutOrNull(700) { while (f.audio.isEmpty() && !f.warned()) delay(10) }
-                assertTrue("$provider status $status cannot complete a render", f.audio.isEmpty())
-            } finally { f.close() }
-        }
-    }
-
-    @Test(timeout = 15000) fun otherProviderToolItemsCannotAuthorizeACompletedRender() = runBlocking {
-        val attempts = listOf(
-            json("type" to "response.output_item.added", "item" to json("type" to "function_call", "call_id" to "call", "name" to "do_work")),
-            json("type" to "response.function_call_arguments.delta", "item_id" to "item", "delta" to "{"),
-            json("type" to "response.web_search_call.in_progress", "item_id" to "item"),
-            json("type" to "response.done", "response" to json("status" to "completed", "output" to JSONArray().put(json("type" to "function_call", "call_id" to "call", "name" to "do_work", "arguments" to "{}")))),
-            json("type" to "response.done", "response" to json("status" to "completed", "output" to JSONArray().put(json("type" to "web_search_call")))),
-        )
-        for (provider in listOf("grok", "openai")) for (attempt in attempts) {
-            val f = RenderFixture(provider)
-            try {
-                f.start()
-                if (attempt.optString("type") != "response.done") f.receive(attempt)
-                f.receive(renderPcm(provider)); f.receive(renderTranscript(provider))
-                f.receive(if (attempt.optString("type") == "response.done") attempt else renderDone(provider, "completed"))
-                assertTrue(waitFor { f.audio.isNotEmpty() || f.warned() })
-                assertTrue("A raw $provider function item must invalidate the render", f.audio.isEmpty())
-            } finally { f.close() }
-        }
-    }
-
-    @Test(timeout = 10000) fun otherProviderCompletedStatusAndMatchingTranscriptStillPlay() = runBlocking {
-        for (provider in listOf("grok", "openai")) {
-            val f = RenderFixture(provider)
-            try {
-                f.start(); f.receive(renderPcm(provider)); f.receive(renderTranscript(provider)); f.receive(renderDone(provider, "completed"))
-                assertTrue("A completed $provider render with matching text remains supported", waitFor { f.audio.size == 1 })
-            } finally { f.close() }
-        }
-    }
-
-    @Test(timeout = 18000) fun otherProviderMissingTranscriptStillRetriesOnce() = runBlocking {
-        for (provider in listOf("grok", "openai")) {
-            val f = RenderFixture(provider)
-            try {
-                f.start(); f.receive(renderPcm(provider)); f.receive(renderDone(provider, "completed"))
-                assertTrue("$provider retains its bounded missing-transcript retry", withTimeoutOrNull(6000) {
-                    while (f.requestCount("Verified reply.") < 2) delay(10); true
-                } == true)
-                f.receive(renderPcm(provider)); f.receive(renderTranscript(provider)); f.receive(renderDone(provider, "completed"))
-                assertTrue(waitFor { f.audio.size == 1 }); assertEquals(2, f.requestCount("Verified reply."))
-            } finally { f.close() }
-        }
-    }
-
     @Test(timeout = 8000) fun strictLegacyPromptOmitsCanonicalIdsAndLinksActualUserRow() = runBlocking {
         val f = Fixture()
         try {
@@ -617,7 +316,7 @@ class NativeSpeechBackendTest {
             val params = f.nativeFrames.single { it.optString("method") == "session.resume" }.getJSONObject("params")
             assertEquals(setOf("session_id", "profile", "source", "omit_messages"), params.keys().asSequence().toSet())
             assertEquals("stored", params.getString("session_id")); assertEquals("default", params.getString("profile"))
-            assertEquals("android", params.getString("source")); assertEquals(false, params.opt("omit_messages"))
+            assertEquals("android", params.getString("source")); assertEquals("the bind asks for no history", true, params.opt("omit_messages"))
             val unsupported = runCatching { f.client.nativeRpc("session.resume", json("session_id" to "stored", "lazy" to true)) }.exceptionOrNull()
             assertTrue("The unsupported wire field still fails before resume", unsupported is java.io.IOException && unsupported.message.orEmpty().contains("does not offer lazy"))
             assertEquals(1, f.nativeFrames.count { it.optString("method") == "session.resume" })
@@ -879,54 +578,6 @@ class NativeSpeechBackendTest {
         } finally { f.close() }
     }
 
-    private suspend fun checkNativeSpeech(expected: String, spoken: String, playable: Boolean) {
-        val f = RenderFixture()
-        try {
-            f.start(expected); f.receive(renderPcm()); f.receive(renderTranscript(text = spoken)); f.receive(renderDone())
-            if (playable) {
-                assertTrue("Equivalent prose must retain the native caption", waitFor { f.events.any { it.optString("text") == expected } })
-                assertEquals(1, f.audio.size)
-            } else {
-                f.closeSocket(); assertTrue(waitFor { f.warned() }); assertTrue(f.audio.isEmpty())
-            }
-        } finally { f.close() }
-    }
-
-    @Test(timeout = 12000) fun balancedTypographicQuotesAreUnspokenWithoutChangingTheNativeCaption() = runBlocking {
-        checkNativeSpeech("One skill is \u201cweather\u201d.", "One skill is weather.", true)
-    }
-
-    @Test(timeout = 50000) fun quotationMatchingStillRejectsChangedWordsNumbersSignsAndUnits() = runBlocking {
-        listOf(
-            "Use \u201cweather\u201d." to "Use calendar.",
-            "Use \u201cminus -1.5\u201d." to "Use minus +1.5.",
-            "Use \u201c1.5\u201d." to "Use 15.",
-            "O\u2019Connor." to "OConnor.",
-            "Use 5\u201d." to "Use 5.",
-            "Use \u201cweather." to "Use weather.",
-        ).forEach { (expected,spoken) -> checkNativeSpeech(expected,spoken,false) }
-    }
-
-    @Test(timeout = 8000) fun rendererThatAddsWordsIsSilenced() = runBlocking {
-        checkNativeSpeech("Hermes verified it.", "Hermes verified it and sent the money.", false)
-    }
-
-    @Test(timeout = 8000) fun prefetchedOtherProviderSpeechStillNeedsTheExactTranscript() = runBlocking {
-        val f = RenderFixture()
-        try {
-            f.autoPlay = false
-            assertTrue(f.renderer.say("First line.")); assertTrue(f.renderer.say("Verified reply."))
-            assertTrue(waitFor { f.requestCount("First line.") == 1 })
-            f.receive(renderPcm()); f.receive(renderTranscript(text = "First line.")); f.receive(renderDone())
-            assertTrue("The next line renders while this one plays", waitFor { f.requestCount("Verified reply.") == 1 })
-            f.receive(renderPcm()); f.receive(renderTranscript(text = "Verified reply and more.")); f.receive(renderDone()); f.closeSocket()
-            f.renderer.played(24000)
-            assertTrue(waitFor { f.warned() })
-            assertEquals("A mismatched read-ahead never plays", 1, f.audio.size)
-            assertEquals("The read-ahead is not rendered again", 1, f.requestCount("Verified reply."))
-        } finally { f.close() }
-    }
-
     @Test(timeout = 8000) fun nativeWorkDoesNotTriggerTheSpeechProviderStallWatch() = runBlocking {
         val f=Fixture(authority=true,stallAfterMs=300)
         try {
@@ -956,6 +607,17 @@ class NativeSpeechBackendTest {
         } finally { f.close() }
     }
 
+    @Test(timeout = 10000) fun aFullTextWithoutAFreshImageGoesOutAsItIs() = runBlocking {
+        val f=Fixture()
+        try {
+            f.start();f.voice.setVisualState("camera","starting")
+            f.work("Look");assertTrue(waitFor { f.prompts().size==1 })
+            assertTrue("The line is there where it fits",f.prompts().single().getJSONObject("params").getString("text").contains("image could not be attached"))
+            f.work("x".repeat(16000));assertTrue("${f.responses()}",waitFor { f.prompts().size==2 })
+            assertEquals("x".repeat(16000),f.prompts().last().getJSONObject("params").getString("text"))
+        } finally { f.close() }
+    }
+
     @Test(timeout = 10000) fun revocationDuringStagingDoesNotBindTheOldImageToTheTurn() = runBlocking {
         val f=Fixture(authority=true);val allowed=java.util.concurrent.atomic.AtomicBoolean(true)
         try {
@@ -968,6 +630,18 @@ class NativeSpeechBackendTest {
         } finally { f.close() }
     }
 
+
+    /** A question Hermes asks during the call; the service says it with the name that was called, in the phone's language (CallAdmissionFailureTest). */
+    @Test(timeout = 15000) fun aQuestionDuringTheCallIsSaid() = runBlocking {
+        val f = Fixture()
+        try {
+            f.start(); f.work("First request"); assertTrue(waitFor { f.jobPosts.size == 1 })
+            val (socket, listener) = f.nativeSockets.last()
+            listener.onMessage(socket, json("jsonrpc" to "2.0", "id" to "ask-1", "method" to "approval",
+                "params" to json("session_id" to f.runtime, "request_id" to "req-1", "choices" to JSONArray().put("deny"))).toString())
+            assertTrue("The call never said Hermes waits", waitFor { f.events.any { it.optString("message") == CALL_NEEDS_ANSWER } })
+        } finally { f.close() }
+    }
 
     @Test(timeout = 15000) fun uncertainContinuingNativeJobRestartsTheLostCollectorWithoutAnotherPrompt() = runBlocking {
         val f = Fixture()
@@ -1146,31 +820,6 @@ class NativeSpeechBackendTest {
         } finally { f.close() }
     }
 
-    @Test(timeout = 8000) fun spokenNativeReplyAcceptsOnlyCanonicalUnicodeAndWhitespaceEquivalence() = runBlocking {
-        checkNativeSpeech("Caf\u00e9 balance", "Cafe\u0301\u00a0balance", true)
-    }
-
-    @Test(timeout = 8000) fun matchingRenderTranscriptBeforeTurnCompleteStillReleasesAudio() = runBlocking {
-        val f = RenderFixture()
-        try {
-            f.start(); f.receive(renderPcm()); f.receive(renderTranscript()); delay(100)
-            assertTrue("PCM must wait for response completion", f.audio.isEmpty())
-            f.receive(renderDone()); assertTrue(waitFor { f.audio.size == 1 })
-        } finally { f.close() }
-    }
-
-    @Test(timeout = 8000) fun mismatchedRenderTranscriptBeforeTurnCompleteNeverPlaysPcm() = runBlocking {
-        checkNativeSpeech("Verified reply.", "Verified reply and extra words.", false)
-    }
-
-    @Test(timeout = 8000) fun aNonemptyMismatchedRenderDoesNotRetryOrPlay() = runBlocking {
-        val f = RenderFixture()
-        try {
-            f.start(); f.receive(renderPcm()); f.receive(renderTranscript(text = "A different answer.")); f.receive(renderDone()); f.closeSocket()
-            assertTrue(waitFor { f.warned() }); assertTrue(f.audio.isEmpty()); assertEquals(1, f.requestCount("Verified reply."))
-        } finally { f.close() }
-    }
-
     @Test(timeout = 8000) fun cancellingACompletedJobNeverInterruptsItsRuntime() = runBlocking {
         val f = Fixture()
         try {
@@ -1294,6 +943,29 @@ class NativeSpeechBackendTest {
             assertTrue("The model gets the outcome", waitFor { f.providerFrames.any { it.optJSONObject("toolResponse")?.toString()?.contains("cancel-1") == true } })
             delay(200)
             assertEquals("Neither the original nor a replay may send an unscoped runtime interrupt",0,f.nativeFrames.count { it.optString("method") == "session.interrupt" })
+            f.jobs = JSONArray().put(json("job_id" to "waiting", "status" to "submission_unconfirmed", "runtime_session_id" to "runtime"))
+            f.call("hermes_cancel", json("job_id" to "waiting"), "cancel-2")
+            assertTrue(waitFor { f.responses().size > 1 })
+            assertEquals("A job that waits for its start is not finished","exact_cancel_unavailable",f.responses().last().getString("detail"))
+        } finally { f.close() }
+    }
+
+    @Test(timeout = 8000) fun aStoppedCallJobCarriesTheGoalPauseFlag() = runBlocking {
+        val f = Fixture(authority = true)
+        try {
+            f.start()
+            f.admission = json("status" to "started", "admission_id" to "admission-1", "execution_generation" to 2,
+                "ref" to json("session_id" to "runtime"))
+            f.jobs = JSONArray().put(json("job_id" to "job-1", "status" to "working", "runtime_session_id" to "runtime",
+                "stored_session_id" to "stored", "admission_id" to "admission-1"))
+            f.call("hermes_cancel", json("job_id" to "job-1"))
+            assertTrue("A started call job is interrupted",
+                waitFor { f.nativeFrames.any { it.optString("method") == "session.interrupt" } })
+            val interrupt = f.nativeFrames.single { it.optString("method") == "session.interrupt" }.getJSONObject("params")
+            assertEquals("runtime", interrupt.getString("session_id"))
+            assertEquals(2, interrupt.getInt("execution_generation"))
+            assertTrue("Stop must also pause a goal", interrupt.has("hold_queue"))
+            assertEquals(false, interrupt.getBoolean("hold_queue"))
         } finally { f.close() }
     }
 }

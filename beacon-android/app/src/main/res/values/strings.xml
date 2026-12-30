@@ -1,0 +1,6 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- The only string Android itself reads from a resource: the Quick Settings tile's label, which the system needs as a resource reference
+     before the app runs. Everything the app draws, the icon's shortcuts included, goes through native-locales.json. -->
+<resources>
+    <string name="tile_call_beacon">Call Beacon</string>
+</resources>

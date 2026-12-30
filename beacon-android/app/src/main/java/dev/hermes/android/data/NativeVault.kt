@@ -1,5 +1,7 @@
 package dev.hermes.android.data
 
+import dev.hermes.android.phone.joinDots
+
 import dev.hermes.android.core.Scope
 import org.json.JSONArray
 import org.json.JSONObject
@@ -76,6 +78,9 @@ internal data class VaultSnapshot(val items: List<VaultItem>, val sources: List<
 /** What a person types to add an item: the exact secret keys Hermes stores, nothing else. */
 internal data class VaultDraft(val kind: VaultKind, val label: String, val origin: String, val secret: Map<String, String>)
 
+/** A Replace through `vault.update`: only what changed; omitted secrets keep their stored value. */
+internal data class VaultEdit(val id: String, val label: String? = null, val origin: String? = null, val secret: Map<String, String> = emptyMap())
+
 private val PAYMENT_KEYS = listOf("card_number", "cardholder_name", "exp_month", "exp_year", "cvc", "billing_postal_code")
 private val ADDRESS_KEYS = listOf("address_line1", "address_line2", "city", "state", "postal_code", "country")
 
@@ -101,6 +106,94 @@ internal fun vaultDraft(kind: VaultKind, label: String, site: String, fields: Ma
     return VaultDraft(kind, name, origin, secret)
 }
 
+/** A Replace is sent only when something differs; an invalid site or an empty change never reaches Hermes. */
+internal fun vaultReplaceProblem(input: Map<String, String>): String? {
+    val site = input["site"].orEmpty().trim()
+    if (site.isNotBlank() && vaultSiteOrigin(site) == null) return "Enter the site, like github.com."
+    return null
+}
+
+internal fun vaultEdit(item: VaultItem, input: Map<String, String>): VaultEdit? {
+    val label = input["label"]?.trim()?.takeIf { it.isNotBlank() && it != item.label }
+    val site = input["site"]
+    val origin = when {
+        site == null -> null
+        site.isEmpty() -> when (item.kind) {
+            VaultKind.Payment, VaultKind.Address -> "".takeIf { it != item.origin }
+            VaultKind.Login -> null
+        }
+        else -> {
+            val text = site.trim()
+            if (text.isEmpty()) null else (vaultSiteOrigin(text) ?: return null)?.takeIf { it != item.origin }
+        }
+    }
+    val secret = LinkedHashMap<String, String>()
+    when (item.kind) {
+        VaultKind.Login -> {
+            val identifier = input["identifier"]?.trim().orEmpty()
+            if (identifier.isNotBlank() && identifier != item.identifier) {
+                secret["identifier_type"] = vaultIdentifierType(identifier)
+                secret["identifier"] = identifier
+            }
+            input["password"]?.takeIf(String::isNotBlank)?.let { secret["password"] = it }
+            val otp = input["otp_secret"]
+            if (otp == "") secret["otp_secret"] = ""
+            else otp?.trim()?.takeIf(String::isNotBlank)?.let { secret["otp_secret"] = it }
+        }
+        VaultKind.Payment -> PAYMENT_KEYS.forEach { key ->
+            val value = input[key] ?: return@forEach
+            if (value.isEmpty()) { if (key == "cardholder_name" || key == "billing_postal_code") secret[key] = "" }
+            else value.trim().takeIf(String::isNotBlank)?.let { secret[key] = it }
+        }
+        VaultKind.Address -> ADDRESS_KEYS.forEach { key ->
+            val value = input[key] ?: return@forEach
+            if (value.isEmpty()) { if (key == "address_line2" || key == "state") secret[key] = "" }
+            else value.trim().takeIf(String::isNotBlank)?.let { secret[key] = it }
+        }
+    }
+    if (label == null && origin == null && secret.isEmpty()) return null
+    return VaultEdit(item.id, label, origin, secret)
+}
+
+/** One observed use: an approval card naming the exact item, where it was used, and when. */
+internal data class VaultUse(val itemId: String, val at: Long, val where: String)
+
+internal const val VAULT_USAGE_KEY = "vault-usage"
+internal const val VAULT_USAGE_LIMIT = 50
+
+internal fun vaultUsesFromJson(value: JSONObject?): List<VaultUse> {
+    val rows = value?.optJSONArray("uses") ?: return emptyList()
+    return (0 until minOf(rows.length(), VAULT_USAGE_LIMIT * 2)).mapNotNull { index ->
+        val row = rows.optJSONObject(index) ?: return@mapNotNull null
+        val itemId = (row.opt("item_id") as? String)?.takeIf { it.isNotBlank() && it.length <= 300 && it.none(Char::isISOControl) } ?: return@mapNotNull null
+        val where = (row.opt("where") as? String)?.takeIf { it.isNotBlank() && it.length <= 300 && it.none(Char::isISOControl) } ?: return@mapNotNull null
+        val at = row.optLong("at", 0L).takeIf { it > 0 } ?: return@mapNotNull null
+        VaultUse(itemId, at, where)
+    }.sortedByDescending { it.at }.take(VAULT_USAGE_LIMIT)
+}
+
+internal fun vaultUsesToJson(uses: List<VaultUse>): JSONObject = JSONObject().put("uses", JSONArray(uses.take(VAULT_USAGE_LIMIT).map {
+    JSONObject().put("item_id", it.itemId).put("at", it.at).put("where", it.where)
+}))
+
+internal fun vaultAddUse(uses: List<VaultUse>, use: VaultUse): List<VaultUse> =
+    (listOf(use) + uses.filterNot { it.at == use.at && it.itemId == use.itemId && it.where == use.where }).sortedByDescending { it.at }.take(VAULT_USAGE_LIMIT)
+
+/** Only an approval card whose label names exactly one cached vault item records a use; an unloaded or ambiguous vault records nothing. */
+internal fun vaultApprovalUse(card: String, where: String, snapshot: VaultSnapshot?, at: Long): VaultUse? {
+    val site = where.trim().takeIf { it.isNotBlank() && it.length <= 300 && it.none(Char::isISOControl) } ?: return null
+    val name = card.trim().takeIf { it.isNotBlank() && it.length <= 200 && it.none(Char::isISOControl) } ?: return null
+    val item = snapshot?.items?.singleOrNull { it.label == name } ?: return null
+    return VaultUse(item.id, at, site)
+}
+
+internal fun vaultUsesFor(item: VaultItem, uses: List<VaultUse>): List<VaultUse> =
+    uses.filter { it.itemId == item.id }.sortedByDescending { it.at }
+
+/** Sites recorded on approval cards for this exact item, newest first and without duplicates. */
+internal fun vaultWhereUsed(item: VaultItem, uses: List<VaultUse>): List<String> =
+    vaultUsesFor(item, uses).map { it.where }.distinct()
+
 /** `login`'s identifier_type is one of email, phone, username (agent/vault_store.py LOGIN_IDENTIFIER_TYPES); the person types one box. */
 internal fun vaultIdentifierType(identifier: String): String = when {
     identifier.contains('@') -> "email"
@@ -122,7 +215,7 @@ internal fun vaultSiteOrigin(input: String): String? = runCatching {
     "${uri.scheme}://$host" + (port?.let { ":$it" } ?: "")
 }.getOrNull()
 
-internal enum class VaultOp { Read, Add, Remove, Unlock, Lock, SourceSwitch }
+internal enum class VaultOp { Read, Add, Replace, Remove, Unlock, Lock, SourceSwitch }
 
 /** The few things that can go wrong, each with one short line a person can act on. */
 internal enum class VaultFailure { Unsupported, Offline, SignedOut, Rejected, Error }
@@ -151,7 +244,7 @@ internal fun vaultErrorText(op: VaultOp, error: Throwable): String {
             "origin" in message -> "Check the site address."
             "require" in message || "required" in message -> "Fill in every required field."
             else -> when (op) {
-                VaultOp.Add -> "Hermes couldn't save that. Check the details."
+                VaultOp.Add, VaultOp.Replace -> "Hermes couldn't save that. Check the details."
                 VaultOp.Remove -> "Couldn't remove it."
                 VaultOp.Unlock -> "Couldn't unlock. Check the master password."
                 VaultOp.Lock -> "Couldn't lock it."
@@ -161,7 +254,7 @@ internal fun vaultErrorText(op: VaultOp, error: Throwable): String {
         }
         VaultFailure.Error -> when (op) {
             VaultOp.Read -> "Vault unavailable"
-            VaultOp.Add -> "Couldn't confirm the save. Refresh to check."
+            VaultOp.Add, VaultOp.Replace -> "Couldn't confirm the save. Refresh to check."
             VaultOp.Remove -> "Couldn't confirm the removal. Refresh to check."
             else -> "Couldn't finish. Try again."
         }
@@ -203,6 +296,16 @@ internal class NativeVaultApi(private val call: suspend (String, JSONObject) -> 
         return (result.opt("id") as? String)?.takeIf(String::isNotBlank) ?: error("Save was not confirmed")
     }
 
+    /** Edits a local item in place; left-out fields keep their stored value. Hermes answers only `{id}`. */
+    suspend fun update(id: String, label: String? = null, origin: String? = null, secret: Map<String, String> = emptyMap()) {
+        val params = JSONObject().put("id", id)
+        label?.trim()?.takeIf(String::isNotBlank)?.let { params.put("label", it) }
+        if (origin != null) params.put("origin", origin)
+        if (secret.isNotEmpty()) params.put("secret", JSONObject().also { body -> secret.forEach { (key, value) -> body.put(key, value) } })
+        val result = call("vault.update", params)
+        check(result.opt("id") == id) { "Update was not confirmed" }
+    }
+
     suspend fun remove(id: String) {
         val result = call("vault.remove", JSONObject().put("id", id))
         check(result.opt("removed") == true) { "Removal was not confirmed" }
@@ -236,7 +339,7 @@ internal fun securePromptFrom(scope: Scope, originGeneration: Int, sessionGenera
         "vault.save_login" -> value.optString("origin")
         "vault.code" -> value.optString("site")
         "vault.unlock_prompt" -> value.optString("display_name")
-        else -> listOf(value.optString("env_var"), value.optString("prompt")).filter(String::isNotBlank).joinToString(" · ")
+        else -> listOf(value.optString("env_var"), value.optString("prompt")).filter(String::isNotBlank).joinDots()
     }
     if (detail.isBlank() || detail.length > 2048 || detail.any(Char::isISOControl)) return null
     return SecurePrompt(scope, runtime, id, method, connection, expiresAt, originGeneration, sessionGeneration, detail)

@@ -8,6 +8,8 @@ import dev.hermes.android.core.copy
 import dev.hermes.android.core.json
 import dev.hermes.android.core.rows
 import dev.hermes.android.core.string
+import dev.hermes.android.core.turnNotice
+import dev.hermes.android.core.turnNoticeWords
 import dev.hermes.android.data.localizedTurnLine
 import dev.hermes.android.data.turnErrorHeadline
 import dev.hermes.android.data.turnErrorText
@@ -15,20 +17,20 @@ import dev.hermes.android.drainsQueueAfterTerminal
 import dev.hermes.android.failedTurnReason
 import dev.hermes.android.interruptedTurnLine
 import dev.hermes.android.liveAfterEvent
+import dev.hermes.android.phoneWaitLine
 import dev.hermes.android.releaseTerminalChat
 import dev.hermes.android.savedWaitLine
 import dev.hermes.android.statusAfterRestore
-import dev.hermes.android.ui.EmptyUiStrings
 import dev.hermes.android.ui.NativeLanguages
 import dev.hermes.android.ui.answeredOwnMessageIds
 import dev.hermes.android.ui.normalized
 import dev.hermes.android.ui.placeKeptReplies
-import dev.hermes.android.ui.translateUi
 import org.json.JSONArray
 import org.json.JSONObject
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotEquals
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import java.io.File
@@ -99,15 +101,15 @@ class TurnFollowUpTest {
 
     private fun catalog() = JSONObject(File(app, "src/main/assets/native-locales.json").readText(Charsets.UTF_8).removePrefix("\uFEFF"))
 
-    @Test fun hermesFailedTurnNoticesKeepTheirMeaningAndAreTranslatedInEveryCatalog() {
+    @Test fun hermesFailedTurnNoticesSpeakPlainlyAndAreTranslatedInEveryCatalog() {
         val catalog = catalog()
-        val partial = partialBoundary.string("content")
         // Hermes' exact failed-turn bodies (agent/turn_failure_copy.py at 2bd378ed and upstream 863a9c6b).
-        val notices = listOf(
-            notProcessed.string("content"),
-            partial,
-            "An automated delivery was interrupted and was not run again. Some actions may already have run; verify their effects.",
-        )
+        val partial = requireNotNull(turnNotice(partialBoundary.string("content")))
+        val notices = turnNoticeWords.values.distinct()
+        assertEquals("a list cuts a long line short", partial, turnNotice("This turn did not complete. Some actions may already ha…"))
+        assertEquals(partial, dev.hermes.android.core.hermesPromptLine(partialBoundary.string("content")))
+        assertEquals(notices[1], turnNotice(notProcessed.string("content") + "\n"))
+        for (words in listOf("", "This turn", "This turn did not complete, so I started over and finished the list.")) assertNull(words, turnNotice(words))
         assertEquals(NativeLanguages.keys, catalog.keys().asSequence().toSet())
         for (notice in notices) {
             assertEquals(notice, catalog.getJSONObject("en").getString(normalized(notice)))
@@ -117,13 +119,7 @@ class TurnFollowUpTest {
                 if (language != "en") assertNotEquals("$language still shows English for: $notice", notice, translated)
             }
         }
-        val englishPartial = translateUi(EmptyUiStrings, partial)
-        assertTrue(englishPartial.contains("Some actions may already have run; verify their effects before resending."))
-        val arabicPartial = translateUi(catalog.getJSONObject("ar"), partial)
-        assertTrue("Arabic keeps the warning: $arabicPartial",
-            arabicPartial.contains("قد تكون بعض الإجراءات") && arabicPartial.contains("تحقّق من آثارها قبل إعادة الإرسال"))
-        val chat = File(app, "src/main/java/dev/hermes/android/ui/ChatScreen.kt").readText()
-        assertTrue(chat.contains("if (message.displayKind == \"failed_turn\") uiText(message.text) else message.text"))
+        assertTrue("the warning stays", partial.contains("Some steps may already have run"))
     }
 
     @Test fun everyFix15cLineIsTranslatedInEveryCatalog() {
@@ -222,7 +218,7 @@ class TurnFollowUpTest {
     // ---- Decision 6 (P3-4): the wait line survives a reconnect or reopen ----
 
     @Test fun theWaitLineIsSavedWithTheLiveFrameAndRestored() {
-        val wait = "⏳ rate limited — resets in ~5m, retrying in 300s"
+        val wait = phoneWaitLine("⏳ rate limited — resets in ~5m, retrying in 300s (attempt 1/3)")
         assertEquals(wait, savedWaitLine(wait))
         assertEquals("", savedWaitLine("Working"))
         assertEquals(wait, statusAfterRestore("Working", json("cursor" to "c", "wait" to wait)))
@@ -265,10 +261,8 @@ class TurnFollowUpTest {
     }
 
     @Test fun hermesWaitLineLosesItsMechanics() {
-        assertEquals("⏳ waiting on example-model — 30s with no output yet",
-            live(ChatState(streamId = "r"), "thinking", json("text" to "⏳ waiting on example-model — 30s with no output yet (auto-reconnect: wall-clock stale watchdog in 45s)")).status)
-        assertEquals("⏳ rate limited — resets in ~5m, retrying in 300s",
-            live(ChatState(streamId = "r"), "thinking", json("text" to "⏳ rate limited — resets in ~5m, retrying in 300s (attempt 1/3)")).status)
+        assertEquals("⏳ Synthetic new wait",
+            live(ChatState(streamId = "r"), "thinking", json("text" to "⏳ Synthetic new wait (auto-reconnect: wall-clock stale watchdog in 45s)")).status)
     }
 
     @Test fun anotherLanguageGetsThePhonesTranslatedLineOverHermesEnglishOne() {

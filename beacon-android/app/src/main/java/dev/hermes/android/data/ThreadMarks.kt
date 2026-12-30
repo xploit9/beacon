@@ -49,6 +49,13 @@ internal object ThreadMarks {
         return true
     }
 
+    /** Row 467: the saved marks of [old] are [new]'s already; what is held here joins them at the next read. */
+    fun rename(old: Scope, new: Scope) { synchronized(this) {
+        marks.remove(new.key)
+        marks.remove(old.key)?.let { marks[new.key] = it }
+        loaded -= setOf(old.key, new.key)
+    } }
+
     suspend fun remove(scope: Scope, session: String) {
         ids(scope)
         val k = key(scope)
@@ -64,5 +71,5 @@ internal object ThreadMarks {
     private suspend fun <T> attempt(block: suspend () -> T?): T? = try { block() } catch (e: kotlinx.coroutines.CancellationException) { throw e } catch (_: Exception) { null }
 
     /** Test seam: forget every mark and the saved-copy link. */
-    internal fun reset() { synchronized(this) { marks.clear(); loaded.clear(); store = null }; synchronized(threadMarkReads) { threadMarkReads.clear() } }
+    internal fun reset() { synchronized(this) { marks.clear(); loaded.clear(); store = null }; synchronized(threadMarkReads) { threadMarkReads.clear() }; pluginPrivateChats.clear() }
 }

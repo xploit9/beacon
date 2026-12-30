@@ -73,15 +73,15 @@ class DemoVaultLiveTest {
                 mark("V-01", "snapshot_over_app_socket", "passed", baseline.size)
                 compose.runOnIdle { vm.tab("Chat") }
                 compose.onNodeWithTag("navigation-toggle").performClick()
-                if (compose.onAllNodesWithTag("navigation-vault").fetchSemanticsNodes().isEmpty()) compose.onNodeWithTag("navigation-more").performClick()
                 compose.onNodeWithTag("navigation-vault").performClick()
                 await { vm.ui.value.tab == "More" && vm.ui.value.morePage == "Vault" }
                 await { compose.onAllNodesWithTag("vault-page").fetchSemanticsNodes().isNotEmpty() }
                 // The sources row group shows the managers Hermes reports, or none when neither is installed.
-                await { compose.onAllNodesWithTag("vault-add-login").fetchSemanticsNodes().isNotEmpty() }
+                await { compose.onAllNodesWithTag("vault-add").fetchSemanticsNodes().isNotEmpty() }
                 mark("V-01", "page_listed_from_demo", "passed", baseline.size)
 
-                compose.onNodeWithTag("vault-add-login").performScrollTo().performClick()
+                compose.onNodeWithTag("vault-add").performClick()
+                compose.onNodeWithTag("vault-add-login").performClick()
                 await { compose.onAllNodesWithTag("vault-field:site").fetchSemanticsNodes().isNotEmpty() }
                 compose.onNodeWithTag("vault-field:site").performTextInput(site)
                 compose.onNodeWithTag("vault-field:identifier").performScrollTo().performTextInput(owner)

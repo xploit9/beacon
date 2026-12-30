@@ -81,9 +81,9 @@ class NativeFlowTest {
         val source = "instrumented-source-${System.nanoTime()}"
         val event = "instrumented-event"
         val first = dev.hermes.android.push.PushManager(app)
-        assertTrue(first.firstArrival(source, event)); assertFalse(first.firstArrival(source, event))
-        assertFalse(dev.hermes.android.push.PushManager(app).firstArrival(source, event))
-        assertFalse(first.firstArrival("https://evil.example", event))
+        assertFalse(first.postArrival(source, event) { false }); assertTrue(first.postArrival(source, event) { true }); assertFalse(first.postArrival(source, event) { true })
+        assertFalse(dev.hermes.android.push.PushManager(app).postArrival(source, event) { true })
+        assertFalse(first.postArrival("https://evil.example", event) { true })
         assertNull(first.binding("unregistered-ref"))
     }
     @Test fun nativeTypedConfigurationSubmitsActualControlsAndDoesNotExposeSecretText() {
@@ -91,7 +91,7 @@ class NativeFlowTest {
         var result = ""
         compose.runOnIdle { vm.openForm(ActionForm("Configure native test", "", listOf(Field("name", required = true), Field("enabled", type = FieldType.BOOLEAN), Field("timeout", type = FieldType.INTEGER), Field("key", "Secret", FieldType.SECRET)), json("enabled" to false, "timeout" to 15), onResult = { result = it.toString() })) }
         compose.setContent { BeaconTheme(dark = true) { val form by vm.form.collectAsState(); form?.let { NativeForm(vm, it) } } }
-        compose.onNode(hasText("Name *") and hasSetTextAction()).performTextInput("fixture-server")
+        compose.onNode(hasText("Name") and hasSetTextAction()).performTextInput("fixture-server")
         compose.onNode(hasText("Timeout") and hasSetTextAction()).performTextClearance()
         compose.onNode(hasText("Timeout") and hasSetTextAction()).performTextInput("45")
         compose.onNodeWithText("Enabled").assertIsToggleable().assertIsOff().performClick().assertIsOn()
@@ -115,6 +115,13 @@ class NativeFlowTest {
         compose.onNodeWithText("val native = true").assertExists()
         compose.onNodeWithText("Confirmed").assertExists()
         compose.onNodeWithText(unsupported, substring = true).assertExists()
+    }
+    @Test fun dollarInlineMathRendersInAMarkdownMessage() {
+        val vm = BeaconViewModel(app, SavedStateHandle())
+        compose.setContent { BeaconTheme(dark = true) { Markdown("Speed is \$x+1\$ and energy is \$E=mc^2\$.", vm) } }
+        compose.waitUntil(5_000) { compose.onAllNodesWithContentDescription("\$E=mc^2\$", useUnmergedTree = true).fetchSemanticsNodes().isNotEmpty() }
+        compose.onNodeWithContentDescription("\$x+1\$", useUnmergedTree = true).assertExists()
+        compose.onNodeWithContentDescription("\$E=mc^2\$", useUnmergedTree = true).assertExists()
     }
     @Test fun nativeFormulaDefinitionsRemainLocalAndRestoreAfterFailedRendering() {
         val macro = "hermesprivateformula"

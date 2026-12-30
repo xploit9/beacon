@@ -237,6 +237,142 @@ def test_intent_immediate_hangup_after_durable_native_receipt(continuation):
     assert receipt['status'] == 'prepared' and not notices(c)
 
 
+def test_owner_cancel_pending_callback_targets_its_exact_admission(continuation, monkeypatch):
+    from contextlib import asynccontextmanager
+    c = continuation
+    prepared = intent(c)
+    accepted = admit(c)
+    close(c)
+    c[0].watch('owner', 'basic', 'default')
+    seen = []
+
+    class Gateway:
+        async def rpc(self, method, **params):
+            seen.append((method, params))
+            if method == 'prompt.receipt':
+                return {'admission_id': accepted['admission_id'], 'status': 'queued', 'ref': {'session_id': 'native-stored'}}
+            if method == 'prompt.cancel':
+                return {'admission_id': accepted['admission_id'], 'status': 'terminal', 'outcome': 'cancelled'}
+            return {}
+
+    @asynccontextmanager
+    async def fake_client(request, profile, left):
+        assert profile == 'default'
+        yield Gateway()
+
+    monkeypatch.setattr(sys.modules['beacon_canonical_transport'], 'session_client', fake_client)
+    response = c[1].post('/api/plugins/beacon/mobile/callback-jobs/' + prepared['job_id'] + '/cancel')
+    assert response.status_code == 200, response.text
+    assert response.json()['cancelled'] is True
+    assert [method for method, _ in seen if method == 'prompt.cancel'] == ['prompt.cancel']
+    assert next(params for method, params in seen if method == 'prompt.cancel')['admission_id'] == accepted['admission_id']
+    result = row(c)
+    assert result['status'] == 'cancelled' and not result['callback'] and result['intent_callback'] and result['callback_consent'] == 'declined'
+    again = c[1].post('/api/plugins/beacon/mobile/callback-jobs/' + prepared['job_id'] + '/cancel')
+    assert again.status_code == 200 and again.json()['cancelled'] is True
+    assert [method for method, _ in seen if method == 'prompt.cancel'] == ['prompt.cancel']
+
+
+def test_cancel_of_an_already_cancelled_callback_is_idempotent_without_calling_hermes(continuation, monkeypatch):
+    from contextlib import asynccontextmanager
+    c = continuation
+    prepared = intent(c)
+    admit(c)
+    close(c)
+    c[0].watch('owner', 'basic', 'default')
+    with c[0].mobile.connect() as conn:
+        conn.execute("UPDATE jobs SET status='cancelled' WHERE id=?", (prepared['job_id'],))
+    seen = []
+
+    class Gateway:
+        async def rpc(self, method, **params):
+            seen.append(method)
+            return {}
+
+    @asynccontextmanager
+    async def fake_client(request, profile, left):
+        yield Gateway()
+
+    monkeypatch.setattr(sys.modules['beacon_canonical_transport'], 'session_client', fake_client)
+    response = c[1].post('/api/plugins/beacon/mobile/callback-jobs/' + prepared['job_id'] + '/cancel')
+    assert response.status_code == 200, response.text
+    assert response.json()['cancelled'] is True
+    assert response.headers.get('cache-control') == 'no-store'
+    assert not seen
+
+
+def test_owner_cancel_running_callback_accepts_a_started_receipt(continuation, monkeypatch):
+    from contextlib import asynccontextmanager
+    c = continuation
+    prepared = intent(c)
+    accepted = admit(c)
+    close(c)
+    c[0].watch('owner', 'basic', 'default')
+
+    class Gateway:
+        async def rpc(self, method, **params):
+            if method == 'prompt.receipt':
+                return {'admission_id': accepted['admission_id'], 'status': 'started', 'ref': {'session_id': 'native-stored'}}
+            if method == 'prompt.cancel':
+                return {'admission_id': accepted['admission_id'], 'status': 'started'}
+            return {}
+
+    @asynccontextmanager
+    async def fake_client(request, profile, left):
+        yield Gateway()
+
+    monkeypatch.setattr(sys.modules['beacon_canonical_transport'], 'session_client', fake_client)
+    response = c[1].post('/api/plugins/beacon/mobile/callback-jobs/' + prepared['job_id'] + '/cancel')
+    assert response.status_code == 200, response.text
+    assert response.json()['cancelled'] is True
+    result = row(c)
+    assert result['status'] == 'cancelled' and not result['callback'] and result['callback_consent'] == 'declined'
+    pending = c[1].get('/api/plugins/beacon/mobile/calls').json()['pending_callbacks']
+    assert prepared['job_id'] not in {item['job_id'] for item in pending}
+
+
+def test_callback_cancel_rejects_other_profile_and_mismatched_admission(continuation, monkeypatch):
+    from contextlib import asynccontextmanager
+    c = continuation
+    prepared = intent(c)
+    admit(c)
+    close(c)
+    c[0].watch('owner', 'basic', 'default')
+    seen = []
+    valid = False
+
+    class Gateway:
+        async def rpc(self, method, **params):
+            seen.append(method)
+            if method == 'prompt.receipt':
+                return {'admission_id': row(c)['admission'] if valid else 'different', 'status': 'queued', 'ref': {'session_id': 'native-stored'}}
+            if method == 'prompt.cancel':
+                return {'admission_id': row(c)['admission'], 'status': 'terminal', 'outcome': 'cancelled'}
+            return {}
+
+    @asynccontextmanager
+    async def fake_client(request, profile, left):
+        yield Gateway()
+
+    monkeypatch.setattr(sys.modules['beacon_canonical_transport'], 'session_client', fake_client)
+    before = row(c)
+    with c[0].mobile.connect() as conn:
+        conn.execute("UPDATE jobs SET profile='other' WHERE id=?", (prepared['job_id'],))
+    url = '/api/plugins/beacon/mobile/callback-jobs/' + prepared['job_id'] + '/cancel'
+    assert c[1].post(url).status_code == 404
+    assert not seen
+    with c[0].mobile.connect() as conn:
+        conn.execute("UPDATE jobs SET profile='default' WHERE id=?", (prepared['job_id'],))
+    assert c[1].post(url).status_code == 503
+    assert 'prompt.cancel' not in seen
+    result = row(c)
+    assert result == before and result['callback'] == 1 and result['callback_consent'] != 'declined'
+    pending = c[1].get('/api/plugins/beacon/mobile/calls').json()['pending_callbacks']
+    assert next(item for item in pending if item['job_id'] == prepared['job_id'])['cancel_unconfirmed'] is False
+    valid = True
+    assert c[1].post(url).json()['cancelled'] is True
+
+
 def test_intent_delayed_linkage_after_closed_call(continuation):
     c = continuation
     intent(c)

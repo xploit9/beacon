@@ -40,7 +40,7 @@ class RealtimeProvidersTest {
         val grok = GrokWire.request(xaiKey, "grok-voice-think-fast-2.0")
         val grokRequest=grok.rawRequest()
         assertEquals("https",grokRequest.url.scheme)
-        assertEquals("api.x.ai",grokRequest.url.host)
+        assertEquals("api.grok.com",grokRequest.url.host)
         assertEquals("/v1/realtime",grokRequest.url.encodedPath)
         assertEquals("grok-voice-think-fast-2.0",grokRequest.url.queryParameter("model"))
         assertEquals("Bearer $xaiKey", grokRequest.header("Authorization"))
@@ -48,6 +48,7 @@ class RealtimeProvidersTest {
         assertFalse(grok.toString().contains(xaiKey))
         assertFalse(runCatching { GrokWire.request(xaiKey,"invalid model") }.exceptionOrNull()?.message.orEmpty().contains(xaiKey))
         for(request in listOf(GrokWire.modelRequest(xaiKey),GrokWire.voiceRequest(xaiKey))) {
+            assertEquals("api.grok.com",request.rawRequest().url.host)
             assertEquals("Bearer $xaiKey",request.rawRequest().header("Authorization"))
             assertFalse(request.rawRequest().url.toString().contains(xaiKey))
             assertFalse(request.toString().contains(xaiKey))
@@ -77,8 +78,8 @@ class RealtimeProvidersTest {
               {"name":"models/gemini-3.8-flash","supportedGenerationMethods":["generateContent"]}
             ]}
         """)))
-        // Transcription, translation and robotics models list bidiGenerateContent too but cannot hold a call.
-        assertEquals(listOf("models/gemini-3.8-live", "models/gemini-3.1-flash-live-preview"), GeminiWire.models(JSONObject("""
+        assertEquals(listOf("models/gemini-3.8-live", "models/gemini-3.5-transcribe-live", "models/gemini-3.5-live-translate-preview",
+            "models/gemini-er-2-streaming-preview", "models/gemini-3.1-flash-live-preview"), GeminiWire.models(JSONObject("""
             {"models":[
               {"name":"models/gemini-3.8-live","supportedGenerationMethods":["bidiGenerateContent"]},
               {"name":"models/gemini-3.5-transcribe-live","displayName":"Gemini 3.5 Transcribe Live","supportedGenerationMethods":["bidiGenerateContent"]},
@@ -87,28 +88,33 @@ class RealtimeProvidersTest {
               {"name":"models/gemini-3.1-flash-live-preview","supportedGenerationMethods":["bidiGenerateContent"]}
             ]}
         """)))
-        assertEquals(listOf("Puck"), GeminiWire.voices(JSONObject("""
+        assertEquals(listOf("Puck", "voice_custom"), GeminiWire.voices(JSONObject("""
             {"voices":[
               {"id":"Puck","type":"prebuilt","display_name":"Puck"},
               {"id":"voice_custom","type":"prompted","display_name":"Custom"}
             ]}
         """)))
-        // The prebuilt list also carries locale variants and lowercase copies that Live does not take as voice names.
-        assertEquals(listOf("Puck", "Aoede"), GeminiWire.voices(JSONObject("""
+        assertEquals(listOf("Puck", "aoede", "Aoede", "ar-001-advisor-1", "puck"), GeminiWire.voices(JSONObject("""
             {"voices":[
               {"id":"Puck","type":"prebuilt"}, {"id":"aoede","type":"prebuilt"}, {"id":"Aoede","type":"prebuilt"},
               {"id":"ar-001-advisor-1","type":"prebuilt"}, {"id":"puck","type":"prebuilt"}
             ]}
         """)))
-        assertEquals(listOf("grok-voice-latest", "grok-voice-think-fast-2.0"), GrokWire.models(JSONObject("""
-            {"data":[{"id":"grok-voice-latest"},{"id":"grok-voice-think-fast-2.0"},{"id":"grok-4.7"}]}
-        """)))
+        assertEquals("en-US", GeminiWire.voiceRequest("fixture-key", "more+").rawRequest().url.queryParameter("language_code"))
+        assertEquals("more+", GeminiWire.voiceRequest("fixture-key", "more+").rawRequest().url.queryParameter("page_token"))
+        assertEquals("Clear voice", GeminiWire.voiceStyles(JSONObject("""{"voices":[{"id":"aurora-1","description":"Clear, with a crisp sound"}]}""")).getValue("aurora-1"))
+        assertEquals("Futuristic", GeminiWire.voiceStyles(JSONObject("""{"voices":[{"id":"aurora-1","description":"Futuristic and clear"}]}""")).getValue("aurora-1"))
+        assertEquals(listOf("grok-voice-latest", "grok-voice-think-fast-2.0", "grok-4.7", "branded-model-7", "grok-voice-next"), GrokWire.modelInventory(JSONObject("""
+            {"data":[{"id":"grok-voice-latest"},{"id":"grok-voice-think-fast-2.0"},{"id":"grok-4.7"},
+                      {"id":"branded-model-7", "aliases":["grok-voice-next"]}]}
+        """)).first)
         assertEquals(listOf("ara", "eve"), GrokWire.voices(JSONObject("""
             {"voices":[{"voice_id":"ara","name":"Ara"},{"voice_id":"eve","name":"Eve"}]}
         """)))
-        assertEquals(listOf("gpt-realtime-2.1", "gpt-realtime-2.1-mini"), OpenAiWire.models(JSONObject("""
-            {"data":[{"id":"gpt-realtime-2.1"},{"id":"gpt-realtime-2.1-mini"},{"id":"gpt-5.4"}]}
-        """)))
+        val openAi = JSONObject("""{"data":[{"id":"gpt-realtime-2.1"},{"id":"gpt-realtime-2.1-mini"},{"id":"gpt-5.4"}]}""")
+        assertEquals(listOf("gpt-realtime-2.1", "gpt-realtime-2.1-mini", "gpt-5.4"), OpenAiWire.models(openAi))
+        // A text model stays pickable, but Newest never lands on it.
+        assertEquals(setOf("gpt-5.4"), dev.hermes.android.ui.providerVoiceCatalog("openai", openAi, JSONObject()).specialModels())
     }
 
     @Test fun openAiSessionAndFunctionCallReceiptUseTheExistingHermesToolBridge() {
@@ -183,9 +189,11 @@ class RealtimeProvidersTest {
         assertEquals("default", create.getString("profile"))
         assertEquals("session-1", create.getString("conversation_id"))
         assertFalse(create.has("api_key")); assertFalse(create.has("token"))
+        assertFalse("a phone-key OpenAI call asks for no token", create.has("voice_token"))
         val answer = phoneKeyAnswerBody("grok")
         assertEquals("grok", answer.getString("voice_provider")); assertTrue(answer.getBoolean("client_key"))
         assertFalse(answer.has("api_key")); assertFalse(answer.has("token"))
+        assertFalse(answer.has("voice_token"))
     }
 
     @Test fun openAiCaptureUsesAveraged48To24KhzPcmDecimationAcrossChunkBoundaries() {
@@ -231,7 +239,7 @@ class RealtimeProvidersTest {
         assertEquals(VoiceProviderTestResult.ProviderError, classifyVoiceProviderClose(1008, "models/gemini-x is not found"))
         assertEquals("Gemini didn't accept the API key. Check it in Settings › Voice & calls.",
             providerRejectionMessage("gemini", "API key not valid. Please pass a valid API key."))
-        assertEquals("Grok couldn't start the call. Choose another model in Settings › Voice & calls.",
+        assertEquals("Grok couldn't start the call. Try again.",
             providerRejectionMessage("grok", "unknown model"))
     }
 }

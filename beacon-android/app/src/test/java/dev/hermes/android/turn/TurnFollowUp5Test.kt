@@ -15,6 +15,7 @@ import dev.hermes.android.releaseTerminalChat
 import dev.hermes.android.retainUnconfirmedReply
 import dev.hermes.android.sealedPlaces
 import dev.hermes.android.ui.ToolOutcome
+import dev.hermes.android.ui.isCutInterruptedToolResult
 import dev.hermes.android.ui.isInterruptedToolResult
 import dev.hermes.android.ui.toolOutcome
 import dev.hermes.android.ui.toolOutcomeLabel
@@ -208,6 +209,24 @@ class TurnFollowUp5Test {
         assertFalse(isInterruptedToolResult(null))
         assertEquals(ToolOutcome.Completed, toolOutcome("terminal", "", false, """{"output": "total 0", "exit_code": 0}""", explicitCompletion = true, streaming = false))
         assertEquals(ToolOutcome.Failed, toolOutcome("terminal", "", true, """{"output": "boom", "exit_code": 1}""", explicitCompletion = true, streaming = false))
+    }
+
+    @Test fun aCutPreviewStillSaysTheCallWasStopped() {
+        // Row 185: a 2,048-character preview keeps the fields but not the marker line, so the fields themselves say it was stopped.
+        assertEquals(ToolOutcome.Stopped, toolOutcome("execute_code", "", false, """{"status": "interrupted", "output": "line one"}""", explicitCompletion = true, streaming = false, cut = true))
+        assertEquals(ToolOutcome.Stopped, toolOutcome("terminal", "", false, """{"output": "line one", "exit_code": 130, "error": null}""", explicitCompletion = true, streaming = false, cut = true))
+        assertTrue(isCutInterruptedToolResult("execute_code", """{"status": "interrupted"}"""))
+        assertTrue(isCutInterruptedToolResult("terminal", """{"output": "x", "exit_code": 130}"""))
+        // Hermes gives -1 for a timeout and a crash as well, so it says nothing about a stop.
+        assertFalse(isCutInterruptedToolResult("terminal", """{"output": "x", "exit_code": -1}"""))
+        assertFalse(isCutInterruptedToolResult("terminal", """{"output": "x", "exit_code": 1}"""))
+        assertFalse(isCutInterruptedToolResult("execute_code", """{"status": "ok", "output": "x"}"""))
+        assertFalse(isCutInterruptedToolResult("read_file", """{"exit_code": 130}"""))
+        assertFalse(isCutInterruptedToolResult("terminal", null))
+        // A whole row that chose 130 by itself keeps today's line: only a cut one is read this way.
+        assertEquals(ToolOutcome.Completed, toolOutcome("terminal", "", false, """{"output": "bye", "exit_code": 130}""", explicitCompletion = true, streaming = false))
+        // The whole text, once read, still wins: its own marker line is the certain evidence.
+        assertEquals(ToolOutcome.Completed, toolOutcome("terminal", "", false, """{"output": "bye", "exit_code": 0}""", explicitCompletion = true, streaming = false, cut = true))
     }
 
     @Test fun stoppedIsInEveryLanguage() {

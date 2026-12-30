@@ -1,10 +1,12 @@
 """The dashboard restart helper, against a fake machine: processes, ports, a supervisor and a clock that only moves when it sleeps."""
+from concurrent.futures import ThreadPoolExecutor
 import importlib.util
 import json
 import os
 from pathlib import Path
 import subprocess
 import sys
+import time
 
 import pytest
 
@@ -352,6 +354,29 @@ def test_public_status_names_only_what_is_known(scene):
     assert dr.public_status(done, 'abc')['pid'] == 77
 
 
+def test_serving_dashboard_probe_uses_its_own_manifest_scope(monkeypatch):
+    class Installer:
+        PROBE_ROUTE = '/api/plugins/beacon/manifest'
+
+        @staticmethod
+        def _route_status(url):
+            return 200 if url == f'http://127.0.0.1:49162{Installer.PROBE_ROUTE}' else 404
+
+    monkeypatch.setattr(dr, '_installer', Installer)
+    assert dr.Host.probe(None, 49162, None)
+
+
+def test_ephemeral_listener_is_left_running_before_restart_is_accepted(tmp_path):
+    host = FakeHost(tmp_path)
+    command = [*COMMAND[:-1], '0']
+    listener = host.add('python.exe', command, home=tmp_path, listens=49162, pid=os.getpid())
+    pending = []
+    payload, start = dr.begin(tmp_path, 49162, None, host=host, helper=pending.append)
+    assert payload == {'restart_started': False, 'restart_error_code': 'unsupported'}
+    assert start is None
+    assert not pending and not host.events and host.listeners(49162) == [listener]
+
+
 def test_begin_records_the_restart_but_stops_nothing(scene, tmp_path):
     host, spec, _ = scene
     host.add('python.exe', COMMAND, pid=os.getpid(), listens=None)
@@ -376,6 +401,16 @@ def test_begin_starts_while_hermes_is_busy_and_refuses_only_while_a_restart_runs
     assert start is None and again == {'restart_started': False, 'restart_error_code': 'in_progress', 'restart_id': payload['restart_id']}
     dr.write_status(dr.status_path(tmp_path), state='failed')
     assert dr.begin(tmp_path, PORT, 'default', host=host)[0]['restart_started'] is True
+
+
+def test_two_phones_asking_at_once_get_one_restart(scene, tmp_path, monkeypatch):
+    host, _, _ = scene
+    host.add('python.exe', COMMAND, pid=os.getpid())
+    flying = dr.in_flight
+    monkeypatch.setattr(dr, 'in_flight', lambda *found: (flying(*found), time.sleep(0.2))[0])
+    with ThreadPoolExecutor(2) as pool:
+        answers = list(pool.map(lambda _: dr.begin(tmp_path, PORT, 'default', host=host)[0], range(2)))
+    assert sorted(answer['restart_started'] for answer in answers) == [False, True]
 
 
 def test_a_failed_hand_off_is_recorded(scene, tmp_path):

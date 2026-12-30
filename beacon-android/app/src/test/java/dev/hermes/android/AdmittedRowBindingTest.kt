@@ -3,6 +3,8 @@ package dev.hermes.android
 import dev.hermes.android.core.QueuedMessage
 import dev.hermes.android.core.copy
 import dev.hermes.android.core.json
+import dev.hermes.android.core.string
+import dev.hermes.android.data.nativeSettledTurn
 import dev.hermes.android.ui.SendTick
 import dev.hermes.android.ui.historySendTick
 import dev.hermes.android.ui.localSendTick
@@ -10,6 +12,7 @@ import org.json.JSONArray
 import org.json.JSONObject
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertSame
 import org.junit.Assert.assertTrue
@@ -29,6 +32,17 @@ class AdmittedRowBindingTest {
     private val earlier = listOf(row("1", "Earlier question"), row("2", "Earlier answer", "assistant"))
     private fun messages(rows: List<JSONObject>) = rows.mapIndexed { i, r -> Message.from(r, i, "chat-a") }
 
+    @Test fun aTimelineWithNoLocalBubbleKeepsTheSavedMessageList() {
+        val saved = messages(earlier + row("3", "Hello", stamp = "first"))
+        assertSame(saved, chatTimelineMessages(saved, emptyList()))
+        assertSame(saved, chatTimelineMessages(saved, listOf(copy("Later", "next", state = "queued"))))
+        assertSame(saved, chatTimelineMessages(saved, listOf(copy("Hello", "first"))))
+        val sent = copy("Another", "next")
+        val also = copy("And another", "last")
+        assertEquals(listOf("1", "2", "queued:${sent.id}", "queued:${also.id}", "3"),
+            chatTimelineMessages(saved, listOf(sent, also)).map { it.id })
+    }
+
     /** FU4's live case: a document's row carries Hermes' attachment note below the words, so no words pairing could find it; Hermes' stamp does. */
     @Test fun theRowHermesStampedIsTheCopysRowWhateverItsWordsSay() {
         val sent = copy("Synthetic document check", "phone-send-1").copy(attachments = listOf(json("name" to "Synthetic report.pdf", "mime" to "application/pdf")))
@@ -47,10 +61,89 @@ class AdmittedRowBindingTest {
     @Test fun theStampAsTextIsReadTheSameWay() {
         val sent = copy("Book the 11:45 instead", "phone-send-1")
         val saved = row("3", "Book the 11:45 instead").put("display_metadata", json("submission_id" to "phone-send-1", "gateway_input_owner" to "synthetic").toString())
-        assertEquals("phone-send-1", rowSubmissionId(saved))
+        assertEquals(listOf("phone-send-1"), rowSubmissionIds(saved))
         assertEquals(mapOf(sent.id to "3"), submittedRowPairs(listOf(sent), earlier + saved))
-        assertEquals("", rowSubmissionId(row("4", "No stamp")))
-        assertEquals("", rowSubmissionId(row("4", "Unreadable").put("display_metadata", "{not json")))
+        assertTrue(rowSubmissionIds(row("4", "No stamp")).isEmpty())
+        assertTrue(rowSubmissionIds(row("4", "Unreadable").put("display_metadata", "{not json")).isEmpty())
+    }
+
+    @Test fun oneJoinedRowBindsEveryWaitingMessageItNames() {
+        val waiting = listOf(copy("First joined message", "joined-1"), copy("Second joined message", "joined-2"), copy("Third joined message", "joined-3"))
+        val joined = row("3", waiting.joinToString("\n\n") { it.text }, stamp = "joined-1").apply {
+            put("platform_message_id", "admission-joined-1")
+            getJSONObject("display_metadata").put("submission_ids", JSONArray(listOf("joined-1", "joined-2", "joined-3")))
+        }
+        val rows = earlier + joined
+        assertEquals(mapOf("copy-joined-1" to "3", "copy-joined-2" to "3", "copy-joined-3" to "3"), submittedRowPairs(waiting, rows))
+        assertEquals(listOf("joined-1", "joined-2", "joined-3"), rowSubmissionIds(joined))
+        assertEquals(listOf("joined-2"), rowSubmissionIds(joined.copy().apply {
+            put("display_metadata", json("submission_ids" to JSONArray(listOf("joined-2"))))
+        }))
+    }
+
+    @Test fun aJoinedRowBindsOnlyTheSubmissionsItNames() {
+        val waiting = listOf(copy("First joined message", "joined-1"), copy("Second joined message", "joined-2"), copy("Unlisted message", "joined-4"))
+        val joined = row("3", "First joined message\n\nSecond joined message", stamp = "joined-1").apply {
+            put("platform_message_id", "admission-joined-1")
+            getJSONObject("display_metadata").put("submission_ids", JSONArray(listOf("joined-1", "joined-2")))
+        }
+        assertEquals(mapOf("copy-joined-1" to "3", "copy-joined-2" to "3"), submittedRowPairs(waiting, earlier + joined))
+        assertTrue(attachmentRecordFitsRow(json("submission_id" to "joined-2"), joined))
+        assertFalse(attachmentRecordFitsRow(json("submission_id" to "joined-4"), joined))
+        assertEquals("3", savedSendRow(earlier + joined, "joined-2", "", ""))
+        assertNull(savedSendRow(earlier + joined, "joined-4", "", ""))
+        assertEquals(emptyMap<String, String>(), submittedRowPairs(listOf(waiting[2]), earlier + joined))
+        val single = row("4", "Single", stamp = "single-1").put("platform_message_id", "another-admission")
+        assertNull(savedSendRow(earlier + single, "single-1", "admission-single-1", ""))
+    }
+
+    /** r29: every member of a Hermes-joined row is that row the moment it is drawn: no copy of messages 2..n shows as a second bubble beside it. */
+    @Test fun aJoinedRowIsTheRowOfEveryMemberCopyAtOnce() {
+        val waiting = listOf(copy("First joined message", "joined-1"), copy("Second joined message", "joined-2"), copy("Third joined message", "joined-3"))
+        val joined = row("3", waiting.joinToString("\n\n") { it.text }, stamp = "joined-1").apply {
+            put("platform_message_id", "admission-joined-1")
+            getJSONObject("display_metadata").put("submission_ids", JSONArray(listOf("joined-1", "joined-2", "joined-3")))
+        }
+        val rows = messages(earlier + joined)
+        assertEquals("every joined member is already Hermes' row", emptyList<String>(), localCopies(rows, waiting).map { it.id })
+        val other = copy("Not in that row", "joined-4")
+        assertEquals(listOf(other.id), localCopies(rows, waiting + other).map { it.id })
+    }
+
+    @Test fun eachJoinedMessageEndsByItsOwnTerminalReceipt() {
+        val waiting = listOf(copy("First joined message", "joined-1"), copy("Second joined message", "joined-2"), copy("Third joined message", "joined-3"))
+        val joined = row("3", waiting.joinToString("\n\n") { it.text }, stamp = "joined-1").apply {
+            put("platform_message_id", "admission-joined-1")
+            getJSONObject("display_metadata").put("submission_ids", JSONArray(listOf("joined-1", "joined-2", "joined-3")))
+        }
+        val rows = earlier + joined + row("4", "Joined reply", "assistant")
+        val named = waiting.map { namedCopy(it, "3") }
+        val turn = json("complete" to true, "user_row_id" to 3, "final_assistant_row_id" to 4,
+            "row_ids" to JSONArray(listOf(3, 4)), "user_row_ids" to JSONArray(listOf(3)))
+        for (item in named) {
+            val receipt = json("status" to "terminal", "outcome" to "completed", "admission_id" to item.admissionId,
+                "result" to json("persisted_turn" to turn))
+            val proof = requireNotNull(nativeSettledTurn(receipt, item.submissionId))
+            assertEquals(item.submissionId, proof.string("submission_id"))
+            receipt.put("_confirmed_persisted_input", proof).put("_confirmed_persisted_turn", proof)
+            val settled = requireNotNull(boundQueuedInput(item, receipt, rows, named))
+            assertFalse(settled.notSent()); assertFalse(settled.inBox())
+            assertEquals("3", completedQueuedInputRow(settled, receipt, rows, rows, named))
+        }
+    }
+
+    @Test fun theHeadDoneEventClosesTheJoinedStreamWhileALaterShownMemberEndsByItsReceipt() {
+        val waiting = listOf(copy("First joined message", "joined-1"), copy("Second joined message", "joined-2"), copy("Third joined message", "joined-3"))
+        val first = waiting.first(); val last = waiting.last()
+        val completion = json("admission_id" to first.admissionId, "status" to "complete", "persisted_turn" to json(
+            "complete" to true, "submission_id" to first.submissionId, "user_row_id" to 3, "final_assistant_row_id" to 4,
+            "row_ids" to JSONArray(listOf(3, 4)), "user_row_ids" to JSONArray(listOf(3))))
+        assertNotNull(doneEventReceipt(completion, TurnIdentity(first.submissionId, first.admissionId), "runtime-1"))
+        assertNull("a later member is not named by the head's done event",
+            doneEventReceipt(completion, TurnIdentity(last.submissionId, last.admissionId), "runtime-1"))
+        val (item, identity) = finishedTurnIdentity(waiting, completion, last.submissionId, last.admissionId)
+        assertSame(first, item)
+        assertEquals(TurnIdentity(first.submissionId, first.admissionId), identity)
     }
 
     @Test fun nothingIsGuessed() {

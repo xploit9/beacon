@@ -15,9 +15,17 @@ import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
+import org.junit.runner.RunWith
+import org.junit.runners.Parameterized
 
 /** The Stop action's request, receipt and refresh, against synthetic Hermes answers only. */
-class BackgroundStopTest {
+@RunWith(Parameterized::class)
+class BackgroundStopTest(private val canonical: Boolean) {
+    companion object {
+        @Parameterized.Parameters(name = "canonical={0}")
+        @JvmStatic fun authorityModes() = listOf(true, false)
+    }
+
     private fun item(id: String, status: String, title: String = "synthetic work") =
         BackgroundActivityItem(id, if (id.startsWith("agent:")) "Background agent" else "Background process", title, status)
 
@@ -73,7 +81,7 @@ class BackgroundStopTest {
     }
 
     @Test(timeout = 30_000) fun stopSendsHermesOwnProcessKillAndSettlesTheSheet() = runBlocking {
-        BackgroundActivityFixture().use { fixture ->
+        BackgroundActivityFixture(canonical = canonical).use { fixture ->
             fixture.onStop = { method, _ ->
                 if (method == "process.kill") fixture.processes["runtime-b"] = json("processes" to JSONArray().put(json(
                     "session_id" to "process-b", "command" to "synthetic build", "status" to "exited", "exit_code" to 1,
@@ -86,10 +94,10 @@ class BackgroundStopTest {
             val outcome = stopBackgroundActivity(fixture.client, "default", "stored-b", row, before)
             assertEquals("", outcome.failure)
             val sent = fixture.requests.single { it.first == "process.kill" }
-            assertEquals("runtime-b", sent.second.getString("session_id"))
+            assertEquals(fixture.sessionId("stored-b"), sent.second.getString("session_id"))
             assertEquals("process-b", sent.second.getString("process_id"))
             assertEquals("default", sent.second.getString("profile"))
-            assertEquals("the sheet's runtime is used, with no read before the kill", 1, fixture.requests.count { it.first == "session.active_list" })
+            assertEquals("the sheet's runtime is used, with no read before the kill", if (canonical) 0 else 1, fixture.requests.count { it.first == "session.active_list" })
             assertEquals("the receipt settles the row; the poll refreshes later", listsBefore, fixture.requests.count { it.first == "process.list" })
             assertEquals("Stopped", outcome.activity?.items?.single()?.status)
             assertFalse(outcome.activity?.working ?: true)
@@ -99,7 +107,7 @@ class BackgroundStopTest {
     }
 
     @Test(timeout = 30_000) fun aRefusedKillKeepsTheRowRunningAndSaysSo() = runBlocking {
-        BackgroundActivityFixture().use { fixture ->
+        BackgroundActivityFixture(canonical = canonical).use { fixture ->
             fixture.killReply = json("status" to "error", "error" to "Kill incomplete: 1 process(es) still alive", "process_running" to true)
             val row = fetchBackgroundActivity(fixture.client, "default", "stored-b").items.single()
             val outcome = stopBackgroundActivity(fixture.client, "default", "stored-b", row)
@@ -111,7 +119,7 @@ class BackgroundStopTest {
     }
 
     @Test(timeout = 30_000) fun aListSampledBeforeStopCannotReviveTheStoppedRow() = runBlocking {
-        BackgroundActivityFixture().use { fixture ->
+        BackgroundActivityFixture(canonical = canonical).use { fixture ->
             val client = fixture.client
             val session = "stored-b"
             var shown = fetchBackgroundActivity(client, "default", session)
@@ -143,7 +151,7 @@ class BackgroundStopTest {
     }
 
     @Test(timeout = 30_000) fun aProcessHermesNoLongerOwnsIsTreatedAsGone() = runBlocking {
-        BackgroundActivityFixture().use { fixture ->
+        BackgroundActivityFixture(canonical = canonical).use { fixture ->
             fixture.processes["runtime-b"] = json("processes" to JSONArray())
             fixture.stopError = json("code" to 4044, "message" to "no such process: process-b")
             val row = BackgroundActivityItem("process:process-b", "Background process", "synthetic build", "Running")
@@ -155,19 +163,21 @@ class BackgroundStopTest {
     }
 
     @Test(timeout = 30_000) fun aCanonicalProcessThatLeftTheRegistryIsTreatedAsGone() = runBlocking {
-        BackgroundActivityFixture().use { fixture ->
+        BackgroundActivityFixture(canonical = canonical).use { fixture ->
             fixture.processes["runtime-b"] = json("processes" to JSONArray())
             fixture.stopError = json("code" to 4001, "message" to "process_not_found")
             val row = BackgroundActivityItem("process:process-b", "Background process", "synthetic build", "Running")
             val outcome = stopBackgroundActivity(fixture.client, "default", "stored-b", row)
             assertEquals("Hermes said the process is no longer live, not a refusal", "", outcome.failure)
+            assertEquals(fixture.sessionId("stored-b"), fixture.requests.single { it.first == "process.kill" }.second.getString("session_id"))
+            assertEquals(if (canonical) 0 else 1, fixture.requests.count { it.first == "session.active_list" })
             assertNotNull(outcome.activity)
             assertTrue(outcome.activity?.items.orEmpty().isEmpty())
         }
     }
 
     @Test(timeout = 30_000) fun aStaleRuntimeIsNotClaimedAsAFinishedProcess() = runBlocking {
-        BackgroundActivityFixture().use { fixture ->
+        BackgroundActivityFixture(canonical = canonical).use { fixture ->
             fixture.stopError = json("code" to 4001, "message" to "session not found")
             val row = BackgroundActivityItem("process:process-b", "Background process", "synthetic build", "Running")
             val outcome = stopBackgroundActivity(fixture.client, "default", "stored-b", row)
@@ -177,7 +187,7 @@ class BackgroundStopTest {
     }
 
     @Test(timeout = 30_000) fun aChildThatEndedBeforeTheInterruptIsTreatedAsGoneAndRefreshed() = runBlocking {
-        BackgroundActivityFixture().use { fixture ->
+        BackgroundActivityFixture(canonical = canonical).use { fixture ->
             fixture.interruptReply = json("found" to false)
             fixture.onStop = { method, _ ->
                 if (method == "subagent.interrupt") fixture.rosters["runtime-a"] = json("subagents" to JSONArray().put(json(
@@ -194,7 +204,7 @@ class BackgroundStopTest {
     }
 
     @Test(timeout = 30_000) fun aRunningAgentIsCancelledThroughSubagentInterrupt() = runBlocking {
-        BackgroundActivityFixture().use { fixture ->
+        BackgroundActivityFixture(canonical = canonical).use { fixture ->
             fixture.onStop = { method, _ ->
                 if (method == "subagent.interrupt") fixture.rosters["runtime-a"] = json("subagents" to JSONArray().put(json(
                     "subagent_id" to "worker-a", "goal" to "Check synthetic notes", "status" to "completed", "started_at" to 100)))
@@ -205,7 +215,7 @@ class BackgroundStopTest {
             val outcome = stopBackgroundActivity(fixture.client, "default", "stored-a", row, before)
             assertEquals("", outcome.failure)
             val sent = fixture.requests.single { it.first == "subagent.interrupt" }
-            assertEquals("runtime-a", sent.second.getString("session_id"))
+            assertEquals(fixture.sessionId("stored-a"), sent.second.getString("session_id"))
             assertEquals("worker-a", sent.second.getString("subagent_id"))
             assertEquals("Cancelled", outcome.activity?.items?.single()?.status)
             assertFalse(outcome.activity?.working ?: true)

@@ -14,33 +14,55 @@ import androidx.compose.material3.lightColorScheme
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
+import androidx.compose.runtime.mutableStateListOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.semantics.SemanticsProperties
+import androidx.compose.ui.semantics.LiveRegionMode
+import androidx.compose.ui.semantics.getOrNull
 import androidx.compose.ui.test.SemanticsMatcher
 import androidx.compose.ui.test.assert
 import androidx.compose.ui.test.assertContentDescriptionEquals
+import androidx.compose.ui.test.assertHeightIsAtLeast
 import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.assertTextEquals
+import androidx.compose.ui.test.click
 import androidx.compose.ui.test.isDialog
 import androidx.compose.ui.test.junit4.createAndroidComposeRule
 import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.onNodeWithText
+import androidx.compose.ui.test.onRoot
 import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.performTextInput
+import androidx.compose.ui.test.performTouchInput
 import androidx.compose.ui.semantics.SemanticsActions
 import androidx.compose.ui.text.TextLayoutResult
 import androidx.compose.ui.text.input.TextFieldValue
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.SavedStateHandle
+import androidx.lifecycle.ViewModelProvider
+import androidx.lifecycle.ViewModelStore
+import androidx.lifecycle.viewmodel.initializer
+import androidx.lifecycle.viewmodel.viewModelFactory
+import dev.hermes.android.AppState
+import dev.hermes.android.BeaconApplication
+import dev.hermes.android.BeaconViewModel
+import dev.hermes.android.CardMoveProbe
+import dev.hermes.android.core.Scope
 import dev.hermes.android.ui.LocalAssistantName
+import dev.hermes.android.ui.awaitCallCardStill
+import dev.hermes.android.voice.CallState
 import dev.hermes.android.voice.CallToolApproval
 import dev.hermes.android.voice.PhoneApprovalText
+import dev.hermes.android.voiceKeySetupPage
+import kotlinx.coroutines.flow.MutableStateFlow
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertTrue
 import org.junit.Rule
@@ -60,6 +82,15 @@ class AssistLiveUiTest {
     private var phoneLocked = false
     // The overlay's lock flag, as the controller keeps it: state, so the live block follows a lock or an unlock at once.
     private var lockedNow by mutableStateOf(false)
+    private var unlockLine by mutableStateOf(false)
+    private var unlocks = 0
+    private var unreachable by mutableStateOf(false)
+    private var held by mutableStateOf(false)
+    private var refused by mutableStateOf("")
+    private var resumes = 0
+    // The request as the call keeps it, and how it shows: a countdown that stops goes from the first, an unlock changes the second.
+    private var kept by mutableStateOf<CallToolApproval?>(null)
+    private var showing by mutableStateOf(ApprovalShow.None)
     // The phone's elapsed clock when the card was asked; the test clock starts there and moves with the compose clock.
     private val asked = 100_000L
 
@@ -84,6 +115,8 @@ class AssistLiveUiTest {
         height: Dp? = null,
         scheme: ColorScheme = darkColorScheme(),
     ) {
+        kept = approval
+        showing = show
         compose.mainClock.autoAdvance = false
         compose.setContent {
             MaterialTheme(colorScheme = scheme) {
@@ -93,7 +126,9 @@ class AssistLiveUiTest {
                     // A short screen is a column of that height: the overlay's stack must fit it, whatever the approval and captions need.
                     Column((if (height != null) Modifier.fillMaxWidth().height(height) else Modifier.fillMaxSize()).padding(16.dp),
                         verticalArrangement = Arrangement.spacedBy(10.dp, androidx.compose.ui.Alignment.Bottom)) {
-                        if (face != OrbFace.Talk) LiveAbovePill(captions, activity, approval, show, { answers += it }, now = { asked + compose.mainClock.currentTime }, locked = { phoneLocked }, phoneLocked = lockedNow)
+                        if (face != OrbFace.Talk) LiveAbovePill(captions, activity, kept, showing, { answers += it }, now = { asked + compose.mainClock.currentTime }, locked = { phoneLocked }, phoneLocked = lockedNow, onUnlock = { unlocks++ }, unlockLine = unlockLine,
+                            onResume = if (held) ({ resumes++ }) else null, refused = refused, unreachable = unreachable,
+                            onStop = { kept = kept?.let { it.copy(phone = it.phone?.copy(countdown = 0)) } })
                         Pill(PillInput(
                             state = AssistOverlayState(surface = if (face == OrbFace.Talk) OverlaySurface.Pill else OverlaySurface.Live, phase = OverlayPhase.Open),
                             draft = { draft }, onDraft = { draft = it }, screen = false, screenAttached = false, onAttach = {}, heardLevel = { 0f },
@@ -109,6 +144,34 @@ class AssistLiveUiTest {
 
     private fun top(tag: String) = compose.onNodeWithTag(tag).fetchSemanticsNode().boundsInRoot.top
     private fun bottom(tag: String) = compose.onNodeWithTag(tag).fetchSemanticsNode().boundsInRoot.bottom
+
+    /** Row 222: the overlay's Voice settings button lands on that page, and the failed call it came from no longer pulls the app to its chat. */
+    @Suppress("UNCHECKED_CAST")
+    @Test fun theVoiceSettingsHandOffOpensThePageAndClearsTheFailedCall() {
+        val app = compose.activity.application as BeaconApplication
+        check(!app.calls.state.value.active && app.calls.service == null) { "Never replace an active real call" }
+        val calls = app.calls.javaClass.getDeclaredField("_state").apply { isAccessible = true }.get(app.calls) as MutableStateFlow<CallState>
+        val owner = Scope("https://synthetic.example", "synthetic", "default", nativeProvider = "hermes-dashboard")
+        val store = ViewModelStore()
+        lateinit var vm: BeaconViewModel
+        try {
+            calls.value = CallState(callId = "refused", failureReason = "Your Gemini credits ran out.", conversationScope = owner.session("chat"))
+            compose.runOnUiThread {
+                vm = ViewModelProvider(store, viewModelFactory { initializer { BeaconViewModel(app, SavedStateHandle()) } })[BeaconViewModel::class.java]
+                BeaconViewModel::class.java.getDeclaredField("originGeneration").apply { isAccessible = true }.set(vm, 100)
+                (BeaconViewModel::class.java.getDeclaredField("_ui").apply { isAccessible = true }.get(vm) as MutableStateFlow<AppState>).value =
+                    AppState(origin = owner.origin, owner = owner.owner, profile = owner.profile, authenticated = true, restoringSession = false)
+            }
+            val at = AssistGestures.take(AssistGestures.issue(target = AssistTarget(AssistPurpose.VoiceSettings)))
+            compose.setContent { AssistLaunchEffect(vm, at) {} }
+            compose.waitUntil(5_000) { vm.ui.value.tab == "More" }
+            assertEquals(voiceKeySetupPage(), vm.ui.value.morePage)
+            assertEquals("", app.calls.state.value.failureReason)
+        } finally {
+            calls.value = CallState()
+            compose.runOnUiThread { store.clear() }
+        }
+    }
 
     @Test fun theCaptionsSitDirectlyAboveTheTextBoxAndTheTextBoxStays() {
         show(activity = "Using Gmail…")
@@ -165,6 +228,25 @@ class AssistLiveUiTest {
         assertEquals(listOf("hello"), sent)
     }
 
+    @Test fun anOwnerCaptionKeepsItsComposeNodeWhenAnOlderReplyLeavesTheList() {
+        var captions by mutableStateOf(listOf(Caption(false, "Reply.", id = "a"), Caption(true, "Old words.", id = "b")))
+        compose.mainClock.autoAdvance = false
+        compose.setContent {
+            MaterialTheme(colorScheme = darkColorScheme()) {
+                CompositionLocalProvider(LocalAssistantName provides "Beacon") { LiveCaptions(captions, null) }
+            }
+        }
+        compose.mainClock.advanceTimeByFrame()
+        val before = compose.onNodeWithText("Old words.").fetchSemanticsNode()
+        assertEquals(LiveRegionMode.Polite, before.config.getOrNull(SemanticsProperties.LiveRegion))
+        assertEquals(null, compose.onNodeWithText("Reply.").fetchSemanticsNode().config.getOrNull(SemanticsProperties.LiveRegion))
+        captions = listOf(Caption(true, "Old words.", id = "b"), Caption(true, "New words.", id = "c"))
+        compose.mainClock.advanceTimeByFrame()
+        val after = compose.onNodeWithText("Old words.").fetchSemanticsNode()
+        assertEquals("the owner's row keeps its own Compose node", before.id, after.id)
+        assertEquals(LiveRegionMode.Polite, after.config.getOrNull(SemanticsProperties.LiveRegion))
+    }
+
     /** The activity line is read on the glass of the theme: its own accent on light, gold on dark. */
     private fun activityColor(): Color {
         val layouts = mutableListOf<TextLayoutResult>()
@@ -211,6 +293,52 @@ class AssistLiveUiTest {
         compose.mainClock.advanceTimeByFrame()
         compose.onNodeWithTag("assist-captions").assertDoesNotExist()
         compose.onNodeWithTag("assist-live-activity").assertDoesNotExist()
+    }
+
+    /** Row 497: a talk begun on the lock screen, or one the phone locks under, holds its words back. What brings them is one button, once. */
+    @Test fun whileTheLockHoldsTheWordsBackUnlockStandsThereAlone() {
+        lockedNow = true
+        show()
+        compose.onNodeWithTag("assist-live-unlock").assertIsDisplayed()
+        compose.runOnIdle { lockedNow = false }
+        compose.mainClock.advanceTimeByFrame()
+        compose.onNodeWithTag("assist-live-unlock").assertDoesNotExist()
+        compose.runOnIdle { lockedNow = true }
+        compose.mainClock.advanceTimeByFrame()
+        compose.onNodeWithTag("assist-live-unlock").assertIsDisplayed().assertHeightIsAtLeast(48.dp).assertTextEquals("Unlock").performClick()
+        assertEquals(1, unlocks)
+        compose.onNodeWithText("Unlock your phone first.").assertDoesNotExist()
+        for (other in listOf({ unlockLine = true }, { unlockLine = false; kept = countdown; showing = ApprovalShow.Locked })) {
+            compose.runOnIdle { other() }
+            compose.mainClock.advanceTimeByFrame()
+            compose.onNodeWithTag("assist-live-unlock").assertDoesNotExist()
+        }
+    }
+
+    /** Row 497: a talk on hold had nothing to tap here. */
+    @Test fun aTalkOnHoldOffersResumeInUnlocksPlace() {
+        held = true
+        show(status = "Call on hold")
+        compose.onNodeWithTag("assist-live-resume").assertIsDisplayed().assertHeightIsAtLeast(48.dp).performClick()
+        assertEquals(1, resumes)
+        compose.onNodeWithTag("assist-captions").assertIsDisplayed()
+        compose.runOnIdle { lockedNow = true; refused = "Couldn't resume the call." }
+        compose.mainClock.advanceTimeByFrame()
+        compose.onNodeWithTag("assist-live-unlock").assertDoesNotExist()
+        compose.onNodeWithTag("assist-live-resume").assertTextEquals("Couldn't resume the call.", "Resume").assertIsDisplayed()
+        compose.runOnIdle { lockedNow = false; kept = countdown; showing = ApprovalShow.Card }
+        compose.mainClock.advanceTimeByFrame()
+        compose.onNodeWithTag("assist-live-resume").assertDoesNotExist()
+    }
+
+    /** Row 497: "Personal info when locked" on, the lock itself hides nothing. */
+    @Test fun withPersonalInfoOnTheWordsShowOverTheLockScreen() {
+        phoneLocked = true
+        show(activity = "Using Gmail…")
+        compose.onNodeWithTag("assist-caption-owner").assertTextEquals("What is on today?")
+        compose.onNodeWithTag("assist-caption-reply").assertTextEquals("Two meetings, the first at nine.")
+        compose.onNodeWithTag("assist-live-activity").assertTextEquals("Using Gmail…")
+        compose.onNodeWithTag("assist-live-unlock").assertDoesNotExist()
     }
 
     @Test fun theLockedApprovalRowStaysWhileTheWordsAreHidden() {
@@ -282,12 +410,15 @@ class AssistLiveUiTest {
         assertEquals(listOf("approve"), answers)
     }
 
-    @Test fun leavingTheOverlayBeforeTheCountdownEndsAnswersNo() {
+    /** Row 497: the card itself never says no. Closing the overlay ends the talk he had there, and its request with it. */
+    @Test fun leavingTheOverlayDuringTheCountdownLeavesThePlainCard() {
         show(approval = countdown)
         compose.mainClock.advanceTimeBy(1_000)
         compose.activityRule.scenario.moveToState(Lifecycle.State.CREATED)
         compose.mainClock.advanceTimeBy(5_000)
-        assertEquals(listOf("deny"), answers)
+        compose.activityRule.scenario.moveToState(Lifecycle.State.RESUMED)
+        compose.mainClock.advanceTimeBy(5_000)
+        assertPlainCard("back at the overlay")
     }
 
     @Test fun aCardThatWaitedBeforeItWasDrawnShowsThePlainAllowAndDenyCardAndNeverCountsDown() {
@@ -299,32 +430,57 @@ class AssistLiveUiTest {
         compose.onNodeWithTag("assist-approval-deny").assertIsDisplayed()
         compose.mainClock.advanceTimeBy(10_000)
         assertEquals("no countdown ends by itself", emptyList<String>(), answers)
+        awaitCallCardStill()
         compose.onNodeWithTag("assist-approval-deny").performClick()
         assertEquals(listOf("deny"), answers)
     }
 
-    @Test fun lockingThePhoneDuringTheCountdownAnswersNoOnceAndPlacesNothing() {
-        show(approval = countdown)
-        compose.mainClock.advanceTimeBy(1_000)
-        assertEquals(emptyList<String>(), answers)
-        phoneLocked = true
-        compose.mainClock.advanceTimeBy(500)
-        assertEquals(listOf("deny"), answers)
-        compose.mainClock.advanceTimeBy(5_000)
-        assertEquals("one answer, and the countdown does not go on to place the call", listOf("deny"), answers)
+    private fun assertPlainCard(label: String) {
+        assertEquals("$label: nothing is answered", emptyList<String>(), answers)
+        compose.onNodeWithTag("phone-countdown-title").assertDoesNotExist()
+        compose.onNodeWithTag("assist-approval-allow").assertIsDisplayed()
+        compose.onNodeWithTag("assist-approval-deny").assertIsDisplayed()
     }
 
-    @Test fun aCountdownDrawnOnALockedPhoneNeverStarts() {
+    /** Row 497, "Personal info when locked" on: the lock is no answer, it leaves the plain card. */
+    @Test fun lockingThePhoneDuringTheCountdownLeavesThePlainCard() {
+        show(approval = countdown)
+        compose.mainClock.advanceTimeBy(1_000)
+        phoneLocked = true
+        compose.mainClock.advanceTimeBy(500)
+        assertPlainCard("locked")
+        phoneLocked = false
+        compose.mainClock.advanceTimeBy(10_000)
+        assertPlainCard("unlocked again")
+        awaitCallCardStill()
+        compose.onNodeWithTag("assist-approval-allow").performClick()
+        assertEquals(listOf("approve"), answers)
+    }
+
+    @Test fun aCountdownDrawnOnALockedPhoneIsThePlainCardAndItsTapCounts() {
         phoneLocked = true
         show(approval = countdown)
-        compose.mainClock.advanceTimeBy(500)
-        assertEquals(listOf("deny"), answers)
+        assertPlainCard("the first frame")
+        compose.mainClock.advanceTimeBy(10_000)
+        assertPlainCard("later")
+        awaitCallCardStill()
+        compose.onNodeWithTag("assist-approval-allow").performClick()
+        assertEquals(listOf("approve"), answers)
+    }
+
+    /** Row 497, "Personal info when locked" off: the unlock shows the call, it does not start its countdown. */
+    @Test fun afterTheUnlockACallAskedForOnTheLockedPhoneWaitsForTheTap() {
+        show(approval = countdown, show = ApprovalShow.Locked)
+        compose.mainClock.advanceTimeBy(1_000)
+        compose.runOnIdle { showing = ApprovalShow.Card }
+        compose.mainClock.advanceTimeBy(10_000)
+        assertPlainCard("after the unlock")
     }
 
     @Test fun aLongNoteOrMessageShowsWholeAndAllowAndDenyStayInReachUnderIt() {
         val note = (1..40).joinToString(" ") { "Bring signed form $it to the front desk." }.take(1000)
         show(approval = request.copy(phone = request.phone!!.copy(preview = note, details = "Tue 4 Nov 3:00 PM\nPlace: Clinic on the second floor")))
-        compose.onNodeWithTag("assist-approval-preview").assertTextEquals(note)
+        compose.onNodeWithTag("assist-approval-preview").assertTextEquals("\u2068$note\u2069")
         // Not one character is cut: every line the text needs is laid out, with no ellipsis, where the old card kept six.
         val layouts = mutableListOf<TextLayoutResult>()
         compose.onNodeWithTag("assist-approval-preview").fetchSemanticsNode().config[SemanticsActions.GetTextLayoutResult].action!!.invoke(layouts)
@@ -336,6 +492,7 @@ class AssistLiveUiTest {
         compose.onNodeWithTag("assist-approval-allow").assertIsDisplayed()
         assertTrue(bottom("assist-approval-allow") <= bottom("assist-approval") + 1f)
         assertTrue("the answers sit below the text", top("assist-approval-deny") >= bottom("assist-approval-action"))
+        awaitCallCardStill()
         compose.onNodeWithTag("assist-approval-allow").performClick()
         assertEquals(listOf("approve"), answers)
     }
@@ -366,7 +523,8 @@ class AssistLiveUiTest {
         assertTrue(bottom("assist-approval") <= top("assist-pill") + 1f)
         assertTrue(bottom("assist-approval-allow") <= bottom("assist-approval") + 1f)
         // The note is still whole: it scrolls inside the card.
-        compose.onNodeWithTag("assist-approval-preview").assertTextEquals(note)
+        compose.onNodeWithTag("assist-approval-preview").assertTextEquals("\u2068$note\u2069")
+        awaitCallCardStill()
         compose.onNodeWithTag("assist-approval-allow").performClick()
         assertEquals(listOf("approve"), answers)
     }
@@ -401,6 +559,18 @@ class AssistLiveUiTest {
         compose.onNodeWithTag("assist-approval-deny").assertIsDisplayed()
     }
 
+    @Test fun aPendingApprovalShowsTheLostLinkUntilHermesReturns() {
+        show(approval = request.copy(busy = true))
+        val line = compose.onNodeWithTag("assist-approval-line")
+        line.assertDoesNotExist()
+        compose.runOnIdle { unreachable = true }
+        compose.mainClock.advanceTimeByFrame()
+        line.assertIsDisplayed().assertTextEquals("Can't reach Hermes")
+        compose.runOnIdle { unreachable = false }
+        compose.mainClock.advanceTimeByFrame()
+        line.assertDoesNotExist()
+    }
+
     @Test fun aShortNoteNeedsNoScroll() {
         show(approval = request)
         val range = compose.onNodeWithTag("assist-approval-scroll").fetchSemanticsNode().config[SemanticsProperties.VerticalScrollAxisRange]
@@ -411,11 +581,37 @@ class AssistLiveUiTest {
         show(approval = request)
         compose.onNodeWithTag("assist-approval").assertIsDisplayed()
         compose.onNodeWithTag("assist-approval-action").assertTextEquals("Text Alex Example")
-        compose.onNodeWithTag("assist-approval-target").assertTextEquals("+15550100")
+        compose.onNodeWithTag("assist-approval-target").assertTextEquals("\u2068+15550100\u2069")
         compose.onNodeWithTag("assist-approval-deny").assertIsDisplayed()
         compose.onNodeWithTag("assist-approval-allow-call").assertIsDisplayed()
+        awaitCallCardStill()
         compose.onNodeWithTag("assist-approval-allow").performClick()
         assertEquals(listOf("approve"), answers)
+    }
+
+    /** Row 492: while the assistant still speaks its words grow under the card and push the answers up, "Always allow" to where Allow once was. */
+    @Test fun wordsThatGrowUnderTheCardPutNoOtherAnswerUnderTheFinger() {
+        val words = mutableStateListOf(Caption(false, "Shall I send it?", id = "reply"))
+        show(captions = words, approval = request)
+        fun place(tag: String) = compose.onNodeWithTag(tag).fetchSemanticsNode().boundsInRoot
+        fun grow(times: Int) { words[0] = words[0].copy(text = "Shall I send it? ".repeat(times)); repeat(3) { compose.mainClock.advanceTimeByFrame() } }
+        fun tap(at: Offset) { compose.onRoot().performTouchInput { click(at) }; repeat(3) { compose.mainClock.advanceTimeByFrame() } }
+        // The card's coming up is a move too: longer ago than the wait below, so that only the words' move counts.
+        Thread.sleep(6_000)
+        CardMoveProbe.withWindow(5_000) {
+            val aimed = place("assist-approval-allow")
+            // One more line at a time, until Always allow has come under a place where Allow once was.
+            var times = 1
+            while (place("assist-approval-allow-call").top >= aimed.bottom && times < 40) grow(++times)
+            val under = place("assist-approval-allow-call").intersect(aimed)
+            assertTrue("Always allow is where Allow once was: $under", under.width > 0 && under.height > 0)
+            tap(under.center)
+            assertEquals("a tap meant for Allow once", emptyList<String>(), answers)
+        }
+        CardMoveProbe.withWindow(0) {
+            tap(place("assist-approval-allow").center)
+            assertEquals("the same tap on a card that stands still", listOf("approve"), answers)
+        }
     }
 
     @Test fun lockedTheCardOnlySaysSomethingWaitsAndOffersNo() {
@@ -436,9 +632,8 @@ class AssistLiveUiTest {
     /** Strix vuln-0011: the broadcasts' last word says unlocked while the lock screen read now says locked; the card and the words follow the one value. */
     @Test fun theApprovalCardFollowsTheLockScreenReadNowWhateverTheBroadcastsLastWordWas() {
         phoneLocked = true
-        lockedNow = false
-        val locked = overlayLocked(cached = lockedNow, keyguardNow = phoneLocked)
-        show(approval = countdown, show = approvalShow(true, countdown, locked))
+        lockedNow = overlayLocked(cached = false, keyguardNow = phoneLocked)
+        show(approval = countdown, show = approvalShow(true, countdown, lockedNow))
         compose.onNodeWithTag("assist-approval-locked").assertIsDisplayed()
         compose.onNodeWithText("Call Alex Example").assertDoesNotExist()
         compose.onNodeWithText("+15550100").assertDoesNotExist()

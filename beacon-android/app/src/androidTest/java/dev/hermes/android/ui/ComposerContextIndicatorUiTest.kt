@@ -99,7 +99,7 @@ class ComposerContextIndicatorUiTest {
         compose.onNodeWithTag("composer-context").performClick()
         compose.waitUntil(5_000) { vm.ui.value.morePage == "Session usage" }
         compose.onNodeWithText("384K of 1M used").assertIsDisplayed()
-        compose.onNodeWithText("38% of context").assertIsDisplayed()
+        compose.onNodeWithText("38% of 1M").assertIsDisplayed()
     }
 
     @Test fun unknownUsageShowsNothing() = withClientlessVm(compose) { vm ->

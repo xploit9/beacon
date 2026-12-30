@@ -1,7 +1,17 @@
 package dev.hermes.android.ui
 
+import dev.hermes.android.data.CHAT_GONE_LINE
+import dev.hermes.android.data.COULDNT_FINISH_LINE
 import dev.hermes.android.data.ErrorStrings
-import dev.hermes.android.tasks.DeliveryNameStrings
+import dev.hermes.android.data.MAYBE_DELIVERED_LINE
+import dev.hermes.android.data.NOT_DELIVERED_LINE
+import dev.hermes.android.data.SCHEDULE_PROVIDER_BLOCKED_LINE
+import dev.hermes.android.data.SCHEDULE_TOO_LONG_LINE
+import dev.hermes.android.data.ConnectionDoctorStrings
+import dev.hermes.android.data.SettingsTrustStrings
+import dev.hermes.android.core.AutomaticTurnStrings
+import dev.hermes.android.ComposerDestinationStrings
+import dev.hermes.android.WaitStrings
 import dev.hermes.android.tasks.ScheduleBuilderStrings
 import dev.hermes.android.updates.PluginRowStrings
 import dev.hermes.android.updates.UpdateFailureStrings
@@ -25,6 +35,23 @@ class TranslationKeysTest {
     // Gradle runs unit tests from the app module; the other roots cover the Android project and the repository.
     private val app = requireNotNull(listOf(".", "app", "beacon-android/app").map { File(it) }.firstOrNull { File(it, "src/main/assets/native-locales.json").isFile }) {
         "Run this check from the Beacon app, Android project or repository root."
+    }
+
+    @Test fun obsoleteCallActivityLabelsAreGone() {
+        val catalog = JSONObject(File(app, "src/main/assets/native-locales.json").readText())
+        for (language in catalog.keys()) for (key in listOf("using {0}...", "updating a file...", "file write", "file update", "file lookup", "{0} action")) {
+            assertTrue("$language still has $key", !catalog.getJSONObject(language).has(key))
+        }
+    }
+
+    @Test fun generateCommitMessageUsesAnOutcomeStatusInsteadOfTheLegacyCountTemplates() {
+        val changes = File(app, "src/main/java/dev/hermes/android/ui/ChangesScreen.kt").readText()
+        assertTrue(changes.contains("uiText(\"{0} · failed\").replace(\"{0}\", uiText(\"Generate commit message\"))"))
+        val catalog = JSONObject(File(app, "src/main/assets/native-locales.json").readText())
+        for (language in catalog.keys()) {
+            val strings = catalog.getJSONObject(language)
+            assertFalse("$language keeps the legacy count template", strings.has("{0} failed") || strings.has("{0} complete"))
+        }
     }
 
     // The opening of a uiText or assistantText call; its argument is read up to the matching parenthesis.
@@ -169,6 +196,27 @@ class TranslationKeysTest {
         assertTrue("These translations lost their letters to '?'; retranslate them with a UTF-8 file edit:\n" + hits.joinToString("\n"), hits.isEmpty())
     }
 
+    /** Row 451: a line that already carries a renamed assistant's name is translated as its sentence with "Beacon", then given the name. */
+    @Test fun aRenamedAssistantsLinesAreTranslatedToo() {
+        val catalog = JSONObject(File(app, "src/main/assets/native-locales.json").readText())
+        val lines = listOf("Beacon didn't open in time. Try again.", "Open Beacon first. Your draft is kept.",
+            "Send Beacon a message first, then turn this on.", "What should Beacon do?")
+        val before = dev.hermes.android.data.currentAssistantName
+        dev.hermes.android.data.currentAssistantName = "Cypher"
+        try {
+            catalog.keys().asSequence().filter { it != "en" }.forEach { language ->
+                val strings = catalog.getJSONObject(language)
+                for (line in lines) {
+                    val shown = translateUi(strings, line.replace("Beacon", "Cypher"), language)
+                    assertFalse("$language left English: $line", shown == line.replace("Beacon", "Cypher"))
+                    assertEquals(language, translateUi(strings, line, language).replace("Beacon", "Cypher"), shown)
+                }
+            }
+        } finally {
+            dev.hermes.android.data.currentAssistantName = before
+        }
+    }
+
     @Test fun everyLiteralPassedToUiTextIsTranslatedInEveryLanguage() {
         val found = literals()
         assertTrue("Found only ${found.size} uiText literals, so the scan is broken.", found.size > 100)
@@ -179,12 +227,27 @@ class TranslationKeysTest {
 
     @Test fun everyFixedLabelBehindAVariableIsTranslatedInEveryLanguage() {
         val lists = mapOf(
-            "BackgroundActivityStrings" to BackgroundActivityStrings, "ChatStrings" to ChatStrings, "ConversationStrings" to ConversationStrings,
+            "ComposerDestinationStrings" to ComposerDestinationStrings,
+            "dictationStopLine" to (0..15).flatMap { listOf(dictationStopLine(it, heard = true), dictationStopLine(it, heard = false)) }.distinct(),
+            "BackgroundActivityStrings" to BackgroundActivityStrings, "ChatStrings" to ChatStrings, "WaitStrings" to WaitStrings, "ConversationStrings" to ConversationStrings,
+            "AutomaticTurnStrings" to AutomaticTurnStrings,
             "HistoryStrings" to HistoryStrings, "KanbanStrings" to KanbanStrings, "SettingsStrings" to SettingsStrings, "settingsSummary" to settingsSummaryTexts(),
-            "ScheduleStateStrings" to ScheduleStateStrings, "ApprovalStrings" to ApprovalStrings, "NavigationStrings" to NavigationStrings,
+            "ScheduleStateStrings" to ScheduleStateStrings, "ApprovalStrings" to ApprovalStrings, "ApprovalKindStrings" to ApprovalKindStrings, "NavigationStrings" to NavigationStrings,
             "UpdateFailureStrings" to UpdateFailureStrings, "PluginRowStrings" to PluginRowStrings, "CallToolStrings" to CallToolStrings, "CallStrings" to CallStrings, "CallFailureStrings" to CallFailureStrings,
-            "PhoneAccessStrings" to (PhoneAccessStrings + PhoneAccessLabels), "ErrorStrings" to ErrorStrings, "DeliveryNameStrings" to DeliveryNameStrings, "ScheduleBuilderStrings" to ScheduleBuilderStrings, "HistoryRetentionStrings" to HistoryRetentionStrings, "VoiceStyleStrings" to VoiceStyleStrings,
+            "ScheduleFailureStrings" to listOf(COULDNT_FINISH_LINE, "Didn't run.", CHAT_GONE_LINE, NOT_DELIVERED_LINE, MAYBE_DELIVERED_LINE, SCHEDULE_TOO_LONG_LINE, SCHEDULE_PROVIDER_BLOCKED_LINE, "Open schedule"),
+            "PhoneAccessStrings" to (PhoneAccessStrings + PhoneAccessLabels), "ErrorStrings" to ErrorStrings, "ScheduleBuilderStrings" to ScheduleBuilderStrings, "HistoryRetentionStrings" to HistoryRetentionStrings, "VoiceStyleStrings" to VoiceStyleStrings,
             "BotModeNavigationStrings" to BotModeNavigationStrings, "ScheduleRunStrings" to ScheduleRunStrings,
+            "TasksTabs" to TasksTabs,
+            // Should 6 of the S3 review: Health's pressure labels reach uiText through a variable, so they are listed here.
+            "ServerPressureStrings" to ServerPressureStrings,
+            // Row 27: Server updates' hero copy reaches uiText through ServerUpdateHeroView, so it is listed here.
+            "ServerUpdateHeroStrings" to ServerUpdateHeroStrings,
+            "SettingsTrustStrings" to SettingsTrustStrings,
+            "ConnectionDoctorStrings" to ConnectionDoctorStrings,
+            "LearningTimelineStrings" to LearningTimelineStrings,
+            // Round 3, alive-calls S4 row 417: the two words under a permission step's preview.
+            "PermissionUnlockStrings" to PermissionUnlockStrings,
+            "AgentPhoneAskStrings" to AgentPhoneAskStrings,
             // Chat join (rules23): EMU-JOIN's host reason-code lines, shown through uiText on every agent-phone screen.
             "AgentPhoneLines" to dev.hermes.android.agentphone.AgentPhoneLines.templates.values.toList(),
         )
@@ -216,7 +279,7 @@ class TranslationKeysTest {
                 m.groupValues[2] != "(" -> listOfNotNull(constants[m.groupValues[1]])
                 else -> helpers[m.groupValues[1]]?.let(::results).orEmpty()
             }.map { it to at }
-        } } + constants.filterKeys { "NOTICE" in it }.map { (name, text) -> text to name }
+        } } + constants.filterKeys { "NOTICE" in it && !it.endsWith("_EXTRA") }.map { (name, text) -> text to name }
         assertTrue("Found only ${found.size} lines through constants and helpers, so the scan is broken.", found.size >= 10)
         val missing = untranslated(found.filter { it.first.isNotBlank() })
         assertTrue("These notice lines reach the screen through a constant or a helper and show in English in another language. Add their translations to native-locales.json:\n" +

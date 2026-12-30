@@ -14,7 +14,7 @@ import pytest
 from store_fixtures import session_authority
 from fastapi import HTTPException
 
-from test_gateway_tools import Backend, Mobile, SCOPE
+from test_gateway_tools import CALL_UPDATES, Backend, Mobile, SCOPE
 from test_gateway_api import api, invoke_api  # noqa: F401 -- the gateway route fixture
 from test_mobile import harness, phone, reserve  # noqa: F401 -- the plugin route fixture
 from test_canonical_same_chat import canonical_call, subject as canonical_subject  # noqa: F401 -- Hermes' own authority
@@ -406,7 +406,7 @@ def test_a_v3_app_may_still_name_a_tool_by_its_tool_id(api):
 def update_store(tmp_path):
     updates = tools().call_updates()
     conn = sqlite3.connect(tmp_path / 'updates.sqlite'); conn.row_factory = sqlite3.Row
-    conn.execute(updates.DDL)
+    conn.execute(CALL_UPDATES)
     conn.execute('CREATE TABLE calls(id TEXT,closed INTEGER,ended REAL,created REAL)')
     return updates, conn
 

@@ -1,5 +1,7 @@
 package dev.hermes.android.data
 
+import dev.hermes.android.ChatState
+import dev.hermes.android.turnEventState
 import dev.hermes.android.core.*
 import kotlinx.coroutines.*
 import okhttp3.*
@@ -12,8 +14,71 @@ import org.junit.Assert.*
 import org.junit.Test
 
 class NativeOperationsTest {
+    @Test fun liveModelRefreshDoesNotHoldTheOrdinaryReadLock() = runBlocking {
+        val fixture = Fixture()
+        val liveEntered = java.util.concurrent.CountDownLatch(1)
+        val releaseLive = java.util.concurrent.CountDownLatch(1)
+        val calls = java.util.concurrent.atomic.AtomicInteger()
+        fixture.beforeModelOptions = {
+            if (calls.incrementAndGet() == 1) {
+                liveEntered.countDown()
+                check(releaseLive.await(8, java.util.concurrent.TimeUnit.SECONDS))
+            }
+        }
+        val detached = fixture.client.detached()
+        val live = async(Dispatchers.IO) { NativeProviders(detached).modelOptions(false, refresh = true) }
+        try {
+            assertTrue(liveEntered.await(5, java.util.concurrent.TimeUnit.SECONDS))
+            val ordinary = withTimeout(5_000) { fixture.client.get(MODEL_CATALOG_PATH) }
+            assertEquals("old-model", ordinary.string("model"))
+            assertFalse(live.isCompleted)
+            assertEquals(listOf("true", null), fixture.httpRequests.filter { it.url.encodedPath == "/api/model/options" }
+                .map { it.url.queryParameter("refresh") })
+        } finally {
+            releaseLive.countDown()
+            live.join()
+            detached.closeNative()
+            fixture.client.closeNative()
+        }
+    }
+
+    @Test fun modelOptionsReadsWaitForTheOneAlreadyInFlightEvenIfItFails() = runBlocking {
+        val fixture = Fixture()
+        val firstEntered = java.util.concurrent.CountDownLatch(1)
+        val releaseFirst = java.util.concurrent.CountDownLatch(1)
+        val secondStarted = java.util.concurrent.CountDownLatch(1)
+        val secondEntered = java.util.concurrent.CountDownLatch(1)
+        val requests = java.util.concurrent.atomic.AtomicInteger()
+        fixture.beforeModelOptions = {
+            if (requests.incrementAndGet() == 1) {
+                firstEntered.countDown()
+                check(releaseFirst.await(5, java.util.concurrent.TimeUnit.SECONDS))
+                throw java.io.IOException("Synthetic model options failure")
+            }
+            secondEntered.countDown()
+        }
+        val operations = NativeOperations(fixture.client)
+        val first = async(Dispatchers.IO) { runCatching { operations.call("/api/profile/defaults", emptyMap(), "GET", null, 8192) } }
+        try {
+            assertTrue(firstEntered.await(5, java.util.concurrent.TimeUnit.SECONDS))
+            val second = async(Dispatchers.IO) {
+                secondStarted.countDown()
+                operations.call("/api/models", emptyMap(), "GET", null, 8192)
+            }
+            assertTrue(secondStarted.await(5, java.util.concurrent.TimeUnit.SECONDS))
+            val overlapped = secondEntered.await(400, java.util.concurrent.TimeUnit.MILLISECONDS)
+            releaseFirst.countDown()
+            assertTrue(first.await().isFailure)
+            assertEquals("old-model", second.await().string("model"))
+            assertEquals(2, requests.get())
+            assertFalse("Hermes' second model/options request must wait for the first", overlapped)
+        } finally {
+            releaseFirst.countDown()
+        }
+    }
+
     /** A Hermes whose chat has no agent until `approval.pending` starts it, like a lazily resumed runtime. */
-    internal class Fixture(val refuseBuild: Boolean = false, val canonical: Boolean = false, val profile: String = "default") : WebSocket.Factory {
+    internal class Fixture(val refuseBuild: Boolean = false, val canonical: Boolean = false, val profile: String = "default", owner: String = "owner") : WebSocket.Factory {
         val methods = java.util.concurrent.CopyOnWriteArrayList<String>()
         val calls = java.util.concurrent.CopyOnWriteArrayList<JSONObject>()
         val httpRequests = java.util.concurrent.CopyOnWriteArrayList<Request>()
@@ -37,6 +102,8 @@ class NativeOperationsTest {
         var openRequests = JSONArray()
         var snapshotOverride: JSONObject? = null
         var modelInventoryOverride: JSONObject? = null
+        var capabilityResponse: JSONObject? = null
+        var sessionRowOverride: JSONObject? = null
         var mutationOverride: JSONObject? = null
         /** The dashboard's stored rows for stored-a, oldest first, each with its SQLite `id` (empty by default). */
         var page = JSONArray()
@@ -47,12 +114,17 @@ class NativeOperationsTest {
         var steerErrorCode: Int? = null
         /** What Hermes answers to file.attach instead of staging the file: (code, message), as gateway/session_controls.py writes them. */
         var fileAttachError: Pair<Int, String>? = null
+        /** When set, the file.attach refusal names this field and is therefore not about the file itself. */
+        var fileAttachField: String? = null
         /** A test's own Hermes for one method: its answer is the result, or `{"error": {...}}` for a refusal; null leaves the method to the fixture. */
         var onRpc: ((String, JSONObject) -> JSONObject?)? = null
         /** REVIEW-DELTA7-129 MUST 1: how long this Hermes takes to answer a method, from the frame's arrival (a slow probe, then a slow admission). */
         val answerDelaysMs = mutableMapOf<String, Long>()
+        /** The plugin's answer to the toolsets of a private chat (null: an older plugin). */
+        var privateToolsets: () -> List<String>? = { null }
         var losePingWithoutDisconnecting = false
         var beforeStatusProbeFailure: (() -> Unit)? = null
+        var beforeModelOptions: (() -> Unit)? = null
         var afterRpcAnswer: ((String) -> Unit)? = null
         /** The Beacon plugin's relay that takes file frames in acknowledged pieces (form 3, CHAT-121 follow-up 8) is in front of Hermes; the bytes it took. */
         var relayPieces = false
@@ -65,15 +137,20 @@ class NativeOperationsTest {
         /** File sockets open at once as the fixture answers them, and the most that were open together. */
         @Volatile var openFileSockets = 0
         @Volatile var maxOpenFileSockets = 0
+        /** Set, each file.attach waits here for the others; one that is alone for 5 s says so. */
+        var attachGate: java.util.concurrent.CountDownLatch? = null
+        @Volatile var attachedAlone = false
         private fun reply(id: String, result: JSONObject) = json("jsonrpc" to "2.0", "id" to id, "result" to result).toString()
-        val client = BeaconClient(AuthContext("https://native.example", emptyList(), "owner", "default", backend = "hermes-dashboard"), null, this) { builder ->
+        val client = BeaconClient(AuthContext("https://native.example", emptyList(), owner, "default", backend = "hermes-dashboard"), null, this) { builder ->
             builder.addInterceptor { chain ->
                 httpRequests += chain.request()
                 val path = chain.request().url.encodedPath
+                if (path == "/api/model/options") beforeModelOptions?.invoke()
                 if (path == "/api/status") beforeStatusProbeFailure?.let {
                     it(); throw java.net.SocketTimeoutException("Synthetic status probe timeout")
                 }
-                val found = (path != CANONICAL_TICKET_PATH || relayPieces) && !path.endsWith("/voice-history")
+                val privateNames = if (path.endsWith("/private-toolsets")) privateToolsets() else null
+                val found = (path != CANONICAL_TICKET_PATH || relayPieces) && !path.endsWith("/voice-history") && (!path.endsWith("/private-toolsets") || privateNames != null)
                 // A file's own socket (form 4, follow-up 9) asks its ticket with {"purpose": "file"}, and the plugin's answer says so.
                 val file = path == CANONICAL_TICKET_PATH && chain.request().body?.let { okio.Buffer().also(it::writeTo).readUtf8() }.orEmpty().contains("\"purpose\":\"file\"")
                 if (file) fileSockets.incrementAndGet()
@@ -84,9 +161,11 @@ class NativeOperationsTest {
                             if (file) put("purpose", "file")
                             attachParallel?.let { put("attach_parallel", it) }
                         }
+                    privateNames != null -> json("toolsets" to JSONArray(privateNames))
                     path == "/api/auth/ws-ticket" -> json("ticket" to "fixture-ticket")
                     path == "/api/model/options" -> modelInventoryOverride?.copy() ?: json("model" to profileModel, "provider" to "fixture", "providers" to JSONArray())
-                    path == "/api/sessions/stored-a" -> json("id" to "stored-a", "profile" to "default", "title" to "Fixture", "message_count" to 0)
+                    path == "/api/plugins/beacon/admin/model-capabilities" -> capabilityResponse?.copy() ?: json("detail" to "Not Found")
+                    path == "/api/sessions/stored-a" -> sessionRowOverride?.copy() ?: json("id" to "stored-a", "profile" to "default", "title" to "Fixture", "message_count" to 0)
                     path == "/api/sessions/branch-a" -> json("id" to "branch-a", "profile" to "default", "title" to "Branch", "message_count" to 0)
                     // The stock page (hermes_cli/web_routers/sessions.py get_session_messages): order=latest counts limit/offset back from the newest row.
                     path == "/api/sessions/stored-a/messages" -> page.let { all ->
@@ -149,6 +228,16 @@ class NativeOperationsTest {
                     }
                     val method = frame.getString("method")
                     methods += method
+                    val gate = attachGate
+                    if (gate != null && method == "file.attach") {
+                        kotlin.concurrent.thread {
+                            gate.countDown()
+                            if (!gate.await(5, java.util.concurrent.TimeUnit.SECONDS)) attachedAlone = true
+                            answer(frame, method)
+                            if (fileSocket) release()
+                        }
+                        return true
+                    }
                     val waitMs = answerDelaysMs[method]
                     if (waitMs == null) return answer(frame, method).also { if (fileSocket && method == "file.attach") release() }
                     java.util.concurrent.CompletableFuture.delayedExecutor(waitMs, java.util.concurrent.TimeUnit.MILLISECONDS).execute {
@@ -167,8 +256,28 @@ class NativeOperationsTest {
                         params.keys().asSequence().any { it !in setOf("session_id", "profile", "key", "value") + (if (params.string("key") == "reasoning") setOf("scope") else emptySet()) })
                     val invalidMutation = method == "session.mutate" && params.keys().asSequence().toSet() !=
                         setOf("session_id", "profile", "request_id", "expected_revision", "expected_generation", "operation", "payload")
-                    val invalidResponse = method in setOf("approval.respond", "clarify.respond") && params.keys().asSequence().toSet() !=
-                        setOf("session_id", "profile", "execution_generation", "prompt_id", if (method == "approval.respond") "choice" else "answer")
+                    val invalidLegacyInterrupt = method == "session.interrupt" && !canonical && params.keys().asSequence().any {
+                        it !in setOf("session_id", "profile", "expected_hosted_task_id", "resume")
+                    }
+                    if (invalidLegacyInterrupt) {
+                        listener.onMessage(this, json("jsonrpc" to "2.0", "id" to frame.getString("id"),
+                            "error" to json("code" to 4000, "message" to "invalid params for session.interrupt")).toString())
+                        return true
+                    }
+                    val responseFields = params.keys().asSequence().toSet()
+                    val responseBase = setOf("session_id", "profile", "execution_generation", "prompt_id", if (method == "approval.respond") "choice" else "answer")
+                    val promptJobs = if (method == "approval.respond") prompts.objects()
+                        .firstOrNull { it.string("prompt_id") == params.string("prompt_id") }?.optJSONArray("jobs")?.objects().orEmpty() else emptyList()
+                    val include = params.optJSONArray("include")?.let { array -> (0 until array.length()).map { array.optInt(it) } }
+                    val invalidResponse = when (method) {
+                        "clarify.respond" -> responseFields != responseBase
+                        "approval.respond" -> {
+                            val needsInclude = promptJobs.isNotEmpty() && params.optString("choice") != "deny"
+                            if (needsInclude) responseFields != responseBase + "include" || include != promptJobs.map { it.getInt("index") }
+                            else responseFields != responseBase
+                        }
+                        else -> false
+                    }
                     if (canonical && (legacyOnly || invalidSet || invalidMutation || invalidResponse)) {
                         listener.onMessage(this, json("jsonrpc" to "2.0", "id" to frame.getString("id"), "error" to json("code" to 4001, "message" to "invalid_params")).toString())
                         return true
@@ -183,7 +292,10 @@ class NativeOperationsTest {
                     }
                     if (method == "file.attach") {
                         val refused = fileAttachError
-                        val answer = if (refused != null) json("jsonrpc" to "2.0", "id" to frame.getString("id"), "error" to json("code" to refused.first, "message" to refused.second))
+                        val error = refused?.let { (code, message) -> json("code" to code, "message" to message).apply {
+                            fileAttachField?.let { field -> put("data", json("reason" to message, "field" to field)) }
+                        } }
+                        val answer = if (error != null) json("jsonrpc" to "2.0", "id" to frame.getString("id"), "error" to error)
                         else {
                             // gateway/session_ancillary.attach_file: the file is staged under attachments/ and its @file: reference comes back, quoted when the name has spaces.
                             val name = params.string("name")
@@ -204,6 +316,9 @@ class NativeOperationsTest {
                         return true
                     }
                     val result = when (method) {
+                        "session.create" -> json("session_id" to "runtime-a", "stored_session_id" to "stored-a", "session_key" to "stored-a",
+                            "message_count" to 0, "messages" to JSONArray(),
+                            "info" to json("cwd" to params.optString("cwd", "C:/synthetic-workspace"), "model" to model, "provider" to "fixture", "lazy" to true))
                         "session.resume" -> snapshotOverride?.copy() ?: json("session_id" to if (canonical) "stored-a" else "runtime-a", "session_key" to "stored-a", "stored_session_id" to "stored-a", "message_count" to messages.length(), "messages" to JSONArray(messages.toString()),
                             // Hermes reports the chat's YOLO state only from a built agent.
                             "info" to json("model" to model, "provider" to "fixture", "lazy" to !agentBuilt).apply {
@@ -232,7 +347,14 @@ class NativeOperationsTest {
                                 reasoning = params.getString("value")
                                 json("key" to "reasoning", "value" to reasoning)
                             } else {
-                                model = params.getString("value").substringBefore(" --provider ")
+                                val requestedModel = params.getString("value").substringBefore(" --provider ")
+                                if (requestedModel == "confirm-model" && !params.optBoolean("confirm_expensive_model")) {
+                                    listener.onMessage(this, json("jsonrpc" to "2.0", "id" to frame.getString("id"),
+                                        "result" to json("key" to "model", "value" to requestedModel, "confirm_required" to true,
+                                            "confirm_message" to "Synthetic guarded model")).toString())
+                                    return true
+                                }
+                                model = requestedModel
                                 json("key" to "model", "value" to model, "confirm_required" to false)
                             }
                         }
@@ -341,6 +463,31 @@ class NativeOperationsTest {
         } finally { fixture.client.closeNative() }
     }
 
+    /** Row 486: the real key says that several people share the chat; the live one is only the stored id. */
+    @Test fun aModelChangeKeepsTheChatsOwnSessionKey() = runBlocking {
+        val fixture = Fixture()
+        try {
+            fixture.sessionRowOverride = json("id" to "stored-a", "profile" to "default", "title" to "Fixture", "message_count" to 0, "source" to "telegram",
+                "chat_type" to "group", "chat_id" to "-100200", "session_key" to "agent:main:telegram:group:-100200")
+            val session = pick(fixture)
+            assertEquals("picked-model", session.getString("model"))
+            assertTrue(dev.hermes.android.ui.sharedMessengerChat(session))
+        } finally { fixture.client.closeNative() }
+    }
+
+    @Test fun legacyGuardedModelUsesTheTapAsConfirmation() = runBlocking {
+        val fixture = Fixture()
+        try {
+            val result = fixture.client.post("/api/session/update", json("session_id" to "stored-a",
+                "model" to "confirm-model", "model_provider" to "fixture"))
+            assertEquals("confirm-model", (result.optJSONObject("session") ?: result).string("model"))
+            val writes = fixture.calls.filter { it.string("method") == "config.set" && it.getJSONObject("params").string("key") == "model" }
+            assertEquals(2, writes.size)
+            assertFalse(writes[0].getJSONObject("params").optBoolean("confirm_expensive_model"))
+            assertTrue(writes[1].getJSONObject("params").optBoolean("confirm_expensive_model"))
+        } finally { fixture.client.closeNative() }
+    }
+
     @Test fun steerUsesTheBoundRuntimeWithoutReplacingTheLiveCollector() = runBlocking {
         val fixture = Fixture()
         try {
@@ -388,6 +535,19 @@ class NativeOperationsTest {
         } finally { fixture.client.closeNative() }
     }
 
+    /** The older gateway checks the text (4002), the chat (4001) and the agent (4010) before the reply gets the words; what it says later is no proof. */
+    @Test fun everyRefusalTheOlderGatewayGivesBeforeTheReplyTakesTheWordsIsNotSent() = runBlocking {
+        for ((code, neverWent) in listOf(4001 to true, 4002 to true, 4010 to true, 5000 to false, -32603 to false)) {
+            val fixture = Fixture()
+            try {
+                val binding = fixture.client.nativeSession("stored-a")
+                fixture.steerErrorCode = code
+                val failure = runCatching { fixture.client.post("/api/chat/steer", json("session_id" to "stored-a", "runtime_session_id" to binding.runtimeSessionId, "text" to "Correction")) }.exceptionOrNull()
+                assertEquals("$code: $failure", neverWent, failure is NativeTurnNotSent)
+            } finally { fixture.client.closeNative() }
+        }
+    }
+
     @Test fun canonicalSubmitCarriesTheSavedIdentityModelAndImageOnTheAdvertisedAuthority() = runBlocking {
         val fixture = Fixture(canonical = true)
         try {
@@ -419,6 +579,24 @@ class NativeOperationsTest {
             fixture.steerResult = fixture.steerResult.copy().put("delivered", false)
             assertTrue(fixture.client.post("/api/chat/steer", body).optBoolean("safe_to_queue"))
             assertTrue(fixture.calls.filter { it.string("method") == "session.steer" }.all { it.getJSONObject("params").optInt("execution_generation") == 7 })
+        } finally { fixture.client.closeNative() }
+    }
+
+    /**
+     * A typed stop phrase is how a steer ends a speaking turn: Hermes answers {"voice_stopped": true} instead of a status, with no
+     * user row (gateway/session_controls.py:1099-1188, gateway/session_busy_controls.py:350-355). The words were taken, so the answer
+     * is not an unknown guidance outcome that has to be sent again.
+     */
+    @Test fun canonicalSteerTheSessionTookAsAStopPhraseIsNotUnknown() = runBlocking {
+        val fixture = Fixture(canonical = true)
+        try {
+            val binding = fixture.client.nativeSession("stored-a")
+            fixture.steerResult = json("voice_stopped" to true)
+            val answer = fixture.client.post("/api/chat/steer", json("session_id" to "stored-a",
+                "runtime_session_id" to binding.runtimeSessionId, "text" to "Stop.",
+                "intended_admission_id" to "admission-7", "intended_generation" to 7))
+            assertTrue("the stop went through", answer.optBoolean("voice_stopped"))
+            assertFalse("nothing is left to queue", answer.optBoolean("safe_to_queue"))
         } finally { fixture.client.closeNative() }
     }
 
@@ -466,20 +644,18 @@ class NativeOperationsTest {
      * send instead of the sum, and their references and receipts stay in the order they were picked.
      */
     @Test fun aMessageWithThreeFilesSendsThemTogetherAndKeepsThePickOrder() = runBlocking {
-        val fixture = Fixture(canonical = true).apply { relayPieces = true; attachParallel = 3; answerDelaysMs["file.attach"] = 400 }
+        val fixture = Fixture(canonical = true).apply { relayPieces = true; attachParallel = 3; attachGate = java.util.concurrent.CountDownLatch(3) }
         try {
             val key = fixture.client.scope.session("stored-a").key
             val names = listOf("First.pdf", "Second.docx", "Third.txt")
             val files = names.mapIndexed { at, name ->
                 json("id" to "doc-$at", "name" to name, "mime" to "application/octet-stream", "staged_base64" to "c3ludGhldGlj", "scope_key" to key)
             }
-            val began = System.nanoTime()
             val result = fixture.client.post("/api/chat/start", json("session_id" to "stored-a", "message" to "Read these", "client_request_id" to "local-parallel",
                 "attachments" to JSONArray(files)))
-            val tookMs = (System.nanoTime() - began) / 1_000_000
             assertEquals("admission-a", result.string("admission_id"))
             assertEquals("the three files were open together", 3, fixture.maxOpenFileSockets)
-            assertTrue("three 400 ms files took $tookMs ms: they waited for each other", tookMs < 900)
+            assertFalse("no file waited for another one's answer", fixture.attachedAlone)
             val sent = fixture.calls.single { it.string("method") == "prompt.submit" }.getJSONObject("params")
             assertEquals("Read these\n@file:attachments/First.pdf\n@file:attachments/Second.docx\n@file:attachments/Third.txt", sent.string("text"))
             val receipts = result.getJSONArray("attachment_receipts")
@@ -506,8 +682,8 @@ class NativeOperationsTest {
             json("id" to "doc-1", "name" to "Synthetic summary 2026.pdf", "mime" to "application/pdf", "staged_base64" to "JVBERi0xLjQgc3ludGhldGlj", "scope_key" to key(fixture)),
             json("id" to "doc-2", "name" to "ملف تجريبي.docx", "mime" to "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
                 "staged_base64" to if (big) "A".repeat(CANONICAL_RELAY_FRAME_BYTES) else "UEsDBHN5bnRoZXRpYw==", "scope_key" to key(fixture))))
-        // A Hermes without file.attach on the chat's authority (-32601), its own refusal of the file (invalid_params), a Hermes before 5551a2c342 (session not found).
-        for (refusal in listOf(-32601 to "unknown method: file.attach", 4001 to "invalid_params", 4001 to "session not found")) {
+        // A Hermes without file.attach on the chat's authority (-32601), its own refusal of the file (invalid_params or fieldless permission_denied), a Hermes before 5551a2c342 (session not found).
+        for (refusal in listOf(-32601 to "unknown method: file.attach", 4001 to "invalid_params", 4001 to "permission_denied", 4001 to "session not found")) {
             val fixture = Fixture(canonical = true).apply { fileAttachError = refusal }
             try {
                 val failure = runCatching { fixture.client.post("/api/chat/start", json("session_id" to "stored-a", "message" to "Read these", "client_request_id" to "local-r",
@@ -517,12 +693,12 @@ class NativeOperationsTest {
                 assertTrue(fixture.calls.none { it.string("method") == "prompt.submit" })
             } finally { fixture.client.closeNative() }
         }
-        // Not about the file: no refusal line, the usual "not sent".
-        val denied = Fixture(canonical = true).apply { fileAttachError = 4001 to "permission_denied" }
+        // A refusal naming a field is not about the file: no refusal line, the usual "not sent".
+        val denied = Fixture(canonical = true).apply { fileAttachError = 4001 to "permission_denied"; fileAttachField = "session_id" }
         try {
             val failure = runCatching { denied.client.post("/api/chat/start", json("session_id" to "stored-a", "message" to "Read these", "client_request_id" to "local-p",
                 "attachments" to files(denied))) }.exceptionOrNull()
-            assertTrue("$failure", failure is NativeTurnNotSent && failure !is AttachmentRefused)
+            assertTrue("$failure", failure is NativeTurnNotSent && failure !is AttachmentRefused && failure.cause is NativeRefusal)
             assertTrue(denied.calls.none { it.string("method") == "prompt.submit" })
         } finally { denied.client.closeNative() }
         // Too large for one frame of the plugin relay (Hermes serves no staged upload to Beacon): named before anything is staged, even when it is not the
@@ -542,6 +718,27 @@ class NativeOperationsTest {
             assertTrue("$failure", failure is AttachmentRefused && failure.file == "large photo.jpg" && failure.line == ATTACHMENT_TOO_LARGE_LINE)
             assertTrue(photo.calls.none { it.string("method") in setOf("image.attach_bytes", "prompt.submit") })
         } finally { photo.client.closeNative() }
+    }
+
+    /** Hermes takes ten pictures in one message (gateway/session_ingress_media.py): one more is said before any goes up. Other files do not count, nor does an older gateway. */
+    @Test fun moreThanTenPicturesAreSaidBeforeAnythingGoesUp() = runBlocking {
+        fun box(fixture: Fixture, pictures: Int) = List(pictures) { n -> json("id" to "0b5e0c6a-1e6a-4c56-9a2e-%012d".format(n), "name" to "Synthetic $n.png", "mime" to "image/png",
+            "staged_base64" to "c2FtcGxl", "scope_key" to fixture.client.scope.session("stored-a").key) } +
+            json("id" to "doc-1", "name" to "Synthetic.pdf", "mime" to "application/pdf", "staged_base64" to "JVBERi0xLjQ=", "scope_key" to fixture.client.scope.session("stored-a").key)
+        for ((canonical, pictures) in listOf(true to 11, true to 10, false to 11)) {
+            val fixture = Fixture(canonical = canonical)
+            try {
+                val files = box(fixture, pictures)
+                val failure = runCatching { fixture.client.post("/api/chat/start", json("session_id" to "stored-a", "message" to "Look", "client_request_id" to "local-many",
+                    "attachments" to JSONArray(files))) }.exceptionOrNull()
+                val tooMany = canonical && pictures > 10
+                assertEquals("$canonical $pictures: $failure", tooMany, failure is AttachmentRefused && failure.message == TOO_MANY_PICTURES_LINE)
+                if (tooMany) assertTrue(fixture.calls.none { it.string("method") in setOf("image.attach_bytes", "file.attach", "prompt.submit") })
+            } finally { fixture.client.closeNative() }
+        }
+        fun kinds(vararg mimes: String) = PICTURES_PER_MESSAGE - roomForPictures(mimes.map { json("mime" to it) })
+        assertEquals("what goes out as a picture", 4, kinds("image/png", "image/jpeg", "image/gif", "image/webp"))
+        assertEquals("what goes out as a file", 0, kinds("image/heic", "image/svg+xml", "application/pdf", ""))
     }
 
     /** The frame check counts what Android's JSON writes: each "/" of base64 escaped as "\/", and a name up to 6 bytes a character. */
@@ -784,5 +981,149 @@ class NativeOperationsTest {
             assertEquals("req-1", single.getJSONObject("pending").string("approval_id"))
             assertTrue(single.rows("waiting").isEmpty())
         } finally { none.client.closeNative(); one.client.closeNative() }
+    }
+
+    private suspend fun mapEvents(frames: List<Pair<String, JSONObject>>): List<SseEvent> = coroutineScope {
+        val fixture = Fixture()
+        val seen = java.util.concurrent.CopyOnWriteArrayList<SseEvent>()
+        val complete = CompletableDeferred<Unit>()
+        val collector = launch(Dispatchers.IO) {
+            fixture.client.nativeStream("/api/chat/stream", mapOf("session_id" to "stored-a")) { event ->
+                seen += event
+                if (seen.size == frames.size) complete.complete(Unit)
+            }
+        }
+        try {
+            withTimeout(5_000) { while (fixture.calls.count { it.string("method") == "session.events.since" } < 2) delay(10) }
+            frames.forEachIndexed { index, (type, payload) -> fixture.emitEvent("runtime-a", index + 1, type, payload) }
+            withTimeout(5_000) { complete.await() }
+            seen.toList()
+        } finally {
+            collector.cancelAndJoin()
+            fixture.client.closeNative()
+        }
+    }
+
+    private fun foldEvents(events: List<SseEvent>): List<ChatState> {
+        var state = ChatState(sessionId = "stored-a", streamId = "runtime-a", status = "Working")
+        var boundary = LiveAssistantBoundary()
+        return events.map { event ->
+            val payload = event.payload()
+            val next = boundary.after(event.type, payload)
+            state = turnEventState(state, event.type, payload, boundary, next)
+            boundary = next
+            state
+        }
+    }
+
+    @Test fun agentPrintShowsOnceAndSkipsALineAlreadySentAsStatusUpdate() = runBlocking {
+        val events = mapEvents(listOf(
+            "status.update" to json("kind" to "status", "text" to "Synthetic shared line"),
+            "agent.print" to json("text" to "Synthetic shared line"),
+            "agent.print" to json("text" to "Synthetic printed line"),
+            "agent.print" to json("text" to "Synthetic printed line"),
+            "agent_print" to json("text" to "Synthetic alias line"),
+        ))
+        val warnings = events.filter { it.type == "warning" }.map { it.payload().string("message") }
+        assertEquals(listOf("Synthetic shared line", "Synthetic printed line", "Synthetic alias line"), warnings)
+    }
+
+    @Test fun aPrintedScheduleOutcomeIsTheChatsLineNotAStatusLine() = runBlocking {
+        val refused = "Could not be saved (its first run passed, or it was refused): \"Lime\""
+        for (line in listOf(refused, "Saved: \"Pear\" \u00b7 $refused")) {
+            val events = mapEvents(listOf("agent.print" to json("text" to line), "status.update" to json("kind" to "schedule_outcome", "text" to line)))
+            assertEquals(listOf("schedule_outcome", "schedule_outcome"), events.map { it.type })
+            assertEquals(listOf(line, line), events.map { it.payload().string("message") })
+        }
+    }
+
+    @Test fun hermesLogSymbolsAndHelperPrefixNeverStandInFrontOfAStatusLine() = runBlocking {
+        val events = mapEvents(listOf(
+            "agent.print" to json("text" to "\n\u26a0\ufe0f  Synthetic warning line"),
+            "status.update" to json("kind" to "warn", "text" to "\u26a0\ufe0f Synthetic warning line"),
+            "agent.print" to json("text" to "[subagent-0] \ud83d\udd01 Synthetic helper line"),
+            "agent.print" to json("text" to "  \u250a \ud83d\udcac Synthetic said line"),
+            "status.update" to json("kind" to "lifecycle", "text" to "\u274c Synthetic failed line"),
+            "agent.print" to json("text" to "`/synthetic` keeps its quote"),
+            "status.update" to json("kind" to "warn", "text" to "\u2139 Synthetic noted line"),
+            "agent.print" to json("text" to "\u2500\u2500\u2500"),
+        ))
+        val lines = events.filter { it.type == "warning" }.map { it.payload().string("message") }
+        assertEquals(listOf("Synthetic warning line", "Synthetic warning line", "Synthetic helper line", "Synthetic said line",
+            "Synthetic failed line", "`/synthetic` keeps its quote", "Synthetic noted line"), lines)
+        assertEquals("native_event", events.last().type)
+    }
+
+    @Test fun aWaitSentAsAStatusLineBecomesItsShortStateToo() = runBlocking {
+        val events = mapEvents(listOf(
+            "status.update" to json("kind" to "lifecycle", "text" to "\u23f3 Retrying in 8.0s (attempt 1/3)..."),
+        ))
+        val line = events.single().payload().string("message")
+        // Read as the screen reads it, in a language that brackets every sentence.
+        val read = localizedTurnLine(line, translate = { "[$it]" }, clock = { "" }, english = false)
+        assertTrue(read, read.startsWith("[Trying again in 0:0"))
+        assertEquals(line, foldEvents(events).single().status)
+    }
+
+    @Test fun toolGeneratingNamesTheToolInPlainWordsAndToolStartSaysTheSame() = runBlocking {
+        val events = mapEvents(listOf(
+            "tool.generating" to json("name" to "write_file"),
+            "tool.start" to json("tool_id" to "write-1", "name" to "write_file"),
+            "tool.generating" to json("name" to "read_file"),
+            "tool.generating" to json("name" to "tool_call"),
+            "tool.generating" to json("name" to ""),
+        ))
+        assertEquals("warning", events[0].type)
+        assertEquals("Write a file", events[0].payload().string("message"))
+        assertEquals("Read file", events[2].payload().string("message"))
+        assertEquals(listOf("native_event", "native_event"), events.drop(3).map { it.type })
+        val states = foldEvents(events)
+        assertEquals("Write a file", states[0].status)
+        assertEquals("tool.start says the same plain name: ${states[1].status}", "Write a file", states[1].status)
+        assertEquals(emptyList<JSONObject>(), states[0].liveTools)
+        assertEquals("write-1", dev.hermes.android.core.toolIdentity(states[1].liveTools.single()))
+        assertEquals("Read file", states[2].status)
+    }
+
+    @Test fun toolProgressUpdatesOnlyTheMatchingLiveToolAndClearsOnCompletion() = runBlocking {
+        val events = mapEvents(listOf(
+            "tool.start" to json("tool_id" to "tool-a", "name" to "terminal"),
+            "tool.start" to json("tool_id" to "tool-b", "name" to "read_file"),
+            "tool.progress" to json("tool_id" to "tool-a", "name" to "terminal", "progress" to 4.0, "total" to 10.0, "percent" to 40, "message" to "Synthetic A half"),
+            "tool.progress" to json("tool_id" to "tool-b", "name" to "read_file", "progress" to 1.0, "total" to 5.0, "percent" to 20, "message" to "Synthetic B fifth"),
+            "tool.progress" to json("tool_id" to "missing", "name" to "terminal", "percent" to 90, "message" to "Synthetic wrong row"),
+            "tool.progress" to json("tool_id" to "tool-a", "name" to "terminal", "progress" to JSONObject.NULL, "total" to JSONObject.NULL, "percent" to JSONObject.NULL, "message" to JSONObject.NULL),
+            "tool.complete" to json("tool_id" to "tool-a", "name" to "terminal", "result" to "done"),
+            "tool.progress" to json("tool_id" to "tool-a", "name" to "terminal", "percent" to 99, "message" to "Synthetic late"),
+            "tool.progress" to json("tool_id" to "", "name" to "terminal", "percent" to 10, "message" to "Synthetic missing id"),
+        ))
+        assertEquals(listOf("tool", "tool", "tool_progress", "tool_progress", "tool_progress", "tool_progress", "tool_complete", "tool_progress", "native_event"), events.map { it.type })
+        val states = foldEvents(events)
+        fun row(state: ChatState, id: String) = state.liveTools.single { toolIdentity(it) == id }
+        assertEquals(2, states[2].liveTools.size)
+        assertEquals(40, row(states[2], "tool-a").optInt("percent"))
+        assertEquals("Synthetic A half", row(states[2], "tool-a").string("message"))
+        assertFalse(row(states[2], "tool-b").has("percent"))
+        assertEquals(40, row(states[3], "tool-a").optInt("percent"))
+        assertEquals(20, row(states[3], "tool-b").optInt("percent"))
+        assertEquals(2, states[4].liveTools.size)
+        assertEquals(40, row(states[4], "tool-a").optInt("percent"))
+        assertEquals(20, row(states[4], "tool-b").optInt("percent"))
+        assertTrue(states[4].liveTools.none { toolIdentity(it) == "missing" })
+        assertEquals(2, states[5].liveTools.size)
+        val cleared = row(states[5], "tool-a")
+        for (key in listOf("percent", "message", "progress", "total")) assertFalse(key, cleared.has(key))
+        val untouched = row(states[5], "tool-b")
+        assertEquals(20, untouched.optInt("percent"))
+        assertEquals("Synthetic B fifth", untouched.string("message"))
+        assertEquals(1.0, untouched.optDouble("progress"), 0.0)
+        assertEquals(5.0, untouched.optDouble("total"), 0.0)
+        val completed = row(states[6], "tool-a")
+        for (key in listOf("percent", "message", "progress", "total")) assertFalse(key, completed.has(key))
+        assertEquals(20, row(states[6], "tool-b").optInt("percent"))
+        assertEquals("Synthetic B fifth", row(states[6], "tool-b").string("message"))
+        val late = row(states[7], "tool-a")
+        for (key in listOf("percent", "message", "progress", "total")) assertFalse(key, late.has(key))
+        assertEquals(2, states[8].liveTools.size)
     }
 }

@@ -60,7 +60,8 @@ def _install_profile_db(monkeypatch, rows, cron_runs=None):
     db = SimpleNamespace(get_conversation_root=lambda session_id: session_id,
                          get_session=lambda session_id: rows.get(session_id),
                          cron_run_identity=lambda session_id: cron_runs.get(session_id))
-    server = SimpleNamespace(_profile_db=lambda scope: nullcontext(db))
+    server = SimpleNamespace(_profile_db=lambda scope: nullcontext(db),
+                             _profile_home=lambda profile: None)
     monkeypatch.setitem(sys.modules, "tui_gateway", SimpleNamespace(server=server))
 
 
@@ -77,10 +78,11 @@ def _native_profile_scope(monkeypatch):
 
 
 def test_current_profile_uses_native_profiles_when_claim_config_has_none(harness, monkeypatch, tmp_path):
+    from hermes_cli import profiles  # before the stand-in below: Hermes' module reads its names from the real one
     api, _, _, _, _ = harness
     work_home=tmp_path/'work'
     monkeypatch.setitem(sys.modules, 'hermes_constants', SimpleNamespace(
-        get_hermes_home=lambda:work_home, get_hermes_home_override=lambda:str(work_home),
+        get_hermes_home=lambda:work_home, get_hermes_home_override=lambda:str(work_home), get_default_hermes_root=lambda:tmp_path,
         LOCAL_RUNTIME_ROOT_DIRS=frozenset(), PROFILE_ID_RE=None,
         clear_named_profile_deleted=lambda *args, **kwargs:None,
         mark_named_profile_deleted=lambda *args, **kwargs:None,
@@ -89,9 +91,7 @@ def test_current_profile_uses_native_profiles_when_claim_config_has_none(harness
         named_profile_is_live=lambda *args, **kwargs:False))
     monkeypatch.setitem(sys.modules, 'tui_gateway', SimpleNamespace(server=SimpleNamespace(
         _profile_home=lambda profile:tmp_path/profile)))
-    from hermes_cli import profiles
-    monkeypatch.setattr(profiles, 'list_profiles', lambda *, lazy_skill_count=False:
-                        [SimpleNamespace(name='default'), SimpleNamespace(name='work')])
+    monkeypatch.setattr(profiles, '_iter_named_profile_dirs', lambda: [work_home])
 
     assert api.proactive.current_profile({'owner_id':'owner'})=='work'
 
@@ -175,10 +175,9 @@ def test_email_call_falls_back_to_valid_alert_reason(harness, monkeypatch):
                                      {"id": "message-1"}, "ok")
     relayed = []
     monkeypatch.setattr(api.mobile, "invitation",
-                        lambda owner, profile, stored, reason, *, conn: relayed.append(reason) or "b" * 32)
+                        lambda owner, profile, stored, reason, *, conn, principal: relayed.append(reason) or "b" * 32)
 
-    result = observers.email_notice(api.mobile, api.native, cfg, "default", "watch-run", {
-        "request_id": request_id, "item_id": "message-1", "reason": "Client moved the review",
+    result = observers.event_notice(api.mobile, api.native, cfg, "default", "watch-run", {"source": "email", "request_id": request_id, "item_id": "message-1", "reason": "Client moved the review",
     }, now)
 
     assert result["status"] == "pending"
@@ -190,8 +189,7 @@ def test_email_call_falls_back_to_valid_alert_reason(harness, monkeypatch):
     }])
     assert observers.source_observed(api.mobile, cfg, "default", "watch-run", "mcp__mail__read_email",
                                      {"id": "message-2"}, "ok")
-    observers.email_notice(api.mobile, api.native, cfg, "default", "watch-run", {
-        "request_id": request_id, "item_id": "message-2", "reason": "Flight LIS → BER moved to 09:10",
+    observers.event_notice(api.mobile, api.native, cfg, "default", "watch-run", {"source": "email", "request_id": request_id, "item_id": "message-2", "reason": "Flight LIS → BER moved to 09:10",
     }, now)
     assert relayed[-1] == "Flight LIS to BER moved to 09:10. Rule: Call me if a client moves a meeting"
 
@@ -826,7 +824,7 @@ def test_generic_notice_and_email_alias_keep_evidence_source_and_feedback_scope(
     assert json.loads(plugin.event_notice(args, "watch-run"))["status"] == "duplicate"
     assert "error" in json.loads(plugin.event_notice({**args, "source": "calendar"}, "watch-run"))
     assert "error" in json.loads(plugin.event_notice(args, "other-run"))
-    assert "error" in json.loads(plugin.email_notice({"item_id": "item-1", "reason": "Unrelated mail"}, "watch-run"))
+    assert "error" in json.loads(plugin.event_notice({"source": "email", "item_id": "item-1", "reason": "Unrelated mail"}, "watch-run"))
     assert client.post(path + "/feedback", json={"notice_id": alert["event_id"], "verdict": "important"}).status_code == 200
     assert proactive.learned_notes(api.mobile, "owner", "default") == []  # a choice marks the alert; it is no memory note
     assert [row["action"] for row in proactive.list_requests(api.mobile, "owner", "default")] == ["notify"]
@@ -837,7 +835,7 @@ def test_generic_notice_and_email_alias_keep_evidence_source_and_feedback_scope(
     assert observers.source_observed(api.mobile, cfg, "default", "watch-run", "mcp__mail__get_email", {"id": "item-1"}, "ok")
     mail_rule = client.post(path + "/requests", json={"text": "Owner must decide", "action": "notify", "signal": "Gmail"})
     assert mail_rule.status_code == 200, mail_rule.text
-    email = json.loads(plugin.email_notice({"item_id": "item-1", "reason": "Release needs a decision",
+    email = json.loads(plugin.event_notice({"source": "email", "item_id": "item-1", "reason": "Release needs a decision",
                                            "request_id": mail_rule.json()["id"]}, "watch-run"))
     assert email["status"] == "notified"  # Same item ids in different services are independent.
     with api.mobile.connect() as conn:
@@ -853,7 +851,6 @@ def test_generic_notice_and_email_alias_keep_evidence_source_and_feedback_scope(
     assert (saved_rule["action"], saved_rule["signal"], saved_rule["text"]) == ("not_important", "email", "Sent by Release board")
     check = {"checked_until": now.isoformat(), "ok": True, "note": "Checked connected sources"}
     assert json.loads(plugin.events_checked(check, "watch-run")) == {"ok": True}
-    assert json.loads(plugin.email_checked(check, "watch-run")) == {"ok": True}
     assert client.patch(path + "/requests/" + rule_id, json={"enabled": False}).status_code == 200
     assert "error" in json.loads(plugin.event_notice(args, "watch-run"))
 
@@ -897,6 +894,20 @@ def test_proactive_source_labels_failure_keeps_status_and_saved_changes(harness,
         assert api.proactive.enabled(api.mobile, 'owner', 'default') is True
     assert response.status_code == 200, response.text
     assert response.json()['sources'] == []
+
+
+def test_switch_on_takes_the_assistants_model_and_keeps_the_saved_choices(harness, monkeypatch):
+    api, client, _, home, _ = harness
+    _fake_cron(api, monkeypatch, home)
+    saved = {"delivery": "call", "check_minutes": 5, "quiet_start": "23:00", "quiet_end": "06:00"}
+    api.proactive.configure(api.mobile, "owner", "default",
+                            {"enabled": False, **saved, "model": "old", "provider": "p", "watch_model": "", "watch_provider": ""})
+    response = client.put('/api/plugins/beacon/mobile/proactive', json={"enabled": True, "model": "new", "provider": "q"})
+    assert response.status_code == 200, response.text
+    setup = api.proactive._setup(api.mobile, "owner", "default")
+    assert (setup["model"], setup["provider"]) == ("new", "q")
+    assert {key: setup[key] for key in saved} == saved
+    assert api.proactive.enabled(api.mobile, "owner", "default") is True
 
 
 @pytest.mark.parametrize("source", [True, 12, [], {}, "", "_", "--", "x\nsend", "x" * 81, "a: b"])
@@ -953,6 +964,30 @@ def test_legacy_aggregate_receipt_cannot_guess_which_source_returned_an_item(har
                                   {**args, "item_id": "actual-issue"}, now)["status"] == "notified"
 
 
+def test_an_app_connected_in_hermes_proves_an_alert_under_its_own_name(harness, monkeypatch):
+    api, _, cfg, _, _ = harness
+    observers = load_private("observers")
+    cfg["scheduled_callback_conversation_id"] = "saved"
+    now = datetime.now(timezone.utc)
+    monkeypatch.setattr(observers, "time", SimpleNamespace(time=lambda: now.timestamp()))
+    for key in ("enabled", "setup_complete"):
+        api.proactive._meta_set(api.mobile, api.proactive._key("owner", "default", key), "1")
+
+    def read(tool, response):  # as Hermes' gateway answers one connector call (tools/connectors/dispatch.py)
+        assert observers.source_observed(api.mobile, cfg, "default", "watch-run", tool, json.dumps({"response": response}), "ok")
+
+    def alert(source, item):
+        return observers.event_notice(api.mobile, api.native, cfg, "default", "watch-run",
+                                      {"source": source, "item_id": item, "reason": "Maya / The review moved"}, now)["status"]
+
+    read("connectors__googlecalendar__EVENTS_LIST", {"items": [{"id": "event-1", "summary": "Review"}]})
+    read("connectors__gmail__FETCH_EMAILS", {"messages": [{"messageId": "mail-1", "subject": "Review"}]})
+    assert alert("googlecalendar", "event-1") == "notified"
+    assert alert("email", "mail-1") == "notified"
+    with pytest.raises(ValueError, match="same-session"):
+        alert("email", "event-1")
+
+
 def test_source_feedback_survives_expired_call_notice_and_metadata_pruning(harness, monkeypatch):
     api, _, cfg, _, _ = harness
     observers = load_private("observers")
@@ -1000,8 +1035,8 @@ def test_night_rule_for_one_source_does_not_enable_other_sources_to_interrupt(ha
         api.proactive._meta_set(api.mobile, api.proactive._key("owner", "default", key), "1")
     for source, item in (("github", "issue-1"), ("mail", "message-1")):
         assert observers.source_observed(api.mobile, cfg, "default", "watch-run", f"mcp__{source}__get_item", {"id": item}, "ok")
-    email = observers.email_notice(api.mobile, api.native, cfg, "default", "watch-run",
-                                   {"item_id": "message-1", "reason": "Client needs a decision"}, now)
+    email = observers.event_notice(api.mobile, api.native, cfg, "default", "watch-run",
+                                   {"source": "email", "item_id": "message-1", "reason": "Client needs a decision"}, now)
     assert email["status"] == "quiet"
     with api.mobile.connect() as conn:
         assert conn.execute("SELECT COUNT(*) FROM notices").fetchone()[0] == 0
@@ -1713,6 +1748,40 @@ def test_one_watch_key_in_a_save_takes_the_whole_pair_from_that_save(harness, mo
     assert (neither.json()["watch_model"], neither.json()["watch_provider"]) == ("", "other-provider")
 
 
+def test_one_choice_is_laid_over_the_saved_setup(harness, monkeypatch):
+    # The page sends only what was tapped, so a choice made on another phone meanwhile is not sent back.
+    api, client, cfg, home, _ = harness
+    jobs, _ = _fake_cron(api, monkeypatch, home)
+    path = "/api/plugins/beacon/mobile/proactive"
+    setup = {"enabled": True, "delivery": "call", "check_minutes": 15, "quiet_start": "23:00", "quiet_end": "07:00",
+             "model": "assistant-model", "provider": "assistant-provider", "watch_model": "watch-model", "watch_provider": "watch-provider"}
+    assert client.put(path, json=setup).status_code == 200
+    cfg.pop("scheduled_callback_conversation_id")  # a watch that is already on needs none for a choice
+
+    chosen = client.put(path, json={"check_minutes": 5})
+
+    assert chosen.status_code == 200, chosen.text
+    assert chosen.json()["one_value"] is True
+    kept = ("enabled", "delivery", "check_minutes", "quiet_start", "quiet_end", "watch_model", "watch_provider")
+    assert {key: chosen.json()[key] for key in kept} == {**{key: setup[key] for key in kept}, "check_minutes": 5}
+    assert api.proactive._setup(api.mobile, "owner", "default")["model"] == "assistant-model"
+    watch = next(row for row in jobs if row["name"] == "Beacon: what needs you")
+    assert (watch["model"], watch["schedule"]) == ("watch-model", "*/5 7-22 * * *")
+
+    same = client.put(path, json={"watch_model": "", "watch_provider": "", "model": "", "provider": ""})
+    assert same.status_code == 200, same.text
+    watch = next(row for row in jobs if row["name"] == "Beacon: what needs you")
+    assert (same.json()["watch_model"], watch["model"], watch["provider"]) == ("", None, None)
+
+    for bad in ({}, {"check_minutes": 7}, {"unknown": 1}, {"delivery": "notify", "enabled": "yes"}):
+        assert client.put(path, json=bad).status_code == 400, bad
+    # A choice never turns on a watch that another phone turned off.
+    assert client.put(path, json={"enabled": False}).status_code == 200
+    off = client.put(path, json={"delivery": "notify"})
+    assert off.status_code == 200 and off.json()["enabled"] is False and off.json()["delivery"] == "notify", off.text
+    assert jobs == []
+
+
 def test_a_watch_already_on_saves_its_choices_without_a_stored_owned_conversation(harness, monkeypatch):
     # Live check 8 Nov (F2): the app sends enabled=true with every choice, and the route refused it with 409 "Choose an owned
     # assistant conversation before enabling Proactive" on a phone with no stored one, so the model never saved. That
@@ -1854,7 +1923,7 @@ def test_v4_routes_are_topic_free_fast_and_strict(harness, monkeypatch):
     body = result.json()
     assert set(body) == {"enabled", "setup_complete", "timezone", "delivery", "check_minutes",
                          "quiet_start", "quiet_end", "health", "rules", "learned", "learned_proposal", "jobs", "sources",
-                         "source_choices", "sources_all", "watch_model", "watch_provider"}
+                         "source_choices", "sources_all", "watch_model", "watch_provider", "one_value"}
     assert body["timezone"] == "America/Los_Angeles" and body["learned"] == ['Important: "A client review"']
     assert body["health"]["state"] == "unknown"
 
@@ -1877,7 +1946,7 @@ def test_v4_routes_are_topic_free_fast_and_strict(harness, monkeypatch):
     assert client.post(path + "/preview", json={}).status_code == 404
 
 
-def test_v4_email_checked_never_rewinds_and_updates_health(harness, monkeypatch):
+def test_v4_events_checked_never_rewinds_and_updates_health(harness, monkeypatch):
     plugin = load_private("__init__")
     stored = {"checked_until": "2026-10-20T01:30:00Z"}
     written = []
@@ -1886,7 +1955,7 @@ def test_v4_email_checked_never_rewinds_and_updates_health(harness, monkeypatch)
     monkeypatch.setattr(plugin.proactive, "record_email_check",
                         lambda profile, job_id, args, **kwargs: written.append((profile, job_id, args)) or {"ok": True})
 
-    result = json.loads(plugin.email_checked({"checked_until": "2026-10-20T01:00:00Z", "ok": True,
+    result = json.loads(plugin.events_checked({"checked_until": "2026-10-20T01:00:00Z", "ok": True,
                                               "note": "Checked email successfully"}, "watch-run"))
 
     assert result == {"ok": True}
@@ -1894,14 +1963,14 @@ def test_v4_email_checked_never_rewinds_and_updates_health(harness, monkeypatch)
                                                     "ok": True, "note": "Checked email successfully"})]
 
 
-def test_v4_email_checked_rejects_non_owned_cron_sessions(harness, monkeypatch):
+def test_v4_events_checked_rejects_non_owned_cron_sessions(harness, monkeypatch):
     plugin = load_private("__init__")
     monkeypatch.setattr(plugin, "current_profile", lambda cfg: "default")
     monkeypatch.setattr(plugin, "_watch_context", lambda *args: (_ for _ in ()).throw(LookupError("not owned")))
     monkeypatch.setattr(plugin.proactive, "record_email_check",
                         lambda *args: pytest.fail("notepad write must not run"))
 
-    result = json.loads(plugin.email_checked({"checked_until": "2026-10-20T01:00:00Z", "ok": True,
+    result = json.loads(plugin.events_checked({"checked_until": "2026-10-20T01:00:00Z", "ok": True,
                                               "note": "Checked email"}, "ordinary-chat"))
 
     assert result == {"error": "not owned"}
@@ -1932,12 +2001,12 @@ def test_v4_feedback_marks_the_alert_and_never_reaches_notepad_or_hermes_memory(
     monkeypatch.setattr(observers, "time", SimpleNamespace(time=lambda: now.timestamp()))
     assert observers.source_observed(api.mobile, cfg, "default", "watch-run", "mcp__mail__read_email",
                                      {"id": "message-1"}, "ok")
-    alert = observers.email_notice(api.mobile, api.native, cfg, "default", "watch-run",
-                                   {"item_id": "message-1", "reason": "Daniel Reyes / Client moved the review"}, now)
+    alert = observers.event_notice(api.mobile, api.native, cfg, "default", "watch-run",
+                                   {"source": "email", "item_id": "message-1", "reason": "Daniel Reyes / Client moved the review"}, now)
     notice_id = alert["event_id"]
     # A later run that reads the same email again is told plainly that nothing failed.
-    assert observers.email_notice(api.mobile, api.native, cfg, "default", "watch-run",
-                                  {"item_id": "message-1", "reason": "Daniel Reyes / Client moved the review"},
+    assert observers.event_notice(api.mobile, api.native, cfg, "default", "watch-run",
+                                  {"source": "email", "item_id": "message-1", "reason": "Daniel Reyes / Client moved the review"},
                                   now) == observers.DUPLICATE_ALERT
 
     chosen = client.post("/api/plugins/beacon/mobile/proactive/feedback",
@@ -1974,8 +2043,8 @@ def test_call_feedback_survives_ringing_and_hides_the_id_after_idempotent_save(h
     monkeypatch.setattr(observers,"time",SimpleNamespace(time=lambda:now.timestamp()))
     assert observers.source_observed(api.mobile,cfg,"default","watch-run","mcp__mail__read_email",
                                      {"id":"message-1"},"ok")
-    alert=observers.email_notice(api.mobile,api.native,cfg,"default","watch-run",
-                                 {"item_id":"message-1","reason":"Daniel Reyes / Client moved the review"},now)
+    alert=observers.event_notice(api.mobile,api.native,cfg,"default","watch-run",
+                                 {"source": "email", "item_id":"message-1","reason":"Daniel Reyes / Client moved the review"},now)
     notice_id=alert["event_id"]
     ten_minutes_ago=time.time()-600
     with api.mobile.connect() as conn:
@@ -2008,6 +2077,17 @@ def test_call_feedback_survives_ringing_and_hides_the_id_after_idempotent_save(h
                       "missed","Another owner's email","f"*32))
     assert client.post("/api/plugins/beacon/mobile/proactive/feedback",
                        json={"notice_id":"f"*32,"verdict":"important"}).status_code==404
+
+
+def test_old_saved_rule_with_a_circled_number_stays_the_same(harness):
+    api, _, _, _, _ = harness
+    old = {"id": "old-circled", "text": "About ❶", "action": "important", "signal": None,
+           "night": False, "enabled": True, "created_at": 0}
+    with api.mobile.connect() as conn:
+        conn.execute("INSERT INTO meta(key,value) VALUES(?,?)",
+                     (api.proactive._key("owner", "default", "requests"), json.dumps([old]).encode()))
+    assert api.proactive.create_importance_rules(api.mobile, "owner", "default", [("important", "About ❶", None)]) == []
+    assert api.proactive.list_requests(api.mobile, "owner", "default") == [old]
 
 
 @pytest.mark.parametrize(("old_kind", "old_words", "new_kind", "new_words", "replaced"), [
@@ -2208,8 +2288,8 @@ def test_v4_evidence_from_any_successful_tool_gates_default_email_alert(harness,
 
     assert observer.source_observed(api.mobile, cfg, "default", "watch-session", "mcp__mail__search_inbox",
                                     {"messages": [{"id": "item-1"}]}, "success")
-    alert = observer.email_notice(api.mobile, api.native, cfg, "default", "watch-session",
-                                  {"item_id": "item-1", "reason": "Daniel Reyes / Review moved"}, now)
+    alert = observer.event_notice(api.mobile, api.native, cfg, "default", "watch-session",
+                                  {"source": "email", "item_id": "item-1", "reason": "Daniel Reyes / Review moved"}, now)
     assert alert["status"] == "notified"
     text_id = "gmail-item-0123456789ab"
     body_id = "body-content-item"
@@ -2219,27 +2299,27 @@ def test_v4_evidence_from_any_successful_tool_gates_default_email_alert(harness,
     assert observer.source_observed(api.mobile, cfg, "default", "watch-session",
                                     "mcp__tool_gateway_meeting__google_workspace_get_gmail_thread_3ae9e308",
                                     {"message_id": text_id, "body": {"id": body_id}}, "ok")
-    text_alert = observer.email_notice(api.mobile, api.native, cfg, "default", "watch-session",
-                                       {"item_id": text_id, "reason": "A second real message"}, now)
+    text_alert = observer.event_notice(api.mobile, api.native, cfg, "default", "watch-session",
+                                       {"source": "email", "item_id": text_id, "reason": "A second real message"}, now)
     assert text_alert["status"] == "notified"
     with pytest.raises(ValueError, match="same-session"):
-        observer.email_notice(api.mobile, api.native, cfg, "default", "watch-session",
-                              {"item_id": body_id, "reason": "Body text is not the message id"}, now)
+        observer.event_notice(api.mobile, api.native, cfg, "default", "watch-session",
+                              {"source": "email", "item_id": body_id, "reason": "Body text is not the message id"}, now)
 
     prose_id = "untrusted-prose-item"
     assert observer.source_observed(api.mobile, cfg, "default", "watch-session", "web_search",
                                     "Email body mentions message_id: " + prose_id, "success")
     with pytest.raises(ValueError, match="same-session"):
-        observer.email_notice(api.mobile, api.native, cfg, "default", "watch-session",
-                              {"item_id": prose_id, "reason": "Not a returned mail identifier"}, now)
+        observer.event_notice(api.mobile, api.native, cfg, "default", "watch-session",
+                              {"source": "email", "item_id": prose_id, "reason": "Not a returned mail identifier"}, now)
     with pytest.raises(ValueError, match="same-session"):
-        observer.email_notice(api.mobile, api.native, cfg, "default", "other-session",
-                              {"item_id": "item-1", "reason": "Review moved"}, now)
+        observer.event_notice(api.mobile, api.native, cfg, "default", "other-session",
+                              {"source": "email", "item_id": "item-1", "reason": "Review moved"}, now)
     assert observer.source_observed(api.mobile, cfg, "default", "watch-session", "terminal",
                                     {"error": "read failed", "id": "failed-item"}, "success") is False
     with pytest.raises(ValueError, match="same-session"):
-        observer.email_notice(api.mobile, api.native, cfg, "default", "watch-session",
-                              {"item_id": "failed-item", "reason": "Failed read"}, now)
+        observer.event_notice(api.mobile, api.native, cfg, "default", "watch-session",
+                              {"source": "email", "item_id": "failed-item", "reason": "Failed read"}, now)
 
 
 @pytest.mark.parametrize("deferred", [False, True])
@@ -2270,8 +2350,8 @@ def test_v4_call_rule_keeps_quiet_hours_override_and_three_call_cap(harness, mon
         item_id = f"message-{index}"
         assert observer.source_observed(api.mobile, cfg, "default", "watch-session", "mcp__mail__get_email",
                                         {"id": item_id}, "ok")
-        results.append(observer.email_notice(api.mobile, api.native, cfg, "default", "watch-session",
-                      {"request_id": request["id"], "item_id": item_id, "reason": f"Important email {index}"}, now))
+        results.append(observer.event_notice(api.mobile, api.native, cfg, "default", "watch-session",
+                      {"source": "email", "request_id": request["id"], "item_id": item_id, "reason": f"Important email {index}"}, now))
 
     with api.mobile.connect() as conn:
         calls = conn.execute("SELECT COUNT(*) FROM notices WHERE kind='incoming_call'").fetchone()[0]
@@ -2472,7 +2552,7 @@ def test_proactive_call_rejects_foreign_authority_or_evidence_before_enqueue(pro
         assert conn.execute("SELECT COUNT(*) FROM meta WHERE key LIKE 'proactive-%'").fetchone()[0] == 0
 
 
-def test_v4_email_checked_notepad_is_profile_scoped_and_health_expires(harness, monkeypatch):
+def test_v4_events_checked_notepad_is_profile_scoped_and_health_expires(harness, monkeypatch):
     api = harness[0]
     notes = {}
     now = 1792497600.0

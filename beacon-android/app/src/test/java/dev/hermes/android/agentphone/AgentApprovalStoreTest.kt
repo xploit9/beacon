@@ -2,6 +2,11 @@ package dev.hermes.android.agentphone
 
 import dev.hermes.android.data.AgentPhoneAnswer
 import dev.hermes.android.data.AgentPhoneEndpoint
+import dev.hermes.android.data.ApiFailure
+import dev.hermes.android.data.CachedIdentityMismatch
+import dev.hermes.android.data.DeviceRemovedFailure
+import dev.hermes.android.data.NativeAuthExpiredException
+import dev.hermes.android.data.NativeAuthException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.async
 import kotlinx.coroutines.test.runTest
@@ -65,6 +70,45 @@ class AgentApprovalStoreTest {
         val old = board.refresh(account, routes)
         assertFalse(old.supported)
         assertTrue(board.queue(account).isEmpty())
+    }
+
+    @Test fun temporaryReadFailuresAreUnreachableButMissingRoutesAndRefusalsAreNot() = runTest {
+        for (status in listOf(0, 408, 429, 500, 503, 599)) assertTrue("$status", approvalReadUnreachable(status))
+        for (status in listOf(400, 401, 403, 404, 409)) assertFalse("$status", approvalReadUnreachable(status))
+
+        val routes = FakeRoutes().apply { add(1) }
+        board.refresh(account, routes)
+        routes.listStatus = 429
+        val busy = board.refresh(account, routes)
+        assertEquals(429, busy.status)
+        assertFalse(busy.reached)
+        assertTrue(busy.supported)
+        assertTrue(busy.unreachable)
+        assertEquals(listOf(id(1)), board.queue(account).map { it.id })
+
+        routes.listStatus = 403
+        val refused = board.refresh(account, routes)
+        assertEquals(403, refused.status)
+        assertFalse(refused.reached)
+        assertTrue(refused.supported)
+        assertFalse(refused.unreachable)
+        assertEquals(listOf(id(1)), board.queue(account).map { it.id })
+    }
+
+    @Test fun onlyAnUnansweredOrBusyQuestionReadIsTemporary() {
+        assertTrue(questionReadTransient(ApiFailure(408, "Timed out")))
+        assertTrue(questionReadTransient(ApiFailure(429, "Busy")))
+        assertTrue(questionReadTransient(ApiFailure(503, "Unavailable")))
+        assertTrue(questionReadTransient(java.io.IOException("Offline")))
+        assertFalse(questionReadTransient(ApiFailure(401, "Sign in")))
+        assertFalse(questionReadTransient(ApiFailure(403, "Removed")))
+        assertFalse(questionReadTransient(ApiFailure(404, "No route")))
+        assertFalse(questionReadTransient(DeviceRemovedFailure()))
+        assertFalse(questionReadTransient(NativeAuthExpiredException()))
+        assertFalse(questionReadTransient(CachedIdentityMismatch()))
+        assertTrue(questionReadTransient(NativeAuthException("Temporary refresh failure", retryable = true)))
+        assertFalse(questionReadTransient(NativeAuthException("Sign-in changed", sessionExpired = true, retryable = true)))
+        assertFalse(questionReadTransient(NativeAuthException("Sign-in changed")))
     }
 
     @Test fun aRecordKeepsTheDeadlineItWasFirstReadWithAndLeavesTheQueueWhenItsTimeIsUp() = runTest {

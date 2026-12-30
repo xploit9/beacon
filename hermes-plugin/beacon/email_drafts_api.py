@@ -28,11 +28,6 @@ def build_router(identity, read_body, drafts):
         owner, _, profile, _ = await asyncio.to_thread(identity, request)
         return answer(await run(drafts.read, owner, profile, draft_id))
 
-    @router.get(base + '/history')
-    async def history(draft_id: str, request: Request):
-        owner, _, profile, _ = await asyncio.to_thread(identity, request)
-        return answer(await run(drafts.history, owner, profile, draft_id))
-
     @router.post(base + '/revise')
     async def revise(draft_id: str, request: Request):
         owner, _, profile, _ = await asyncio.to_thread(identity, request)
@@ -55,5 +50,12 @@ def build_router(identity, read_body, drafts):
         value = await read_body(request, BODY_LIMIT)
         if set(value) != {'version'}: raise HTTPException(400, 'A draft version is required')
         return answer(await run(drafts.send, owner, provider, profile, draft_id, _version(value['version'])))
+
+    @router.post(base + '/cancel')
+    async def cancel(draft_id: str, request: Request):
+        owner, _, profile, _ = await asyncio.to_thread(identity, request)
+        value = await read_body(request, BODY_LIMIT)
+        if set(value) != {'version'}: raise HTTPException(400, 'A draft version is required')
+        return answer(await run(drafts.cancel, owner, profile, draft_id, _version(value['version'])))
 
     return router

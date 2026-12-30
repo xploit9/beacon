@@ -85,6 +85,17 @@ class RunningTurnToolRowTest {
         assertEquals(setOf("1", "2"), runningTurnMessageIds(messages, turnRunning = true))
     }
 
+    @Test fun aMessageJustSentLeavesTheAnswerAboveItFinished() {
+        // Row 99: Hermes runs the new turn before it saved the owner's row; the phone's own copy of the message begins that turn.
+        val messages = listOf(user("1"), assistant("2"))
+        val sent = dev.hermes.android.core.QueuedMessage("Next question", id = "copy", sentAt = 5, state = "accepted", afterRowId = "2")
+        assertEquals(setOf("queued:copy"), runningTurnMessageIds(messages, turnRunning = true, sent = listOf(sent)))
+        // Rows Hermes saves for that turn belong to it; a steer joins the turn that runs, and a message still waiting behind it starts none.
+        assertEquals(setOf("queued:copy", "3"), runningTurnMessageIds(messages + assistant("3"), turnRunning = true, sent = listOf(sent)))
+        assertEquals(setOf("1", "2"), runningTurnMessageIds(messages, turnRunning = true, sent = listOf(sent.copy(kind = "steer"))))
+        assertEquals(setOf("1", "2"), runningTurnMessageIds(messages, turnRunning = true, sent = listOf(sent.copy(admissionStatus = "queued"))))
+    }
+
     @Test fun theBoundaryAgreesWithTheRowsTheViewModelUses() {
         // The view model finds the running turn's rows with runningTurnMessages (core); the chat screen must draw the same turn.
         val messages = listOf(user("1"), assistant("2"), user("3"), assistant("4"), user("5", "[System: Continue now.]"), assistant("6"))

@@ -211,6 +211,10 @@ internal class CallLinkState(
         for (id in ids) frameOf[id] = ids.first()
     }
     fun isFinal(id: String): Boolean = synchronized(this) { calls[id]?.final == true }
+    fun needsEvents(id: String): Boolean = synchronized(this) {
+        val call = calls[id] ?: return@synchronized true
+        !call.final && (!call.cancelled || call.last?.optString("status") in setOf("needs_approval", "needs_input"))
+    }
     fun known(id: String): Boolean = synchronized(this) { calls.containsKey(id) }
     /** How long function call [id] has been going. */
     fun elapsed(id: String): Long = synchronized(this) { calls[id]?.let { clock() - it.clockFrom } ?: 0L }

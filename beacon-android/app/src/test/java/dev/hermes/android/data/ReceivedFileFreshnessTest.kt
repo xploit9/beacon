@@ -24,15 +24,15 @@ class ReceivedFileFreshnessTest {
         BeaconClient(AuthContext("https://native.example", emptyList(), "owner", "work", backend = "hermes-dashboard"), null) { builder ->
             builder.addInterceptor { chain -> val request = chain.request(); synchronized(requests) { requests += request }; reply(request).request(request).protocol(Protocol.HTTP_1_1).message("Fixture").build() }
         }
-    private fun host(bytes: ByteArray, modified: String, head: Boolean) = Response.Builder().code(200).header("Content-Length", "${bytes.size}")
-        .header("Last-Modified", modified).header("ETag", "\"${bytes.size}-$modified\"").header("Content-Type", "application/pdf")
-        .body((if (head) ByteArray(0) else bytes).toResponseBody("application/pdf".toMediaType()))
+    private fun host(bytes: ByteArray, modified: String, head: Boolean, mime: String = "application/pdf") = Response.Builder().code(200).header("Content-Length", "${bytes.size}")
+        .header("Last-Modified", modified).header("ETag", "\"${bytes.size}-$modified\"").header("Content-Type", mime)
+        .body((if (head) ByteArray(0) else bytes).toResponseBody(mime.toMediaType()))
     private fun status(code: Int) = Response.Builder().code(code).body("{\"detail\":\"no\"}".toResponseBody("application/json".toMediaType()))
 
-    private class Served(var bytes: ByteArray, var modified: String = "Mon, 16 Nov 2026 09:00:00 GMT", var code: Int = 200, var offline: Boolean = false)
+    private class Served(var bytes: ByteArray, var modified: String = "Mon, 16 Nov 2026 09:00:00 GMT", var code: Int = 200, var offline: Boolean = false, var mime: String = "application/pdf")
     private fun hermes(served: Served) = client { request ->
         if (served.offline) throw IOException("offline")
-        if (served.code != 200) status(served.code) else host(served.bytes, served.modified, request.method == "HEAD")
+        if (served.code != 200) status(served.code) else host(served.bytes, served.modified, request.method == "HEAD", served.mime)
     }
     private suspend fun downloaded(store: ReceivedFileStore, c: BeaconClient): Pair<Scope, NativeReference.LocalMedia> {
         val chat = c.scope.session("stored-a")
@@ -64,6 +64,28 @@ class ReceivedFileFreshnessTest {
         assertNull(store.current(chat, tag, c))
         assertNull(store.localCopy(chat, path))
         assertEquals(served.bytes.size.toLong(), store.state(chat, path).value.size)
+    }
+
+    @Test fun saveNamesTheFileByTheTypeOfTheCopyItWrote() = runBlocking {
+        val served = Served("v1".toByteArray(), mime = "application/pdf")
+        val c = hermes(served)
+        val store = ReceivedFileStore(folder.root)
+        val chat = c.scope.session("stored-a")
+        val alias = NativeReference.LocalMedia("/home/me/out/report", chat.session, null)
+        store.download(chat, alias, c)!!.join()
+        var mime = ""
+        var saved = ByteArray(0)
+        // The next Head reports another type, but the bytes are the unchanged copy: Save keeps the displayed type.
+        served.mime = "image/jpeg"
+        store.save(chat, alias, c) { file, savedMime -> saved = file.readBytes(); mime = savedMime }.join()
+        assertArrayEquals("v1".toByteArray(), saved)
+        assertEquals("application/pdf", mime)
+        // A changed copy is downloaded again, and Save names the new bytes as what they are.
+        served.bytes = "the second version".toByteArray()
+        served.modified = "Mon, 16 Nov 2026 09:20:00 GMT"
+        store.save(chat, alias, c) { file, savedMime -> saved = file.readBytes(); mime = savedMime }.join()
+        assertArrayEquals(served.bytes, saved)
+        assertEquals("image/jpeg", mime)
     }
 
     @Test fun offlineOrSignedOutTheCopyStillOpens() = runBlocking {
@@ -129,7 +151,7 @@ class ReceivedFileFreshnessTest {
         // A card's own scope, which ends when the card scrolls away. Save is pressed (undispatched, so before the card goes: a dispatched
         // launch could be cancelled before it ever ran on a busy host, follow-up 4's forced suite), then the card goes.
         val card = CoroutineScope(Job())
-        card.launch(start = CoroutineStart.UNDISPATCHED) { store.save(chat, tag, hermes(served)) { file -> saving.await(5, TimeUnit.SECONDS); saved += file.readText() } }
+        card.launch(start = CoroutineStart.UNDISPATCHED) { store.save(chat, tag, hermes(served)) { file, _ -> saving.await(5, TimeUnit.SECONDS); saved += file.readText() } }
         card.cancel()
         saving.countDown()
         withTimeout(5_000) { while (store.state(chat, path).value.saved == null) delay(20) }
@@ -142,9 +164,9 @@ class ReceivedFileFreshnessTest {
         val c = hermes(served)
         val store = ReceivedFileStore(folder.root)
         val (chat, tag) = downloaded(store, c)
-        store.save(chat, tag, c) { throw ReceivedFileNoSpace() }.join()
+        store.save(chat, tag, c) { _, _ -> throw ReceivedFileNoSpace() }.join()
         assertEquals(ReceivedFileSaved.NoSpace, store.state(chat, path).value.saved!!.outcome)
-        store.save(chat, tag, null) { throw IOException("disk") }.join()
+        store.save(chat, tag, null) { _, _ -> throw IOException("disk") }.join()
         assertEquals(ReceivedFileSaved.Failed, store.state(chat, path).value.saved!!.outcome)
         // The space line is one of the card's translated lines already.
         assertEquals("Not enough space on this phone.", ReceivedFileProblem.NoSpace.text)

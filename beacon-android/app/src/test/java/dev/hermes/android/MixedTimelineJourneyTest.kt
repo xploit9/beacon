@@ -181,14 +181,54 @@ class MixedTimelineJourneyTest {
         assertEquals("local_input_unresolved", chatTimelineMessages(listOf(before, after), listOf(unknownTime)).last().displayKind)
     }
 
-    @Test fun explicitWholeConversationRemovalAndScopeChangeDoNotCarryUnconfirmedOutputIntoAnotherConversation() {
+    @Test fun anEmptiedChatKeepsAReplyHermesNeverHeldAndAnotherChatTakesNone() {
         val before = retainUnconfirmedReply(ChatState(sessionId = session, streamId = session, liveText = "Unconfirmed",
             raw = saved().put("_display_submission_id", "submission-image")))
         val ordinary = mergeChatProjection(before.raw, saved())
         assertEquals(1, ordinary.rows("_unconfirmed_replies").size)
-        assertTrue(mergeChatProjection(before.raw, saved(), allowRemoval = true).rows("_unconfirmed_replies").isEmpty())
+        assertEquals(1, mergeChatProjection(before.raw, saved(), allowRemoval = true).rows("_unconfirmed_replies").size)
         assertTrue(mergeChatProjection(before.raw, saved().put("session_id", "different")).rows("_unconfirmed_replies").isEmpty())
         assertTrue(mergeChatProjection(before.raw, saved().put("profile", "different")).rows("_unconfirmed_replies").isEmpty())
+    }
+
+    @Test fun undoRetiresAStoppedReplyWhoseUserRowWasAlreadyHeld() {
+        val prompt = row(1, "user", "Undo this").put("submission_id", "send")
+        val send = QueuedMessage("Undo this", id = "send", rowId = "1", submissionId = "send", state = "accepted")
+        val active = ChatState(sessionId = session, streamId = session, liveText = "Partial words", queued = listOf(send),
+            messages = listOf(Message.from(prompt, 0, session)), raw = saved(prompt).put("_display_submission_id", send.submissionId))
+        val stopped = releaseTerminalChat(active, session, replyConfirmed = false, terminalStatus = "Stopped").raw
+        assertEquals("1", stopped.rows(UNCONFIRMED_REPLIES).single().string("_history_user_row_id"))
+        val result = requireNotNull(cutConfirmedUndo(stopped, "1", 1))
+        assertTrue(result.rows("messages").isEmpty())
+        assertTrue(result.rows(UNCONFIRMED_REPLIES).isEmpty())
+    }
+
+    @Test fun undoRetiresAStoppedReplyKeptBeforeItsOwnUserRowWasSaved() {
+        val prior = row(1, "user", "Earlier question")
+        val send = QueuedMessage("Undo this", id = "new-send", submissionId = "new-send", state = "accepted")
+        val active = ChatState(sessionId = session, streamId = session, liveText = "Partial words", queued = listOf(send),
+            messages = listOf(Message.from(prior, 0, session)), raw = saved(prior).put("_display_submission_id", send.submissionId))
+        val stopped = releaseTerminalChat(active, session, replyConfirmed = false, terminalStatus = "Stopped").raw
+        val kept = stopped.getJSONArray(UNCONFIRMED_REPLIES).getJSONObject(0)
+        assertEquals("", kept.string("_history_user_row_id"))
+        val target = row(2, "user", "Undo this").put("display_metadata", json("submission_id" to send.submissionId))
+        val before = mergeChatProjection(stopped, saved(prior, target))
+        assertEquals("2", keptTurnPrompt(kept, before.rows("messages")))
+        before.getJSONArray(UNCONFIRMED_REPLIES)
+            .put(json("id" to "unconfirmed:earlier", "_history_user_row_id" to "1", "text" to "Keep the earlier copy"))
+            .put(json("id" to "unconfirmed:unbound", "text" to "Keep the unbound copy"))
+        val anchored = kept.copy().put("id", "unconfirmed:anchored").put("_after_prompt", "1").apply { remove("submission_id") }
+        assertEquals("", keptTurnPrompt(anchored, before.rows("messages")))
+        before.getJSONArray(UNCONFIRMED_REPLIES).put(anchored)
+        for (result in listOf(
+            cutConfirmedUndo(before, "2", 1)!!,
+            mergeChatProjection(before, saved(prior), allowRemoval = true, removedUserRowId = "2"),
+        )) {
+            assertEquals(listOf("1"), result.rows("messages").map { it.string("row_id") })
+            val reopened = mergeChatProjection(JSONObject(result.toString()), saved(prior))
+            for (projection in listOf(result, reopened))
+                assertEquals(listOf("unconfirmed:earlier", "unconfirmed:unbound", "unconfirmed:anchored"), projection.rows(UNCONFIRMED_REPLIES).map { it.string("id") })
+        }
     }
 
     @Test fun confirmedUndoRetiresOnlyArtifactsAttributedToItsExactNativeUserRow() {
@@ -203,6 +243,8 @@ class MixedTimelineJourneyTest {
         val empty = json("session_id" to session, "profile" to profile, "messages" to JSONArray())
         val confirmed = mergeChatProjection(retained, empty, allowRemoval = true, removedUserRowId = "1")
         assertEquals(listOf("Unrelated uncertainty"), confirmed.rows("_unconfirmed_replies").map { it.string("text") })
+        val emptiedElsewhere = mergeChatProjection(retained, empty, allowRemoval = true)
+        assertEquals(listOf("Unrelated uncertainty"), emptiedElsewhere.rows("_unconfirmed_replies").map { it.string("text") })
         assertEquals(2, mergeChatProjection(retained, empty).rows("_unconfirmed_replies").size)
         assertEquals(2, mergeChatProjection(retained, empty, allowRemoval = true, removedUserRowId = "999").rows("_unconfirmed_replies").size)
     }

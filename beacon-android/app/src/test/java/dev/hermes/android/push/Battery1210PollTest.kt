@@ -24,7 +24,7 @@ class Battery1210PollTest {
     @Test fun aTryThatNeverWroteItsRequestIsStuckAndAWrittenOneIsNot() {
         var now = 0L
         val progress = KeepConnectedTryProgress { now }
-        progress.begin("default")
+        progress.begin("default", 60_000)
         now = 59_999
         assertFalse(progress.stuckBeforeRequest(now, 60_000))
         now = 60_001
@@ -33,7 +33,7 @@ class Battery1210PollTest {
         now = 600_000
         assertFalse("a written request waits for its held answer", progress.stuckBeforeRequest(now, 60_000))
         progress.end("default")
-        progress.begin("work")
+        progress.begin("work", 60_000)
         now = 660_002
         assertTrue(progress.stuckBeforeRequest(now, 60_000))
         progress.clear()

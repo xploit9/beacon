@@ -147,24 +147,35 @@ class UpdatePolicyTest {
         }
     }
 
+    @Test fun anUnsignedReleaseSaysSoAndTryAgainAsksGitHubAgain() {
+        // 279: a release the key did not sign is refused before anything is downloaded, so nothing was replaced on the phone.
+        assertEquals("This release isn't signed by Beacon's key.", UpdateFailure.NotSigned.text)
+        assertTrue(UpdateFailureStrings.contains(UpdateFailure.NotSigned.text))
+        assertTrue("Try again asks GitHub again rather than repeating a download", UpdateFailure.NotSigned.retriesCheck)
+        assertEquals(HeroPrimary.RetryFailed, heroActions(AppUpdateUi(phase = UpdatePhase.Failed, failure = UpdateFailure.NotSigned), UpdatePhase.Failed).primary)
+        // A check's own signature refusal is this failure, not the download one that would send the owner looking at their connection.
+        val manager = source("src/main/java/dev/hermes/android/updates/UpdateManager.kt")
+        assertTrue("checkFailure maps a signature refusal to NotSigned", manager.contains("UpdateException.Kind.Signature) return UpdateFailure.NotSigned"))
+    }
+
     @Test fun sizesAndProgressReadAtAGlance() {
         val mb = 1024L * 1024
-        assertEquals("31 MB", formatSize(31 * mb + 200_000))
-        assertEquals("4.2 MB", formatSize(4 * mb + 200_000))
-        assertEquals("<1 MB", formatSize(900_000))
-        assertEquals("41% · 13 of 31 MB", progressLine(13 * mb, 31 * mb))
-        assertEquals("50% · 2.0 of 4.0 MB", progressLine(2 * mb, 4 * mb))
+        assertEquals("31 MB", formatSize(31 * mb + 200_000, java.util.Locale.ROOT))
+        assertEquals("4.2 MB", formatSize(4 * mb + 200_000, java.util.Locale.ROOT))
+        assertEquals("<1 MB", formatSize(900_000, java.util.Locale.ROOT))
+        assertEquals("41% · 13 of 31 MB", progressLine(13 * mb, 31 * mb, locale = java.util.Locale.ROOT))
+        assertEquals("50% · 2.0 of 4.0 MB", progressLine(2 * mb, 4 * mb, locale = java.util.Locale.ROOT))
         assertEquals(0, progressPercent(5, 0))
         assertEquals(100, progressPercent(11, 10))
     }
 
-    @Test fun checkedTimeIsRelativeAndBlankWhenNeverChecked() {
-        val now = 100 * 24 * 60 * 60_000L
-        assertEquals("", checkedAgo(0, now))
-        assertEquals("just now", checkedAgo(now - 59_000, now))
-        assertEquals("just now", checkedAgo(now + 5_000, now))
-        assertEquals("5 min ago", checkedAgo(now - 5 * 60_000, now))
-        assertEquals("3 h ago", checkedAgo(now - 3 * 60 * 60_000, now))
-        assertEquals("2 d ago", checkedAgo(now - 49 * 60 * 60_000, now))
+    /** 279 (Must A): a tap on the notice before Hermes has answered would find no plugin answer and stop at "no Hermes". */
+    @Test fun anUpdateTapWaitsForHermesOnAColdStart() {
+        val answered = org.json.JSONObject().put("optional_features", org.json.JSONObject())
+        val state = dev.hermes.android.AppState(origin = "https://example.com", authenticated = true, loading = false, restoringSession = false)
+        assertFalse("Beacon is still starting", updateTapReady(state.copy(restoringSession = true, connected = true, bootstrap = answered)))
+        assertFalse("connected, but Hermes has not answered yet", updateTapReady(state.copy(connected = true)))
+        assertTrue("Hermes answered", updateTapReady(state.copy(connected = true, bootstrap = answered)))
+        assertTrue("out of reach, so the page says it", updateTapReady(state.copy(connected = false)))
     }
 }

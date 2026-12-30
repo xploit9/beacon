@@ -12,14 +12,12 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.test.*
 import androidx.compose.ui.test.junit4.createAndroidComposeRule
 import androidx.compose.ui.unit.dp
 import dev.hermes.android.ui.*
-import dev.hermes.android.ui.sphere.MorphingSphere
-import dev.hermes.android.ui.sphere.SphereState
+import dev.hermes.android.voice.CallState
 import org.json.JSONArray
 import org.json.JSONObject
 import org.junit.Assert.*
@@ -78,8 +76,8 @@ class ChatMigrationUiTest {
 
     @Test fun storedToolWithNoMarkerIsNotRunningEvenWhileSomethingElseStreams() {
         compose.setContent { MaterialTheme { Column {
-            MessageActivity("", listOf(tool("read_file")))
-            MessageActivity("", listOf(tool("terminal")), status = "Working", streaming = true)
+            MessageActivity(listOf(tool("read_file")))
+            MessageActivity(listOf(tool("terminal")), status = "Working", streaming = true)
         } } }
         compose.onAllNodesWithTag("tool-card-details").assertCountEquals(0) // the live step is one folded row
         compose.onNodeWithTag("tool-steps").performClick()
@@ -92,7 +90,7 @@ class ChatMigrationUiTest {
     }
 
     @Test fun storedRunningStatusWithNothingTerminalIsNoResultNotRunning() {
-        compose.setContent { MaterialTheme { MessageActivity("", listOf(tool("terminal", "status" to "running"), tool("web_search", "status" to "generating"))) } }
+        compose.setContent { MaterialTheme { MessageActivity(listOf(tool("terminal", "status" to "running"), tool("web_search", "status" to "generating"))) } }
         compose.onAllNodesWithTag("tool-card-details").assertCountEquals(0) // a stored "running" call does not auto-open
         compose.onAllNodesWithTag("tool-card-toggle")[0].performClick()
         compose.onAllNodesWithTag("tool-card-toggle")[1].performClick()
@@ -102,13 +100,13 @@ class ChatMigrationUiTest {
     }
 
     @Test fun completionMergedIntoAStaleRunningStartIsCompleted() {
-        compose.setContent { MaterialTheme { MessageActivity("", listOf(tool("terminal", "status" to "running", "result" to "total 0", "is_error" to false))) } }
+        compose.setContent { MaterialTheme { MessageActivity(listOf(tool("terminal", "status" to "running", "result" to "total 0", "is_error" to false))) } }
         compose.onNodeWithTag("tool-card-toggle").performClick()
         compose.onNodeWithTag("tool-card-status", useUnmergedTree = true).assertContentDescriptionEquals("Completed")
     }
 
     @Test fun liveToolWithOnlyAPreviewStaysRunningAndLabelsItPartial() {
-        compose.setContent { MaterialTheme { MessageActivity("", listOf(tool("terminal", "status" to "running", "preview" to "partial output")), status = "Working", streaming = true) } }
+        compose.setContent { MaterialTheme { MessageActivity(listOf(tool("terminal", "status" to "running", "preview" to "partial output")), status = "Working", streaming = true) } }
         compose.onNodeWithTag("tool-steps").performClick()
         compose.onNodeWithTag("tool-card-toggle").performClick()
         compose.onNodeWithTag("tool-card-status", useUnmergedTree = true).assertContentDescriptionEquals("Running")
@@ -118,8 +116,8 @@ class ChatMigrationUiTest {
 
     @Test fun finishedToolShowsNativeDurationAndRecordedMessageTimeOnly() {
         val recorded = 1_776_421_800L
-        val time = messageTimeLabel(recorded)!!
-        compose.setContent { MaterialTheme { MessageActivity("", listOf(tool("terminal", "result" to "ok", "duration_s" to 3.14), tool("read_file")), messageTime = recorded) } }
+        val time = messageTimeLabel(recorded, java.util.TimeZone.getDefault(), java.util.Locale.getDefault())!!
+        compose.setContent { MaterialTheme { MessageActivity(listOf(tool("terminal", "result" to "ok", "duration_s" to 3.14), tool("read_file")), messageTime = recorded) } }
         val meta = compose.onAllNodesWithTag("tool-card-meta", useUnmergedTree = true)
         meta.assertCountEquals(2)
         meta[0].assertTextEquals("3.1s · $time")
@@ -134,8 +132,8 @@ class ChatMigrationUiTest {
 
     @Test fun storedAndLiveToolsInOneTranscriptKeepTheirOwnStates() {
         compose.setContent { MaterialTheme { androidx.compose.foundation.layout.Column {
-            MessageActivity("", listOf(tool("read_file")))
-            MessageActivity("", listOf(tool("terminal")), status = "Working", streaming = true)
+            MessageActivity(listOf(tool("read_file")))
+            MessageActivity(listOf(tool("terminal")), status = "Working", streaming = true)
         } } }
         compose.onNodeWithTag("message-activity-status").assertTextEquals("Working")
         // Both stay folded; the live one sits behind its current-step row.
@@ -189,11 +187,11 @@ class ChatMigrationUiTest {
         )
         val folded = foldToolResults(messages, cards)
         assertEquals(setOf("tool-result-1"), folded.foldedMessageIds)
-        assertEquals("Terminal result", toolResultTitles(listOf(result))["tool-result-1"])
+        assertEquals("Run command", toolResultTitles(listOf(result))["tool-result-1"])
         var copied = ""
 
-        compose.setContent { MaterialTheme { MessageActivity("", listOf(call), toolResultsByCallId = folded.byCallId, onCopyResult = { copied = it }) } }
-        compose.onNode(hasTestTag("tool-card") and hasContentDescription("Terminal, Completed"), useUnmergedTree = true).assertExists()
+        compose.setContent { MaterialTheme { MessageActivity(listOf(call), toolResultsByCallId = folded.byCallId, onCopyResult = { copied = it }) } }
+        compose.onNode(hasTestTag("tool-card-toggle") and hasContentDescription("Run command, Completed"), useUnmergedTree = true).assertExists()
         compose.onNodeWithTag("tool-card-toggle").performClick()
         compose.onNodeWithTag("tool-card-status", useUnmergedTree = true).assertContentDescriptionEquals("Completed")
         compose.onNodeWithTag("tool-card-result", useUnmergedTree = true).assertTextEquals("saved output")
@@ -210,14 +208,14 @@ class ChatMigrationUiTest {
     }
 
     @Test fun nativeDurationIsShownAndNothingIsInventedWithoutIt() {
-        compose.setContent { MaterialTheme { MessageActivity("", listOf(tool("terminal", "result" to "ok", "duration_s" to 3.14), tool("read_file", "result" to "ok"))) } }
+        compose.setContent { MaterialTheme { MessageActivity(listOf(tool("terminal", "result" to "ok", "duration_s" to 3.14), tool("read_file", "result" to "ok"))) } }
         compose.onAllNodesWithTag("tool-card-meta", useUnmergedTree = true).assertCountEquals(1)
         compose.onNodeWithTag("tool-card-meta", useUnmergedTree = true).assertTextContains("3.1s", substring = true)
     }
 
     @Test fun runningStepsStayCompactUntilOpenedAndArgumentsStayFolded() {
         val reported = mutableListOf<Boolean>()
-        compose.setContent { MaterialTheme { MessageActivity("", listOf(tool("browser_navigate", "status" to "running", "arguments" to "{\"url\":\"https://example.test\"}")), status = "Working", streaming = true, onToolExpanded = { reported += it }) } }
+        compose.setContent { MaterialTheme { MessageActivity(listOf(tool("browser_navigate", "status" to "running", "arguments" to "{\"url\":\"https://example.test\"}")), status = "Working", streaming = true, onToolExpanded = { reported += it }) } }
         compose.onNodeWithTag("tool-steps").assertIsDisplayed()
         compose.onNodeWithTag("tool-card").assertDoesNotExist()
         compose.onNodeWithTag("tool-card-arguments").assertDoesNotExist()
@@ -231,20 +229,20 @@ class ChatMigrationUiTest {
     }
 
     @Test fun finishedStepsFoldIntoOneRowThatOpensToEachNamedCard() {
-        compose.setContent { MaterialTheme { MessageActivity("", listOf(tool("terminal", "result" to "a"), tool("read_file", "result" to "b"), tool("web_search", "result" to "c"))) } }
+        compose.setContent { MaterialTheme { MessageActivity(listOf(tool("terminal", "result" to "a"), tool("read_file", "result" to "b"), tool("web_search", "result" to "c"))) } }
         // Three or more finished steps fold, so the answer sits under the question.
         compose.onAllNodesWithTag("tool-card").assertCountEquals(0)
-        compose.onNodeWithText("3 steps · Terminal, Read file, Web search").assertIsDisplayed()
+        compose.onNodeWithText("3 steps · Run command, Read file, Web search").assertIsDisplayed()
         compose.onNodeWithTag("tool-steps").performClick()
         compose.onAllNodesWithTag("tool-card").assertCountEquals(3)
-        compose.onNodeWithText("Terminal").assertIsDisplayed()
+        compose.onNodeWithText("Run command").assertIsDisplayed()
         compose.onNodeWithText("Read file").assertIsDisplayed()
         compose.onNodeWithText("Web search").assertIsDisplayed()
         compose.onNodeWithTag("tool-steps").assertContentDescriptionContains("3 steps", substring = true)
     }
 
     @Test fun toolCardsFitANarrowPhone() {
-        compose.setContent { MaterialTheme { Box(Modifier.width(320.dp)) { MessageActivity("", listOf(tool("a_very_long_tool_name_for_a_narrow_screen", "result" to "x"))) } } }
+        compose.setContent { MaterialTheme { Box(Modifier.width(320.dp)) { MessageActivity(listOf(tool("a_very_long_tool_name_for_a_narrow_screen", "result" to "x"))) } } }
         compose.onNodeWithTag("tool-card").assertIsDisplayed()
         compose.onNodeWithTag("tool-card-toggle").assertIsDisplayed()
         val card = compose.onNodeWithTag("tool-card").getUnclippedBoundsInRoot()
@@ -265,7 +263,7 @@ class ChatMigrationUiTest {
             if (open) ChatActivitySheet(activity, onDismiss = { open = false })
         } }
         compose.waitForIdle()
-        compose.onNodeWithTag("chat-activity-strip").assertTextContains("2 agents · 1 process")
+        compose.onNodeWithTag("chat-activity-strip").assertTextContains("3 running")
         val stripBounds = compose.onNodeWithTag("chat-activity-strip").getUnclippedBoundsInRoot()
         assertTrue("The background strip stays compact", stripBounds.bottom - stripBounds.top <= 48.dp)
         compose.onNodeWithTag("chat-activity-sheet").assertDoesNotExist()
@@ -273,8 +271,10 @@ class ChatMigrationUiTest {
         compose.onNodeWithTag("chat-activity-sheet").assertIsDisplayed()
         expandModalSheet()
         compose.onNodeWithText("Read-only status from this conversation").assertDoesNotExist()
-        compose.onNodeWithText("2 background agents").performScrollTo().assertIsDisplayed()
-        compose.onNodeWithText("1 background process").performScrollTo().assertIsDisplayed()
+        compose.onNodeWithText("Helper task").performScrollTo().assertIsDisplayed()
+        compose.onNodeWithText("2 running").assertExists()
+        compose.onNodeWithText("Background process").performScrollTo().assertIsDisplayed()
+        compose.onNodeWithText("1 running").assertExists()
         compose.onAllNodesWithText("watch", substring = true).assertCountEquals(0)
         compose.onAllNodesWithText("sa-current").assertCountEquals(0)
         compose.onAllNodesWithText("C:\\SyntheticOwner", substring = true).assertCountEquals(0)
@@ -296,16 +296,16 @@ class ChatMigrationUiTest {
     @Test fun backgroundStatusDoesNotIncludeForegroundToolsOrQueuedMessages() {
         val activity = BackgroundActivitySummary(agents = 1)
         compose.setContent { MaterialTheme { ChatActivityStrip(activity) {} } }
-        compose.onNodeWithTag("chat-activity-strip").assertTextContains("1 agent")
+        compose.onNodeWithTag("chat-activity-strip").assertTextContains("1 running")
         compose.onAllNodesWithText("terminal", substring = true, ignoreCase = true).assertCountEquals(0)
         compose.onAllNodesWithText("queued", substring = true, ignoreCase = true).assertCountEquals(0)
     }
 
-    @Test fun sphereBackdropSitsUnderContentAndDoesNotConsumeClicks() {
+    @Test fun presenceBackdropSitsUnderContentAndDoesNotConsumeClicks() {
         var clicked by mutableStateOf(false)
         compose.setContent { MaterialTheme {
             Box(Modifier.fillMaxSize()) {
-                MorphingSphere(Modifier.fillMaxSize().alpha(.65f).testTag("chat-sphere"), state = SphereState.Thinking, motionVisible = false)
+                VoicePresence(CallState(), Modifier.fillMaxSize().testTag("chat-sphere"), motionEnabled = false, ambient = true)
                 Button(onClick = { clicked = true }) { Text("Transcript action") }
             }
         } }

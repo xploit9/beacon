@@ -5,6 +5,7 @@ wait up to 15 s while another process (the gateway, mid-turn) writes. identity()
 on the loop stopped every request of the dashboard (the relay sockets, /updates, hand-overs) for as long as the lock was held; the call
 path already ran it on a thread (identity_async). Each test holds the lock from another thread for HOLD seconds and measures the loop."""
 import asyncio
+import gc
 import sys
 import threading
 import time
@@ -80,6 +81,7 @@ def hold_lock(api):
 
 @pytest.mark.parametrize('method,path,body', ROUTES, ids=[method + ' ' + path.split('?')[0] for method, path, body in ROUTES])
 def test_a_route_waiting_for_the_store_lock_leaves_the_loop_running(harness, monkeypatch, method, path, body):
+    gc.collect()  # Reclaim prior app fixtures before measuring this request's event-loop stalls.
     api, _, _, _, app = harness
     reached = []
     monkeypatch.setattr(api.mobile, 'settings', lock_held_settings(api, reached))

@@ -20,7 +20,11 @@ def reader(monkeypatch):
     def messages(stored, **kwargs):
         calls.append((stored, kwargs))
         return [{'_row_id': 42, 'role': 'user', 'content': 'Saved message'}]
-    db = SimpleNamespace(get_session=lambda stored: row if stored == 'owned' else None, get_messages_as_conversation=messages)
+    def newest_page(stored, **kwargs):
+        calls.append(('page', stored, kwargs))
+        return [{'role': 'assistant', 'content': 'Newest reply'}]
+    db = SimpleNamespace(get_session=lambda stored: row if stored == 'owned' else None, get_messages_as_conversation=messages,
+                         get_messages=newest_page)
     server = SimpleNamespace(_open_requests=lambda sid: [], _pending_approval_request_payload=lambda sid: None,
                              _profile_home=lambda profile: '/profiles/' + profile, _profile_db=lambda params: contextlib.nullcontext(db),
                              _sessions_lock=threading.RLock(), _sessions={}, _session_auth_user_id=lambda live: live.get('auth_user_id'))
@@ -46,6 +50,19 @@ def test_the_server_bound_history_projection_is_used_when_hermes_has_one(reader)
     server._history_to_messages = lambda history, **kwargs: [{'role': 'assistant', 'content': 'bound', '_row_id': 7}]
     sys.modules['tui_gateway.session_history']._history_to_messages = lambda history, **kwargs: pytest.fail('module copy used')
     assert native.conversation_snapshot('owner', 'basic', 'default', 'owned')['messages'] == [{'role': 'assistant', 'content': 'bound', '_row_id': 7}]
+
+
+def test_a_reply_preview_reads_the_newest_page_never_the_whole_chat(reader):
+    # 183: filling one alert line read the whole conversation with its ancestors (6 s timeout while the phone's radio waited).
+    native, server, row, calls = reader
+    value = native.conversation_snapshot('owner', 'basic', 'default', 'owned', None, True)
+    assert [entry[0] for entry in calls] == ['page'], calls
+    assert calls[0][2] == {'limit': native.REPLY_PREVIEW_ROWS, 'latest': True, 'include_compacted': True}
+    assert value['messages'][0]['content'] == 'Newest reply' and value['title'] == 'Saved conversation'
+    # The whole-chat read is still what a chat read gets, and it still walks the compression lineage.
+    calls.clear()
+    assert native.conversation_snapshot('owner', 'basic', 'default', 'owned')['messages'][0]['_row_id'] == 42
+    assert calls == [('owned', {'include_ancestors': True, 'include_row_ids': True, 'include_compacted': True})]
 
 
 def test_foreign_owner_is_denied_before_reading_history(reader):
@@ -96,15 +113,3 @@ def test_idle_history_does_not_attach_open_requests_to_saved_transcript(reader):
     assert value['messages'][0]['_row_id'] == 42
     assert 'pending_clarification' not in value and 'pending_approval' not in value
     assert server._sessions == {'runtime': live}
-
-
-def test_passive_endpoint_requires_owner_and_exact_profile(harness, monkeypatch):
-    api, client, cfg, _, _ = harness
-    seen = []
-    monkeypatch.setattr(api.native, 'conversation_snapshot', lambda *args: seen.append(args) or {'session_id': args[-1], 'profile': args[-2]})
-    assert client.get('/api/plugins/beacon/mobile/sessions/owned?profile=default').status_code == 200
-    assert seen == [('owner', 'basic', 'default', 'owned')]
-    assert client.get('/api/plugins/beacon/mobile/sessions/owned?profile=foreign').status_code == 403
-    client.headers['x-fixture-owner'] = 'other'
-    assert client.get('/api/plugins/beacon/mobile/sessions/owned?profile=default').status_code == 403
-    assert len(seen) == 1

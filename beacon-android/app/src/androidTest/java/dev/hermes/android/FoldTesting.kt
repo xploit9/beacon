@@ -124,7 +124,8 @@ internal fun fillGap(activity: Activity): String {
     return gap
 }
 
-private fun composeRoot(view: View): ViewRootForTest? = view as? ViewRootForTest
+/** The Compose tree in a window. The Compose test rule lists only windows in front, and Android pauses a picture-in-picture one. */
+internal fun composeRoot(view: View): ViewRootForTest? = view as? ViewRootForTest
     ?: (view as? ViewGroup)?.let { group -> (0 until group.childCount).firstNotNullOfOrNull { composeRoot(group.getChildAt(it)) } }
 
 /** The app fills its window within [millis], without leaving it. */

@@ -125,10 +125,20 @@ def test_only_the_gateway_role_records_its_version(harness, monkeypatch, tmp_pat
     _, client, _, _, _ = harness
     plugin = _plugin(harness, monkeypatch, tmp_path, '2.5.0')
     _loaded_by(monkeypatch, *argv)
+    monkeypatch.delitem(sys.modules, 'gateway.run', raising=False)  # `gateway restart` before it runs the gateway
 
     _register(plugin, _ctx())
 
     assert _gateway_version(client) == ''
+
+
+def test_a_gateway_restart_that_runs_the_gateway_records_its_version(harness, monkeypatch, tmp_path):
+    _, client, _, _, _ = harness
+    plugin = _plugin(harness, monkeypatch, tmp_path, '2.5.0')
+    _loaded_by(monkeypatch, 'gateway', 'restart', '--interrupt')
+    monkeypatch.setitem(sys.modules, 'gateway.run', SimpleNamespace())
+    _register(plugin, _ctx())
+    assert _gateway_version(client) == '2.5.0'
 
 
 def test_the_dashboard_loading_a_newer_plugin_does_not_overwrite_the_gateway_record(harness, monkeypatch, tmp_path):
@@ -181,8 +191,15 @@ def test_the_version_route_keeps_running_and_installed_beside_the_gateway(harnes
     (tmp / 'plugin.yaml').write_text('name: beacon\nversion: 2.5.0\n', encoding='utf-8')
     monkeypatch.setattr(api, 'ROOT', tmp)
     monkeypatch.setattr(api, '_RUNNING_PLUGIN_VERSION', '2.4.0')
+    monkeypatch.setitem(sys.modules, 'hermes_cli.web_server', SimpleNamespace())
     api.mobile.record_gateway_plugin_version('2.3.0')
-    assert client.get(BASE + '/plugin/version').json() == {'running': '2.4.0', 'installed': '2.5.0', 'gateway': '2.3.0'}
+    assert client.get(BASE + '/plugin/version').json() == {'running': '2.4.0', 'installed': '2.5.0', 'gateway': '2.3.0',
+                                                           'restart_profile': 'default', 'can_wait': False, 'waiting': False}
+    # 303: the phone's quiet line is read from here, so it goes by itself once the restarted Hermes waits for nothing.
+    runner = SimpleNamespace(_gateway_loop=object(), _restart_requested=True)
+    monkeypatch.setattr(api.admin, 'idle_restart', lambda request: (runner, runner._gateway_loop))
+    read = client.get(BASE + '/plugin/version').json()
+    assert (read['can_wait'], read['waiting']) == (True, True)
 
 
 # ---- C-D: the grant carries the opening line for an ordinary call ---------------------------------------------

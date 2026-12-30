@@ -1,6 +1,7 @@
 package dev.hermes.android.ui
 
-import dev.hermes.android.data.visibleSearchMatch
+import dev.hermes.android.data.SearchQuery
+import dev.hermes.android.data.SearchText
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
@@ -32,7 +33,8 @@ class ReviewChat5InvertedTest {
 
     @Test fun historySearchLooksOnlyAtTheOwnersWords() {
         // NativeOperations.visibleContentHit: a user-row hit stands only when the words the owner sees match (any one word, as Hermes relaxes a query).
-        for (hidden in listOf("available on disk", "Attached Context", "example", "binary")) assertFalse(hidden, visibleSearchMatch(splitAttachedMedia(stored).text, hidden))
-        assertTrue(visibleSearchMatch(splitAttachedMedia(stored).text, "Synthetic document"))
+        val visible = SearchText(splitAttachedMedia(stored).text)
+        for (hidden in listOf("available on disk", "Attached Context", "example", "binary")) assertFalse(hidden, SearchQuery(hidden, history = true).matches(visible))
+        assertTrue(SearchQuery("Synthetic document", history = true).matches(visible))
     }
 }

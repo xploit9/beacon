@@ -236,6 +236,16 @@ class PromptQueueTest {
         assertEquals(300_000L, nextPromptExpiry(state))
     }
 
+    @Test fun aRestoredQuestionsSecondsLeftCountFromWhenThePhoneGetsIt() {
+        val known = ChatState().asked("clarify", clarify("Q").put("timeout_s", 100), now = 0)
+        val state = known.listed("clarify", clarify("Q").put("restored", true).put("timeout_s", 80), emptyList(), now = 50_000)
+        assertEquals(50_000L, state.clarification!!.optLong("_seen_at"))
+        assertEquals(130_000L, nextPromptExpiry(state))
+        // A later snapshot's smaller wait still ends at the deadline Hermes named, not before it.
+        val again = state.listed("clarify", clarify("Q").put("restored", true).put("timeout_s", 75), emptyList(), now = 55_000)
+        assertEquals(130_000L, nextPromptExpiry(again))
+    }
+
     // ---- S1: the rebuild from Hermes' own list ----
 
     @Test fun aPollReplyShowsHermesFirstPromptAndKeepsTheOnesBehindIt() {

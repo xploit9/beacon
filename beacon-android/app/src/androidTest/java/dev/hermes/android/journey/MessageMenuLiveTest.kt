@@ -136,10 +136,14 @@ class MessageMenuLiveTest {
             }
             shot("${look.key}-$kind-menu")
             compose.onNodeWithTag(if (kind == "edit") "message-edit:${target.id}" else "message-try-again:${target.id}").performScrollTo().performClick()
-            compose.onNodeWithTag("message-replacement-confirm").assertIsDisplayed()
-            if (words != null) compose.onNodeWithTag("message-replacement-text").performTextReplacement(words)
-            shot("${look.key}-$kind-confirm")
-            compose.onNodeWithTag("message-replacement-confirm").performClick()
+            if (kind == "edit") {
+                compose.onNodeWithTag("message-replacement-confirm").assertIsDisplayed()
+                if (words != null) compose.onNodeWithTag("message-replacement-text").performTextReplacement(words)
+                shot("${look.key}-$kind-confirm")
+                compose.onNodeWithTag("message-replacement-confirm").performClick()
+            } else {
+                compose.onNodeWithTag("message-replacement-confirm").assertDoesNotExist()
+            }
             // fixrev-menu part 5: the sheet closes at once; the prompt stays and the Working line stands where the reply was.
             await(10_000, "the sheet to close after $kind") { compose.onAllNodesWithTag("message-replacement-confirm").fetchSemanticsNodes().isEmpty() }
             shot("${look.key}-$kind-inplace")
@@ -187,7 +191,7 @@ class MessageMenuLiveTest {
                 replace("edit", next, "Menu check $run (${next.key}). In one short line, name a quiet place for an evening walk. Do not use any tools.")
                 replace("retry", next, null)
             }
-            // One short recording, dark: open the reply's menu, Try again, confirm, the rewind and the new reply.
+            // One short recording, dark: open the reply's menu, Try again, the rewind and the new reply.
             compose.runOnIdle { look.value = Look.Dark; compose.activity.window.decorView.layoutDirection = View.LAYOUT_DIRECTION_LTR }
             compose.waitForIdle()
             val recording = File(out, "try-again.mp4")
@@ -203,7 +207,6 @@ class MessageMenuLiveTest {
                 pump(900)
                 compose.onNodeWithTag("message-try-again:${target.id}").performScrollTo().performClick()
                 pump(1_200)
-                compose.onNodeWithTag("message-replacement-confirm").performClick()
                 val until = System.currentTimeMillis() + 50_000
                 while (!answered(recordedPrompt) && System.currentTimeMillis() < until) pump(100)
                 pump(1_500)

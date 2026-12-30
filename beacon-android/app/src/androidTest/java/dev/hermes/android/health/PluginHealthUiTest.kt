@@ -53,13 +53,13 @@ class PluginHealthUiTest {
 
     private fun answer(
         dashboardCurrent: Boolean = true, gatewayRunning: Boolean = true, gatewayBusy: Boolean = false,
-        callsReady: Boolean = true, callsReason: String = "", pushReady: Boolean = true,
+        callsReady: Boolean = true, callsReason: String = "", pushReady: Boolean = true, pushReason: String = "no_sender",
     ) = JSONObject()
         .put("plugin", JSONObject().put("running", "1.1.23").put("installed", "1.1.23").put("gateway", "1.1.23"))
         .put("dashboard", JSONObject().put("current", dashboardCurrent))
         .put("gateway", JSONObject().put("known", true).put("running", gatewayRunning).put("busy", gatewayBusy).put("current", true))
         .put("calls", JSONObject().put("ready", callsReady).put("provider", "gemini").put("reason", callsReason))
-        .put("push", JSONObject().put("ready", pushReady).put("reason", if (pushReady) "" else "no_sender"))
+        .put("push", JSONObject().put("ready", pushReady).put("reason", if (pushReady) "" else pushReason))
 
     private fun health(json: JSONObject = answer(), keepConnected: Boolean = false): PluginHealth = requireNotNull(pluginHealthOf(json, keepConnected, voiceKeySaved = true))
 
@@ -69,11 +69,9 @@ class PluginHealthUiTest {
         compose.showPage { SettingsSection("Beacon plugin") { PluginHealthRows(health(), trip, false) { checks++; trip = 84 } } }
         compose.onNodeWithTag("plugin-health-status").assertIsDisplayed().assertTextContains("Healthy")
         compose.onNodeWithTag("plugin-health-version").assertTextContains("1.1.23")
-        // "Healthy" already says the dashboard and the gateway are fine, so their rows stay out of sight.
-        compose.onNodeWithTag("plugin-health-dashboard").assertDoesNotExist()
-        compose.onNodeWithTag("plugin-health-gateway").assertDoesNotExist()
-        compose.onNodeWithTag("plugin-health-calls").assertTextContains("Ready")
-        compose.onNodeWithTag("plugin-health-notifications").assertTextContains("Ready")
+        // Only what asks something of the owner is a row (Settings S3): "Healthy" already says the rest is fine.
+        for (tag in listOf("plugin-health-dashboard", "plugin-health-gateway", "plugin-health-calls", "plugin-health-notifications"))
+            compose.onNodeWithTag(tag).assertDoesNotExist()
         compose.onNodeWithText("Hermes answered in 84 ms").assertDoesNotExist()
         compose.onNodeWithTag("plugin-health-check").assertHeightIsAtLeast(48.dp).performClick()
         compose.runOnIdle { assertEquals(1, checks) }
@@ -81,13 +79,13 @@ class PluginHealthUiTest {
     }
 
     @Test fun eachFaultNamesItsReason() {
-        val broken = health(answer(dashboardCurrent = false, gatewayRunning = false, callsReady = false, callsReason = "timeout", pushReady = false))
+        val broken = health(answer(dashboardCurrent = false, gatewayRunning = false, callsReady = false, callsReason = "timeout", pushReady = false, pushReason = "no_phone"))
         compose.showPage { SettingsSection("Beacon plugin") { PluginHealthRows(broken, null, false) {} } }
         compose.onNodeWithTag("plugin-health-status").assertTextContains("Not working · Hermes dashboard")
         compose.onNodeWithTag("plugin-health-dashboard").assertTextContains("Needs restart")
         compose.onNodeWithTag("plugin-health-gateway").assertTextContains("Stopped")
         compose.onNodeWithTag("plugin-health-calls").assertTextContains("Hermes took too long")
-        compose.onNodeWithTag("plugin-health-notifications").assertTextContains("Keep connected is off")
+        compose.onNodeWithTag("plugin-health-notifications").assertTextContains("Not set up")
     }
 
     @Test fun aRowAppearsOnlyWhileItNeedsAttention() {
@@ -99,7 +97,8 @@ class PluginHealthUiTest {
 
     @Test fun keepConnectedStandsInForPushAndABusyGatewayIsInProgressNotAFault() {
         compose.showPage { SettingsSection("Beacon plugin") { PluginHealthRows(health(answer(gatewayBusy = true, pushReady = false), keepConnected = true), null, false) {} } }
-        compose.onNodeWithTag("plugin-health-notifications").assertTextContains("Keep connected is on")
+        // Keep connected is the owner's stand-in for push, so it asks nothing: no row, and the verdict stays Healthy.
+        compose.onNodeWithTag("plugin-health-notifications").assertDoesNotExist()
         // A gateway at work is neither a fault nor a success, so it has no row of its own.
         compose.onNodeWithTag("plugin-health-gateway").assertDoesNotExist()
         compose.onNodeWithTag("plugin-health-status").assertTextContains("Healthy")
@@ -121,12 +120,13 @@ class PluginHealthUiTest {
         compose.onNodeWithTag("plugin-health-dashboard").performClick()
         compose.onNodeWithTag("plugin-health-gateway").performClick()
         compose.onNodeWithTag("plugin-health-calls").performClick()
-        compose.onNodeWithTag("plugin-health-notifications").performClick()
-        compose.runOnIdle { assertEquals(listOf(HealthTarget.AppUpdates, HealthTarget.CheckNow, HealthTarget.VoiceCalls, HealthTarget.Notifications), opened) }
+        // Keep connected off asks nothing, so it is not one of the rows at all (Settings S3).
+        compose.onNodeWithTag("plugin-health-notifications").assertDoesNotExist()
+        compose.runOnIdle { assertEquals(listOf(HealthTarget.AppUpdates, HealthTarget.CheckNow, HealthTarget.VoiceCalls), opened) }
         // A verdict that names a cause leads to that row; Version only reports; every tappable row is a 48dp button.
         compose.onNodeWithTag("plugin-health-status").assertHasClickAction()
         compose.onNodeWithTag("plugin-health-version").assertHasNoClickAction()
-        for (tag in listOf("plugin-health-dashboard", "plugin-health-gateway", "plugin-health-calls", "plugin-health-notifications")) {
+        for (tag in listOf("plugin-health-dashboard", "plugin-health-gateway", "plugin-health-calls")) {
             compose.onNodeWithTag(tag).assertHasClickAction().assertHeightIsAtLeast(48.dp)
         }
     }
@@ -161,20 +161,23 @@ class PluginHealthUiTest {
         bitmap.recycle()
     }
 
-    @Test fun keepConnectedOffAloneReadsHealthyAndStillOffersTheSwitch() {
+    @Test fun keepConnectedOffAloneReadsHealthyAndAsksNothing() {
         val opened = mutableListOf<HealthTarget>()
         compose.showPage { SettingsSection("Beacon plugin") { PluginHealthRows(health(answer(pushReady = false)), null, false, { opened += it }) {} } }
         compose.onNodeWithTag("plugin-health-status").assertTextContains("Healthy")
-        compose.onNodeWithTag("plugin-health-notifications").assertTextContains("Keep connected is off").performClick()
-        compose.runOnIdle { assertEquals(listOf(HealthTarget.Notifications), opened) }
+        // Switching Keep connected off is the owner's own choice, so it asks nothing of them here and has no row (Settings S3).
+        compose.onNodeWithTag("plugin-health-notifications").assertDoesNotExist()
+        compose.runOnIdle { assertEquals(emptyList<HealthTarget>(), opened) }
     }
 
     @Test fun finishingACheckBringsItsAnswerIntoViewOnASmallScreen() {
         var signal by mutableStateOf(0)
         var trip by mutableStateOf<Long?>(null)
+        // Every row that needs the owner, so Check now really starts below this 260dp fold.
+        val trouble = health(answer(dashboardCurrent = false, gatewayRunning = false, callsReady = false, callsReason = "timeout", pushReady = false, pushReason = "no_phone"))
         compose.showPage {
             Column(Modifier.height(260.dp).verticalScroll(rememberScrollState()).testTag("box")) {
-                SettingsSection("Beacon plugin") { PluginHealthRows(health(), trip, false, resultSignal = signal) {} }
+                SettingsSection("Beacon plugin") { PluginHealthRows(trouble, trip, false, resultSignal = signal) {} }
             }
         }
         // Position and size are the layout's own: boundsInRoot is clipped to the scroll box, so it would call a row below the fold "inside".
@@ -352,8 +355,8 @@ class PluginHealthUiTest {
             val density = LocalDensity.current
             CompositionLocalProvider(LocalLayoutDirection provides LayoutDirection.Rtl, LocalDensity provides Density(density.density, fontScale = 1.6f)) {
                 NativeLocalization("ar") {
-                    // The dashboard and the gateway rows only show when they need the owner, so this answer needs both.
-                    dev.hermes.android.BeaconTheme(dark = false) { SettingsSection("Beacon plugin") { PluginHealthRows(health(answer(dashboardCurrent = false, gatewayRunning = false)), 84, false) {} } }
+                    // A row shows only when it needs the owner, so this answer needs all four.
+                    dev.hermes.android.BeaconTheme(dark = false) { SettingsSection("Beacon plugin") { PluginHealthRows(health(answer(dashboardCurrent = false, gatewayRunning = false, callsReady = false, callsReason = "timeout", pushReady = false, pushReason = "no_phone")), 84, false) {} } }
                 }
             }
         }

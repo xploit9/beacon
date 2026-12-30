@@ -11,6 +11,7 @@ import androidx.test.runner.lifecycle.ActivityLifecycleCallback
 import androidx.test.runner.lifecycle.ActivityLifecycleMonitorRegistry
 import androidx.test.runner.lifecycle.Stage
 import org.junit.After
+import org.junit.Assert.assertEquals
 import org.junit.Assert.assertTrue
 import org.junit.Assume.assumeTrue
 import org.junit.Test
@@ -28,9 +29,12 @@ class ForegroundAfterRelaunchDeviceTest {
     private val flag = BeaconViewModel::class.java.getDeclaredField("foreground").apply { isAccessible = true }
     private val trace = java.util.Collections.synchronizedList(mutableListOf<String>())
     @Volatile private var resumed: Activity? = null
+    /** What a running call and the model were told as each activity stopped: "out of sight" turns the camera off, "away" drops the stream and reads all again. */
+    private val inFrontAtStop = java.util.Collections.synchronizedList(mutableListOf<Pair<Boolean, Boolean>>())
     private val callback = ActivityLifecycleCallback { activity, stage ->
         if (activity !is BeaconActivity) return@ActivityLifecycleCallback
         if (stage == Stage.RESUMED) resumed = activity
+        if (stage == Stage.STOPPED) inFrontAtStop += (activity.application as BeaconApplication).calls.uiVisible to foregroundOf(activity)
         if (stage == Stage.STARTED || stage == Stage.STOPPED || stage == Stage.RESUMED) {
             val model = held.get(activity) as BeaconViewModel?
             trace += "${activity.hashCode().toString(16)} $stage vm=${model != null}${model?.let { " fg=${flag.getBoolean(it)}" } ?: ""}"
@@ -92,12 +96,14 @@ class ForegroundAfterRelaunchDeviceTest {
         waitFor("a new activity composed") { resumed.let { it != null && it !== first && held.get(it) != null } }
         Thread.sleep(500)
         assertTrue("in front after a density change while open: $trace", foregroundOf(resumed!!))
+        assertEquals("a fold is no leaving, for a call and for the chat", listOf(true to true), inFrontAtStop.toList())
     }
 
     /** Only the screen size changes (a fold) while Beacon is in the background. */
     @Test fun aSizeChangeWhileAwayLeavesTheModelInFrontOnReturn() = launchComposed().use { scenario ->
         val first = resumed
         scenario.moveToState(Lifecycle.State.CREATED)
+        assertEquals("leaving the app is", listOf(false to false), inFrontAtStop.toList())
         sh("wm size 1600x2400")
         Thread.sleep(1_000)
         scenario.moveToState(Lifecycle.State.RESUMED)

@@ -61,8 +61,7 @@ class BeaconBrandingTest {
         compose.onNodeWithText("Beacon").assertIsDisplayed()
         compose.onNode(hasText("Hermes", substring = true)).assertDoesNotExist()
         compose.onNode(hasText("Xara", substring = true)).assertDoesNotExist()
-        val catalogs = app.assets.open("native-locales.json").bufferedReader().use { JSONObject(it.readText()) }
-        assertEquals("Open Beacon", catalogs.getJSONObject("en").getString("open beacon"))
+        val catalogs = allCatalogs(app)
         assertEquals("Beacon", catalogs.getJSONObject("ar").getString("beacon"))
         assertTrue(catalogs.getJSONObject("ar").getString("beacon password").contains("Beacon"))
         // Hermes is the server's name: a translation may say it only where the English text does, not inside a path or variable.
@@ -75,6 +74,17 @@ class BeaconBrandingTest {
                 val retired = if (namesHermes.containsMatchIn(key)) """(?<![./_])\bXara\b""" else """(?<![./_])\b(?:Hermes|Xara)\b"""
                 assertFalse("Retired visible brand in $language/$key", Regex(retired, RegexOption.IGNORE_CASE).containsMatchIn(translated))
             }
+        }
+    }
+/**
+ * 199: the build writes one catalog file per language under `native-locales/`, so the 5.4 MB master is no longer an asset.
+ * Every language is read here, which is what this check needs; the app itself reads only the phone's own.
+ */
+private fun allCatalogs(context: android.content.Context): JSONObject =
+    JSONObject().also { all ->
+        context.assets.list("native-locales").orEmpty().sorted().forEach { name ->
+            val strings = context.assets.open("native-locales/$name").bufferedReader().use { JSONObject(it.readText()) }
+            all.put(name.removeSuffix(".json"), strings)
         }
     }
 }

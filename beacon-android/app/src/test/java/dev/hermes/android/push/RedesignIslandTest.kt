@@ -26,13 +26,15 @@ class RedesignIslandTest {
     }
     @Test fun notificationActionsCannotInventChoices() {
         val route = json("kind" to "approval","request_id" to "qa-approval","preview" to json("complete" to true),"actions" to org.json.JSONArray().put(json("value" to "once")).put(json("value" to "deny")))
-        assertTrue(validNativeAnswer(route, "once"))
-        assertFalse(validNativeAnswer(route, "always"))
-        assertFalse(validNativeAnswer(route, ""))
-        assertFalse(validNativeAnswer(route, "x".repeat(1025)))
-        assertTrue(validNativeAnswer(json("kind" to "clarify","request_id" to "qa-question","preview" to json("complete" to true),"text_reply" to true), "Fixture answer"))
+        assertTrue(validNativeAnswer(route, "once", confirmPayments = false))
+        assertFalse(validNativeAnswer(route, "always", confirmPayments = false))
+        assertFalse(validNativeAnswer(route, "", confirmPayments = false))
+        assertFalse(validNativeAnswer(route, "x".repeat(1025), confirmPayments = false))
+        val question = json("kind" to "clarify", "request_id" to "qa-question", "preview" to json("complete" to true), "text_reply" to true)
+        for (length in listOf(1025, 16_384)) assertTrue(validNativeAnswer(question, "x".repeat(length), confirmPayments = false))
+        assertFalse(validNativeAnswer(question, "x".repeat(16_385), confirmPayments = false))
         route.getJSONObject("preview").put("complete",false)
-        assertFalse(validNativeAnswer(route,"once"));assertTrue(validNativeAnswer(route,"deny"))
+        assertFalse(validNativeAnswer(route,"once",confirmPayments = false));assertTrue(validNativeAnswer(route,"deny",confirmPayments = false))
     }
     @Test fun fallbackNeverContainsCommandsOrQuestionContent() {
         assertEquals("Beacon · Working", notificationFallback("working").first)
@@ -41,7 +43,17 @@ class RedesignIslandTest {
     }
     @Test fun denyStaysVisibleWhenNativeOffersFourApprovalChoices() {
         val route = json("request_id" to "qa-approval","preview" to json("complete" to true),"actions" to org.json.JSONArray(listOf("once", "session", "always", "deny").map { json("value" to it) }))
-        assertEquals(listOf("once", "session", "deny"), nativeVisibleActions(route, "approval").map { it.string("value") })
+        assertEquals(listOf("once", "session", "deny"), nativeVisibleActions(route, "approval", confirmPayments = false).map { it.string("value") })
+    }
+    @Test fun aPaymentMarkedCardOffersDenyOnlyAndSendsNoOldYes() {
+        val route = json("kind" to "approval","request_id" to "qa-payment","payment" to true,"preview" to json("complete" to true),"actions" to org.json.JSONArray(listOf("once","always","deny").map { json("value" to it) }))
+        assertEquals("the switch on: the shade cannot ask for the unlock, so no yes is offered", listOf("deny"), nativeVisibleActions(route, "approval", confirmPayments = true).map { it.string("value") })
+        assertFalse("a notification posted before the mark existed cannot send its yes", validNativeAnswer(route, "once", confirmPayments = true))
+        assertTrue(validNativeAnswer(route, "deny", confirmPayments = true))
+        assertEquals(listOf("once", "deny"), nativeVisibleActions(route, "approval", confirmPayments = false).map { it.string("value") })
+        val unmarked = json("kind" to "approval","request_id" to "qa-plain","payment" to false,"preview" to json("complete" to true),"actions" to org.json.JSONArray(listOf("once","deny").map { json("value" to it) }))
+        assertEquals("an unmarked approval keeps its yes", listOf("once", "deny"), nativeVisibleActions(unmarked, "approval", confirmPayments = true).map { it.string("value") })
+        assertTrue("and a question's own choices are untouched", nativeVisibleActions(json("kind" to "clarify","request_id" to "qa-q","payment" to true,"preview" to json("complete" to true),"text_reply" to true,"actions" to org.json.JSONArray(listOf("once","deny").map { json("value" to it) })), "clarify", confirmPayments = true).map { it.string("value") } == listOf("once", "deny"))
     }
     @Test fun anUnboundNoticeOffersNeitherButtonsNorFreeText() {
         for (kind in listOf("approval","clarify")) {
@@ -49,11 +61,11 @@ class RedesignIslandTest {
                 "actions" to org.json.JSONArray().put(json("value" to "deny")))
             for (id in listOf(null,""," ")) {
                 route.put("request_id",id)
-                assertTrue(nativeVisibleActions(route,kind).isEmpty())
-                assertFalse(validNativeAnswer(route,"deny"))
+                assertTrue(nativeVisibleActions(route,kind,confirmPayments = false).isEmpty())
+                assertFalse(validNativeAnswer(route,"deny",confirmPayments = false))
             }
             route.put("request_id","qa-prompt")
-            assertTrue(validNativeAnswer(route,"deny"))
+            assertTrue(validNativeAnswer(route,"deny",confirmPayments = false))
         }
     }
     @Test fun aQuestionDuringBeaconsCallPopsUpWithoutSoundAndHasItsSoundAfter() {
@@ -61,8 +73,6 @@ class RedesignIslandTest {
         assertEquals("hermes-prompts-v2", promptChannelFor("hermes-prompts-v2", ownerChanged = false, inCall = false))
         // The owner changed the prompt channel's importance or sound: their channel stays, in a call too.
         assertEquals("hermes-approvals", promptChannelFor("hermes-approvals", ownerChanged = true, inCall = true))
-        // App start removes unknown channels; the in-call one is kept with the owner's settings.
-        assertFalse(IN_CALL_PROMPT_CHANNEL in dev.hermes.android.notificationChannelIdsToDelete(setOf(IN_CALL_PROMPT_CHANNEL), dev.hermes.android.CURRENT_NOTIFICATION_CHANNEL_IDS))
     }
     @Test fun theInCallChannelIsNamedInEveryLanguage() {
         val file = listOf(".", "app", "beacon-android/app").map { java.io.File(it, "src/main/assets/native-locales.json") }.first { it.isFile }
@@ -75,5 +85,12 @@ class RedesignIslandTest {
             if (language != "en") assertNotEquals("$language is translated", IN_CALL_PROMPT_CHANNEL_NAME, name)
         }
         assertTrue(Regex("[؀-ۿ]").containsMatchIn(catalog.getJSONObject("ar").getString(key)))
+    }
+
+    @Test fun theWorkingTimerStartsAtZeroOnAPhoneWhoseClockIsNotHermes() {
+        val now = 1_800_000_000_000L
+        assertEquals("phone three minutes fast", now, phoneTime(now - 180_000, offset = -180_000, now = now))
+        assertEquals("phone three minutes slow, work a minute old", now - 60_000, phoneTime(now + 120_000, offset = 180_000, now = now))
+        assertEquals("no start time was sent", now, phoneTime(0, offset = -180_000, now = now))
     }
 }

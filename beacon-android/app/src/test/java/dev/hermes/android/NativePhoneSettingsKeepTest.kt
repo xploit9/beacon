@@ -57,6 +57,31 @@ class NativePhoneSettingsKeepTest {
         assertTrue(editor.server.value.savedLogCount == null)
     }
 
+    @Test(timeout = 20_000) fun anAnswerForASkillOpenedBeforeKeepsTheEditorAndItsWords() = runBlocking<Unit> {
+        val entered = java.util.concurrent.CountDownLatch(1)
+        val release = java.util.concurrent.CountDownLatch(1)
+        val active = BeaconClient(AuthContext("https://native.example", emptyList(), owner = "owner", profile = "default", nativeProvider = "basic"), null) { builder ->
+            builder.addInterceptor { chain ->
+                entered.countDown(); check(release.await(10, java.util.concurrent.TimeUnit.SECONDS))
+                Response.Builder().request(chain.request()).protocol(Protocol.HTTP_1_1).code(200).message("Fixture")
+                    .body(json("name" to "travel", "content" to "Newer directions", "revision" to "2".repeat(64)).toString().toResponseBody("application/json".toMediaType())).build()
+            }
+        }
+        val worker = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+        try {
+            val editor = NativePhoneSettings(worker, SavedStateHandle(), screens = cache) { active }
+            saveFor(active.scope, "skill-content:travel" to json("name" to "travel", "content" to "Saved directions", "revision" to "1".repeat(64)))
+            editor.bind(); editor.openSkill(NativeSkill("travel", "", "", true, ""))
+            withTimeout(5_000) { editor.skills.first { it.content?.content == "Saved directions" } }
+            assertTrue("Hermes is still being asked", entered.await(5, java.util.concurrent.TimeUnit.SECONDS))
+            editor.skillEdit(true); editor.skillDraft("my unsaved words"); release.countDown()
+            worker.coroutineContext[Job]!!.children.toList().joinAll()
+            assertTrue("the editor stays open", editor.skills.value.editing)
+            assertEquals("my unsaved words", editor.skills.value.draft)
+            assertEquals("the base stays the one being edited", "1".repeat(64), editor.skills.value.content?.revision)
+        } finally { release.countDown(); worker.cancel(); active.closeNative() }
+    }
+
     @Test fun theSavedSkillsAndNotesShowTheMomentThePagesBind() = runBlocking {
         val a = client()
         saveFor(a.scope, "settings:skills" to skills("travel-planning"), "settings:memory" to notes("saved note"))
@@ -65,6 +90,25 @@ class NativePhoneSettingsKeepTest {
         assertEquals(listOf("travel-planning"), editor.skills.value.skills.map { it.name })
         assertEquals("saved note", editor.memory.value.documents.single().content)
         a.closeNative()
+    }
+
+    @Test fun aPreparedSavedSettingsCopyBindsAndAChangedCopyWins() = runBlocking {
+        val first = client(); val second = client()
+        saveFor(first.scope, "settings:skills" to skills("travel-planning"), "settings:memory" to notes("saved note"))
+        val active = AtomicReference<BeaconClient?>(first)
+        val editor = editor(active)
+        editor.prepareSavedLists(first.scope) { true }
+        assertTrue("preparing does not publish early", editor.skills.value.skills.isEmpty())
+        editor.bind()
+        assertEquals(listOf("travel-planning"), editor.skills.value.skills.map { it.name })
+        assertEquals("saved note", editor.memory.value.documents.single().content)
+        saveFor(first.scope, "settings:skills" to skills("changed-skill"))
+        active.set(second); editor.bind(force = true)
+        assertTrue("a forced rebind clears the old list", editor.skills.value.skills.isEmpty())
+        editor.seedSaved()
+        assertEquals(listOf("changed-skill"), editor.skills.value.skills.map { it.name })
+        assertEquals("saved note", editor.memory.value.documents.single().content)
+        first.closeNative(); second.closeNative()
     }
 
     @Test fun aReconnectToTheSameProfileKeepsTheListsTheyShow() = runBlocking {

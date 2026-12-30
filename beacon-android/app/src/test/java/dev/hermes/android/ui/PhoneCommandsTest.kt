@@ -20,7 +20,23 @@ class PhoneCommandsTest {
     )
 
     @Test fun aBuiltInHermesWillNotRunForThePhoneIsNotListed() {
-        assertEquals(listOf("help", "standup", "paste"), mobileSlashCommands(catalog).map { it.string("name") })
+        assertEquals(listOf("help", "new", "history", "standup", "paste"), mobileSlashCommands(catalog).map { it.string("name") })
+    }
+
+    @Test fun sharedGatewayRefusalsWithAPhoneActionStayInTheCommandList() {
+        val names = listOf("compress", "new", "reset", "branch", "fork", "retry")
+        val refused = names.map { json("name" to it, "runs" to false) }
+        assertEquals(names, mobileSlashCommands(refused).map { it.string("name") })
+        assertEquals(listOf("Shorten history", "New conversation", "New conversation", "Branch", "Branch", "Try again"),
+            names.map { phoneCommandAction(it, refused) })
+        assertEquals(null, phoneCommandAction("compress", listOf(json("name" to "compress", "own" to true))))
+    }
+
+    @Test fun exactConversationDoorsAreNotDisplacedByTheCatalogue() {
+        val doors = mapOf("history" to "History", "new" to "New conversation", "branch" to "Branch", "undo" to "Undo last turn", "retry" to "Try again")
+        for ((name, action) in doors) for (flag in listOf("own", "skill")) {
+            assertEquals(name, action, phoneCommandAction(name, listOf(json("name" to name, flag to true))))
+        }
     }
 
     @Test fun theOwnersCommandsStayListedWhateverTheirName() {
@@ -28,10 +44,23 @@ class PhoneCommandsTest {
         assertEquals(listOf("new"), mobileSlashCommands(listOf(own)).map { it.string("name") })
     }
 
+    @Test fun aPrivateChatOffersAndStartsNoCommandThatKeepsWhatWasSaid() {
+        val rows = listOf("bg", "/Background", "learn", "/Refine", "btw", "backup").map { json("name" to it) }
+        assertEquals(listOf("btw", "backup"), offeredCommands(rows, privateChat = true).map { it.string("name") })
+        assertEquals(6, offeredCommands(rows, privateChat = false).size)
+        for (typed in listOf("  /BG later", "> quoted\n\n/background later", "/learn what we did", "/Refine\nthe tone", "/learn@beacon this",
+            "/loop 1h /refine", "/loop /learn what we did")) assertTrue(typed, keepsWhatWasSaid(typed))
+        for (typed in listOf("/btw later", "about /bg", "learn French with me", "/learning", "/", "/loop", "/loop 1h check the news", "/loop 1h /recap")) assertFalse(typed, keepsWhatWasSaid(typed))
+        // A shortcut of the owner's own: a shared Hermes follows it itself, so the phone goes by how Hermes describes it.
+        val own = listOf("/remember" to "alias → /learn", "/every" to "alias → loop 1h /refine", "/news" to "alias → /recap", "/again" to "alias → /again").map { (name, text) -> json("name" to name, "description" to text) }
+        assertEquals(listOf("/news", "/again"), offeredCommands(own, privateChat = true).map { it.string("name") })
+        assertTrue(keepsWhatWasSaid("/Remember this", own)); assertTrue(keepsWhatWasSaid("/loop 1h /remember", own)); assertFalse(keepsWhatWasSaid("/again", own))
+    }
+
     @Test fun aHiddenCommandTypedByHandIsKnownSoItIsNotSent() {
-        for (typed in listOf("/copy", "/Copy that", "/new", "/NEW chat about tides", "/history 5")) assertTrue(typed, phoneHiddenCommand(typed, catalog))
+        for (typed in listOf("/copy", "/Copy that")) assertTrue(typed, phoneHiddenCommand(typed, catalog))
         // Listed commands run; unknown words, paths and text that only mentions a command go to the model as before.
-        for (typed in listOf("/help", "/standup", "/paste", "/unknown thing", "/path/to/file", "hello /copy", "", "/")) assertFalse(typed, phoneHiddenCommand(typed, catalog))
+        for (typed in listOf("/new", "/NEW chat about tides", "/history 5", "/help", "/standup", "/paste", "/unknown thing", "/path/to/file", "hello /copy", "", "/")) assertFalse(typed, phoneHiddenCommand(typed, catalog))
         assertFalse("No catalog, nothing is known", phoneHiddenCommand("/copy", emptyList()))
     }
 }

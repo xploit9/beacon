@@ -6,6 +6,7 @@ import dev.hermes.android.core.json
 import dev.hermes.android.core.LiveAssistantBoundary
 import dev.hermes.android.core.string
 import dev.hermes.android.ui.liveStatusLine
+import dev.hermes.android.ui.queueRowNote
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertSame
@@ -44,7 +45,7 @@ class ChatUxFollowUpTest {
     @Test fun theLiveLineSaysWhenHermesWaitsForTheOwner() {
         val asking = json("tool_call_id" to "q-1", "name" to "clarify", "status" to "running")
         assertEquals("Waiting for your answer", liveStatusLine(ChatState(streamId = "r", status = "Working", liveTools = listOf(asking))))
-        assertEquals("Waiting for your answer", liveStatusLine(ChatState(streamId = "r", status = "Using Ask you", liveTools = listOf(asking))))
+        assertEquals("Waiting for your answer", liveStatusLine(ChatState(streamId = "r", status = "Ask you", liveTools = listOf(asking))))
         assertEquals("Waiting for your answer", liveStatusLine(ChatState(streamId = "r", status = "Working", clarification = json("question" to "Red or blue?"))))
         assertEquals("not the card's own title again", "Waiting for your answer", liveStatusLine(ChatState(streamId = "r", status = "Working", approval = json("approval_id" to "a-1"))))
         val answered = asking.copy().put("result", "red")
@@ -77,7 +78,7 @@ class ChatUxFollowUpTest {
         val part = dev.hermes.android.core.Draft("Unsent", 6, 6, listOf(file), listOf(box, waiting, hermesHad), anchor = 4).unsentPart()!!
         assertEquals(listOf("box", "wait"), part.queued.map { it.id })
         assertTrue("both wait for the owner's Retry, as Not sent because their chat was deleted", part.queued.all { it.notSent() && it.outcome == CHAT_GONE_OUTCOME })
-        assertEquals("Its chat was deleted", notSentReason(part.queued.last()))
+        assertEquals(listOf("Not sent", "Its chat was deleted"), queueRowNote(part.queued.last()))
         assertEquals("Unsent" to 1, part.text to part.attachments.size)
         assertEquals("the old chat's place is not carried", 0, part.anchor)
         assertEquals(null, dev.hermes.android.core.Draft(queued = listOf(hermesHad)).unsentPart())

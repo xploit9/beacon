@@ -1,6 +1,7 @@
 package dev.hermes.android
 
 import dev.hermes.android.core.QueuedMessage
+import dev.hermes.android.core.copy
 import dev.hermes.android.core.json
 import kotlinx.coroutines.runBlocking
 import org.json.JSONArray
@@ -76,6 +77,29 @@ class SteeredTurnTest {
         assertTrue("a plain queued message is not a steer", steerRowPairs(listOf(steerCopy().copy(kind = "queue")), listOf(prompt, steer), rows()).isEmpty())
     }
 
+    @Test fun compressionQueuesAPlainUserRowOnlyWithoutAuthorityAndOnlyAsTheFirstFreeMatch() {
+        val copy = steerCopy("Compress while queued", at = 3).copy(afterRowId = prompt.toString())
+        val saved = json("row_id" to 13443, "role" to "user", "content" to copy.text)
+        assertTrue("authority pairs only Hermes steer rows", steerRowPairs(listOf(copy), emptyList(), rows() + saved).isEmpty())
+        assertEquals(mapOf(copy.id to "13443"), steerRowPairs(listOf(copy), emptyList(), rows() + saved, allowPlainUserRow = true))
+
+        val stamped = saved.copy().put("row_id", 13444).put("display_metadata", json("submission_id" to "another-send"))
+        assertTrue(steerRowPairs(listOf(copy), emptyList(), listOf(rows()[0], stamped), allowPlainUserRow = true).isEmpty())
+        val another = json("row_id" to 13443, "role" to "user", "content" to "Someone else's message")
+        val later = saved.copy().put("row_id", 13444)
+        assertTrue("a different first row is never skipped", steerRowPairs(listOf(copy), emptyList(), listOf(rows()[0], another, later), allowPlainUserRow = true).isEmpty())
+        assertTrue("a stamped first row is never skipped", steerRowPairs(listOf(copy), emptyList(), listOf(rows()[0], stamped, another.copy().put("row_id", 13445).put("content", copy.text)), allowPlainUserRow = true).isEmpty())
+        assertTrue("a window without the boundary is never searched past", steerRowPairs(listOf(copy), emptyList(), listOf(another, later), allowPlainUserRow = true).isEmpty())
+        assertTrue("the row at the boundary is before this steer", steerRowPairs(listOf(copy), emptyList(), listOf(json("row_id" to prompt, "role" to "user", "content" to copy.text)), allowPlainUserRow = true).isEmpty())
+    }
+
+    @Test fun anUnknownFinishedTurnStillSettlesTheSteersOpenAgainstIt() {
+        val copy = steerCopy(state = "accepted").copy(steeredTurn = "admission-a")
+        assertFalse(copy.steerWaitsForAnotherTurn(TurnIdentity("", "")))
+        assertFalse(copy.steerWaitsForAnotherTurn(TurnIdentity("", "admission-a")))
+        assertTrue(copy.steerWaitsForAnotherTurn(TurnIdentity("", "admission-b")))
+    }
+
     @Test fun theNoteHermesWrapsAroundASteerIsNotShownOrCompared() {
         assertEquals("Only reply with the word REDIRECTED", steerRowText(rows()[3]))
         assertEquals("plain", steerRowText(json("role" to "user", "content" to "plain")))
@@ -129,17 +153,18 @@ class SteeredTurnTest {
         assertEquals("Make it shorter", next.text.trim())
         // Hermes joins every leftover steer with a newline; each copy is found as a whole line, never inside other words.
         assertEquals("queued", steerAfterTurn(steerCopy("Second"), json("pending_steer" to "First\nSecond")).state)
-        assertTrue(steerAfterTurn(steerCopy("ok"), json("pending_steer" to "look at this")).notSent())
+        assertTrue(steerAfterTurn(steerCopy("ok"), json("pending_steer" to "look at this")).unconfirmedSteer())
     }
 
-    @Test fun aSteerHermesDidNotTakeWaitsAsNotSentAndNeverShowsDelivered() {
-        // The turn's receipt, as Hermes answered it, holds no leftover and no follow-up, and no saved steer row has its words: Hermes did not take it.
-        listOf(json("pending_steer" to ""), JSONObject()).forEach { receipt ->
-            val after = steerAfterTurn(steerCopy(), receipt)
-            assertTrue(after.notSent() && after.inBox())
-            assertEquals("proven not sent: Retry", QueueBoxAction.Retry, queueBoxAction(after, replying = false))
+    @Test fun aReplyReceiptWithoutSteerEvidenceLeavesTheCopyPending() {
+        for (state in listOf("accepted", "unknown")) {
+            for (receipt in listOf(json("pending_steer" to ""), JSONObject())) {
+                val after = steerAfterTurn(steerCopy(state = state), receipt)
+                assertTrue(after.unconfirmedSteer())
+                assertFalse(after.inBox())
+                assertEquals(QueueBoxAction.None, queueBoxAction(after, replying = false))
+            }
         }
-        assertTrue(steerAfterTurn(steerCopy(state = "unknown"), json("pending_steer" to "")).notSent())
     }
 
     /**
@@ -165,22 +190,61 @@ class SteeredTurnTest {
 
     /**
      * steer-129 part 4 (delta3 MUST 5): a steer that may have arrived is settled again once the receipt of the turn it went into can be read, with that
-     * turn's saved steer rows: a handback is one queue row, a saved row is that row, a receipt without either is Not sent, and a follow-up Hermes runs
-     * itself proves nothing, so the copy stays as it was.
+     * turn's saved steer rows. A handback becomes a queue row, a saved row replaces the copy, and an inconclusive receipt leaves it pending.
      */
     @Test fun aSteerThatMayHaveArrivedIsSettledByItsOwnTurnsReceiptOnceItCanBeRead() {
         val unread = steerAfterTurn(steerCopy(), null).copy(steeredTurn = "admission-a")
         assertTrue(unread.unconfirmedSteer())
-        val back = recheckedSteer(unread, json("pending_steer" to unread.text), emptyList())
+        val back = recheckedSteer(unread, json("pending_steer" to unread.text), emptyList(), historyReached = false)
         assertEquals("queue" to "queued", back.kind to back.state)
         assertFalse("one row of its own", back.unconfirmedSteer())
-        assertEquals("sent" to "13450", recheckedSteer(unread, json("pending_steer" to ""), listOf("13450" to unread.text)).let { it.state to it.rowId })
-        assertTrue("Hermes answered and holds it nowhere: Not sent", recheckedSteer(unread, json("pending_steer" to ""), emptyList()).notSent())
-        assertSame("Hermes runs it itself", unread, recheckedSteer(unread, json("steer_followup" to true), emptyList()))
+        assertEquals("sent" to "13450", recheckedSteer(unread, json("pending_steer" to ""), listOf("13450" to unread.text), historyReached = false).let { it.state to it.rowId })
+        assertEquals(unread, recheckedSteer(unread, json("pending_steer" to ""), emptyList(), historyReached = false))
         val unnamed = unread.copy(steeredTurn = "")
-        assertSame("only a steer that names its turn", unnamed, recheckedSteer(unnamed, json("pending_steer" to unread.text), emptyList()))
+        assertSame("only a steer that names its turn and has authority", unnamed, recheckedSteer(unnamed, json("pending_steer" to unread.text), emptyList(), historyReached = false))
         // Saved and read back with the turn it went into.
         assertEquals("admission-a", QueuedMessage.decode(unread.encode()).steeredTurn)
+    }
+
+    @Test fun aQueuedAcknowledgementAfterTheReplyEndsSettlesForReceiptAndHistoryLookup() {
+        val sending = steerCopy(state = "sending").copy(steeredTurn = "admission-a")
+        val late = sending.afterSteerReply(accepted = true, replyRunning = false, sentAt = 77)
+        assertTrue(late.unconfirmedSteer())
+        assertFalse(late.inBox())
+        assertEquals("admission-a", late.steeredTurn)
+        assertTrue(sending.afterSteerReply(accepted = false, replyRunning = false, sentAt = 77).unconfirmedSteer())
+        val running = sending.afterSteerReply(accepted = true, replyRunning = true, sentAt = 77)
+        assertTrue(running.openSteer())
+        assertEquals("accepted", running.state)
+    }
+
+    // An ordinary Stop leaves a pending steer unconfirmed: nothing claims it sent, nothing gets a Retry, nothing blocks the box.
+    @Test fun aStoppedTurnLeavesAPendingSteerUnconfirmedWithoutRetry() {
+        val late = steerCopy().afterSteerReply(accepted = true, replyRunning = false, sentAt = 7)
+        for (copy in listOf(steerCopy(), steerCopy(state = "unknown"), late)) {
+            val after = steerAfterTurn(copy, null, emptyList())
+            assertEquals("steer" to "settled", after.kind to after.state)
+            assertTrue(after.unconfirmedSteer())
+            assertFalse("a stop alone is not proof", after.notSent())
+            assertFalse(after.inBox())
+            assertEquals(QueueBoxAction.None, queueBoxAction(after, replying = false))
+        }
+    }
+
+    /** Without session authority Hermes saves a steer as its next plain user row, and the steers it took as one row joined by newlines. */
+    @Test fun twoSteersJoinedInOnePlainRowAreThatRow() {
+        val joined = json("row_id" to 13443, "role" to "user", "content" to "First ask\nSecond ask")
+        fun copy(text: String, at: Long) = steerCopy(text, at = at).copy(afterRowId = prompt.toString())
+        val first = copy("First ask", 3)
+        val second = copy("Second ask", 4)
+        val window = listOf(rows()[0], joined)
+        assertEquals("both copies are the one joined row", mapOf(first.id to "13443", second.id to "13443"),
+            steerRowPairs(listOf(first, second), emptyList(), window, allowPlainUserRow = true))
+        assertTrue("a part of a line is not the message",
+            steerRowPairs(listOf(copy("First", 3)), emptyList(), window, allowPlainUserRow = true).isEmpty())
+        assertEquals("one row is two copies, never three",
+            mapOf(first.id to "13443", second.id to "13443"),
+            steerRowPairs(listOf(first, second, copy("First ask", 5)), emptyList(), window, allowPlainUserRow = true))
     }
 
     // Two Send now during one tool step: Hermes saves them as ONE steer row, joined with a newline. Both copies are that row, never Not sent.
@@ -189,7 +253,7 @@ class SteeredTurnTest {
         val first = steerAfterTurn(steerCopy(), json("pending_steer" to ""), joined)
         val second = steerAfterTurn(steerCopy("And keep it short", at = 2), json("pending_steer" to ""), joined)
         listOf(first, second).forEach { assertEquals("sent" to "13450", it.state to it.rowId) }
-        assertTrue("a part of a line is not the message", steerAfterTurn(steerCopy("keep it"), json("pending_steer" to ""), joined).notSent())
+        assertTrue("a part of a line is not the message", steerAfterTurn(steerCopy("keep it"), json("pending_steer" to ""), joined).unconfirmedSteer())
         // The row's own words, as the chat reads them from the saved marker.
         val row = json("row_id" to 13450L, "role" to "user", "display_kind" to "steer",
             "content" to "[OUT-OF-BAND USER MESSAGE — a direct message from the user, delivered once at this position]\nFirst ask\nSecond ask\n[/OUT-OF-BAND USER MESSAGE]")
@@ -197,6 +261,21 @@ class SteeredTurnTest {
     }
 
     // The same words steered in an earlier turn are that turn's row, never this copy: only this turn's steer rows count, and a leftover wins.
+    @Test fun aReceiptNamesTheFoldedSteerEvenWhenItsPromptAgedOutOfHistory() {
+        val copy = steerCopy()
+        val rows = listOf(
+            json("row_id" to 13401L, "role" to "user", "display_kind" to "steer", "content" to copy.text),
+            json("row_id" to 13441L, "role" to "user", "display_kind" to "steer", "content" to copy.text),
+        )
+        val receipt = json("pending_steer" to "")
+        val saved = turnSteerRows(rows, listOf(13420L, 13441L))
+        assertEquals("sent" to "13441", steerAfterTurn(copy, receipt, saved).let { it.state to it.rowId })
+        val afterPrompt = turnSteerRows(rows, listOf(13420L))
+        assertEquals(listOf("13441"), afterPrompt.map { it.first })
+        assertEquals("sent" to "13441", steerAfterTurn(copy, receipt, afterPrompt).let { it.state to it.rowId })
+        assertTrue(steerAfterTurn(copy, receipt, turnSteerRows(rows.take(1), listOf(13420L))).unconfirmedSteer())
+    }
+
     @Test fun anEarlierTurnsSteerWithTheSameWordsNeverSwallowsALeftover() {
         val older = listOf(
             json("row_id" to 13400L, "role" to "user", "content" to "Earlier ask"),
@@ -209,9 +288,8 @@ class SteeredTurnTest {
         assertEquals("queued", leftover.state)
     }
 
-    @Test fun aSteerHermesRunsItselfKeepsItsCopy() {
+    @Test fun anOpenSteerNeedsARowToLeaveTheOpenState() {
         val copy = steerCopy()
-        assertSame(copy, steerAfterTurn(copy, json("steer_followup" to true, "pending_steer" to "")))
         assertTrue(copy.openSteer())
         assertFalse(copy.copy(rowId = "13441").openSteer())
     }

@@ -7,6 +7,10 @@ from types import ModuleType
 import pytest
 from fastapi import HTTPException, Request
 
+bot_spec = importlib.util.spec_from_file_location('beacon_bot_mode_api', Path(__file__).parents[1] / 'bot_mode_api.py')
+bot_api = importlib.util.module_from_spec(bot_spec)
+sys.modules['beacon_bot_mode_api'] = bot_api
+bot_spec.loader.exec_module(bot_api)
 spec = importlib.util.spec_from_file_location('beacon_files_test', Path(__file__).parents[1] / 'files_api.py')
 api = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(api)

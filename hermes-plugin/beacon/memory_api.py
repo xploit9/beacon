@@ -52,6 +52,8 @@ def update(root, payload):
     content, revision = payload.get('content'), payload.get('revision')
     if not isinstance(content, str) or not isinstance(revision, str) or len(revision) != 64:
         raise HTTPException(400, 'Content and original revision are required')
+    # Hermes writes notes in text mode, which turns each \n into the OS line ending; a CRLF draft would gain a CR per save.
+    content = content.replace('\r\n', '\n')
     if len(content.encode('utf-8')) > MAX_BYTES:
         raise HTTPException(413, 'Notes are too large')
     if _scan_memory_content(content):

@@ -17,6 +17,14 @@ enum class PhoneCapability(val key: String, val permissions: List<String>) {
     Messages("messages", emptyList()),
 }
 
+internal fun capabilityLabel(capability: PhoneCapability) = when (capability) {
+    PhoneCapability.Calendar -> "Calendar & reminders"
+    PhoneCapability.Alarms -> "Alarms & timers"
+    PhoneCapability.Contacts -> "Contacts"
+    PhoneCapability.Calls -> "Phone calls"
+    PhoneCapability.Messages -> "Messages"
+}
+
 /**
  * The short error codes of the contract. [message] is the user-level text a conversation may repeat. [logged] is what the activity
  * list says when it differs from [code], such as "locked" for a refusal the contract calls unavailable.
@@ -33,6 +41,31 @@ internal fun isolateBidi(text: String): String = if (text.isEmpty()) text else "
 
 /** True when [text] already starts with a bidi isolate (the left-to-right one a number carries), which is then left as it is. */
 private fun startsIsolated(text: String) = text.firstOrNull()?.let { it in '\u2066'..'\u2068' } == true
+
+private fun String.hasRtlLetter(): Boolean {
+    var index = 0
+    while (index < length) {
+        val code = codePointAt(index)
+        if (Character.isLetter(code)) {
+            val direction = Character.getDirectionality(code)
+            if (direction == Character.DIRECTIONALITY_RIGHT_TO_LEFT || direction == Character.DIRECTIONALITY_RIGHT_TO_LEFT_ARABIC) return true
+        }
+        index += Character.charCount(code)
+    }
+    return false
+}
+
+/**
+ * Parts joined with " · "; when any part holds a right-to-left letter each part is isolated so a Latin name, its number and
+ * a right-to-left word stay whole and in order. English and every other language keep their exact string.
+ */
+internal fun Iterable<String>.joinDots(): String {
+    val parts = if (this is List) this else toList()
+    val isolate = parts.any { it.hasRtlLetter() }
+    return parts.joinToString(" · ") { part -> if (isolate && part.isNotEmpty() && !startsIsolated(part)) isolateBidi(part) else part }
+}
+
+internal fun joinDots(vararg parts: String): String = parts.asList().joinDots()
 
 // The closing brace is escaped too: Android's ICU regex rejects a bare "}" that the desktop JVM accepts.
 private val lineHole = Regex("""\{(\d+)\}""")
@@ -56,8 +89,10 @@ data class PhoneLine(val template: String, val args: List<String> = emptyList())
  * the card itself shows [headline], then [target] (who or where), the rest of [lines], and [preview] (notes or a message body).
  */
 data class PhoneCard(val lines: List<PhoneLine>, val target: String = "", val preview: String = "", val headline: PhoneLine = lines.first(),
-                     /** The call goes to a number saved in the owner's contacts. */ val savedContact: Boolean = false) {
-    /** The contract's [PhoneTools.describe]: one short line. */
+                     /** The call goes to a number saved in the owner's contacts. */ val savedContact: Boolean = false,
+                     /** The calendar target time the card was prepared for, so delete and non-time updates keep their date block. */
+                     val eventStartMillis: Long? = null, val eventAllDay: Boolean = false) {
+    /** The contract's describe(): one short line. */
     fun describe(): String = lines.joinToString("; ") { it.text() }
     /** The lines under the headline. */
     fun details(): List<PhoneLine> = lines.drop(1)
@@ -68,6 +103,7 @@ data class PhoneCard(val lines: List<PhoneLine>, val target: String = "", val pr
  * [SECONDS] seconds, and the call is placed when it ends unless the owner cancels. Only a number saved in the owner's contacts counts
  * down: a number the model brought from anywhere else (an event note, a message, a web page) could be an attacker's, so it waits for
  * the tap. A Hermes call gets the same countdown only once the owner turned "Ask before Hermes acts" off; otherwise it needs the tap.
+ * On a locked phone every call waits for the tap, also one whose countdown was running when the phone locked or its screen went off.
  */
 internal object PhoneCountdown {
     const val SECONDS = 3
@@ -94,7 +130,7 @@ internal object PhoneCountdown {
 }
 
 /** The arguments exactly as they will run, with the card that shows them. A card is built from these, never from the model's raw words. */
-class PhonePrepared internal constructor(val name: String, internal val args: JSONObject, val card: PhoneCard) {
+class PhonePrepared internal constructor(val name: String, internal val args: JSONObject, val card: PhoneCard, internal val usesPicker: Boolean = false) {
     val write: Boolean get() = PhoneSpecs.isWrite(name)
     /** Set once the action has started on the phone: from then on it is done, whatever happens to the conversation that asked. */
     @Volatile internal var performed = false

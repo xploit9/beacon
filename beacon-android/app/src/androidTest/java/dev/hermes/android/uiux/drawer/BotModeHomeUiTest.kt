@@ -25,6 +25,7 @@ import androidx.compose.ui.test.hasAnyAncestor
 import androidx.compose.ui.test.hasTestTag
 import androidx.compose.ui.test.hasText
 import androidx.compose.ui.test.junit4.createAndroidComposeRule
+import androidx.compose.ui.test.onAllNodesWithContentDescription
 import androidx.compose.ui.test.onAllNodesWithTag
 import androidx.compose.ui.test.onAllNodesWithText
 import androidx.compose.ui.test.onNodeWithTag
@@ -48,6 +49,7 @@ import androidx.lifecycle.ViewModelStore
 import androidx.lifecycle.viewmodel.initializer
 import androidx.lifecycle.viewmodel.viewModelFactory
 import androidx.test.core.app.ApplicationProvider
+import androidx.test.platform.app.InstrumentationRegistry
 import dev.hermes.android.AppState
 import dev.hermes.android.BeaconApplication
 import dev.hermes.android.BeaconTheme
@@ -73,8 +75,8 @@ import org.junit.Test
 import java.time.OffsetDateTime
 
 /**
- * The Bot Mode home screen on its own: New bot and New space on top, the bots with a real status, suggested roles, the next scheduled
- * runs and the shared spaces. The roster and the schedules are set directly, so nothing here talks to Hermes. A large screen draws
+ * The Bot Mode home screen on its own: the shared bottom-end create button, the bots with a real status, suggested roles, the next
+ * scheduled runs and the shared spaces. The roster and the schedules are set directly, so nothing here talks to Hermes. A large screen draws
  * wider than the device window, so those checks read measured bounds, not what is on screen.
  */
 class BotModeHomeUiTest {
@@ -139,6 +141,7 @@ class BotModeHomeUiTest {
                 val density = LocalDensity.current
                 CompositionLocalProvider(
                     LocalDensity provides Density(density.density, fontScale),
+                    androidx.compose.ui.platform.LocalWindowInfo provides dev.hermes.android.ui.testWindowInfo(width.toFloat(), height.toFloat()),
                     LocalLayoutDirection provides if (rtl) LayoutDirection.Rtl else LayoutDirection.Ltr,
                 ) {
                     NativeLocalization(language) { BeaconTheme { Box(Modifier.requiredSize(width.dp, height.dp).testTag("home-frame")) { NativeBotModeScreen(vm) } } }
@@ -184,55 +187,62 @@ class BotModeHomeUiTest {
         }
     }
 
-    @Test fun newBotAndNewSpaceLeadTheHomeScreenAboveTheBots() = withHome { _ ->
+    @Test fun theSharedCreateSitsAtTheBottomEndAndOffersNewBotOrNewSpace() = withHome { _ ->
         compose.onNodeWithText("Bot Mode").assertIsDisplayed()
         compose.onNodeWithTag("bot-mode-home-refresh").assertIsDisplayed().assertIsEnabled().assertWidthIsAtLeast(48.dp).assertHeightIsAtLeast(48.dp)
-        val newBot = compose.onNodeWithTag("bot-mode-new-bot").assertIsDisplayed().assertIsEnabled().assertHeightIsAtLeast(48.dp).assertTextContains("New bot").inFrame()
-        val newSpace = compose.onNodeWithTag("bot-mode-new-chat").assertIsDisplayed().assertIsEnabled().assertHeightIsAtLeast(48.dp).assertTextContains("New space").inFrame()
-        // Side by side at normal text, New bot first, one size; both above the first bot and under the header.
-        assertTrue("New bot is left of New space", newBot.right <= newSpace.left)
-        assertEquals(newBot.top.value, newSpace.top.value, 0.5f)
-        assertEquals(newBot.width.value, newSpace.width.value, 1f)
-        assertTrue("The buttons sit above the bots", newSpace.bottom <= bounds("teammate-row:default").top)
-        assertTrue("The buttons sit under the title", bounds("bot-mode-home-refresh").bottom <= newBot.top + 8.dp)
+        val create = compose.onNodeWithTag("bot-mode-create").assertIsDisplayed().assertIsEnabled().assertHeightIsAtLeast(48.dp).assertContentDescriptionContains("Create").inFrame()
+        // One create button at the bottom-end of the screen, clear of the header and of the first row.
+        assertTrue("Create sits at the bottom-end ($create)", create.right.value >= 360f - 24f && create.bottom.value >= 720f - 24f)
+        assertTrue("Create stays inside the screen ($create)", create.left >= 0.dp && create.top >= 0.dp && create.right <= 360.dp && create.bottom <= 720.dp)
+        assertTrue("The list begins under the header", bounds("bot-mode-home-refresh").bottom <= bounds("teammate-row:default").top)
+        compose.onNodeWithTag("bot-mode-create").performClick()
+        compose.onNodeWithTag("bot-mode-new-bot").assertIsDisplayed().assertIsEnabled().assertTextContains("New bot")
+        compose.onNodeWithTag("bot-mode-new-chat").assertIsDisplayed().assertIsEnabled().assertTextContains("New space")
     }
 
     @Test fun theHeaderAndTheSectionsCarryNoSecondNewBotOrNewSpace() = withHome(NativeBotModeState(bots = twoBots)) { _ ->
-        // One of each, even with no shared space yet, whose empty state used to offer a second New space.
-        compose.onAllNodesWithTag("bot-mode-new-bot").assertCountEquals(1)
-        compose.onAllNodesWithTag("bot-mode-new-chat").assertCountEquals(1)
-        compose.onAllNodesWithText("New bot").assertCountEquals(1)
-        compose.onAllNodesWithText("New space").assertCountEquals(1)
+        // One shared create control; the two actions live in its menu, never on top of the content.
+        compose.onAllNodesWithTag("bot-mode-create").assertCountEquals(1)
+        compose.onAllNodesWithTag("bot-mode-new-bot").assertCountEquals(0)
+        compose.onAllNodesWithTag("bot-mode-new-chat").assertCountEquals(0)
+        compose.onAllNodesWithText("New bot").assertCountEquals(0)
+        compose.onAllNodesWithText("New space").assertCountEquals(0)
         compose.onNodeWithText("Bots").assertIsDisplayed()
         compose.onNodeWithTag("bot-mode-home-list").performScrollToNode(hasText("No shared spaces yet"))
         compose.onNodeWithText("Shared spaces").assertIsDisplayed()
         compose.onNodeWithText("No shared spaces yet").assertIsDisplayed()
-        // The buttons are the list's first item, so they are scrolled out here: whatever else says New bot or New space is a second one.
-        compose.onAllNodesWithText("New bot").filter(!hasTestTag("bot-mode-new-bot")).assertCountEquals(0)
-        compose.onAllNodesWithText("New space").filter(!hasTestTag("bot-mode-new-chat")).assertCountEquals(0)
-        // And back at the top it is still the one pair.
-        compose.onNodeWithTag("bot-mode-home-list").performScrollToNode(hasTestTag("bot-mode-new-chat"))
+        compose.onAllNodesWithTag("bot-mode-create").assertCountEquals(1)
+        // The two creates exist once, in the shared create button's menu.
+        compose.onNodeWithTag("bot-mode-create").performClick()
+        compose.onAllNodesWithTag("bot-mode-new-bot").assertCountEquals(1)
+        compose.onAllNodesWithTag("bot-mode-new-chat").assertCountEquals(1)
         compose.onAllNodesWithText("New bot").assertCountEquals(1)
         compose.onAllNodesWithText("New space").assertCountEquals(1)
+        compose.onNodeWithTag("bot-mode-new-bot").performClick()
+        compose.onNodeWithTag("new-profile-name").assertIsDisplayed()
+        compose.onNodeWithText("Cancel").performClick()
     }
 
     @Test fun newBotOpensTheNewBotFormAndNewSpaceOpensTheSpaceSheet() = withHome { _ ->
+        compose.onNodeWithTag("bot-mode-create").performClick()
         compose.onNodeWithTag("bot-mode-new-bot").performClick()
         compose.onNodeWithTag("new-profile-name").assertIsDisplayed()
+        // Create waits for a name: nobody asked for a bot called after an example.
         compose.onNodeWithTag("new-profile-create").assertIsNotEnabled()
         compose.onNodeWithText("Cancel").performClick()
         compose.onAllNodesWithTag("new-profile-name").assertCountEquals(0)
+        compose.onNodeWithTag("bot-mode-create").performClick()
         compose.onNodeWithTag("bot-mode-new-chat").performClick()
         compose.onNodeWithTag("new-chat-sheet").assertIsDisplayed()
         compose.onNodeWithTag("new-chat-bot:coder").assertIsDisplayed()
     }
 
     @Test fun botRowsShowTheirRoleARealStatusAndAQuickGroupAction() = withHome { vm ->
-        compose.onNodeWithTag("teammate-row:coder").assertTextContains("Coder").assertTextContains("Reviews code").assertTextContains("In 1 space")
-        compose.onNodeWithTag("teammate-row:default").assertTextContains("Your main assistant").assertTextContains("In 1 space")
+        compose.onNodeWithTag("teammate-row:coder").assertTextContains("Coder").assertTextContains("Reviews code").assertContentDescriptionContains("In 1 space")
+        compose.onNodeWithTag("teammate-row:default").assertTextContains("Your main assistant").assertContentDescriptionContains("In 1 space")
         // The recent-spaces list is cut: a count would be too low, so none is shown.
         compose.runOnIdle { roster(vm).value = roster(vm).value.copy(moreSpaces = true) }
-        compose.onAllNodesWithText("In 1 space", substring = true).assertCountEquals(0)
+        compose.onAllNodesWithContentDescription("In 1 space", substring = true).assertCountEquals(0)
         compose.runOnIdle { roster(vm).value = roster(vm).value.copy(moreSpaces = false) }
         compose.onNodeWithTag("teammate-space:coder").assertIsDisplayed().assertIsEnabled().assertWidthIsAtLeast(48.dp).assertHeightIsAtLeast(48.dp)
             .assertContentDescriptionContains("Start a group with Coder")
@@ -276,9 +286,10 @@ class BotModeHomeUiTest {
     }
 
     @Test fun withoutAnyBotYetTheScreenStillOffersWhereToStart() = withHome(NativeBotModeState(), crons = null) { _ ->
-        // Nothing read and nothing loading: the buttons stay, the empty state says so, and the suggested roles give the screen a start.
-        compose.onNodeWithTag("bot-mode-new-bot").assertIsDisplayed().assertIsEnabled()
+        // Nothing read and nothing loading: the create button stays, the empty state says so, and the suggested roles give the screen a start.
+        compose.onNodeWithTag("bot-mode-create").assertIsDisplayed().assertIsEnabled()
         compose.onNodeWithText("No bots yet").assertIsDisplayed()
+        compose.onNodeWithTag("bot-mode-empty-ghost", useUnmergedTree = true).assertExists()
         compose.onNodeWithTag("bot-mode-home-list").performScrollToNode(hasTestTag("bot-mode-suggested-roles"))
         compose.onNodeWithTag("bot-mode-suggested-role:researcher").assertIsDisplayed()
     }
@@ -304,7 +315,8 @@ class BotModeHomeUiTest {
         shownRuns.forEach { compose.onNodeWithTag("up-next:$it").assertHeightIsAtLeast(48.dp) }
     }
 
-    @Test fun aLongScheduleNameGetsTheWholeWidthAndTheTimeSitsBesideTheBotName() = withHome(
+    /** The single time travels with the bot's name, leaving the title the available row width. */
+    @Test fun aLongScheduleNameKeepsTheWidthAndOneTime() = withHome(
         crons = crons(job("long", "Review the quarterly planning documents with the whole team", at(30))),
     ) { _ ->
         fun part(text: String) = compose.onNode(hasText(text, substring = true) and hasAnyAncestor(hasTestTag("up-next:long")), useUnmergedTree = true).inFrame()
@@ -312,13 +324,16 @@ class BotModeHomeUiTest {
         val title = part("Review the quarterly")
         val bot = part("Default")
         val time = part("min")
-        // The title runs to the row's end padding (12 dp); the time is not taking a share of it.
+        // Row 365: the clock time stands in front, once.
+        val clock = part(":")
+        assertTrue("The clock is in front of the title ($clock, $title)", clock.right <= title.left)
+        compose.onNodeWithTag("up-next:long-status", useUnmergedTree = true).assertExists()
         assertTrue("The title has the whole width ($title, $row)", title.right >= row.right - 13.dp)
-        // The second line: the bot's name, and the time at its end.
-        assertTrue("The time is under the title ($time, $title)", time.top >= title.bottom - 1.dp)
-        assertTrue("The bot name and the time share a line ($bot, $time)", bot.top < time.bottom && time.top < bot.bottom)
-        assertTrue("The time is after the bot name ($bot, $time)", bot.right <= time.left + 1.dp)
-        assertTrue("The time is at the row's end ($time, $row)", time.right >= row.right - 13.dp)
+        // The bot's name and the title are one column after the spine and the avatar, so they share an edge.
+        assertEquals("The bot name sits under the title", title.left.value, bot.left.value, 1f)
+        // The words that say how far off the run is share the bot's line, clear of the clock column, so nothing is cut.
+        assertTrue("The time is inside the row ($time, $row)", time.left >= row.left && time.right <= row.right)
+        assertTrue("The time shares the bot's line ($bot, $time)", time.top < bot.bottom && bot.top < time.bottom)
     }
 
     @Test fun aTapOnAnUpNextRowOpensSchedules() = withHome { vm ->
@@ -356,10 +371,14 @@ class BotModeHomeUiTest {
             assertTrue("The spaces are shown for $why", compose.onAllNodesWithTag("space-row:room-1").fetchSemanticsNodes().isNotEmpty())
         }
         assertHidden("schedules not loaded")
-        for ((why, schedule) in listOf("an empty list" to crons(), "schedules unavailable" to unavailable, "a failed read" to failed, "nothing upcoming" to onlyLeftOut)) {
+        for ((why, schedule) in listOf("an empty list" to crons(), "schedules unavailable" to unavailable, "nothing upcoming" to onlyLeftOut)) {
             compose.runOnIdle { data(vm).value = data(vm).value + ("crons" to schedule) }
             assertHidden(why)
         }
+        // Row 370: a read that failed keeps the runs saved before it.
+        compose.runOnIdle { data(vm).value = data(vm).value + ("crons" to failed) }
+        compose.onNodeWithTag("bot-mode-home-list").performScrollToNode(hasTestTag("bot-mode-up-next"))
+        compose.onNodeWithTag("up-next:news").assertTextContains("Morning news")
         // And it appears as soon as a real run is loaded, and goes again when the list empties.
         compose.runOnIdle { data(vm).value = data(vm).value + ("crons" to schedules) }
         compose.onNodeWithTag("bot-mode-home-list").performScrollToNode(hasTestTag("bot-mode-up-next"))
@@ -368,14 +387,11 @@ class BotModeHomeUiTest {
         assertHidden("the list emptied")
     }
 
-    @Test fun atLargeTextTheButtonsStackFullWidthAndEveryLabelStaysOnOneLine() = withHome(fontScale = 1.3f, height = 2400) { _ ->
-        val newBot = compose.onNodeWithTag("bot-mode-new-bot").assertHeightIsAtLeast(48.dp).inFrame()
-        val newSpace = compose.onNodeWithTag("bot-mode-new-chat").assertHeightIsAtLeast(48.dp).inFrame()
-        assertTrue("New space is under New bot ($newBot, $newSpace)", newBot.bottom <= newSpace.top)
-        assertEquals(newBot.left.value, newSpace.left.value, 0.5f)
-        assertEquals(newBot.width.value, newSpace.width.value, 0.5f)
-        assertTrue("The buttons sit above the bots", newSpace.bottom <= bounds("teammate-row:default").top)
-        listOf("New bot", "New space", "Researcher", "Planner", "Writer", "Inbox helper", "Morning news").forEach(::assertSingleUnclippedLine)
+    @Test fun atLargeTextTheCreateButtonAndEveryLabelStayOnOneLine() = withHome(fontScale = 1.3f, height = 2400) { _ ->
+        val create = compose.onNodeWithTag("bot-mode-create").assertExists().assertIsEnabled().assertHeightIsAtLeast(48.dp).assertContentDescriptionContains("Create").inFrame()
+        assertTrue("Create sits at the bottom-end ($create)", create.right.value >= 360f - 24f && create.bottom.value >= 2400f - 24f)
+        assertTrue("Create stays inside the screen ($create)", create.left >= 0.dp && create.top >= 0.dp && create.right <= 360.dp && create.bottom <= 2400.dp)
+        listOf("Researcher", "Planner", "Writer", "Inbox helper", "Morning news").forEach(::assertSingleUnclippedLine)
         listOf("default", "coder").forEach { compose.onNodeWithTag("teammate-space:$it").assertWidthIsAtLeast(48.dp).assertHeightIsAtLeast(48.dp) }
         shownRuns.forEach { compose.onNodeWithTag("up-next:$it").assertHeightIsAtLeast(48.dp) }
         // Nothing runs under a neighbour: the sections follow each other.
@@ -383,7 +399,7 @@ class BotModeHomeUiTest {
         rows.zipWithNext().forEach { (above, below) -> assertTrue("Rows overlap ($above, $below)", above.bottom <= below.top + 0.5.dp) }
     }
 
-    @Test fun arabicLinesUpTheScheduleNameAndTheBotNameAtTheStartAndPutsTheTimeAtTheEnd() = withHome(
+    @Test fun arabicPutsTheNamesOnTheStartSideAndTimeOnTheSameLine() = withHome(
         NativeBotModeState(bots = listOf(BotModeBot("default", "\u0627\u0644\u0627\u0641\u062a\u0631\u0627\u0636\u064a", "")), spaces = oneSpace),
         crons = crons(job("news", "\u0627\u0644\u0623\u062e\u0628\u0627\u0631 \u0627\u0644\u0635\u0628\u0627\u062d\u064a\u0629", at(30))),
         language = "ar", rtl = true, height = 2000,
@@ -395,20 +411,23 @@ class BotModeHomeUiTest {
         val bot = part("\u0627\u0644\u0627\u0641\u062a\u0631\u0627\u0636\u064a")
         // "In" rather than the count: the run is about 30 minutes away and the count moves while the test runs.
         val time = part("بعد")
-        // Both names are full-width lines that begin at the right, the start of a right-to-left row; the time is at the left, its end.
+        // Both names begin at the same edge of their column in right-to-left layout.
         assertEquals("The names start at the same edge ($title, $bot)", title.right.value, bot.right.value, 1f)
-        // The bot's avatar sits at the row's start (the right edge here); the names begin just after it, on the right half.
-        assertTrue("The names start at the right, after the avatar ($title, $row)", title.right >= row.right - 80.dp && title.right > row.left + row.width / 2)
-        assertTrue("The time is at the row's end ($time, $row)", time.left <= row.left + 60.dp && time.right <= bot.left + 1.dp)
+        assertTrue("The names are inside the row ($title, $row)", title.right <= row.right)
+        // The words that say how far off the run is share the bot's line, clear of the clock column.
+        assertTrue("The time shares the bot's line ($bot, $time)", time.top < bot.bottom && bot.top < time.bottom)
     }
 
-    @Test fun arabicRunsRightToLeftWithNewBotAtTheStartAndTheQuickActionAtTheEnd() = withHome(language = "ar", rtl = true, height = 2000) { _ ->
-        compose.waitUntil(5_000) { compose.onAllNodesWithText("روبوت جديد").fetchSemanticsNodes().isNotEmpty() }
-        val newBot = compose.onNodeWithTag("bot-mode-new-bot").assertTextContains("روبوت جديد").inFrame()
-        val newSpace = compose.onNodeWithTag("bot-mode-new-chat").assertTextContains("مساحة جديدة").inFrame()
-        // The start is the right: New bot is the right-hand button, and the buttons keep one size and do not overlap.
-        assertTrue("New bot is right of New space ($newBot, $newSpace)", newBot.left >= newSpace.right)
-        assertEquals(newBot.width.value, newSpace.width.value, 1f)
+    @Test fun arabicRunsRightToLeftWithOneCreateAtTheBottomEndAndLocalisedActions() = withHome(language = "ar", rtl = true, height = 2000) { _ ->
+        compose.waitUntil(5_000) { compose.onAllNodesWithContentDescription("إنشاء").fetchSemanticsNodes().isNotEmpty() }
+        val create = compose.onNodeWithTag("bot-mode-create").assertContentDescriptionContains("إنشاء").inFrame()
+        // The start is the right and the end is the left: in RTL the bottom-end sits at the bottom-left.
+        assertTrue("Create sits at the bottom-left ($create)", create.left.value <= 24f)
+        assertTrue("Create sits at the bottom ($create)", create.bottom.value >= 2000f - 24f)
+        assertTrue("Create stays inside the screen ($create)", create.left >= 0.dp && create.top >= 0.dp && create.right <= 360.dp && create.bottom <= 2000.dp)
+        compose.onNodeWithTag("bot-mode-create").performClick()
+        compose.onNodeWithTag("bot-mode-new-bot").assertTextContains("روبوت جديد")
+        compose.onNodeWithTag("bot-mode-new-chat").assertTextContains("مساحة جديدة")
         // The end is the left: the quick action sits left of the row, whose avatar is at its right.
         val row = bounds("teammate-row:default")
         val quick = bounds("teammate-space:default")
@@ -417,19 +436,20 @@ class BotModeHomeUiTest {
         compose.onNodeWithTag("up-next:news").assertTextContains("Morning news")
     }
 
-    @Test fun aWideScreenSetsTheTeamBesideWhatItDoesAndKeepsTheButtonsShort() = withHome(width = 1000, height = 720) { _ ->
+    @Test fun aWideScreenSetsTheTeamBesideWhatItDoesWithOneBottomEndCreate() = withHome(width = 1000, height = 720) { _ ->
         val team = bounds("bot-mode-home-team")
         val activity = bounds("bot-mode-home-activity")
-        val newBot = bounds("bot-mode-new-bot")
-        val newSpace = bounds("bot-mode-new-chat")
+        val create = bounds("bot-mode-create")
         assertTrue("The team is the left list ($team, $activity)", team.right <= activity.left + 0.5.dp)
         assertEquals(team.width.value, activity.width.value, 1f)
-        assertTrue("Both lists start under the buttons", newSpace.bottom <= team.top + 0.5.dp && newSpace.bottom <= activity.top + 0.5.dp)
+        assertTrue("Create sits at the bottom-end of the wide screen ($create)", create.right.value >= 1000f - 24f && create.bottom.value >= 720f - 24f)
+        assertTrue("Create stays inside the wide screen ($create)", create.left >= 0.dp && create.top >= 0.dp && create.right <= 1000.dp && create.bottom <= 720.dp)
         // Bots and suggested roles on the left; the next runs and the shared spaces on the right.
         assertTrue("A bot is in the left list", bounds("teammate-row:default").right <= activity.left + 0.5.dp)
         assertTrue("Up next is in the right list", bounds("up-next:news").left >= activity.left - 0.5.dp)
         assertTrue("A space is in the right list", bounds("space-row:room-1").left >= activity.left - 0.5.dp)
-        assertTrue("The buttons stay together and short, not stretched across the screen (${newSpace.right - newBot.left})", (newSpace.right - newBot.left).value <= 520f)
+        assertTrue("The bot action stays inside its column", bounds("teammate-space:default").right <= team.right + 0.5.dp)
+        assertTrue("The columns have a gutter", activity.left >= team.right + 15.dp)
         compose.onAllNodesWithTag("bot-mode-home-list").assertCountEquals(0)
     }
 
@@ -450,13 +470,44 @@ class BotModeHomeUiTest {
         compose.onAllNodesWithTag("bot-mode-home-team").assertCountEquals(0)
     }
 
-    @Test fun largeTextOnABigScreenKeepsOneCappedColumn() = withHome(width = 1000, height = 2400, fontScale = 1.3f) { _ ->
-        val team = bounds("teammate-row:default")
-        val space = bounds("space-row:room-1")
-        assertEquals(team.left.value, space.left.value, 0.5f)
-        assertTrue("The spaces follow the team", team.bottom <= space.top)
-        assertTrue("A row is capped, not stretched across 1000 dp (${space.width})", space.width.value <= 720f)
-        assertTrue("The buttons stack at large text", bounds("bot-mode-new-bot").bottom <= bounds("bot-mode-new-chat").top)
-        compose.onAllNodesWithTag("bot-mode-home-team").assertCountEquals(0)
+    @Test fun largeTextOnABigScreenKeepsTwoColumns() = withHome(width = 1000, height = 2400, fontScale = 1.3f) { _ ->
+        val team = bounds("bot-mode-home-team")
+        val activity = bounds("bot-mode-home-activity")
+        assertTrue("The team is left of activity ($team, $activity)", team.right <= activity.left + 0.5.dp)
+        val create = bounds("bot-mode-create")
+        assertTrue("Create sits at the bottom-end at large text ($create)", create.right.value >= 1000f - 24f && create.bottom.value >= 2400f - 24f)
+        assertTrue("Create stays inside the big screen ($create)", create.left >= 0.dp && create.top >= 0.dp && create.right <= 1000.dp && create.bottom <= 2400.dp)
     }
+
+    private fun captureOwnerHome(width: Int, height: Int, fontScale: Float) = withHome(width = width, height = height, fontScale = fontScale) { _ ->
+        val team = bounds("bot-mode-home-team")
+        val activity = bounds("bot-mode-home-activity")
+        assertTrue("The team is beside activity ($team, $activity)", team.right <= activity.left + 0.5.dp)
+        compose.onNodeWithTag("teammate-row:default").assertExists()
+        compose.onNodeWithTag("up-next:news").assertExists()
+        assertTrue("The bot action stays inside its column", bounds("teammate-space:default").right <= team.right + 0.5.dp)
+        assertTrue("The columns have a gutter", activity.left >= team.right + 15.dp)
+        val create = bounds("bot-mode-create")
+        assertTrue("Create sits at the bottom-end ($create)", create.right.value >= width - 24f && create.bottom.value >= height - 24f)
+        assertTrue("Create stays inside the screen ($create)", create.left >= 0.dp && create.top >= 0.dp && create.right <= width.dp && create.bottom <= height.dp)
+        listOf("Default", "Coder", "Morning news", "Code review", "Weekly plan", "Review room").forEach(::assertSingleUnclippedLine)
+        val textNodes = compose.onAllNodes(androidx.compose.ui.test.SemanticsMatcher.keyIsDefined(SemanticsActions.GetTextLayoutResult), useUnmergedTree = true)
+        repeat(textNodes.fetchSemanticsNodes().size) { index ->
+            val layouts = mutableListOf<TextLayoutResult>()
+            textNodes[index].performSemanticsAction(SemanticsActions.GetTextLayoutResult) { it(layouts) }
+            layouts.forEach { layout -> assertTrue("Text #$index is ellipsized", (0 until layout.lineCount).none(layout::isLineEllipsized)) }
+        }
+        compose.waitForIdle()
+        val image = requireNotNull(InstrumentationRegistry.getInstrumentation().uiAutomation.takeScreenshot())
+        val folder = requireNotNull(compose.activity.getExternalFilesDir("layout-s3-filled"))
+        java.io.File(folder, "bot-mode-$width-${if (fontScale > 1f) "large" else "normal"}.png").outputStream().use {
+            check(image.compress(android.graphics.Bitmap.CompressFormat.PNG, 100, it))
+        }
+        image.recycle()
+    }
+
+    @Test fun populatedOwnerUprightAtLargeText() = captureOwnerHome(724, 784, 1.3f)
+    @Test fun populatedOwnerSidewaysAtLargeText() = captureOwnerHome(784, 724, 1.3f)
+    @Test fun populatedOwnerUprightAtNormalText() = captureOwnerHome(724, 784, 1f)
+    @Test fun populatedOwnerSidewaysAtNormalText() = captureOwnerHome(784, 724, 1f)
 }

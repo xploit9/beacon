@@ -4,12 +4,12 @@ A thread is a named chat you come back to. It can also be a channel: point a sch
 
 ## Example: a cybersecurity news thread
 
-1. In the drawer, open **Threads** and tap **New thread**. Name it "Cybersecurity news".
-2. Open the thread's menu and choose **Scheduled posts**, then **Add**. Describe the task ("Summarise today's security advisories that affect small teams"), set when it runs (for example every day at 8am) and save. **Deliver to** is already this thread.
-3. Each time the task runs, the result appears in the thread and your phone gets a notification that opens it.
+1. Tap **New thread** in the drawer and name it "Cybersecurity news".
+2. Open the thread's menu and choose **Scheduled posts**, then **Add scheduled post**. Describe the task ("Summarise today's security advisories that affect small teams"), set when it runs (for example every day at 8am) and save. **Deliver to** is already this thread.
+3. The result appears in the thread. Tap its notification to open the post; a result sent quietly does not sound an alert.
 4. Reply in the thread ("Which of these affects us?") and the answer builds on the post.
 
-You can also set this up from **Cron**: in **Deliver to**, pick the thread by its name. The list offers Beacon chat, each of your threads, and the other places Hermes can send results.
+You can also set this up from **Schedules** under **Tasks**: in **Deliver to**, pick the thread by its name. The list offers Beacon chat, each of your threads, and the other places Hermes can send results.
 
 ## Scheduled posts sheet
 

@@ -1,5 +1,7 @@
 package dev.hermes.android.agentphone
 
+import dev.hermes.android.phone.joinDots
+
 import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.animateContentSize
 import androidx.compose.animation.core.snap
@@ -16,7 +18,6 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
-import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
@@ -45,11 +46,11 @@ import androidx.compose.material.icons.rounded.Info
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Icon
-import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
@@ -68,7 +69,6 @@ import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalLayoutDirection
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.semantics.LiveRegionMode
-import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.contentType
 import androidx.compose.ui.semantics.heading
 import androidx.compose.ui.semantics.liveRegion
@@ -88,12 +88,16 @@ import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import dev.hermes.android.phone.PhoneLine
 import dev.hermes.android.phone.isolateBidi
+import dev.hermes.android.ui.BeaconCorners
 import dev.hermes.android.ui.BeaconDustCore
+import dev.hermes.android.ui.BeaconMotion
+import dev.hermes.android.ui.BeaconThread
 import dev.hermes.android.ui.Glass
 import dev.hermes.android.ui.SettingsStatus
 import dev.hermes.android.ui.SettingsStatusTint
 import dev.hermes.android.ui.nativeMetadataStyle
 import dev.hermes.android.ui.rememberNativeMotionEnabled
+import dev.hermes.android.ui.rememberBeaconHaptics
 import dev.hermes.android.ui.rememberSettingsStatusPalette
 import dev.hermes.android.ui.named
 import dev.hermes.android.ui.uiText
@@ -155,6 +159,7 @@ private fun glyphIcon(glyph: ApprovalGlyph): ImageVector = when (glyph) {
     onClose: () -> Unit,
     modifier: Modifier = Modifier,
     onShown: (String) -> Unit = {},
+    onLook: (() -> Unit)? = null,
 ) {
     val home = uiText(HOME_SCREEN)
     val face = remember(ui.record, home) { approvalFace(ui.record.copy(app = appWords(ui.record.app) { home })) }
@@ -164,22 +169,21 @@ private fun glyphIcon(glyph: ApprovalGlyph): ImageVector = when (glyph) {
     val motion = rememberNativeMotionEnabled()
     LaunchedEffect(ui.record.id) { onShown(ui.record.id) }
     // In light the glass sits on a solid card, so its grey words and the Deny outline read over the dimmed screen (P3-15).
-    val solid = if (scheme.background.luminance() > .5f) Modifier.background(scheme.surfaceContainerLowest, RoundedCornerShape(26.dp)) else Modifier
+    val solid = if (scheme.background.luminance() > .5f) Modifier.background(scheme.surfaceContainerLowest, MaterialTheme.shapes.large) else Modifier
     Glass(modifier.fillMaxWidth().then(solid).testTag("agent-approval-card")) {
-        Column(Modifier.animateContentSize(if (motion) tween(220) else snap())) {
+        val changes = approvalChanges(ui.record)
+        Column(Modifier.then(if (changes) Modifier.background(ink.copy(alpha = .06f)).testTag("agent-approval-tint") else Modifier)
+            .animateContentSize(if (motion) tween(BeaconMotion.Standard) else snap())) {
             // How much time the agent still waits: a thin line that drains; read out once as "Time left", never ticking aloud.
             if (ui.leftFraction != null && ui.phase !is CardPhase.Answered) {
                 val minutes = ((ui.leftSeconds ?: 0L) + 59) / 60
                 val left = uiText("Time left: {0} min").replace("{0}", "$minutes")
-                LinearProgressIndicator(
-                    progress = { ui.leftFraction.coerceIn(0f, 1f) },
-                    modifier = Modifier.fillMaxWidth().height(3.dp).semantics { contentDescription = left }.testTag("agent-approval-time"),
-                    color = ink, trackColor = ink.copy(alpha = .12f), gapSize = 0.dp, drawStopIndicator = {},
-                )
+                BeaconThread(ui.leftFraction.coerceIn(0f, 1f), Modifier.fillMaxWidth(), label = left,
+                    ink = ink, trackColor = ink.copy(alpha = .12f), testTag = "agent-approval-time")
             }
             AnimatedContent(ui.phase is CardPhase.Answered, label = "agent-approval-answered",
-                transitionSpec = { if (motion) fadeIn(tween(180)) togetherWith fadeOut(tween(120)) else fadeIn(tween(0)) togetherWith fadeOut(tween(0)) }) { answered ->
-                if (answered) AnsweredBody(face, ui.phase as? CardPhase.Answered) else AskingBody(ui, face, ink, onAnswer, onClose)
+                transitionSpec = { if (motion) fadeIn(tween(BeaconMotion.Standard)) togetherWith fadeOut(tween(BeaconMotion.Quick)) else fadeIn(tween(0)) togetherWith fadeOut(tween(0)) }) { answered ->
+                if (answered) AnsweredBody(face, ui.phase as? CardPhase.Answered) else AskingBody(ui, face, ink, onAnswer, onClose, onLook)
             }
         }
     }
@@ -192,7 +196,7 @@ private fun glyphIcon(glyph: ApprovalGlyph): ImageVector = when (glyph) {
     val ink = if (yes) palette.ok else MaterialTheme.colorScheme.onSurfaceVariant
     Row(Modifier.fillMaxWidth().padding(20.dp).semantics(mergeDescendants = true) { liveRegion = LiveRegionMode.Polite }.testTag("agent-approval-answered"),
         verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(14.dp)) {
-        Box(Modifier.size(48.dp).clip(RoundedCornerShape(15.dp)).background(ink.copy(alpha = SettingsStatusTint)), contentAlignment = Alignment.Center) {
+        Box(Modifier.size(48.dp).clip(RoundedCornerShape(BeaconCorners.Card)).background(ink.copy(alpha = SettingsStatusTint)), contentAlignment = Alignment.Center) {
             Icon(if (yes) Icons.Rounded.CheckCircle else Icons.Rounded.Block, null, Modifier.size(26.dp), tint = ink)
         }
         Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
@@ -204,7 +208,7 @@ private fun glyphIcon(glyph: ApprovalGlyph): ImageVector = when (glyph) {
 
 @Composable private fun AskingBody(
     ui: ApprovalCardUi, face: ApprovalFace, ink: androidx.compose.ui.graphics.Color,
-    onAnswer: (approved: Boolean, code: String?) -> Unit, onClose: () -> Unit,
+    onAnswer: (approved: Boolean, code: String?) -> Unit, onClose: () -> Unit, onLook: (() -> Unit)?,
 ) {
     val record = ui.record
     val scheme = MaterialTheme.colorScheme
@@ -236,7 +240,7 @@ private fun glyphIcon(glyph: ApprovalGlyph): ImageVector = when (glyph) {
         Column(Modifier.weight(1f, fill = false).verticalScroll(scroll), verticalArrangement = Arrangement.spacedBy(12.dp)) {
             // The question, and under it whose phone it is about: the agent's own, never this one (Beacon's hero: tile, title, line).
             Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(14.dp)) {
-                Box(Modifier.size(48.dp).clip(RoundedCornerShape(15.dp)).background(ink.copy(alpha = SettingsStatusTint)), contentAlignment = Alignment.Center) {
+                Box(Modifier.size(48.dp).clip(RoundedCornerShape(BeaconCorners.Card)).background(ink.copy(alpha = SettingsStatusTint)), contentAlignment = Alignment.Center) {
                     Icon(glyphIcon(face.glyph), null, Modifier.size(24.dp), tint = ink)
                 }
                 Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
@@ -246,7 +250,7 @@ private fun glyphIcon(glyph: ApprovalGlyph): ImageVector = when (glyph) {
                         BeaconDustCore(14.dp, color = scheme.primary)
                         val whose = uiText("{name}'s phone").named()
                         val count = if (ui.count > 1) uiText("{0} of {1}").replace("{0}", "${ui.position}").replace("{1}", "${ui.count}") else ""
-                        Text(if (count.isBlank()) whose else "$whose · $count", Modifier.testTag(if (count.isBlank()) "agent-approval-whose" else "agent-approval-count"),
+                        Text(if (count.isBlank()) whose else joinDots(whose, count), Modifier.testTag(if (count.isBlank()) "agent-approval-whose" else "agent-approval-count"),
                             style = MaterialTheme.typography.bodyMedium.copy(fontFeatureSettings = "tnum"), color = scheme.onSurfaceVariant)
                     }
                 }
@@ -291,7 +295,7 @@ private fun glyphIcon(glyph: ApprovalGlyph): ImageVector = when (glyph) {
                 }
             }
         }
-        Buttons(face, ui, sending, over, codeOk = !face.codeField || codeReady(code), onYes = { send(true) }, onNo = { send(false) }, onClose = onClose)
+        Buttons(face, ui, sending, over, codeOk = !face.codeField || codeReady(code), onYes = { send(true) }, onNo = { send(false) }, onClose = onClose, onLook = onLook)
     }
 }
 
@@ -299,26 +303,32 @@ private fun glyphIcon(glyph: ApprovalGlyph): ImageVector = when (glyph) {
  * The two answers, the yes at the end where the thumb rests. Side by side while both labels fit on one line; stacked (yes on top) at
  * large text, so no label is ever cut. A question that is over offers only Close.
  */
-@Composable private fun Buttons(face: ApprovalFace, ui: ApprovalCardUi, sending: Boolean, over: Boolean, codeOk: Boolean, onYes: () -> Unit, onNo: () -> Unit, onClose: () -> Unit) {
+@Composable private fun Buttons(face: ApprovalFace, ui: ApprovalCardUi, sending: Boolean, over: Boolean, codeOk: Boolean, onYes: () -> Unit, onNo: () -> Unit,
+                               onClose: () -> Unit, onLook: (() -> Unit)?) {
     val stacked = LocalDensity.current.fontScale >= 1.3f
     // "Pay £12.40": the amount the screen showed, kept whole inside any language's sentence.
     val yesLabel = uiText(face.buttons.yes).replace("{0}", isolateBidi(face.amount))
     val noLabel = uiText(face.buttons.no)
+    val haptics = rememberBeaconHaptics()
     val minHeight = Modifier.heightIn(min = 52.dp)
     val enabled = ui.answerable && !sending
     if (over) {
         Button(onClose, minHeight.fillMaxWidth().testTag("agent-approval-close")) { Text(uiText("Close")) }
         return
     }
+    if (ui.record.payment && onLook != null) {
+        TextButton(onLook, Modifier.fillMaxWidth().heightIn(min = 48.dp).testTag("agent-approval-look"),
+            enabled = payLookOffered(ui.record, ui.phase) && ui.answerable && !sending) { Text(uiText("Look")) }
+    }
     val yes: @Composable (Modifier) -> Unit = { m ->
-        Button(onYes, m.then(minHeight).testTag("agent-approval-yes"), enabled = enabled && codeOk) {
+        Button({ haptics.allow(); onYes() }, m.then(minHeight).testTag("agent-approval-yes"), enabled = enabled && codeOk) {
             if (sending && (ui.phase as? CardPhase.Sending)?.approved == true) { BeaconDustCore(18.dp, color = MaterialTheme.colorScheme.onPrimary); Spacer(Modifier.width(8.dp)) }
             Text(yesLabel, textAlign = TextAlign.Center)
         }
     }
     val no: @Composable (Modifier) -> Unit = { m ->
         // A no is as plainly a button as the yes: its outline reads on glass in both themes.
-        OutlinedButton(onNo, m.then(minHeight).testTag("agent-approval-no"), enabled = enabled,
+        OutlinedButton({ haptics.deny(); onNo() }, m.then(minHeight).testTag("agent-approval-no"), enabled = enabled,
             border = BorderStroke(1.dp, MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = if (enabled) .55f else .2f))) { Text(noLabel, textAlign = TextAlign.Center) }
     }
     if (stacked) Column(verticalArrangement = Arrangement.spacedBy(10.dp)) { yes(Modifier.fillMaxWidth()); no(Modifier.fillMaxWidth()) }
@@ -326,4 +336,4 @@ private fun glyphIcon(glyph: ApprovalGlyph): ImageVector = when (glyph) {
 }
 
 /** The card's own fixed words (beside [AgentApprovalWords]); the words test checks each one. */
-internal val AgentApprovalCardWords = listOf("Time left: {0} min", "{name}'s phone", "{0} of {1}", "For: {0}", "Code", "Close")
+internal val AgentApprovalCardWords = listOf("Time left: {0} min", "{name}'s phone", "{0} of {1}", "For: {0}", "Code", "Close", "Look")

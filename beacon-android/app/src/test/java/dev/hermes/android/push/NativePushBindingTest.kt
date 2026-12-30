@@ -50,6 +50,19 @@ class NativePushBindingTest {
         assertFalse(restampableKeepConnectedSource(legacySource().put("native_provider", "basic"), scope, "source-1"))
     }
 
+    @Test fun aRenamedProfilesSourceGoesToTheNewProfileOfItsOldNameAndToNobodyElse() {
+        val scope = auth.scope()
+        fun renamed() = binding().put("profile", "planner").put("source", "source-1").put("target", "").put("keep_connected", true)
+        assertTrue(renamedKeepConnectedSource(renamed(), scope, "source-1"))
+        assertFalse("another owner", renamedKeepConnectedSource(renamed().put("owner", "other"), scope, "source-1"))
+        assertFalse("another server", renamedKeepConnectedSource(renamed().put("origin", "https://other.example"), scope, "source-1"))
+        assertFalse("another sign-in", renamedKeepConnectedSource(renamed().put("native_provider", "oidc"), scope, "source-1"))
+        assertFalse("a push registration", renamedKeepConnectedSource(renamed().put("target", "push-target"), scope, "source-1"))
+        assertFalse("another source", renamedKeepConnectedSource(renamed(), scope, "source-2"))
+        assertFalse("1.1.1's own way", renamedKeepConnectedSource(renamed().apply { remove("native_provider") }, scope, "source-1"))
+        assertFalse("his own record is not written again", renamedKeepConnectedSource(renamed().put("profile", scope.profile), scope, "source-1"))
+    }
+
     @Test fun signOutAndRotationDropUnstampedBindingsOfOnlyTheSameOriginAndOwner() {
         val scope = auth.scope()
         assertTrue(unstampedBindingOfAccount(legacySource(), scope))

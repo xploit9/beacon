@@ -63,6 +63,22 @@ class CallTrustTest {
         assertFalse("a trusted conversation does not make the next one trusted", second.trusted())
     }
 
+    /** Beacon counts as in front before its cover is judged, and he may leave it again between two looks at the lock. */
+    @Test fun aTalkBegunWithBeaconDueIsHeldBackUntilBeaconStoodOpen() {
+        val lock = dev.hermes.android.ui.LockLeaveStore
+        val talk = dev.hermes.android.ui.BeaconDue { true }
+        val begunOpen = dev.hermes.android.ui.BeaconDue { false }
+        try {
+            lock.startedActivities = 1
+            assertTrue("Beacon came to the front, its cover not judged yet", talk.held)
+            lock.locked = true
+            assertTrue("The cover is up", talk.held)
+            assertFalse("Due only later, it holds nothing back", begunOpen.held)
+            lock.locked = false; lock.opened++; lock.startedActivities = 0
+            assertFalse("He unlocked Beacon and left it again", talk.held)
+        } finally { lock.locked = false; lock.startedActivities = 0 }
+    }
+
     @Test fun anOpenTrustIsNeverHeldBack() {
         assertTrue(CallTrust.open().trusted())
     }
@@ -111,7 +127,7 @@ class CallTrustTest {
     }
 
     @Test fun anUntrustedConversationIsToldToAskTheOwnerToUnlockAndNothingWasRead() {
-        val refused = lockedToolResult()
+        val refused = lockedToolResult(CallTrust { true }.refusal)
         assertEquals("unavailable", refused.getString("status"))
         assertEquals("locked", refused.getString("error_code"))
         assertTrue(refused.getString("message").startsWith("Unlock your phone first."))
@@ -121,6 +137,16 @@ class CallTrustTest {
         assertTrue(refused.getString("message").contains("Unlock button"))
         assertFalse(refused.has("result") || refused.has("tools") || refused.has("summary"))
         assertEquals(LOCKED_TOOL_MESSAGE, refused.getString("message"))
+        // Lock Beacon on an open phone: "unlock your phone" would leave him with nothing to do.
+        val beacon = CallTrust({ true }) { true }.refusal
+        assertTrue(beacon, beacon.startsWith("Unlock Beacon first.") && beacon.contains("ask the owner to unlock Beacon, in one short sentence"))
+    }
+
+    /** Nobody is sent to unlock first: an open phone dials in the Phone app, and Android's lock screen has its own button. During a call "Return to call" stands there, so the conversation ends first. */
+    @Test fun forAnEmergencyNumberBothWaysAreNamedWhereverTheLockIsSpokenOf() {
+        for (words in listOf(LOCKED_TOOL_MESSAGE, BEACON_LOCKED_TOOL_MESSAGE, LOCKED_BRIEF, PhoneVoiceTools.INSTRUCTION, PhoneVoiceTools.FULL_ACCESS_INSTRUCTION))
+            assertTrue(words, words.contains("to dial it in the Phone app, or, when the phone's own lock screen is up, to end this conversation and then press Emergency call there. That button needs no unlock"))
+        assertFalse(BEACON_LOCKED_TOOL_MESSAGE, Regex("unlock (your|the|their) phone", RegexOption.IGNORE_CASE).containsMatchIn(BEACON_LOCKED_TOOL_MESSAGE))
     }
 
     // ---- Lane LS: a locked conversation talks, says to unlock for what is private, and carries on trusted after the unlock ----
@@ -128,14 +154,16 @@ class CallTrustTest {
     @Test fun theBriefOfAnUntrustedConversationTellsTheModelThePhoneIsLockedAndToAskForTheUnlock() {
         val locked = liveInstruction(withholdPersonal(pluginContext()))
         assertTrue(locked.contains(LOCKED_BRIEF))
-        assertTrue(LOCKED_BRIEF.contains("unlock their phone first"))
+        // Lock Beacon holds back on an open phone too: only the refusal knows which of the two is locked.
+        assertTrue(LOCKED_BRIEF.startsWith("The owner's phone, or Beacon on it, is locked."))
+        assertTrue(LOCKED_BRIEF.contains("to unlock what that answer names"))
         // It tries the tool anyway: the refusal is what puts the Unlock button on the screen, and nothing is read for it.
         assertTrue(LOCKED_BRIEF.contains("call the tool you would normally use"))
         assertTrue(LOCKED_BRIEF.contains("Unlock button"))
         assertTrue("and in the owner's language", LOCKED_BRIEF.contains("in the language they speak"))
-        // Control: the whole brief of a trusted conversation does not say the phone is locked.
+        // Control: the whole brief of a trusted conversation does not say anything is locked.
         assertFalse(liveInstruction(pluginContext()).contains(LOCKED_BRIEF))
-        assertFalse(callBrief(pluginContext(), trusted = true).toString().contains("phone is locked"))
+        assertFalse(callBrief(pluginContext(), trusted = true).toString().contains("is locked"))
         assertTrue(callBrief(pluginContext(), trusted = false).toString().contains(LOCKED_BRIEF))
         // The persona slot carries only the note: nothing of the owner's own persona.
         assertEquals(LOCKED_BRIEF, withholdPersonal(pluginContext()).getString("system_instruction"))
@@ -199,3 +227,8 @@ class CallTrustTest {
         assertFalse(heldBackWhileLocked(locked = false, allowedWhileLocked = true))
     }
 }
+
+/** The live session's instructions as the setup carries them. */
+internal fun liveInstruction(context: JSONObject, personality: String = "", model: String = ""): String =
+    GeminiWire.setup(model, "", null, JSONObject(context.toString()).put("personality_instruction", personality))
+        .getJSONObject("setup").getJSONObject("systemInstruction").getJSONArray("parts").getJSONObject(0).getString("text")

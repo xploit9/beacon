@@ -1,12 +1,9 @@
 package dev.hermes.android.ui
 
+import dev.hermes.android.phone.joinDots
+
 import androidx.compose.animation.core.Animatable
 import androidx.compose.animation.core.FastOutSlowInEasing
-import androidx.compose.animation.core.RepeatMode
-import androidx.compose.animation.core.StartOffset
-import androidx.compose.animation.core.animateFloat
-import androidx.compose.animation.core.infiniteRepeatable
-import androidx.compose.animation.core.rememberInfiniteTransition
 import androidx.compose.animation.core.tween
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
@@ -35,14 +32,14 @@ import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.graphicsLayer
-import androidx.compose.ui.graphics.lerp
-import androidx.compose.ui.graphics.luminance
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.semantics.LiveRegionMode
 import androidx.compose.ui.semantics.clearAndSetSemantics
 import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.liveRegion
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.LinkAnnotation
@@ -54,6 +51,9 @@ import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.TextFieldValue
 import androidx.compose.ui.unit.dp
+import dev.hermes.android.PromptSettle
+import dev.hermes.android.agentphone.ObscuredTouch
+import dev.hermes.android.agentphone.WindowOverlayGuard
 import dev.hermes.android.data.BotModeAction
 import dev.hermes.android.data.BotModeEvent
 import dev.hermes.android.data.BotModeMember
@@ -131,7 +131,7 @@ internal fun insertMention(text: String, selectionStart: Int, selectionEnd: Int,
 /** A bot's name in the space: the one Hermes set for the member, else its profile's display name. */
 internal fun spaceMemberTitle(id: String, roster: List<BotModeMember>, profiles: List<JSONObject>): String {
     val member = roster.firstOrNull { it.id == id } ?: roster.firstOrNull { it.profile == id }
-    return member?.name?.takeIf(String::isNotBlank) ?: profileDisplayName(member?.profile ?: id, profiles)
+    return member?.name?.takeIf { it.isNotBlank() && it != member?.profile } ?: profileDisplayName(member?.profile ?: id, profiles)
 }
 
 private fun plainParagraph(source: String): org.commonmark.node.Node? {
@@ -172,7 +172,7 @@ private class Arrival {
     if (roster.isEmpty()) return
     val ring = MaterialTheme.colorScheme.background
     val label = uiText("Members: {0}").replace("{0}", roster.joinToString(", ") { spaceMemberTitle(it.id, roster, profiles) })
-    Row(Modifier.padding(end = 4.dp).clearAndSetSemantics { contentDescription = label }.testTag("space-avatars"), horizontalArrangement = Arrangement.spacedBy((-8).dp), verticalAlignment = Alignment.CenterVertically) {
+    Row(Modifier.padding(end = 4.dp).testTag("space-avatars").clearAndSetSemantics { contentDescription = label }, horizontalArrangement = Arrangement.spacedBy((-8).dp), verticalAlignment = Alignment.CenterVertically) {
         roster.take(4).forEach { ChatAvatar(spaceMemberTitle(it.id, roster, profiles), it.profile, Modifier.border(2.dp, ring, CircleShape), size = 28.dp) }
         if (roster.size > 4) Box(Modifier.size(28.dp).clip(CircleShape).background(MaterialTheme.colorScheme.surfaceVariant).border(2.dp, ring, CircleShape), contentAlignment = Alignment.Center) {
             Text("+${roster.size - 4}", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
@@ -180,22 +180,43 @@ private class Arrival {
     }
 }
 
+@Composable internal fun ColumnScope.VanishedSpaceDraft(draft: String, onDiscard: () -> Unit) {
+    val context = LocalContext.current
+    val label = uiText("Your draft")
+    Column(Modifier.weight(1f).fillMaxWidth().padding(SettingsPagePadding)) {
+        Text(uiText("This shared space isn't available any more. Your draft is kept."), color = MaterialTheme.colorScheme.onSurfaceVariant)
+        LazyColumn(Modifier.weight(1f, fill = false).fillMaxWidth().padding(top = 16.dp, bottom = 4.dp)) {
+            item {
+                Surface(shape = MaterialTheme.shapes.large, color = MaterialTheme.colorScheme.primaryContainer) {
+                    SelectionContainer { Text(draft, Modifier.padding(horizontal = 14.dp, vertical = 10.dp).testTag("vanished-space-draft"), style = MaterialTheme.typography.bodyLarge) }
+                }
+            }
+        }
+        Row {
+            TextButton({ writeClipboardText(context, label, draft, alwaysSensitive = true) }) { Text(uiText("Copy")) }
+            TextButton(onDiscard) { Text(uiText("Discard")) }
+        }
+    }
+}
+
 /** The shared space's conversation and composer. [richText] draws a message that needs full Markdown (code, lists, links, tables). */
 @Composable internal fun ColumnScope.SharedSpaceChat(
-    state: NativeBotModeState, profiles: List<JSONObject>, onDraft: (String) -> Unit, onSend: () -> Unit,
+    state: NativeBotModeState, profiles: List<JSONObject>, onDraft: (String) -> Unit, draftNow: () -> String, onSend: () -> Unit,
     onAction: (BotModeAction, String) -> Unit, onReviewProfiles: () -> Unit, richText: @Composable (String, String) -> Unit,
 ) {
     val motion = rememberNativeMotionEnabled()
+    val locale = uiLocale()
     val is24Hour = android.text.format.DateFormat.is24HourFormat(LocalContext.current)
     val texts = typingTexts()
     val handles = remember(state.roster) { mentionHandles(state.roster) }
-    val rows = remember(state.events) { spaceRows(state.events, messageDayStarts(state.events.map { it.id to it.at })) }
+    val rows = remember(state.events, locale) { spaceRows(state.events, messageDayStarts(state.events.map { it.id to it.at }, locale = locale)) }
     val arrival = remember(state.selectedSpace) { Arrival() }
     if (!state.loading && arrival.base == null) arrival.base = state.events.mapTo(HashSet()) { it.id }
 
     var field by remember { mutableStateOf(TextFieldValue(state.draft, TextRange(state.draft.length))) }
-    // The draft changes under the field when a send clears it or another space is opened.
-    LaunchedEffect(state.draft) { if (state.draft != field.text) field = TextFieldValue(state.draft, TextRange(state.draft.length)) }
+    // The draft changes under the field when a send clears it or another space is opened. [state] brings a typed letter back
+    // after the next one was typed, so the field compares with the draft as it is now.
+    LaunchedEffect(state.draft) { draftNow().let { if (it != field.text) field = TextFieldValue(it, TextRange(it.length)) } }
     val focus = remember { FocusRequester() }
     val mention: (String) -> Unit = { handle ->
         val (text, cursor) = insertMention(field.text, field.selection.min, field.selection.max, handle)
@@ -206,8 +227,7 @@ private class Arrival {
 
     val typing = state.typing.take(3)
     val more = state.typing.size - typing.size
-    val lead = if (state.earlierEventsOmitted) 1 else 0
-    val total = lead + (if (rows.isEmpty() && !state.loading) 1 else 0) + rows.size + state.actions.size + typing.size + (if (more > 0) 1 else 0)
+    val total = (if (rows.isEmpty() && !state.loading) 1 else 0) + rows.size + state.actions.size + typing.size + (if (more > 0) 1 else 0)
     val list = rememberLazyListState()
     var opened by remember(state.selectedSpace) { mutableStateOf(false) }
     var follow by remember(state.selectedSpace) { mutableStateOf(true) }
@@ -231,7 +251,7 @@ private class Arrival {
                 is SpaceNoticeRow -> {
                     val name = spaceMemberTitle(row.event.speaker, state.roster, profiles)
                     SpacePill(Icons.Rounded.ErrorOutline, error = true) {
-                        Text("$name · ${uiText("failed")}", style = MaterialTheme.typography.labelLarge)
+                        Text(joinDots(name, uiText("failed")), style = MaterialTheme.typography.labelLarge)
                         Text(uiText(row.event.text), style = MaterialTheme.typography.bodySmall)
                     }
                 }
@@ -268,7 +288,7 @@ private class Arrival {
 @Composable private fun SpacePill(icon: ImageVector, error: Boolean = false, content: @Composable ColumnScope.() -> Unit) {
     val scheme = MaterialTheme.colorScheme
     Box(Modifier.fillMaxWidth().padding(vertical = 8.dp), contentAlignment = Alignment.Center) {
-        Surface(Modifier.widthIn(max = 420.dp), shape = RoundedCornerShape(16.dp), color = if (error) scheme.errorContainer else scheme.surfaceVariant, contentColor = if (error) scheme.onErrorContainer else scheme.onSurfaceVariant) {
+        Surface(Modifier.widthIn(max = 420.dp), shape = RoundedCornerShape(BeaconCorners.Card), color = if (error) scheme.errorContainer else scheme.surfaceVariant, contentColor = if (error) scheme.onErrorContainer else scheme.onSurfaceVariant) {
             Row(Modifier.padding(horizontal = 12.dp, vertical = 6.dp), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                 Icon(icon, null, Modifier.size(16.dp))
                 Column(content = content)
@@ -285,9 +305,10 @@ private class Arrival {
     val bubble = if (mine) scheme.primaryContainer else scheme.surfaceContainerHigh
     val accent = readableInk(Color(chatAvatarSpec(title, profile).color)) { listOf(bubble) }
     val entry = remember { Animatable(if (fresh && motion) 0f else 1f) }
-    LaunchedEffect(Unit) { if (entry.value < 1f) entry.animateTo(1f, tween(180, easing = FastOutSlowInEasing)) }
+    LaunchedEffect(Unit) { if (entry.value < 1f) entry.animateTo(1f, tween(BeaconMotion.Standard, easing = FastOutSlowInEasing)) }
     val rise = with(LocalDensity.current) { 12.dp.toPx() }
-    val time = remember(row.event.at, is24Hour) { messageTimeLabel(row.event.at, is24Hour = is24Hour) }
+    val locale = uiLocale()
+    val time = remember(row.event.at, is24Hour, locale) { messageTimeLabel(row.event.at, java.util.TimeZone.getDefault(), locale, is24Hour = is24Hour) }
     Row(
         Modifier.fillMaxWidth().padding(top = if (row.first) 8.dp else 2.dp).graphicsLayer { alpha = entry.value; translationY = (1f - entry.value) * rise },
         horizontalArrangement = if (mine) Arrangement.End else Arrangement.Start, verticalAlignment = Alignment.Bottom,
@@ -328,24 +349,22 @@ private class Arrival {
         Spacer(Modifier.width(6.dp))
         Column {
             Text(title, Modifier.padding(start = 12.dp, bottom = 2.dp), color = MaterialTheme.colorScheme.background.let { page -> readableInk(Color(chatAvatarSpec(title, profile).color)) { listOf(page) } }, style = MaterialTheme.typography.labelLarge, fontWeight = FontWeight.SemiBold, maxLines = 1, overflow = androidx.compose.ui.text.style.TextOverflow.Ellipsis)
-            Surface(shape = bubbleShape(false, joinedTop = false, tail = true), color = bubble) { TypingDots(motion) }
-        }
-    }
-}
-
-/** Three dots that pulse one after another; with motion off they hold still. */
-@Composable private fun TypingDots(motion: Boolean) {
-    val transition = if (motion) rememberInfiniteTransition(label = "typing") else null
-    Row(Modifier.padding(horizontal = 14.dp, vertical = 14.dp), horizontalArrangement = Arrangement.spacedBy(4.dp)) {
-        repeat(3) { index ->
-            val pulse = transition?.animateFloat(.3f, 1f, infiniteRepeatable(tween(420), RepeatMode.Reverse, StartOffset(index * 140)), label = "dot$index")
-            Box(Modifier.size(7.dp).graphicsLayer { alpha = pulse?.value ?: .6f }.background(LocalContentColor.current, CircleShape))
+            Surface(shape = bubbleShape(false, joinedTop = false, tail = true), color = bubble) {
+                Box(Modifier.padding(horizontal = 14.dp, vertical = 14.dp)) {
+                    TypingDots(working = true, tier = if (motion) rememberMotionTier() else MotionTier.Still)
+                }
+            }
         }
     }
 }
 
 @Composable private fun SpaceActionCard(action: BotModeAction, member: String, loading: Boolean, resolve: (BotModeAction, String) -> Unit) {
-    Card(Modifier.fillMaxWidth().padding(vertical = 8.dp)) {
+    val haptics = rememberBeaconHaptics()
+    var covered by remember(action) { mutableStateOf(false) }
+    val settle = remember(action.task, action.request) { PromptSettle() }
+    val settled = settle.settled()
+    if (action.kind == "approval" && !loading) WindowOverlayGuard()
+    Card(Modifier.fillMaxWidth().padding(vertical = 8.dp).promptSettle(settle)) {
         Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
             if (action.kind == "approval") {
                 Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -354,9 +373,18 @@ private class Arrival {
                 }
                 SelectionContainer { Text(action.description.ifBlank { uiText("Tool approval requested") }) }
                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    if ("once" in action.choices) Button(onClick = { resolve(action, "once") }, enabled = !loading && action.description.isNotBlank(), modifier = Modifier.heightIn(min = 48.dp)) { Text(uiText("Allow once")) }
-                    if ("deny" in action.choices) OutlinedButton(onClick = { resolve(action, "deny") }, enabled = !loading, modifier = Modifier.heightIn(min = 48.dp), colors = ButtonDefaults.outlinedButtonColors(contentColor = MaterialTheme.colorScheme.error)) { Text(uiText("Deny")) }
+                    if ("once" in action.choices) Button(onClick = ObscuredTouch.answer(settled {
+                        covered = false
+                        haptics.allow()
+                        resolve(action, "once")
+                    }) { covered = true }, enabled = !loading, modifier = Modifier.heightIn(min = 48.dp)) { Text(uiText("Allow once")) }
+                    if ("deny" in action.choices) OutlinedButton(onClick = settled {
+                        covered = false
+                        haptics.deny()
+                        resolve(action, "deny")
+                    }, enabled = !loading, modifier = Modifier.heightIn(min = 48.dp), colors = ButtonDefaults.outlinedButtonColors(contentColor = MaterialTheme.colorScheme.error)) { Text(uiText("Deny")) }
                 }
+                if (covered) Text(uiText("Another app covers this screen."), Modifier.testTag("space-action-covered").semantics { liveRegion = LiveRegionMode.Polite }, color = MaterialTheme.colorScheme.error, style = MaterialTheme.typography.bodySmall)
             } else {
                 Text(action.description)
             }
@@ -378,7 +406,7 @@ private class Arrival {
     val scheme = MaterialTheme.colorScheme
     val chips = mentionChips(state.roster, mentionQuery(field.text.substring(0, field.selection.min)), profiles, uiText("Everyone"))
     Box(Modifier.fillMaxWidth(), contentAlignment = Alignment.TopCenter) {
-        Surface(Modifier.widthIn(max = 840.dp).fillMaxWidth().padding(horizontal = 12.dp, vertical = 8.dp), shape = RoundedCornerShape(24.dp), color = scheme.surfaceContainerHigh,
+        Surface(Modifier.widthIn(max = 840.dp).fillMaxWidth().padding(horizontal = 12.dp, vertical = 8.dp), shape = RoundedCornerShape(BeaconCorners.Panel), color = scheme.surfaceContainerHigh,
             border = BorderStroke(if (focused) 2.dp else 1.dp, if (focused) scheme.primary else scheme.outlineVariant)) {
             Column(Modifier.padding(horizontal = 6.dp, vertical = 3.dp)) {
                 if ((focused || field.text.isBlank()) && chips.isNotEmpty()) {
@@ -389,7 +417,7 @@ private class Arrival {
                         }
                     }
                 }
-                OutlinedTextField(field, onField, placeholder = { Text(uiText("Message the shared space")) }, shape = RoundedCornerShape(18.dp), maxLines = 6, enabled = !state.sending,
+                OutlinedTextField(field, onField, placeholder = { Text(uiText("Message the shared space")) }, shape = RoundedCornerShape(BeaconCorners.Card), maxLines = 6, enabled = !state.sending,
                     colors = OutlinedTextFieldDefaults.colors(unfocusedBorderColor = Color.Transparent, focusedBorderColor = Color.Transparent, disabledBorderColor = Color.Transparent),
                     trailingIcon = { FilledIconButton(onClick = onSend, enabled = !state.loading && !state.sending && state.draft.isNotBlank(), shape = CircleShape, modifier = Modifier.testTag("bot-shared-send")) { Icon(Icons.Rounded.ArrowUpward, uiText(if (state.sending) "Sending…" else "Send")) } },
                     modifier = Modifier.fillMaxWidth().focusRequester(focus).onFocusChanged { focused = it.hasFocus }.testTag("bot-shared-composer"))

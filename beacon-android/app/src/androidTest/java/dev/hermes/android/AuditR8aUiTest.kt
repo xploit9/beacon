@@ -2,6 +2,7 @@ package dev.hermes.android
 
 import androidx.activity.ComponentActivity
 import androidx.compose.ui.test.*
+import androidx.compose.ui.test.junit4.StateRestorationTester
 import androidx.compose.ui.test.junit4.createAndroidComposeRule
 import androidx.compose.ui.semantics.SemanticsProperties
 import androidx.datastore.preferences.core.edit
@@ -61,11 +62,28 @@ class AuditR8aUiTest {
         }
     }
 
-    @Test fun kanbanCancelIsTaskScopedAndMissingTaskDropsOnlyItsDraft() = withVm { vm, fixture ->
+    @Test fun twoEditsBeforeTheNextFrameKeepBothTaskFields() = withVm { vm, fixture ->
+        fixture.boardTasks.clear()
+        fixture.boardTasks["quick"] = json("id" to "quick", "title" to "First", "body" to "Notes", "assignee" to "default", "status" to "todo")
+        compose.setContent { NativeLocalization("en") { BeaconTheme(dark = true) { KanbanScreen(vm) } } }
+        compose.waitUntil(5_000) { compose.onAllNodesWithTag("kanban-edit:quick").fetchSemanticsNodes().isNotEmpty() }
+        compose.onNodeWithTag("kanban-edit:quick").performClick()
+        val title = compose.onNodeWithTag("kanban-title").fetchSemanticsNode().config[androidx.compose.ui.semantics.SemanticsActions.SetText].action!!
+        val body = compose.onNode(hasSetTextAction() and hasText("Description")).fetchSemanticsNode().config[androidx.compose.ui.semantics.SemanticsActions.SetText].action!!
+        compose.runOnIdle {
+            title(androidx.compose.ui.text.AnnotatedString("New title"))
+            body(androidx.compose.ui.text.AnnotatedString("New notes"))
+        }
+        compose.onNodeWithTag("kanban-title").assertTextContains("New title")
+        compose.onNode(hasSetTextAction() and hasText("Description")).assertTextContains("New notes")
+    }
+
+    @Test fun kanbanMissingTaskKeepsItsOwnDraftAcrossRestoreAndCanSaveAsNew() = withVm { vm, fixture ->
         fixture.boardTasks.clear()
         fixture.boardTasks["first"] = json("id" to "first", "title" to "First task", "body" to "First notes", "assignee" to "default", "status" to "todo")
         fixture.boardTasks["second"] = json("id" to "second", "title" to "Second task", "body" to "Second notes", "assignee" to "default", "status" to "todo")
-        compose.setContent { NativeLocalization("en") { BeaconTheme(dark = true) { KanbanScreen(vm) } } }
+        val restore = StateRestorationTester(compose)
+        restore.setContent { NativeLocalization("en") { BeaconTheme(dark = true) { KanbanScreen(vm) } } }
         compose.waitUntil(5_000) { compose.onAllNodesWithTag("kanban-edit:first").fetchSemanticsNodes().isNotEmpty() }
         compose.onNodeWithTag("kanban-edit:first").performClick()
         compose.waitUntil(5_000) { compose.onAllNodesWithTag("kanban-title").fetchSemanticsNodes().isNotEmpty() }
@@ -81,13 +99,22 @@ class AuditR8aUiTest {
         compose.onNodeWithTag("kanban-new-task").performClick()
         compose.waitUntil(5_000) { compose.onAllNodesWithTag("kanban-title").fetchSemanticsNodes().isNotEmpty() }
         assertEquals("", compose.onNodeWithTag("kanban-title").fetchSemanticsNode().config[SemanticsProperties.EditableText].text)
+        compose.onNodeWithTag("kanban-title").performTextReplacement("Independent new draft")
         compose.onNodeWithText("Keep draft").performClick()
         compose.onNodeWithTag("kanban-edit:first").performClick()
         compose.onNodeWithTag("kanban-title").assertTextContains("Retained first draft")
         fixture.boardTasks.remove("first")
         compose.onNodeWithText("Save").performClick()
-        compose.waitUntil(5_000) { compose.onAllNodesWithText("This task no longer exists. Its saved draft was cleared.").fetchSemanticsNodes().isNotEmpty() }
-        compose.onNodeWithTag("kanban-title").assertDoesNotExist()
+        compose.waitUntil(5_000) { compose.onAllNodesWithText("That task is gone.").fetchSemanticsNodes().isNotEmpty() }
+        compose.onNodeWithTag("kanban-title").assertTextContains("Retained first draft")
+        restore.emulateSavedInstanceStateRestore()
+        compose.onNodeWithTag("kanban-title").assertTextContains("Retained first draft")
+        compose.onNodeWithText("That task is gone.").assertIsDisplayed()
+        compose.onNodeWithTag("kanban-create-from-draft").performClick()
+        compose.waitUntil(5_000) { fixture.boardTasks["t_new"]?.string("title") == "Retained first draft" }
+        compose.onNodeWithTag("kanban-new-task").performClick()
+        compose.onNodeWithTag("kanban-title").assertTextContains("Independent new draft")
+        compose.onNodeWithText("Keep draft").performClick()
         compose.onNodeWithTag("kanban-edit:second").performClick()
         compose.waitUntil(5_000) { compose.onAllNodesWithTag("kanban-title").fetchSemanticsNodes().isNotEmpty() }
         compose.onNodeWithTag("kanban-title").assertTextContains("Second task")

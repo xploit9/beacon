@@ -47,19 +47,12 @@ internal fun filterActivity(entries: List<PhoneActivityEntry>, filter: PhoneActi
     }
 }
 
-/** One day of the list: its entries are newest first. */
-internal data class PhoneActivityDay(val day: LocalDate, val entries: List<PhoneActivityEntry>)
+/** One day of a timeline: its entries are newest first. */
+internal data class ActivityDay<T>(val day: LocalDate, val entries: List<T>)
 
 /** [entries] (newest first) cut into the days they happened on, in [zone]; a day's group holds its entries in the same order. */
-internal fun groupActivityByDay(entries: List<PhoneActivityEntry>, zone: ZoneId): List<PhoneActivityDay> {
-    val days = ArrayList<PhoneActivityDay>()
-    for (entry in entries) {
-        val day = Instant.ofEpochMilli(entry.at).atZone(zone).toLocalDate()
-        val last = days.lastOrNull()
-        if (last != null && last.day == day) days[days.lastIndex] = last.copy(entries = last.entries + entry) else days += PhoneActivityDay(day, listOf(entry))
-    }
-    return days
-}
+internal fun <T> groupActivityByDay(entries: List<T>, zone: ZoneId, at: (T) -> Long): List<ActivityDay<T>> =
+    entries.groupBy { Instant.ofEpochMilli(at(it)).atZone(zone).toLocalDate() }.map { (day, rows) -> ActivityDay(day, rows) }
 
 /** What a day's heading reads: today, yesterday, or its date. */
 internal enum class PhoneDayName { Today, Yesterday, Date }
@@ -77,4 +70,4 @@ internal const val ACTIVITY_PAGE = 20
 internal const val ACTIVITY_VISIBLE_ROWS = 10
 
 /** The first [pages] pages of [entries]: [ACTIVITY_PAGE] rows each, so the list never runs on without the owner asking. */
-internal fun activityPage(entries: List<PhoneActivityEntry>, pages: Int): List<PhoneActivityEntry> = entries.take(ACTIVITY_PAGE * pages.coerceAtLeast(1))
+internal fun <T> activityPage(entries: List<T>, pages: Int): List<T> = entries.take(ACTIVITY_PAGE * pages.coerceAtLeast(1))

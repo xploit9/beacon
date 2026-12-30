@@ -55,7 +55,7 @@ class Session:
 
     def __init__(self, vault, context, owner=False):
         self.context, self.requests, self.answers = context, [], []
-        self.code_found, self.note_value, self.link = False, None, 'https://kanto.example/magic?t=abc'
+        self.code_found, self.link = False, 'https://kanto.example/magic?t=abc'
         self.on_event = vault.handler(self, owner=owner)
 
     def request(self, t, timeout=None, **fields):
@@ -66,9 +66,6 @@ class Session:
             return {'t': 'code_result', 're': 1, 'found': self.code_found}
         if t == 'note_link':
             return {'t': 'note_link_result', 're': 1, 'found': self.link is not None, **({'url': self.link} if self.link else {})}
-        if t == 'note_password':
-            found = self.note_value is not None
-            return {'t': 'note_password_result', 're': 1, 'found': found, **({'value': self.note_value} if found else {})}
         return {'t': 'ack', 're': 1}
 
     def answer(self, t, **fields):
@@ -410,6 +407,113 @@ def test_setup_offers_every_matching_login_and_the_owner_picks_the_account(world
     assert session.answers[-1]['values'] == {'username': IDENTIFIER, 'password': PASSWORD}  # the account the owner tapped
 
 
+def test_a_credential_manager_request_offers_the_login_for_the_app_and_fills_it(world):
+    """R2 #254: Credential Manager's sheet names an app, never one of its fields, so the arm carries the login's own roles and the
+    release hands over the saved identifier and password. A login saved for another app is not offered."""
+    login = app_login(world)
+    app_login(world, identifier='other.account', package=PROBE)
+    sheet = {'package': SHOP, 'certs': [SHOP_CERT], 'web_domain': None, 'web_scheme': None, 'fields': [], 'at_ms': 1, 'source': 'play',
+             'via': 'credential_manager'}
+    refreshed = []
+    world.vault.refresh = lambda: refreshed.append('refresh')
+    session = Session(world.vault, sheet, owner=True)
+    session.on_event({'t': 'fill_context', 'context': sheet})
+    arm = _offered(session)
+    assert arm['package'] == SHOP and arm['web_domain'] is None
+    assert [i['roles'] for i in arm['items']] == [['username', 'password']]  # no field, so the login's own roles
+    assert 'other.account' not in json.dumps(arm)
+    session.on_event({'t': 'release_request', 'req': 'req_' + 'R' * 16, 'arm_id': arm['arm_id'],
+                      'item_id': arm['items'][0]['item_id'], 'roles': ['username', 'password'], 'context': sheet})
+    assert session.answers[-1]['values'] == {'username': IDENTIFIER, 'password': PASSWORD}
+    assert refreshed == []  # the sheet re-reads nothing from autofill: Android's fill UI is not what was armed
+
+
+def test_a_credential_manager_request_for_another_app_offers_nothing(world):
+    """The arm still matches on package: a login saved for one app is never offered to another app's sheet."""
+    app_login(world)  # saved for SHOP
+    sheet = {'package': PROBE, 'certs': [SHOP_CERT], 'web_domain': None, 'web_scheme': None, 'fields': [], 'at_ms': 1, 'source': 'play',
+             'via': 'credential_manager'}
+    other = Session(world.vault, sheet, owner=True)
+    other.on_event({'t': 'fill_context', 'context': sheet})
+    time.sleep(0.2)
+    assert not [r for r in other.requests if r['t'] == 'arm']
+
+
+def test_an_autofill_request_with_no_field_is_not_the_sheet(world):
+    """Review 1: a tap on a search box names no field too, so it must not arm the login as a sheet arm. The owner's own login form
+    keeps the arm it had, and the focused-field check that guards its release stays on."""
+    login = app_login(world)
+    owner = Session(world.vault, ctx(), owner=True)
+    owner.on_event({'t': 'fill_context', 'context': ctx()})  # the owner's login form, armed
+    form_arm = _offered(owner)
+    tapped = {'package': SHOP, 'certs': [SHOP_CERT], 'web_domain': None, 'web_scheme': None, 'fields': [], 'at_ms': 1, 'source': 'play'}
+    empty_form = Session(world.vault, tapped, owner=True)
+    empty_form.on_event({'t': 'fill_context', 'context': tapped})
+    time.sleep(0.3)
+    assert not [r for r in empty_form.requests if r['t'] == 'arm']  # nothing armed for it
+    with world.vault._lock:
+        assert form_arm['arm_id'] in world.vault._armed  # the owner's form arm stands
+        assert world.vault._armed[form_arm['arm_id']]['form']  # and its focused-field check with it
+    # An unmarked, field-less release still cannot reach the login: the arm it would use names fields.
+    empty_form.on_event({'t': 'release_request', 'req': 'req_' + 'R' * 16, 'arm_id': form_arm['arm_id'],
+                         'item_id': form_arm['items'][0]['item_id'], 'roles': ['username', 'password'], 'context': tapped})
+    assert empty_form.answers[-1]['t'] == 'deny' and login.id
+
+
+def test_an_agent_session_arms_the_sheet_for_a_pinned_login_and_releases_it(world):
+    """Review 2: row 254 is the agent's own sign-in. In an agent session (owner=False) the sheet still lists a login Beacon holds
+    for the app, and the vault's own release fills it through the same checks. A login saved elsewhere is not offered: its first
+    pin is the owner's question, not a sheet entry."""
+    login = app_login(world)
+    app_login(world, identifier='unpinned.account', package=PROBE, pinned=False)
+    sheet = {'package': SHOP, 'certs': [SHOP_CERT], 'web_domain': None, 'web_scheme': None, 'fields': [], 'at_ms': 1, 'source': 'play',
+             'via': 'credential_manager'}
+    agent = Session(world.vault, sheet, owner=False)
+    agent.on_event({'t': 'fill_context', 'context': sheet})
+    arm = _offered(agent)
+    assert arm['package'] == SHOP and [i['roles'] for i in arm['items']] == [['username', 'password']]
+    assert 'unpinned.account' not in json.dumps(arm)
+    agent.on_event({'t': 'release_request', 'req': 'req_' + 'R' * 16, 'arm_id': arm['arm_id'],
+                    'item_id': arm['items'][0]['item_id'], 'roles': ['username', 'password'], 'context': sheet})
+    assert agent.answers[-1]['values'] == {'username': IDENTIFIER, 'password': PASSWORD}
+    assert_no_secret(arm)  # the arm the model can see names a label, never a value
+
+
+def test_a_sheet_request_during_a_pending_agent_fill_leaves_that_fill_arm_alone(world):
+    """Review, fix 2: the helper holds one arm, so a sheet that arms while the agent's own fill waits for its tap would clear that
+    fill's arm and the fill would report a timeout. The sheet is answered empty instead, and the fill still releases its login."""
+    login = app_login(world)
+    sheet = {'package': SHOP, 'certs': [SHOP_CERT], 'web_domain': None, 'web_scheme': None, 'fields': [], 'at_ms': 1, 'source': 'play',
+             'via': 'credential_manager'}
+    opened = []
+
+    def meanwhile():  # the app opens its sheet while the agent's entry is on its way
+        session = Session(world.vault, sheet, owner=True)
+        session.on_event({'t': 'fill_context', 'context': sheet})
+        time.sleep(0.3)  # the offer runs on its own thread, as the channel's does
+        with world.vault._lock:
+            opened.append((session, list(world.vault._armed)))
+
+    result, session, driver = fill(world, login.id, ctx(), owner=False, before_release=meanwhile)
+    assert result.get('success') is True, result  # its arm was still the one the tap named
+    assert result['filled_fields'] == 2
+    sheet_session, armed = opened[0]
+    assert armed == [session.last_arm()['arm_id']]  # the fill's own arm, still the only one
+    assert not [r for r in sheet_session.requests if r['t'] == 'arm']  # arming here would have cleared that arm
+
+
+def test_an_agent_session_offers_no_sheet_entry_for_a_login_saved_elsewhere(world):
+    """The first pin of an app login is the owner's own yes (L3's card). A sheet in an agent turn never takes it silently."""
+    app_login(world, pinned=False)
+    sheet = {'package': SHOP, 'certs': [SHOP_CERT], 'web_domain': None, 'web_scheme': None, 'fields': [], 'at_ms': 1, 'source': 'play',
+             'via': 'credential_manager'}
+    agent = Session(world.vault, sheet, owner=False)
+    agent.on_event({'t': 'fill_context', 'context': sheet})
+    time.sleep(0.3)
+    assert not [r for r in agent.requests if r['t'] == 'arm']
+
+
+
 def test_setup_pins_an_unpinned_app_login_at_first_sight(world):
     login = app_login(world, pinned=False)
     session = Session(world.vault, ctx(), owner=True)
@@ -498,22 +602,6 @@ def test_saves_without_a_username_or_with_a_page_without_scheme_are_dropped(worl
     session.on_event(save_event({'password': PASSWORD}))
     session.on_event(save_event(context=ctx(package=CHROME, certs=(CHROME_CERT,), web='kanto.example', scheme=None)))
     assert world.store.list_items() == [] and world.vault.pending() == []
-
-
-def test_a_temporary_password_from_the_sites_mail_is_held_for_the_owner(world):
-    login = site_login(world)
-    session = Session(world.vault, ctx())
-    session.note_value = NEW_PASSWORD
-    asked_at = world.clock.now - 30  # the agent's submit that asked the site for a new password (L3's since), 30 s ago
-    out = world.vault.hold_temporary_password(session, handle=login.id, mail_packages=[MAIL], since=asked_at)
-    assert out == {'success': True, 'asked_owner': True}
-    asked = session.requests[-1]
-    assert asked['senders'] == {'packages': [], 'hosts': ['www.kanto.example', 'kanto.example'], 'mail_packages': [MAIL]}
-    assert asked['max_age_ms'] == 30000  # only what came after that submit
-    world.vault.decide_save(world.notes[-1][1]['held'], True)
-    items = world.store.list_items()
-    assert len(items) == 1 and world.store.resolve_secret(items[0].id)['password'] == NEW_PASSWORD  # replaced the old item
-    assert_no_secret(out, world.notes)
 
 
 # -- sign-ups, resets and failed logins ---------------------------------------------------------------------------------
@@ -1078,45 +1166,43 @@ def test_a_second_setup_request_for_the_same_form_keeps_the_live_arm(world):
     assert first.id
 
 
-# -- links and temporary passwords: the codes' step rule (EMU-JOIN wiring of L9 follow-up 1, Root 17 Nov) -------------------
+# -- sign-in links: the codes' step rule (EMU-JOIN wiring of L9 follow-up 1, Root 17 Nov) -------------------------------
 
 class Mail(Session):
-    """A helper that keeps the site's mails as contract §6.5/§6.6 do: note_link / note_password take the newest one posted at
-    most max_age_ms ago (ages are durations, so the vault's clock stands in for the phone's)."""
+    """A helper that keeps the site's links as contract §6.6 does: note_link takes the newest one posted at most
+    max_age_ms ago (ages are durations, so the vault's clock stands in for the phone's)."""
 
     def __init__(self, vault, clock):
         super().__init__(vault, ctx())
-        self.clock, self.mails = clock, []
+        self.clock, self.links = clock, []
 
-    def post(self, kind, value):
-        self.mails.append({'posted': self.clock(), 'kind': kind, 'value': value})
+    def post(self, value):
+        self.links.append((self.clock(), value))
 
     def request(self, t, timeout=None, **fields):
-        if t not in ('note_link', 'note_password'):
+        if t != 'note_link':
             return super().request(t, timeout, **fields)
         self.requests.append(dict(fields, t=t))
-        kind = 'link' if t == 'note_link' else 'password'
-        fresh = [m for m in self.mails if m['kind'] == kind and self.clock() - m['posted'] <= fields['max_age_ms'] / 1000]
-        newest = max(fresh, key=lambda m: m['posted'], default=None)
-        if newest is None:
-            return {'t': t + '_result', 're': 1, 'found': False}
-        return {'t': t + '_result', 're': 1, 'found': True, ('url' if kind == 'link' else 'value'): newest['value']}
+        fresh = [value for posted, value in self.links if self.clock() - posted <= fields['max_age_ms'] / 1000]
+        if not fresh:
+            return {'t': 'note_link_result', 're': 1, 'found': False}
+        return {'t': 'note_link_result', 're': 1, 'found': True, 'url': fresh[-1]}
 
 
 def test_a_sign_in_link_counts_only_after_the_step_the_newest_and_once(world):
     login = site_login(world)
     mail, opened = Mail(world.vault, world.clock), []
     opener = lambda url: opened.append(url) or True  # noqa: E731
-    mail.post('link', 'https://kanto.example/magic?t=old')  # an earlier sign-in's link
+    mail.post('https://kanto.example/magic?t=old')  # an earlier sign-in's link
     world.clock.now += 60
     no_step = world.vault.open_link(mail, opener, handle=login.id, mail_packages=[MAIL])
     assert no_step['error_type'] == 'no_step' and not mail.requests and opened == []  # no step: nothing counts, nothing asked
     asked = world.clock.now  # the agent's submit: "email me a sign-in link"
     world.clock.now += 5
     assert world.vault.open_link(mail, opener, handle=login.id, since=asked)['error_type'] == 'not_found'  # the old one is too old
-    mail.post('link', 'https://kanto.example/magic?t=new1')
+    mail.post('https://kanto.example/magic?t=new1')
     world.clock.now += 1
-    mail.post('link', 'https://kanto.example/magic?t=new2')
+    mail.post('https://kanto.example/magic?t=new2')
     world.clock.now += 1
     assert world.vault.open_link(mail, opener, handle=login.id, since=asked)['success']
     assert opened == ['https://kanto.example/magic?t=new2']  # the newest after the step
@@ -1125,29 +1211,12 @@ def test_a_sign_in_link_counts_only_after_the_step_the_newest_and_once(world):
     assert opened == ['https://kanto.example/magic?t=new2']
 
 
-def test_a_temporary_password_counts_only_after_the_step_the_newest_and_once(world):
-    login = site_login(world)
-    mail = Mail(world.vault, world.clock)
-    mail.post('password', 'Old-Temporary-1')
-    world.clock.now += 60
-    assert world.vault.hold_temporary_password(mail, handle=login.id)['error_type'] == 'no_step' and not mail.requests
-    asked = world.clock.now
-    world.clock.now += 3
-    mail.post('password', 'New-Temporary-2')
-    world.clock.now += 1
-    assert world.vault.hold_temporary_password(mail, handle=login.id, since=asked) == {'success': True, 'asked_owner': True}
-    world.vault.decide_save(world.notes[-1][1]['held'], True)
-    assert world.store.resolve_secret(world.store.list_items()[0].id)['password'] == 'New-Temporary-2'
-    world.clock.now += 10
-    assert world.vault.hold_temporary_password(mail, handle=login.id, since=asked)['error_type'] == 'not_found'  # used once
-
-
 def test_a_link_the_phone_failed_to_open_is_not_used_up(world):
     login = site_login(world)
     mail = Mail(world.vault, world.clock)
     asked = world.clock.now
     world.clock.now += 2
-    mail.post('link', 'https://kanto.example/magic?t=only')
+    mail.post('https://kanto.example/magic?t=only')
     world.clock.now += 1
     assert world.vault.open_link(mail, lambda url: False, handle=login.id, since=asked)['error_type'] == 'open_failed'
     opened = []

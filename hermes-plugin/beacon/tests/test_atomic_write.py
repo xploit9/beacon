@@ -120,6 +120,14 @@ def test_each_thread_gets_its_own_temp_file_name(tmp_path):
                for name in names)
 
 
+def test_write_without_parents_refuses_a_missing_folder_instead_of_recreating_it(tmp_path):
+    atomic = _load('atomic_write')
+    target = tmp_path / 'removed-profile' / 'plugins' / 'beacon' / '__init__.py'
+    with pytest.raises(FileNotFoundError):
+        atomic.write(target, 'data', parents=False)
+    assert not (tmp_path / 'removed-profile').exists()
+
+
 def test_no_module_keeps_its_own_replace():
     """One put-in-place, used everywhere: a save site written later cannot quietly skip the retry."""
     keeps = []
@@ -140,7 +148,7 @@ def test_a_read_waits_out_a_target_another_handle_holds(tmp_path):
         with pytest.raises(PermissionError):  # the hold refuses a plain read too: the same call the driver's read failed on
             target.read_text(encoding='utf-8')
         threading.Timer(0.3, release).start()
-        assert inst._read_json(target) == {'folder': 'phone', 'profile': 'default'}
+        assert inst._host_module().read_json(target) == {'folder': 'phone', 'profile': 'default'}
 
 
 @WINDOWS
@@ -151,5 +159,5 @@ def test_a_read_gives_up_at_its_bound_and_says_nothing_about_what_it_saw(tmp_pat
     target.write_text('{"folder": "phone"}', encoding='utf-8')
     started = time.monotonic()
     with _held(target):
-        assert inst._read_json(target) is None
+        assert inst._host_module().read_json(target) is None
     assert 0.5 <= time.monotonic() - started < 5, 'the read waited for the hold and then gave up'

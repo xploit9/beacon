@@ -62,6 +62,7 @@ class PluginUpdateStateTest {
                     val value = when (request.url.encodedPath) {
                         "/api/plugins/beacon/admin/plugin/restart" -> { posts++; "{\"restart_started\":$accepted,\"restart_pid\":123}" }
                         "/api/plugins/beacon/admin/plugin/restart/status" -> "{\"pid\":124,\"completed\":true}"
+                        "/api/status" -> "{\"gateway_running\":true,\"gateway_state\":\"running\"}"
                         else -> error("No force restart or unrelated success is allowed")
                     }
                     Response.Builder().request(request).protocol(Protocol.HTTP_1_1).code(200).message("Fixture").body(value.toResponseBody("application/json".toMediaType())).build()
@@ -206,12 +207,6 @@ class PluginUpdateStateTest {
         assertFalse(RestartMemo(123, 1_000, completed = true).inFlight(2_000))
         assertFalse(RestartMemo(123, 5_000).inFlight(1_000))
         assertFalse(RestartMemo(0, 1_000).inFlight(2_000))
-    }
-
-    @Test fun hermesCountsAsIdleOnlyWhenServingWithNothingRunning() {
-        assertTrue(hermesIdle(GatewayStatus(running = true, busy = false)))
-        assertFalse(hermesIdle(GatewayStatus(running = true, busy = true)))
-        assertFalse(hermesIdle(GatewayStatus(running = false, busy = false)))
     }
 
     private fun updateWith(endpoint: Fake, target: String = "1.1.3", pauses: MutableList<Long> = mutableListOf()) =
@@ -386,5 +381,87 @@ class PluginUpdateStateTest {
         assertFalse(PluginRow(PluginStatus.Updated).actionable)
         assertFalse(PluginRow(PluginStatus.Hidden).actionable)
         assertEquals("", PluginRow().text)
+    }
+
+    // 304: the previous stable release the reader hands over is the ref that is installed, and its answer stays on the row.
+    @Test fun goBackInstallsTheOlderRefAndKeepsHermesAnswerOnTheRow() = runBlocking {
+        val endpoint = Fake(listOf(versions("1.2.11"), versions("1.2.10")))
+        val previous = PublishedCommit("1.2.10", "d".repeat(40))
+        val result = runPluginGoBack(endpoint, previous, PluginRow(PluginStatus.UpToDate, "1.2.11", "1.2.11"))
+        assertEquals(1, endpoint.updates)
+        assertEquals(GoBackUi(GoBackStage.Done), result.back)
+        assertEquals(previous, result.previous)
+        assertEquals("1.2.10", result.installed)
+        // The plugin is older than the release again: the row offers the update it is, instead of calling itself current.
+        assertEquals(PluginStatus.Available, result.status)
+    }
+
+    @Test fun goBackPostsNothingWhenHermesRunsAnotherVersionThanTheRows() = runBlocking {
+        val endpoint = Fake(listOf(versions("1.2.12")))
+        val row = PluginRow(PluginStatus.UpToDate, "1.2.11", "1.2.11")
+        val result = runPluginGoBack(endpoint, PublishedCommit("1.2.10", "d".repeat(40)), row)
+        assertEquals(0, endpoint.updates)
+        assertEquals("1.2.12", result.installed)
+        assertEquals(PluginStatus.Newer, result.status)
+        assertNull(result.previous)
+        assertEquals("the row says why the tap did nothing", GoBackUi(GoBackStage.Failed), result.back)
+    }
+
+    @Test fun goBackIsOfferedOnlyForAStableReleaseOlderThanThePluginHermesRuns() {
+        val older = PublishedCommit("1.2.10", "d".repeat(40))
+        assertFalse(PluginRow(PluginStatus.UpToDate, "1.2.11", "1.2.11").canGoBack)
+        assertFalse(PluginRow(PluginStatus.UpToDate, "1.2.10", "1.2.11").copy(previous = older).canGoBack)
+        assertFalse(PluginRow(PluginStatus.Newer, "1.2.9", "1.2.11").copy(previous = older).canGoBack)
+        assertTrue(PluginRow(PluginStatus.UpToDate, "1.2.11", "1.2.11").copy(previous = older).canGoBack)
+        // The tap reports itself on the same row, and the receipt it ends with stays there.
+        val tapped = PluginRow(PluginStatus.UpToDate, "1.2.11", "1.2.11").goingBack(older)
+        assertEquals(GoBackUi(GoBackStage.Installing), tapped.back)
+        assertEquals(older, tapped.previous)
+    }
+
+    @Test fun goBackShowsHermesOwnReasonWhenItRefusesAndLeavesTheVersionAlone() = runBlocking {
+        val row = PluginRow(PluginStatus.UpToDate, "1.2.11", "1.2.11")
+        val previous = PublishedCommit("1.2.10", "d".repeat(40))
+        val blocked = runPluginGoBack(Fake(listOf(versions("1.2.11")), failure = ApiFailure(400, "Security scan blocked plugin install: network reach")), previous, row)
+        assertEquals(GoBackStage.Failed, blocked.back.stage)
+        assertEquals("Security scan blocked plugin install: network reach", blocked.back.reason)
+        assertEquals(PluginInstallFailure.Blocked, blocked.back.failure)
+        assertEquals("1.2.11", blocked.installed)
+        // Hermes never answered: the row says the short sentence and nothing it did not say.
+        val offline = runPluginGoBack(Fake(listOf(versions("1.2.11")), failure = IOException("offline")), previous, row)
+        assertEquals(GoBackStage.Failed, offline.back.stage)
+        assertEquals("", offline.back.reason)
+        assertEquals(PluginInstallFailure.Offline, offline.back.failure)
+        // A 200 that says no carries the reason in its own body.
+        val refused = runPluginGoBack(Fake(listOf(versions("1.2.11")), answer = { JSONObject().put("ok", false).put("error", "The plugin's tree could not be read") }), previous, row)
+        assertEquals(GoBackStage.Failed, refused.back.stage)
+        assertEquals("The plugin's tree could not be read", refused.back.reason)
+    }
+
+    @Test fun goBackKeepsTheRestoredVersionWhenTheVersionReadIsGone() = runBlocking {
+        var reads = 0
+        val endpoint = object : PluginEndpoint {
+            override suspend fun version(): PluginVersions {
+                if (++reads == 1) return versions("1.2.11")
+                throw IOException("offline")
+            }
+            override suspend fun update(): JSONObject = JSONObject().put("ok", true)
+        }
+        val result = runPluginGoBack(endpoint, PublishedCommit("1.2.10", "d".repeat(40)), PluginRow(PluginStatus.UpToDate, "1.2.11", "1.2.11"))
+        assertEquals("1.2.10", result.installed)
+        assertEquals(PluginStatus.Available, result.status)
+        assertEquals(GoBackStage.Done, result.back.stage)
+    }
+
+    @Test fun aStoredPluginRowTakesTheCheckedPreviousReleaseUnlessAReceiptOwnsIt() {
+        val previous = PublishedCommit("1.2.10", "d".repeat(40))
+        val next = PublishedCommit("1.2.9", "9".repeat(40))
+        val updated = PluginRow(PluginStatus.Updated, "1.2.11", "1.2.11")
+        val withBack = pluginRowWithGoBack(updated, PluginRow(), "1.2.11" to previous)
+        assertEquals(previous, withBack.previous)
+        assertTrue(withBack.canGoBack)
+        assertNull(pluginRowWithGoBack(updated, PluginRow(), "1.2.10" to previous).previous)
+        val done = PluginRow(PluginStatus.Available, "1.2.10", "1.2.11", previous = previous, back = GoBackUi(GoBackStage.Done))
+        assertEquals(done, pluginRowWithGoBack(done, PluginRow(), "1.2.10" to next))
     }
 }

@@ -15,9 +15,11 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.semantics.SemanticsActions
+import androidx.compose.ui.test.SemanticsMatcher
+import androidx.compose.ui.test.assert
 import androidx.compose.ui.test.assertCountEquals
 import androidx.compose.ui.test.assertIsDisplayed
-import androidx.compose.ui.test.assertIsNotEnabled
 import androidx.compose.ui.test.junit4.createAndroidComposeRule
 import androidx.compose.ui.test.onAllNodesWithText
 import androidx.compose.ui.test.onNodeWithContentDescription
@@ -112,7 +114,7 @@ class AssistLockedWordsUiTest {
         compose.onNodeWithTag("assist-unlock-to-see").assertDoesNotExist()
     }
 
-    /** A question typed but not sent is the owner's words too: the inert text box keeps it for the unlock but draws none of it. */
+    /** A question typed but not sent is the owner's words too: the locked text box keeps it for the unlock but draws none of it. */
     private fun textBox(draft: String) {
         compose.mainClock.autoAdvance = false
         compose.setContent {
@@ -138,7 +140,8 @@ class AssistLockedWordsUiTest {
     @Test fun lockedTheTextBoxDrawsNoUnsentQuestionAndItReturnsAfterTheUnlock() {
         val draft = "Is my biopsy result back from the clinic?"
         textBox(draft)
-        compose.onNodeWithTag("assist-field").assertIsNotEnabled()
+        compose.onNodeWithTag("assist-field").assert(SemanticsMatcher.keyNotDefined(SemanticsActions.SetText))
+        compose.onNodeWithText("Talk to Beacon").assertIsDisplayed()
         compose.onAllNodesWithText("biopsy", substring = true, useUnmergedTree = true).assertCountEquals(0)
         compose.onAllNodesWithText("clinic", substring = true, useUnmergedTree = true).assertCountEquals(0)
         unlock()

@@ -200,10 +200,20 @@ internal class ContactsProviderBackend(context: Context) : ContactsBackend {
 internal class IntentActionsBackend(context: Context) : ActionsBackend {
     private val app = context.applicationContext
 
+    private fun canOpen(intent: Intent) = intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK).resolveActivity(app.packageManager) != null
+
     private fun start(intent: Intent): Boolean {
-        intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-        if (intent.resolveActivity(app.packageManager) == null) return false
+        if (!canOpen(intent)) return false
         return try { app.startActivity(intent); true } catch (_: ActivityNotFoundException) { false }
+    }
+
+    /** Opens another app's screen; a locked phone asks for the unlock first. A call waits for no unlock, only its app picker does. */
+    private fun open(intent: Intent): Boolean {
+        if (!deviceLockedNow(app)) return start(intent)
+        val call = intent.action == Intent.ACTION_CALL
+        if (if (call) !start(intent) else !canOpen(intent)) return false
+        dev.hermes.android.assist.AssistUnlockActivity.unlock(app, intent.takeUnless { call })
+        return true
     }
 
     override fun setAlarm(hour: Int, minute: Int, label: String?, days: List<String>): Boolean {
@@ -233,11 +243,11 @@ internal class IntentActionsBackend(context: Context) : ActionsBackend {
             try { telecom.placeCall(Uri.fromParts("tel", number, null), android.os.Bundle()); return true }
             catch (e: SecurityException) { throw e } catch (_: Exception) { }
         }
-        return start(Intent(if (direct) Intent.ACTION_CALL else Intent.ACTION_DIAL, Uri.fromParts("tel", number, null)))
+        return open(Intent(if (direct) Intent.ACTION_CALL else Intent.ACTION_DIAL, Uri.fromParts("tel", number, null)))
     }
 
     override fun draftMessage(number: String, body: String): Boolean =
-        start(Intent(Intent.ACTION_SENDTO, Uri.fromParts("smsto", number, null)).putExtra("sms_body", body))
+        open(Intent(Intent.ACTION_SENDTO, Uri.fromParts("smsto", number, null)).putExtra("sms_body", body))
 
     override fun format(number: String): String? = runCatching {
         PhoneNumberUtils.formatNumber(number, java.util.Locale.getDefault().country.ifBlank { "US" })

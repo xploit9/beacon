@@ -1,0 +1,20 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- 55: the chats the owner is in are published at run time as long-lived conversation shortcuts (ConversationShortcuts), and this
+     share target is what makes them targets of the share sheet: a published shortcut carrying the category below is offered for these
+     types, Android sends Intent.EXTRA_SHORTCUT_ID with the share, and the chat that was picked is the chat the share lands in.
+     The icon's own Call Beacon and New chat are published the same way, so no shortcut entry is declared here. -->
+<!-- A share target names the package it starts, and Android starts it in the package that installed this build. Each build type
+     overrides this file with its own application id: main is dev.hermes.android (release and benchmark), debug adds .debug and
+     stable adds .stable. ShortcutPackageChecksTest and the device leg read that name back against the running package. -->
+<shortcuts xmlns:android="http://schemas.android.com/apk/res/android">
+    <share-target>
+        <data android:mimeType="text/*" />
+        <data android:mimeType="image/*" />
+        <data android:mimeType="application/*" />
+        <category android:name="dev.hermes.android.category.CONVERSATION" />
+        <intent
+            android:action="android.intent.action.SEND"
+            android:targetPackage="dev.hermes.android.debug"
+            android:targetClass="dev.hermes.android.share.ShareActivity" />
+    </share-target>
+</shortcuts>

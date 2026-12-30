@@ -1,0 +1,21 @@
+<!doctype html>
+<html>
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src data:; font-src 'none'; connect-src 'none'; frame-src 'none'; base-uri 'none'; form-action 'none'">
+<link rel="stylesheet" href="xterm.css">
+<style>
+html, body, #terminal { width: 100%; height: 100%; margin: 0; padding: 0; overflow: hidden; background: #151C22; }
+#terminal { position: relative; }
+/* A selection redraws the rows. A finger that began on a row removed that way sends no more events, so the screen below takes the touch. */
+.xterm .xterm-rows { pointer-events: none; }
+</style>
+</head>
+<body>
+<div id="terminal"></div>
+<script src="xterm.js"></script>
+<script src="addon-fit.js"></script>
+<script src="terminal.js"></script>
+</body>
+</html>

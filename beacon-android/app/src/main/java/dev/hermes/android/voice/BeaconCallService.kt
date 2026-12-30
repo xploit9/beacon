@@ -19,10 +19,15 @@ import dev.hermes.android.R
 import dev.hermes.android.core.*
 import dev.hermes.android.data.BeaconClient
 import dev.hermes.android.data.ApiFailure
+import dev.hermes.android.data.HermesReach
+import dev.hermes.android.data.MISSING_VOICE_KEY_MESSAGE
 import dev.hermes.android.data.MissingVoiceKeyException
+import dev.hermes.android.data.VoiceKeyAvailability
 import dev.hermes.android.data.VoiceKeyStore
+import dev.hermes.android.data.ServerClock
 import dev.hermes.android.data.VoiceSessionCredentials
 import dev.hermes.android.data.voiceProviderSupported
+import dev.hermes.android.data.appErrorText
 import dev.hermes.android.data.authorizesPushSource
 import dev.hermes.android.data.cachedScopeFor
 import dev.hermes.android.data.changeBox
@@ -37,50 +42,98 @@ import org.json.JSONObject
 import android.content.pm.ServiceInfo
 import androidx.core.app.ServiceCompat
 import java.util.concurrent.atomic.AtomicBoolean
+import dev.hermes.android.push.noticeBadgeIcon
+import dev.hermes.android.push.BEACON_NOTICE_GOLD
+import dev.hermes.android.push.quietly
+import dev.hermes.android.ui.LockLeaveStore
 
-data class AudioRoute(val id: String, val name: String)
-data class CallState(val active: Boolean = false, val state: String = "idle", val muted: Boolean = false, val transcript: String = "", val error: String = "", val routes: List<AudioRoute> = emptyList(), val route: String = "", val startedAt: Long = 0, val conversationScope: Scope? = null, val callId: String = "", val transcripts: List<CallTranscript> = emptyList(), val transcriptStatus: String = "", val cameraSharing: Boolean = false, val cameraRear: Boolean = false, val cameraBusy: Boolean = false, val cameraCanFlip: Boolean = false, val cameraStopPending: Boolean = false, val held: Boolean = false, val userSpeaking: Boolean = false, val remoteSpeaking: Boolean = false, val localAudioLevel: Float? = null, val remoteAudioLevel: Float? = null, val minimized: Boolean = false, val screenSharing: Boolean = false, val screenBusy: Boolean = false, val screenStopPending: Boolean = false, val overlayPermissionMissing: Boolean = false, val contextNotice: String = "", val audioStopPending: Boolean = false, val hostCleanupPending: Boolean = false, val toolApprovals: List<CallToolApproval> = emptyList(), val voiceProvider: String = "gemini", val visionAvailable: Boolean = true, val failureReason: String = "", val toolReceipts: List<CallToolReceipt> = emptyList(),
+data class AudioRoute(val id: String, val name: String, val type: Int = 0)
+data class CallState(val active: Boolean = false, val state: String = "idle", val muted: Boolean = false, val transcript: String = "", val error: String = "", val routes: List<AudioRoute> = emptyList(), val route: String = "", val startedAt: Long = 0, val conversationScope: Scope? = null, val callId: String = "", val transcripts: List<CallTranscript> = emptyList(), val transcriptStatus: String = "", val cameraSharing: Boolean = false, val cameraRear: Boolean = false, val cameraBusy: Boolean = false, val cameraCanFlip: Boolean = false, val cameraStopPending: Boolean = false, val held: Boolean = false, val userSpeaking: Boolean = false, val remoteSpeaking: Boolean = false, val localAudioLevel: Float? = null, val remoteAudioLevel: Float? = null, val minimized: Boolean = false, val screenSharing: Boolean = false, val screenBusy: Boolean = false, val screenStopPending: Boolean = false, val overlayPermissionMissing: Boolean = false, val audioStopPending: Boolean = false, val toolApprovals: List<CallToolApproval> = emptyList(), val voiceProvider: String = "gemini", val visionAvailable: Boolean = true, val failureReason: String = "", val toolReceipts: List<CallToolReceipt> = emptyList(),
     /** The call's link to Hermes is lost (a function was told hermes_unreachable or lost_result) until Hermes answers again. */
     val hermesUnreachable: Boolean = false, val endedAt: Long = 0,
     /** The calling profile's name, kept from the start so the shade says the same name as the ringing card and the call screen. */
-    val callerName: String = "")
+    val callerName: String = "",
+    /** How far the start has come: 0 asked, 1 Hermes granted the call, 2 the voice socket opened, 3 live (round 3, idea 398). */
+    val startStage: Int = 0,
+    /** Which of those milestones really happened, one bit each, so a dot never claims another stage's event (review Must 1). */
+    val startStages: Int = 0,
+    /** When the call went live; 0 until then, so the timer never counts the connecting time. */
+    val liveAt: Long = 0,
+    /** Hand-offs to Hermes made in this call (round 3, idea 400). */
+    val handoffs: List<CallHandoff> = emptyList(),
+    /** The phone's stable id for this call's grant; kept after a drop so Rejoin replays the same call. */
+    val clientRequestId: String = "",
+    /** Gemini's last resumption handle, kept across a drop so Rejoin continues the provider session. */
+    val resumptionHandle: String = "", val providerSetup: Pair<String, String>? = null) {
+    internal val linkPending get() = state == "connecting" || state == "reconnecting"
+    internal val canStartSharing get() = active && !held && !linkPending
+}
 internal fun CallState.failedCallConversation(expectedId: String): Scope? =
     conversationScope.takeIf { !active && callId == expectedId && failureReason.isNotBlank() }
+internal const val CALL_REJOIN_WINDOW_MS = 120_000L
+/** The dropped call's identity and provider state for a retry inside two minutes. */
+data class CallRejoin(val clientRequestId: String, val callId: String, val provider: String, val resumptionHandle: String = "",
+                      val providerSetup: Pair<String, String>? = null)
+internal class CallRejoinRefused : Exception()
+internal fun CallState.canRejoin(now: Long = System.currentTimeMillis()): Boolean =
+    !active && callId.isNotBlank() && conversationScope != null && clientRequestId.isNotBlank() &&
+        failureReason.isNotBlank() && endedAt > 0 && now >= endedAt && now - endedAt <= CALL_REJOIN_WINDOW_MS
+/** The way back into the dropped call. A plugin of before 1.2.11 hands the ended call out again without opening it, so its words could never be saved: that one gets a new call. */
+internal fun CallState.rejoin(plugin: dev.hermes.android.updates.PluginVersionObservation?, now: Long = System.currentTimeMillis()): CallRejoin? =
+    if (!canRejoin(now) || dev.hermes.android.updates.pluginFeatureGate(dev.hermes.android.updates.CallRejoinFeature, conversationScope, plugin).blocked) null
+    else CallRejoin(clientRequestId, callId, voiceProvider, resumptionHandle, providerSetup)
+/** "Rejoin" while the dropped call's replay window is open, otherwise the ordinary retry. */
+internal fun callRetryActionText(call: CallState, now: Long = System.currentTimeMillis()): String =
+    if (call.canRejoin(now)) "Rejoin" else "Call again"
+internal fun rejoinRefusalFallsBack(status: Int): Boolean = status in setOf(404, 409, 410)
 internal fun CallState.watchedCallFailure(watchedStart: Long): String =
     if (!active && watchedStart > 0 && startedAt == watchedStart) failureReason.ifBlank { error } else ""
 /**
  * tailnet-129 (Root msg_93c0a9e8404d, C2): the owner's words of each hand-over Hermes never got before the call ended wait in [chat]'s box as a message
  * waiting for the connection; the outbox sends each once when Hermes answers again, and its answer comes in the chat (no call back).
  */
-internal suspend fun keepUnsentWork(cache: dev.hermes.android.data.ProjectionCache, chat: Scope, words: List<String>, currentSignIn: () -> Boolean): Boolean {
-    if (words.isEmpty()) return true
+internal suspend fun keepUnsentWork(cache: dev.hermes.android.data.ProjectionCache, chat: Scope, work: List<QueuedMessage>, currentSignIn: () -> Boolean): Boolean {
+    if (work.isEmpty()) return true
     if (chat.session.isBlank() || !currentSignIn()) return false
     // Check again inside the projection transaction, through the same cache lock as account cleanup.
-    return cache.changeBox(chat) { saved -> if (!currentSignIn()) null else (saved ?: dev.hermes.android.core.Draft()).let { box ->
-        box.copy(queued = box.queued + words.map { dev.hermes.android.core.QueuedMessage(it, state = "queued", outcome = dev.hermes.android.OFFLINE_OUTCOME) }) } } != null
+    return cache.changeBox(chat) { saved ->
+        if (!currentSignIn()) return@changeBox null
+        val box = saved ?: Draft()
+        val existing = box.queued.mapTo(mutableSetOf()) { it.submissionId }
+        val waiting = work.filter { existing.add(it.submissionId) }
+            .map { it.copy(createdAt = System.currentTimeMillis(), outcome = dev.hermes.android.OFFLINE_OUTCOME) }
+        box.copy(queued = box.queued + waiting)
+    } != null
 }
-internal fun callEndNotSentText(count: Int): String =
-    if (count == 1) "1 request wasn't sent before the call ended." else "$count requests weren't sent before the call ended."
-internal fun callEndUnknownText(count: Int): String =
-    if (count == 1) "${dev.hermes.android.data.currentAssistantName} couldn't confirm 1 request. Check the chat before asking again."
-    else "${dev.hermes.android.data.currentAssistantName} couldn't confirm $count requests. Check the chat before asking again."
+private const val CALL_NOT_SENT_ONE = "1 request wasn't sent before the call ended."
+private const val CALL_NOT_SENT = "{1} requests weren't sent before the call ended."
+private const val CALL_UNKNOWN_ONE = "{0} couldn't confirm 1 request. Check the chat before asking again."
+private const val CALL_UNKNOWN = "{0} couldn't confirm {1} requests. Check the chat before asking again."
+private const val CALL_MIC_MAY_BE_ON = "The microphone may still be on. Close Beacon if it stays on."
+/** What a call that ended leaves to say; [text] is [callText]. */
+internal fun callEndNotSentText(count: Int, text: (String) -> String): String = text(if (count == 1) CALL_NOT_SENT_ONE else CALL_NOT_SENT).replace("{1}", "$count")
+internal fun callEndUnknownText(count: Int, text: (String) -> String): String = text(if (count == 1) CALL_UNKNOWN_ONE else CALL_UNKNOWN).replace("{1}", "$count")
 
 /** Whether the call can reach Hermes; once it can again, the "Lost Hermes" line of that outage goes (device round 2). */
 internal fun CallState.withHermesLink(reachable: Boolean): CallState =
     copy(hermesUnreachable = !reachable, error = if (reachable && error == CALL_LOST_HERMES) "" else error)
+/** A hold that begins or ends takes along that Android refused the last Resume; any other line is still for him to read. */
+internal fun CallState.withoutResumeLine(): CallState = if (error == CALL_NOT_RESUMED) copy(error = "") else this
+private val SHARING_LINES = setOf("Screen sharing stopped.", "Screen sharing didn't start.", "Screen sharing isn't available.", "Camera stopped.", "Camera didn't start.")
+/** Sharing again takes away what the last share ended with. */
+internal fun CallState.withoutSharingLine(): CallState = if (error in SHARING_LINES) copy(error = "") else this
 internal fun CallState.withServerWarning(message: String, eventCallId: String, authorizedCallId: String): CallState {
     if (!active || callId.isBlank() || callId != authorizedCallId || eventCallId.isNotBlank() && eventCallId != callId || message.isBlank() || message.length > 240) return this
     return copy(error = message)
 }
-// Normal syncing during a call stays quiet; only the end state or a gap is worth a line.
+// Normal syncing stays quiet, and a saved call has its tick on the ended card; only a gap or the saving itself is worth a line.
 internal fun CallState.transcriptLabel(): String = when (transcriptStatus) {
     "partial", "unavailable", "failed" -> "Some of this call wasn't saved to the chat"
     "finalizing" -> "Saving to the chat"
-    "saved" -> "Saved to the chat"
     else -> ""
 }
 internal fun CallState.afterCleanupFailure(error: Throwable): CallState =
-    if (error is ApiFailure && error.status == 404) this else copy(hostCleanupPending=true,error=listOf(this.error, "Call ended.").filter(String::isNotBlank).distinct().joinToString(" "))
+    if (error is ApiFailure && error.status == 404) this else copy(error=listOf(this.error, "Call ended.").filter(String::isNotBlank).distinct().joinToString(" "))
 internal fun finishCallOnce(closed: AtomicBoolean, fence: () -> Unit = {}, finish: (Throwable?) -> Unit): Boolean {
     if (!synchronized(closed) { closed.compareAndSet(false, true) }) return false
     val fenceFailure = runCatching(fence).exceptionOrNull()
@@ -91,6 +144,26 @@ internal suspend fun awaitCallTeardown(destroyed: Deferred<Unit>, timeoutMillis:
     check(withTimeoutOrNull(timeoutMillis) { destroyed.await();true } == true) { "The previous call is still closing. Wait a moment and try again." }
     check(current()) { "Call start was cancelled" }
 }
+internal suspend fun awaitHandoffVisibility(visible: StateFlow<Boolean>, closing: StateFlow<Boolean>) {
+    combine(visible, closing) { _, _ -> visible.value || closing.value }.first { it }
+    if (closing.value) throw CancellationException("Voice switch cancelled")
+}
+
+internal suspend fun awaitHandoffTeardown(destroyed: Deferred<Unit>, current: () -> Boolean, end: () -> Boolean) {
+    if (!current() || !end()) throw CancellationException("Voice switch cancelled")
+    awaitCallTeardown(destroyed, current = current)
+}
+
+internal suspend fun StateFlow<CallState>.awaitVisionCall(requestId: String, current: () -> Boolean): String = first {
+    check(current() && it.clientRequestId == requestId) { "Voice switch cancelled" }
+    check(it.error.isBlank()) { it.error }
+    check(it.active) { "Voice switch cancelled" }
+    it.callId.isNotBlank() && it.visionAvailable && (it.state == "listening" || it.state == "speaking")
+}.callId
+
+internal fun CallTrust.rejoinContext(rejoin: CallRejoin?, words: List<CallTranscript>) =
+    if (trusted()) rejoin to words else null to emptyList()
+
 internal suspend fun finishTranscriptSyncForCleanup(finish: suspend () -> Boolean): Boolean = runCatching { finish() }.getOrDefault(false)
 internal suspend fun confirmHostCallCleanup(request: suspend (String) -> JSONObject): Boolean =
     withTimeoutOrNull(20_000) {
@@ -108,13 +181,11 @@ internal fun CallState.afterOwnedCleanupFailure(error: Throwable, ownsCall: Bool
     if (ownsCall) afterCleanupFailure(error) else this
 internal fun CallState.afterTerminalControls(fenceFailure: Throwable?): CallState = copy(
     held=false,muted=false,userSpeaking=false,remoteSpeaking=false,localAudioLevel=null,remoteAudioLevel=null,
-    routes=emptyList(),route="",cameraRear=false,cameraCanFlip=false,overlayPermissionMissing=false,contextNotice="",toolApprovals=emptyList(),toolReceipts=emptyList(),hermesUnreachable=false,
+    routes=emptyList(),route="",cameraRear=false,cameraCanFlip=false,overlayPermissionMissing=false,toolApprovals=emptyList(),handoffs=emptyList(),hermesUnreachable=false,
     error=listOf(error,if(fenceFailure!=null) "Call ended. Some of it may not be saved." else "")
         .filter(String::isNotBlank).distinct().joinToString(" "))
 internal fun cameraMayShare(requested: Boolean, visible: Boolean, held: Boolean, closed: Boolean): Boolean =
     requested && visible && !held && !closed
-
-internal fun cameraStopRequested(event: JSONObject): Boolean = event.string("type") == "camera_state" && event.opt("enabled") == false
 
 /**
  * One call being started. [admission] is Hermes' grant, which runs alongside the voice connection: [grant] is empty until
@@ -136,7 +207,11 @@ internal class CallSpec(val client: BeaconClient, val admission: Deferred<JSONOb
     /** The client that prepared [preparedFresh]: its native connection holds the binding the verified delete resumes. */
     val preparedClient: BeaconClient? = null,
     /** When the grant attempt started: the connect deadline counts from here (the tap when no attempt started). */
-    val admissionAt: Long = 0) {
+    val admissionAt: Long = 0,
+    /** Mints a fresh token for the same live call when a phone with no key reconnects. */
+    val refreshGrant: (suspend () -> JSONObject?)? = null,
+    /** A retry within two minutes of a dropped call: replay its grant, provider handle and transcript. */
+    val rejoin: CallRejoin? = null) {
     constructor(client: BeaconClient, grant: JSONObject) : this(client, CompletableDeferred(grant))
     val grant: JSONObject get() = if (admission.isCompleted && !admission.isCancelled) runCatching { admission.getCompleted() }.getOrElse { JSONObject() } else JSONObject()
 }
@@ -212,7 +287,6 @@ internal suspend fun retireFreshConversation(client: BeaconClient, prepared: dev
     }
 }
 
-
 /**
  * REVIEW-DELTA6-129 SHOULD 1: what this app holds for [chat] right now, from the rows the app itself writes: a send's pending record, the chat's draft
  * with its typed words, files or waiting rows, and the account's queued and offline outbox lists. Any of them means the chat must stay.
@@ -244,7 +318,8 @@ internal suspend fun preparedShellWords(prepared: dev.hermes.android.data.Native
 /** REVIEW-FIX6-129 MUST 2: a prepare or start that never took [prepared] retires it with the words the app already holds for it, on every failed-tap leg. */
 internal suspend fun retireUnstartedPreparedChat(client: BeaconClient, prepared: dev.hermes.android.data.NativeSessionBinding,
                                                  mustStayHidden: Boolean = false, read: ShellWordsReader) {
-    retireFreshConversation(client, prepared, mustStayHidden = mustStayHidden, words = preparedShellWords(prepared, read))
+    val words = recoverStorage { preparedShellWords(prepared, read) } ?: return
+    retireFreshConversation(client, prepared, mustStayHidden = mustStayHidden, words = words)
 }
 
 /** What the owner reads when the phone itself can't start a call; {0} is the assistant's name. The precise reason stays in diagnostics. */
@@ -260,19 +335,23 @@ internal const val CALL_INVITATION_ENDED = "This call has already ended."
 internal const val CALL_SIGN_IN_TO_ANSWER = "Sign in again to answer."
 internal const val CALL_OPEN_TO_ANSWER = "Open Beacon to finish answering {0}."
 internal const val CALL_ANDROID_REFUSED = "Android couldn't start the call. Open Beacon and try again."
+internal const val CALL_NOT_RESUMED = "Couldn't resume the call."
 internal const val CALL_SIGN_IN_AND_MIC = "Sign in and allow the microphone before calling {0}."
+/** Hermes asks something in the call's chat; the service puts the name in. */
+internal const val CALL_NEEDS_ANSWER = "{0} needs your answer. Open the chat."
 /** The owner's line for [template], in the phone's language, with the assistant's name. */
 internal fun callText(context: Context, template: String, name: String = ""): String =
     dev.hermes.android.push.serviceText(context, template).replace("{0}", name.ifBlank { dev.hermes.android.data.currentAssistantName })
-/** Every fixed line a call's start or failure can show, so the translation test checks each one. */
+/** Every fixed line a call's start, failure or end can show, so the translation test checks each one. */
 internal val CallFailureStrings = listOf(CALL_START_FAILED, CALL_ALREADY_ON, CALL_STILL_CONNECTING, CALL_ALLOW_MIC, CALL_STILL_ENDING, CALL_MIC_STILL_ON,
     CALL_INVITATION_ENDED, CALL_SIGN_IN_TO_ANSWER, CALL_OPEN_TO_ANSWER, CALL_ANDROID_REFUSED, CALL_SIGN_IN_AND_MIC,
-    CALL_HERMES_NO_ANSWER, CALL_VOICE_NO_ANSWER, CALL_SIGN_IN_EXPIRED, CALL_MIC_FAILED, CALL_DROPPED, CALL_VOICE_STOPPED, dev.hermes.android.data.APP_CONNECTION_ERROR)
+    CALL_HERMES_NO_ANSWER, CALL_VOICE_NO_ANSWER, CALL_SIGN_IN_EXPIRED, CALL_MIC_FAILED, CALL_DROPPED, CALL_VOICE_STOPPED, MISSING_VOICE_KEY_MESSAGE, dev.hermes.android.data.APP_CONNECTION_ERROR,
+    CALL_NEEDS_ANSWER, CALL_NOT_SENT_ONE, CALL_NOT_SENT, CALL_UNKNOWN_ONE, CALL_UNKNOWN, CALL_MIC_MAY_BE_ON)
 /** A call the phone refused to start; its message is the owner's line, already translated. */
 internal class CallStartRefused(text: String) : IllegalStateException(text)
 /** The line a call start that failed shows: a refusal's own line as it is, a known call line in the phone's language, else a generic one. */
 internal fun callStartFailureLine(error: Throwable, translate: (String) -> String): String =
-    if (error is CallStartRefused) error.message.orEmpty() else translate(error.message?.takeIf { it in CallStrings || it in CallFailureStrings } ?: "Call ended unexpectedly")
+    if (error is CallStartRefused) error.message.orEmpty() else translate(error.message?.takeIf { it in CallStrings || it in CallFailureStrings } ?: CALL_START_FAILED)
 
 /**
  * The line a call leaves on [CallState.error] once it is not live (a refused start, an ended call) belongs to a call nobody can answer when its ring
@@ -307,17 +386,21 @@ internal class LineOnce {
 }
 
 /** [ownerName] lets the grant's greeting use the name the owner typed in Beacon, as the call context does. */
-internal fun phoneKeyCallBody(provider:String,profile:String,conversationId:String?,ownerName:String="",clientRequestId:String?=null):JSONObject {
+internal fun phoneKeyCallBody(provider:String,profile:String,conversationId:String?,ownerName:String="",clientRequestId:String?=null,needsToken:Boolean=false):JSONObject {
     require(voiceProviderSupported(provider))
     return JSONObject().put("profile",profile).put("voice_provider",provider).put("client_key",true).apply {
         conversationId?.let { put("conversation_id",it) }
         ownerName.trim().takeIf { it.isNotEmpty() }?.let { put("owner_name",it) }
         clientRequestId?.let { put("client_request_id",it) }
+        if (needsToken) put("voice_token",true)
     }
 }
-internal fun phoneKeyAnswerBody(provider:String):JSONObject {
+internal fun phoneKeyAnswerBody(provider:String,needsToken:Boolean=false,clientRequestId:String?=null):JSONObject {
     require(voiceProviderSupported(provider))
-    return JSONObject().put("voice_provider",provider).put("client_key",true)
+    return JSONObject().put("voice_provider",provider).put("client_key",true).apply {
+        if (needsToken) put("voice_token",true)
+        clientRequestId?.let { put("client_request_id",it) }
+    }
 }
 
 /**
@@ -333,11 +416,27 @@ internal fun toolLogEntry(value: JSONObject, elapsedMs: Long): JSONObject = JSON
     value.optJSONObject("server_ms")?.optDouble("execute")?.takeIf { !it.isNaN() }?.let { put("execute_ms", it) }
 }
 
+/** Applies one change to the call's state under [lock] and hands each new transition to [sink], so a minimised call still buzzes. */
+internal fun applyCallChange(lock: Any, state: MutableStateFlow<CallState>, tracker: CallHapticTracker,
+    change: (CallState) -> CallState, sink: (CallHapticEvent) -> Unit) {
+    val events = synchronized(lock) {
+        val next = change(state.value)
+        val observed = tracker.observe(next)
+        state.value = next
+        observed
+    }
+    events.forEach(sink)
+}
+
 class CallController(private val app: BeaconApplication) {
+    internal val keptCaptions get() = app.cache.keptCallCaptions
     // Every live session, warm or not, declares the phone tools that are switched on in Phone access.
     init { PhoneVoiceTools.attach(app) }
     private val _state = MutableStateFlow(CallState())
     val state = _state.asStateFlow()
+    private val callHaptics = CallHapticTracker()
+    private val stateLock = Any()
+    private fun changeState(change: (CallState) -> CallState) = applyCallChange(stateLock, _state, callHaptics, change) { performCallHaptic(app, it) }
     @Volatile internal var spec: CallSpec? = null
     @Volatile internal var service: BeaconCallService? = null
     @Volatile var ownerScope: Scope? = null
@@ -347,13 +446,15 @@ class CallController(private val app: BeaconApplication) {
             // Sign-out, another owner or profile: the warm session belongs to the old account and closes.
             if(account) prewarm.changed()
         }
+    /** The words typed in the call's phone view and not sent, after the request id of their call: they outlast the view, and no other call shows them. */
+    internal val phoneWords = androidx.compose.runtime.mutableStateOf("" to "")
     private val approvalCards = ApprovalCardsOnScreen()
     /**
      * An approval's card reports here when it is really on screen (drawn on a started screen) and when it leaves or its screen stops.
-     * An approval shows as that card, or as a notification when no card of it is on screen.
+     * An approval shows as that card, or as a notification when no card of it is on screen, or the screen is off.
      */
     fun approvalCardShown(requestId: String, shown: Boolean) { if (approvalCards.set(requestId, shown)) service?.refreshToolNotification() }
-    internal fun approvalCardOnScreen(requestId: String) = approvalCards.shown(requestId)
+    internal fun approvalCardOnScreen(requestId: String) = approvalCards.shown(requestId) && app.getSystemService(android.os.PowerManager::class.java).isInteractive
     internal fun approvalUiVisible(requestId: String, account: Scope): Boolean = uiVisible ||
         (approvalCardOnScreen(requestId) && dev.hermes.android.agentphone.AgentPhoneActivity.showsAccount(account) &&
             !app.getSystemService(KeyguardManager::class.java).isDeviceLocked)
@@ -363,16 +464,24 @@ class CallController(private val app: BeaconApplication) {
     /** The owner left the agent phone during a call: the screen coming back opens that call's live surface once. */
     internal fun requestCallOnResume(id: String) { if (id.isNotBlank()) callOnResume.set(id) }
     internal fun takeCallOnResume(): String? = callOnResume.getAndSet(null)
-    fun refreshOverlayPermission() { _state.update { it.withOverlayPermission(android.provider.Settings.canDrawOverlays(app)) } }
+    fun refreshOverlayPermission() { changeState { it.withOverlayPermission(android.provider.Settings.canDrawOverlays(app)) } }
     /** The lock-screen dialer is on screen: a call answered there has a window, like one answered in the app. */
     @Volatile var dialerVisible = false
+    /** A window of Beacon's shows the call: its own screen, which sets this, or the side button's overlay. */
+    private val activityVisible = MutableStateFlow(false)
     @Volatile var uiVisible = false
-        set(value) {
-            field = value
-            // Invalidate before minimize starts its first asynchronous authorization read.
-            service?.refreshOverlay()
-            if (!value) { if (backgroundNeedsBubble(state.value,value)) service?.minimize(state.value.callId) else service?.camera(false) }
-        }
+        get() = field || overlayVisible
+        set(value) { field = value; activityVisible.value = value; windowChanged() }
+    /** The side button's overlay shows, with the screen on. It outlives Beacon's own screen under it, which stops as the phone locks. */
+    @Volatile var overlayVisible = false
+        // Back on, it is the call's window again: the bubble the dark screen asked for goes.
+        set(value) { if (field != value) { field = value; windowChanged(); if (value) service?.restoreWindow() } }
+    private fun windowChanged() {
+        // Invalidate before minimize starts its first asynchronous authorization read.
+        service?.refreshOverlay()
+        service?.refreshToolNotification()
+        if (!uiVisible) { if (backgroundNeedsBubble(state.value,false)) service?.minimize(state.value.callId) else service?.camera(false) }
+    }
     private val _cameraTrack = MutableStateFlow<android.graphics.Bitmap?>(null)
     val cameraTrack = _cameraTrack.asStateFlow()
     fun cameraPreview(callId:String,view:android.view.TextureView,attached:Boolean) {
@@ -381,23 +490,31 @@ class CallController(private val app: BeaconApplication) {
     }
     internal fun cameraTrack(owner: BeaconCallService, track: android.graphics.Bitmap?) { if (service === owner) _cameraTrack.value = track }
     fun camera(value: Boolean) { service?.camera(value) }
-    fun decideTool(callId: String, requestId: String, proposalId: String, decision: String) { if (state.value.callId == callId && decision in setOf("approve", "approve_call", "deny")) service?.decideTool(requestId, proposalId, decision) }
+    fun decideTool(callId: String, requestId: String, proposalId: String, decision: String) { callCardAnsweredAt = android.os.SystemClock.elapsedRealtime(); if (state.value.callId == callId && decision in setOf("approve", "approve_call", "deny")) service?.decideTool(requestId, proposalId, decision) }
+    /** The phone locked, or its screen went off, on [requestId]'s countdown: from here on, wherever the card is drawn, that call waits for the owner's tap. */
+    fun stopCountdown(requestId: String) = update { it.copy(toolApprovals = it.toolApprovals.map { p -> if (p.requestId == requestId) p.copy(phone = p.phone?.copy(countdown = 0)) else p }) }
     fun flipCamera() { service?.flipCamera() }
     fun beginScreenConsent(expectedId: String): Long = service?.beginScreenConsent(expectedId) ?: 0L
-    fun screenConsent(expectedId: String, token: Long, consent: Intent?) { service?.screenConsent(expectedId,token,consent) }
+    fun screenConsent(expectedId: String, token: Long, consent: Intent?, retry: () -> Unit = {}) { service?.screenConsent(expectedId,token,consent,retry) }
     fun stopScreen() { service?.stopScreen() }
     fun previewFailed(expectedCall: String) { service?.previewFailed(expectedCall) }
-    private val starting = AtomicBoolean(false)
+    private val starting = MutableStateFlow(false)
     private val switching = AtomicBoolean(false)
     private val epoch = java.util.concurrent.atomic.AtomicLong()
-    private val background = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    private val background = CoroutineScope(SupervisorJob() + Dispatchers.IO + storageFailures)
+    internal fun replayEndedCaptions(client: BeaconClient, chat: Scope) {
+        if (chat.origin in HermesReach.origins.value) return
+        background.launch {
+            keptCaptions.replay(client) { ownerScope?.sameAccount(chat) == true && chat.origin !in HermesReach.origins.value }
+        }
+    }
     /** Each call start, kept until a Hermes that takes start diagnostics has it (calls contract section 5). */
     internal val startDiagnostics by lazy { CallStartDiagnostics(java.io.File(app.noBackupFilesDir, "call-start-diagnostics.json")) }
     /** Keeps the next call ready while a call entry is on screen ([VoicePrewarm]); each context it reads says what that Hermes takes. */
-    internal val prewarm = CallPrewarm(app, { ownerScope }, { _state.value.active || starting.get() }, contextRead = { client, context ->
+    internal val prewarm = CallPrewarm(app, { ownerScope }, { _state.value.active || starting.value }, contextRead = { client, context ->
         startDiagnostics.learned(client.scope, context)
         if (startDiagnostics.takes(client.scope)) sendStartDiagnostics(client)
-    }, callStarting = { starting.get() })
+    }, callStarting = { starting.value })
     /** The call-start stages of the current call, as they were reported, and its tap on `elapsedRealtime` (live timing reads them). */
     internal val stageLog = java.util.concurrent.CopyOnWriteArrayList<JSONObject>()
     /** The current call's tool receipts as the call engine reported them, with the time from the tap (live timing and device tests read them). */
@@ -505,17 +622,21 @@ class CallController(private val app: BeaconApplication) {
 
     suspend fun start(client: BeaconClient, conversationId: String? = null,
         phoneOrigin: dev.hermes.android.phone.PhoneOrigin = dev.hermes.android.phone.PhoneOrigin.LiveCall,
-        preparedFresh: dev.hermes.android.data.NativeSessionBinding? = null) {
+        preparedFresh: dev.hermes.android.data.NativeSessionBinding? = null,
+        rejoin: CallRejoin? = null, seedTranscripts: List<CallTranscript> = emptyList()) {
         val tappedAt=android.os.SystemClock.elapsedRealtime()
         try {
             check(!switching.get()) { "Wait for the voice model switch to finish" }
             val keyStore=VoiceKeyStore(app)
-            val credentials=withContext(Dispatchers.IO) { keyStore.session() }?:throw MissingVoiceKeyException(keyStore.settings().provider)
+            // A phone key is optional: without one the call's grant supplies a short-lived Hermes token.
+            val provider=rejoin?.provider?.takeIf { rejoin.clientRequestId.isNotBlank() && rejoin.callId.isNotBlank() }
+                ?: keyStore.settings(client.scope.profile).provider
+            val credentials=withContext(Dispatchers.IO) { keyStore.callSession(client.scope.profile, provider, client.scope, client) }
             if (preparedFresh != null) {
                 require(conversationId == null && preparedFresh.scope == client.scope)
                 if (!client.signInPermit().invoke {}) throw CancellationException("Sign-in changed")
             }
-            start(client, null, preparedFresh?.storedSessionId ?: conversationId, credentials, tappedAt, phoneOrigin, preparedFresh)
+            start(client, null, preparedFresh?.storedSessionId ?: conversationId, credentials, tappedAt, phoneOrigin, preparedFresh, rejoin, seedTranscripts)
         } catch (error: Throwable) {
             // The tap already took this chat from the viewer: a start the service never took must not leave it in History.
             preparedFresh?.let { entry -> background.launch { retireUnstartedPreparedChat(client, entry, read = app.cache::readMany) } }
@@ -528,51 +649,94 @@ class CallController(private val app: BeaconApplication) {
             catch (_: Exception) { /* The call keeps its admitted conversation. */ }
         }
     }
-    suspend fun switchToGemini(expectedId:String):String {
-        val before=state.value
-        require(before.active&&before.callId==expectedId&&before.voiceProvider=="grok"&&before.conversationScope!=null) { "This Grok call has ended" }
-        val credentials=withContext(Dispatchers.IO) { VoiceKeyStore(app).session("gemini") }?:throw MissingVoiceKeyException("gemini")
-        check(switching.compareAndSet(false,true)) { "A voice switch is already in progress" }
-        var replacement=""
+    internal suspend fun switchToGemini(expectedId: String, askingChatStillOpen: () -> Boolean): String {
+        val before = state.value
+        val conversation = before.conversationScope
+        require(before.active && before.callId == expectedId && before.voiceProvider == "grok" && conversation != null) { "This Grok call has ended" }
+        check(switching.compareAndSet(false, true)) { "A voice switch is already in progress" }
+        val replacement = newCallRequestId()
+        var client: BeaconClient? = null
         try {
-            val previous=checkNotNull(service) { "Wait until the call has connected" }
-            val client=previous.clientForHandoff(expectedId)
-            check(uiVisible&&ownerScope==client.scope) { "Open this call before switching" }
-            val generation=epoch.incrementAndGet()
-            val phoneOrigin=spec?.phoneOrigin ?: dev.hermes.android.phone.PhoneOrigin.LiveCall
-            previous.hangup()
-            awaitCallTeardown(previous.destroyed) { epoch.get()==generation&&uiVisible&&ownerScope==client.scope }
-            start(client,null,before.conversationScope.session,credentials,phoneOrigin=phoneOrigin)
-            replacement=state.value.callId
-            withTimeout(45000) {
-                state.first {
-                    check(epoch.get()==generation&&uiVisible&&ownerScope==client.scope&&it.callId==replacement&&it.active) { "Voice switch cancelled" }
-                    check(it.error.isBlank()) { it.error }
-                    it.visionAvailable&&it.state in setOf("listening","speaking")
-                }
+            val previous = checkNotNull(service) { "Wait until the call has connected" }
+            val frozen = previous.clientForHandoff(expectedId).also { client = it }
+            if (!askingChatStillOpen() || ownerScope != frozen.scope) throw CancellationException("Voice switch cancelled")
+            val beforeCheck = epoch.get()
+            fun sameOwner() = askingChatStillOpen() && ownerScope == frozen.scope
+            val (key, credentials) = withContext(Dispatchers.IO) {
+                val keys = VoiceKeyStore(app)
+                val available = keys.callKeyAvailability("gemini", conversation.profile, frozen)
+                available to if (available == VoiceKeyAvailability.Available)
+                    keys.callSession(conversation.profile, "gemini", conversation, frozen) else null
             }
-            return replacement
-        } catch(error:Throwable) {
-            if(replacement.isNotBlank()&&state.value.callId==replacement) hangup()
+            fun stillOld() = sameOwner() && service === previous && !previous.closing.value && state.value.let {
+                it.active && it.callId == expectedId && it.conversationScope == conversation
+            }
+            if (!stillOld() || epoch.get() != beforeCheck) throw CancellationException("Voice switch cancelled")
+            when (key) {
+                VoiceKeyAvailability.Missing -> throw MissingVoiceKeyException()
+                VoiceKeyAvailability.Unanswered -> throw CallStartRefused(callText(app, CALL_HERMES_NO_ANSWER))
+                VoiceKeyAvailability.Available -> Unit
+            }
+            awaitHandoffVisibility(activityVisible, previous.closing)
+            val generation = beforeCheck + 1
+            if (!stillOld() || !epoch.compareAndSet(beforeCheck, generation)) throw CancellationException("Voice switch cancelled")
+            fun switchingHere() = epoch.get() == generation && sameOwner()
+            val phoneOrigin = spec?.phoneOrigin ?: dev.hermes.android.phone.PhoneOrigin.LiveCall
+            awaitHandoffTeardown(previous.destroyed, ::switchingHere, previous::endForHandoff)
+            return checkNotNull(withTimeoutOrNull(45_000) {
+                start(frozen, null, conversation.session, checkNotNull(credentials), phoneOrigin = phoneOrigin, requestId = replacement)
+                state.awaitVisionCall(replacement, ::switchingHere)
+            }) { callText(app, CALL_START_FAILED) }
+        } catch (error: Throwable) {
+            if (state.value.clientRequestId == replacement) hangup()
             throw error
-        } finally { switching.set(false) }
+        } finally {
+            client?.closeNative()
+            switching.set(false)
+        }
+    }
+    /** A provider refused the rejoin handle: start one fresh call after this call finishes closing. */
+    internal fun fallbackFreshRejoin(spec: CallSpec, previous: BeaconCallService) {
+        val generation = epoch.get()
+        val prior = spec.credentials ?: return
+        background.launch {
+            try {
+                awaitCallTeardown(previous.destroyed) { true }
+                val account = ownerScope?.copy(session = "") ?: spec.client.scope.copy(session = "")
+                if (generation != epoch.get() || _state.value.active || account != spec.client.scope.copy(session = "")) return@launch
+                val credentials = withContext(Dispatchers.IO) {
+                    VoiceKeyStore(app).callSession(spec.client.scope.profile, prior.provider, spec.client.scope, recover = false)
+                        .copy(model = prior.model, voice = prior.voice)
+                }
+                val tapped = android.os.SystemClock.elapsedRealtime()
+                start(spec.client.detached(), incoming = null, conversationId = spec.conversation.ifBlank { null }, voiceSettings = credentials,
+                    tappedAt = tapped, phoneOrigin = spec.phoneOrigin)
+            } catch (error: CancellationException) { throw error }
+            catch (error: Exception) {
+                val line = appErrorText(error)
+                changeState { it.copy(active = false, state = "idle", failureReason = line, error = line, endedAt = System.currentTimeMillis()) }
+            }
+        }
     }
     suspend fun answer(source: String, event: String) {
         val tappedAt=android.os.SystemClock.elapsedRealtime()
         check(!switching.get()) { "Wait for the voice model switch to finish" }
         val keyStore=VoiceKeyStore(app)
-        val credentials=withContext(Dispatchers.IO) { keyStore.session() }?:throw MissingVoiceKeyException(keyStore.settings().provider)
+        val sourceScope=app.push.sourceScope(source)
         check(ContextCompat.checkSelfPermission(app, Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED) { "Allow microphone access to answer ${dev.hermes.android.data.currentAssistantName}" }
         require(app.push.claimInvitation(source, event)) { "This ${dev.hermes.android.data.currentAssistantName} invitation has ended" }
         try {
             val (client, route) = callLookup { resolveIncoming(app, source, event) }
+            val credentials=withContext(Dispatchers.IO) { keyStore.callSession(sourceScope?.profile.orEmpty(), scope = sourceScope, client = client) }
             start(client, IncomingCall(source, event, route.getLong("expires_at")),voiceSettings=credentials,tappedAt=tappedAt)
         } finally { app.push.retryInvitation(source, event) }
     }
     private suspend fun start(client: BeaconClient, incoming: IncomingCall?, conversationId: String? = null, voiceSettings:VoiceSessionCredentials,
         tappedAt: Long = android.os.SystemClock.elapsedRealtime(), phoneOrigin: dev.hermes.android.phone.PhoneOrigin = dev.hermes.android.phone.PhoneOrigin.LiveCall,
-        preparedFresh: dev.hermes.android.data.NativeSessionBinding? = null) {
-        fun refuse(template: String): Nothing = throw CallStartRefused(callText(app, template))
+        preparedFresh: dev.hermes.android.data.NativeSessionBinding? = null,
+        rejoin: CallRejoin? = null, seedTranscripts: List<CallTranscript> = emptyList(), requestId: String? = null) {
+        // Under the name of the call that is up or connecting; with none, never the last call's.
+        fun refuse(template: String): Nothing = throw CallStartRefused(callText(app, template, _state.value.run { if (active) callerName else "" }))
         // The last call's camera, screen or microphone release is unconfirmed: nothing new starts until it is.
         if (_state.value.audioStopPending) refuse(CALL_MIC_STILL_ON)
         if (runCatching { requireCameraReleasedForNewCall(_state.value) }.isFailure) refuse(CALL_STILL_ENDING)
@@ -581,34 +745,55 @@ class CallController(private val app: BeaconApplication) {
         if (!starting.compareAndSet(false, true)) refuse(CALL_STILL_CONNECTING)
         // The lock screen as this conversation finds it, read now: started on a locked phone it is told nothing private until the phone is unlocked.
         val trust = CallTrust.forPhone(app)
+        val (trustedRejoin, trustedSeed) = trust.rejoinContext(rejoin, seedTranscripts)
         val generation = epoch.get()
         val frozen = client.detached()
         var grant: JSONObject? = null
+        var callCredentials = voiceSettings
         var warm: LiveSession? = null
         var started = false
         var parallel: Deferred<JSONObject>? = null
+        var activeRejoin = trustedRejoin?.takeIf {
+            incoming == null && conversationId?.isNotBlank() == true && it.clientRequestId.isNotBlank() && it.callId.isNotBlank() && it.provider == voiceSettings.provider
+        }
+        val held = activeRejoin?.providerSetup
+        val prior = if (activeRejoin != null) _state.value.takeIf { it.callId == activeRejoin?.callId } else null
+        val transcriptSeed = if (activeRejoin == null) emptyList() else trustedSeed.ifEmpty { prior?.transcripts.orEmpty() }
+        var grantRequestId = activeRejoin?.clientRequestId ?: requestId ?: newCallRequestId()
         try {
             service?.let { awaitCallTeardown(it.destroyed) { generation == epoch.get() } }
             check(generation == epoch.get()) { "Call start was cancelled" }
             stageLog.clear(); toolLog.clear(); this.tappedAt = tappedAt
+            // A keyless tap must not reserve a call or create a chat when neither the phone nor Hermes has a key.
+            if (!voiceSettings.usable) {
+                // Unreachable Hermes is reported by the grant.
+                val hermesKey = VoiceKeyStore(app).callKeyAvailable(voiceSettings.provider, frozen.auth.profile, frozen)
+                if (!hermesKey) throw MissingVoiceKeyException()
+            }
+            // Hermes may take seconds to say whether it has a key: ended meanwhile, no "Connecting" comes up that nothing ends.
+            check(generation == epoch.get()) { "Call start was cancelled" }
             // Saved-auth restoration must recognize an already admitted local owner during reservation.
-            _state.value = CallState(true, "connecting", startedAt = System.currentTimeMillis(), conversationScope = conversationId?.let { frozen.scope.session(it) })
+            changeState { CallState(true, "connecting", startedAt = System.currentTimeMillis(), conversationScope = conversationId?.let { frozen.scope.session(it) },
+                clientRequestId = grantRequestId, resumptionHandle = activeRejoin?.resumptionHandle.orEmpty(), transcripts = transcriptSeed,
+                transcriptStatus = if (activeRejoin != null) prior?.transcriptStatus.orEmpty() else "", providerSetup = held) }
+            // The last call's line went with that: the same words, said again by this one, are new.
+            shownLines.isNew("")
             val callerName = incoming?.callerName?.takeIf { it.isNotBlank() } ?: callerDisplayName(app, frozen.scope)
-            _state.update { if (it.active) it.copy(callerName = callerName) else it }
+            changeState { if (it.active) it.copy(callerName = callerName) else it }
             if (incoming != null && app.push.invitation(incoming.source, incoming.event) == null) refuse(CALL_INVITATION_ENDED)
             val ownerName = if (incoming == null) withContext(Dispatchers.IO) { readOwnerName() } else ""
             val target = conversationId?.takeIf { incoming == null && it.isNotBlank() }?.let { frozen.scope.session(it) }
             // The conversation's context and a live session set up with it are ready before the tap when a call entry was on screen:
             // the live model is asked to greet now, while Hermes admits the call and the service, Telecom and microphone start.
             // The context and the live session read before the tap carry the owner's memory: a locked start takes neither.
-            val prefetched = if (trust.trusted()) target?.let { prewarm.context(it, ownerName) } else null
+            val prefetched = if (activeRejoin == null && trust.trusted()) target?.let { prewarm.context(it, ownerName) } else null
             // Taken, or closed when this call cannot use it (no context, locked, an incoming call): never a second session beside the call's own.
-            warm = prewarm.claim(target?.takeIf { prefetched != null }, voiceSettings)
+            warm = if (activeRejoin != null) null else prewarm.claim(target?.takeIf { prefetched != null }, voiceSettings)
             // The Call button's touch-down usually sent it already.
             warm?.takeIf { !it.cueRequested }?.let { it.startTurn(liveStartCue(it.context)) }
             // An authenticated, scoped context read may overlap the service/Telecom/media pipeline. Its value is never
             // used here: DirectVoice re-validates it against this call's scope and trust before it becomes the brief.
-            val earlyContextAt = if (prefetched == null && target != null && trust.trusted() && ownerName.isNotBlank())
+            val earlyContextAt = if (prefetched == null && target != null && trust.trusted())
                 android.os.SystemClock.elapsedRealtime() else 0L
             val earlyContext = if (earlyContextAt > 0) {
                 val earlySession = target!!.session
@@ -620,56 +805,110 @@ class CallController(private val app: BeaconApplication) {
                 }.also { read -> read.invokeOnCompletion { error -> if (error == null) read.getCompleted()?.let { startDiagnostics.learned(frozen.scope, it) } } }
             } else null
             val early = java.util.Collections.synchronizedList(mutableListOf<JSONObject>())
-            val grantBody = if (incoming == null)
-                phoneKeyCallBody(voiceSettings.provider, frozen.auth.profile, conversationId, ownerName, newCallRequestId()) else null
+            val needsToken = !voiceSettings.usable
+            var grantBody: JSONObject? = if (incoming == null)
+                phoneKeyCallBody(voiceSettings.provider, frozen.auth.profile, conversationId, ownerName, grantRequestId, needsToken = needsToken) else null
+            val answerBody = if (incoming != null)
+                phoneKeyAnswerBody(voiceSettings.provider, needsToken = needsToken, clientRequestId = grantRequestId) else null
             // Only a context that proved idempotent admission lets the copies of one start overlap: an older plugin
             // would create a duplicate call, so it keeps the sequential retry. A stale capability ends at the hedge
             // route's 404 instead of a second call on the old route.
             val hedgedGrant = prefetched?.let(::takesIdempotentGrant) == true
+            // A phone with no key mints a fresh token for the same live call by replaying its start.
+            val refreshGrant: (suspend () -> JSONObject?)? = if (needsToken) ({
+                if (incoming != null) frozen.nativeRequest("/api/plugins/beacon/mobile/callbacks/" + incoming.event + "/answer", "POST", checkNotNull(answerBody))
+                else checkNotNull(grantBody).let { if (hedgedGrant) frozen.nativeCallGrantHedge(it) else frozen.nativeCallGrant(it) }
+            }) else null
             earlyStage(early, "grant_sent", tappedAt, voiceSettings.provider)
             val admissionAt=android.os.SystemClock.elapsedRealtime()
-            suspend fun admit(): JSONObject {
+            suspend fun fetchGrant(body: JSONObject?, expectedCallId: String? = null): JSONObject {
                 val onUnreachable: (Throwable) -> Unit = { unreachable(tappedAt, voiceSettings.provider, it) }
                 val value = if (incoming == null) {
-                    val body = checkNotNull(grantBody)
+                    val request = checkNotNull(body)
                     if (target == null) reachCallGrant(onUnreachable) { written ->
-                        frozen.nativeCallGrant(body, onBodyWritten = written)
-                    } else retryCallGrant(body, { android.os.SystemClock.elapsedRealtime() - admissionAt }, onUnreachable,
+                        frozen.nativeCallGrant(request, onBodyWritten = written)
+                    } else retryCallGrant(request, { android.os.SystemClock.elapsedRealtime() - admissionAt }, onUnreachable,
                         hedgedGrant,
                         hedgedRequest = frozen::nativeCallGrantHedge,
                         onRouteMissing = { target?.let { prewarm.invalidateContext(it) } },
                         request = frozen::nativeCallGrant)
                 } else reachHermes(callStartReachMs(callbackAnswer = true), onUnreachable) {
-                    frozen.nativeRequest("/api/plugins/beacon/mobile/callbacks/" + incoming.event + "/answer", "POST", phoneKeyAnswerBody(voiceSettings.provider))
+                    frozen.nativeRequest("/api/plugins/beacon/mobile/callbacks/" + incoming.event + "/answer", "POST", checkNotNull(answerBody))
                 }
                 require(value.string("provider")==voiceSettings.provider&&voiceProviderSupported(voiceSettings.provider)&&
                     value.string("transport")==voiceSettings.provider+"_live_direct") { "Unsupported voice transport" }
                 require(value.string("profile") == frozen.auth.profile && value.string("call_id").isNotBlank() && value.string("conversation_id").isNotBlank() &&
                     (target == null || value.string("conversation_id") == target.session)) { "Invalid call authorization" }
+                if (expectedCallId != null && value.string("call_id") != expectedCallId) throw CallRejoinRefused()
+                return value
+            }
+            fun fallBackFromRejoin() {
+                activeRejoin = null
+                grantRequestId = newCallRequestId()
+                grantBody = phoneKeyCallBody(voiceSettings.provider, frozen.auth.profile, conversationId, ownerName, grantRequestId, needsToken = needsToken)
+                changeState { if (it.active && it.callId.isBlank()) it.copy(clientRequestId = grantRequestId, resumptionHandle = "", transcripts = emptyList(), transcriptStatus = "") else it }
+            }
+            var rejoinGrant: JSONObject? = null
+            if (activeRejoin != null) {
+                try {
+                    rejoinGrant = fetchGrant(grantBody, activeRejoin?.callId)
+                } catch (error: ApiFailure) {
+                    if (!rejoinRefusalFallsBack(error.status)) throw error
+                    fallBackFromRejoin()
+                } catch (_: CallRejoinRefused) {
+                    fallBackFromRejoin()
+                }
+            }
+            suspend fun admit(): JSONObject {
+                val value = rejoinGrant ?: fetchGrant(grantBody)
                 earlyStage(early, "grant_ok", tappedAt, voiceSettings.provider)
                 // Hermes answered: rows of earlier starts go with it.
                 if (startDiagnostics.takes(frozen.scope)) sendStartDiagnostics(frozen)
                 return value
             }
             val admission: Deferred<JSONObject> = if (incoming == null) {
+                if (!voiceSettings.usable) {
+                    // No phone key: Hermes must mint this call's token before a provider socket can open.
+                    val value = admit()
+                    grant = value
+                    callCredentials = voiceSettings.withGrant(value, ServerClock.nowMillis(frozen.scope.origin))
+                    if (!callCredentials.usable) throw CallStartRefused(dev.hermes.android.push.serviceText(app, providerRejectionMessage(voiceSettings.provider, "")))
+                    CompletableDeferred(value)
+                } else if (rejoinGrant != null) {
+                    val value = admit()
+                    grant = value
+                    CompletableDeferred(value)
+                } else {
                 // The provider can open while Hermes makes a fresh conversation or admits a prepared one.
                 background.async { admit() }.also { pending ->
                     parallel = pending
                     pending.invokeOnCompletion { error ->
                         val value = if (error == null) pending.getCompleted() else return@invokeOnCompletion
                         if (generation != epoch.get()) return@invokeOnCompletion
-                        _state.update { if (!it.active || it.callId.isNotBlank()) it else it.copy(callId = value.string("call_id"), conversationScope = frozen.scope.session(value.string("conversation_id"))) }
+                        changeState {
+                            if (!it.active || it.clientRequestId != grantRequestId || it.callId.isNotBlank()) it
+                            else it.copy(callId = value.string("call_id"), conversationScope = frozen.scope.session(value.string("conversation_id"))).advanceStartStage(CALL_STAGE_HERMES)
+                        }
                     }
+                }
                 }
             } else {
                 grant = admit()
+                callCredentials = voiceSettings.withGrant(grant, ServerClock.nowMillis(frozen.scope.origin))
+                if (!callCredentials.usable) {
+                    if (!voiceSettings.usable) throw CallStartRefused(dev.hermes.android.push.serviceText(app, providerRejectionMessage(voiceSettings.provider, "")))
+                    throw MissingVoiceKeyException()
+                }
                 app.push.discardInvitation(incoming.source, incoming.event)
                 if (generation != epoch.get()) { release(CallSpec(frozen, grant)); return }
                 if (!app.push.permitsIncoming(incoming.source)) refuse(CALL_SIGN_IN_TO_ANSWER)
                 if (!uiVisible && !dialerVisible) refuse(CALL_OPEN_TO_ANSWER)
                 CompletableDeferred(grant)
             }
-            val call = CallSpec(frozen, admission, incoming != null, voiceSettings, tappedAt, warm, prefetched, target?.session.orEmpty(), early, phoneOrigin, trust, earlyContext, earlyContextAt, preparedFresh, preparedFresh?.let { client }, admissionAt)
+            // A fold or Home can hide the activity during admission. Wait before asking Android to start recording.
+            if (requestId != null) activityVisible.first { it }
+            if (held != null) callCredentials = callCredentials.copy(model = held.first, voice = held.second)
+            val call = CallSpec(frozen, admission, incoming != null, callCredentials, tappedAt, warm, prefetched, target?.session.orEmpty(), early, phoneOrigin, trust, earlyContext, earlyContextAt, preparedFresh, preparedFresh?.let { client }, admissionAt, refreshGrant, activeRejoin)
             spec = call
             // Ended while it was being set up: nothing starts, and the admission is released once it lands (unless the hangup took it).
             if (generation != epoch.get()) {
@@ -677,21 +916,25 @@ class CallController(private val app: BeaconApplication) {
                 preparedFresh?.let { entry -> background.launch { retireUnstartedPreparedChat(client, entry, read = app.cache::readMany) } }
                 return
             }
-            _state.update { it.copy(voiceProvider = voiceSettings.provider, visionAvailable = voiceSettings.provider == "gemini").let { call -> grant?.let { g -> call.copy(conversationScope = frozen.scope.session(g.getString("conversation_id")), callId = g.getString("call_id")) } ?: call }.withOverlayPermission(android.provider.Settings.canDrawOverlays(app)) }
-            ContextCompat.startForegroundService(app, Intent(app, BeaconCallService::class.java).setAction(BeaconCallService.START))
+            changeState { it.copy(voiceProvider = voiceSettings.provider, visionAvailable = voiceSettings.provider == "gemini").let { call -> grant?.let { g -> call.copy(conversationScope = frozen.scope.session(g.getString("conversation_id")), callId = g.getString("call_id")).advanceStartStage(CALL_STAGE_HERMES) } ?: call }.withOverlayPermission(android.provider.Settings.canDrawOverlays(app)) }
+            // Android can also answer nothing without an error: then no service comes, and the call would stay on "Connecting" for good.
+            checkNotNull(app.startForegroundService(Intent(app, BeaconCallService::class.java).setAction(BeaconCallService.START))) { CALL_ANDROID_REFUSED }
             started = true
         } catch (e: Throwable) {
             if (!started) warm?.close()
             // Hermes refused or never answered the grant: say whose side failed; other failures keep their own reason.
             val reason = when (e) {
+                is MissingVoiceKeyException -> callText(app, MISSING_VOICE_KEY_MESSAGE)
                 is ApiFailure, is java.io.IOException, is TimeoutCancellationException -> dev.hermes.android.push.serviceText(app, grantFailureText(e))
                 is CallStartRefused -> e.message.orEmpty()
+                // Called off by whoever asked, not failed: nothing is said.
+                is CancellationException -> ""
                 else -> callText(app, CALL_START_FAILED)
             }
-            if (generation == epoch.get()) { spec = null; _state.value = CallState(error = reason) }
+            if (generation == epoch.get()) { spec = null; changeState { CallState(error = reason, endedAt = System.currentTimeMillis()) } }
             val failed = e !is CancellationException && generation == epoch.get()
             // The service never took this start: its row is kept here (a refusal before the grant leaves none; the stage log is this start's).
-            if (!started && this.tappedAt == tappedAt) recordStart(CallSpec(frozen, CompletableDeferred(grant ?: JSONObject()), incoming != null, voiceSettings, tappedAt, phoneOrigin = phoneOrigin),
+            if (!started && this.tappedAt == tappedAt) recordStart(CallSpec(frozen, CompletableDeferred(grant ?: JSONObject()), incoming != null, callCredentials, tappedAt, phoneOrigin = phoneOrigin),
                 failed, if (e is ApiFailure || e is java.io.IOException || e is TimeoutCancellationException) grantFailureText(e) else null)
             // A chat prepared for this tap never reached the service: retire it here (the public start repeats this for its earlier refusals).
             if (!started) preparedFresh?.let { entry -> background.launch { retireUnstartedPreparedChat(client, entry, read = app.cache::readMany) } }
@@ -700,7 +943,7 @@ class CallController(private val app: BeaconApplication) {
                 ?: parallel?.takeIf { !started }?.let { pending -> background.launch { release(CallSpec(frozen, pending), failed) } }
             if (incoming != null && e !is CancellationException) reconcileIncomingFailure(app, frozen, incoming.source, incoming.event, e)
             throw e
-        } finally { starting.set(false) }
+        } finally { starting.value = false }
     }
     /** Releases a call Hermes admitted; an admission still running is released once it lands. */
     private suspend fun release(pending: CallSpec, failed: Boolean = false) { withContext(NonCancellable) {
@@ -711,22 +954,35 @@ class CallController(private val app: BeaconApplication) {
         val pending = spec ?: return
         spec = null
         pending.warm?.close()
-        _state.update { it.copy(active = false, state = "idle", error = message) }
+        changeState { it.copy(active = false, state = "idle", error = message) }
         if (failed) pending.preparedFresh?.let { entry -> background.launch { retireUnstartedPreparedChat(pending.preparedClient ?: pending.client, entry, read = app.cache::readMany) } }
-        CoroutineScope(SupervisorJob() + Dispatchers.IO).launch { release(pending, failed) }
+        CoroutineScope(SupervisorJob() + Dispatchers.IO + storageFailures).launch { release(pending, failed) }
     }
-    fun hangup() { epoch.incrementAndGet(); service?.hangup() ?: run { val pending = spec; spec = null; pending?.warm?.close(); _state.update { it.copy(active = false, state = "idle") }; if (pending != null) CoroutineScope(SupervisorJob() + Dispatchers.IO).launch { release(pending) } } }
+    /** Counts the calls that were ended: a press that sees another number than at its tap was ended itself. */
+    internal val ends: Long get() = epoch.get()
+    /**
+     * Waits for the start of a call that was ended before Hermes answered; it still holds [start], and releases what Hermes admits. False when Hermes stays
+     * silent for as long as one answer takes at most: whoever waits then says so, and starts nothing.
+     */
+    internal suspend fun endedStart(): Boolean = withTimeoutOrNull(OUTGOING_ADMISSION_MS) { combine(starting, _state) { busy, call -> !busy || call.active }.first { it } } == true
+    fun hangup() { epoch.incrementAndGet(); service?.hangup() ?: run { val pending = spec; spec = null; pending?.warm?.close(); changeState { it.copy(active = false, state = "idle") }; if (pending != null) CoroutineScope(SupervisorJob() + Dispatchers.IO + storageFailures).launch { release(pending) } } }
     fun dismissFailure(expectedId: String) {
-        _state.update { call ->
+        changeState { call ->
             if (call.failedCallConversation(expectedId) == null) call
             else call.copy(failureReason = "", error = call.error.removePrefix(call.failureReason).trim())
         }
     }
-    fun mute() { service?.mute(!_state.value.muted) }
+    /** Mute's place, which says Resume while the talk is held ([muteLabel]). */
+    fun mute() { if (_state.value.held) resume() else service?.mute(!_state.value.muted) }
+    fun resume() { service?.resume() }
+    /** He opened the talk, held or not. */
+    fun takeUp() { service?.takeUp() }
+    /** Another page has the locked phone's screen, a call that rings say. False while no service has the talk yet. */
+    fun stepAside(): Boolean = service?.stepAside() == true
     /** The owner's typed words into the live call [callId]; true only when that call's live session took the turn. */
     fun sendText(callId: String, text: String): Boolean = service?.typedTurn(callId, text) == true
     fun route(id: String) { service?.route(id) }
-    internal fun update(change: (CallState) -> CallState) { _state.update(change) }
+    internal fun update(change: (CallState) -> CallState) { changeState(change) }
     internal fun updateFrom(owner: BeaconCallService, change: (CallState) -> CallState) {
         update { if (service === owner) change(it) else it }
     }
@@ -742,7 +998,7 @@ class BeaconCallService : Service() {
     internal val destroyed = CompletableDeferred<Unit>()
     private val platformDestroyed = CompletableDeferred<Unit>()
     private val app get() = application as BeaconApplication
-    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO + storageFailures)
     private val closed = AtomicBoolean(false)
     private var spec: CallSpec? = null
     /** The current call's network samples; stopped with the call, so no later moment is recorded against it. */
@@ -752,8 +1008,9 @@ class BeaconCallService : Service() {
     private var pcm: NativePcm? = null
     private var transcriptSync: NativeCallTranscriptSync? = null
     private var visual: NativeVisual? = null
-    private var previousAudioMode:Int?=null
     private var transcriptTurn = 0L
+    private var captionGeneration = 0L
+    @Volatile private var privateCaptionContext = false
     // Call events reported before Hermes admitted the call; they are uploaded, in order, once it has an id.
     private val pendingEvents = ArrayList<JSONObject>()
     private val transcriptText = mutableMapOf<String,String>()
@@ -768,7 +1025,7 @@ class BeaconCallService : Service() {
     @Volatile private var screenRequested = false
     @Volatile private var screenCaptureAttempted = false
     @Volatile private var cameraCaptureAttempted = false
-    private var control: CallControlScope? = null
+    @Volatile private var control: CallControlScope? = null
     private var endpoints = emptyList<CallEndpointCompat>()
     // One call per service: the speaker is asked for once, then the owner and Android decide the route.
     private val startingRoute = StartingRoute()
@@ -803,13 +1060,14 @@ class BeaconCallService : Service() {
                 stopSelf();return START_NOT_STICKY
             }
         }
-        if (intent?.action in setOf(HANGUP, MUTE, STOP_SCREEN, TOOL_ALLOW, TOOL_DENY) && (spec == null || intent?.getStringExtra(EXTRA_CALL_ID) != spec?.grant?.optString("call_id"))) {
+        if (intent?.action in setOf(HANGUP, MUTE, RESUME, STOP_SCREEN, TOOL_ALLOW, TOOL_DENY) && (spec == null || intent?.getStringExtra(EXTRA_CALL_ID) != spec?.grant?.optString("call_id"))) {
             if (spec == null) stopSelf(startId)
             return START_NOT_STICKY
         }
         if (intent?.action == HANGUP) { hangup(); return START_NOT_STICKY }
         if (intent?.action == STOP_SCREEN) { stopScreen(); return START_NOT_STICKY }
         if (intent?.action == MUTE) { mute(!muted); return START_NOT_STICKY }
+        if (intent?.action == RESUME) { resume(); return START_NOT_STICKY }
         if (intent?.action == TOOL_ALLOW || intent?.action == TOOL_DENY) {
             decideTool(intent.getStringExtra("request").orEmpty(),intent.getStringExtra("proposal").orEmpty(),if(intent.action==TOOL_ALLOW) "approve" else "deny",fromNotification=true)
             return START_NOT_STICKY
@@ -821,7 +1079,7 @@ class BeaconCallService : Service() {
         }
         val pending = app.calls.spec ?: run { stopSelf(); return START_NOT_STICKY }
         if (ContextCompat.checkSelfPermission(this, Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED || !app.auth.read(pending.client.auth.origin).authorizesPushSource(pending.client.scope)) {
-            app.calls.rejectPendingStart(callText(this, CALL_SIGN_IN_AND_MIC), failed = true); stopSelf(); return START_NOT_STICKY
+            app.calls.rejectPendingStart(callText(this, CALL_SIGN_IN_AND_MIC, app.calls.state.value.callerName), failed = true); stopSelf(); return START_NOT_STICKY
         }
         spec = pending; app.calls.spec = null; app.calls.service = this
         networkSampler?.stop()
@@ -835,42 +1093,43 @@ class BeaconCallService : Service() {
             else if (error !is CancellationException && !closed.get()) scope.launch { failure(grantFailureText(error)) }
         }
         scope.launch {
-            var last = ""
+            var last:Triple<String,Long?,String?>?=null
             while(isActive&&!closed.get()) {
                 delay(1000)
                 val state=app.calls.state.value
-                val label=state.chipLabel()
-                if(!closed.get()&&app.calls.service===this@BeaconCallService&&state.active&&label!=last) {
+                val key=state.notificationKey()
+                if(!closed.get()&&app.calls.service===this@BeaconCallService&&state.active&&key!=last) {
                     refreshNotification()
-                    last=label
+                    last=key
                 }
             }
         }
         try { foreground(camera = false) }
-        catch (e: RuntimeException) { failure("Open Beacon and allow microphone access to continue the call"); return START_NOT_STICKY }
+        catch (e: RuntimeException) { failure(CALL_ANDROID_REFUSED); return START_NOT_STICKY }
         // Home may precede service binding; reconcile once foreground admission succeeds.
         if (backgroundNeedsBubble(app.calls.state.value,app.calls.uiVisible||app.calls.dialerVisible)) { refreshOverlay(); minimize(app.calls.state.value.callId) }
         telecomJob = scope.launch {
             try {
+                noteHisMute()
                 admitCallTransport(mediaLock,closed,{app.calls.service===this@BeaconCallService}) {
-                    val audioManager=getSystemService(AudioManager::class.java)
-                    previousAudioMode=audioManager.mode;audioManager.mode=AudioManager.MODE_IN_COMMUNICATION
+                    getSystemService(AudioManager::class.java).mode=AudioManager.MODE_IN_COMMUNICATION
                 }
                 if(closed.get()) return@launch
                 if (ContextCompat.checkSelfPermission(this@BeaconCallService, Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED)
-                    throw CallStartRefused(callText(this@BeaconCallService, CALL_ALLOW_MIC))
+                    throw CallStartRefused(callText(this@BeaconCallService, CALL_ALLOW_MIC, app.calls.state.value.callerName))
                 val manager = CallsManager(this@BeaconCallService)
                 manager.registerAppWithTelecom(CallsManager.CAPABILITY_BASELINE)
                 currentCoroutineContext().ensureActive()
                 if(closed.get()||app.calls.service!==this@BeaconCallService) return@launch
-                val attributes = CallAttributesCompat(displayName = dev.hermes.android.data.currentAssistantName, address = Uri.parse("hermes:beacon"), direction = if (pending.incoming) CallAttributesCompat.DIRECTION_INCOMING else CallAttributesCompat.DIRECTION_OUTGOING, callType = CallAttributesCompat.CALL_TYPE_AUDIO_CALL)
-                manager.addCall(attributes, onAnswer = { _ -> hold(false) }, onDisconnect = { _ -> hangup() }, onSetActive = { hold(false) }, onSetInactive = { hold(true) }) {
+                val attributes = CallAttributesCompat(displayName = app.calls.state.value.assistant, address = Uri.parse("hermes:beacon"), direction = if (pending.incoming) CallAttributesCompat.DIRECTION_INCOMING else CallAttributesCompat.DIRECTION_OUTGOING, callType = CallAttributesCompat.CALL_TYPE_AUDIO_CALL)
+                manager.addCall(attributes, onAnswer = { _ -> hold(false) }, onDisconnect = { _ -> hangup() }, onSetActive = { androidHolds(false) }, onSetInactive = { androidHolds(true) }) {
                     control = this
+                    watchCalls()
                     // A failed switch leaves the call on the route it has, without a message.
                     fun startRoute(endpoint: CallEndpointCompat?) { if (endpoint != null && !closed.get()) launch { requestEndpointChange(endpoint) } }
-                    launch { availableEndpoints.collect { values -> endpoints = values; app.calls.updateFrom(this@BeaconCallService) { it.copy(routes = values.map { e -> AudioRoute(e.identifier.toString(), e.name.toString()) }) }; startRoute(startingRoute.available(values)) } }
+                    launch { availableEndpoints.collect { values -> endpoints = values; app.calls.updateFrom(this@BeaconCallService) { it.copy(routes = values.map { e -> AudioRoute(e.identifier.toString(), e.name.toString(), e.type) }) }; startRoute(startingRoute.available(values)) } }
                     launch { currentCallEndpoint.collect { endpoint -> startingRoute.current(endpoint); app.calls.updateFrom(this@BeaconCallService) { it.copy(route = endpoint.identifier.toString()) } } }
-                    launch { isMuted.collect { value -> mute(value) } }
+                    launch { isMuted.collect { onAndroidMute(it) } }
                     launch {
                         try {
                             if (!closed.get()) {
@@ -886,6 +1145,8 @@ class BeaconCallService : Service() {
                     }
                 }
             } catch (e: Throwable) {
+                // The talk has left Android by now.
+                control = null
                 if (e !is CancellationException) { failureLine = failureLine ?: e.message.orEmpty(); endCall(callStartFailureLine(e) { dev.hermes.android.push.serviceText(this@BeaconCallService, it) }, failedConnection = true) }
                 else hangup()
             }
@@ -912,9 +1173,12 @@ class BeaconCallService : Service() {
         val value = networkStage(sample)
         app.calls.stageLog.add(value)
         if (networkTimelineEnabled == true) syncEvent(diagnosticReceipt(value))
+        // 220: the networks changed under a live call, so its link is checked now instead of at the next retry's backoff.
+        if (sample.changes > 0) directVoice?.networkChanged()
     }
     @Synchronized private fun networkContext(spec: CallSpec, context: JSONObject) {
         if (closed.get() || this.spec !== spec) return
+        if (context.optInt("private") != 0 || context.optBoolean("private")) privateCaptionContext = true
         app.calls.startDiagnostics.learned(spec.client.scope, context)
         val enabled = takesNetworkDiagnostics(context)
         if (networkTimelineEnabled == null && enabled) {
@@ -941,9 +1205,8 @@ class BeaconCallService : Service() {
                 transportStage(spec, "transport_open")
                 if(spec.admission.isCompleted) admitted(spec)
                 val voiceSettings=checkNotNull(spec.credentials)
-                val audio = NativePcm(scope,{ bytes,at ->
-                    val intent=microphoneGate.snapshot()
-                    if(directVoice?.pcm(bytes) { microphoneGate.current(intent)&&intent.enabled&&!closed.get() }!=true) app.calls.updateFrom(this@BeaconCallService) { it.copy(state="connecting") }
+                val audio = NativePcm(scope,{ bytes,_ ->
+                    directVoice?.capture(bytes,microphoneGate,closed)
                 },{bytes,_ -> directVoice?.played(bytes.size) },::failure,::audioLevel,PcmQueue(),captureRate=if(voiceSettings.provider=="openai")48000 else 16000)
                 pcm=audio;audio.start(this@BeaconCallService);audio.mute(muted||held||closed.get())
                 transportStage(spec, "audio_ready")
@@ -958,17 +1221,25 @@ class BeaconCallService : Service() {
                     },onDropped={ bitmap?.recycle() })!=true) bitmap?.recycle()
                 },{ reason ->
                     val source=if(screenRequested) "screen" else "camera"
-                    app.calls.updateFrom(this@BeaconCallService) { it.copy(error=dev.hermes.android.push.serviceText(this@BeaconCallService, if(source=="screen") "Screen sharing stopped." else "Camera stopped.")) };camera(false);stopScreen()
+                    app.calls.updateFrom(this@BeaconCallService) { it.copy(error=if(source=="screen") "Screen sharing stopped." else "Camera stopped.") };camera(false);stopScreen()
                     directVoice?.setVisualState(source,"failed",reason)
                 },{ stopScreen() })
                 spec.trust.watch(applicationContext)
                 val direct=DirectVoice(spec.client,spec.grant.optString("call_id"),spec.conversation.ifBlank { spec.grant.optString("conversation_id") },scope,{bytes ->
                     if(!held&&!closed.get()) { if(!audio.enqueue(bytes)&&!closed.get()) { audio.interrupt();app.calls.updateFrom(this@BeaconCallService) { it.copy(error="The call audio stalled. Call again.") } } }
-                },::directEvent,::failure,voiceSettings,ownerName=ownerName,ownerFence=closed,ownerActive={ !closed.get() },
+                },::directEvent,::failure,voiceSettings,ownerName=ownerName,assistantName=app.calls.state.value.callerName,ownerFence=closed,ownerActive={ !closed.get() },
                     clock=android.os.SystemClock::elapsedRealtime,tappedAt=spec.tappedAt,warm=spec.warm,prefetched=spec.context,earlyContext=spec.earlyContext,earlyContextAt=spec.earlyContextAt,admission=spec.admission,callback=spec.incoming,streamsMicrophone=true,
                     recentSpeech={ app.calls.state.value.transcripts.takeLast(10).joinToString("\n") { "${it.role}: ${it.text}" }.takeLast(6000) },
-                    phone=PhoneVoiceBridge(applicationContext,spec.phoneOrigin,trust=spec.trust),trust=spec.trust,
-                    microphoneMuted={ microphoneGate.snapshot().muted },admissionAt=spec.admissionAt)
+                    phone=PhoneVoiceBridge(applicationContext,spec.phoneOrigin,trust=spec.trust,locked={ dev.hermes.android.phone.deviceLockedNow(applicationContext) },
+                        privateChat={ app.privateChats.isPrivate(spec.client.scope.session(spec.conversation.ifBlank { spec.grant.optString("conversation_id") })) },account=spec.client.scope),trust=spec.trust,
+                    microphoneMuted={ microphoneGate.snapshot().muted },held={ microphoneGate.snapshot().held },admissionAt=spec.admissionAt,refreshGrant=spec.refreshGrant,
+                    initialResume=spec.rejoin?.resumptionHandle?.takeIf { it.isNotBlank() },greetOnConnect=spec.rejoin==null,translate={ dev.hermes.android.push.serviceText(applicationContext,it) },
+                    onRejoinRefused={ scope.launch {
+                        val pending=spec?:return@launch
+                        app.calls.fallbackFreshRejoin(pending,this@BeaconCallService)
+                        endCall(null)
+                    } })
+                direct.catalogStore = VoiceKeyStore(app)
                 direct.onVerifiedContext = { networkContext(spec, it) }
                 directVoice=direct;direct.start()
             } catch(e:Exception) { if(!closed.get()) failure("Call audio didn't start. Try again.") }
@@ -976,16 +1247,18 @@ class BeaconCallService : Service() {
         }
         connectionJob?.start()
     }
-    /** Hermes admitted the call: its text sync starts, with the stages reported before it had an id. */
     /** Re-posts the call notification only while the service holds the foreground: Android refuses a call-style one otherwise,
      *  and a refused refresh must never take the app down with the call (seen when Android refused the foreground start). */
     private fun refreshNotification() {
-        if (closed.get() || (android.os.Build.VERSION.SDK_INT >= 29 && foregroundServiceType == 0)) return
+        if (closed.get() || foregroundServiceType == 0) return
         runCatching { getSystemService(NotificationManager::class.java).notify(NOTIFICATION, notification()) }
     }
+    /** Hermes admitted the call: its text sync starts, with the stages reported before it had an id. */
     @Synchronized private fun admitted(pending:CallSpec) {
         if(closed.get()||transcriptSync!=null||spec!==pending) return
         val callId=pending.grant.optString("call_id").takeIf { it.isNotBlank() } ?: return
+        captionGeneration = app.calls.keptCaptions.capture()
+        if (pending.rejoin?.callId == callId) transcriptTurn = nextTranscriptTurn(callId, app.calls.state.value.transcripts, pending.grant.optLong("next_transcript_turn"))
         val sync=NativeCallTranscriptSync(pending.client::nativeRequest,callId,scope) { status -> app.calls.updateFrom(this@BeaconCallService) { it.copy(transcriptStatus=status) } }
         transcriptSync=sync
         val early=synchronized(pending.early) { pending.early.toList() }
@@ -1021,9 +1294,9 @@ class BeaconCallService : Service() {
                 handleControl(transcript)
             }
             "turn_complete" -> {
-                finishDirectTurn();app.calls.updateFrom(this) { it.copy(state="listening",remoteSpeaking=false) }
+                finishDirectTurn();app.calls.updateFrom(this) { call -> call.withCallState(call.admittedState("listening", spec?.admission?.isCompleted == true)).copy(remoteSpeaking=false) }
             }
-            "state" -> app.calls.updateFrom(this) { it.copy(state = if (spec?.admission?.isCompleted == true) value.string("state") else "connecting") }
+            "state" -> app.calls.updateFrom(this) { call -> call.withCallState(call.admittedState(value.string("state"), spec?.admission?.isCompleted == true)) }
             "warning" -> handleControl(value)
             "tool_approval" -> {
                 val approval=runCatching { CallToolApproval.from(value) }.getOrNull() ?: return
@@ -1038,13 +1311,22 @@ class BeaconCallService : Service() {
             "hermes_link" -> app.calls.updateFrom(this) { it.withHermesLink(value.optBoolean("reachable",true)) }
             "media_diagnostic" -> {
                 app.calls.stageLog.add(JSONObject(value.toString()))
+                if (value.optString("stage") == "provider_open") app.calls.updateFrom(this) { it.advanceStartStage(CALL_STAGE_VOICE) }
                 syncEvent(diagnosticReceipt(value))
+            }
+            "call_handoff_callback" -> {
+                // Hermes' answer names the jobs it subscribed; the badge follows those ids and nothing else (review 2).
+                val jobIds=value.optJSONArray("job_ids")?.let { ids -> (0 until ids.length()).mapNotNull { ids.optString(it).takeIf(String::isNotBlank) } }.orEmpty()
+                app.calls.updateFrom(this) { call -> call.copy(handoffs = call.handoffs.markCallBack(jobIds)) }
+            }
+            "call_handoff" -> CallHandoff.from(value)?.let { handoff ->
+                app.calls.updateFrom(this) { call -> call.copy(handoffs = mergeCallHandoff(call.handoffs, handoff)) }
             }
             "tool_receipt" -> if (value.optBoolean("log_only")) app.calls.toolEvent(value) else {
                 app.calls.toolEvent(value)
-                CallToolReceipt.from(value)?.let { receipt -> app.calls.updateFrom(this) { call ->
-                    call.copy(toolReceipts=(call.toolReceipts.filterNot { it.requestId==receipt.requestId }+receipt).takeLast(8))
-                } }
+                CallToolReceipt.from(value)?.let { receipt -> app.calls.updateFrom(this) { it.withToolReceipt(receipt) } }
+                // Hermes may answer an "Allow" only once the tool ran, and the card stays for so long: the next one's wait counts from here too.
+                if(app.calls.state.value.toolApprovals.any { it.requestId==value.optString("request_id") }) callCardAnsweredAt=android.os.SystemClock.elapsedRealtime()
                 app.calls.updateFrom(this) { it.copy(toolApprovals=pendingCallToolApprovals(it.toolApprovals,value)) }
                 refreshNotification()
                 updateToolNotification()
@@ -1058,10 +1340,11 @@ class BeaconCallService : Service() {
         }
     }
     internal fun decideTool(requestId:String,proposalId:String,decision:String,fromNotification:Boolean=false) {
+        if (fromNotification && LockLeaveStore.dueNow(this)) { updateToolNotification(); return }
         val pending=spec ?: return
         val state=app.calls.state.value
-        fun visibleOrUnlockedNotification()=if(fromNotification) !getSystemService(KeyguardManager::class.java).isDeviceLocked else app.calls.approvalUiVisible(requestId,pending.client.scope)
-        // Saying no to a phone request needs no screen: leaving the card is itself a no.
+        fun visibleOrUnlockedNotification()=if(fromNotification) !getSystemService(KeyguardManager::class.java).isDeviceLocked && !LockLeaveStore.dueNow(this) else app.calls.approvalUiVisible(requestId,pending.client.scope)
+        // Saying no to a phone request needs no screen: it holds when he leaves right after Deny or Cancel.
         val phoneNo=decision=="deny"&&state.toolApprovals.any { it.requestId==requestId&&it.proposalId==proposalId&&it.phone!=null }
         if(decision !in setOf("approve", "approve_call", "deny")||closed.get()||(!phoneNo&&!visibleOrUnlockedNotification())||app.calls.ownerScope?.let { it.sameAccount(pending.client.scope)&&it.profile==pending.client.scope.profile }!=true) return
         if(!app.auth.read(pending.client.scope.origin).authorizesPushSource(pending.client.scope)) return
@@ -1089,9 +1372,14 @@ class BeaconCallService : Service() {
         if(cut) syncEvent(json("event_id" to "${pending.grant.string("call_id")}:assistant:interrupt:$turn","turn_id" to turn.toString(),"type" to "interrupted","interrupted" to true,"at_ms" to (pcm?.clock()?:0)))
     }
     private fun timestampCaption(value: JSONObject): JSONObject = value.apply {
-        if (!has("created_at")) put("created_at", System.currentTimeMillis() / 1000.0)
+        val at = recordedMessageTime(opt("created_at")).takeIf { it > 0 } ?: System.currentTimeMillis()
+        put("caption_at_ms", at)
     }
-    fun camera(value:Boolean) { if(value&&!app.calls.state.value.visionAvailable) return;updateCamera(value,app.calls.state.value.cameraRear) }
+    fun camera(value:Boolean) {
+        val call=app.calls.state.value
+        if(value&&(!call.visionAvailable||!call.canStartSharing)) return
+        updateCamera(value,call.cameraRear)
+    }
     internal fun previewFailed(expectedCall:String) { if(app.calls.state.value.callId==expectedCall) camera(false) }
     fun flipCamera() { if(app.calls.state.value.cameraSharing) updateCamera(true,!app.calls.state.value.cameraRear) }
     private fun updateCamera(value:Boolean,rear:Boolean) {
@@ -1102,7 +1390,7 @@ class BeaconCallService : Service() {
         directVoice?.setVisualState("camera",if(cameraRequested) "starting" else "off")
         val operation=cameraGate.request(cameraRequested,rear)
         if(!cameraRequested) app.calls.cameraTrack(this,null)
-        app.calls.updateFrom(this) { it.copy(cameraSharing=false,cameraBusy=true,cameraStopPending=cameraCaptureAttempted&&!cameraRequested) }
+        app.calls.updateFrom(this) { (if(cameraRequested) it.withoutSharingLine() else it).copy(cameraSharing=false,cameraBusy=true,cameraStopPending=cameraCaptureAttempted&&!cameraRequested) }
         scope.launch(mediaDispatcher) { mediaLock.withLock {
             if(!cameraGate.current(operation)) return@withLock
             try {
@@ -1111,18 +1399,23 @@ class BeaconCallService : Service() {
                 app.calls.updateFrom(this@BeaconCallService) { it.copy(cameraRear=rear,cameraCanFlip=operation.enabled,cameraStopPending=false,cameraBusy=operation.enabled) }
                 if(operation.enabled) scope.launch { delay(10000);if(cameraGate.current(operation)&&app.calls.state.value.cameraBusy&&!closed.get()) { app.calls.updateFrom(this@BeaconCallService) { it.copy(error="Camera didn't start.") };camera(false) } }
                 if(!operation.enabled) foreground(false)
-            } catch(e:Exception) { cameraRequested=false;val stopped=runCatching { visual?.stop() }.isSuccess;cameraCaptureAttempted=!stopped;app.calls.updateFrom(this@BeaconCallService) { it.afterCameraFailure(stopped) };directVoice?.setVisualState("camera","failed","Camera capture unavailable");foreground(!stopped) }
+            } catch(e:Exception) { if(e is CancellationException) throw e;cameraRequested=false;val stopped=runCatching { visual?.stop() }.isSuccess;cameraCaptureAttempted=!stopped;app.calls.updateFrom(this@BeaconCallService) { it.afterCameraFailure(stopped) };directVoice?.setVisualState("camera","failed","Camera capture unavailable");callPlatform { foreground(!stopped) } }
         } }
     }
     internal fun beginScreenConsent(expectedId:String):Long {
         if(!app.calls.state.value.visionAvailable) return 0L
         val call=app.calls.state.value
-        if(closed.get()||app.calls.service!==this@BeaconCallService||call.callId!=expectedId||held||call.state=="connecting"||call.screenBusy||call.screenSharing||call.cameraStopPending) return 0
-        camera(false);val token=screenGate.request();app.calls.updateFrom(this) { it.copy(screenBusy=true) };return token
+        if(closed.get()||app.calls.service!==this@BeaconCallService||call.callId!=expectedId||held||!call.canStartSharing||call.screenBusy||call.screenSharing||call.cameraStopPending) return 0
+        camera(false);val token=screenGate.request();app.calls.updateFrom(this) { it.withoutSharingLine().copy(screenBusy=true) };return token
     }
-    internal fun screenConsent(expectedId:String,token:Long,consent:Intent?) {
-        if(!screenGate.permits(token,expectedId,app.calls.state.value,closed.get(),app.calls.service===this@BeaconCallService)) return
-        if(consent==null) { screenGate.invalidate();app.calls.updateFrom(this) { it.copy(screenBusy=false) };return }
+    internal fun screenConsent(expectedId:String,token:Long,consent:Intent?,retry:()->Unit) {
+        val call=app.calls.state.value
+        if(!screenGate.permits(token,expectedId,call,closed.get(),app.calls.service===this@BeaconCallService)) return
+        if(consent==null||call.linkPending) {
+            screenGate.invalidate();app.calls.updateFrom(this) { it.copy(screenBusy=false) }
+            if(call.retrySharing(expectedId,consent!=null)) retry()
+            return
+        }
         screenRequested=true
         directVoice?.setVisualState("screen","starting")
         scope.launch(mediaDispatcher) { mediaLock.withLock {
@@ -1130,7 +1423,7 @@ class BeaconCallService : Service() {
             try { check(!cameraCaptureAttempted);foreground(false,true);screenCaptureAttempted=true;checkNotNull(visual).screen(consent)
                 scope.launch { delay(10000);if(screenGate.current(token)&&screenRequested&&app.calls.state.value.screenBusy&&!closed.get()) { app.calls.updateFrom(this@BeaconCallService) { it.copy(error="Screen sharing didn't start.") };stopScreen() } }
             }
-            catch(e:Exception) { stopScreen();app.calls.updateFrom(this@BeaconCallService) { it.copy(error="Screen sharing isn't available.") } }
+            catch(e:Exception) { if(e is CancellationException) throw e;stopScreen();app.calls.updateFrom(this@BeaconCallService) { it.copy(error="Screen sharing isn't available.") } }
         } }
     }
     internal fun stopScreen() {
@@ -1141,12 +1434,12 @@ class BeaconCallService : Service() {
             if(screenRequested) return@withLock
             val stopped=runCatching { if(screenCaptureAttempted) visual?.stop() }.isSuccess
             screenCaptureAttempted=!stopped
-            app.calls.updateFrom(this@BeaconCallService) { it.copy(screenStopPending=!stopped) };if(!closed.get()) foreground(cameraCaptureAttempted,!stopped)
+            app.calls.updateFrom(this@BeaconCallService) { it.copy(screenStopPending=!stopped) };if(!closed.get()) callPlatform { foreground(cameraCaptureAttempted,!stopped) }
         } }
     }
     internal fun refreshOverlay() {
         overlayAuthority.invalidate()
-        scope.launch(Dispatchers.Main.immediate) { overlay?.refresh() }
+        scope.launch(Dispatchers.Main.immediate) { callPlatform { overlay?.refresh() } }
     }
     internal fun minimize(expectedId: String) {
         if(closed.get()||app.calls.service!==this@BeaconCallService||app.calls.state.value.callId!=expectedId) return
@@ -1155,17 +1448,21 @@ class BeaconCallService : Service() {
         app.calls.updateFrom(this) { it.copy(minimized=true,overlayPermissionMissing=!android.provider.Settings.canDrawOverlays(this)) }
         scope.launch(Dispatchers.Main.immediate) {
             if(closed.get()||app.calls.state.value.callId!=expectedId||!android.provider.Settings.canDrawOverlays(this@BeaconCallService)) return@launch
-            if(overlay==null) overlay=CallOverlayWindow(this@BeaconCallService,{app.calls.state.value},{
+            if(overlay==null) overlay=callPlatform { CallOverlayWindow(this@BeaconCallService,{app.calls.state.value},{
                 val state=app.calls.state.value
                 !closed.get()&&!app.calls.uiVisible&&state.minimized&&overlayAuthority.permits(state,overlayCallId,app.calls.ownerScope,
                     !getSystemService(KeyguardManager::class.java).isDeviceLocked&&getSystemService(android.os.PowerManager::class.java).isInteractive,android.os.SystemClock.elapsedRealtime())
             },{if(app.calls.state.value.callId==expectedId) mute(!muted)},{if(app.calls.state.value.callId==expectedId) hangup()},{
-                if(app.calls.state.value.callId==expectedId) startActivity(Intent(this@BeaconCallService,BeaconActivity::class.java).setFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP).putExtra(EXTRA_CALL_ID,expectedId))
-            },{android.provider.Settings.Global.getFloat(contentResolver,android.provider.Settings.Global.ANIMATOR_DURATION_SCALE,1f)==0f})
+                if(app.calls.state.value.callId==expectedId) callPlatform { startActivity(Intent(this@BeaconCallService,BeaconActivity::class.java).setFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP).putExtra(EXTRA_CALL_ID,expectedId)) }
+            },{android.provider.Settings.Global.getFloat(contentResolver,android.provider.Settings.Global.ANIMATOR_DURATION_SCALE,1f)==0f}) }
+            if (overlay == null) {
+                app.calls.updateFrom(this@BeaconCallService) { it.copy(minimized = false) }
+                return@launch
+            }
             if(overlayAuthorityJob?.isActive!=true) overlayAuthorityJob=scope.launch {
                 while(isActive&&!closed.get()) {
                     overlayAuthority.refresh()
-                    withContext(Dispatchers.Main.immediate) { overlay?.refresh() }
+                    withContext(Dispatchers.Main.immediate) { callPlatform { overlay?.refresh() } }
                     delay(1_000)
                 }
             }
@@ -1174,17 +1471,22 @@ class BeaconCallService : Service() {
     internal fun restoreWindow() {
         overlayAuthorityJob?.cancel();overlayAuthorityJob=null;overlayAuthority.invalidate()
         app.calls.updateFrom(this) { it.copy(minimized=false).withOverlayPermission(android.provider.Settings.canDrawOverlays(this)) }
-        scope.launch(Dispatchers.Main.immediate) { overlay?.close();overlay=null }
+        scope.launch(Dispatchers.Main.immediate) { callPlatform { overlay?.close() };overlay=null }
     }
+
+    private inline fun <T> callPlatform(block: () -> T): T? = try {
+        block()
+    } catch (error: RuntimeException) {
+        if (error is CancellationException) throw error
+        reportLocalFailure(error, announce = false)
+        null
+    }
+
     private fun foreground(camera: Boolean, screen: Boolean = screenRequested) {
         val captureTypes=if(android.os.Build.VERSION.SDK_INT>=30) ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE or (if(camera) ServiceInfo.FOREGROUND_SERVICE_TYPE_CAMERA else 0) else 0
         val types = captureTypes or ServiceInfo.FOREGROUND_SERVICE_TYPE_PHONE_CALL or
             (if (screen) ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION else 0)
         ServiceCompat.startForeground(this, NOTIFICATION, notification(), types)
-    }
-    private fun activity(user: Boolean? = null, remote: Boolean? = null) {
-        if (!closed.get()) app.calls.updateFrom(this) { if (closed.get()) it else it.copy(userSpeaking = user ?: it.userSpeaking, remoteSpeaking = remote ?: it.remoteSpeaking,
-            localAudioLevel = if (user == false) null else it.localAudioLevel, remoteAudioLevel = if (remote == false) null else it.remoteAudioLevel) }
     }
     private val levelCadence = VoiceLevelCadence()
     private fun audioLevel(level: Float, local: Boolean) {
@@ -1196,21 +1498,12 @@ class BeaconCallService : Service() {
     private fun handleControl(value: JSONObject) {
         if (closed.get()) return
         when (value.string("type", value.string("event"))) {
-            "user_state" -> when(value.string("state")) { "speaking" -> activity(user=true); "listening" -> activity(user=false) }
-            "camera_state" -> if (cameraStopRequested(value)) { if(value.string("source","camera")=="screen") stopScreen() else camera(false) }
-            "warning", "context_notice" -> {
+            "warning" -> {
                 val pending = spec ?: return
                 if (!app.auth.read(pending.client.scope.origin).authorizesPushSource(pending.client.scope)) return
+                val line = value.string("message").let { if (it == CALL_NEEDS_ANSWER) callText(this, it, app.calls.state.value.callerName) else it }
                 app.calls.updateFrom(this@BeaconCallService) {
-                    if (closed.get()) it else if (value.string("type", value.string("event")) == "context_notice")
-                        it.withServerContextNotice(value,pending.grant.string("call_id"))
-                    else it.withServerWarning(value.string("message"), value.string("call_id"), pending.grant.string("call_id"))
-                }
-            }
-            "state" -> value.string("state").takeIf { it in setOf("connecting", "reconnecting", "listening", "thinking", "speaking") }?.let { received ->
-                app.calls.updateFrom(this@BeaconCallService) { call ->
-                    val state = received
-                    if (closed.get()) call else call.copy(state = state,contextNotice=if(state=="connecting") "" else call.contextNotice)
+                    if (closed.get()) it else it.withServerWarning(line, value.string("call_id"), pending.grant.string("call_id"))
                 }
             }
             "transcript" -> {
@@ -1220,24 +1513,110 @@ class BeaconCallService : Service() {
             }
             "interrupted" -> {
                 app.calls.updateFrom(this@BeaconCallService) { call ->
-                    val state = "listening"
-                    if (closed.get()) call else call.copy(state = state, transcript = "", transcripts = call.transcripts.map { event -> if (!event.final && event.role == "assistant") event.copy(interrupted = true) else event })
+                    // A barge-in before the grant stays Connecting, and the live origin it lays down is the one the timer keeps.
+                    val spoken = call.withCallState(call.admittedState("listening", spec?.admission?.isCompleted == true))
+                    if (closed.get()) call else spoken.copy(transcript = "", transcripts = call.transcripts.map { event -> if (!event.final && event.role == "assistant") event.copy(interrupted = true) else event })
                 }
             }
-            "error" -> failure(value.string("message", value.string("error", "${dev.hermes.android.data.currentAssistantName} call failed")))
-            "ended" -> hangup()
         }
     }
-    fun mute(value:Boolean) { changeMute(muted=value);if(!closed.get()) refreshNotification() }
-    private fun hold(value:Boolean) { changeMute(held=value);if(value) { pcm?.interrupt();camera(false);stopScreen() } }
+    fun mute(value:Boolean) { changeMute(muted=value) }
+    /** When this hold began. */
+    @Volatile private var heldSince: Long? = null
+    private fun hold(value:Boolean) {
+        // Held for a call that rings, and he takes it: the same hold, counted since it began.
+        if(value==held) return
+        if(!value&&besideCalls?.running==true&&getSystemService(AudioManager::class.java).isMicrophoneMute) phoneCallMuted=true
+        changeMute(held=value)
+        if(value) { pcm?.interrupt();camera(false);stopScreen() }
+    }
+    private val androidHold=AndroidHold()
+    private fun androidHolds(value:Boolean) {
+        androidHold.on=value;hold(value)
+        // Only from Android 16 on does a new phone call wait for this answer, before Android switches the microphone on for it.
+        if(value) if(android.os.Build.VERSION.SDK_INT>=36) muteBack() else phoneCallMuted=false
+    }
+    /** The phone call he left for the talk was muted, and he touched no Mute since. Android has one for the whole phone: the talk takes it off, and that call gets it back. */
+    @Volatile private var phoneCallMuted=false
+    /** Before the talk takes the sound over and Android puts his phone call on hold for it: that call's Mute stays on, so the talk begins muted. */
+    internal fun noteHisMute() {
+        val audio=getSystemService(AudioManager::class.java)
+        if(audio.mode==AudioManager.MODE_IN_CALL&&audio.isMicrophoneMute) { phoneCallMuted=true;mute(true) }
+    }
+    private val androidMute=AndroidMute()
+    /** Android's word on the microphone. A Mute he sets during the talk replaces his phone call's; an Unmute, on a headset say, is the talk's own. */
+    internal fun onAndroidMute(value:Boolean) {
+        if(!value) muteUnproven=false
+        if(androidMute.counts(value,held)) { if(value&&!muted) phoneCallMuted=false;mute(value) }
+    }
+    /** Before the talk leaves Android: with no call left, Android switches the microphone on by itself. */
+    private fun muteBack() { if(phoneCallMuted) { phoneCallMuted=false;getSystemService(AudioManager::class.java).isMicrophoneMute=true;muteUnproven=true } }
+    /** The Mute is on again, and Android has not named his phone call since. */
+    @Volatile private var muteUnproven=false
+    /** On hold from the first ring: refused or missed, a call must not leave an open microphone on the locked phone. False when there is no talk left to hold. */
+    fun stepAside():Boolean { if(!closed.get()) hold(true);return held }
+    @Volatile private var besideCalls:TalkBesideCalls?=null
+    /** With MODE_NORMAL for [mode] only another app's call counts: his phone call Android puts on hold for the talk, and names a moment longer. */
+    private fun callUp(mode:Int?=null):Boolean {
+        val audio=getSystemService(AudioManager::class.java)
+        val recorders=audio.activeRecordingConfigurations.map { it.clientAudioSource to it.clientAudioSessionId }
+        // Read after them: the talk's own session is known before its recorder starts.
+        return callUp(mode?:audio.mode,audio.activePlaybackConfigurations.map { it.audioAttributes.usage to it.audioAttributes.contentType },recorders,pcm?.session)
+    }
+    private fun lockedOrDark()=dev.hermes.android.phone.deviceLockedNow(this)||!getSystemService(android.os.PowerManager::class.java).isInteractive
+    /** Not every app's call reaches Android's own holding, and Android brings no held talk back by itself once the other call is over. */
+    private fun watchCalls() {
+        scope.launch {
+            var talk=callPlatform { TalkBesideCalls(callUp()).also { besideCalls=it } }
+            while(!closed.get()) {
+                delay(1_000)
+                val otherCall = callPlatform {
+                    if(muteUnproven) {
+                        val audio=getSystemService(AudioManager::class.java)
+                        if(!held||audio.mode==AudioManager.MODE_IN_CALL) muteUnproven=false
+                        // His phone call was over by then, and an app's call holds the talk: nobody there would hear him.
+                        else if(callUp(AudioManager.MODE_NORMAL)) { audio.isMicrophoneMute=false;muteUnproven=false }
+                    }
+                    callUp()
+                } ?: continue
+                val watcher=talk ?: TalkBesideCalls(otherCall).also { talk=it;besideCalls=it }
+                when(callPlatform { watcher.look(otherCall,heldSince,android.os.SystemClock.elapsedRealtime(),::lockedOrDark) } ?: continue) {
+                    TalkBesideCalls.Next.Hold -> callPlatform { stepAside() }
+                    TalkBesideCalls.Next.TakeUp -> callPlatform { takeUp { !lockedOrDark() } }
+                    TalkBesideCalls.Next.End -> hangup()
+                    TalkBesideCalls.Next.Wait -> Unit
+                }
+            }
+        }
+    }
+    /**
+     * He opened the held talk: it goes on, on the locked phone too. While a call may be left it only shows, and Resume takes it up. Before Android 15 the sound mode
+     * can go on naming a phone call that is over for as long as a talk is held: there only Resume takes it up.
+     */
+    fun takeUp() { if(besideCalls?.over==true) resume() }
+    /** His own press on Resume: beside a running call too, which Android then puts on hold. */
+    fun resume() {
+        if(held) scope.launch { if(!takeUp { true }) app.calls.updateFrom(this@BeaconCallService) { if(it.held) it.copy(error=CALL_NOT_RESUMED) else it } }
+    }
+    /** Whether Android let the talk go on. */
+    private suspend fun takeUp(allowed:()->Boolean):Boolean {
+        if(!androidHold.lift { control?.setActive() is CallControlResult.Success }) return false
+        if(allowed()) hold(false)
+        return true
+    }
     private fun changeMute(muted:Boolean?=null,held:Boolean?=null) {
         if(closed.get()||app.calls.service!==this@BeaconCallService) return
-        val intent=microphoneGate.request(muted,held)
+        var intent=microphoneGate.request(muted,held)
+        val audio=getSystemService(AudioManager::class.java)
+        // Android keeps the Mute of his phone call on for the talk. Beside another app's call the talk is muted instead: the switch may be that app's Mute.
+        if(intent.enabled&&audio.isMicrophoneMute) { if(callUp(AudioManager.MODE_NORMAL)) intent=microphoneGate.request(muted=true) else audio.isMicrophoneMute=false }
         this.muted=intent.muted;this.held=intent.held
+        heldSince=if(!intent.held) null else heldSince?:android.os.SystemClock.elapsedRealtime()
         pcm?.mute(!intent.enabled)
         directVoice?.microphoneModeChanged()
         if(!intent.enabled) directVoice?.send(GeminiWire.endAudio())
-        app.calls.updateFrom(this) { it.copy(muted=intent.muted,held=intent.held,userSpeaking=false) }
+        app.calls.updateFrom(this) { (if(held==null) it else it.withoutResumeLine()).copy(muted=intent.muted,held=intent.held,userSpeaking=false) }
+        refreshNotification()
     }
     fun route(id: String) { val endpoint = endpoints.find { it.identifier.toString() == id } ?: return; startingRoute.chosenByOwner(); scope.launch { val result = control?.requestEndpointChange(endpoint); if (result is CallControlResult.Error) app.calls.updateFrom(this@BeaconCallService) { it.copy(error = dev.hermes.android.push.serviceText(this@BeaconCallService, "Couldn't switch the audio.")) } } }
     // Services have no Compose strings: the reason comes from the same catalog, in the phone's language.
@@ -1245,6 +1624,9 @@ class BeaconCallService : Service() {
     /** The first failure line of this call before translation: the start diagnostics row names it. */
     @Volatile private var failureLine: String? = null
     fun hangup() { endCall(null) }
+    private val mutableClosing = MutableStateFlow(false)
+    internal val closing: StateFlow<Boolean> = mutableClosing
+    internal fun endForHandoff(): Boolean = endCall(null)
     @Synchronized private fun syncRemainingTranscript() {
         val pending=spec?:return
         if (transcriptText.isNotEmpty()) finishDirectTurn(interrupted=true) { value ->
@@ -1252,12 +1634,15 @@ class BeaconCallService : Service() {
             app.calls.updateFrom(this) { it.withTranscript(value,pending.grant.string("conversation_id"),pending.grant.string("call_id")) }
         }
     }
-    private fun endCall(error:String?,failedConnection:Boolean=false) {
+    private fun endCall(error:String?,failedConnection:Boolean=false): Boolean {
         val endedSpec = spec
         val signIn = endedSpec?.client?.signInPermit()
         val heldChat = endedSpec?.let { it.client.scope.session(it.grant.string("conversation_id")) }
         val freshChatWentActive = directVoice?.hasConnected == true
-        finishCallOnce(closed,{ pcm?.mute(true);syncRemainingTranscript() }) { fenceFailure ->
+        return finishCallOnce(closed,{
+            mutableClosing.value = true
+            pcm?.mute(true);phoneCallMuted=phoneCallMuted&&muteCanGoBack(control!=null,getSystemService(AudioManager::class.java).mode);muteBack();syncRemainingTranscript()
+        }) { fenceFailure ->
         networkSampler?.stop();networkSampler=null
         spec?.let { app.calls.recordStart(it,failedConnection,failureLine) }
         getSystemService(NotificationManager::class.java).cancel(TOOL_NOTIFICATION)
@@ -1268,7 +1653,7 @@ class BeaconCallService : Service() {
         spec?.warm?.close()
         spec?.trust?.close(applicationContext)
         scope.launch(Dispatchers.Main.immediate) { overlay?.close();overlay=null }
-        CoroutineScope(SupervisorJob()+Dispatchers.IO).launch {
+        CoroutineScope(SupervisorJob()+Dispatchers.IO+storageFailures).launch {
             var captureReleased=false
             var audioReleased=false
             try {
@@ -1287,7 +1672,21 @@ class BeaconCallService : Service() {
                     heldChat!=null&&keepUnsentWork(app.cache,heldChat,endDisposition.kept) { signIn?.invoke {} == true }
                 }.getOrDefault(false)
                 if(!keptSaved) endDisposition=endDisposition.copy(notSent=endDisposition.notSent+endDisposition.kept.size)
-                app.calls.updateFrom(this@BeaconCallService) { it.copy(active=false,state="ending",endedAt=System.currentTimeMillis(),cameraSharing=false,cameraBusy=false,screenSharing=false,screenBusy=false,cameraStopPending=!stopped,screenStopPending=!stopped,audioStopPending=!audioReleased,minimized=false,error=listOfNotNull(error?:it.error,if(!audioReleased) "The microphone may still be on. Close Beacon if it stays on." else null,if(endDisposition.notSent>0) callEndNotSentText(endDisposition.notSent) else null,if(endDisposition.submissionUnknown>0) callEndUnknownText(endDisposition.submissionUnknown) else null).filter(String::isNotBlank).joinToString(" "),failureReason=if(failedConnection) error.orEmpty() else it.failureReason).afterTerminalControls(fenceFailure) }
+                val say={ line:String -> callText(this@BeaconCallService,line,app.calls.state.value.callerName) }
+                app.calls.updateFrom(this@BeaconCallService) { it.copy(active=false,state="ending",endedAt=System.currentTimeMillis(),cameraSharing=false,cameraBusy=false,screenSharing=false,screenBusy=false,cameraStopPending=!stopped,screenStopPending=!stopped,audioStopPending=!audioReleased,minimized=false,error=listOfNotNull((error?:it.withoutResumeLine().error).let(say),if(!audioReleased) say(CALL_MIC_MAY_BE_ON) else null,if(endDisposition.notSent>0) callEndNotSentText(endDisposition.notSent,say) else null,if(endDisposition.submissionUnknown>0) callEndUnknownText(endDisposition.submissionUnknown,say) else null).filter(String::isNotBlank).joinToString(" "),failureReason=if(failedConnection) error.orEmpty() else it.failureReason,resumptionHandle=endingGemini?.resumptionHandle?:it.resumptionHandle,providerSetup=endingGemini?.workingSetup?:it.providerSetup).afterTerminalControls(fenceFailure) }
+                val kept = app.calls.keptCaptions
+                if (heldChat != null && endedSpec != null && !privateCaptionContext && !endedSpec.grant.optBoolean("private")) {
+                    try {
+                        dev.hermes.android.recoverStorage {
+                            kept.keep(heldChat, endedSpec.grant.string("call_id"), transcriptSync?.unconfirmedCaptions().orEmpty(), captionGeneration) {
+                                signIn?.invoke {} == true && app.calls.ownerScope?.sameAccount(heldChat) != false
+                            }
+                        }
+                    } catch (failure: IllegalStateException) {
+                        if (!dev.hermes.android.data.draftStoreFull(failure)) throw failure
+                        reportLocalFailure(dev.hermes.android.data.PhoneStorageFull())
+                    }
+                }
                 // An admission still running when the call ended is released once it lands; a refused one has nothing to release.
                 val admittedId=spec?.let { pending -> withTimeoutOrNull(CALL_GRANT_TOTAL_MS) { runCatching { pending.admission.await() }.getOrNull() }?.optString("call_id") }.orEmpty()
                 val transcriptClosed=admittedId.isNotBlank()&&finishTranscriptSyncForCleanup {
@@ -1297,7 +1696,11 @@ class BeaconCallService : Service() {
                             app.calls.updateFrom(this@BeaconCallService) { it.copy(transcriptStatus=status) }
                         }.also { created -> (synchronized(pending.early) { pending.early.toList() }.map(::diagnosticReceipt)+pendingEvents).forEach(created::event);pendingEvents.clear() }
                     } }
-                    sync?.finish(failed=failedConnection)==true
+                    val closed = sync?.finish(failed=failedConnection)==true
+                    if (heldChat != null && sync != null) dev.hermes.android.recoverStorage(announce = false) {
+                        kept.confirmed(heldChat, admittedId, sync.confirmedCaptions())
+                    }
+                    closed
                 }
                 if(!transcriptClosed) app.calls.updateFrom(this@BeaconCallService) { it.copy(transcriptStatus="partial") }
                 // A start that failed before it connected leaves the chat it prepared: retire it once its words (if any) are saved.
@@ -1313,6 +1716,8 @@ class BeaconCallService : Service() {
                         val failure=java.io.IOException("Host cleanup receipt unconfirmed")
                         app.calls.updateFrom(this@BeaconCallService) { it.afterOwnedCleanupFailure(failure,app.calls.service===this@BeaconCallService) }
                     }
+                    if (heldChat != null && kept.lines.value[heldChat].orEmpty().any { it.unconfirmed })
+                        app.calls.replayEndedCaptions(pending.client, heldChat)
                     endingGemini?.settleAcceptedWork()
                     pending.client.closeNative()
                 }
@@ -1323,22 +1728,25 @@ class BeaconCallService : Service() {
                 val telecomReleased=withTimeoutOrNull(6_000) { telecomJob?.join();true }==true
                 if(!telecomReleased) app.calls.updateFrom(this@BeaconCallService) { it.copy(error="The call may still be open. Stop Beacon in Android before calling again.") }
                 if(captureReleased&&audioReleased&&telecomReleased) {
-                    runCatching { if(app.calls.service===this@BeaconCallService) {
-                        val audioManager=getSystemService(AudioManager::class.java)
-                        if(audioManager.mode==AudioManager.MODE_IN_COMMUNICATION) previousAudioMode?.let { audioManager.mode=it }
-                    } }
-                    stopForeground(STOP_FOREGROUND_REMOVE);stopSelf();platformDestroyed.await();if(app.calls.service===this@BeaconCallService) { app.calls.updateFrom(this@BeaconCallService) { it.copy(state="idle") };app.calls.service=null };mediaThread.quitSafely();destroyed.complete(Unit)
+                    // Beacon's own word only: another call's mode stays.
+                    runCatching { if(app.calls.service===this@BeaconCallService) getSystemService(AudioManager::class.java).mode=AudioManager.MODE_NORMAL }
+                    try { stopForeground(STOP_FOREGROUND_REMOVE) } catch (error: RuntimeException) { reportLocalFailure(error, announce = false) }
+                    finally { stopSelf() }
+                    platformDestroyed.await();if(app.calls.service===this@BeaconCallService) { app.calls.updateFrom(this@BeaconCallService) { it.copy(state="idle") };app.calls.service=null };mediaThread.quitSafely();destroyed.complete(Unit)
                 } else {
                     retainedCameraWarning=true
-                    ServiceCompat.startForeground(this@BeaconCallService,NOTIFICATION,notification(),
-                        (if(android.os.Build.VERSION.SDK_INT>=30&&!captureReleased&&cameraCaptureAttempted) ServiceInfo.FOREGROUND_SERVICE_TYPE_CAMERA else 0) or (if(!captureReleased&&screenCaptureAttempted) ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION else 0) or (if(android.os.Build.VERSION.SDK_INT>=30&&!audioReleased) ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE else ServiceInfo.FOREGROUND_SERVICE_TYPE_PHONE_CALL))
+                    val warning = notification()
+                    try {
+                        ServiceCompat.startForeground(this@BeaconCallService,NOTIFICATION,warning,
+                            (if(android.os.Build.VERSION.SDK_INT>=30&&!captureReleased&&cameraCaptureAttempted) ServiceInfo.FOREGROUND_SERVICE_TYPE_CAMERA else 0) or (if(!captureReleased&&screenCaptureAttempted) ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION else 0) or (if(android.os.Build.VERSION.SDK_INT>=30&&!audioReleased) ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE else ServiceInfo.FOREGROUND_SERVICE_TYPE_PHONE_CALL))
+                    } catch (error: RuntimeException) { reportLocalFailure(error, announce = false) }
                 }
             }
         }
     } }
     private fun notification(starting: Boolean = false): Notification {
         val nm = getSystemService(NotificationManager::class.java)
-        nm.createNotificationChannel(NotificationChannel(CHANNEL, "Beacon calls", NotificationManager.IMPORTANCE_LOW))
+        nm.createNotificationChannel(NotificationChannel(CHANNEL, dev.hermes.android.push.serviceText(this, "Beacon calls"), NotificationManager.IMPORTANCE_LOW))
         val state=app.calls.state.value
         val open = openCallIntent(state.callId)
         fun action(name: String, code: Int): PendingIntent {
@@ -1347,24 +1755,26 @@ class BeaconCallService : Service() {
                 .setData(Uri.Builder().scheme("beacon-call").authority(packageName).appendPath(id).appendPath(name).build())
             return PendingIntent.getService(this, code, intent, PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE)
         }
-        val builder = NotificationCompat.Builder(this, CHANNEL).setSmallIcon(R.drawable.ic_beacon_voice)
+        val builder = NotificationCompat.Builder(this, CHANNEL).setSmallIcon(R.drawable.ic_beacon_voice).setColor(BEACON_NOTICE_GOLD)
             .setContentTitle(callText(this, if (retainedCameraWarning) "The call may still be open" else "{0} call", state.callerName))
-            .setContentText(callText(this, if (starting) { if(app.calls.state.value.active) "Connecting to {0}" else "Call cancelled" } else if (retainedCameraWarning) "Stop Beacon in Android to close it."
-                else if (app.calls.state.value.toolApprovals.isNotEmpty()) "Action needs approval. Open Beacon to review."
-                else if (app.calls.state.value.screenStopPending) "Screen may still be shared. Tap to stop."
-                else if (app.calls.state.value.screenSharing) "Screen sharing with {0}"
-                else if (app.calls.state.value.cameraStopPending) "Camera may still be on. Tap to stop."
-                else if (muted) "Microphone muted" else if (state.state == "connecting" || state.state == "reconnecting") "Connecting to {0}"
-                else if (state.remoteSpeaking || state.state == "speaking") "{0} is speaking" else "Listening to you", state.callerName))
+            .setContentText(callText(this, callNotificationLine(state, starting, retainedCameraWarning, muted), state.callerName))
             .setContentIntent(open).setOngoing(true).setCategory(if (retainedCameraWarning) NotificationCompat.CATEGORY_ERROR else NotificationCompat.CATEGORY_CALL)
             .setOnlyAlertOnce(true).setVisibility(NotificationCompat.VISIBILITY_PRIVATE)
-            .setPublicVersion(NotificationCompat.Builder(this,CHANNEL).setSmallIcon(R.drawable.ic_beacon_notification).setContentTitle(callText(this, "{0} call", state.callerName)).setContentText(callText(this, "Tap to return to your call")).build())
+            .setPublicVersion(NotificationCompat.Builder(this,CHANNEL).setSmallIcon(noticeBadgeIcon("call")).setColor(BEACON_NOTICE_GOLD).setContentTitle(callText(this, "{0} call", state.callerName)).setContentText(callText(this, "Tap to return to your call")).build())
         if (!retainedCameraWarning && !starting) {
-            builder.setStyle(NotificationCompat.CallStyle.forOngoingCall(callerPerson(this, state.callerName.ifBlank { dev.hermes.android.data.currentAssistantName }),action(HANGUP,23)))
-                .addAction(0, callText(this, if (muted) "Unmute" else "Mute"), action(MUTE, 22))
-            builder.setShowWhen(false)
-            if(android.os.Build.VERSION.SDK_INT>=36) builder.setRequestPromotedOngoing(true).setShortCriticalText(state.chipLabel())
+            builder.setStyle(NotificationCompat.CallStyle.forOngoingCall(callerPerson(this, state.assistant),action(HANGUP,23)))
+                // On the locked phone Resume asks for the unlock first. Before Android 12 a button cannot ask for it itself.
+                .addAction(NotificationCompat.Action.Builder(0, callText(this, state.muteLabel()), when {
+                    !state.held -> action(MUTE, 22)
+                    android.os.Build.VERSION.SDK_INT >= 31 -> action(RESUME, 22)
+                    else -> PendingIntent.getActivity(this, 25, dev.hermes.android.assist.AssistUnlockActivity.resume(this), PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE)
+                }).setAuthenticationRequired(state.held).build())
+            if(android.os.Build.VERSION.SDK_INT>=36) {
+                builder.setRequestPromotedOngoing(true)
+                state.chipText()?.let { builder.setShortCriticalText(callText(this, it)) }
+            }
         }
+        applyCallNotificationClock(state, { builder.setWhen(it) }, { builder.setUsesChronometer(it) }, { builder.setShowWhen(it) })
         if (!retainedCameraWarning && !starting && (app.calls.state.value.screenSharing || app.calls.state.value.screenStopPending)) builder.addAction(0,callText(this, "Stop sharing screen"),action(STOP_SCREEN,24))
         return builder.build()
     }
@@ -1373,37 +1783,64 @@ class BeaconCallService : Service() {
             .addFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP),PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE)
     internal fun refreshToolNotification() = updateToolNotification()
 
+    /** 501: posted until the shade shows it; every look builds it from the call's state of that moment. */
     private fun updateToolNotification() {
+        var first = true
+        dev.hermes.android.push.untilShown { postToolNotification(first).also { first = false } }
+    }
+
+    private fun postToolNotification(first: Boolean): Boolean {
+        // A later look of a call that is over must not touch the next call's notice.
+        if (app.calls.service.let { it != null && it !== this }) return false
         val state=app.calls.state.value
         val manager=getSystemService(NotificationManager::class.java)
         // The card on screen (the call screen or the assistant overlay) is the approval; a notification beside it would be a second window.
         // An approval with no card on screen, whatever else is in front, gets the notification.
         val request=approvalNeedingNotification(state.toolApprovals,app.calls::approvalCardOnScreen)
-        if(closed.get()||!state.active||request==null) { manager.cancel(TOOL_NOTIFICATION);return }
-        dev.hermes.android.push.ensureActivityChannels(manager)
-        val channel=dev.hermes.android.push.promptNotificationChannel(manager)
-        // A phone request reads as its card; its tools that open another app can only be approved on the call screen, in front.
-        val details=request.phone?.let { listOf(it.action,it.target,it.details,it.preview).filter(String::isNotBlank).joinToString("\n") } ?: "${request.toolName}\n${request.arguments}"
+        if(closed.get()||!state.active||request==null) { manager.cancel(TOOL_NOTIFICATION);return false }
+        dev.hermes.android.push.ensureActivityChannels(manager, this)
+        val channel=dev.hermes.android.push.promptNotificationChannel(manager, this)
+        // 420: a localized action and its service, with up to three short lines from the card's summary.
+        val notice=callApprovalNotice(request) { dev.hermes.android.push.serviceText(this, it) }
+        val locked = LockLeaveStore.dueNow(this)
+        val covered = locked || dev.hermes.android.push.promptTextAllowed == false
+        val shownTitle = if (covered) callText(this, "{0} needs permission", state.callerName) else notice.title
+        val shownText = when {
+            locked -> callText(this, "Unlock to review the request")
+            covered -> dev.hermes.android.push.serviceText(this, "Open Beacon to review this request.")
+            else -> notice.lines.joinToString("\n")
+        }
         val needsScreen=dev.hermes.android.phone.PhoneTools.launchesApp(request.toolName)
         val open=openCallIntent(state.callId)
-        val builder=NotificationCompat.Builder(this,channel).setSmallIcon(R.drawable.ic_beacon_notification)
-            .setContentTitle("Beacon needs permission").setContentText(dev.hermes.android.push.boundedNotificationText(details,640,preserveWhitespace=true))
-            .setStyle(NotificationCompat.BigTextStyle().bigText(dev.hermes.android.push.boundedNotificationText(details,640,preserveWhitespace=true)))
+        val builder=NotificationCompat.Builder(this,channel).setSmallIcon(noticeBadgeIcon("prompt")).setColor(BEACON_NOTICE_GOLD)
+            .setContentTitle(shownTitle).setContentText(shownText)
+            .setStyle(NotificationCompat.BigTextStyle().bigText(shownText))
             .setContentIntent(open).setOngoing(true).setOnlyAlertOnce(true).setVisibility(NotificationCompat.VISIBILITY_PRIVATE)
-            .setCategory(NotificationCompat.CATEGORY_STATUS).setTimeoutAfter(300_000)
-            .setPublicVersion(NotificationCompat.Builder(this,channel).setSmallIcon(R.drawable.ic_beacon_notification).setContentTitle("Beacon needs permission").setContentText("Unlock to review the request").build())
-        if(android.os.Build.VERSION.SDK_INT>=36) builder.setRequestPromotedOngoing(true).setShortCriticalText("Review")
+            .setCategory(NotificationCompat.CATEGORY_STATUS).setTimeoutAfter(300_000).quietly(false)
+            .setPublicVersion(NotificationCompat.Builder(this,channel).setSmallIcon(noticeBadgeIcon("prompt")).setColor(BEACON_NOTICE_GOLD).setContentTitle(callText(this, "{0} needs permission", state.callerName)).setContentText(callText(this, "Unlock to review the request")).build())
+        if(android.os.Build.VERSION.SDK_INT>=36) builder.setRequestPromotedOngoing(true).setShortCriticalText(callText(this, "Review"))
         fun answer(approved:Boolean) {
             val action=if(approved) TOOL_ALLOW else TOOL_DENY
             val intent=Intent(this,BeaconCallService::class.java).setAction(action).putExtra(EXTRA_CALL_ID,state.callId)
                 .putExtra("request",request.requestId).putExtra("proposal",request.proposalId)
                 .setData(Uri.Builder().scheme("beacon-call").authority(packageName).appendPath(state.callId).appendPath(request.requestId).appendPath(request.proposalId).appendPath(action).build())
-            builder.addAction(NotificationCompat.Action.Builder(0,if(approved) "Allow once" else "Deny",PendingIntent.getService(this,0,intent,PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE)).setAuthenticationRequired(true).build())
+            builder.addAction(NotificationCompat.Action.Builder(0,callText(this,if(approved) "Allow once" else "Deny"),PendingIntent.getService(this,0,intent,PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE)).setAuthenticationRequired(true).build())
         }
-        // A shortened command must be reviewed in full before it can be approved.
-        if(details.length<=640&&!needsScreen) answer(true) else builder.addAction(0,"Review request",open)
-        answer(false)
-        try { manager.notify(TOOL_NOTIFICATION,builder.build()) } catch (_: SecurityException) { }
+        // A request the notice does not show in full is reviewed in the app before it can be allowed, and a tool that opens another app
+        // only on the call screen; the notice knows which it is, because three lines of 96 characters can never add up to a count.
+        if (covered) builder.addAction(0, callText(this, "Review request"), open)
+        else {
+            if(mayAllowFromTheShade(notice,needsScreen)) answer(true) else builder.addAction(0,callText(this, "Review request"),open)
+            answer(false)
+        }
+        builder.addExtras(android.os.Bundle().apply { putString("beacon_call_request", "${request.requestId}/${request.proposalId}") })
+        val built=builder.build()
+        // Already shown as it should be: a later look posts nothing. The first always posts, since a cancel Android has not
+        // carried out yet still lists the old notice.
+        fun Notification.face() = listOf(extras.getCharSequence(Notification.EXTRA_TITLE)?.toString(), extras.getCharSequence(Notification.EXTRA_TEXT)?.toString(),
+            extras.getString("beacon_call_request")) + actions?.map { it.title.toString() }.orEmpty()
+        if (!first && manager.activeNotifications.any { it.id == TOOL_NOTIFICATION && it.tag == null && it.notification.face() == built.face() }) return false
+        return try { manager.notify(TOOL_NOTIFICATION, built); true } catch (_: SecurityException) { false }
     }
     override fun onDestroy() {
         hangup()
@@ -1416,6 +1853,7 @@ class BeaconCallService : Service() {
         const val START = "hermes.call.START"
         const val HANGUP = "hermes.call.HANGUP"
         const val MUTE = "hermes.call.MUTE"
+        const val RESUME = "hermes.call.RESUME"
         const val STOP_SCREEN = "hermes.call.STOP_SCREEN"
         const val TOOL_ALLOW = "hermes.call.TOOL_ALLOW"
         const val TOOL_DENY = "hermes.call.TOOL_DENY"
@@ -1425,5 +1863,3 @@ class BeaconCallService : Service() {
         const val NOTIFICATION = 41
     }
 }
-
-

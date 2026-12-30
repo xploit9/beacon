@@ -1,13 +1,10 @@
 package dev.hermes.android.uiux.drawer
 
-import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.rounded.Terminal
 import dev.hermes.android.core.json
 import dev.hermes.android.core.string
 import dev.hermes.android.ui.ConversationStrings
 import dev.hermes.android.ui.SlashCommandStrings
 import dev.hermes.android.ui.mobileSlashCommands
-import dev.hermes.android.ui.slashCommandIcon
 import dev.hermes.android.ui.slashCommandText
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -30,17 +27,19 @@ class SlashCommandsDrawerTest {
         assertEquals(listOf("new", "save", "retry", "/clear"), shown.map { it.string("name") })
     }
 
-    @Test fun noRowKeepsUsageOrParentheticalMechanics() {
+    @Test fun usageSyntaxIsRemovedButParentheticalProseStays() {
         val raw = listOf(
             described("alpha", "Do the alpha thing (usage: /alpha [name])"),
             described("beta", "Do the beta thing (see docs) (alias: b)"),
             described("gamma", "Do the gamma thing (usage: /gamma [option (optional)])"),
             described("delta", "Do the delta thing (usage: /delta [argu"),
             described("epsilon", "(usage: /epsilon)"),
+            described("flag", "Show the options --all"),
+            described("bare", "/bare [name] <target>"),
+            described("flagged", "/flagged [name] --all"),
         )
         val shown = mobileSlashCommands(raw).map { it.string("description") }
-        assertEquals(listOf("Do the alpha thing", "Do the beta thing", "Do the gamma thing", "Do the delta thing", "(usage: /epsilon)"), shown)
-        assertTrue(shown.dropLast(1).none { "(" in it || "usage" in it })
+        assertEquals(listOf("Do the alpha thing", "Do the beta thing (see docs) (alias: b)", "Do the gamma thing", "Do the delta thing", "", "Show the options", "", ""), shown)
     }
 
     @Test fun anUnknownCommandKeepsHermesWordsAndTheSameObject() {
@@ -49,10 +48,10 @@ class SlashCommandsDrawerTest {
         assertEquals("Summon the zeta helper", slashCommandText("zeta", "Summon the zeta helper"))
     }
 
-    @Test fun terminalOnlyCommandsAreStillLeftOut() {
+    @Test fun theDrawerUsesGatewayAvailability() {
         val shown = mobileSlashCommands(listOf(
             described("redraw", "Redraw the screen"),
-            described("skin", "Change the skin (CLI only)"),
+            described("skin", "Change the skin").put("runs", false),
             described("help", "Show available commands"),
         ))
         assertEquals(listOf("help"), shown.map { it.string("name") })
@@ -63,14 +62,6 @@ class SlashCommandsDrawerTest {
         val original = described("new", "Start a new session (usage: /new)")
         mobileSlashCommands(listOf(original))
         assertEquals("Start a new session (usage: /new)", original.string("description"))
-    }
-
-    @Test fun everyRowHasAnIconAndTheUnknownOnesShareTheTerminalMark() {
-        assertSame(Icons.Rounded.Terminal, slashCommandIcon("zeta"))
-        assertSame(Icons.Rounded.Terminal, slashCommandIcon("/anything-else"))
-        val known = listOf("new", "clear", "history", "save", "retry", "undo", "title", "branch", "compress", "stop", "status", "model", "usage", "queue", "background", "reasoning", "skills", "tools")
-        assertTrue(known.all { slashCommandIcon(it) !== Icons.Rounded.Terminal })
-        assertSame(slashCommandIcon("new"), slashCommandIcon("/new"))
     }
 
     @Test fun theShortTextsAreInTheTranslatedStringList() {

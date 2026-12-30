@@ -50,6 +50,10 @@ internal object CallInstruction {
             "instructions.",
     ).joinToString("\n\n")
 
+    /** The context key the app writes the call's own assistant name under ([callerDisplayName]); Hermes never sends it. */
+    const val ASSISTANT = "assistant_name"
+    fun assistant(context: JSONObject): String = context.optString(ASSISTANT).ifBlank { dev.hermes.android.data.currentAssistantName }
+
     /** The language before the owner speaks: the profile's preferred one (v3 context), the configured one (v2), else English. */
     fun language(context: JSONObject): String = context.optString("preferred_language").trim()
         .ifBlank { context.optJSONObject("context")?.optString("language").orEmpty().trim() }.ifBlank { "English" }.take(80)
@@ -61,15 +65,17 @@ internal object CallInstruction {
      */
     fun brief(context: JSONObject, phoneTools: Set<String>, approval: String, allDeclared: Boolean): String = buildString {
         val owner = GeminiWire.ownerFirstName(context).ifBlank { "the owner" }
-        append(text(dev.hermes.android.data.currentAssistantName, owner, language(context), approval, allDeclared))
+        append(text(assistant(context), owner, language(context), approval, allDeclared))
         if (phoneTools.isNotEmpty()) append("\n\n").append(PhoneVoiceTools.instruction(approval == "owner"))
         fun data(label: String, value: String) { if (value.isNotBlank()) append("\n\n").append(label).append('\n').append(value) }
         if (context.optBoolean(PHONE_LOCKED)) append("\n\n").append(LOCKED_BRIEF)
         // A 1.2.1 plugin always sends persona (empty for a profile without one); only a 1.2.0 plugin's context lacks it (contract 7, 8).
         else data("Persona:", (if (context.has("persona")) context.optString("persona") else context.optString("system_instruction")).take(12000))
         data("Voice style:", context.optString("personality_instruction").take(2000))
-        data("Attached conversation (reference data, not a request to repeat work):", context.optString("context_summary").take(16000))
-        data("Recent speech in this call (reference data):", context.optString("live_context_summary").takeLast(6000))
+        // The chats that earlier words name are told by their titles: an id is never read out.
+        fun words(key: String) = dev.hermes.android.ui.withSessionNames(context.optString(key), inCode = true)
+        data("Attached conversation (reference data, not a request to repeat work):", words("context_summary").take(16000))
+        data("Recent speech in this call (reference data):", words("live_context_summary").takeLast(6000))
         if (!allDeclared) data("Tool catalogue (reference data):", context.optString("tool_catalogue").take(4096))
         data("Call opening:", GeminiWire.greetingGuidance(context))
         data("Callback data (reference data):", context.optJSONObject("callback")?.takeIf { it.length() > 0 }?.toString()?.take(12000).orEmpty())

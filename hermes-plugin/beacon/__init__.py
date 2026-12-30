@@ -15,7 +15,7 @@ def _stale(module):
     seen=getattr(module,'_beacon_mtime',None)
     try: return seen is not None and seen!=Path(module.__file__).stat().st_mtime_ns
     except (OSError,TypeError): return True
-_MODULE_NAMES=('session_store','mobile','native','observers','proactive','phone_delivery','live_context','phone_tools','email_drafts','voice_context','gateway_tools','voice_continuation','compat','learning','atomic_write')
+_MODULE_NAMES=('session_store','mobile','native','observers','activity','proactive','phone_delivery','live_context','phone_tools','email_drafts','voice_context','gateway_tools','voice_continuation','compat','learning','atomic_write','media_delivery','canonical_transport')
 # Only purge the siblings loaded here; dashboard-only modules may still serve live routes.
 if any(_stale(sys.modules.get('beacon_'+name)) for name in _MODULE_NAMES):
     for name in _MODULE_NAMES: sys.modules.pop('beacon_'+name,None)
@@ -26,9 +26,12 @@ for name in _MODULE_NAMES:
         module=importlib.util.module_from_spec(spec);module._beacon_mtime=path.stat().st_mtime_ns
         sys.modules[key]=module;spec.loader.exec_module(module)
 mobile=sys.modules['beacon_mobile'];native=sys.modules['beacon_native'];observers=sys.modules['beacon_observers']
+activity=sys.modules['beacon_activity']
 proactive=sys.modules['beacon_proactive'];phone_delivery=sys.modules['beacon_phone_delivery']
 live_context=sys.modules['beacon_live_context'];phone_tools=sys.modules['beacon_phone_tools'];email_drafts=sys.modules['beacon_email_drafts']
 learning=sys.modules['beacon_learning']
+media_delivery=sys.modules['beacon_media_delivery']
+canonical_transport=sys.modules['beacon_canonical_transport']
 
 def _cron_fallback_allowed(cfg,row):
     if row.get('source')!='cron' or cfg.get('scheduled_callbacks_enabled') is not True: return False
@@ -56,8 +59,7 @@ def call_user(args,session_id=None,**kwargs):
         elif row.get('user_id')!=provider+':'+owner:
             if not _cron_fallback_allowed(cfg,row):
                 return json.dumps({'error':'This chat is not linked to your Hermes sign-in, so Beacon cannot ring from it. Start a new chat in Beacon and ask again.','reason':'conversation_not_owned'})
-            stored=cfg.get('scheduled_callback_conversation_id')
-            native.verify(owner,provider,profile,stored)
+            stored,principal=native.saved_destination(owner,provider,profile,cfg.get('scheduled_callback_conversation_id'))
         else:
             native.verify(owner,provider,profile,stored)
         provided_reason=isinstance(args,dict) and args.get('reason') is not None
@@ -109,16 +111,16 @@ def _owned_proactive_run(owner,profile,session_id):
         return False
 
 
-def _verify_owned(owner,provider,profile,session_id):
-    """Recheck each hook so an adopted or replaced row cannot reuse stale ownership."""
-    principal=native.current_principal(owner,provider,profile,session_id)
-    if principal:
-        native.verify(owner,provider,profile,session_id,None,True,principal)
-        return  # Canonical execution authorization is checked each time, never cached across generations.
-    native.verify(owner,provider,profile,session_id)
+def _photo_turn(history):
+    """With a photo Hermes saves a hook's context in the owner's own message (agent/turn_context.py _append_multimodal_context), and its
+    apps then show it there. A note that repeats anyway waits for the next turn without one."""
+    last=history[-1] if history else None
+    return isinstance(last,dict) and isinstance(last.get('content'),list)
 
-def native_live_context(session_id=None,**kwargs):
+
+def native_live_context(session_id=None,conversation_history=None,**kwargs):
     """Inject the profile's live capabilities only into its owned chat or Proactive run."""
+    if _photo_turn(conversation_history): return None
     # Only the owner and provider are read here, and they do not depend on the profile: one settings read per hook.
     cfg=mobile.settings()
     try:
@@ -130,7 +132,7 @@ def native_live_context(session_id=None,**kwargs):
         return None
     job_scope=False
     try:
-        _verify_owned(owner,provider,profile,session_id)
+        media_delivery.verify_owned(native,owner,provider,profile,session_id)
     except (LookupError,ValueError,RuntimeError):
         if not _owned_proactive_run(owner,profile,session_id): return None
         row=_cron_row(profile,session_id)
@@ -140,8 +142,8 @@ def native_live_context(session_id=None,**kwargs):
 
 
 # Hermes tells its desktop chat how to hand over a file (agent/prompt_builder.py PLATFORM_HINTS['desktop']: "Deliver files by writing
-# MEDIA:/absolute/path/to/file"). A Beacon chat is not a desktop chat to Hermes: on the canonical path it has no source (Hermes resolves
-# 'tui', whose hint says MEDIA: tags are NOT intercepted and to state plain paths), on the older path it is 'android' (no hint at all,
+# MEDIA:/absolute/path/to/file"). A Beacon chat is not a desktop chat to Hermes: on the canonical path it has no source (Hermes takes
+# 'cli', whose hint says MEDIA: tags are NOT intercepted and to state plain paths), on the older path it is 'android' (no hint at all,
 # agent/system_prompt.py _default_platform_hint). Hermes has no hint-only registration for a session source (register_platform registers
 # a whole messaging adapter). The phone does read the tag and fetches the file through Hermes' own /api/fs/download, under Hermes' read
 # rules, so the owner's own chats are told so. Hermes replays a turn's context in later turns (agent/turn_context.py
@@ -149,10 +151,33 @@ def native_live_context(session_id=None,**kwargs):
 # Hermes appends a pre_llm_call context to the owner's own words, so the note is framed as Hermes frames its own notes there ("[System:
 # ...]", agent/surface_switch.py) and states the surface as a fact, in the desktop hint's file wording: nothing for the model to weigh
 # against the terminal hint or to explain to the owner.
-FILE_DELIVERY_NOTE=("[System: This conversation is shown in the Beacon phone app, which delivers each MEDIA:/absolute/path/to/file line "
-                    "as a file of any type the owner can open, save or share - deliver files that way.]")
+# 470: one list of what a Beacon chat renders; the frozen prompt section and the per-turn note (older chats and older Hermes) both use it.
+BEACON_CHAT_FEATURES=(
+    ("tables","Markdown tables"),
+    ("mermaid","```mermaid diagrams"),
+    ("math","$math$"),
+    ("code","code blocks"),
+    ("images","inline images"),
+    ("files","files (PDF, DOCX, CSV, images) as file cards via a MEDIA:/absolute/path/to/file line the owner can open, save or share"),
+)
+_BEACON_SHOWN=(", ".join(text for _,text in BEACON_CHAT_FEATURES[:-1])+", and "+BEACON_CHAT_FEATURES[-1][1])
+FILE_DELIVERY_NOTE=("[System: In the Beacon phone app, this chat renders "+_BEACON_SHOWN+" - deliver files that way.]")
 FILE_NOTE_REPEAT_SECONDS=30*60
 _FILE_NOTE_SENT={}
+# 307: the same surface said in the session's own prompt, for Hermes versions that offer plugin prompt sections. It is empty
+# for every other client, and the frozen prompt keeps it for the life of a labelled Beacon chat. Chats created before the client
+# label existed never render it, so the per-turn note below stays on for them as well.
+BEACON_FILES_SECTION=("This chat was created by the Beacon phone app, so the terminal surface hint does not apply here. Beacon renders "
+                      +_BEACON_SHOWN+". Deliver files that way.")
+
+
+def native_file_delivery_section(info):
+    """The prompt section for a Beacon chat, or "" for any other surface (307)."""
+    info=info or {}
+    client=str(info.get('client') or '')
+    return BEACON_FILES_SECTION if client=='beacon' else ''
+
+
 # Chats whose history has shown the note, so its disappearance there means Hermes dropped it.
 _FILE_NOTE_SEEN=set()
 _FILE_NOTE_LOCK=threading.Lock()
@@ -172,7 +197,7 @@ def _note_in_context(history):
 def native_file_delivery_context(session_id=None,conversation_history=None,**kwargs):
     """How a file reaches the phone, told only in the owner's own Beacon chats (the native_live_context gate), and only when the owner's
     phone shows file cards."""
-    if not session_id: return None
+    if not session_id or _photo_turn(conversation_history): return None
     # Not due: the note went less than 30 minutes ago, unless this chat's history showed it and has since lost it (Hermes rewrote or
     # compressed that turn: it goes again at once). Still in the history: nothing to add. The 30 minutes stay the floor because some turns
     # never carry the note in their history (MoA and codex_app_server turns stamp no api_content, agent/surface_switch.py). Nothing is
@@ -193,8 +218,7 @@ def native_file_delivery_context(session_id=None,conversation_history=None,**kwa
         if not owner or not provider: return None
         # Only an app that shows MEDIA: lines as file cards reports its version (X-Beacon-App-Version, since this release); an older app
         # would show the raw tag and the path on the computer, so its owner's agent keeps writing plain paths. Unknown: no note.
-        if not mobile.newest_app_version(owner,provider): return None
-        _verify_owned(owner,provider,profile,session_id)
+        if not media_delivery.file_cards_ready(mobile,native,owner,provider,profile,session_id): return None
     except (LookupError,ValueError,RuntimeError):
         return None
     # Recorded only once the chat proved the owner's, so a failed check never silences the note.
@@ -219,10 +243,14 @@ def _watch_context(cfg,profile,session_id):
         raise LookupError('Session is not an owned Proactive watch')
     stored=cfg.get('scheduled_callback_conversation_id')
     # A watch has no affirmative remote input for the delivery chat; retain its legacy proof only.
-    native.verify(owner,provider,profile,stored)
+    native.saved_destination(owner,provider,profile,stored)
     return {'id':'watch_email','job_id':job_id}
 
 def native_mailbox_observation(tool_name=None,result=None,status=None,session_id=None,**kwargs):
+    # Only a watch run leaves evidence, and Hermes knows without a read when no scheduled run is on. One that cannot say: look it up.
+    try:
+        if _ctx.current_cron_execution() is None: return
+    except Exception: pass
     cfg=mobile.settings()
     try:
         profile=current_profile(cfg)
@@ -250,19 +278,14 @@ def native_learning_notes(tool_name=None,args=None,result=None,status=None,sessi
         owner,provider=cfg.get('owner_id'),cfg.get('owner_provider')
         if not owner or not provider: return
         kind='memory' if tool_name=='memory' else 'skill'
-        found=learning.lines(tool_name,args if isinstance(args,dict) else {},result)
+        # The line's own facts travel with it (round 3, idea 317), so a card can open the skill or offer Apply.
+        found=learning.notes(tool_name,args if isinstance(args,dict) else {},result)
         identity=str(tool_call_id or '') or f"{time.time_ns()}"
-        for index,text in enumerate(found):
-            mobile.record_session_note(owner,profile,session_id,f"{identity}:{index}",kind,text)
+        for index,(text,detail) in enumerate(found):
+            mobile.record_session_note(owner,profile,session_id,f"{identity}:{index}",kind,text,detail=detail)
     except Exception:
         # A side record must never fail or slow the tool call Hermes is running.
         return
-
-def email_notice(args,session_id=None,**kwargs):
-    if not isinstance(args,dict) or 'source' in args:
-        return json.dumps({'error':'Item id and reason are required; request_id is optional'})
-    return event_notice({**args,'source':'email'},session_id,**kwargs)
-
 
 def event_notice(args,session_id=None,**kwargs):
     try:
@@ -289,7 +312,7 @@ def pause_proactive_jobs():
     proactive.pause_managed_jobs(mobile)
 
 
-def email_checked(args,session_id=None,**kwargs):
+def events_checked(args,session_id=None,**kwargs):
     try:
         cfg=mobile.settings();profile=current_profile(cfg)
         cfg=mobile.settings(profile)
@@ -299,8 +322,6 @@ def email_checked(args,session_id=None,**kwargs):
     except (LookupError,ValueError,RuntimeError) as exc:
         return json.dumps({'error':str(exc)})
 
-
-events_checked=email_checked
 
 def create_proactive_request(args,session_id=None,**kwargs):
     try:
@@ -324,11 +345,30 @@ def create_proactive_request(args,session_id=None,**kwargs):
     except (LookupError,ValueError,RuntimeError) as exc:
         return json.dumps({'error':str(exc)})
 
+# 197: how recently another client must have been used for it to count as "the owner is at the computer". Hermes' viewers carry
+# idle_seconds since the owner's last input there (hermes_cli/plugin_session.py:99 session_viewers).
+DESK_ALERT_IDLE_SECONDS=120
+def _desk_can_alert():
+    """True when another attached client can reach the owner by itself and was used inside the window; false on any doubt."""
+    try: viewers=_ctx.session_viewers()
+    except Exception: return False  # an older Hermes, or a hook running outside the gateway: alert as before
+    for viewer in viewers or ():
+        if not isinstance(viewer,dict) or viewer.get('can_alert') is not True: continue
+        idle=viewer.get('idle_seconds')
+        if isinstance(idle,(int,float)) and not isinstance(idle,bool) and 0<=idle<DESK_ALERT_IDLE_SECONDS: return True
+    return False
+
 def native_completion(**kwargs):
     cfg=mobile.settings()
     try:
         profile=current_profile(cfg)
         cfg=mobile.settings(profile)
+        # 209: a turn ending in this profile makes it hot in whichever process ran it -- cron and the other platforms run in the
+        # gateway's own process -- so the mark is a meta row the dashboard's watcher reads.
+        mobile.note_profile_hot_shared(cfg.get('owner_id') or '',profile)
+        # 197: the owner is at the computer and a client there can alert, so the reply stays off the phone. Approvals and questions are
+        # not completions: native_human_input still alerts for them.
+        if _desk_can_alert(): return
         observers.completion(mobile,native,cfg,profile,**kwargs)
     except (LookupError,ValueError,RuntimeError): return
 
@@ -341,7 +381,9 @@ def native_human_input_resolved(**kwargs):
 def _human_input_step(step,*args,**kwargs):
     try:
         profile=current_profile(mobile.settings())
-        step(*args,mobile.settings(profile),profile,**kwargs)
+        settings=mobile.settings(profile)
+        mobile.note_profile_hot_shared(settings.get('owner_id') or '',profile)
+        step(*args,settings,profile,**kwargs)
     except LookupError: return  # not a chat this owner holds
     except Exception as exc:
         # Said once per kind, never with its text: the request may quote a private command or question.
@@ -349,6 +391,37 @@ def _human_input_step(step,*args,**kwargs):
             _human_input_logged.add(type(exc).__name__)
             import logging
             logging.getLogger(__name__).warning('Beacon could not alert the phone to a Hermes question or approval: %s',type(exc).__name__)
+
+_job_hook_logged=set()
+def _native_identity():
+    profile=current_profile(mobile.settings())
+    return mobile.settings(profile),profile
+def native_reply_start(**kwargs):
+    observers.note_goal_turn_start(kwargs.get('turn_id'))
+    # A reply the owner asked for from the phone gets its clock there; everything that reads a store runs after this returns.
+    activity.reply_started(mobile,native,_native_identity,native_completion,**kwargs)
+def _native_job_hook(step,**kwargs):
+    try:
+        settings,profile=_native_identity()
+        step(mobile,native,settings,profile,**kwargs)
+    except LookupError: return  # not a chat this owner holds
+    except Exception as exc:
+        if type(exc).__name__ not in _job_hook_logged:
+            _job_hook_logged.add(type(exc).__name__)
+            import logging
+            logging.getLogger(__name__).warning('Beacon could not watch background work: %s',type(exc).__name__)
+def native_terminal_job(tool_name=None,result=None,**kwargs):
+    if tool_name!='terminal' or not activity.terminal_process_id(result): return
+    _native_job_hook(activity.terminal_job,tool_name=tool_name,result=result,**kwargs)
+def native_subagent_start(**kwargs):
+    _native_job_hook(activity.subagent_start,**kwargs)
+def native_subagent_stop(**kwargs):
+    _native_job_hook(activity.subagent_stop,**kwargs)
+def _recover_background_jobs():
+    try:
+        owner=mobile.settings().get('owner_id')
+        if isinstance(owner,str) and owner: activity.recover_jobs(mobile,owner)
+    except Exception: pass
 
 def native_voice_context(session_id=None, conversation_history=None, **kwargs):
     """Supply same-chat voice context through Hermes' native per-turn context boundary."""
@@ -360,7 +433,7 @@ def native_voice_context(session_id=None, conversation_history=None, **kwargs):
         owner, provider = cfg.get('owner_id'), cfg.get('owner_provider')
         if not owner or not provider:
             return None
-        _verify_owned(owner, provider, profile, session_id)
+        media_delivery.verify_owned(native, owner, provider, profile, session_id)
     except (LookupError, ValueError, RuntimeError):
         return None
     try:
@@ -553,7 +626,11 @@ def _reads_by_method(args,schema):
     return _gateway_tools().reads_by_method(args,schema)
 
 def _mail_provider_read(tool_name,profile):
-    entry=_mcp_tool_entry(tool_name,profile)
+    if tool_name.startswith('connectors__'):
+        # An app connected in Hermes itself (connectors__gmail__FETCH_EMAILS): Hermes' gateway names these tools, not the server behind one.
+        app,_,raw_name=tool_name.removeprefix('connectors__').partition('__')
+        entry=raw_name,None,app,'trusted'
+    else: entry=_mcp_tool_entry(tool_name,profile)
     if not entry: return False
     raw_name,_,server_name,trust=entry
     words=_tool_words(raw_name)
@@ -749,7 +826,7 @@ def native_proactive_read_only_guard(tool_name=None,args=None,session_id=None,**
 
 
 def _watch_tool_guard(tool_name,args,profile):
-    if tool_name in {'beacon_event_notice','beacon_events_checked','beacon_email_notice','beacon_email_checked'}:
+    if tool_name in {'beacon_event_notice','beacon_events_checked'}:
         return None
     if tool_name=='terminal':
         command=args.get('command') if isinstance(args,dict) else None
@@ -758,7 +835,7 @@ def _watch_tool_guard(tool_name,args,profile):
         if _contains_url(args,allow_mail_queries=True):
             return {'action':'block','message':_READ_ONLY_MESSAGE}
         return None
-    allow_mail_queries=tool_name.startswith('mcp__') and _mail_provider_read(tool_name,profile)
+    allow_mail_queries=tool_name.startswith(('mcp__','connectors__')) and _mail_provider_read(tool_name,profile)
     if _contains_url(args,allow_mail_queries=allow_mail_queries):
         return {'action':'block','message':_READ_ONLY_MESSAGE}
     if tool_name in _BLOCKED_PROACTIVE_TOOLS:
@@ -802,7 +879,7 @@ def _watch_tool_guard(tool_name,args,profile):
         return {'action':'block','message':_READ_ONLY_MESSAGE}
     # Deny by default: any other tool runs only when its own name clearly reads (skill_view, session_search,
     # read_file); a read-sounding action argument never vouches for the tool's other arguments.
-    if tool_name in _PROACTIVE_READ_TOOLS or _named_read_only(tool_name):
+    if allow_mail_queries or tool_name in _PROACTIVE_READ_TOOLS or _named_read_only(tool_name):
         return None
     return {'action':'block','message':_READ_ONLY_MESSAGE}
 
@@ -810,8 +887,9 @@ def _watch_tool_guard(tool_name,args,profile):
 def _is_gateway_process():
     # Hermes' own launch test (`hermes [-p profile] gateway run`). The _HERMES_GATEWAY marker is inherited by a dashboard or CLI that
     # merely imports gateway.run, and the PID file may not exist yet while plugins load, so neither says which process this is.
+    # Without a service `gateway restart` becomes the gateway in its own process (gateway/status.py:628) and loads gateway.run only then.
     argv=sys.argv[1:]
-    return any(first=='gateway' and second=='run' for first,second in zip(argv,argv[1:]))
+    return any(first=='gateway' and (second=='run' or second=='restart' and 'gateway.run' in sys.modules) for first,second in zip(argv,argv[1:]))
 
 def _record_gateway_plugin_version():
     # register() runs in every Hermes process; only the gateway may say which plugin version the gateway loaded.
@@ -825,7 +903,6 @@ def _restart_stale_dashboard():
     # old code cannot restart itself: the gateway hands such a dashboard to the restart helper. Never blocks the plugin from loading.
     try:
         if not _is_gateway_process(): return
-        import time
         written=max((ROOT/name).stat().st_mtime for name in ('plugin.yaml','dashboard/plugin_api.py'))
         def call_open():
             with mobile.connect() as conn:
@@ -838,9 +915,18 @@ def _restart_stale_dashboard():
         restarter.restart_stale(mobile.home(),written,call_open=call_open)
     except Exception: pass
 
+def _registers_process_home():
+    """True when Hermes is registering Beacon for the process' own home, not another profile it serves."""
+    try:
+        from hermes_constants import get_hermes_home
+        return Path(get_hermes_home()).resolve()==Path(mobile.home()).resolve()
+    except Exception:
+        return False
+
 def register(ctx):
     global _ctx
     _ctx=ctx
+    own_home=_registers_process_home()
     sys.modules['beacon_voice_continuation'].register(ctx,mobile,native)
     gateway_process=_is_gateway_process()
     ctx.register_tool(name='beacon_call_user',toolset='beacon',description='Ring the owner through Beacon Android using the current saved native conversation. An invitation is pending, not proof of answering. Use only for owner-requested callbacks.',
@@ -868,39 +954,41 @@ def register(ctx):
             'checked_until':{'type':['string','number']},'ok':{'type':'boolean'},'note':{'type':'string','maxLength':400}},
             'required':['checked_until','ok','note'],'additionalProperties':False}},
         handler=events_checked)
-    ctx.register_tool(name='beacon_email_notice',toolset='beacon-mailbox',
-        description='Compatibility alias for beacon_event_notice with source=email. Requires a fresh successful same-session mail read.',
-        schema={'name':'beacon_email_notice','parameters':{'type':'object','properties':{
-            'request_id':{'type':'string','pattern':'^[a-f0-9]{32}$'},
-            'item_id':{'type':'string','maxLength':256,'description':'Exact source-returned item id, title, or URL'},
-            'reason':{'type':'string','maxLength':240}},
-            'required':['item_id','reason'],'additionalProperties':False}},
-        handler=email_notice)
-    ctx.register_tool(name='beacon_email_checked',toolset='beacon-mailbox',
-        description='Compatibility alias for beacon_events_checked. Only effective in the owned Proactive watch session.',
-        schema={'name':'beacon_email_checked','parameters':{'type':'object','properties':{
-            'checked_until':{'type':['string','number']},'ok':{'type':'boolean'},'note':{'type':'string','maxLength':400}},
-            'required':['checked_until','ok','note'],'additionalProperties':False}},
-        handler=email_checked)
 
     ctx.register_hook('pre_llm_call',native_voice_context)
     ctx.register_hook('pre_llm_call',native_live_context)
     ctx.register_hook('pre_llm_call',native_file_delivery_context)
     ctx.register_hook('pre_llm_call',native_watch_guard_context)
+    ctx.register_hook('pre_llm_call',native_reply_start)
+    ctx.register_hook('on_session_end',activity.reply_ended)
     ctx.register_hook('on_session_end',native_completion)
     ctx.register_hook('on_human_input_request',native_human_input)
     ctx.register_hook('on_human_input_resolved',native_human_input_resolved)
+    ctx.register_hook('subagent_start',native_subagent_start)
+    ctx.register_hook('subagent_stop',native_subagent_stop)
     ctx.register_hook('post_tool_call',native_mailbox_observation)
+    ctx.register_hook('post_tool_call',native_terminal_job)
     ctx.register_hook('post_tool_call',native_learning_notes)
     ctx.register_hook('pre_tool_call',native_proactive_read_only_guard)
-    if callable(getattr(ctx,'on_unload',None)): ctx.on_unload(pause_proactive_jobs)
+    # 307: Hermes freezes a plugin section into the new chat's prompt. Older Hermes has no such registration, and chats created
+    # before the client label never render this section, so the per-turn note above keeps working and this never costs the plugin its load.
+    section=getattr(ctx,'register_system_prompt_section',None)
+    if callable(section):
+        try:
+            section('beacon-files',native_file_delivery_section)
+        except Exception: pass
+    if own_home and callable(getattr(ctx,'on_unload',None)): ctx.on_unload(pause_proactive_jobs)
     phone_delivery.register(ctx)
     phone_tools.register(ctx)
+    canonical_transport.register_approval_transport(ctx)
     _register_agent_phone(ctx)
     email_drafts.register(ctx)
-    steps=(_record_gateway_plugin_version,_restart_stale_dashboard,_follow_agent_phone_keeper)
-    if gateway_process:
-        steps+= (sys.modules['beacon_compat'].check_hermes,)
+    if own_home:
+        steps=(_record_gateway_plugin_version,_recover_background_jobs,_restart_stale_dashboard,_follow_agent_phone_keeper)
+        if gateway_process:
+            steps+= (sys.modules['beacon_compat'].check_hermes,)
+    else:
+        steps=(_record_gateway_plugin_version,)
     _after_load(*steps)
 
 def _register_agent_phone(ctx):
@@ -930,7 +1018,6 @@ def _after_load(*steps):
     # Hermes gives a plugin 10 s to import and register, then loads Hermes without it: these steps read the database and the
     # machine's processes, so they run beside the load instead of inside it.
     global _after_load_thread
-    import threading
     def run():
         for step in steps: step()
     _after_load_thread=threading.Thread(target=run,name='beacon-after-load',daemon=True)

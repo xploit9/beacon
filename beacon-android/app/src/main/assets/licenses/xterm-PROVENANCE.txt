@@ -1,0 +1,11 @@
+@xterm/xterm@5.5.0
+npm integrity: sha512-hqJHYaQb5OptNunnyAnkHyM8aCjZ1MEIDTQu1iIbbTD/xops91NB5yq1ZK/dC2JDbVWtF23zUtl9JE2NqwT87A==
+npm tarball: https://registry.npmjs.org/@xterm/xterm/-/xterm-5.5.0.tgz
+source: package/lib/xterm.js
+local edit: one gitleaks comment inserted inside module 1505: /* gitleaks:allow */ before class i{constructor(). All other bytes match the npm package.
+
+@xterm/addon-fit@0.10.0
+npm integrity: sha512-UFYkDm4HUahf2lnEyHvio51TNGiLK66mqP2JoATy7hRZeXaGMRDr00JiSF7m63vR5WKATF605yEggJKsw0JpMQ==
+npm tarball: https://registry.npmjs.org/@xterm/addon-fit/-/addon-fit-0.10.0.tgz
+source: package/lib/addon-fit.js
+local edit: none; bytes match the npm package.

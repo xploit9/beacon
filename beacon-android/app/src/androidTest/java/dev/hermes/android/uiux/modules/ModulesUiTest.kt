@@ -39,7 +39,7 @@ class ModulesUiTest {
     private fun showSpace() = compose.setContent {
         MaterialTheme {
             Column(Modifier.fillMaxSize()) {
-                SharedSpaceChat(state, profiles, onDraft = { state = state.copy(draft = it) }, onSend = { }, onAction = { _, _ -> }, onReviewProfiles = { }) { text, _ -> Text(text) }
+                SharedSpaceChat(state, profiles, onDraft = { state = state.copy(draft = it) }, draftNow = { state.draft }, onSend = { }, onAction = { _, _ -> }, onReviewProfiles = { }) { text, _ -> Text(text) }
             }
         }
     }

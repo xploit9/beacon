@@ -1,8 +1,16 @@
 package dev.hermes.android.phone
 
+import android.content.ContextWrapper
+import dev.hermes.android.core.Scope
+import dev.hermes.android.data.ApiFailure
+import dev.hermes.android.voice.PhoneVoiceBridge
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.asCoroutineDispatcher
+import kotlinx.coroutines.async
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withTimeout
 import org.json.JSONArray
 import org.json.JSONObject
 import org.junit.Assert.assertEquals
@@ -12,6 +20,7 @@ import org.junit.Assert.assertNull
 import org.junit.Assert.assertSame
 import org.junit.Assert.assertTrue
 import org.junit.Test
+import java.util.concurrent.CopyOnWriteArrayList
 
 private typealias Rig2 = Rig
 
@@ -86,8 +95,14 @@ class HermesPhoneRequestsTest {
             decisions += id to approved
             events += "decide:$approved"
         }
+        /** Every answer that was sent, taken or not. */
+        val tries = mutableListOf<Pair<String, JSONObject>>()
+        /** What the plugin says to an answer; 1.2.10 counts it after escaping, as Python's json.dumps writes it. */
+        var refusal: (JSONObject) -> ApiFailure? = { null }
         override suspend fun result(id: String, result: JSONObject) {
             if (failResults > 0) { failResults--; throw java.io.IOException("offline") }
+            tries += id to JSONObject(result.toString())
+            refusal(result)?.let { throw it }
             results += id to result
             events += "result"
         }
@@ -115,9 +130,242 @@ class HermesPhoneRequestsTest {
     private val Rig.events get() = link.events
 
     private fun id(n: Int) = n.toString(16).padStart(32, '0')
-    private fun row(n: Int, tool: String, seconds: Int = 100, args: JSONObject = JSONObject().put("title", "Dentist")) =
+    private fun row(n: Int, tool: String, seconds: Int = 120, args: JSONObject = JSONObject().put("title", "Dentist")) =
         JSONObject().put("id", id(n)).put("tool", tool).put("args", args).put("expires_in_seconds", seconds)
     private fun page(vararg rows: JSONObject) = JSONObject().put("requests", JSONArray(rows.toList()))
+
+    private val signedIn = Scope("https://example.com", "owner", "live")
+
+    private suspend fun Rig.voiceCards(vararg rows: JSONObject): List<HermesPhoneCard> {
+        tools.askActs = false
+        tools.savedContact += "phone_call"
+        link.page = page(*rows)
+        val engine = engine()
+        return engine.refresh().map { HermesPhoneCard(signedIn, it, engine) }
+    }
+
+    private suspend fun Rig.spokenCancel(
+        cards: List<HermesPhoneCard>, arguments: JSONObject = JSONObject(), origin: PhoneOrigin = PhoneOrigin.LiveCall,
+    ): JSONObject {
+        val context = ContextWrapper(null)
+        val bridge = PhoneVoiceBridge(context, origin, account = signedIn, cancelHermesCall = { owner, countdownOnly ->
+            HermesPhoneRequests.cancelCall(context, owner, now = { clockValue[0] }, locked = { !unlocked }, pending = MutableStateFlow(cards),
+                countdownOnly = countdownOnly)
+        })
+        return bridge.call("voice-cancel", "phone_cancel", arguments, {})
+    }
+
+    @Test fun spokenCancelDeniesTheCountdownOnScreenThroughThePluginClaim() = runBlocking {
+        val rig = rig()
+        val card = rig.voiceCards(row(1, "phone_call")).single().let {
+            HermesPhoneCard(signedIn.copy(profile = "hand-over"), it.held, it.engine)
+        }
+        card.showCountdown(true)
+        assertTrue(rig.spokenCancel(listOf(card), JSONObject().put("decision", "approve")).has("error"))
+        assertTrue(rig.link.decisions.isEmpty())
+        assertTrue(rig.spokenCancel(listOf(card)).getBoolean("cancelled"))
+        assertEquals(listOf(id(1) to false), rig.link.decisions)
+        assertEquals("denied", rig.tools.records.single().third)
+        assertFalse(card.answerCountdown())
+        assertFalse(rig.spokenCancel(listOf(card)).getBoolean("cancelled"))
+        assertTrue(rig.tools.runs.isEmpty())
+    }
+
+    @Test fun spokenCancelDeniesTheOnlyWaitingCallEvenWithNoCardOnScreen() = runBlocking {
+        val rig = rig()
+        rig.front = false
+        val card = rig.voiceCards(row(1, "phone_call")).single()
+        assertFalse("nothing is drawn while Beacon is behind another app", card.countdownOnScreen())
+        assertTrue(rig.spokenCancel(listOf(card), origin = PhoneOrigin.Overlay).getBoolean("cancelled"))
+        assertEquals("one deny, for the only call waiting", listOf(id(1) to false), rig.link.decisions)
+        assertFalse("a denied request cannot count down afterwards", card.answerCountdown())
+        assertTrue(rig.tools.runs.isEmpty())
+    }
+
+    @Test fun spokenCancelStopsTheCountdownEvenWhenThePluginCannotBeReached() = runBlocking {
+        val rig = rig()
+        val card = rig.voiceCards(row(1, "phone_call")).single()
+        card.showCountdown(true)
+        rig.link.failDecide = 1
+        assertTrue(rig.spokenCancel(listOf(card)).getBoolean("cancelled"))
+        assertEquals(PhoneOutcome.Retry, card.voiceDeny.value?.outcome)
+        assertFalse("a timer callback arriving before recomposition cannot approve", card.answerCountdown())
+        card.showCountdown(false)
+        assertTrue("the stopped card can be denied when Hermes is reachable", rig.spokenCancel(listOf(card)).getBoolean("cancelled"))
+        assertEquals("exactly one deny reaches Hermes", listOf(id(1) to false), rig.link.decisions)
+        assertTrue(rig.tools.runs.isEmpty())
+    }
+
+    @Test fun aCountdownThatWasNotOnScreenIsOnlyCancelledOnceHermesConfirmsTheDenyAndCanBeTriedAgain() = runBlocking {
+        val rig = rig()
+        val card = rig.voiceCards(row(1, "phone_call")).single()
+        assertFalse("the request has a countdown but no countdown is on screen", card.countdownOnScreen())
+        rig.link.failDecide = 1
+        assertFalse("nothing is cancelled while Hermes has not confirmed the deny", rig.spokenCancel(listOf(card)).getBoolean("cancelled"))
+        assertEquals(PhoneOutcome.Retry, card.voiceDeny.value?.outcome)
+        assertTrue(rig.link.decisions.isEmpty())
+        assertTrue("cancel can be tried again", rig.spokenCancel(listOf(card)).getBoolean("cancelled"))
+        assertEquals("exactly one deny reaches Hermes", listOf(id(1) to false), rig.link.decisions)
+        assertTrue(rig.tools.runs.isEmpty())
+    }
+
+    @Test fun aPlainWaitingCallIsOnlyCancelledOnceHermesConfirmsTheDenyAndCanBeTriedAgain() = runBlocking {
+        val rig = rig()
+        // A call to a number nobody saved: no countdown, so only Hermes' own deny cancels it.
+        val card = rig.voiceCards(row(1, "phone_call")).single().let { HermesPhoneCard(signedIn, it.held.copy(countdown = 0), it.engine) }
+        rig.link.failDecide = 1
+        assertFalse("Hermes was not told, so nothing is cancelled yet", rig.spokenCancel(listOf(card)).getBoolean("cancelled"))
+        assertEquals(PhoneOutcome.Retry, card.voiceDeny.value?.outcome)
+        assertTrue(rig.link.decisions.isEmpty())
+        assertTrue("no countdown was stopped, so cancel can be said again", rig.spokenCancel(listOf(card)).getBoolean("cancelled"))
+        assertEquals("exactly one deny reached Hermes", listOf(id(1) to false), rig.link.decisions)
+        assertFalse(rig.spokenCancel(listOf(card)).getBoolean("cancelled"))
+        assertTrue(rig.tools.runs.isEmpty())
+    }
+
+    @Test fun severalWaitingCallsWithNoneOnScreenDenyNothingAndTheAnswerSaysHowMany() = runBlocking {
+        for (count in listOf(2, 3)) {
+            val rig = rig()
+            val cards = rig.voiceCards(*(1..count).map { row(it, "phone_call") }.toTypedArray())
+            val answer = rig.spokenCancel(cards)
+            assertFalse(answer.getBoolean("cancelled"))
+            assertEquals("$count call requests are waiting, so none was cancelled. Ask the owner to deny the right one on the phone.",
+                answer.getString("message"))
+            assertTrue("none is denied", rig.link.decisions.isEmpty())
+            assertTrue("none counts down when Beacon is opened to deny it", cards.all { it.countdownAnswered })
+            assertTrue(rig.tools.runs.isEmpty())
+        }
+    }
+
+    @Test fun severalWaitingCallsDenyTheOneOnTheScreen() = runBlocking {
+        val rig = rig()
+        val (first, second) = rig.voiceCards(row(1, "phone_call"), row(2, "phone_call", args = JSONObject().put("number", "+15550107")))
+        second.onScreen = true
+        assertFalse("the visible card is plain Allow and Deny", second.countdownOnScreen())
+        assertTrue(rig.spokenCancel(listOf(first, second)).getBoolean("cancelled"))
+        assertEquals("the call the owner can see, not the first one stored", listOf(id(2) to false), rig.link.decisions)
+        assertTrue(rig.tools.runs.isEmpty())
+    }
+
+    @Test fun cancellingOneCallAlsoEndsTheCountdownForTheNextWaitingCall() = runBlocking {
+        val rig = rig()
+        val (first, second) = rig.voiceCards(row(1, "phone_call"), row(2, "phone_call"))
+        first.onScreen = true
+        first.showCountdown(true)
+        assertTrue(rig.spokenCancel(listOf(first, second)).getBoolean("cancelled"))
+        assertEquals(listOf(id(1) to false), rig.link.decisions)
+        assertTrue("the next waiting call cannot later start its countdown", second.countdownAnswered)
+        assertNull("the next waiting call is not denied", second.voiceDeny.value)
+        assertFalse(second.answerCountdown())
+        assertTrue(rig.tools.runs.isEmpty())
+    }
+
+    @Test fun cancellingTheOwnCallKeepsAWaitingHermesCallButItNeverCountsDown() = runBlocking {
+        val rig = rig()
+        val waiting = rig.voiceCards(row(1, "phone_call")).single()
+        val result = HermesPhoneRequests.cancelCall(ContextWrapper(null), signedIn, now = { rig.clockValue[0] }, locked = { false },
+            pending = MutableStateFlow(listOf(waiting)), countdownOnly = true)
+        assertFalse(result.cancelled)
+        assertTrue("the waiting call is not denied", rig.link.decisions.isEmpty())
+        assertNull(waiting.voiceDeny.value)
+        assertTrue("it waits for a tap when it is drawn", waiting.countdownAnswered)
+    }
+
+    @Test fun spokenCancelStopsTheOwnWaitingCallAndAlsoChecksTheHermesCountdown() = runBlocking<Unit> {
+        val phone = Rig2().also { it.settings.everything() }
+        val rig = rig()
+        val context = ContextWrapper(null)
+        val hermesCard = rig.voiceCards(row(1, "phone_call")).single()
+        hermesCard.onScreen = true
+        hermesCard.showCountdown(true)
+        var countdownOnly = false
+        val bridge = PhoneVoiceBridge(context, PhoneOrigin.LiveCall, waitMs = 60_000, clock = { rig.clockValue[0] }, account = signedIn,
+            cancelHermesCall = { owner, onlyCountdown ->
+                countdownOnly = onlyCountdown
+                HermesPhoneRequests.cancelCall(context, owner, now = { rig.clockValue[0] }, locked = { false },
+                    pending = MutableStateFlow(listOf(hermesCard)), countdownOnly = onlyCountdown)
+            }, render = { it.text() })
+        val events = CopyOnWriteArrayList<JSONObject>()
+        var own: kotlinx.coroutines.Deferred<JSONObject>? = null
+        try {
+            PhoneTools.useEngine(phone.engine)
+            val job = async(Dispatchers.Default) {
+                bridge.call("own-call", "phone_call", JSONObject().put("contact_id", "7"), events::add)
+            }
+            own = job
+            withTimeout(5_000) { while (events.none { it.optString("type") == "tool_approval" }) delay(10) }
+            val answer = bridge.call("voice-cancel", "phone_cancel", JSONObject(), {})
+            assertTrue(answer.getBoolean("cancelled"))
+            assertEquals("the in-session card was denied", "denied", job.await().getString("error"))
+            assertTrue("the in-session cancel also checked for a Hermes countdown", countdownOnly)
+            assertEquals("the Hermes countdown was denied", listOf(id(1) to false), rig.link.decisions)
+            assertEquals(PhoneOutcome.Denied, hermesCard.voiceDeny.value?.outcome)
+            assertFalse(hermesCard.answerCountdown())
+            assertTrue("nothing was dialled", phone.actions.dialed.isEmpty())
+        } finally {
+            bridge.close()
+            own?.cancel()
+            PhoneTools.useEngine(null)
+        }
+    }
+
+    @Test fun spokenCancelDeniesNothingForAnotherToolAnotherAccountAnExpiredRequestOrALockedPhone() = runBlocking {
+        val timer = rig()
+        // A timer opens the clock app, so behind another app it waits for the tap and keeps its card.
+        timer.front = false
+        val timerCard = timer.voiceCards(row(1, "phone_timer_set")).single().also { it.showCountdown(true) }
+        assertFalse(timer.spokenCancel(listOf(timerCard)).getBoolean("cancelled"))
+        assertTrue("only a call is ever denied", timer.link.decisions.isEmpty() && timer.tools.runs.isEmpty())
+
+        val other = rig()
+        val theirs = other.voiceCards(row(1, "phone_call")).single().let { HermesPhoneCard(signedIn.copy(owner = "other"), it.held, it.engine) }
+        theirs.showCountdown(true)
+        assertFalse(other.spokenCancel(listOf(theirs)).getBoolean("cancelled"))
+        assertTrue("another account's call is not the call's own", other.link.decisions.isEmpty() && other.tools.runs.isEmpty())
+
+        val expired = rig()
+        val old = expired.voiceCards(row(1, "phone_call")).single()
+        expired.clockValue[0] = old.request.deadline
+        assertFalse(expired.spokenCancel(listOf(old)).getBoolean("cancelled"))
+        assertTrue(expired.link.decisions.isEmpty() && expired.tools.runs.isEmpty())
+
+        val locked = rig()
+        val (atLock, another) = locked.voiceCards(row(1, "phone_call"), row(2, "phone_call"))
+        atLock.onScreen = true
+        locked.unlocked = false
+        val lockedAnswer = locked.spokenCancel(listOf(atLock, another))
+        assertFalse(lockedAnswer.getBoolean("cancelled"))
+        assertFalse("a locked phone reveals nothing about waiting calls", lockedAnswer.has("message"))
+        assertFalse("a locked phone leaves the countdown untouched", atLock.countdownAnswered)
+        assertTrue("a locked phone cancels nothing, as before", locked.link.decisions.isEmpty() && locked.tools.runs.isEmpty())
+    }
+
+    @Test fun spokenCancelStopsTheCountdownWithoutClaimingAnEndedRequestWasCancelled() = runBlocking {
+        for (expired in listOf(false, true)) {
+            val rig = rig()
+            val card = rig.voiceCards(row(1, "phone_call")).single()
+            card.showCountdown(true)
+            rig.link.refuse = PhoneRequestGone(expired)
+            assertFalse(rig.spokenCancel(listOf(card)).getBoolean("cancelled"))
+            assertEquals(if (expired) PhoneOutcome.Expired else PhoneOutcome.Gone, card.voiceDeny.value?.outcome)
+            assertFalse(card.answerCountdown())
+            assertTrue(rig.tools.runs.isEmpty())
+        }
+    }
+
+    @Test fun spokenCancelLosesToAnAnswerThatAlreadyWon() = runBlocking {
+        for (answeredByHost in listOf(false, true)) {
+            val rig = rig()
+            val card = rig.voiceCards(row(1, "phone_call")).single()
+            card.showCountdown(true)
+            if (answeredByHost) assertTrue(card.answerCountdown())
+            assertEquals(PhoneOutcome.Ran, card.engine.approve(card.held))
+            assertFalse(rig.spokenCancel(listOf(card)).getBoolean("cancelled"))
+            assertEquals(if (answeredByHost) null else PhoneOutcome.Handled, card.voiceDeny.value?.outcome)
+            assertEquals(listOf(id(1) to true), rig.link.decisions)
+            assertEquals(1, rig.tools.runs.size)
+        }
+    }
 
     // ---- parsing ---------------------------------------------------------------------------------------------------------
 
@@ -129,8 +377,6 @@ class HermesPhoneRequestsTest {
         assertEquals("phone_timer_set", good.tool)
         assertEquals(now + 90_000, good.deadline)
         assertEquals(60, good.args.getInt("seconds"))
-        assertEquals(90, good.secondsLeft(now))
-        assertEquals(0, good.secondsLeft(now + 200_000))
         // The most a request can wait is two minutes, whatever the plugin says.
         assertNull(HermesPhoneRequest.parse(row(2, "phone_timer_set", 121), now, all))
         assertEquals(now + 120_000, HermesPhoneRequest.parse(row(2, "phone_timer_set", 120), now, all)!!.deadline)
@@ -378,6 +624,44 @@ class HermesPhoneRequestsTest {
         assertEquals("unavailable", big.link.results.single().second.getString("error"))
     }
 
+    private val oldPlugin = { answer: JSONObject ->
+        if (answer.toString().sumOf { if (it.code in 32..126) 1L else 6L } > 16_384) ApiFailure(400, "Invalid phone result", plugin = true) else null
+    }
+    private fun week(events: Int, words: String) = JSONObject().put("events", JSONArray((1..events).map {
+        JSONObject().put("id", "$it").put("title", words.repeat(6)).put("location", words.repeat(10)).put("notes", words.repeat(24)) })).put("truncated", false)
+    private suspend fun answered(answer: JSONObject, refusal: (JSONObject) -> ApiFailure? = { null }): FakeLink {
+        val rig = rig(); rig.tools.ask = false; rig.tools.answer = answer; rig.link.refusal = refusal
+        rig.link.page = page(row(1, "phone_calendar_list"))
+        rig.engine().refresh()
+        return rig.link
+    }
+
+    /** Beacon 1.2.10 on Hermes refuses 20 Arabic events for their size: he gets the first ones instead of none. A newer one takes them all. */
+    @Test fun aWeekInArabicGoesOnceMoreAndShorterOnlyWhenItsSizeIsRefused() = runBlocking {
+        val whole = week(20, "\u0645\u0648\u0639\u062f ")
+        val old = answered(week(20, "\u0645\u0648\u0639\u062f "), oldPlugin)
+        assertEquals("one request, two tries", listOf(id(1), id(1)), old.tries.map { it.first })
+        assertEquals("the first try is the whole list", whole.toString(), old.tries.first().second.toString())
+        val kept = old.results.single().second
+        assertTrue("$kept", kept.getBoolean("truncated") && kept.getJSONArray("events").length() in 10..19)
+        assertEquals("the first events stay", "1", kept.getJSONArray("events").getJSONObject(0).getString("id"))
+        val body = answered(week(20, "\u0645\u0648\u0639\u062f ")) { answer -> if (answer.getBoolean("truncated")) null else ApiFailure(413, "Request too large", plugin = true) }
+        assertTrue(body.results.single().second.getBoolean("truncated"))
+        val new = answered(week(20, "\u0645\u0648\u0639\u062f "))
+        assertEquals(1, new.tries.size)
+        assertEquals(whole.toString(), new.results.single().second.toString())
+        var first = true
+        val other = answered(week(20, "\u0645\u0648\u0639\u062f ")) { if (first) { first = false; ApiFailure(400, "Invalid JSON", plugin = true) } else null }
+        assertEquals("any other refusal shortens nothing", whole.toString(), other.results.single().second.toString())
+    }
+
+    @Test fun aListOverTheLimitIsShortenedAndOneEventThatIsTooLongIsSaid() = runBlocking {
+        val long = answered(week(50, "team meeting ")).results.single().second
+        assertTrue("${long.toString().length}", long.toString().length <= 16_000 && long.getBoolean("truncated") && long.getJSONArray("events").length() > 20)
+        val one = answered(JSONObject().put("events", JSONArray().put(JSONObject().put("notes", "x".repeat(20_000))))).results.single().second
+        assertEquals("The answer was too long to send.", one.getString("message"))
+    }
+
     @Test fun oneRequestThatCannotBeShownDoesNotHideTheOthers() = runBlocking {
         val rig = rig(); rig.tools.failPrepareFor = "phone_call"
         rig.link.page = page(row(1, "phone_call", args = JSONObject().put("number", "+15550100")), row(2, "phone_timer_set"))
@@ -411,7 +695,7 @@ class HermesPhoneRequestsTest {
     // ---- the card: one builder, off the main thread, whole ----------------------------------------------------------------------
 
     /** The phone's own executor behind the port, so the cards come from the very code a live call uses. */
-    private class EnginePort(val phone: Rig2) : PhoneToolPort {
+    private class EnginePort(val phone: Rig2, val engine: PhoneEngine = phone.engine) : PhoneToolPort {
         override val names get() = PhoneSpecs.names
         override fun isWrite(name: String) = PhoneSpecs.isWrite(name)
         override fun enabled() = phone.engine.enabledTools(PhoneOrigin.Hermes)
@@ -421,10 +705,11 @@ class HermesPhoneRequestsTest {
         override fun launchesApp(name: String) = PhoneTools.launchesApp(name)
         override fun countdownSeconds(name: String, savedContact: Boolean) = PhoneCountdown.forHermes(name, savedContact, phone.settings.askActs)
         override suspend fun prepare(name: String, args: JSONObject) = phone.engine.prepare(name, args, PhoneOrigin.Hermes)
-        override suspend fun run(name: String, args: JSONObject, decision: PhoneDecision?) = phone.engine.run(name, args, PhoneOrigin.Hermes, decision)
-        override suspend fun runPrepared(prepared: PhonePrepared, decision: PhoneDecision?) = phone.engine.runPrepared(prepared, PhoneOrigin.Hermes, decision)
-        override fun record(name: String, line: PhoneLine, outcome: String) = phone.engine.record(name, line, PhoneOrigin.Hermes, outcome)
+        override suspend fun run(name: String, args: JSONObject, decision: PhoneDecision?) = engine.run(name, args, PhoneOrigin.Hermes, decision)
+        override suspend fun runPrepared(prepared: PhonePrepared, decision: PhoneDecision?) = engine.runPrepared(prepared, PhoneOrigin.Hermes, decision)
+        override fun record(name: String, line: PhoneLine, outcome: String) = engine.record(name, line, PhoneOrigin.Hermes, outcome)
         override fun plainLine(name: String) = PhoneLine(phone.engine.fallbackLine(name))
+        override fun forPrivateChat() = EnginePort(phone, phone.engine.forPrivateChat())
     }
 
     @Test fun aCardIsLookedUpAndRecordedOffTheCallersThreadNeverOnTheMainOne() {
@@ -629,7 +914,14 @@ class HermesPhoneRequestsTest {
         val saved = rig.engine().refresh().single()
         assertTrue(rig.tools.runs.isEmpty())
         assertEquals(PhoneCountdown.SECONDS, saved.countdown)
-        assertEquals("stamped when the card was made, on the phone's elapsed clock", rig.clockValue[0], saved.askedAt)
+        assertEquals("stamped with the moment Hermes asked, on the phone's elapsed clock", rig.clockValue[0], saved.askedAt)
+        // Asked a minute ago, on the locked phone say, and first read now: the card waits for the tap.
+        val waited = rig(); waited.tools.askActs = false; waited.tools.savedContact += "phone_call"
+        waited.link.page = page(row(1, "phone_call", 60, JSONObject().put("contact_id", "7")))
+        val late = waited.engine().refresh().single()
+        assertEquals(waited.clockValue[0] - 60_000, late.askedAt)
+        assertFalse(PhoneCountdown.startsAtFirstDraw(late.countdown, late.askedAt, waited.clockValue[0], locked = false))
+        assertTrue(PhoneCountdown.startsAtFirstDraw(saved.countdown, saved.askedAt, rig.clockValue[0], locked = false))
         // Not a saved contact: the number could have come from anywhere, so it waits for the tap.
         val other = rig(); other.tools.askActs = false
         other.link.page = page(row(1, "phone_call", args = JSONObject().put("number", "+15550100")))
@@ -664,6 +956,25 @@ class HermesPhoneRequestsTest {
         val second = cancelEngine.refresh().single()
         assertEquals(PhoneOutcome.Denied, cancelEngine.deny(second.request))
         assertTrue(cancelled.tools.runs.isEmpty())
+    }
+
+    @Test fun theActivityListKeepsTheToolAndTheAnswerOfAPrivateChatButNoneOfItsWords() = runBlocking<Unit> {
+        fun reminder(n: Int) = row(n, "phone_reminder_create", args = JSONObject().put("title", "Call Dr Sample").put("at", "2025-11-04T15:00:00Z"))
+        suspend fun logged(change: (JSONObject) -> JSONObject): List<PhoneActivityEntry> {
+            val phone = Rig2().also { it.settings.everything(); it.settings.hermes = true }
+            val base = rig()
+            val engine = HermesPhoneEngine(EnginePort(phone), base.link, base.handled(), { base.clockValue[0] }, { true }, pause = {}, inFront = { true })
+            base.link.page = page(change(reminder(1)), change(reminder(2)), change(row(3, "phone_contacts_search", args = JSONObject().put("query", "Sample"))), change(reminder(4)))
+            val (allowed, denied, searched, late) = engine.refresh()
+            assertTrue("the card still says what it will do", allowed.card.describe().contains("Call Dr Sample"))
+            engine.approve(allowed); engine.deny(denied.request); engine.approve(searched); engine.expired(late.request)
+            assertEquals(listOf("done", "denied", "done", "expired"), phone.log.entries.map { it.outcome })
+            return phone.log.entries
+        }
+        val private = logged { it.put("private", true) }
+        assertEquals(listOf("Add a reminder", "Add a reminder", "Search your contacts", "Add a reminder"), private.map { it.line.text() })
+        assertTrue("nothing that opens it or holds it for Undo", private.all { it.line.args.isEmpty() && it.target == null && it.undo == null })
+        assertTrue("an ordinary chat, and an older plugin, log as before", logged { it }.all { "Sample" in it.line.text() })
     }
 
     @Test fun theRealEngineRunsAChangeAtOnceWhenAskingIsOffAndStillRefusesWhatIsSwitchedOffOrLocked() = runBlocking<Unit> {

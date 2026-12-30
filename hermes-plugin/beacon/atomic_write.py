@@ -61,10 +61,12 @@ def temp(path):
     return path.with_name(f'{path.name}.{os.getpid()}.{threading.get_ident()}.tmp')
 
 
-def write(path, data, mode=None):
-    """Writes ``data`` (str as UTF-8, or bytes) at ``path`` in one step; ``mode`` is the new file's permissions at its creation."""
+def write(path, data, mode=None, parents=True):
+    """Writes ``data`` (str as UTF-8, or bytes) at ``path`` in one step; ``mode`` is the new file's permissions at its creation;
+    ``parents=False`` requires the folder to exist and never recreates it."""
     path = Path(path)
-    path.parent.mkdir(parents=True, exist_ok=True)
+    if parents:
+        path.parent.mkdir(parents=True, exist_ok=True)
     tmp = temp(path)
     try:
         payload = data.encode('utf-8') if isinstance(data, str) else data

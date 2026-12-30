@@ -2,11 +2,9 @@ package dev.hermes.android.phone
 
 import android.app.KeyguardManager
 import android.content.Context
-import android.os.Looper
 import dev.hermes.android.BeaconApplication
 import dev.hermes.android.ui.nativeLanguageFor
 import dev.hermes.android.ui.translateUi
-import kotlinx.coroutines.runBlocking
 import org.json.JSONObject
 
 /**
@@ -24,18 +22,23 @@ internal fun deviceLockedNow(context: Context): Boolean =
  */
 object PhoneTools {
     @Volatile private var engine: PhoneEngine? = null
-    @Volatile private var appContext: Context? = null
 
     private fun engine(context: Context): PhoneEngine {
         val app = context.applicationContext
-        appContext = app
         return engine ?: synchronized(this) {
-            engine ?: PhoneEngine(PhoneAccess.settings(app), CalendarProviderBackend(app), ContactsProviderBackend(app), IntentActionsBackend(app),
-                PhoneActivityLog.of(app), PhoneRateLimiter(System::currentTimeMillis),
-                // "Personal info when locked" on: the owner lets the assistant act on the lock screen too.
-                locked = { dev.hermes.android.voice.heldBackWhileLocked(deviceLockedNow(app), dev.hermes.android.voice.LockScreenAccess.allowed(app)) }).also { engine = it }
+            engine ?: run {
+                PhoneContactPicker.init(app)
+                PhoneEngine(PhoneAccess.settings(app), CalendarProviderBackend(app), ContactsProviderBackend(app), IntentActionsBackend(app),
+                    PhoneActivityLog.of(app), PhoneRateLimiter(System::currentTimeMillis),
+                    locale = { app.resources.configuration.locales[0] },
+                    // "Personal info when locked" on: the owner lets the assistant act on the lock screen too.
+                    locked = { dev.hermes.android.voice.heldBackWhileLocked(deviceLockedNow(app), dev.hermes.android.voice.LockScreenAccess.allowed(app)) },
+                    picker = PhoneContactPicker).also { engine = it }
+            }
         }
     }
+
+    private fun engine(context: Context, privateChat: Boolean) = engine(context).let { if (privateChat) it.forPrivateChat() else it }
 
     /** Tests swap in an engine built on fakes. */
     internal fun useEngine(replacement: PhoneEngine?) { engine = replacement }
@@ -47,6 +50,12 @@ object PhoneTools {
 
     /** True when running [name] opens another app's screen, so it can only run while Beacon is in front after the owner's tap. */
     fun launchesApp(name: String): Boolean = PhoneSpecs.get(name)?.launchesApp == true
+
+    /** The tools a Contacts-off Hermes flow may still ask for because they open the system picker (row 259). */
+    fun pickTools(context: Context): Set<String> = engine(context).pickTools()
+
+    /** True when [name] currently opens the system contact picker instead of reading the address book (row 259). */
+    fun picksContact(context: Context, name: String): Boolean = engine(context).picksContact(name)
 
     /** The tools whose capability is switched on and whose Android permission is granted. A conversation declares exactly these. */
     fun enabledTools(context: Context): Set<String> = engine(context).enabledTools()
@@ -77,40 +86,30 @@ object PhoneTools {
     fun needsApproval(context: Context, name: String, origin: PhoneOrigin): Boolean = engine(context).needsApproval(name, origin)
 
     /**
-     * One short line for an approval card or a notification, e.g. "Add 'Dentist' Tue 4 Nov 3:00 PM to Personal". Off the main thread it
-     * also names the calendar, contact and event; on the main thread it reads the arguments alone.
-     */
-    fun describe(name: String, args: JSONObject): String {
-        val context = appContext
-        if (context == null || Looper.myLooper() == Looper.getMainLooper()) return engine?.describeQuick(name, args) ?: fallback(name)
-        return runCatching { runBlocking { engine(context).describeLive(name, args) } }.getOrElse { engine?.describeQuick(name, args) ?: fallback(name) }
-    }
-
-    private fun fallback(name: String) = PhoneLine(if (name in names) "Phone request" else "Request").text()
-
-    /**
      * Checks [args] and looks up what the card must show (calendar, event and contact names, the number a call will dial). Throws
      * [PhoneFailure] with the contract's error code. What the card shows is exactly [PhonePrepared.runningArguments].
      */
     suspend fun prepare(context: Context, name: String, args: JSONObject, origin: PhoneOrigin): PhonePrepared = engine(context).prepare(name, args, origin)
 
-    suspend fun run(context: Context, name: String, args: JSONObject, origin: PhoneOrigin, decision: PhoneDecision?): JSONObject =
-        engine(context).run(name, args, origin, decision)
+    suspend fun run(context: Context, name: String, args: JSONObject, origin: PhoneOrigin, decision: PhoneDecision?, privateChat: Boolean = false): JSONObject =
+        engine(context, privateChat).run(name, args, origin, decision)
 
     /** Runs what [prepared] showed, so the tap and the action cannot differ. */
-    suspend fun runPrepared(context: Context, prepared: PhonePrepared, origin: PhoneOrigin, decision: PhoneDecision?): JSONObject =
-        engine(context).runPrepared(prepared, origin, decision)
+    suspend fun runPrepared(context: Context, prepared: PhonePrepared, origin: PhoneOrigin, decision: PhoneDecision?, privateChat: Boolean = false): JSONObject =
+        engine(context, privateChat).runPrepared(prepared, origin, decision)
 
     /** Puts an outcome the owner decided (denied, expired) in the activity list. */
-    fun record(context: Context, name: String, line: PhoneLine, origin: PhoneOrigin, outcome: String) = engine(context).record(name, line, origin, outcome)
+    fun record(context: Context, name: String, line: PhoneLine, origin: PhoneOrigin, outcome: String, privateChat: Boolean = false) =
+        engine(context, privateChat).record(name, line, origin, outcome)
 
     /** Puts a card whose conversation ended unanswered in the activity list, unless its action had already started. */
-    fun recordCancelled(context: Context, prepared: PhonePrepared, origin: PhoneOrigin) = engine(context).recordCancelled(prepared, origin)
+    fun recordCancelled(context: Context, prepared: PhonePrepared, origin: PhoneOrigin, privateChat: Boolean = false) =
+        engine(context, privateChat).recordCancelled(prepared, origin)
 
     /** [line] in the phone's language: its fixed words translated, the owner's own words as written and isolated. For a card or notice outside Compose. */
     fun render(context: Context, line: PhoneLine): String {
         val language = nativeLanguageFor(context.resources.configuration.locales[0])
-        val dictionary = if (language == "en") null else (context.applicationContext as? BeaconApplication)?.cachedTranslations?.optJSONObject(language)
+        val dictionary = if (language == "en") null else (context.applicationContext as? BeaconApplication)?.cachedTranslations(language)
         return PhoneLine(dictionary?.let { translateUi(it, line.template) } ?: line.template, line.args).shown()
     }
 

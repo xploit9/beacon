@@ -127,15 +127,14 @@ class SetupPluginStepUiTest {
                 LocalDensity provides Density(if (unfoldedDp == null) density.density else px.toFloat() / unfoldedDp, fontScale),
                 // The Arabic pages run in a real right-to-left layout, as the app does when the phone's language is Arabic.
                 LocalLayoutDirection provides direction(language),
-                LocalUriHandler provides object : UriHandler { override fun openUri(uri: String) { opened += uri } },
             ) {
                 Box(if (widthDp == null) Modifier else Modifier.width(widthDp.dp)) {
-                    NativeLocalization(language) { BeaconTheme(dark = dark) {
+                    NativeLocalization(language) { BeaconTheme(dark = dark) { CompositionLocalProvider(LocalUriHandler provides object : UriHandler { override fun openUri(uri: String) { opened += uri } }) {
                         SetupWizardScreen(
                             state = state, onProbe = {}, onSignIn = { signIns++ }, onAdvancePermission = {}, onFinish = {}, onReopen = {}, onCancel = { cancelled++ },
                             pluginInstall = install,
                         )
-                    } }
+                    } } }
                 }
             }
         }
@@ -296,6 +295,22 @@ class SetupPluginStepUiTest {
         compose.onNodeWithText("Choose a voice provider").assertIsDisplayed()
     }
 
+    @Test fun restartLaterKeepsTheRestartChipOnDoneAndTheChipRestartsHermes() {
+        state = afterSignIn("absent")
+        val hermes = AbsentHermes(restartRequired = true)
+        show(controller(hermes))
+        compose.onNodeWithTag("setup-plugin-install").performClick()
+        waitFor("setup-plugin-not-now")
+        compose.onNodeWithTag("setup-plugin-not-now").performClick()
+        compose.waitUntil(10_000) { compose.onAllNodesWithTag("setup-plugin-not-now").fetchSemanticsNodes().isEmpty() }
+        compose.runOnUiThread { state = state.copy(setupStep = "done") }
+        waitFor("setup-restart-chip")
+        compose.onNodeWithTag("setup-restart-chip").assertIsDisplayed().assertTextEquals("Restart Hermes")
+        compose.onNodeWithTag("setup-restart-chip").performClick()
+        compose.waitUntil(20_000) { compose.onAllNodesWithTag("setup-restart-chip").fetchSemanticsNodes().isEmpty() }
+        assertEquals("the final-page chip starts the restart Hermes still owed", 1, hermes.restarts)
+    }
+
     @Test fun skipForNowMovesOnAndTheLastPageStillOffersTheInstall() {
         val hermes = AbsentHermes()
         show(controller(hermes))
@@ -385,7 +400,7 @@ class SetupPluginStepUiTest {
     private val tapTargets = listOf("setup-close", "setup-plugin-install", "setup-plugin-retry", "setup-plugin-signin", "setup-plugin-skip", "setup-plugin-pc",
         "setup-plugin-restart", "setup-plugin-not-now", "setup-plugin-continue", "setup-plugin-working",
         // The other wizard pages share the same header and buttons.
-        "setup-connect", "setup-probe-retry", "setup-signin", "setup-permission-primary", "setup-permission-skip", "setup-finish")
+        "setup-connect", "setup-probe-retry", "setup-signin", "setup-permission-primary", "setup-permission-skip", "setup-hello", "setup-finish")
 
     private var pageCase by mutableStateOf(tour[1])
 
@@ -427,6 +442,8 @@ class SetupPluginStepUiTest {
     }
 
     private fun tourLook(variant: String, language: String, dark: Boolean, fontScale: Float, widthDp: Int? = null, unfoldedDp: Int? = null) {
+        // The page takes two columns by the window's class, and no window is a small phone's and unfolded at once.
+        if (widthDp != null) org.junit.Assume.assumeTrue(compose.activity.resources.configuration.screenWidthDp < 600)
         showPage(language, dark, fontScale, widthDp, unfoldedDp)
         for (case in tour + fitOnly) {
             compose.runOnUiThread { pageCase = case }

@@ -2,12 +2,14 @@
 discovery and frame-file cleanup, the ANR check on fake dumpsys output and trees, the first-start settings, the Quick Boot rule
 on stop, the port re-check, and the detached spawn's job check with its WMI fallback.
 """
+import contextlib
 import importlib.util
 import json
 import os
 import subprocess
 import sys
 from pathlib import Path
+from types import SimpleNamespace
 
 import psutil
 import pytest
@@ -30,14 +32,24 @@ class Result:
 
 
 class FakeSession:
-    def __init__(self, focus_seq, tree=TREE, fail=()):
+    def __init__(self, focus_seq, tree=TREE, fail=(), declares=True):
         self.focus_seq, self.tree, self.fail = list(focus_seq), tree, set(fail)
         self.calls, self.installed = [], []
+        self.declares = declares  # whether the installed helper APK declares the credential provider (1.2.11 does)
+        self.credential = ''  # Settings.Secure.CREDENTIAL_SERVICE, as this fake phone keeps it between starts
 
     def shell(self, args, timeout=60, **_):
         self.calls.append(args if isinstance(args, str) else tuple(args))
         if isinstance(args, str) and 'dumpsys window' in args:
             return Result(self.focus_seq.pop(0) if len(self.focus_seq) > 1 else self.focus_seq[0])
+        if not isinstance(args, str) and tuple(args)[:2] == ('cmd', 'package'):
+            # The phone's package manager knows the helper's declared components (R2-254): a fake session is the pinned one.
+            return Result(host.CREDENTIAL_PROVIDER if self.declares else '')
+        if not isinstance(args, str) and tuple(args)[:4] == ('settings', 'put', 'secure', 'credential_service'):
+            self.credential = tuple(args)[4]
+            return Result()
+        if not isinstance(args, str) and tuple(args)[:4] == ('settings', 'get', 'secure', 'credential_service'):
+            return Result(self.credential or 'null')
         return Result(returncode=1 if (tuple(args)[:3] in self.fail) else 0)
 
     def exec_out(self, args, timeout=60):
@@ -84,14 +96,141 @@ def test_launch_line_follows_the_design(folder):
     joined = ' '.join(args)
     assert args[0].endswith('emulator.exe') and '-avd beacon_agent_phone' in joined and '-port 5640' in joined
     assert '-feature -WiFiPacketStream,-Uwb,-BluetoothEmulation' in joined  # no netsimd at all (B2, Root msg_cd44774222de)
-    assert '-qt-hide-window' in args and '-no-window' not in args
     assert '-grpc 8600 -grpc-use-token' in joined and '-no-metrics' in args and '-crash-report-mode never' in joined
-    assert '-memory 4096' in joined and '-gpu auto' in joined and '-no-snapshot-load' not in args
-    headless = host.launch_args(folder, {'console': 5640, 'grpc': 8600}, headless=True, cold=True, gpu='software', os_name='posix')
-    assert '-no-window' in headless and '-qt-hide-window' not in headless and '-no-snapshot-load' in headless
-    assert headless[0].endswith('/emulator') or headless[0].endswith('\\emulator')
+    assert '-memory 4096' in joined and '-no-snapshot-load' not in args
+    posix = host.launch_args(folder, {'console': 5640, 'grpc': 8600}, cold=True, gpu='software', os_name='posix')
+    assert '-no-snapshot-load' in posix and '-gpu software' in ' '.join(posix)
+    assert posix[0].endswith('/emulator') or posix[0].endswith('\\emulator')
     assert host.guest_ram_mb(15 * 2**30) == 3072 and host.guest_ram_mb(16 * 2**30) == 4096
-    assert host.headless_linux({}, 'linux') and not host.headless_linux({'DISPLAY': ':0'}, 'linux') and not host.headless_linux({}, 'win32')
+
+
+@pytest.mark.parametrize('os_name', ['nt', 'posix'])
+def test_452_the_phone_shares_no_clipboard_and_draws_in_memory(folder, os_name):
+    """The emulator's window part copies the computer's clipboard into the phone when the user's own emulator setting says so.
+    The phone draws in the computer's memory, never on its graphics card."""
+    args = host.launch_args(folder, {'console': 5640, 'grpc': 8600}, os_name=os_name)
+    assert '-no-window' in args and '-qt-hide-window' not in args
+    assert args[args.index('-gpu') + 1] == 'lavapipe'
+
+
+def test_452_a_failed_start_is_tried_once_more_cold_and_the_next_one_is_quick(folder, monkeypatch):
+    """The second try keeps the renderer: under another name the next start would throw a good saved screen away."""
+    snap = folder.avd_dir / 'snapshots' / 'default_boot'
+    snap.mkdir(parents=True)
+    started, failing = [], [1]
+    h = _start_harness(folder, monkeypatch, started)
+    def booted(state, t0):
+        if len(started) in failing:
+            raise host.PhoneError("The phone didn't start.")
+    monkeypatch.setattr(h, '_wait_booted', booted)
+    monkeypatch.setattr(h, 'adopt', lambda check_anr=True: None)
+    monkeypatch.setattr(h, 'running', lambda state=None: False)
+    monkeypatch.setattr(h, '_end', lambda state, save: None)
+    h.start()
+    _stopped_cleanly(h)
+    h.start()
+    assert [args[args.index('-gpu') + 1] for args in started] == ['lavapipe'] * 3
+    assert ['-no-snapshot-load' in args for args in started] == [False, True, False] and snap.is_dir()
+    failing[:] = [4, 5]
+    with pytest.raises(host.PhoneError):
+        h.start()
+    assert len(started) == 5  # one more try, never a third
+
+
+@pytest.mark.parametrize('total_gb,choices', [(7.8, [3072]), (12, [3072, 4096, 6144]), (15.8, [3072, 4096, 6144]),
+                                              (16, [4096, 6144, 8192]), (64, [4096, 6144, 8192])])
+def test_252_the_sizes_leave_the_computer_half_its_memory(folder, monkeypatch, total_gb, choices):
+    total = int(total_gb * 2**30)
+    monkeypatch.setattr(psutil, 'virtual_memory', lambda: type('Memory', (), {'total': total})())
+    assert host.memory_choices_mb(total) == choices
+    assert host.memory_setting(folder.root) == {'memory_mb': choices[0], 'memory_choices_mb': choices}
+    for refused in (2048, choices[-1] + 2048, 8192 * 2, str(choices[0]), True, None):
+        with pytest.raises(ValueError):
+            host.set_memory(folder.root, refused)
+    assert not folder.memory.exists()
+    assert host.set_memory(folder.root, choices[-1])['memory_mb'] == choices[-1]
+    # The same folder on a computer that lost memory: the default, never a size it can't give.
+    assert host.chosen_ram_mb(folder, 7 * 2**30) == 3072
+
+
+def test_252_the_chosen_size_is_used_from_the_next_start_and_its_first_start_is_cold(folder, monkeypatch):
+    monkeypatch.setattr(psutil, 'virtual_memory', lambda: type('Memory', (), {'total': 32 * 2**30})())
+    snap = folder.avd_dir / 'snapshots' / 'default_boot'
+    snap.mkdir(parents=True)
+    started = []
+    h = _start_harness(folder, monkeypatch, started)
+    monkeypatch.setattr(h, 'adopt', lambda check_anr=True: None)
+    monkeypatch.setattr(h, 'running', lambda state=None: False)
+    monkeypatch.setattr(h, '_end', lambda state, save: None)
+    h.start()
+    _stopped_cleanly(h)
+    host.set_memory(folder.root, 8192)
+    h.start()
+    _stopped_cleanly(h)
+    h.start()
+    assert [args[args.index('-memory') + 1] for args in started] == ['4096', '8192', '8192']
+    # A saved screen of another size is not loaded; every other start is as quick as before.
+    assert ['-no-snapshot-load' in args for args in started] == [False, True, False]
+
+
+@pytest.mark.parametrize('case', ['another renderer', 'the state is lost', 'Windows keeps the screen'])
+def test_452_a_screen_saved_with_another_renderer_is_never_loaded(folder, monkeypatch, case):
+    """The emulator only warns about it and loads it all the same. Without it the phone starts from its own disk, apps and sign-ins kept."""
+    snap = folder.avd_dir / 'snapshots' / 'default_boot'
+    snap.mkdir(parents=True)
+    disk = folder.avd_dir / 'userdata-qemu.img.qcow2'
+    disk.write_text('apps and sign-ins')
+    host.write_json(folder.state, {'running': False, 'gpu': 'auto'})  # as every phone before this version left it
+    started = []
+    h = _start_harness(folder, monkeypatch, started)
+    if case == 'the state is lost':
+        folder.state.unlink()
+    if case == 'Windows keeps the screen':
+        monkeypatch.setattr(host.shutil, 'rmtree', lambda *args, **kwargs: None)
+    monkeypatch.setattr(h, 'adopt', lambda check_anr=True: None)
+    monkeypatch.setattr(h, 'running', lambda state=None: False)
+    monkeypatch.setattr(h, '_end', lambda state, save: None)
+    h.start()
+    assert not snap.exists() or '-no-snapshot-load' in started[0]
+    assert disk.read_text() == 'apps and sign-ins'
+    snap.mkdir(exist_ok=True)  # saved by this phone's own renderer: every later start is quick again
+    _stopped_cleanly(h)
+    h.start()
+    assert snap.is_dir() and '-no-snapshot-load' not in started[1]
+
+
+@pytest.mark.parametrize('case', ['started again', 'stopped first', 'stopped cleanly, and once more'])
+def test_452_a_phone_that_ended_without_a_clean_stop_never_loads_its_screen(folder, monkeypatch, case):
+    """The emulator fails to load it, boots all the same and keeps a CPU core busy until the phone stops."""
+    snap = folder.avd_dir / 'snapshots' / 'default_boot'
+    snap.mkdir(parents=True)
+    clean = case == 'stopped cleanly, and once more'
+    host.write_json(folder.state, {'running': not clean, 'pid': 999999, 'create_time': 1.0, 'gpu': 'lavapipe'})
+    started = []
+    h = _start_harness(folder, monkeypatch, started)
+    monkeypatch.setattr(h, 'adopt', lambda check_anr=True: None)
+    monkeypatch.setattr(h, 'running', lambda state=None: False)
+    if case != 'started again':
+        assert h.stop() == {'stopped': False, 'why': 'not running'}
+    h.start()
+    assert ('-no-snapshot-load' in started[0]) is not clean
+    assert snap.is_dir() or not clean
+
+
+def test_452_a_phone_killed_while_it_started_never_loads_its_screen_next_time(folder, monkeypatch):
+    (folder.avd_dir / 'snapshots' / 'default_boot').mkdir(parents=True)
+    host.write_json(folder.state, {'running': False, 'gpu': 'lavapipe'})
+    started = []
+    h = _start_harness(folder, monkeypatch, started)
+    def never(state, t0):
+        raise host.PhoneError("The phone didn't start.")
+    monkeypatch.setattr(h, '_wait_booted', never)
+    monkeypatch.setattr(h, '_end', lambda state, save: True)  # the stand-in phone is this very process
+    monkeypatch.setattr(h, 'adopt', lambda check_anr=True: None)
+    for _ in range(2):
+        with pytest.raises(host.PhoneError):
+            h.start()
+    assert ['-no-snapshot-load' in args for args in started] == [False, True, True, True]
 
 
 def test_discovery_path_comes_from_the_emulators_own_log(folder):
@@ -174,7 +313,7 @@ def test_stop_with_a_stuck_anr_saves_no_quick_boot(folder, monkeypatch):
         h = host.PhoneHost(folder)
         ended = []
         monkeypatch.setattr(h, '_anr_or_none', lambda state: 'stuck')
-        monkeypatch.setattr(h, '_end', lambda state, save: ended.append(save))
+        monkeypatch.setattr(h, '_end', lambda state, save: bool(ended.append(save)))
         r = h.stop('test')
         assert r['saved'] is False and ended == [False] and not snap.exists()
         assert host.read_json(folder.state)['running'] is False
@@ -194,12 +333,14 @@ def test_first_start_runs_once_pins_the_helper_and_retries_failures(folder, tmp_
     s = FakeSession([OK_FOCUS], fail={('cmd', 'notification', 'allow_listener')})
     r = host.PhoneHost(folder, helper_apk=apk, helper_sha256=pin).first_start(FakeAdb(s))
     assert r == {'error_dialogs_off': 'ok', 'stylus': 'ok', 'screen_timeout': 'ok', 'show_password_off': 'ok', 'bluetooth_off': 'ok',
-                 'helper': 'ok', 'autofill': 'ok', 'code_listener': 'failed', 'keyboard': 'ok', 'dialogs': 'none'}
+                 'helper': 'ok', 'autofill': 'ok', 'credential': 'ok', 'code_listener': 'failed', 'keyboard': 'ok', 'dialogs': 'none'}
     assert 'cmd bluetooth_manager disable; settings put global bluetooth_on 0' in s.calls
     assert s.calls[-2] == 'sleep 3; sync'  # flushed before any stop can follow; then the dialog check (fu2 A4)
     assert ('settings', 'put', 'secure', 'stylus_handwriting_enabled', '0') in s.calls and s.installed == ['helper.apk']
     assert ('settings', 'put', 'secure', 'autofill_service', 'dev.hermes.agentphone.helper/.HelperAutofillService') in s.calls
     assert ('cmd', 'notification', 'allow_listener', 'dev.hermes.agentphone.helper/dev.hermes.agentphone.helper.CodeListener') in s.calls
+    # R2-254: the helper is a credential provider beside the autofill service, and the step only adds it to what is there.
+    assert ('settings', 'put', 'secure', 'credential_service', 'dev.hermes.agentphone.helper/.HelperCredentialService') in s.calls
     s2 = FakeSession([OK_FOCUS])
     r2 = host.PhoneHost(folder, helper_apk=apk, helper_sha256=pin).first_start(FakeAdb(s2))
     assert r2['code_listener'] == 'ok' and r2['helper'] == 'done' and s2.installed == []
@@ -207,7 +348,71 @@ def test_first_start_runs_once_pins_the_helper_and_retries_failures(folder, tmp_
         host.PhoneHost(host.Folder(tmp_path / 'p2'), helper_apk=apk, helper_sha256='0' * 64).first_start(FakeAdb(FakeSession([OK_FOCUS])))
     (tmp_path / 'p3' / 'run').mkdir(parents=True)
     r3 = host.PhoneHost(host.Folder(tmp_path / 'p3')).first_start(FakeAdb(FakeSession([OK_FOCUS])))
-    assert r3['helper'] == 'failed' and r3['autofill'] == 'waits-for-helper'
+    assert r3['helper'] == 'failed' and r3['autofill'] == 'waits-for-helper' and r3['credential'] == 'waits-for-helper'
+
+
+def test_the_credential_provider_is_added_beside_the_phones_other_providers():
+    """R2-254: Settings.Secure.CREDENTIAL_SERVICE holds every enabled provider, ':' between them, so the helper is added and the
+    phone's own managers keep their place. Enabling it twice changes nothing."""
+    calls = []
+
+    def shell(args, timeout=30, **_):
+        calls.append(tuple(args))
+        if args[:4] == ['settings', 'get', 'secure', 'credential_service']:
+            return Result('com.google.android.gms/.auth.CredentialProviderService')
+        return Result()
+
+    assert host.enable_credential_provider(shell) is True
+    assert ('settings', 'put', 'secure', 'credential_service',
+            'com.google.android.gms/.auth.CredentialProviderService:dev.hermes.agentphone.helper/.HelperCredentialService') in calls
+
+    calls.clear()
+
+    def already(args, timeout=30, **_):
+        calls.append(tuple(args))
+        return Result('dev.hermes.agentphone.helper/.HelperCredentialService') if args[0] == 'settings' else Result()
+
+    assert host.enable_credential_provider(already) is True
+    assert [c for c in calls if c[:3] == ('settings', 'put', 'secure')] == []  # nothing to write
+    assert host.credential_provider_enabled(already) is True
+    assert host.credential_provider_enabled(shell) is False
+    empty = lambda args, timeout=30, **_: Result('null')  # noqa: E731 -- the setting answers 'null' on a phone that has none
+    assert host.credential_provider_enabled(empty) is False
+
+
+def test_the_credential_provider_is_enabled_only_when_the_helper_declares_it(folder, tmp_path):
+    """Review 4: the plugin installs only its pinned helper release, and 1.2.1 has no credential provider. Writing
+    `credential_service` anyway names a component the phone does not have, and the step then reports done for nothing. The pin
+    stays Root's release step; until then the step follows what the APK on the phone declares."""
+    apk = tmp_path / 'helper.apk'
+    apk.write_bytes(b'helper-bytes')
+    import hashlib
+    pin = hashlib.sha256(b'helper-bytes').hexdigest()
+    old = FakeSession([OK_FOCUS], declares=False)  # the pinned 1.2.1 helper
+    r = host.PhoneHost(folder, helper_apk=apk, helper_sha256=pin).first_start(FakeAdb(old))
+    assert r['helper'] == 'ok' and r['autofill'] == 'ok'
+    assert r['credential'] == 'helper-too-old'  # not a failure of the owner's: the APK has no such service
+    assert not [c for c in old.calls if c[:4] == ('settings', 'put', 'secure', 'credential_service')]
+    assert old.calls.count(('cmd', 'package', 'query-services', '-a', host.CREDENTIAL_ACTION, '--brief')) == 1
+
+    fresh = host.Folder(tmp_path / 'p-new')
+    for d in (fresh.run, fresh.tmp, fresh.avd_dir, fresh.discovery_dir):
+        d.mkdir(parents=True)
+    new = FakeSession([OK_FOCUS])  # the helper this lane builds, which declares it
+    r2 = host.PhoneHost(fresh, helper_apk=apk, helper_sha256=pin).first_start(FakeAdb(new))
+    assert r2['credential'] == 'ok'
+    assert ('settings', 'put', 'secure', 'credential_service', host.CREDENTIAL_PROVIDER) in new.calls
+    # Every start, as autofill: the setting is read, and a phone that kept it writes nothing.
+    again = FakeSession([OK_FOCUS])
+    again.credential = new.credential  # the phone keeps the setting between starts
+    r3 = host.PhoneHost(fresh, helper_apk=apk, helper_sha256=pin).first_start(FakeAdb(again))
+    assert r3['credential'] == 'done' and r3['helper'] == 'done'
+    assert not [c for c in again.calls if c[:4] == ('settings', 'put', 'secure', 'credential_service')]
+    # A helper replaced by the owner (or by an older release) takes the marker with it: the step asks the new APK again.
+    replaced = FakeSession([OK_FOCUS], declares=False)
+    r4 = host.PhoneHost(fresh).first_start(FakeAdb(replaced))
+    assert r4['credential'] == 'helper-too-old'  # asked again, and the marker is gone with it
+    assert not [c for c in replaced.calls if c[:4] == ('settings', 'put', 'secure', 'credential_service')]
 
 
 def test_recorded_ports_are_rechecked_and_l1as_pick_is_used_when_taken(folder):
@@ -290,11 +495,52 @@ def test_start_never_kills_a_live_phone_that_is_still_booting(folder, monkeypatc
         waited, ended = [], []
         monkeypatch.setattr(h, 'adopt', lambda check_anr=True: next(answers))
         monkeypatch.setattr(h, '_wait_booted', lambda state, t0: waited.append(state['pid']))
-        monkeypatch.setattr(h, '_end', lambda state, save: ended.append(save))
+        monkeypatch.setattr(h, '_end', lambda state, save: bool(ended.append(save)))
         assert h.start()['adopted'] is True
         assert waited == [p.pid] and ended == [] and p.poll() is None
     finally:
         p.kill()
+
+
+def test_a_sleeping_phone_that_does_not_wake_is_replaced_by_a_cold_start(folder, monkeypatch):
+    started, ended, tries = [], [], []
+    h = _start_harness(folder, monkeypatch, started)
+    real_adopt = host.PhoneHost.adopt
+    sleeping = {'running': True, 'paused': True, 'pid': 41, 'create_time': 1.0, 'ports': {'console': 5640, 'grpc': 1}, 'gpu': 'lavapipe'}
+    host.write_json(folder.state, sleeping)
+    monkeypatch.setattr(host, 'alive', lambda pid, birth: pid == 41 and not ended)
+
+    def silent(state=None, timeout=15.0):
+        tries.append(True)
+        raise OSError('no answer')
+    monkeypatch.setattr(h, 'grpc', silent)
+    monkeypatch.setattr(h, 'adopt', lambda check_anr=True: real_adopt(h, check_anr))
+    monkeypatch.setattr(h, '_end', lambda state, save: ended.append((state['pid'], save)))
+    waited = []
+    monkeypatch.setattr(h, '_wait_booted', lambda state, t0: waited.append(state['pid']))
+    state = h.start()
+    assert ended == [(41, False)] and len(tries) == 2  # woken twice, then replaced, without the five-minute boot window
+    assert len(started) == 1 and '-no-snapshot-load' in started[0]
+    assert waited == [state['pid']] and state['pid'] != 41 and not host.read_json(folder.state).get('paused')
+
+
+def test_a_sleeping_phone_that_wakes_at_the_second_try_is_kept(folder, monkeypatch):
+    (folder.avd_dir / 'config.ini').write_text('AvdId=beacon_agent_phone\n')
+    h = host.PhoneHost(folder)
+    host.write_json(folder.state, {'running': True, 'paused': True, 'pid': 41, 'create_time': 1.0, 'ports': {'console': 5640, 'grpc': 1}})
+    monkeypatch.setattr(host, 'alive', lambda pid, birth: True)
+    ended, answers = [], iter([OSError('slow'), None])
+
+    def resume(state):
+        failure = next(answers)
+        if failure:
+            raise failure
+        state['paused'] = False
+    monkeypatch.setattr(h, '_resume_state', resume)
+    monkeypatch.setattr(h, 'status', lambda state=None, timeout=5.0: {'booted': True})
+    monkeypatch.setattr(h, 'anr_check', lambda adb=None: 'clear')
+    monkeypatch.setattr(h, '_end', lambda state, save: ended.append(save))
+    assert h.start()['paused'] is False and ended == []
 
 
 def test_one_start_or_stop_at_a_time(folder):
@@ -435,7 +681,8 @@ def test_p2_5_a_phone_whose_emulator_and_keeper_vanished_starts_cleanly_and_once
     monkeypatch.setattr(h, '_anr_or_none', lambda state: 'clear')
     monkeypatch.setattr(h, 'first_start', lambda adb=None: {'done': []})
     monkeypatch.setattr(h, 'adb', lambda state=None: None)
-    monkeypatch.setattr(host, '_sibling', lambda name: type('Adb', (), {'generate_phone_key': staticmethod(lambda home: None)}))
+    real_sibling = host._sibling
+    monkeypatch.setattr(host, '_sibling', lambda name: type('Adb', (), {'generate_phone_key': staticmethod(lambda home: None)}) if name == 'agent_phone_adb' else real_sibling(name))
     state = h.start()
     assert spawned == ['emulator', 'keeper']  # one phone and one keeper, not two
     assert state['running'] is True and state['pid'] == os.getpid() and state['pid'] != gone.pid
@@ -458,7 +705,7 @@ def _stop_a_running_fake(folder, monkeypatch, anr):
         h = host.PhoneHost(folder)
         ended = []
         monkeypatch.setattr(h, '_anr_or_none', lambda state: anr)
-        monkeypatch.setattr(h, '_end', lambda state, save: ended.append(save))
+        monkeypatch.setattr(h, '_end', lambda state, save: bool(ended.append(save)))
         return h.stop('test'), ended, snap
     finally:
         p.kill()
@@ -486,7 +733,7 @@ def test_fu3_a_phone_whose_adb_does_not_answer_is_stopped_without_a_save_end_to_
         def stalled(state=None):
             raise host._sibling('agent_phone_adb').AdbError('The phone did not answer in time.')
         monkeypatch.setattr(h, 'adb', stalled)
-        monkeypatch.setattr(h, '_end', lambda state, save: ended.append(save))
+        monkeypatch.setattr(h, '_end', lambda state, save: bool(ended.append(save)))
         result = h.stop('test')
         assert result['anr'] == 'unchecked:AdbError' and result['saved'] is False and ended == [False] and not snap.exists()
     finally:
@@ -509,7 +756,11 @@ def _checkout_tree():
     return rtree(rnode(NAME, hint='Name on card'), rnode('Kanto Foods checkout', hint='Notes', bounds='[63,470][1017,596]'))
 
 
-def _stop_with(folder, monkeypatch, anr, adb=None):
+def _stopped_cleanly(h):
+    host.write_json(h.folder.state, h.state() | {'running': False})
+
+
+def _stop_with(folder, monkeypatch, anr, adb=None, ends=True):
     snap = folder.avd_dir / 'snapshots' / 'default_boot'
     snap.mkdir(parents=True)
     (snap / 'ram.bin').write_bytes(b'x')
@@ -519,6 +770,7 @@ def _stop_with(folder, monkeypatch, anr, adb=None):
         h = host.PhoneHost(folder)
         monkeypatch.setattr(host, 'STOP_SECONDS', 0.5)
         monkeypatch.setattr(h, '_anr_or_none', lambda state: anr)
+        monkeypatch.setattr(h, 'grpc', lambda state, timeout: contextlib.nullcontext(SimpleNamespace(shutdown=lambda: ends and (p.kill(), p.wait()))))
         if adb is not None:
             monkeypatch.setattr(h, 'adb', lambda state=None: adb)
         return h.stop('idle'), snap
@@ -590,11 +842,15 @@ class RecordingAdb:
         return [c[2] for c in self.calls if isinstance(c, list) and c[:2] == ['am', 'force-stop']]
 
 
-def _start_harness(folder, monkeypatch):
+def _start_harness(folder, monkeypatch, started=None):
     (folder.avd_dir / 'config.ini').write_text('AvdId=beacon_agent_phone\n')
+    if not folder.state.exists():
+        host.write_json(folder.state, {'running': False, 'gpu': host.RENDERER})  # as its last stop left it
 
     class Recorder:
         def spawn(self, name, cmd, env, log=None, cwd=None):
+            if started is not None and name == 'emulator':
+                started.append(cmd)
             return {'pid': os.getpid(), 'create_time': psutil.Process().create_time(), 'via': 'intermediate'}
 
     h = host.PhoneHost(folder, python=sys.executable, spawner=Recorder(), pick_ports=lambda f: {'console': 41230, 'grpc': 41232})
@@ -603,7 +859,8 @@ def _start_harness(folder, monkeypatch):
     monkeypatch.setattr(h, '_anr_or_none', lambda state: 'clear')
     monkeypatch.setattr(h, 'first_start', lambda adb=None: {'done': []})
     monkeypatch.setattr(h, 'adb', lambda state=None: None)
-    monkeypatch.setattr(host, '_sibling', lambda name: type('Adb', (), {'generate_phone_key': staticmethod(lambda home: None)}))
+    real_sibling = host._sibling
+    monkeypatch.setattr(host, '_sibling', lambda name: type('Adb', (), {'generate_phone_key': staticmethod(lambda home: None)}) if name == 'agent_phone_adb' else real_sibling(name))
     return h
 
 
@@ -648,6 +905,12 @@ def test_fu6_a_stop_with_no_fill_saves_the_snapshot_as_today(folder, monkeypatch
     adb = RecordingAdb()
     result, snap = _stop_with(folder, monkeypatch, 'clear', adb)
     assert result['saved'] is True and result['filled'] is False and snap.exists() and adb.force_stops() == []
+
+
+def test_452_a_stop_that_had_to_kill_the_phone_saved_no_screen(folder, monkeypatch):
+    result, snap = _stop_with(folder, monkeypatch, 'clear', RecordingAdb(), ends=False)
+    assert result['saved'] is False and not snap.exists()
+    assert host.read_json(folder.state)['running'] is True  # and if Windows had refused the delete, the next start would still not load it
 
 
 @pytest.mark.parametrize('content', ['', '{', '{"v": 1}', '[]', '{"v": 1, "packages": ["a.b"], "digests": []}'])

@@ -48,6 +48,14 @@ def masks(r):
     m.register(CARD)
     return m
 
+def test_the_password_word_list_covers_all_sixteen_shipped_languages(r):
+    """18: one list for the sixteen languages the app ships, so a password label in any of them is never kept."""
+    words = {'en': 'Password', 'es': 'contraseña', 'fr': 'mot de passe', 'de': 'Passwort', 'it': "parola d'ordine",
+             'pt': 'senha', 'cs': 'heslo', 'pl': 'hasło', 'ru': 'пароль', 'tr': 'şifre', 'ar': 'كلمة المرور',
+             'ja': 'パスワード', 'ko': '비밀번호', 'zh': '密码', 'zh-Hant': '密碼', 'vi': 'mật khẩu'}
+    for language, word in words.items():
+        assert r._PASSWORD_WORD.search(word), language
+
 
 def test_a_revealed_password_is_masked_and_the_identifier_stays(r, masks):
     raw = tree(node(IDENTIFIER, hint='Email'), node(PASSWORD, hint='Password', password=True, bounds='[63,470][1017,596]'))
@@ -963,3 +971,17 @@ def test_r7_3_a_code_beacon_filled_can_still_show_in_the_message_it_came_in(r, t
     messages = 'com.google.android.apps.messaging'
     sms = _doc(_part(0, 'Kanto: your sign-in code is 482913', 'android.widget.TextView', bounds='[63,600][1017,726]').replace(SHOP, messages))
     assert '482913' in r.mask_tree(sms, masks, messages)[0]
+
+
+def test_a_grouped_code_in_the_notification_shade_is_masked_and_ordinary_text_stays(r):
+    shade = 'com.android.systemui'
+    raw = tree(node('Kanto Foods: verification code 482 913', package=shade),
+               node('Copy code 48-29-13', package=shade),
+               node('Kanto Foods: your order 482 913 shipped', package=shade),
+               node('Verification code 482 913', hint='Notes'))
+    assert '482 913' in raw and '48-29-13' in raw  # positive controls
+    masked, _, counts = r.mask_tree(raw, r.MaskSet())
+    assert counts == {'notification': 2}
+    assert '48-29-13' not in masked
+    assert masked.count('482 913') == 2  # the order and the app's own text stay; the shade code is gone
+    assert 'your order 482 913 shipped' in masked

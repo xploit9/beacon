@@ -112,6 +112,25 @@ class NativeVoiceHistoryTest {
             assertTrue(call.transcriptsFor(foreign, emptyList()).isEmpty())
         }
     }
+    @Test fun archiveKeepsTheSpokenSlotAndDistinctTypedId() {
+        val spoken = CallTranscript("call:user:7", "user", "Spoken", at = 5, turnId = "7")
+        val typed = CallTranscript("call:user:typed-local", "user", "Typed", at = 3, turnId = "7")
+        val answer = CallTranscript("call:assistant:7", "assistant", "Reply", at = 3, turnId = "7")
+        val untimed = CallTranscript("call:user:typed-old", "user", "Untimed typed", turnId = "7")
+        val arrivals = listOf(answer, typed, untimed, spoken)
+        val saved = archivedVoiceTranscripts(scope, json("session_id" to scope.session, "profile" to scope.profile,
+            "events" to JSONArray(listOf(spoken, answer, typed, untimed).map { row -> json("call_id" to "call", "event_id" to row.eventId,
+                "role" to row.role, "turn_id" to row.turnId, "session_id" to scope.session,
+                "text" to row.text, "caption_at_ms" to row.at.takeIf { it > 0 }?.plus(1_800_000_000_000L)) })))
+        val reopened = mergeVoiceTranscripts(saved, emptyList(), emptySet())
+        assertEquals(listOf(spoken.eventId, answer.eventId, typed.eventId, untimed.eventId),
+            orderCallTranscriptLines(reopened).map { it.eventId })
+        val live = arrivals.fold(emptyList<CallTranscript>()) { lines, event -> lines.acceptTranscript(event) }
+        assertEquals(live.map { it.text }, orderCallTranscriptLines(reopened).map { it.text })
+        assertEquals(1_800_000_000_003L, reopened.single { it.eventId == typed.eventId }.at)
+        assertEquals(listOf(spoken, untimed), mergeVoiceTranscripts(listOf(spoken), listOf(untimed), emptySet()))
+    }
+
     @Test fun distinctProviderItemsInTheSameNumericTurnSurviveArchiveOverlap() {
         val first = providerEvent("input-one", 7, "Yes")
         val second = providerEvent("input-two", 7, "Yes")

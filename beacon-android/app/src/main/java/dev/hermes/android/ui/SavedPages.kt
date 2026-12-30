@@ -15,14 +15,14 @@ private fun savedKeys(page: String): List<(String) -> Boolean> = when (page) {
     "Providers & models" -> listOf { it == "picker:models" }
     "Tools & commands" -> listOf { it == "native-tools" }
     "MCP servers" -> listOf { it == "native-mcp" }
-    "Health" -> listOf { it == "settings:health" }
-    "Logs" -> listOf { it == "settings:logs:errors" }
+    "System" -> listOf({ it == "settings:health" }, { it == "settings:update-check" })
+    "Health" -> listOf({ it == "settings:health" }, { it == "settings:update-check" })
     "Server updates" -> listOf { it == "settings:update-check" }
+    "Logs" -> listOf { it == "settings:logs:errors" }
     "Session checkpoints" -> listOf { it == "settings:backups" }
     "Commands" -> listOf { it == "slash:catalog" }
     "Notifications" -> listOf { it.startsWith("history-retention") }
     "Tasks" -> listOf { it == "crons" }
-    "Spaces" -> listOf { it == "files" }
     "Projects" -> listOf { it == "native-projects" }
     "Kanban" -> listOf { it.startsWith("kanban:") }
     else -> emptyList()

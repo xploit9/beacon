@@ -1,8 +1,18 @@
 package dev.hermes.android.push
 
+import dev.hermes.android.Message
+import dev.hermes.android.UNCONFIRMED_OUTCOME
 import dev.hermes.android.core.Scope
+import dev.hermes.android.core.Draft
+import dev.hermes.android.core.QueuedMessage
+import dev.hermes.android.localCopies
+import dev.hermes.android.outboxHead
+import dev.hermes.android.data.InMemoryProjectionCache
+import dev.hermes.android.notSent
+import dev.hermes.android.nextOutboxToSend
 import dev.hermes.android.core.json
 import dev.hermes.android.data.NativeTurnNotSent
+import org.json.JSONArray
 import org.json.JSONObject
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -17,6 +27,88 @@ import java.net.SocketTimeoutException
 /** Synthetic ids only. Reply from the notification (4 Nov): what may be answered, to which chat, and what the notice may claim afterwards. */
 class NotificationReplyTest {
     private val scope = Scope("https://hermes.example.com", "owner-1", "work", nativeProvider = "fixture")
+
+    @Test fun recoveredReplyOutcomesReleaseTheNextMessage() {
+        val reply = QueuedMessage("typed in the shade", id = "reply-one", state = "unknown")
+        val next = QueuedMessage("next message", id = "reply-two")
+        val box = Draft(text = "composer", queued = listOf(reply, next))
+        assertTrue(requireNotNull(finishNotificationReply(box, reply.id, ReplyState.Sent)).queued == listOf(next))
+        val notSent = requireNotNull(finishNotificationReply(box, reply.id, ReplyState.NotSent)).queued.first()
+        assertEquals("settled", notSent.state)
+        assertEquals("cancelled", notSent.outcome)
+        val saved = requireNotNull(finishNotificationReply(box, reply.id, ReplyState.Unsure, "7"))
+        assertEquals(next, outboxHead(saved))
+        assertEquals("settled", saved.queued.first().state)
+        assertEquals(UNCONFIRMED_OUTCOME, saved.queued.first().outcome)
+        assertEquals("7", saved.queued.first().afterRowId)
+        assertEquals(box.text, saved.text)
+        val cutOff = requireNotNull(finishNotificationReply(Draft(queued = listOf(reply)), reply.id, ReplyState.Unsure, "8")).queued.single()
+        assertEquals("settled", cutOff.state)
+        assertEquals(UNCONFIRMED_OUTCOME, cutOff.outcome)
+        assertEquals("8", cutOff.afterRowId)
+    }
+
+    @Test fun aSavedReplyReplacesTheUncertainCopyInChatHistory() {
+        val reply = QueuedMessage("typed in the shade", id = "reply-one", state = "unknown")
+        val saved = requireNotNull(finishNotificationReply(Draft(queued = listOf(reply)), reply.id, ReplyState.Unsure, "7"))
+        val history = Message("reply-one", "user", "typed in the shade", submissions = listOf("reply-one"))
+        assertTrue(localCopies(listOf(history), saved.queued).isEmpty())
+    }
+
+    @Test fun cachedChatBoundarySkipsHiddenRows() {
+        val raw = json("messages" to JSONArray().put(
+            json("id" to "8", "role" to "assistant", "text" to "hidden", "display_kind" to "hidden"),
+        ).put(
+            json("id" to "7", "role" to "user", "text" to "visible"),
+        )).toString()
+        assertEquals("7", notificationReplyBoundary(raw, scope))
+        assertNull(notificationReplyBoundary(null, scope))
+    }
+
+    @Test fun scheduledActionsSwapReplyForRetryAndBackWhenOutboxIsCleared() {
+        assertEquals(listOf(ScheduleAction.REPLY, ScheduleAction.OPEN_THREAD, ScheduleAction.RUN_AGAIN), scheduledActionOrder(hasRetry = false))
+        val failed = addNotificationReply(Draft(), "kept text", "reply-one")
+        assertEquals(listOf(ScheduleAction.RETRY, ScheduleAction.OPEN_THREAD, ScheduleAction.RUN_AGAIN), scheduledActionOrder(failed.queued.any { it.notSent() }))
+        val cleared = failed.copy(queued = emptyList())
+        assertEquals(listOf(ScheduleAction.REPLY, ScheduleAction.OPEN_THREAD, ScheduleAction.RUN_AGAIN), scheduledActionOrder(cleared.queued.any { it.notSent() }))
+    }
+
+    @Test fun scheduleActionsAcceptOnlyNativeOpaqueJobIds() {
+        assertTrue(scheduleJobId("schedule-123_abc"))
+        assertFalse(scheduleJobId(""))
+        assertFalse(scheduleJobId("../another-profile"))
+        assertFalse(scheduleJobId("job?profile=other"))
+        assertFalse(scheduleJobId("a".repeat(161)))
+    }
+
+    @Test fun failedInlineReplySurvivesAReplacementGenericNoticeInItsChatOutbox() = kotlinx.coroutines.runBlocking {
+        val chat = scope.session("chat-one")
+        val phone = InMemoryProjectionCache()
+        phone.write(chat, "draft", addNotificationReply(null, "remember this", "reply-one").encode(), protected = true)
+        assertFalse(previewReadWanted("completion", showMessageText = false))
+        assertEquals(pushNoticeTag("source-one", "event-one", "conversation-one", "completion"),
+            pushNoticeTag("source-one", "event-two", "conversation-one", "completion"))
+        val saved = Draft.decodeStored(requireNotNull(phone.read(chat, "draft")))
+        assertEquals("remember this", saved.queued.single().text)
+        assertTrue(saved.queued.single().notSent())
+        assertNull(nextOutboxToSend(saved))
+        assertNull(phone.read(scope.session("other-chat"), "draft"))
+    }
+
+    @Test fun failedInlineReplyKeepsAnExistingComposerDraft() {
+        val saved = addNotificationReply(Draft(text = "existing words"), "new reply", "reply-one")
+        assertEquals("existing words", saved.text)
+        assertEquals("new reply", saved.queued.single().text)
+        assertTrue(saved.queued.single().notSent())
+    }
+
+    @Test fun chatNotificationsShareOnlyTheirOwnSourceAndConversation() {
+        val one = pushNoticeTag("source-one", "event-one", "chat-one", "completion")
+        assertEquals(one, pushNoticeTag("source-one", "event-two", "chat-one", "task_result"))
+        assertTrue(one != pushNoticeTag("source-one", "event-one", "chat-two", "completion"))
+        assertTrue(one != pushNoticeTag("source-two", "event-one", "chat-one", "completion"))
+        assertTrue(pushNoticeTag("source-one", "event-one", "chat-one", "approval") != pushNoticeTag("source-one", "event-two", "chat-one", "approval"))
+    }
     private fun route(kind: String = "completion", session: String = "20261104_090000_abc123", conversation: String = "conv-ref-1", profile: String = "work", owner: String = "owner-1", source: String = "source-ref-1", event: String = "event-1") =
         json("kind" to kind, "session_id" to session, "conversation_ref" to conversation, "profile" to profile, "owner_id" to owner, "source_ref" to source, "event_id" to event)
 
@@ -103,6 +195,18 @@ class NotificationReplyTest {
         assertEquals(listOf("sent-here"), supersededByAnswer(shown, "conv-ref-1", "new").map { it.tag })
         assertTrue("an invalid reference retires nothing", supersededByAnswer(shown, "../x", "new").isEmpty())
         assertTrue(supersededByAnswer(shown, "", "new").isEmpty())
+    }
+
+    @Test fun aChatThatIsReadTakesItsRepliesAndFinishedJobs() {
+        val shown = listOf(
+            ShownNotice("read", 1, "conv-ref-1", replySent = false, chat = "chat-key-1"),
+            ShownNotice("another-chat", 1, "conv-ref-2", replySent = false, chat = "chat-key-2"),
+            ShownNotice("not-named-yet", 1, "conv-ref-3", replySent = false),
+            ShownNotice("a-call", 2, "conv-ref-1", replySent = false, chat = "chat-key-1"),
+            ShownNotice("finished-job", 3, "", replySent = false, chat = "chat-key-1"),
+            ShownNotice("open-bubble", 1, "conv-ref-4", replySent = false, chat = "chat-key-1", bubble = true),
+        )
+        assertEquals(listOf("read", "finished-job"), readInChat(shown, "chat-key-1").map { it.tag })
     }
 
     @Test fun everyReplyLineIsAWrittenSentence() {

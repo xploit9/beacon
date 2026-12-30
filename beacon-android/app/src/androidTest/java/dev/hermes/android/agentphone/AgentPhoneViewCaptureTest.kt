@@ -27,13 +27,20 @@ import androidx.compose.ui.semantics.SemanticsProperties
 import androidx.compose.ui.semantics.getOrNull
 import androidx.compose.ui.test.SemanticsMatcher
 import androidx.compose.ui.test.assert
+import androidx.compose.ui.test.assertHasClickAction
+import androidx.compose.ui.test.assertIsFocused
+import androidx.compose.ui.test.assertTextContains
 import androidx.compose.ui.test.captureToImage
 import androidx.compose.ui.test.getUnclippedBoundsInRoot
 import androidx.compose.ui.test.isDialog
+import androidx.compose.ui.test.isFocused
 import androidx.compose.ui.test.junit4.createAndroidComposeRule
 import androidx.compose.ui.test.onAllNodesWithTag
 import androidx.compose.ui.test.onNodeWithTag
+import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.onRoot
+import androidx.compose.ui.test.performClick
+import androidx.compose.ui.test.performTextInput
 import androidx.compose.ui.text.TextLayoutResult
 import androidx.compose.ui.text.input.TextFieldValue
 import androidx.compose.ui.unit.Density
@@ -41,6 +48,9 @@ import androidx.compose.ui.unit.LayoutDirection
 import androidx.compose.ui.unit.dp
 import androidx.test.platform.app.InstrumentationRegistry
 import dev.hermes.android.BeaconTheme
+import dev.hermes.android.data.TeachAction
+import dev.hermes.android.data.TeachProgress
+import dev.hermes.android.data.TeachStage
 import dev.hermes.android.ui.NativeLocalization
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -61,6 +71,103 @@ class AgentPhoneViewCaptureTest {
         val checklist: Boolean = false, val waitFor: String? = null)
 
     private val live = ViewUi(ViewPhase.Live, hasFrame = true, helper = "ready")
+
+    @Test fun agentInputDrawsTapSwipeAndWaitingPulse() {
+        compose.mainClock.autoAdvance = false
+        val frame = syntheticFrame(false)
+        var ui by mutableStateOf(live)
+        compose.setContent {
+            BeaconTheme { dev.hermes.android.ui.MotionTierProvider(motionEnabled = true) { AgentPhoneViewScreen(ui, frame, "Hermes", ViewActions()) } }
+        }
+        compose.mainClock.advanceTimeBy(500)
+        fun picture() = compose.onNodeWithTag("agent-phone-frame").captureToImage().asAndroidBitmap()
+        val baseline = picture()
+        val fit = fitFrame(baseline.width, baseline.height, frame.width, frame.height)
+        fun changed(a: Bitmap, b: Bitmap, x: Double, y: Double, radius: Int): Boolean {
+            val cx = (fit.left + fit.width * x).toInt()
+            val cy = (fit.top + fit.height * y).toInt()
+            return (cy - radius..cy + radius).any { py -> (cx - radius..cx + radius).any { px ->
+                px in 0 until a.width && py in 0 until a.height && a.getPixel(px, py) != b.getPixel(px, py)
+            } }
+        }
+        compose.runOnIdle { ui = live.copy(agentInput = AgentInputVisual(GhostTouch(1, .3, .5))) }
+        compose.mainClock.advanceTimeBy(200)
+        assertTrue("Tap is drawn", changed(baseline, picture(), .3, .5, 5))
+        compose.runOnIdle { ui = live.copy(agentInput = AgentInputVisual(GhostTouch(2, .2, .5, end = .8 to .5))) }
+        compose.mainClock.advanceTimeBy(350)
+        assertTrue("Swipe trail is drawn", changed(baseline, picture(), .5, .5, 5))
+        compose.runOnIdle { ui = live.copy(agentInput = AgentInputVisual(GhostTouch(3, .5, .5, waiting = true))) }
+        compose.mainClock.advanceTimeBy(250)
+        val first = picture()
+        compose.mainClock.advanceTimeBy(450)
+        assertTrue("Waiting ring pulses", changed(first, picture(), .5, .5, (45 * compose.density.density).toInt()))
+    }
+
+    @Test fun teachControlsFollowTheControlViewAndExposeProgress() {
+        var ui by mutableStateOf(live.copy(teachAvailable = true))
+        var named = ""
+        var action: ((TeachAction, String) -> Unit)? by mutableStateOf({ it, name ->
+            named = name
+            ui = ui.copy(teach = when (it) {
+                TeachAction.Start -> TeachProgress(TeachStage.Recording, 2)
+                TeachAction.Finish -> TeachProgress(TeachStage.Saved)
+                TeachAction.Cancel -> TeachProgress(TeachStage.Cancelled)
+            })
+        })
+        compose.setContent { BeaconTheme { AgentPhoneViewScreen(ui, null, "Hermes", ViewActions(teach = action)) } }
+        compose.onNodeWithTag("agent-phone-teach-start").performClick()
+        compose.onNodeWithTag("agent-phone-teach-progress").assertTextContains("2", substring = true)
+            .assert(SemanticsMatcher.keyIsDefined(SemanticsProperties.LiveRegion))
+        compose.onNodeWithTag("agent-phone-teach-finish").performClick()
+        compose.onNodeWithTag("agent-phone-teach-name").performTextInput("Groceries")
+        compose.onNodeWithTag("agent-phone-teach-save").performClick()
+        compose.onNodeWithTag("agent-phone-teach-progress").assertTextContains("Saved")
+        compose.runOnIdle { assertEquals("Groceries", named) }
+        compose.onNodeWithTag("agent-phone-teach-start").performClick()
+        compose.onNodeWithTag("agent-phone-teach-cancel").performClick()
+        compose.onNodeWithTag("agent-phone-teach-progress").assertTextContains("Cancelled")
+        compose.runOnIdle { action = null }
+        compose.onNodeWithTag("agent-phone-teach-start").assertDoesNotExist()
+        compose.onNodeWithTag("agent-phone-teach-progress").assertDoesNotExist()
+    }
+    @Test fun aRefusedSaveOffersRetryAndAStoppedRecordingSaysSo() {
+        var ui by mutableStateOf(live.copy(teachAvailable = true, teach = TeachProgress(TeachStage.Failed, 12, "failed")))
+        var last: Pair<TeachAction, String>? = null
+        var action: ((TeachAction, String) -> Unit)? by mutableStateOf({ it, name ->
+            last = it to name
+            if (it == TeachAction.Finish) ui = ui.copy(teach = TeachProgress(TeachStage.Recording, 12, "full"))
+        })
+        compose.setContent { BeaconTheme { AgentPhoneViewScreen(ui, null, "Hermes", ViewActions(teach = action)) } }
+        // The line is the owner's own, apostrophe as in native-locales.json ("Couldn't save"), and the app before this change says it
+        // too: a red after this line is about the Retry, not about the refusal being unreadable.
+        compose.onNodeWithTag("agent-phone-teach-progress").assertTextContains("Couldn't save")
+        val retry = compose.onNodeWithText("Retry")
+        retry.assertExists().assertHasClickAction()
+        val bounds = retry.getUnclippedBoundsInRoot()
+        assertTrue("the retry keeps a 48 dp target", bounds.bottom - bounds.top >= 47.9.dp && bounds.right - bounds.left >= 47.9.dp)
+        shot("teach-refused-retry")
+        retry.performClick()  // Retry is Finish again: the plugin keeps the steps and the name
+        compose.runOnIdle { assertEquals(TeachAction.Finish to "", last) }
+        // A recording that ran to its end says so.
+        compose.onNodeWithTag("agent-phone-teach-progress").assertTextContains("Recording stopped", substring = true)
+        shot("teach-stopped")
+        // A refused save whose connection dropped: the view that comes back holds no recording, so it promises no Retry and says
+        // "Not saved" - the state the socket's own test (ViewSessionTest) puts the app in.
+        compose.runOnIdle { ui = ui.copy(teach = TeachProgress(TeachStage.Failed, 12, "interrupted")) }
+        compose.onNodeWithTag("agent-phone-teach-progress").assertTextContains("Not saved")
+        compose.onNodeWithTag("agent-phone-teach-retry").assertDoesNotExist()
+        shot("teach-not-saved")
+        compose.runOnIdle { ui = ui.copy(teach = TeachProgress(TeachStage.Recording, 1)) }
+        compose.onNodeWithTag("agent-phone-teach-finish").performClick()
+        // The keyboard is up: the owner types at once. A dialog window takes the focus a frame or two after it opens.
+        compose.waitUntil(5_000) { compose.onAllNodes(isFocused()).fetchSemanticsNodes().isNotEmpty() }
+        compose.onNodeWithTag("agent-phone-teach-name").assertIsFocused()
+        compose.onNodeWithTag("agent-phone-teach-name").performTextInput("Fifty".repeat(10))
+        shot("teach-name-dialog")
+        compose.onNodeWithTag("agent-phone-teach-save").performClick()
+        compose.runOnIdle { assertEquals(27, last?.second?.length) }  // one limit, the field and the skill's line
+    }
+
     private fun flash(kind: FlashKind, line: String = "") = Flash(kind, line, 1)
     private fun row(text: String, hidden: Boolean = false) = TextRowState().apply { open = true; value = TextFieldValue(text); this.hidden = hidden }
 
@@ -252,5 +359,35 @@ class AgentPhoneViewCaptureTest {
             compose.onNodeWithTag(tag).assert(SemanticsMatcher.expectValue(SemanticsProperties.Role, androidx.compose.ui.semantics.Role.Button))
         }
         compose.onNodeWithTag("agent-phone-frame").assert(SemanticsMatcher.expectValue(SemanticsProperties.ContentDescription, listOf("Beacon's phone screen")))
+    }
+
+    /** 320: the live dot breathed on under Calm motion. */
+    @Test fun theLiveDotHoldsStillUnderCalmMotion() {
+        compose.mainClock.autoAdvance = false
+        compose.setContent {
+            CompositionLocalProvider(dev.hermes.android.ui.LocalBeaconSettings provides org.json.JSONObject().put("animate_background", false)) {
+                BeaconTheme { AgentPhoneViewScreen(live, null, "Hermes", ViewActions()) }
+            }
+        }
+        compose.mainClock.advanceTimeBy(5_000)
+        fun dot() = compose.onNodeWithTag("agent-phone-live").captureToImage().asAndroidBitmap()
+        val first = dot()
+        repeat(4) {
+            compose.mainClock.advanceTimeBy(450)
+            assertTrue("the dot holds still after its one cycle", first.sameAs(dot()))
+        }
+    }
+
+    /** 320, Still: with Android's animations off the live dot does not move. */
+    @Test fun theLiveDotDoesNotMoveWithAndroidAnimationsOff() = dev.hermes.android.withAnimationsOff {
+        compose.mainClock.autoAdvance = false
+        compose.setContent { BeaconTheme { AgentPhoneViewScreen(live, null, "Hermes", ViewActions()) } }
+        compose.mainClock.advanceTimeBy(500)
+        fun dot() = compose.onNodeWithTag("agent-phone-live").captureToImage().asAndroidBitmap()
+        val first = dot()
+        repeat(4) {
+            compose.mainClock.advanceTimeBy(450)
+            assertTrue("the dot does not move", first.sameAs(dot()))
+        }
     }
 }

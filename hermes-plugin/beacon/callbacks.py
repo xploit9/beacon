@@ -14,28 +14,18 @@ CALLBACK_EARLY_TOLERANCE_SECONDS=1
 CALLBACK_MARKER_RETENTION_SECONDS=CALLBACK_WINDOW_SECONDS+7*24*60*60
 CALLBACK_MARKER_PRUNE_BATCH=256
 _CALLBACK_EVENT=re.compile(r'[0-9a-f]{64}\Z')
-_OBSERVER_KEY='beacon_observers'
-observers=sys.modules.get(_OBSERVER_KEY)
-if observers is None:
-    spec=importlib.util.spec_from_file_location(_OBSERVER_KEY,Path(__file__).with_name('observers.py'))
-    observers=importlib.util.module_from_spec(spec);sys.modules[_OBSERVER_KEY]=observers;spec.loader.exec_module(observers)
-
-def _atomic():
-    key='beacon_atomic_write'
-    if key not in sys.modules:
-        spec=importlib.util.spec_from_file_location(key,Path(__file__).with_name('atomic_write.py'))
+def _sibling(name):
+    key='beacon_'+name
+    module=sys.modules.get(key)
+    if module is None:
+        spec=importlib.util.spec_from_file_location(key,Path(__file__).with_name(name+'.py'))
         module=importlib.util.module_from_spec(spec);sys.modules[key]=module;spec.loader.exec_module(module)
-    return sys.modules[key]
+    return module
+
+observers=_sibling('observers')
 
 # Every scheduled-callback marker key starts with this; a key range reads just those meta rows (LIKE scans them all).
 _MARKER_RANGE=('scheduled-callback:','scheduled-callback;')
-
-def _profile_now(profile):
-    key='beacon_proactive'
-    if key not in sys.modules:
-        spec=importlib.util.spec_from_file_location(key,Path(__file__).with_name('proactive.py'))
-        module=importlib.util.module_from_spec(spec);sys.modules[key]=module;spec.loader.exec_module(module)
-    return sys.modules[key].profile_now(profile)
 
 def _prune_expired(conn,now):
     cutoff=now-CALLBACK_MARKER_RETENTION_SECONDS-1
@@ -68,6 +58,10 @@ def _verify(native,owner,provider,profile,stored,principal=None):
     if principal: return native.verify(owner,provider,profile,stored,None,True,principal)
     return native.verify(owner,provider,profile,stored)
 
+def missed_words(native,profile,conversation,reason):
+    # What was asked in a private chat stays out of the notice, also when the store cannot say.
+    return 'Missed scheduled callback'+('' if _sibling('activity').private_mark(native,profile,conversation) else ': '+reason)
+
 def _missed(mobile,native,conn,key,row,now):
     event=key.split(':',1)[1]
     if (not _CALLBACK_EVENT.fullmatch(event) or row.get('delivered')
@@ -75,12 +69,11 @@ def _missed(mobile,native,conn,key,row,now):
     try:
         target=datetime.fromisoformat(row['scheduled_at'])
         if (now-target).total_seconds()<CALLBACK_WINDOW_SECONDS or not _authority(mobile.settings(row['profile']),row): return False
-        _verify(native,row['owner'],row['provider'],row['profile'],row['conversation'],row.get('principal'))
+        stored,principal=native.saved_destination(row['owner'],row['provider'],row['profile'],row['conversation'],row.get('principal'))
         reason=observers.reason_text(row['reason'])
     except (KeyError,TypeError,ValueError,LookupError,RuntimeError): return False  # an unopenable store: try again on the next pass
-    options={'principal':row['principal']} if row.get('principal') else {}
-    observers._notice(mobile,row['owner'],row['profile'],row['conversation'],
-                      'Missed scheduled callback: '+reason,'missed-callback:'+event,now,conn=conn,**options)
+    observers._notice(mobile,row['owner'],row['profile'],stored,
+                      missed_words(native,row['profile'],stored,reason),'missed-callback:'+event,now,conn=conn,principal=principal or '')
     row['status']='missed'
     conn.execute('UPDATE meta SET value=? WHERE key=?',(json.dumps(row).encode(),key))
     return True
@@ -152,7 +145,7 @@ def script_file(home, name, source):
             if target.exists():
                 if target.read_text('utf-8')!=source: raise ValueError('Callback script differs; inspect on host')
             else:
-                _atomic().replace(temporary,target)
+                _sibling('atomic_write').replace(temporary,target)
         finally:
             if temporary: temporary.unlink(missing_ok=True)
     return name
@@ -161,7 +154,7 @@ def schedule(mobile,native,owner,provider,row,cfg,value,now=None):
     from hermes_cli.web_server_cron import _cron_profile_home,_call_cron_for_profile,_create_cron_job_sync
     from hermes_cli.web_models import CronJobCreate
     profile=row['profile'];stored=row['conversation']
-    profile_clock=_profile_now(profile)
+    profile_clock=_sibling('proactive').profile_now(profile)
     if profile_clock.tzinfo is None or profile_clock.utcoffset() is None: raise ValueError('Callback time needs the profile timezone')
     zone=profile_clock.tzinfo
     now=now or profile_clock
@@ -242,15 +235,15 @@ def deliver(mobile,native,key,now):
         if age < -CALLBACK_EARLY_TOLERANCE_SECONDS or row.get('status')=='missed': return {'status':'skipped_expired'}
         if row.get('delivered'): return {'status':'duplicate'}
         if not _authority(cfg,row): raise ValueError('Callback authority changed')
-        _verify(native,row['owner'],row['provider'],row['profile'],row['conversation'],row.get('principal'))
+        stored,principal=native.saved_destination(row['owner'],row['provider'],row['profile'],row['conversation'],row.get('principal'))
         # Exact deterministic notice id makes retry atomic with its delivery marker.
         event=key.split(':')[1][:32]
         if mobile.active_calls(conn,row['owner']):
             if conn.execute('SELECT COUNT(*) FROM deferred').fetchone()[0]>=256: raise RuntimeError('Deferred callback capacity reached')
-            conn.execute('INSERT INTO deferred(id,owner,profile,conversation,created,reason,principal) VALUES(?,?,?,?,?,?,?)',(event,row['owner'],row['profile'],row['conversation'],now.timestamp(),row['reason'],row.get('principal') or ''))
+            conn.execute('INSERT INTO deferred(id,owner,profile,conversation,created,reason,principal) VALUES(?,?,?,?,?,?,?)',(event,row['owner'],row['profile'],stored,now.timestamp(),row['reason'],principal or ''))
         else:
             if conn.execute('SELECT COUNT(*) FROM notices').fetchone()[0]>=10000: raise RuntimeError('Notification capacity reached')
-            conn.execute('INSERT INTO notices(id,owner,profile,kind,conversation,created,expires,reason,principal) VALUES(?,?,?,?,?,?,?,?,?)',(event,row['owner'],row['profile'],'incoming_call',row['conversation'],now.timestamp(),now.timestamp()+CALLBACK_WINDOW_SECONDS,row['reason'],row.get('principal') or ''))
+            conn.execute('INSERT INTO notices(id,owner,profile,kind,conversation,created,expires,reason,principal) VALUES(?,?,?,?,?,?,?,?,?)',(event,row['owner'],row['profile'],'incoming_call',stored,now.timestamp(),now.timestamp()+CALLBACK_WINDOW_SECONDS,row['reason'],principal or ''))
         row['delivered']=event
         conn.execute('UPDATE meta SET value=? WHERE key=?',(json.dumps(row).encode(),key))
     return {'status':'pending','event_id':event}
@@ -281,15 +274,11 @@ def missed_reason(mobile,event,now,owner,profile):
     except ValueError: return None
 
 def run(key):
-    import importlib.util,sys
-    for name in ('mobile','native'):
-        module_key='beacon_'+name
-        if module_key not in sys.modules:
-            spec=importlib.util.spec_from_file_location(module_key,Path(__file__).with_name(name+'.py'))
-            module=importlib.util.module_from_spec(spec);sys.modules[module_key]=module;spec.loader.exec_module(module)
-    with sys.modules['beacon_mobile'].connect() as conn:
+    mobile=_sibling('mobile')
+    native=_sibling('native')
+    with mobile.connect() as conn:
         found=conn.execute('SELECT value FROM meta WHERE key=?',(key,)).fetchone()
     if not found: raise ValueError('Callback intent unavailable')
     profile=json.loads(found[0])['profile']
-    deliver(sys.modules['beacon_mobile'],sys.modules['beacon_native'],key,
+    deliver(mobile,native,key,
             datetime.now(timezone.utc))

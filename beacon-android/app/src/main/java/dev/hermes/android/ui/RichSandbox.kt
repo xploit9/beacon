@@ -13,6 +13,7 @@ import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clipToBounds
+import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.viewinterop.AndroidView
 import androidx.compose.ui.window.Dialog
@@ -44,7 +45,7 @@ internal fun richPage(source: String, diagram: Boolean, dark: Boolean, foregroun
     val policy = if (diagram) "script-src 'unsafe-inline' https://rich.invalid;" else "script-src 'none';"
     return """<!doctype html><html><head><meta name="viewport" content="width=device-width, initial-scale=1"><meta http-equiv="Content-Security-Policy" content="default-src 'none'; $policy style-src 'unsafe-inline'; img-src data:; font-src 'none'; connect-src 'none'; frame-src 'none'; base-uri 'none'; form-action 'none'"><style>body{margin:16px;font:${16 * fontScale.coerceIn(.8f,3f)}px/1.6 sans-serif;color:$foreground;background:$background;overflow-wrap:anywhere}pre{white-space:pre-wrap}table{border-collapse:collapse}td,th{border:1px solid #888;padding:8px}svg{max-width:100%;height:auto}blockquote{border-left:1px solid #888;padding-left:12px}details{padding:8px}</style></head><body>$body$scripts</body></html>"""
 }
-@Composable internal fun RichSandbox(source: String, diagram: Boolean = false) {
+@Composable internal fun RichSandbox(source: String, diagram: Boolean = false, height: Dp = 320.dp) {
     var fullscreen by remember(source) { mutableStateOf(false) }
     var showSource by remember(source) { mutableStateOf(false) }
     var fullscreenView by remember(source) { mutableStateOf<WebView?>(null) }
@@ -56,11 +57,11 @@ internal fun richPage(source: String, diagram: Boolean, dark: Boolean, foregroun
     val failed = uiText("Can't draw this diagram. Tap Source to read it.")
     val contentKey = listOf(source,diagram,dark,foreground,background,fontScale,rendering,failed)
     val prepared by produceState<PreparedContent<Result<String>>?>(null,contentKey) { value=PreparedContent("",contentKey,withContext(Dispatchers.Default) { runCatching { richPage(source,diagram,dark,foreground,background,fontScale,rendering,failed) } }) }
-    val page = prepared?.forContext("",contentKey) ?: run { LinearProgressIndicator(); return }
+    val page = prepared?.forContext("",contentKey) ?: run { GoldThread(true, Modifier.fillMaxWidth()); return }
     Column {
-        Row { TextButton(onClick = { fullscreen = true }, enabled = page.isSuccess) { Text(uiText(if(diagram) "Fullscreen diagram" else "Fullscreen card")) }; TextButton(onClick = { showSource = !showSource }) { Text(uiText(if(showSource) "Hide source" else "Source")) } }
+        Row { TextButton(onClick = { fullscreen = true }, enabled = page.isSuccess) { Text(uiText("Full screen")) }; TextButton(onClick = { showSource = !showSource }) { Text(uiText(if(showSource) "Hide source" else "Source")) } }
         if(page.isFailure) Text(uiText("This preview can't be shown."), color = MaterialTheme.colorScheme.error)
-        else SandboxView(page.getOrThrow(), diagram, Modifier.fillMaxWidth().height(320.dp), android.graphics.Color.parseColor(background))
+        else SandboxView(page.getOrThrow(), diagram, Modifier.fillMaxWidth().height(height), android.graphics.Color.parseColor(background))
         if(showSource || page.isFailure) CodeBlock(if(diagram) "mermaid" else "html", source.take(RICH_LIMIT))
     }
     if(fullscreen) Dialog(onDismissRequest = { fullscreen = false }, properties = DialogProperties(usePlatformDefaultWidth = false)) {

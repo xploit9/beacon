@@ -124,7 +124,7 @@ def test_a_binary_message_on_a_chat_socket_is_an_invalid_frame(transport):
             with pytest.raises(ValueError):
                 await relay(transport, Phone(messages, leave=False), hermes, budget, timeout=2)
         asyncio.run(scenario())
-        assert (hermes.sent, budget.used, budget.phones) == ([], 0, set()), name
+        assert (hermes.sent, budget.used) == ([], 0), name
 
 
 def test_a_file_in_one_text_frame_from_a_1_2_0_phone_still_goes_to_hermes(transport):
@@ -174,7 +174,7 @@ def test_a_file_frame_is_checked_whole_before_any_of_it_is_held(transport, monke
             with pytest.raises(ValueError):
                 await file_relay(transport, Phone([CAPS, RESUME, message, bytes([transport.PIECE_LAST]) + b'QUJDRA=='], leave=False), hermes, budget, timeout=2)
         asyncio.run(scenario())
-        assert (hermes.sent, made, budget.used, budget.phones) == ([CAPS, RESUME], [], 0, set()), name
+        assert (hermes.sent, made, budget.used) == ([CAPS, RESUME], [], 0), name
     # Accepted as it stands: the image cap allows it, and a file frame at the frame limit exactly.
     assert transport.file_header(header(transport, image_head, tail, 1336), 'default', True, limit)[3] == 1336
     assert transport.file_header(header(transport, HEAD, tail, limit - len(HEAD) - len(tail)), 'default', True, limit)[3] == limit - len(HEAD) - len(tail)
@@ -204,7 +204,7 @@ def test_a_file_frame_is_checked_whole_before_any_of_it_is_held(transport, monke
             with pytest.raises(ValueError):
                 await file_relay(transport, Phone([CAPS, RESUME, *messages], leave=False), hermes, budget, timeout=2)
         asyncio.run(scenario())
-        assert (hermes.sent, budget.used, budget.phones) == ([CAPS, RESUME], 0, set()), name
+        assert (hermes.sent, budget.used) == ([CAPS, RESUME], 0), name
     # The same file whole goes as one text message.
     hermes, budget = Hermes(), transport.AttachBudget(64 * MIB)
     asyncio.run(file_relay(transport, Phone([CAPS, RESUME, *pieces]), hermes, budget))
@@ -259,7 +259,7 @@ def test_a_phones_files_share_its_budget_and_the_budget_spans_phones(transport):
     assert hermes_a2.sent == [CAPS, RESUME, frame_a2]
     assert [json.loads(raw) for raw in phone_b.got] == [busy('b1')] and hermes_b.sent == [CAPS, RESUME]
     assert hermes_a.sent == [CAPS, RESUME, frame_a] and hermes_b2.sent == [CAPS, RESUME, frame_b]
-    assert (budget.used, budget.phones) == (0, set())
+    assert budget.used == 0
 
 
 @pytest.mark.parametrize('ending', ['short', 'hermes-fails-mid-message', 'phone-leaves', 'cancelled-mid-piece'])
@@ -295,7 +295,7 @@ def test_the_budget_comes_back_however_a_file_ends(transport, monkeypatch, endin
             with pytest.raises(asyncio.CancelledError):
                 await task
             release.set()
-        assert (budget.used, budget.phones) == (0, set()), ending
+        assert budget.used == 0, ending
         monkeypatch.undo()
         hermes = Hermes()
         await file_relay(transport, Phone([CAPS, RESUME, *_phone_file(transport, 3 * MIB)[1]]), hermes, budget)
@@ -323,12 +323,12 @@ def test_a_file_whose_pieces_stop_coming_gives_its_buffer_back(transport, monkey
         phone = Phone([CAPS, RESUME] + pieces[:2], leave=False)
         began = time.monotonic()
         await file_relay(transport, phone, hermes, budget, timeout=6)
-        stalled = (budget.used, set(budget.phones), [json.loads(raw) for raw in phone.got], time.monotonic() - began >= 0.9)
+        stalled = (budget.used, [json.loads(raw) for raw in phone.got], time.monotonic() - began >= 0.9)
         await file_relay(transport, Phone([CAPS, RESUME] + pieces), again, budget)
         return stalled, hermes, again
     stalled, hermes, again = asyncio.run(scenario())
-    assert stalled == (0, set(), [{'jsonrpc': '2.0', 'id': 'a1', 'error': STALLED}], True), stalled
-    assert hermes.sent == [CAPS, RESUME] and again.sent == [CAPS, RESUME, frame] and (budget.used, budget.phones) == (0, set())
+    assert stalled == (0, [{'jsonrpc': '2.0', 'id': 'a1', 'error': STALLED}], True), stalled
+    assert hermes.sent == [CAPS, RESUME] and again.sent == [CAPS, RESUME, frame] and budget.used == 0
 
 
 def test_only_a_piece_keeps_a_file_alive(transport, monkeypatch):
@@ -337,7 +337,7 @@ def test_only_a_piece_keeps_a_file_alive(transport, monkeypatch):
     frame, pieces = _phone_file(transport, 3 * MIB)
     slow, budget = Hermes(), transport.AttachBudget(4 * MIB)
     asyncio.run(file_relay(transport, Phone([CAPS, RESUME, pieces[0], 0.3, pieces[1], 0.3, pieces[2], 0.3, pieces[3]]), slow, budget))
-    assert slow.sent == [CAPS, RESUME, frame] and (budget.used, budget.phones) == (0, set())
+    assert slow.sent == [CAPS, RESUME, frame] and budget.used == 0
 
 
 class SlowHermes(Hermes):
@@ -356,7 +356,7 @@ def test_the_relays_own_slowness_never_stalls_a_file(transport, monkeypatch):
     frame, pieces = _phone_file(transport, 3 * MIB)
     hermes, budget, phone = SlowHermes(), transport.AttachBudget(4 * MIB), Phone([CAPS, RESUME] + pieces)
     asyncio.run(file_relay(transport, phone, hermes, budget))
-    assert phone.got == [] and hermes.sent == [CAPS, RESUME, frame] and (budget.used, budget.phones) == (0, set())
+    assert phone.got == [] and hermes.sent == [CAPS, RESUME, frame] and budget.used == 0
 
 
 def test_a_stalled_file_ends_its_own_socket_on_a_real_server(transport, monkeypatch):
@@ -414,7 +414,7 @@ def test_a_stalled_file_ends_its_own_socket_on_a_real_server(transport, monkeypa
         thread.join(10)
     assert answers == [{'jsonrpc': '2.0', 'id': f'r{n}', 'error': STALLED} for n in range(8)]
     assert len(hermes) == 8 and all(upstream.sent == [CAPS, RESUME] for upstream in hermes)
-    assert (budget.used, budget.phones) == (0, set())
+    assert budget.used == 0
 
 
 def test_each_piece_is_acknowledged_with_the_base64_held_and_its_request_id(transport):
@@ -482,7 +482,7 @@ def test_a_phone_busy_with_hermes_frames_never_holds_the_relays_receive(transpor
         until = time.monotonic() + 6
         while budget.used and time.monotonic() < until:
             await asyncio.sleep(0.05)
-        released = (budget.used, set(budget.phones), task.done())
+        released = (budget.used, task.done())
         freed.set()
         until = time.monotonic() + 3
         while len(phone.got) < 2 and time.monotonic() < until:
@@ -492,7 +492,7 @@ def test_a_phone_busy_with_hermes_frames_never_holds_the_relays_receive(transpor
         return taking, released, phone
     taking, released, phone = asyncio.run(scenario())
     assert taking == (True, [], []), taking
-    assert released == (0, set(), False), released
+    assert released == (0, False), released
     assert phone.got[0] == event and json.loads(phone.got[1]) == {'jsonrpc': '2.0', 'id': 'a1', 'error': STALLED}
 
 
@@ -691,9 +691,9 @@ class Answering(Hermes):
         self.out.put_nowait(json.dumps({'jsonrpc': '2.0', 'id': frame['id'], 'result': result}))
 
 
-def file_relay(transport, phone, hermes, budget=None, ended=None, timeout=20, key='phone-a'):
+def file_relay(transport, phone, hermes, budget=None, ended=None, timeout=20, key='phone-a', binding=None):
     return asyncio.wait_for(transport.relay_sockets(phone, hermes, 'default', budget=budget or transport.AttachBudget(4 * MIB), phone=key,
-                                                    file_socket=True, ended=ended), timeout)
+                                                    file_socket=True, ended=ended, binding=binding), timeout)
 
 
 def test_a_file_socket_takes_one_resume_and_one_file_and_ends_once_hermes_has_answered_it(transport):
@@ -709,6 +709,216 @@ def test_a_file_socket_takes_one_resume_and_one_file_and_ends_once_hermes_has_an
     got = [json.loads(raw) for raw in phone.got]
     assert [answer['id'] for answer in got] == ['r1', 'a1'] and all('method' not in answer for answer in got), got
     assert phone.acks[-1] == ('a1', 3 * 1024)
+
+
+def offset_header(piece, offset, **changes):
+    return piece[:1] + json.dumps(dict(json.loads(piece[1:]), offset=offset, **changes)).encode()
+
+
+@pytest.mark.parametrize('end', ['stall', 'disconnect', 'replacement', 'older_ack'])
+def test_partial_file_resumes_at_the_acknowledged_offset(transport, monkeypatch, end):
+    monkeypatch.setattr(transport, 'ATTACH_QUIET_SECONDS', 0.15)
+    frame, pieces = _phone_file(transport, 3072, piece=1024)
+    budget = transport.AttachBudget(len(frame))
+    binding = {'owner': 'one', 'request_id': 'a1'}
+
+    async def scenario():
+        acknowledged, ended = asyncio.Event(), asyncio.Event()
+        prefix = pieces[1:3] if end == 'older_ack' else pieces[1:2]
+        phone = Phone([CAPS, RESUME, offset_header(pieces[0], 0), *prefix],
+                      leave=end in ('disconnect', 'older_ack'), on_ack=lambda _: acknowledged.set())
+        first = Hermes()
+        task = asyncio.create_task(file_relay(transport, phone, first, budget, ended, binding=binding))
+        await asyncio.wait_for(acknowledged.wait(), 2)
+        if end == 'replacement':
+            ended.set()
+        await task
+        assert first.sent == [CAPS, RESUME]
+        assert budget.used == len(frame)
+        if end == 'stall':
+            assert json.loads(phone.got[-1])['error']['data']['held'] == 1024
+            # Row 215: it waits for the person's next Send, which comes after they have read why it stopped: five minutes, not one.
+            assert next(iter(budget.kept.values()))[1].when() - asyncio.get_running_loop().time() > 240
+
+        second = Answering()
+        retry = Phone([CAPS, RESUME, offset_header(pieces[0], 1024), *pieces[2:]], leave=False)
+        await file_relay(transport, retry, second, budget, binding=binding)
+        assert second.sent == [CAPS, RESUME, frame]
+        assert retry.acks[-1] == ('a1', 3072)
+        assert budget.used == 0
+
+    asyncio.run(scenario())
+
+
+def test_a_replacement_file_socket_can_reclaim_the_partial_from_its_ticket(admission_harness):
+    _, client, _, transport, _, device, created = admission_harness
+    ident = 'a' * 32
+    frame, pieces = _phone_file(transport, 2048, ident=ident, piece=1024)
+    path = '/api/plugins/beacon/gateway/ws'
+
+    def connect():
+        ticket = client.post('/api/plugins/beacon/mobile/gateway-ticket?beacon_profile=default', json={
+            'purpose': 'file', 'request_id': ident}, headers={'x-beacon-device-id': device}).json()
+        assert ticket['attach_resume'] is True and ticket['attach_pieces'] == 4
+        return client.websocket_connect(path, subprotocols=_protocols(ticket['ticket']), headers={'x-beacon-device-id': device})
+
+    with client:
+        with connect() as first:
+            first.receive_json()
+            first.send_text(CAPS)
+            first.send_text(RESUME)
+            first.send_bytes(offset_header(pieces[0], 0))
+            first.send_bytes(pieces[1])
+            assert int.from_bytes(first.receive_bytes()[1:9], 'big') == 1024
+            with connect() as retry:
+                retry.receive_json()
+                retry.send_text(CAPS)
+                retry.send_text(RESUME)
+                retry.send_bytes(offset_header(pieces[0], 1024))
+                assert int.from_bytes(retry.receive_bytes()[1:9], 'big') == 1024
+                retry.send_bytes(pieces[2])
+                assert int.from_bytes(retry.receive_bytes()[1:9], 'big') == 2048
+                until = time.monotonic() + 2
+                while len(created[1].sent) < 3 and time.monotonic() < until:
+                    time.sleep(0.01)
+                assert created[0].sent == [CAPS, RESUME]
+                assert created[1].sent == [CAPS, RESUME, frame]
+
+
+def test_a_replacement_waits_for_a_copy_before_reclaiming_its_buffer(transport, monkeypatch):
+    frame, pieces = _phone_file(transport, 3072, piece=1024)
+    budget = transport.AttachBudget(len(frame))
+    binding = {'request_id': 'a1'}
+    entered, release = threading.Event(), threading.Event()
+    take = transport.HeldFile.take
+
+    def pause_copy(self, data):
+        if self.filled == 1024:
+            entered.set()
+            assert release.wait(5)
+        take(self, data)
+
+    monkeypatch.setattr(transport.HeldFile, 'take', pause_copy)
+
+    async def scenario():
+        ended = asyncio.Event()
+        original = Phone([CAPS, RESUME, offset_header(pieces[0], 0), pieces[1], pieces[2]], leave=False)
+        first = asyncio.create_task(file_relay(transport, original, Hermes(), budget, ended, binding=binding))
+        try:
+            assert await asyncio.to_thread(entered.wait, 2)
+            ended.set()
+            await asyncio.sleep(0.05)
+            assert not first.done() and budget.used == len(frame)
+        finally:
+            release.set()
+        await first
+        upstream = Answering()
+        retry = Phone([CAPS, RESUME, offset_header(pieces[0], 1024), *pieces[2:]], leave=False)
+        await file_relay(transport, retry, upstream, budget, binding=binding)
+        assert upstream.sent == [CAPS, RESUME, frame] and budget.used == 0
+
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize('case', ['offset', 'file', 'length', 'session', 'phone', 'owner', 'profile', 'expired', 'missing', 'fresh', 'invalid'])
+def test_resume_misses_never_forward_a_mixed_file(transport, monkeypatch, case):
+    monkeypatch.setattr(transport, 'ATTACH_QUIET_SECONDS', 0.15)
+    if case == 'expired':
+        monkeypatch.setattr(transport, 'ATTACH_KEEP_SECONDS', 0.05)
+    frame, pieces = _phone_file(transport, 3072, piece=1024)
+    budget = transport.AttachBudget(len(frame))
+    binding = {'owner': 'one', 'profile': 'default', 'request_id': 'a1'}
+
+    async def scenario():
+        if case != 'missing':
+            phone = Phone([CAPS, RESUME, offset_header(pieces[0], 0), pieces[1]])
+            await file_relay(transport, phone, Hermes(), budget, binding=binding)
+            assert budget.used == len(frame)
+        if case == 'expired':
+            await asyncio.sleep(0.12)
+            assert budget.used == 0
+        key = 'phone-b' if case == 'phone' else 'phone-a'
+        retry_binding = dict(binding)
+        if case == 'owner':
+            retry_binding['owner'] = 'two'
+        if case == 'profile':
+            retry_binding['profile'] = 'other'
+        changes = {}
+        resume = RESUME
+        if case == 'file':
+            changes['head'] = HEAD.replace('x.pdf', 'y.pdf')
+        if case == 'length':
+            changes['body'] = 2048
+        if case == 'session':
+            changes['head'] = HEAD.replace('"session_id":"s"', '"session_id":"q"')
+            resume = RESUME.replace('"session_id":"s"', '"session_id":"q"')
+        retry_head = offset_header(pieces[0], 2048 if case == 'offset' else 1024, **changes)
+        second = Answering()
+        if case == 'fresh':
+            await file_relay(transport, Phone([CAPS, RESUME, *pieces], leave=False), second, budget, binding=binding)
+            assert second.sent == [CAPS, RESUME, frame]
+        elif case == 'invalid':
+            with pytest.raises(ValueError, match='Invalid frame'):
+                await file_relay(transport, Phone([CAPS, RESUME, retry_head, b'\x00?']), second, budget, binding=binding)
+            assert second.sent == [CAPS, RESUME]
+        else:
+            retry = Phone([CAPS, resume, retry_head], leave=False)
+            await file_relay(transport, retry, second, budget, key=key, binding=retry_binding)
+            assert second.sent == [CAPS, resume]
+            assert [answer['error']['data']['held'] for answer in map(json.loads, retry.got) if 'error' in answer] == [0]
+        if case in ('phone', 'owner', 'profile'):
+            assert budget.used == len(frame)
+            await file_relay(transport, Phone([CAPS, RESUME, *pieces], leave=False), Answering(), budget, binding=binding)
+        assert budget.used == 0
+
+    asyncio.run(scenario())
+
+
+def test_two_files_from_one_phone_resume_independently(transport):
+    first, pieces = _phone_file(transport, 2048, ident='a1', piece=1024)
+    second, other = _phone_file(transport, 2048, ident='a2', piece=1024)
+    budget = transport.AttachBudget(len(first) + len(second))
+
+    async def scenario():
+        for ident, chunks in [('a1', pieces), ('a2', other)]:
+            partial = Phone([CAPS, RESUME, offset_header(chunks[0], 0), chunks[1]])
+            await file_relay(transport, partial, Hermes(), budget, binding={'request_id': ident})
+        assert budget.used == len(first) + len(second)
+        for ident, chunks, frame in [('a1', pieces, first), ('a2', other, second)]:
+            upstream = Answering()
+            retry = Phone([CAPS, RESUME, offset_header(chunks[0], 1024), chunks[2]], leave=False)
+            await file_relay(transport, retry, upstream, budget, binding={'request_id': ident})
+            assert upstream.sent == [CAPS, RESUME, frame]
+        assert budget.used == 0
+
+    asyncio.run(scenario())
+
+
+def test_live_upload_evicts_the_oldest_partial_even_from_another_phone(transport):
+    first, pieces = _phone_file(transport, 2048, ident='a1', piece=1024)
+    second, other = _phone_file(transport, 2048, ident='a2', piece=1024)
+    third, fresh = _phone_file(transport, 2048, ident='a3', piece=1024)
+    budget = transport.AttachBudget(len(first) + len(second))
+
+    async def scenario():
+        for key, ident, chunks in [('phone-a', 'a1', pieces), ('phone-b', 'a2', other)]:
+            partial = Phone([CAPS, RESUME, offset_header(chunks[0], 0), chunks[1]])
+            await file_relay(transport, partial, Hermes(), budget, key=key, binding={'request_id': ident})
+        live = Answering()
+        await file_relay(transport, Phone([CAPS, RESUME, *fresh], leave=False), live, budget, key='phone-c')
+        assert live.sent == [CAPS, RESUME, third]
+        assert budget.used == len(second)
+
+        missed = Phone([CAPS, RESUME, offset_header(pieces[0], 1024)], leave=False)
+        await file_relay(transport, missed, Hermes(), budget, key='phone-a', binding={'request_id': 'a1'})
+        assert json.loads(missed.got[-1])['error']['data']['held'] == 0
+        retry = Answering()
+        await file_relay(transport, Phone([CAPS, RESUME, offset_header(other[0], 1024), other[2]], leave=False),
+                         retry, budget, key='phone-b', binding={'request_id': 'a2'})
+        assert retry.sent == [CAPS, RESUME, second]
+        assert budget.used == 0
+
+    asyncio.run(scenario())
 
 
 def test_a_file_socket_takes_nothing_but_its_session_and_its_one_file(transport):
@@ -745,7 +955,7 @@ def test_a_file_socket_frees_itself_when_nothing_comes_when_its_file_stalls_and_
     phone = Phone([CAPS, RESUME, pieces[0], pieces[1]], leave=False)
     asyncio.run(file_relay(transport, phone, Hermes(), budget=budget, timeout=5))
     assert json.loads(phone.got[-1])['error']['message'] == transport.ATTACH_STALLED
-    assert (budget.used, budget.phones) == (0, set())
+    assert budget.used == 0
     # The phone opened a newer file socket (its try after this one failed on its side): the route ends this one at once, and its file's budget goes back.
     monkeypatch.setattr(transport, 'ATTACH_QUIET_SECONDS', 60)
 
@@ -758,4 +968,4 @@ def test_a_file_socket_frees_itself_when_nothing_comes_when_its_file_stalls_and_
         ended.set()
         await task
     asyncio.run(newer())
-    assert (budget.used, budget.phones) == (0, set())
+    assert budget.used == 0

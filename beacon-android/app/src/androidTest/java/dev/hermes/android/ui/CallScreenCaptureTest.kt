@@ -114,6 +114,9 @@ class CallScreenCaptureTest {
             compose.onNodeWithTag("beacon-call-ended").assertIsDisplayed()
             photograph("ended")
             compose.mainClock.advanceTimeBy(1600)
+            compose.onNodeWithTag("beacon-call-ended").assertIsDisplayed()
+            compose.onNodeWithTag("beacon-call-receipt-dismiss").performClick()
+            compose.mainClock.advanceTimeBy(96)
             compose.onNodeWithTag("beacon-call-ended").assertDoesNotExist()
             compose.onNodeWithText("Chat").assertIsDisplayed()
         } finally {
@@ -240,6 +243,8 @@ class CallScreenRecordingTest {
                 action("End call")
                 SystemClock.sleep(1800)
                 onMain { check(!scene.call.active) }
+                action("Close")
+                SystemClock.sleep(600)
                 action("Chat")
                 SystemClock.sleep(1000)
                 onMain { check(scene.returnedToChat) }

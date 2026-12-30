@@ -4,16 +4,20 @@ Hermes keeps a turn its previous run lost as an ``unknown`` admission until some
 Desktop's Discard). Its passive feeds do not say so: ``session.active_list`` and ``session.list`` report such a chat as idle
 (or starting), ``session.info`` builds an agent, and ``session.resume`` resumes one. The phone shows the lost reply on the chat
 it opens and in its chat, project and bot lists before the person acts, so it asks here. Each lost reply comes with the
-admission id and the generation Hermes stamped on it: what Discard (``prompt.resolve_unknown``) takes.
+admission id and the generation Hermes stamped on it: what Discard (``prompt.resolve_unknown``) takes. A lost turn
+holding a clarify question Hermes 1.1.0 restores also carries ``restored: true``: the phone keeps that turn for the answer.
 
 The read is Hermes' own state API, opened read-only (``session_store.read_only``: the storage interface's reader, or a
 ``SessionDB`` with a ``mode=ro`` connection before it), its admissions listed by ``session_store.list_admissions``, and for a bot its Bot Chat by Hermes' own exact-title lookup (``resolve_session_by_title``). Hermes'
 browse opener is not used, because it may add missing schema to an unowned store. Nothing is resumed, claimed or written.
 """
 import asyncio
+import logging
 import re
 import sys
+import time
 from pathlib import Path
+from types import SimpleNamespace
 
 from fastapi import APIRouter, HTTPException, Request
 
@@ -37,6 +41,21 @@ def _store():
     return module
 
 
+def _restored(db, chat, unknown):
+    """Whether Hermes 1.1.0 would restore a clarify question on this lost turn."""
+    try:
+        from gateway.session_prompt_ledger import restorable
+    except ImportError:
+        return False
+    try:
+        epoch = db.current_epoch() if hasattr(db, 'current_epoch') else None
+        return bool(restorable(SimpleNamespace(get=db.get_meta), chat, epoch=epoch, now=time.time(),
+                               lost_generations={row['execution_generation'] for row in unknown}))
+    except Exception as error:  # health: allow BLE001 -- a prompt-ledger read never breaks the lost-turns route
+        logging.getLogger(__name__).warning('Beacon could not read whether a lost turn holds a restored question: %s', type(error).__name__)
+        return False
+
+
 def _lost(db, chat):
     """The chat's lost replies and what Hermes holds queued behind them; None when it holds none."""
     pending = _store().list_admissions(db, chat)
@@ -44,7 +63,10 @@ def _lost(db, chat):
                for row in pending if row.get('status') == 'unknown']
     if not unknown:
         return None
-    return {'waiting': sum(1 for row in pending if row.get('status') == 'queued'), 'unknown': unknown}
+    view = {'waiting': sum(1 for row in pending if row.get('status') == 'queued'), 'unknown': unknown}
+    if _restored(db, chat, unknown):
+        view['restored'] = True
+    return view
 
 
 def lost_chats(state_db, chat_ids):

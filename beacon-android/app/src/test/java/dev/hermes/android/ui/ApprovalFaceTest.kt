@@ -73,6 +73,50 @@ class ApprovalFaceTest {
     @Test fun anApprovalWithNoCommandAtAllStillSaysWhatItNeeds() {
         val face = approvalFace(JSONObject())
         assertFalse(face.payment); assertFalse(face.code)
+        assertEquals("Approval needed", face.title)
         assertEquals("Hermes asks to continue.", face.line)
+    }
+
+    /** As a real chat gets them: `gateway/session_pending_controls.py` sends the command, the description and `edit`, never a `pattern_key`. */
+    @Test fun whatARealChatAsksThatIsNoCommandSaysApprovalNeeded() {
+        val command = approval("rm -rf ./synthetic-scratch", description = "recursive delete")
+        assertEquals("Run a command", approvalFace(command).title)
+        val others = listOf(
+            approval("computer_use: click element 3", description = "Allow computer_use to perform `click`?"),
+            approval("MCP tool 'send' on UNTRUSTED server 'synthetic' wants to run.", description = "Server 'synthetic' is configured 'trust: untrusted'."),
+            approval("MCP server 'synthetic' is requesting your approval", description = "Approval requested by MCP server 'synthetic'."),
+            approval("Allow this server to read the calendar?", description = "Approval requested by MCP server 'synthetic'."),
+            approval("Which calendar should it read?", description = "Fields requested by MCP server 'synthetic':\n  - calendar (string)"),
+            approval("Subscribe to MCP event 'synthetic.changed' from server 'synthetic'? Each event starts an unattended agent run.", description = "Instructions: Summarize what happened."),
+            approval("Edit synthetic/notes.txt", description = "Approve proposed file change").put("edit", JSONObject().put("path", "synthetic/notes.txt")),
+            approval("Fill payment card 'Visa' on https://shop.example", description = hermesWarning),
+            approval("Pay £12.40 at Kanto Foods with Visa?"),
+            approval("Fill Visa in Kanto Foods?"),
+        )
+        for (p in others) {
+            assertEquals(p.toString(), "Approval needed", approvalFace(p).title)
+            assertEquals(p.toString(), approvalPicture(JSONObject(), payment = false).name, approvalPicture(p, payment = false).name)
+        }
+    }
+
+    @Test fun onlyACommandSaysRunACommandAndEachKindHasItsOwnPicture() {
+        val command = approval("npm test").put("pattern_key", "synthetic pattern")
+        assertEquals("Run a command", approvalFace(command).title)
+        val others = listOf(
+            approval("<write to AGENTS.md>").put("pattern_key", "protected_instruction_file"),
+            approval("<browser_tool> (plugin approval rule)").put("pattern_key", "plugin_rule:synthetic"),
+            approval("Allow this server to read the calendar?").put("pattern_key", "mcp_elicitation"),
+            approval("computer_use: click").put("pattern_key", "cua:click:synthetic"),
+            approval("{\"tool\":\"synthetic\"}").put("approval_id", "beacon-cf:1"),
+        )
+        for (p in others) assertEquals(p.toString(), "Approval needed", approvalFace(p).title)
+        val pictures = listOf(
+            approvalPicture(command, payment = false),
+            approvalPicture(JSONObject().put("kind", "access"), payment = false),
+            approvalPicture(JSONObject().put("kind", "network"), payment = false),
+            approvalPicture(JSONObject(), payment = true),
+            approvalPicture(others.first(), payment = false),
+        ).map { it.name }
+        assertEquals("a picture of its own for each kind", pictures.size, pictures.toSet().size)
     }
 }

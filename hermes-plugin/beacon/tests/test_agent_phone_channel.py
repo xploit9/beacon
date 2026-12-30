@@ -3,6 +3,7 @@
 The vectors file is what the helper app (L8) builds against too. The first test recomputes every vector from the contract's
 formulas with hmac, hashlib and AES-GCM alone, without the plugin's codec, so the doc, the file and the code cannot drift apart.
 """
+import base64
 import hashlib
 import hmac
 import importlib.util
@@ -106,6 +107,25 @@ def test_independent_check_rejects_every_negative_crypto_vector():
     assert checked >= 8
 
 
+# -- the helper's half of the handshake, which the plugin itself never plays ---------------------------------------------
+
+def client_hello(c, nc):
+    return c.MAGIC + bytes([c.HANDSHAKE_VERSION]) + nc
+
+
+def check_server_hello(c, ka, ch, body):
+    """The host's nonce when its proof holds."""
+    if len(body) != c.SH_LEN or body[:4] != c.MAGIC or body[4] != c.HANDSHAKE_VERSION:
+        raise c.Closed('hello')
+    if not hmac.compare_digest(body[37:], c.host_proof(ka, ch, body[:37])):
+        raise c.Closed('proof')
+    return body[5:37]
+
+
+def token_from_text(text):
+    return base64.urlsafe_b64decode(text + '=')
+
+
 # -- 2. the plugin's codec against the vectors -----------------------------------------------------------------------
 
 def test_vector_codec_reproduces_every_positive_vector():
@@ -113,16 +133,16 @@ def test_vector_codec_reproduces_every_positive_vector():
     h = VECTORS['handshake']
     t, nc, ns = b(h['T']), b(h['Nc']), b(h['Ns'])
     ka = c.auth_key(t)
-    ch = c.client_hello(nc)
+    ch = client_hello(c, nc)
     sh = c.server_hello(ka, ch, ns)
     assert (ka.hex(), ch.hex(), sh.hex()) == (h['Ka'], h['CH'], h['SH'])
-    assert c.read_client_hello(ch) == nc and c.check_server_hello(ka, ch, sh) == ns
+    assert c.read_client_hello(ch) == nc and check_server_hello(c, ka, ch, sh) == ns
     pc = c.helper_proof(ka, ch, sh[:37], sh[37:])
     assert pc.hex() == h['Pc']
     c.check_helper_proof(ka, ch, sh, pc)
     k_h2c, k_c2h = c.link_keys(t, nc, ns)
     assert (k_h2c.hex(), k_c2h.hex()) == (h['K_h2c'], h['K_c2h'])
-    assert c.token_text(t) == h['T_b64url'] and c.token_from_text(h['T_b64url']) == t
+    assert c.token_text(t) == h['T_b64url'] and token_from_text(h['T_b64url']) == t
     template = [c.token_text(t) if a == '{T_b64url}' else a for a in h['start_command']]
     assert c.start_command(h['start_command_port'], t) == template
     keys = {'host->helper': (k_h2c, c.H2C), 'helper->host': (k_c2h, c.C2H)}
@@ -147,7 +167,7 @@ def test_vector_codec_closes_on_every_negative_vector():
     for v in VECTORS['negative']:
         with pytest.raises(c.Closed):
             if v['check'] == 'helper_checks_SH':
-                c.check_server_hello(ka, ch, b(v['SH']))
+                check_server_hello(c, ka, ch, b(v['SH']))
             elif v['check'] == 'host_checks_CP':
                 c.check_helper_proof(ka, ch, sh, b(v['CP']))
             elif v['check'] == 'host_reads_CH':
@@ -215,8 +235,76 @@ def test_doc_role_table_matches_the_code_and_hermes_field_names():
 
 ADDRESS = re.compile(r'[A-Za-z0-9._%+-]+@([A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)+\.?)')
 CODE_WORD = re.compile(r'(?i)code|otp|verification|verify|passcode|رمز')
-CODE = re.compile(r'(?<![0-9])[0-9]{4,8}(?![0-9])')
-PASSWORD_WORD = re.compile(r'(?i)temporary password|password|كلمة المرور|كلمة السر')
+CODE = re.compile(r'(?<!\d)\d{4,8}(?!\d)')
+GROUPED = re.compile(r'(?<!\d)(?<!\d[ -])\d{3}[ -]\d{3}(?!\d)(?![ -]\d)')
+ENDING = re.compile(r'(?<!\d)(?:\d{4,8}|(?<!\d[ -])\d{3}[ -]\d{3})$')
+CODE_QUOTES = set(":-'\"`‘’“”«»‹›")
+MARKS = re.compile('[\u061c\u200e\u200f\u202a-\u202e\u2066-\u2069]')
+SPACES = '[ \\t\u00a0\u202f\'"`‘’“”«»‹›]*+'
+TO_GROUP = re.compile(rf'(?:{SPACES}[^\W\d_]++){{0,5}}{SPACES}(?::|[Ii][Ss]|هو){SPACES}(?=\d{{3}}[ -]\d{{3}})')
+
+
+def _word_at(text, at, word):
+    end = at + len(word)
+    word_char = lambda value: value.isalnum() or value == '_'
+    return (at >= 0 and end <= len(text) and text[at:end].casefold() == word.casefold()
+            and (at == 0 or not word_char(text[at - 1])) and (end == len(text) or not word_char(text[end])))
+
+
+def _skip_gaps(text, at):
+    while at < len(text) and (text[at].isspace() or text[at] in CODE_QUOTES):
+        at += 1
+    return at
+
+
+def _code_text(s):
+    return ''.join(str(unicodedata.decimal(ch)) for ch in s if unicodedata.category(ch) == 'Nd')
+
+
+def _code_at(text, at):
+    found = CODE.match(text, at) or GROUPED.match(text, at)
+    return _code_text(found.group(0)) if found else None
+
+
+def _notification_code(text):
+    text = MARKS.sub('', text)
+    runs = list(CODE.finditer(text))
+    for word in CODE_WORD.finditer(text):
+        at = _skip_gaps(text, word.end())
+        while _word_at(text, at, 'is') or _word_at(text, at, 'هو'):
+            at = _skip_gaps(text, at + 2)
+        code = _code_at(text, at)
+        if code:
+            return code
+        words = TO_GROUP.match(text, word.end())
+        grouped = words and GROUPED.match(text, words.end())
+        if grouped:
+            return _code_text(grouped.group(0))
+    for at in range(len(text)):
+        if _word_at(text, at, 'is'):
+            code = _code_at(text, _skip_gaps(text, at + 2))
+            if code:
+                return code
+    for at in range(len(text)):
+        if _word_at(text, at, 'is'):
+            your = at + 2
+            while your < len(text) and text[your].isspace():
+                your += 1
+            if _word_at(text, your, 'your'):
+                end = at
+                while end and text[end - 1].isspace():
+                    end -= 1
+                found = ENDING.search(text[:end])
+                if found:
+                    return _code_text(found.group(0))
+    for run in runs:
+        start, end = run.span()
+        before = start >= 2 and text[start - 1] in '.,/:-' and unicodedata.category(text[start - 2]) == 'Nd'
+        after = end + 1 < len(text) and text[end] in '.,/:-' and unicodedata.category(text[end + 1]) == 'Nd'
+        if not before and not after:
+            return _code_text(run.group(0))
+    return None
+
 LINK = re.compile(r'https://[^\s<>"\')]+')
 
 
@@ -252,22 +340,11 @@ def test_notification_vectors_follow_the_contract_rules():
         got = None
         for note in _matching(_expand(case['notes']), senders, now, case['max_age_ms']):
             text = note['title'] + ' ' + note['text']
-            code = CODE.search(text)
+            code = _notification_code(text)
             if CODE_WORD.search(text) and code:
-                got = code.group(0)
+                got = code
                 break
         assert got == case['code'], case['name']
-    for case in v['passwords']:
-        got = None
-        for note in _matching(_expand(case['notes']), senders, now, case['max_age_ms'])[:1]:
-            text = note['title'] + ' ' + note['text']
-            word = PASSWORD_WORD.search(text)
-            if word:
-                rest = re.match(r'\s*(?::|is(?=\s))?\s*(\S+)', text[word.end():])
-                value = rest.group(1) if rest else ''
-                value = value[:-1] if value[-1:] in ('.', ',', ';') else value
-                got = value if 6 <= len(value) <= 64 else None
-        assert got == case['value'], case['name']
     for case in v['links']:
         notes = _matching(_expand(case['notes']), senders, now, case['max_age_ms'])
         if not notes:
@@ -277,6 +354,43 @@ def test_notification_vectors_follow_the_contract_rules():
                     if _host_ok((urlsplit(u).hostname or '').lower(), senders['hosts'])]
             result = {'found': True, 'url': urls[0]} if urls else {'found': False}
         assert result == case['result'], case['name']
+
+
+def test_the_code_rule_prefers_the_nearby_run():
+    cases = {
+        'Sign-in on 12/27/2026. Your code is 118822': '118822',
+        'OTP for AED 1250.00 on card ending 4242 is 118822': '118822',
+        '118822 is your Amazon OTP': '118822',
+        'Your code: 118822. Valid until 15:30': '118822',
+        'رمز التحقق هو 118822': '118822',
+        'OTP for AED 1,250.00 on card ending 4242 is 118822': '118822',
+        'Your code is 2026': '2026',
+        'code is: "118822"': '118822',
+        'on 12/27/2026 at 15:30 for AED 1,250.00, ref 4821': '4821',
+        'رمز التحقق هو ١٢٣٤٥٦': '123456',
+        'رمز التحقق هو ۱۲۳۴۵۶': '123456',
+        '123 456 is your Instagram code': '123456',
+        'Your WhatsApp code is 482-913': '482913',
+        '971 555 000 123 is your verification code': None,
+        'Your WhatsApp code is 123-456-7890': None,
+        'Your verification code has expired. Order 123-456.': None,
+        'Sign-in on 12/27/2026 at 15:30, AED 1,250.00. Your verification code has expired.': None,
+        'رمز التحقق هو ١٢٣ ٤٥٦': '123456',
+        'رمز التحقق الخاص بك هو 123 456': '123456',
+        'رمز واتساب الخاص بك: 123-456': '123456',
+        'رمز التحقق هو \u200e١٢٣ ٤٥٦\u200f': '123456',
+        'رمز واتساب الخاص بك: \u2066123-456\u2069': '123456',
+        'Your verification code has expired. Sign-in on 12\u200e/27/2026': None,
+        'Login code for Telegram: 123-456': '123456',
+        'Your code for WhatsApp is 123 456': '123456',
+        'Your verification code has expired. Order: 123-456': None,
+        'code for order 123 456': None,
+        'رمز ... 971 555 000 123': None,
+        '123-456-7890': None,
+        'Your code is 123-456-7890': None,
+    }
+    for text, expected in cases.items():
+        assert _notification_code(text) == expected, text
 
 
 def test_notification_vectors_cover_the_look_alikes_b8_needs():
@@ -305,11 +419,11 @@ class FakeHelper:
         c = self.c
         self.sock = socket.create_connection(('127.0.0.1', self.port), timeout=5)
         nc = c.new_nonce()
-        ch = c.client_hello(nc)
+        ch = client_hello(c, nc)
         self.sock.sendall(c.frame(ch))
         ka = c.auth_key(self.token)
         sh = self._read(c.SH_LEN)
-        ns = c.check_server_hello(ka, ch, sh)
+        ns = check_server_hello(c, ka, ch, sh)
         self.sock.sendall(c.frame(c.helper_proof(ka, ch, sh[:37], sh[37:])))
         self.keys = c.link_keys(self.token, nc, ns)
         self.sock.settimeout(None)
@@ -431,7 +545,7 @@ def test_a_helper_that_cannot_prove_the_token_is_closed_without_touching_the_lin
     s, _ = _session(c)
     try:
         sock = socket.create_connection(('127.0.0.1', s.port), timeout=5)
-        sock.sendall(c.frame(c.client_hello(c.new_nonce())))
+        sock.sendall(c.frame(client_hello(c, c.new_nonce())))
         got = b''
         while len(got) < 73:
             got += sock.recv(73 - len(got))
@@ -560,7 +674,7 @@ def test_start_runs_the_one_shell_command_and_waits_for_the_helper(caplog):
 
     def shell(args):
         ran.append(list(args))
-        token = c.token_from_text(args[-1])
+        token = token_from_text(args[-1])
         threading.Thread(target=lambda: FakeHelper(c, int(args[6]), token).dial(), daemon=True).start()
         return SimpleNamespace(returncode=0)
 
@@ -572,7 +686,7 @@ def test_start_runs_the_one_shell_command_and_waits_for_the_helper(caplog):
     finally:
         s.close()
     assert 'helper linked' in caplog.text  # the log is there (positive control) and holds no token in either form
-    assert token_text not in caplog.text and c.token_from_text(token_text).hex() not in caplog.text
+    assert token_text not in caplog.text and token_from_text(token_text).hex() not in caplog.text
 
 
 def test_a_failed_start_closes_the_session():
@@ -620,7 +734,7 @@ class PhoneAdbShape:
             raise self.AdbError('The phone is not reachable.')
         self.lines.append(' '.join("'" + str(a).replace("'", "'\\''") + "'" for a in args))  # L1b's quote()
         if self.output.startswith('Starting'):
-            port, token = int(args[args.index('port') + 1]), self.c.token_from_text(args[args.index('token') + 1])
+            port, token = int(args[args.index('port') + 1]), token_from_text(args[args.index('token') + 1])
             threading.Thread(target=lambda: FakeHelper(self.c, port, token).dial(), daemon=True).start()
         return subprocess.CompletedProcess('<agent phone command>', 0, self.output, '')
 

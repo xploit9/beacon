@@ -1,7 +1,12 @@
 package dev.hermes.android.assist
 
+import android.annotation.SuppressLint
+import android.os.Build
 import android.os.SystemClock
 import android.view.accessibility.AccessibilityManager
+import android.window.OnBackInvokedCallback
+import android.window.OnBackInvokedDispatcher
+import androidx.annotation.RequiresApi
 import androidx.compose.animation.core.Animatable
 import androidx.compose.animation.core.Spring
 import androidx.compose.animation.core.animateFloatAsState
@@ -31,6 +36,7 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.isImeVisible
 import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.only
 import androidx.compose.foundation.layout.padding
@@ -40,7 +46,6 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.foundation.rememberScrollState
-import androidx.compose.foundation.selection.toggleable
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
@@ -51,26 +56,23 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.OpenInNew
 import androidx.compose.material.icons.rounded.Add
 import androidx.compose.material.icons.rounded.ArrowUpward
-import androidx.compose.material.icons.rounded.CallEnd
 import androidx.compose.material.icons.rounded.CheckCircle
 import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.CropFree
 import androidx.compose.material.icons.rounded.GraphicEq
 import androidx.compose.material.icons.rounded.History
 import androidx.compose.material.icons.rounded.HourglassTop
-import androidx.compose.material.icons.rounded.Keyboard
 import androidx.compose.material.icons.rounded.Lock
 import androidx.compose.material.icons.rounded.Mic
-import androidx.compose.material.icons.rounded.MicOff
 import androidx.compose.material.icons.rounded.Stop
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
-import androidx.compose.material3.ripple
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.FloatState
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
@@ -82,6 +84,7 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.drawBehind
 import androidx.compose.ui.draw.drawWithCache
@@ -107,20 +110,18 @@ import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.luminance
 import androidx.compose.ui.graphics.nativeCanvas
 import androidx.compose.ui.graphics.toArgb
-import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.input.pointer.PointerEventPass
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.layout
 import androidx.compose.ui.layout.boundsInRoot
 import androidx.compose.ui.layout.onGloballyPositioned
-import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalLayoutDirection
+import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.semantics.LiveRegionMode
 import androidx.compose.ui.semantics.Role
-import androidx.compose.ui.semantics.clearAndSetSemantics
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.liveRegion
 import androidx.compose.ui.semantics.paneTitle
@@ -131,7 +132,6 @@ import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.input.TextFieldValue
 import androidx.compose.ui.text.rememberTextMeasurer
 import androidx.compose.ui.text.style.TextOverflow
-import androidx.compose.ui.unit.Constraints
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.LayoutDirection
@@ -142,23 +142,25 @@ import dev.hermes.android.data.AppPreferences
 import dev.hermes.android.data.currentAssistantName
 import dev.hermes.android.preferences
 import dev.hermes.android.ui.ApprovalCardOnScreen
+import dev.hermes.android.ui.BeaconCorners
 import dev.hermes.android.ui.BeaconDust
+import dev.hermes.android.ui.BeaconMotion
 import dev.hermes.android.ui.LocalAssistantName
+import dev.hermes.android.ui.LocalMessageTextScale
 import dev.hermes.android.ui.Markdown
+import dev.hermes.android.ui.MessageTextTypography
 import dev.hermes.android.ui.NativeLocalization
 import dev.hermes.android.ui.NativePaletteTheme
-import dev.hermes.android.ui.VoicePresence
 import dev.hermes.android.ui.assistantText
-import dev.hermes.android.ui.beaconGold
+import dev.hermes.android.ui.messageTextScale
 import dev.hermes.android.ui.nativeLanguageFor
 import dev.hermes.android.ui.presenceState
 import dev.hermes.android.ui.rememberBeaconClock
-import dev.hermes.android.ui.rememberKeyguardLocked
 import dev.hermes.android.ui.rememberNativeMotionEnabled
 import dev.hermes.android.ui.uiText
-import dev.hermes.android.voice.activitySubject
+import dev.hermes.android.voice.CALL_NOT_RESUMED
+import dev.hermes.android.ui.uiTextLookup
 import dev.hermes.android.voice.statusLabel
-import dev.hermes.android.voice.statusTemplate
 import dev.hermes.android.voice.voiceAmplitude
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.map
@@ -168,18 +170,31 @@ import kotlin.math.sin
 
 /** The overlay in the owner's theme, language and assistant name, read before the first frame where Beacon already knows them. */
 @Composable internal fun AssistOverlayRoot(controller: AssistOverlayController) {
+    // A keyboard still up as the overlay closes leaves its Back handler on the next show (Android 15's updates and 16): the first Back there did nothing.
+    if (Build.VERSION.SDK_INT >= 35) BackWithoutKeyboard(controller)
     val app = controller.app
     val first = remember { AssistPreferences.latest ?: AppPreferences(assistantName = currentAssistantName) }
     val prefs by remember(app) { app.preferences.data.map(AppPreferences::read) }.collectAsState(first)
     val dark = when (prefs.theme) { "dark" -> true; "light" -> false; else -> isSystemInDarkTheme() }
     val locale = controller.locale
     val direction = if (android.text.TextUtils.getLayoutDirectionFromLocale(locale) == android.view.View.LAYOUT_DIRECTION_RTL) LayoutDirection.Rtl else LayoutDirection.Ltr
-    CompositionLocalProvider(LocalAssistantName provides prefs.assistantName, LocalLayoutDirection provides direction) {
+    CompositionLocalProvider(LocalAssistantName provides prefs.assistantName, LocalLayoutDirection provides direction,
+        LocalMessageTextScale provides messageTextScale(prefs.messageTextSize)) {
         NativeLocalization(nativeLanguageFor(locale)) {
             // This window is clear and draws its own dim over the app: the glass look would paint an opaque
             // backdrop over what the user was reading, so the overlay keeps the palette it has always had.
             NativePaletteTheme(dark, prefs.skin) { ProvideGlass { AssistOverlay(controller, dark) } }
         }
+    }
+}
+
+/** While no keyboard is up Back is the overlay's; over an open one it stays the keyboard's own, with the gesture that moves it. */
+@RequiresApi(35) @OptIn(androidx.compose.foundation.layout.ExperimentalLayoutApi::class) @Composable private fun BackWithoutKeyboard(c: AssistOverlayController) {
+    val window = LocalView.current.findOnBackInvokedDispatcher()
+    if (!WindowInsets.isImeVisible && window != null) DisposableEffect(window) {
+        val back = OnBackInvokedCallback { c.dismiss() }
+        window.registerOnBackInvokedCallback(OnBackInvokedDispatcher.PRIORITY_OVERLAY, back)
+        onDispose { window.unregisterOnBackInvokedCallback(back) }
     }
 }
 
@@ -191,7 +206,7 @@ private val OnGold = Color(0xFF2E1C00)
 
 @Composable private fun AssistOverlay(c: AssistOverlayController, dark: Boolean) {
     val state = c.state
-    val motion = rememberNativeMotionEnabled()
+    val motion = rememberNativeMotionEnabled() && c.lit
     val clock = rememberBeaconClock(motion)
     val call by c.app.calls.state.collectAsState()
     val context = LocalContext.current
@@ -201,7 +216,7 @@ private val OnGold = Color(0xFF2E1C00)
     var orb by remember { mutableStateOf(Rect.Zero) }
     val field = remember { FocusRequester() }
     val leaving = state.phase == OverlayPhase.Dismissing || state.phase == OverlayPhase.Hidden
-    val appear by animateFloatAsState(if (leaving) 0f else 1f, if (motion) tween(if (leaving) 200 else 260) else snap(), label = "Overlay appear")
+    val appear by animateFloatAsState(if (leaving) 0f else 1f, if (motion) tween(BeaconMotion.Standard) else snap(), label = "Overlay appear")
     LaunchedEffect(state.shows) {
         if (state.phase != OverlayPhase.Summoning) return@LaunchedEffect
         // With TalkBack on, focus starts in the question field; otherwise the keyboard waits for a tap.
@@ -223,17 +238,16 @@ private val OnGold = Color(0xFF2E1C00)
         lastTouch[0] = SystemClock.uptimeMillis()
         holdWhileIdle({ SystemClock.uptimeMillis() }, { lastTouch[0] }, { idleHold = it }, IDLE_HOLD_MILLIS)
     }
-    val awake = keepsScreenOn(state, reading, idleHold)
+    val awake = keepsScreenOn(state, reading, idleHold, c.quiet)
     // Hiding leaves the flag alone (a hidden window keeps nothing on), so a warm show finds it already set.
     LaunchedEffect(awake) { if (awake || state.phase != OverlayPhase.Hidden) c.keepScreenOn(awake) }
     val live = state.surface == OverlaySurface.Live
     // Locked, the conversation's words, the tool in use and the approval's details stay off the window. One value decides all of them: the
     // controller's flag follows the broadcasts and the lock screen is read now as well, so a lock that came up between two broadcasts is not missed.
-    val keyguardLocked = rememberKeyguardLocked()
     // With "Personal info when locked" on, the lock screen shows what the unlocked phone shows (Settings › Assistant).
-    val lockAccess = remember { dev.hermes.android.voice.LockScreenAccess.allowed(context) }
-    val phoneLocked = overlayLocked(c.locked, keyguardLocked()) && !lockAccess
-    // Locked with no conversation running, the text box is inert: nothing to type, send or dictate (a written question goes into the private chat); its orb talks.
+    val phoneLocked = c.heldBack()
+    LaunchedEffect(phoneLocked) { c.guardDraft() }
+    // Locked with no conversation running, nothing is typed, sent or dictated in the text box (a written question goes into the private chat): it talks, as its orb does.
     val pillLocked = pillInert(phoneLocked, live)
     // The chips start rising a frame after the overlay shows (they are clear for their first 200 ms), so the first frame after
     // the gesture composes as little as it can.
@@ -244,9 +258,9 @@ private val OnGold = Color(0xFF2E1C00)
     val background = MaterialTheme.colorScheme.background
     Box(Modifier.fillMaxSize().semantics { this.paneTitle = paneTitle }.testTag("assist-overlay")
         // Watches every touch before the controls see it (it consumes nothing), for the idle hold.
-        .pointerInput(Unit) { awaitPointerEventScope { while (true) { awaitPointerEvent(PointerEventPass.Initial); lastTouch[0] = SystemClock.uptimeMillis() } } }) {
+        .pointerInput(Unit) { awaitPointerEventScope { while (true) { awaitPointerEvent(PointerEventPass.Initial); lastTouch[0] = SystemClock.uptimeMillis(); c.touched() } } }) {
         // The app beneath stays as it is; tapping anywhere outside Beacon's glass closes the overlay, unless a conversation is live (see
-        // outsideTap: Back, a swipe down and the orb still end it). The lower part of the screen
+        // outsideTap: Back and the orb still end it). The lower part of the screen
         // deepens toward the theme's background under the dust (BeaconDust's scrim), and from GROUND_LEAD_DP above the topmost surface
         // down it is the theme's background itself (all of it in light, .98 in dark), so nothing of the app shows between the chips,
         // the line, the card and the pill. The dust is drawn above it.
@@ -267,28 +281,30 @@ private val OnGold = Color(0xFF2E1C00)
                 // The top inset too: with the card, the captions and the text box at their tallest the stack reaches the top of a short screen, and stays under the bar.
                 .windowInsetsPadding(WindowInsets.safeDrawing.only(WindowInsetsSides.Horizontal + WindowInsetsSides.Vertical))
                 .padding(start = 16.dp, end = 16.dp, bottom = 12.dp)
-                .onGloballyPositioned { stack = it.boundsInRoot() }
+                .onGloballyPositioned { stack = it.boundsInRoot(); c.glassTop = stack.top }
                 // The glass condenses out of the dust: it rises a little and settles to full size as the swarm reaches its outline.
                 .graphicsLayer { alpha = appear; translationY = (1f - appear) * 24.dp.toPx(); scaleX = .96f + .04f * appear; scaleY = .96f + .04f * appear },
             verticalArrangement = Arrangement.spacedBy(10.dp),
         ) {
             val vm = c.vm
             if (state.surface == OverlaySurface.Answer) state.ask?.let {
-                AnswerCard(it, vm, clock, motion, phoneLocked, c::closeCard, c::reveal) { c.open(AssistTarget(AssistPurpose.OpenAssistant)) }
+                // Weighted, so the line, the chips and the text box keep their height and a long answer gets the rest.
+                Box(Modifier.weight(1f, fill = false)) { AnswerCard(it, vm, clock, motion, phoneLocked, c::closeCard, c::reveal) { c.open(AssistTarget(AssistPurpose.OpenAssistant)) } }
             }
-            state.line?.let { LineRow(c, it, state.callFailure) }
+            state.line?.let { LineRow(c, it, state.callFailure, state.callRefusal) }
             if (live) {
                 // The conversation's words, tool activity and any approval it waits on sit right above the text box: no band, no call
                 // screen, no window of the app.
                 val ui = vm?.ui?.collectAsState()?.value
                 val approval = if (ui != null) waitingApproval(call, ui.authenticated, ui.origin, ui.owner, ui.profile) else null
-                val captions = remember(call.transcripts, c.typedTurns) { liveCaptions(call.transcripts, c.typedTurns) }
-                val tool = call.toolReceipts.lastOrNull { it.statusLabel() != null }
-                val activity = tool?.statusTemplate()?.let { uiText(it).replace("{0}", tool.activitySubject()) }
+                val captions = remember(call.transcripts) { liveCaptions(call.transcripts) }
+                val tool = call.toolReceipts.lastOrNull { it.running }
+                val activity = tool?.statusLabel(uiTextLookup())
                 val show = approvalShow(live, approval, phoneLocked)
                 // Only a card that is really drawn counts as the approval; locked, the call posts its notification instead.
                 if (approval != null) ApprovalCardOnScreen(approval.requestId, c.app.calls::approvalCardShown, shown = show == ApprovalShow.Card)
-                LiveAbovePill(captions, activity, approval, show, { decision -> approval?.let { c.decide(it, decision) } }, phoneLocked = phoneLocked, onUnlock = c::unlock)
+                LiveAbovePill(captions, activity, approval, show, { decision -> approval?.let { c.decide(it, decision) } },
+                    unreachable = call.hermesUnreachable, onResume = if (call.held) c::resume else null, refused = call.error.takeIf { it == CALL_NOT_RESUMED }.orEmpty(), phoneLocked = phoneLocked, onUnlock = c::unlock, unlockLine = state.line == OverlayLine.Unlock)
             } else {
                 // The chips join a frame after the show (they are clear for their first 200 ms anyway), so fitting them never
                 // costs the first frame. While the unlock line waits, it is the only thing the overlay shows.
@@ -296,12 +312,12 @@ private val OnGold = Color(0xFF2E1C00)
             }
             val face = orbFace(live, call)
             // The text box says the state only; the tool in use is the line above it.
-            val status = if (live) (if (!call.active) uiText("Connecting") else uiText(liveStatusLabel(call, phoneLocked))) else ""
+            val status = if (live && call.active) uiText(liveStatusLabel(call, phoneLocked)) else if (live || c.talkOnFrame) uiText("Connecting") else ""
             val screenAvailable = c.screen != null && !live
             Pill(PillInput(
-                state = state, draft = { c.draft }, onDraft = { c.draft = it }, screen = screenAvailable, screenAttached = c.screenAttached && screenAvailable, onAttach = c::attach,
+                state = state, draft = { c.draft }, onDraft = c::type, screen = screenAvailable, screenAttached = c.screenAttached && screenAvailable, onAttach = c::attach,
                 heardLevel = { c.heardLevel }, face = face, status = status, voice = { call.voiceAmplitude() },
-                onSend = { question -> c.ask(screenQuestion = question) }, onDictate = c::dictate, onOrb = { if (live) c.endCall() else c.startLive() },
+                onSend = { question -> c.ask(screenQuestion = question) }, onDictate = c::dictate, onOrb = { if (live) c.end() else c.startLive() },
                 locked = pillLocked,
             ), field, motion, clock, onBounds = { pill = it }, onMic = { mic = it }, onOrb = { orb = it })
         }
@@ -323,7 +339,7 @@ private class GlassStyle(scheme: androidx.compose.material3.ColorScheme, glowRad
 private val LocalGlass = androidx.compose.runtime.staticCompositionLocalOf<GlassStyle?> { null }
 
 /** Provides [GlassStyle] for the overlay's theme to every surface below it. */
-@Composable private fun ProvideGlass(content: @Composable () -> Unit) {
+@Composable internal fun ProvideGlass(content: @Composable () -> Unit) {
     val scheme = MaterialTheme.colorScheme
     val radius = with(LocalDensity.current) { 14.dp.toPx() }
     val style = remember(scheme, radius) { GlassStyle(scheme, radius) }
@@ -378,7 +394,7 @@ internal val ContentDirection = androidx.compose.ui.text.TextStyle(textDirection
  * What the text box shows and does, apart from the controller: the overlay passes its controller's, a Compose test its own. [face] is
  * the orb's (a tap to talk, or the conversation's state), [status] the words for it, [voice] the conversation's voice level (read
  * while drawing) and [onOrb] a tap on it: talk, or, live, end the conversation. [onSend] gets the question an attached screen asks.
- * [locked] is the locked phone's text box (see [pillInert]): nothing to type, send or dictate, and no hint; the orb still talks.
+ * [locked] is the locked phone's text box (see [pillInert]): nothing to type, send or dictate; a tap on it talks, as on the orb.
  */
 internal class PillInput(
     val state: AssistOverlayState,
@@ -412,7 +428,6 @@ internal class PillInput(
     // Locked, nothing is sent from the text box, whatever it holds.
     val canSend = !p.locked && (draft.text.isNotBlank() || (p.screenAttached && p.screen))
     val dictating = state.dictating
-    val unlockFirst = uiText("Unlock your phone first.")
     // The rim flares as the dust condenses into it, warms while it listens, talks or works, and rests at a slow breath.
     val rest by animateFloatAsState(when {
         state.phase == OverlayPhase.Summoning -> 1f
@@ -421,7 +436,7 @@ internal class PillInput(
         p.face == OrbFace.Listening || p.face == OrbFace.Working -> .65f
         state.ask?.streaming == true -> .65f
         else -> .42f
-    }, if (motion) tween(360) else snap(), label = "Pill rim")
+    }, if (motion) tween(BeaconMotion.Emphasis) else snap(), label = "Pill rim")
     val rim = { (rest * (.86f + .14f * sin(clock.floatValue * 1.7f)) + if (dictating) .45f * p.heardLevel() else if (live) .35f * p.voice() else 0f).coerceIn(0f, 1f) }
     Row(
         // The tag is outermost, so its bounds are the whole pill (the 16 dp inset from the screen included), not what is inside its padding.
@@ -435,26 +450,27 @@ internal class PillInput(
                     if (p.screenAttached) uiText("Screen attached") else uiText("Attach screen"), tint = if (p.screenAttached) Gold else scheme.onSurfaceVariant)
             }
         } else Spacer(Modifier.width(14.dp))
-        Box(Modifier.weight(1f).padding(vertical = 10.dp), contentAlignment = Alignment.CenterStart) {
+        // Locked, the box is a button: nothing can be typed in it, and TalkBack hears no text field.
+        val button = if (p.locked) Modifier.heightIn(min = 48.dp).focusRequester(field).testTag("assist-field").clip(CircleShape).clickable(role = Role.Button, onClick = p.onOrb) else Modifier
+        Box(Modifier.weight(1f).then(button).padding(vertical = 10.dp), contentAlignment = Alignment.CenterStart) {
             val hint = when {
-                // Locked, the line above says it; the box is blank and nothing can be typed in it.
-                p.locked -> ""
+                p.locked -> p.status.ifBlank { assistantText("Talk to Beacon") }
                 dictating -> state.heard.ifBlank { uiText("Listening") }
                 // Live, the words say what the conversation is doing; the box can still be typed in, and TalkBack hears that (see below).
                 live -> p.status.ifBlank { typeHint }
                 p.screenAttached && p.screen -> screenQuestion
                 else -> assistantText("Ask Beacon")
             }
-            BasicTextField(
-                draft, p.onDraft, Modifier.fillMaxWidth().focusRequester(field).testTag("assist-field").semantics { contentDescription = if (p.locked) unlockFirst else if (live) typeHint else hint },
-                enabled = !p.locked,
+            if (!p.locked) BasicTextField(
+                draft, p.onDraft, Modifier.fillMaxWidth().focusRequester(field).testTag("assist-field").semantics { contentDescription = if (live) typeHint else hint },
                 textStyle = MaterialTheme.typography.bodyLarge.copy(color = scheme.onSurface).merge(ContentDirection), cursorBrush = SolidColor(Gold), maxLines = 4,
                 keyboardOptions = KeyboardOptions(imeAction = ImeAction.Send), keyboardActions = KeyboardActions(onSend = { p.onSend(screenQuestion) }),
             )
             if (draft.text.isEmpty() && hint.isNotEmpty()) Text(hint, color = if (dictating && state.heard.isNotBlank()) scheme.onSurface else scheme.onSurfaceVariant,
                 style = MaterialTheme.typography.bodyLarge, maxLines = 2, overflow = TextOverflow.Ellipsis)
         }
-        if (canSend) IconButton({ p.onSend(screenQuestion) }, Modifier.testTag("assist-send")) {
+        val free = live || state.ask?.handing != true
+        if (canSend) IconButton({ p.onSend(screenQuestion) }, Modifier.alpha(if (free) 1f else .4f).testTag("assist-send"), enabled = free) {
             Pearl(36.dp) { Icon(Icons.Rounded.ArrowUpward, uiText("Send"), tint = OnGold) }
         } else if (!live && !p.locked) IconButton(p.onDictate, Modifier.onGloballyPositioned { onMic(it.boundsInRoot().center) }.testTag("assist-mic")) {
             // Listening, a gold ring round the mic swells with the voice.
@@ -521,16 +537,21 @@ internal class PillInput(
 
 // --- the chips ---
 
+/** The chat of "Continue: ...": it stands over any app, so it is never a private one. */
+internal fun BeaconViewModel.chatToContinue(rows: List<org.json.JSONObject>, assistantSession: String, profile: String): AssistChip.Continue? =
+    lastChat(withoutPrivateChats(rows), assistantSession, profile)
+
 /** The chips' inset from the screen's edges, the same as the pill's. */
 private val ChipInset = 16.dp
 private val ChipPadding = 14.dp
 
+@SuppressLint("FlowOperatorInvokedInComposition") // Compose 1.11 lint mistakes this List.map call for Flow.map
 @Composable private fun Chips(c: AssistOverlayController, vm: BeaconViewModel, shows: Int, motion: Boolean, field: FocusRequester, locked: Boolean) {
     val ui by vm.ui.collectAsState()
     val chat by vm.chat.collectAsState()
     val assistantChat = chat.sessionId.isNotBlank() && vm.isBeaconConversation()
     val waiting = if (assistantChat && (chat.approval != null || chat.clarification != null)) AssistChip.Waiting(approval = chat.approval != null) else null
-    val last = remember(ui.sessions, chat.sessionId, ui.profile) { lastChat(ui.sessions, if (assistantChat) chat.sessionId else "", ui.profile) }
+    val last = remember(ui.sessions, chat.sessionId, ui.profile) { vm.chatToContinue(ui.sessions, if (assistantChat) chat.sessionId else "", ui.profile) }
     val chips = assistChips(c.screen != null, locked, last, waiting)
     if (chips.isEmpty()) return
     val labels = chips.map { chipLabel(it) }
@@ -571,7 +592,7 @@ private val ChipPadding = 14.dp
     // The chips rise in one after another once the pill has formed.
     val rise = remember(shows, chip) { Animatable(if (motion) 0f else 1f) }
     LaunchedEffect(shows, chip, motion) {
-        if (motion) { delay(200L + index * 70L); rise.animateTo(1f, tween(220)) } else rise.snapTo(1f)
+        if (motion) { delay(200L + index * 70L); rise.animateTo(1f, tween(BeaconMotion.Standard)) } else rise.snapTo(1f)
     }
     // Pressed, a chip lifts a little toward the finger and its rim brightens.
     val press = remember { MutableInteractionSource() }
@@ -587,7 +608,7 @@ private val ChipPadding = 14.dp
             alpha = rise.value
             translationY = (1f - rise.value) * 12.dp.toPx() - lift * 3.dp.toPx()
             scaleX = 1f + .03f * lift; scaleY = 1f + .03f * lift
-        }.heightIn(min = 48.dp).glass(RoundedCornerShape(24.dp), rim = { .36f + .55f * lift }, halo = .5f * lift)
+        }.heightIn(min = 48.dp).glass(RoundedCornerShape(BeaconCorners.Panel), rim = { .36f + .55f * lift }, halo = .5f * lift)
             .clickable(press, LocalIndication.current) {
                 when (chip) {
                     is AssistChip.Waiting -> c.open(AssistTarget(AssistPurpose.OpenAssistant), OverlayAction.OpenWaiting)
@@ -633,9 +654,9 @@ private fun Modifier.edgeFade(scroll: ScrollState, rtl: Boolean) = graphicsLayer
     val rtl = LocalLayoutDirection.current == LayoutDirection.Rtl
     var drag by remember { mutableFloatStateOf(0f) }
     val scroll = rememberScrollState()
-    val maxHeight = (LocalConfiguration.current.screenHeightDp * .55f).dp
+    val maxHeight = (dev.hermes.android.ui.currentWindowHeightDp() * .55f).dp
     LaunchedEffect(ask.answer.length) { scroll.animateScrollTo(scroll.maxValue) }
-    val shape = RoundedCornerShape(28.dp)
+    val shape = RoundedCornerShape(BeaconCorners.Sheet)
     val streaming = ask.streaming && !ask.failed
     // The gold edge shimmers while the answer streams in, then rests.
     val shimmer by animateFloatAsState(if (streaming) 1f else 0f, if (motion) tween(600) else snap(), label = "Answer shimmer")
@@ -702,7 +723,9 @@ private fun Modifier.edgeFade(scroll: ScrollState, rtl: Boolean) = graphicsLayer
                 Box(Modifier.weight(1f, fill = false).verticalScroll(scroll).padding(end = 14.dp, bottom = 4.dp).testTag("assist-answer-text")
                     .semantics { if (!ask.streaming) liveRegion = LiveRegionMode.Polite }) {
                     MaterialTheme(colorScheme = scheme, typography = typography, shapes = MaterialTheme.shapes) {
-                        if (vm != null) Markdown(ask.answer, vm, interactive = false) else Text(ask.answer, style = typography.bodyLarge.merge(ContentDirection), color = scheme.onSurface)
+                        MessageTextTypography {
+                            if (vm != null) Markdown(if (ask.streaming) dev.hermes.android.ui.withoutHalfSession(ask.answer) else ask.answer, vm, interactive = false) else Text(dev.hermes.android.ui.withSessionNames(ask.answer), style = typography.bodyLarge.merge(ContentDirection), color = scheme.onSurface)
+                        }
                     }
                 }
             }
@@ -718,23 +741,24 @@ private fun Modifier.edgeFade(scroll: ScrollState, rtl: Boolean) = graphicsLayer
 
 // --- one short line instead of a silent failure ---
 
-@Composable private fun LineRow(c: AssistOverlayController, line: OverlayLine, callFailure: CallReason?) {
-    val onAction: () -> Unit = when (lineAction(line, callFailure)) {
+@Composable private fun LineRow(c: AssistOverlayController, line: OverlayLine, callFailure: CallReason?, refusal: String) {
+    val onAction: () -> Unit = when (lineAction(line, callFailure, refusal.isNotEmpty())) {
         // Asks Android for the unlock again; the overlay stays, and after the unlock it comes back with the same conversation.
         LineAction.Unlock -> c::unlock
         LineAction.Allow -> c::openPermissions
         // Both open Beacon; locked, the phone unlocks first (needsUnlock). SignIn lands on the sign-in the app shows.
         LineAction.Open, LineAction.SignIn -> { { c.open(AssistTarget(AssistPurpose.OpenAssistant)) } }
+        LineAction.VoiceSettings -> { { c.open(AssistTarget(AssistPurpose.VoiceSettings), OverlayAction.Settings) } }
         LineAction.OpenWaiting -> { { c.open(AssistTarget(AssistPurpose.OpenAssistant), OverlayAction.OpenWaiting) } }
         LineAction.TryAgain -> c::retry
         LineAction.CallAgain -> c::startLive
         null -> { {} }
     }
-    LineRowBody(line, callFailure, onAction, c::clearLine)
+    LineRowBody(line, callFailure, onAction, c::clearLine, refusal, c.beaconLocked)
 }
 
 /** The line itself, without the controller: its words, its one action ([onAction]) and, except for the unlock line, its close ([onClear]). */
-@Composable internal fun LineRowBody(line: OverlayLine, callFailure: CallReason?, onAction: () -> Unit, onClear: () -> Unit) {
+@Composable internal fun LineRowBody(line: OverlayLine, callFailure: CallReason?, onAction: () -> Unit, onClear: () -> Unit, refusal: String = "", beaconLocked: Boolean = false) {
     val text = when (line) {
         OverlayLine.Microphone -> uiText("Allow the microphone to talk")
         OverlayLine.VoiceKey -> uiText("Add a voice key in Beacon")
@@ -743,8 +767,8 @@ private fun Modifier.edgeFade(scroll: ScrollState, rtl: Boolean) = graphicsLayer
         OverlayLine.NoRecognizer -> uiText("Voice typing isn't available")
         OverlayLine.NotSent -> uiText("Couldn't send")
         OverlayLine.Queued -> uiText("Couldn't send it now. It's in the queue.")
-        // The short reason the call service gave (it names whose side failed) without its second instruction, which the action carries.
-        OverlayLine.CallFailed -> when (callFailure) {
+        // The provider's own refusal, or the short reason the call service gave (it names whose side failed) without its second instruction, which the action carries.
+        OverlayLine.CallFailed -> if (refusal.isNotEmpty()) refusal else when (callFailure) {
             CallReason.HermesNoAnswer -> uiText("Hermes didn't answer")
             CallReason.HermesUnreachable -> uiText("Can't reach Hermes")
             CallReason.VoiceNoAnswer -> uiText("The voice service didn't answer")
@@ -752,22 +776,24 @@ private fun Modifier.edgeFade(scroll: ScrollState, rtl: Boolean) = graphicsLayer
             CallReason.Dropped -> uiText("The call dropped")
             CallReason.VoiceStopped -> uiText("Voice stopped answering")
             CallReason.SignInExpired -> uiText("Your sign-in expired")
+            CallReason.GeminiRetry, CallReason.GrokRetry, CallReason.OpenAiRetry -> uiText(callFailure.full)
             null -> uiText("Couldn't start the call")
         }
         OverlayLine.Waiting -> uiText("Waiting for you in Beacon")
-        OverlayLine.Unlock -> uiText("Unlock your phone first.")
+        OverlayLine.Unlock -> if (beaconLocked) uiText("Beacon is locked. Unlock to read your chats.") else uiText("Unlock your phone first.")
     }
-    val action = lineAction(line, callFailure)
+    val action = lineAction(line, callFailure, refusal.isNotEmpty())
     val label = when (action) {
         LineAction.Unlock -> uiText("Unlock")
         LineAction.Allow -> uiText("Allow")
         LineAction.Open, LineAction.OpenWaiting -> uiText("Open")
         LineAction.SignIn -> uiText("Sign in")
+        LineAction.VoiceSettings -> uiText("Voice settings")
         LineAction.TryAgain -> uiText("Try again")
         LineAction.CallAgain -> uiText("Call again")
         null -> null
     }
-    Row(Modifier.fillMaxWidth().heightIn(min = 48.dp).glass(RoundedCornerShape(24.dp), solid = true, halo = .2f).padding(start = 16.dp).semantics { liveRegion = LiveRegionMode.Polite }.testTag("assist-line"),
+    Row(Modifier.fillMaxWidth().heightIn(min = 48.dp).glass(RoundedCornerShape(BeaconCorners.Panel), solid = true, halo = .2f).padding(start = 16.dp).semantics { liveRegion = LiveRegionMode.Polite }.testTag("assist-line"),
         verticalAlignment = Alignment.CenterVertically) {
         Text(text, Modifier.weight(1f).padding(vertical = 6.dp), style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurface)
         label?.let { TextButton(onAction, Modifier.heightIn(min = 48.dp).testTag("assist-line-action")) { Text(it) } }

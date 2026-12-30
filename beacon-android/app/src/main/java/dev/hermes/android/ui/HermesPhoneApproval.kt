@@ -1,6 +1,7 @@
 package dev.hermes.android.ui
 
 import android.os.SystemClock
+import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.fillMaxWidth
@@ -10,6 +11,7 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
+import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Surface
@@ -22,7 +24,6 @@ import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
-import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
@@ -33,18 +34,35 @@ import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.repeatOnLifecycle
+import dev.hermes.android.agentphone.PopupOverlayGuard
+import dev.hermes.android.agentphone.WindowOverlayGuard
 import dev.hermes.android.assist.ContentDirection
+import dev.hermes.android.core.awaitForegroundTurn
 import dev.hermes.android.data.BeaconClient
+import dev.hermes.android.phone.HermesPhoneCard
 import dev.hermes.android.phone.HermesPhoneRequests
 import dev.hermes.android.phone.PhoneCountdown
 import dev.hermes.android.phone.PhoneOutcome
+import dev.hermes.android.phone.PhoneRequestPreviewModel
+import dev.hermes.android.phone.PhoneSpecs
+import dev.hermes.android.phone.PhoneTools
+import dev.hermes.android.phone.firstForAccount
+import dev.hermes.android.phone.phoneRequestHasEnded
+import dev.hermes.android.phone.phoneRequestPreview
+import dev.hermes.android.push.KeepConnectedService
 import dev.hermes.android.voice.CallToolApproval
 import dev.hermes.android.voice.PhoneApprovalText
+import dev.hermes.android.voice.callCardAnsweredAt
+import dev.hermes.android.voice.rememberCallCardGuard
 import kotlinx.coroutines.delay
-import kotlinx.coroutines.launch
 
 /** How often an open Beacon looks for new phone requests and for a change in what this phone allows. */
 internal const val PHONE_REQUEST_POLL_MILLIS = 5_000L
+/** With Keep connected's link up, its own long poll carries a new request at once, so this read is the safety net only (196). */
+internal const val PHONE_REQUEST_POLL_WITH_LINK_MILLIS = 30_000L
+
+/** The foreground poll's wait: 30 s while Keep connected holds the link, 5 s otherwise (a release build has no Firebase to ring one in). */
+internal fun phoneRequestPollMillis(linkUp: Boolean): Long = if (linkUp) PHONE_REQUEST_POLL_WITH_LINK_MILLIS else PHONE_REQUEST_POLL_MILLIS
 
 /**
  * Shows the card for the oldest phone request Hermes is waiting on, and keeps Hermes told what this phone allows while Beacon is open.
@@ -64,42 +82,63 @@ internal fun HermesPhoneApprovalHost(client: BeaconClient?) {
             try {
                 while (true) {
                     HermesPhoneRequests.keepCurrent(context, client)
-                    delay(PHONE_REQUEST_POLL_MILLIS)
+                    // Keep connected's own link brings a new request at once, so while it is up this poll is only the safety net (196).
+                    // 189: the wait runs on the clock every screen poll shares, so this read leaves with the list and the chat watch.
+                    awaitForegroundTurn(phoneRequestPollMillis(KeepConnectedService.status(context) == KeepConnectedService.STATUS_CONNECTED))
                 }
             } finally { HermesPhoneRequests.setFront(false) }
         }
     }
     // Only the signed-in account's requests are shown; another account's wait for its own sign-in.
-    val card = cards.firstOrNull { client != null && it.scope.sameAccount(client.scope) } ?: return
+    val card = cards.firstForAccount(client?.scope ?: return) ?: return
+    HermesPhoneApproval(card)
+}
+
+@Composable
+internal fun HermesPhoneApproval(card: HermesPhoneCard, elapsed: () -> Long = SystemClock::elapsedRealtime) {
+    val context = LocalContext.current
+    // Outside the card's own key: a card that takes another's place waits, so a second tap never allows it unread.
+    val guarded = rememberCallCardGuard(card.request.id)
     var later by remember { mutableStateOf(emptySet<String>()) }
     if (card.request.id in later) return
+    key(card) { ApprovalCardOnScreen(card.request.id, { _, visible -> card.onScreen = visible }) }
+    val blocked = rememberCancelOutOfReach()
     var busy by remember(card.request.id) { mutableStateOf(false) }
     var ended by remember(card.request.id) { mutableStateOf(false) }
     var retry by remember(card.request.id) { mutableStateOf(false) }
     var locked by remember(card.request.id) { mutableStateOf(HermesPhoneRequests.locked(context)) }
-    var now by remember(card.request.id) { mutableLongStateOf(SystemClock.elapsedRealtime()) }
+    var now by remember(card.request.id) { mutableLongStateOf(elapsed()) }
     LaunchedEffect(card.request.id) {
         while (true) {
-            now = SystemClock.elapsedRealtime()
+            now = elapsed()
             locked = HermesPhoneRequests.locked(context)
             delay(1_000)
         }
     }
-    val scope = rememberCoroutineScope()
-    // A call that counts down does so once, at the first draw, and only while the card is fresh and the phone unlocked; after the
-    // countdown's answer leaves the card on screen (locked, no answer from Hermes, ended) the ordinary Allow and Deny take over.
+    // A call counts down once, only while fresh and with Cancel in reach; every other card uses Allow and Deny, also after the unlock.
     var countdownOver by remember(card.request.id) { mutableStateOf(false) }
-    val counting = remember(card.request.id) {
-        PhoneCountdown.startsAtFirstDraw(card.held.countdown, card.held.askedAt, SystemClock.elapsedRealtime(), HermesPhoneRequests.locked(context))
+    val counting = remember(card) {
+        !card.countdownAnswered &&
+            PhoneCountdown.startsAtFirstDraw(card.held.countdown, card.held.askedAt, elapsed(), blocked()).also { if (!it) card.answerCountdown() }
     } && !countdownOver
+    val voiceDeny by card.voiceDeny.collectAsStateWithLifecycle()
+    val voiceOutcome = voiceDeny?.outcome
+    LaunchedEffect(voiceOutcome) {
+        if (voiceOutcome == PhoneOutcome.Retry) retry = true
+    }
     // The card a live call shows for the same request: the headline, who or where, the details and the notes or message, whole.
     val shown = card.card
+    val locale = uiLocale()
+    val targetPreview = phoneRequestPreview(card.request.tool, card.request.args, shown, locale = locale)
     val headline = phoneLineText(shown.headline)
     val details = shown.details().map { phoneLineText(it) }
     val onAllow = {
+        // The next card waits a moment for this, also a countdown and one that comes when this card has gone.
+        callCardAnsweredAt = SystemClock.elapsedRealtime()
         busy = true
         retry = false
-        scope.launch {
+        // On the app's own scope: a rotation or a fold cannot take a tapped Allow with the card.
+        HermesPhoneRequests.launchDecision {
             val outcome = HermesPhoneRequests.approve(context, card)
             busy = false
             if (outcome == PhoneOutcome.Locked) locked = true
@@ -110,9 +149,10 @@ internal fun HermesPhoneApprovalHost(client: BeaconClient?) {
         Unit
     }
     val onDeny = {
+        callCardAnsweredAt = SystemClock.elapsedRealtime()
         busy = true
         retry = false
-        scope.launch {
+        HermesPhoneRequests.launchDecision {
             val outcome = HermesPhoneRequests.deny(context, card)
             busy = false
             if (outcome == PhoneOutcome.Retry) retry = true
@@ -121,19 +161,29 @@ internal fun HermesPhoneApprovalHost(client: BeaconClient?) {
         }
         Unit
     }
-    if (counting && !ended && card.request.deadline > now) {
-        PhoneCallCountdownDialog(
-            CallToolApproval(card.request.id, card.request.id, card.request.tool, "", busy = busy,
-                phone = PhoneApprovalText(headline, shown.target, details.joinToString("\n"), shown.preview, card.held.countdown, card.held.askedAt)),
-            onDecision = { choice -> if (choice == "deny") onDeny() else onAllow() },
-        )
+    if (counting && voiceDeny == null && !ended && card.request.deadline > now) {
+        key(card) {
+            PhoneCallCountdownDialog(
+                CallToolApproval(card.request.id, card.request.id, card.request.tool, "", busy = busy,
+                    phone = PhoneApprovalText(headline, shown.target, details.joinToString("\n"), shown.preview, card.held.countdown, card.held.askedAt, previewModel = targetPreview)),
+                onDecision = { choice ->
+                    if (card.answerCountdown()) {
+                        if (choice == "deny") onDeny() else onAllow()
+                    } else if (!busy) countdownOver = true // refused in the shade: the plain card, not a dead "Calling in 0"
+                },
+                now = elapsed,
+                locked = blocked,
+                onStop = { card.answerCountdown(); countdownOver = true },
+                onCountingShown = { _, visible -> card.showCountdown(visible) },
+            )
+        }
         return
     }
     key(card.request.id) { PhoneApprovalCard(
         headline = headline,
-        expired = ended || card.request.deadline <= now,
+        expired = ended || phoneRequestHasEnded(voiceOutcome) || card.request.deadline <= now,
         locked = locked,
-        busy = busy,
+        busy = busy || guarded || (voiceDeny != null && voiceOutcome == null),
         onAllow = onAllow,
         onDeny = onDeny,
         onClose = { HermesPhoneRequests.dismiss(context, card) },
@@ -141,7 +191,9 @@ internal fun HermesPhoneApprovalHost(client: BeaconClient?) {
         target = shown.target,
         details = details,
         preview = shown.preview,
+        targetPreview = targetPreview,
         retry = retry,
+        tool = card.request.tool,
     ) }
 }
 
@@ -162,20 +214,28 @@ internal fun PhoneApprovalCard(
     target: String = "",
     details: List<String> = emptyList(),
     preview: String = "",
+    targetPreview: PhoneRequestPreviewModel = PhoneRequestPreviewModel.None,
     retry: Boolean = false,
+    tool: String = "",
 ) {
     // The answer is shown the moment the finger lands; busy keeps the card from taking another one until Hermes answers.
     var chosen by remember { mutableStateOf<String?>(null) }
+    val haptics = rememberBeaconHaptics()
     LaunchedEffect(busy, expired, locked, retry) { if (!busy && (expired || locked || retry)) chosen = null }
+    val capability = PhoneSpecs.get(tool)?.capability
+    if (!expired) WindowOverlayGuard()
     AlertDialog(
         onDismissRequest = if (expired) onClose else onLater,
         properties = DialogProperties(dismissOnClickOutside = false),
-        title = { Text(uiText("Hermes wants to use your phone")) },
+        icon = capability?.let { cap -> @Composable { Icon(capabilityIcon(cap), null) } },
+        title = { PopupOverlayGuard(); Text(uiText("Hermes wants to use your phone")) },
         text = {
             val scroll = rememberScrollState()
             // A fade at the bottom shows while there is more to read; Deny and Allow stay in the dialog's own button row.
-            Column(Modifier.heightIn(max = 420.dp).verticalScrollFade(scroll).verticalScroll(scroll), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+            Column(Modifier.then(if (PhoneTools.isWrite(tool)) Modifier.background(MaterialTheme.colorScheme.primary.copy(alpha = .06f)).testTag("phone-request-tint") else Modifier)
+                .heightIn(max = 420.dp).verticalScrollFade(scroll).verticalScroll(scroll), verticalArrangement = Arrangement.spacedBy(8.dp)) {
                 Text(headline, style = MaterialTheme.typography.titleMedium, modifier = Modifier.testTag("phone-request-line"))
+                PhoneRequestPreviewView(targetPreview)
                 if (target.isNotBlank()) Text(target, style = MaterialTheme.typography.bodyLarge, modifier = Modifier.testTag("phone-request-target"))
                 details.forEach { Text(it, style = MaterialTheme.typography.bodyMedium, modifier = Modifier.testTag("phone-request-detail")) }
                 if (preview.isNotBlank()) {
@@ -192,10 +252,10 @@ internal fun PhoneApprovalCard(
         },
         confirmButton = {
             if (expired) TextButton(onClick = onClose, modifier = Modifier.heightIn(min = 48.dp).testTag("phone-request-close")) { Text(uiText("Done")) }
-            else Button(onClick = { chosen = "allow"; onAllow() }, enabled = !locked && !busy, modifier = Modifier.heightIn(min = 48.dp).testTag("phone-request-allow")) { Text(uiText(if (chosen == "allow") "Allowing…" else "Allow once")) }
+            else Button(onClick = { chosen = "allow"; haptics.allow(); onAllow() }, enabled = !locked && !busy, modifier = Modifier.heightIn(min = 48.dp).testTag("phone-request-allow")) { Text(uiText(if (chosen == "allow") "Allowing…" else "Allow once")) }
         },
         dismissButton = {
-            if (!expired) OutlinedButton(onClick = { chosen = "deny"; onDeny() }, enabled = !busy, modifier = Modifier.heightIn(min = 48.dp).testTag("phone-request-deny")) { Text(uiText(if (chosen == "deny") "Denying…" else "Deny")) }
+            if (!expired) OutlinedButton(onClick = { chosen = "deny"; haptics.deny(); onDeny() }, enabled = !busy, modifier = Modifier.heightIn(min = 48.dp).testTag("phone-request-deny")) { Text(uiText(if (chosen == "deny") "Denying…" else "Deny")) }
         },
     )
 }

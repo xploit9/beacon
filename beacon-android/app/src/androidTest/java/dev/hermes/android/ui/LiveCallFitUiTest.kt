@@ -34,6 +34,7 @@ import androidx.compose.ui.test.junit4.createAndroidComposeRule
 import androidx.compose.ui.test.onAllNodesWithTag
 import androidx.compose.ui.test.onAllNodesWithText
 import androidx.compose.ui.test.onNodeWithTag
+import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.performTouchInput
 import androidx.compose.ui.test.swipeUp
 import androidx.compose.ui.unit.Density
@@ -62,12 +63,17 @@ import org.junit.runner.RunWith
 class LiveCallFitUiTest {
     @get:Rule val compose = createAndroidComposeRule<ComponentActivity>()
 
-    private data class Screen(val name: String, val width: Int, val height: Int, val fontScale: Float = 1f, val bottomBar: Int = 0, val rtl: Boolean = false)
+    private data class Screen(val name: String, val width: Int, val height: Int, val fontScale: Float = 1f, val bottomBar: Int = 0, val rtl: Boolean = false,
+        /** The window the pane stands in, when the chat, the bar or the keyboard take a part of it. */
+        val window: Pair<Int, Int> = width to height, val halfFolded: Boolean = false)
 
     private var screen by mutableStateOf(Screen("start", 360, 640))
     private var call by mutableStateOf(busyCall())
     private var darkTheme by mutableStateOf(true)
-    private val actions = CallUiActions(mute = {}, camera = {}, flip = {}, allowBubble = {}, end = {}, route = {})
+    private var name by mutableStateOf("Beacon")
+    private var mutes = 0
+    private var ends = 0
+    private val actions = CallUiActions(mute = { mutes++ }, camera = {}, flip = {}, allowBubble = {}, end = { ends++ }, route = {})
 
     /**
      * A call with everything on it: the tool window (its approval outcome, a context notice and the save state are on the state too,
@@ -83,7 +89,6 @@ class LiveCallFitUiTest {
             CallTranscript("fit-busy:assistant:1", "assistant", "Yes. Two messages need a reply and the three o'clock can move to the afternoon. I will check the calendar first, then tell you what I found in each place."),
         ),
         transcriptStatus = "unavailable",
-        contextNotice = "Earlier parts of this conversation were shortened to keep the call going.",
     )
 
     private fun quietCall() = CallState(active = true, state = "listening", callId = "fit-quiet")
@@ -92,9 +97,11 @@ class LiveCallFitUiTest {
         val density = LocalDensity.current
         CompositionLocalProvider(
             LocalDensity provides Density(density.density, screen.fontScale),
+            androidx.compose.ui.platform.LocalWindowInfo provides testWindowInfo(screen.window.first.toFloat(), screen.window.second.toFloat()),
+            LocalTabletopPosture provides screen.halfFolded,
             LocalLayoutDirection provides if (screen.rtl) LayoutDirection.Rtl else LayoutDirection.Ltr,
         ) {
-            NativeLocalization(language) { BeaconTheme(dark = darkTheme) {
+            NativeLocalization(language) { BeaconTheme(dark = darkTheme) { CompositionLocalProvider(LocalAssistantName provides name) {
                 // requiredSize: the shape is tested whatever the size of the device window is.
                 Box(Modifier.requiredSize(screen.width.dp, screen.height.dp).testTag("fit-screen")) {
                     // The device window's own bars are not part of the simulated screen: the app's Scaffold consumes them before the call
@@ -103,7 +110,7 @@ class LiveCallFitUiTest {
                         LiveCallSurface(call, actions, false, Modifier.fillMaxSize(), onConversation = {}) { Box(it) }
                     }
                 }
-            } }
+            } } }
         }
     }
 
@@ -179,6 +186,8 @@ class LiveCallFitUiTest {
         Screen("landscape phone", 800, 360),
         Screen("landscape phone, large text", 915, 412, fontScale = 1.3f),
         Screen("landscape unfolded", 1100, 820),
+        Screen("unfolded upright", 740, 900),
+        Screen("unfolded sideways", 900, 650),
     )
 
     @Test fun theCallWindowFitsEveryPhoneWithTheToolWindowShown() {
@@ -193,9 +202,9 @@ class LiveCallFitUiTest {
 
     @Test fun theCallWindowFitsInArabicRightToLeft() {
         // Read the catalog first, so the first frame is already Arabic and nothing moves while the checks run.
-        (compose.activity.applicationContext as BeaconApplication).readTranslations()
+        (compose.activity.applicationContext as BeaconApplication).readTranslations("ar")
         show("ar")
-        for (s in listOf(Screen("small phone", 360, 640), Screen("small phone, large text", 360, 640, fontScale = 1.3f), Screen("normal phone", 411, 891), Screen("landscape phone", 800, 360)).map { it.copy(rtl = true) }) {
+        for (s in listOf(Screen("small phone", 360, 640), Screen("small phone, large text", 360, 640, fontScale = 1.3f), Screen("normal phone", 411, 891), Screen("phone, double text", 411, 891, fontScale = 2f), Screen("landscape phone", 800, 360)).map { it.copy(rtl = true) }) {
             move(s, busyCall()); assertFits(s, busy = true)
         }
     }
@@ -205,8 +214,66 @@ class LiveCallFitUiTest {
         move(Screen("short", 360, 560), busyCall())
         val row = listOf("beacon-camera", "beacon-share-screen", "beacon-mute", "beacon-speaker", "beacon-hang-up").map { bounds(it) }
         assertTrue("one row: ${row.map { it.top }}", row.all { kotlin.math.abs(it.top.value - row.first().top.value) <= 14f })
+        assertTrue("the circles stand apart: $row", row.zipWithNext().all { (a, b) -> b.left.value - a.right.value >= 7.5f })
         move(Screen("tall", 411, 891), busyCall())
         assertTrue("two rows: Camera and Share sit above Mute", bounds("beacon-share-screen").bottom.value <= bounds("beacon-mute").top.value)
+    }
+
+    /** The two buttons a call cannot do without: whole inside the pane, at least 48 dp, and a touch on each arrives. */
+    private fun assertMuteAndEnd(s: Screen, state: String) {
+        val label = "${s.name}, $state"
+        for (tag in listOf("beacon-mute", "beacon-hang-up")) {
+            assertTrue("$label: $tag is drawn", exists(tag))
+            assertInside(label, tag, s)
+            val b = bounds(tag)
+            assertTrue("$label: $tag is at least 48 dp: $b", b.right.value - b.left.value >= 47.5f && b.bottom.value - b.top.value >= 47.5f)
+        }
+        // A pane wider than this phone hangs over its edge: only its bounds are checked.
+        val root = compose.onNodeWithTag("fit-screen").getUnclippedBoundsInRoot()
+        if (root.left.value < -.6f || root.top.value < -.6f) return
+        val before = mutes to ends
+        compose.onNodeWithTag("beacon-mute").performClick(); compose.onNodeWithTag("beacon-hang-up").performClick()
+        compose.runOnIdle { assertEquals("$label: a touch on Mute and on End call arrives", before.first + 1 to before.second + 1, mutes to ends) }
+    }
+
+    /** Row 492: with the keyboard open beside the chat the owner's call pane is 404 x 206 dp, and neither Mute nor End call was in it. */
+    @Test fun muteAndEndCallStayInEveryPaneWhateverStandsBesideThem() {
+        show()
+        val unfolded = 724 to 784
+        val sideways = 800 to 360
+        val panes = listOf(
+            Screen("unfolded, keyboard open", 404, 206, window = unfolded),
+            Screen("unfolded, keyboard closed", 404, 560, window = unfolded),
+            Screen("sideways beside the chat", 479, 230, window = sideways),
+            Screen("sideways", 640, 330, window = 640 to 360),
+            Screen("small split screen", 411, 300),
+            Screen("smallest split screen", 360, 220),
+            Screen("half-folded", 404, 560, window = unfolded, halfFolded = true),
+            Screen("half-folded, keyboard open", 404, 206, window = unfolded, halfFolded = true),
+            Screen("upright", 411, 800),
+            Screen("almost no height", 404, 72, window = unfolded),
+        )
+        val states = mapOf("listening" to quietCall(), "connecting" to quietCall().copy(state = "connecting"), "on hold" to quietCall().copy(held = true), "with a tool card" to busyCall())
+        for (longName in listOf(false, true)) {
+            compose.runOnIdle { name = if (longName) "The assistant of the whole Example household" else "Beacon" }
+            for (pane in panes) for (scale in listOf(1f, 2f)) for ((state, now) in states) {
+                val s = pane.copy(name = "${pane.name} ${pane.width}x${pane.height} @${scale}x${if (longName) ", long name" else ""}", fontScale = scale)
+                move(s, now)
+                assertMuteAndEnd(s, state)
+            }
+        }
+    }
+
+    /** The keyboard rises and sinks through every height in between: the two buttons are whole at each of them and stay at the pane's lower edge. */
+    @Test fun muteAndEndCallStayWholeWhileTheKeyboardMoves() {
+        show()
+        for (height in (560 downTo 72 step 8) + (72..560 step 8)) {
+            val s = Screen("keyboard on its way", 404, height, window = 724 to 784)
+            move(s, busyCall())
+            for (tag in listOf("beacon-mute", "beacon-hang-up")) assertInside("at $height dp", tag, s)
+            val end = bounds("beacon-hang-up")
+            assertTrue("at $height dp End call stays at the lower edge: $end", height - end.bottom.value <= 64f)
+        }
     }
 
     @Test fun scrollingTheCallNeverMovesThePresenceOrTheControls() {
@@ -232,6 +299,17 @@ class LiveCallFitUiTest {
         assertTrue("a short exchange fits without scrolling: ${range.map { it.maxValue() }}", range.all { it.maxValue() <= 0f })
     }
 
+    @Test fun fiveCirclesNeedAnEightDpGapInAShortDock() {
+        var width by mutableStateOf(303.dp)
+        compose.setContent { NativeLocalization("en") { BeaconTheme(dark = true) {
+            Box(Modifier.requiredSize(width, 210.dp)) { LiveCallDock(quietCall(), actions, false, Modifier.fillMaxSize(), compact = true) }
+        } } }
+        fun top(tag: String) = compose.onNodeWithTag(tag).getUnclippedBoundsInRoot().top.value
+        assertTrue("at 303 dp the camera keeps its own row", kotlin.math.abs(top("beacon-camera") - top("beacon-mute")) > 20f)
+        compose.runOnIdle { width = 305.dp }
+        assertTrue("at 305 dp all five share one row", kotlin.math.abs(top("beacon-camera") - top("beacon-mute")) < 9f)
+    }
+
     @Test fun theCallScreenCarriesNoExplanatoryLines() {
         show()
         move(Screen("normal phone", 411, 891), busyCall())
@@ -249,8 +327,8 @@ class LiveCallFitUiTest {
         show()
         move(Screen("normal phone", 411, 891), busyCall())
         compose.onNodeWithTag("beacon-call-status").assertTextEquals("Speaking")
-        compose.onNodeWithTag("beacon-call-tool-status").assertTextEquals("Using Gmail…")
-        compose.onAllNodesWithText("Using Gmail…").assertCountEquals(1)
+        compose.onNodeWithTag("beacon-call-tool-status").assertTextEquals("Search messages · Gmail")
+        compose.onAllNodesWithText("Search messages · Gmail").assertCountEquals(1)
         compose.onAllNodesWithText("Checking Gmail…").assertCountEquals(0)
     }
 
@@ -276,7 +354,7 @@ class LiveCallFitUiTest {
      * and "مشاركة" no longer run together as one word, and every caption stays inside the dock.
      */
     @Test fun arabicCaptionsAtTwiceTheTextStayUnderTheirOwnControl() {
-        (compose.activity.applicationContext as BeaconApplication).readTranslations()
+        (compose.activity.applicationContext as BeaconApplication).readTranslations("ar")
         show("ar")
         val pairs = listOf("beacon-camera-caption" to "beacon-share-screen-caption", "beacon-mute-caption" to "beacon-speaker-caption")
         for (s in listOf(Screen("unfolded", 840, 900, fontScale = 2f), Screen("unfolded square", 900, 900, fontScale = 2f),
@@ -284,8 +362,11 @@ class LiveCallFitUiTest {
             Screen("small phone", 360, 640, fontScale = 2f)).map { it.copy(rtl = true) }) {
             move(s, quietCall())
             val dock = bounds("beacon-call-dock")
-            for (tag in pairs.flatMap { listOf(it.first, it.second) }) {
-                assertTrue("${s.name}: $tag is drawn", compose.onAllNodesWithTag(tag, useUnmergedTree = true).fetchSemanticsNodes().isNotEmpty())
+            val drawn = pairs.flatMap { listOf(it.first, it.second) }.filter { compose.onAllNodesWithTag(it, useUnmergedTree = true).fetchSemanticsNodes().isNotEmpty() }
+            // One row of circles goes without words when one of them would break.
+            if (drawn.isEmpty() && !exists("beacon-call-share-group")) continue
+            assertEquals("${s.name}: every caption is drawn", 4, drawn.size)
+            for (tag in drawn) {
                 val b = captionBounds(tag)
                 assertTrue("${s.name}: $tag stays inside the dock: $b vs $dock", b.left.value >= dock.left.value - .6f && b.right.value <= dock.right.value + .6f)
             }

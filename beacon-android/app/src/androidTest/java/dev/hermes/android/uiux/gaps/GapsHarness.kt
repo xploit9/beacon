@@ -100,9 +100,6 @@ internal fun BeaconViewModel.forgetSyntheticReasoning(sessionId: String = "chat-
     }
 }
 
-/** Makes the next clientless open still refuse in the same way the clientless harness does (a notice), while the scoped record stays readable. */
-internal fun BeaconViewModel.refuseSyntheticAdmission() = appFlow.update { it.copy(tab = "Beacon", beaconError = "Synthetic admission failure") }
-
 /** Gives the ViewModel a client the way the device tests do: the field is written directly, nothing connects. */
 internal fun BeaconViewModel.useClient(client: dev.hermes.android.data.BeaconClient?) {
     BeaconViewModel::class.java.getDeclaredField("client").apply { isAccessible = true }.set(this, client)

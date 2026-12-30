@@ -89,7 +89,7 @@ class FilePickerLiveDeviceTest {
     }
 
     private var shownVm: BeaconViewModel? = null
-    private val offlineBanner = setOf("Offline · showing saved chats", "Can't reach Hermes · check your connection", "Reconnecting…", "Can't reach Hermes. Tailscale may be stuck.")
+    private val offlineBanner = setOf("Offline · showing saved chats", "Can't reach Hermes · check your connection", "Reconnecting…", "Your computer may be asleep, or Tailscale is stuck.")
     /** P1-3: how often the notice bar was seen showing the connection line. Sampled on the test's own thread inside its waits (UiAutomation's
      *  window tree read from two threads at once went stale and hid the app's nodes). */
     private val shownConnectionLine = java.util.concurrent.atomic.AtomicInteger()

@@ -73,6 +73,14 @@ class MediaCacheTest {
         assertEquals(3, cache.size())
     }
 
+    @Test fun aTextThatGrewFindsItsLongestKeptBeginning() {
+        val cache = GrowingTextCache<String>(10_000, 8)
+        cache.put("Hello", "h1"); cache.put("Other row", "o"); cache.put("Hello there", "h2"); cache.put("Hello there, my friends", "h3")
+        cache.put("Hello there", "h2"); cache.put("Last row", "l")
+        assertEquals("h2", cache.beginningOf("Hello there, friend"))
+        assertNull(cache.beginningOf("Good evening"))
+    }
+
     @Test fun parsedTextIsBoundedByItsLength() {
         val cache = GrowingTextCache<String>(1000, 8)
         cache.put("x".repeat(100), "a"); cache.put("y".repeat(100), "b")
@@ -113,11 +121,12 @@ class MediaCacheTest {
         assertEquals(MediaKind.Pdf, mediaKindOf("report.PDF?download=1"))
         assertEquals(MediaKind.Video, mediaKindOf("/tmp/clip.mp4"))
         assertEquals(MediaKind.Audio, mediaKindOf("note.m4a#t=3"))
+        for (ending in listOf("opus", "m2a", "oga", "weba", "amr")) assertEquals(ending, MediaKind.Audio, mediaKindOf("/tmp/voice.$ending"))
         assertEquals(MediaKind.Image, mediaKindOf("chart.png"))
         assertEquals(MediaKind.Image, mediaKindOf("no-extension"))
         assertEquals(PlaceholderShape(4f / 3), placeholderShape(MediaKind.Image))
         assertEquals(PlaceholderShape(2f), placeholderShape(MediaKind.Image, 2f))
-        assertEquals(VideoPreviewHeightDp, placeholderShape(MediaKind.Video, 2f).fixedHeightDp)
+        assertEquals(PlaceholderShape(2f), placeholderShape(MediaKind.Video, 2f))
         assertEquals(AudioPreviewHeightDp, placeholderShape(MediaKind.Audio).fixedHeightDp)
         assertNull(placeholderShape(MediaKind.Pdf).fixedHeightDp)
         assertEquals(.75f, placeholderShape(MediaKind.Pdf).aspect)
@@ -133,7 +142,7 @@ class MediaCacheTest {
     @Test fun signingOutDropsEveryCachedPictureAndFile() {
         val app = listOf(".", "app", "beacon-android/app").map { java.io.File(it) }.first { java.io.File(it, "src/main/assets/native-locales.json").isFile }
         val viewModel = java.io.File(app, "src/main/java/dev/hermes/android/BeaconViewModel.kt").readText(Charsets.UTF_8)
-        val logout = viewModel.substringAfter("fun logout()").substringBefore("\n    fun ")
+        val logout = viewModel.substringAfter("fun logout(erase: Boolean = false)").substringBefore("\n    fun ")
         assertTrue("logout must clear the media cache", "MediaCache.clear()" in logout)
     }
 }

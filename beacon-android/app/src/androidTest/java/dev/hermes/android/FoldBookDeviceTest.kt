@@ -127,7 +127,7 @@ class FoldBookDeviceTest {
     }
 
     /** Remove animations (the system setting) means no book and no sensor. */
-    @Test fun withMotionOffThereIsNoBookAndNoSensor() {
+    @Test fun withMotionOffThereIsNoBookAndTheSensorServesOnlyTheHeldList() {
         FoldDrive.sh("settings put global animator_duration_scale 0")
         beacon.launch().run {
             beacon.on(inner = true, "flat")
@@ -137,9 +137,12 @@ class FoldBookDeviceTest {
                 assertEquals("no book at $angle°", 0f, closure())
                 assertFalse(book().bookDrawn)
                 assertFills(beacon, inner = true, "motion off at $angle°")
-                assertEquals(0, FoldBook.listening)
-                assertFalse("no sensor with motion off at $angle°", FoldDrive.appHoldsHingeSensor())
+                assertEquals(1, FoldBook.listening)
             }
+            FoldDrive.hinge(100)
+            waitFor("held at 100° with motion off") { book().hold.held }
+            FoldDrive.hinge(180)
+            waitFor("flat ends it, and the sensor") { !book().hold.held && FoldBook.listening == 0 }
         }
     }
 

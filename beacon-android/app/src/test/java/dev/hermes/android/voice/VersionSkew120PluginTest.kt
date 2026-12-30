@@ -9,7 +9,7 @@ import org.junit.Test
 /**
  * Version skew, 1.2.1 app on a 1.2.0 plugin (CALLS-CONTRACT.md section 8): without call_contract the call is built the 1.2.0 way,
  * and only the app-side improvements apply. The tool requests and polling on such a plugin are in
- * CallToolFlowV3Test.aPluginWithoutTheV3ContractGetsThe120Requests; start diagnostics wait unsent (CallStartDiagnosticsTest); a
+ * CallToolFlowV3AnswersTest.aPluginWithoutTheV3ContractGetsThe120Requests; start diagnostics wait unsent (CallStartDiagnosticsTest); a
  * turn-on route without `auto` gives the Turn on line (ProfileTurnOnTest).
  */
 class VersionSkew120PluginTest {

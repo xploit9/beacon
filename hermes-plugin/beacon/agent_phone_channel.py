@@ -32,7 +32,6 @@ CH_LEN, SH_LEN, CP_LEN = 37, 69, 32
 MIN_SEALED, MAX_FRAME, MAX_PLAINTEXT = 25, 262144, 262000
 HELPER = 'dev.hermes.agentphone.helper'
 SERVICE = HELPER + '/.ChannelService'
-GUEST_HOST = '10.0.2.2'
 
 
 class Closed(Exception):
@@ -62,10 +61,6 @@ def link_keys(token, nc, ns):
     return hkdf_sha256(token, salt, INFO_H2C), hkdf_sha256(token, salt, INFO_C2H)
 
 
-def client_hello(nc):
-    return MAGIC + bytes([HANDSHAKE_VERSION]) + nc
-
-
 def host_proof(ka, ch, sh0):
     return hmac.new(ka, HOST_PROOF + ch + sh0, hashlib.sha256).digest()
 
@@ -84,16 +79,6 @@ def read_client_hello(body):
     if len(body) != CH_LEN or body[:4] != MAGIC or body[4] != HANDSHAKE_VERSION:
         raise Closed('hello')
     return body[5:]
-
-
-def check_server_hello(ka, ch, body):
-    """Helper side (used by tests and the fake helper): the host's nonce when its proof holds."""
-    if len(body) != SH_LEN or body[:4] != MAGIC or body[4] != HANDSHAKE_VERSION:
-        raise Closed('hello')
-    sh0, ps = body[:37], body[37:]
-    if not hmac.compare_digest(ps, host_proof(ka, ch, sh0)):
-        raise Closed('proof')
-    return body[5:37]
 
 
 def check_helper_proof(ka, ch, sh, body):
@@ -145,14 +130,6 @@ def frame_length(header, expected=None):
 
 def token_text(token):
     return base64.urlsafe_b64encode(token).rstrip(b'=').decode('ascii')
-
-
-def token_from_text(text):
-    """The 32 bytes a start intent's token stands for, or None (the helper's check, also used by tests)."""
-    if not isinstance(text, str) or not re.fullmatch(r'[A-Za-z0-9_-]{43}', text):
-        return None
-    raw = base64.urlsafe_b64decode(text + '=')
-    return raw if len(raw) == TOKEN_BYTES else None
 
 
 def start_command(port, token):
@@ -254,7 +231,6 @@ MESSAGES = {
     'deny': (H2C, 'answer', {'req': _ident}),
     'arm_code': (H2C, 'request', {'arm_id': _ident, 'package': _text(1, 255), 'label': _text(1, 120), 'senders': _senders,
                                   'max_age_ms': _int(1, 600000), 'ttl_ms': _int(1, 20000)}),
-    'note_password': (H2C, 'request', {'senders': _senders, 'max_age_ms': _int(1, 600000)}),
     'note_link': (H2C, 'request', {'senders': _senders, 'max_age_ms': _int(1, 600000)}),
     'open_link': (H2C, 'request', {'senders': _senders, 'max_age_ms': _int(1, 600000)}),
     'clip_set': (H2C, 'request', {'text': _text(1, 10000), 'ttl_ms': _int(1, 10000)}),
@@ -267,7 +243,6 @@ MESSAGES = {
     'pong': (C2H, 'reply', {}),
     'context_result': (C2H, 'reply', {'context': _nullable(_context)}),
     'code_result': (C2H, 'reply', {'found': lambda v: isinstance(v, bool)}),
-    'note_password_result': (C2H, 'reply', {'found': lambda v: isinstance(v, bool), 'value': ANY}),
     'note_link_result': (C2H, 'reply', {'found': lambda v: isinstance(v, bool), 'url': ANY}),
     'fill_context': (C2H, 'event', {'context': _context}),
     'release_request': (C2H, 'event', {'req': _ident, 'arm_id': _ident, 'item_id': _ident, 'roles': _roles, 'context': _context}),
@@ -278,8 +253,7 @@ MESSAGES = {
 }
 # Which request each reply type answers (an error or ack may answer any request whose contract allows it).
 REPLIES = {'ping': {'pong'}, 'context': {'context_result'}, 'arm': {'ack', 'error'}, 'disarm': {'ack', 'error'},
-           'arm_code': {'code_result', 'error'}, 'note_password': {'note_password_result', 'error'},
-           'note_link': {'note_link_result', 'error'}, 'open_link': {'error'}, 'clip_set': {'ack', 'error'}, 'clip_clear': {'ack', 'error'}}
+           'arm_code': {'code_result', 'error'}, 'note_link': {'note_link_result', 'error'}, 'open_link': {'error'}, 'clip_set': {'ack', 'error'}, 'clip_clear': {'ack', 'error'}}
 
 
 def encode(message):
@@ -313,8 +287,6 @@ def decode(plaintext, direction):
         raise Closed('message')
     if message['t'] == 'hello' and message['proto_min'] > message['proto_max']:
         raise Closed('message')
-    if message['t'] == 'note_password_result' and message['found'] is not (isinstance(message.get('value'), str) and 1 <= len(message['value']) <= 4096):
-        raise Closed('message')
     if message['t'] == 'note_link_result' and message['found'] is not (
             isinstance(message.get('url'), str) and message['url'].startswith('https://') and len(message['url']) <= 2048):
         raise Closed('message')
@@ -327,10 +299,6 @@ def new_token():
 
 def new_nonce():
     return secrets.token_bytes(NONCE_BYTES)
-
-
-def new_id():
-    return secrets.token_urlsafe(18)
 
 
 # -- the session (host end) ------------------------------------------------------------------------------------------

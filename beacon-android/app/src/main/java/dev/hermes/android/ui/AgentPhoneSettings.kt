@@ -1,8 +1,11 @@
 @file:OptIn(androidx.compose.foundation.layout.ExperimentalLayoutApi::class)
 package dev.hermes.android.ui
 
+import dev.hermes.android.phone.joinDots
+
 import android.content.Context
 import android.content.Intent
+import android.graphics.BitmapFactory
 import android.text.format.Formatter
 import dev.hermes.android.phone.PhoneDayName
 import dev.hermes.android.phone.isolateBidi
@@ -12,6 +15,7 @@ import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
+import androidx.compose.foundation.Image
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.rememberScrollState
@@ -24,13 +28,15 @@ import androidx.compose.runtime.*
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.drawBehind
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalContext
-import androidx.compose.ui.platform.LocalUriHandler
 import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.semantics.Role
@@ -41,6 +47,7 @@ import androidx.compose.ui.semantics.liveRegion
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
@@ -52,8 +59,11 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.repeatOnLifecycle
 import dev.hermes.android.BeaconViewModel
 import dev.hermes.android.agentphone.logRowText
+import dev.hermes.android.agentphone.PaymentConfirmStore
 import dev.hermes.android.agentphone.serverLine
 import dev.hermes.android.agentphone.shownLine
+import dev.hermes.android.core.rows
+import dev.hermes.android.core.shallowCopy
 import dev.hermes.android.data.*
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.async
@@ -74,15 +84,46 @@ import java.util.UUID
 
 /** The live view (L5's screen), opened by its class (joined 17 Nov); the page reads the status again when it returns. */
 internal object AgentPhoneLiveView {
-    fun intent(context: Context, conversation: dev.hermes.android.core.Scope? = null): Intent =
-        Intent(context, dev.hermes.android.agentphone.AgentPhoneActivity::class.java)
-            .putExtra(dev.hermes.android.agentphone.AgentPhoneActivity.EXTRA_CONVERSATION, conversation?.session)
-            .putExtra(dev.hermes.android.agentphone.AgentPhoneActivity.EXTRA_SCOPE, conversation?.key)
+    fun intent(context: Context, conversation: dev.hermes.android.core.Scope? = null, viewer: dev.hermes.android.core.Scope? = null): Intent =
+        Intent(context, dev.hermes.android.agentphone.AgentPhoneActivity::class.java).apply {
+            watchExtras(conversation, viewer).forEach { (name, value) -> putExtra(name, value) }
+        }
+    /** What a watch opens with: the chat it was opened from, and no control extra, so a view opened from a chat only watches (R2 #244). */
+    internal fun watchExtras(conversation: dev.hermes.android.core.Scope?, viewer: dev.hermes.android.core.Scope? = null): Map<String, String?> {
+        val chat = conversation?.takeIf { viewer == null || it.session("") == viewer.session("") }
+        return buildMap {
+            put(dev.hermes.android.agentphone.AgentPhoneActivity.EXTRA_CONVERSATION, chat?.session)
+            put(dev.hermes.android.agentphone.AgentPhoneActivity.EXTRA_SCOPE, (chat ?: viewer?.session(""))?.key)
+            if (viewer != null) put(dev.hermes.android.agentphone.AgentPhoneActivity.EXTRA_PROFILE, viewer.profile)
+        }
+    }
     fun available(context: Context): Boolean = intent(context).resolveActivity(context.packageManager) != null
 }
 
 /** The Settings route of the page; the row's words carry the assistant's name, the route never does (it is kept in navigation). */
 internal const val AGENT_PHONE_ROUTE = "Agent phone"
+
+/** The words the Ask before choice uses for each level, shared with the Trust page. */
+internal fun agentPhoneAskLabel(ask: AgentPhoneAsk): String = when (ask) {
+    AgentPhoneAsk.PaymentsAndSends -> "Payments and sends"
+    AgentPhoneAsk.EveryAction -> "Every action"
+}
+internal val AgentPhoneAskStrings = AgentPhoneAsk.entries.map(::agentPhoneAskLabel)
+
+internal fun agentPhoneAppsModeLabel(mode: AgentPhoneAppsMode): String = when (mode) {
+    AgentPhoneAppsMode.Any -> "Any app"
+    AgentPhoneAppsMode.Only -> "Only these"
+}
+
+internal fun agentPhoneAppChoices(apps: List<AgentPhoneApp>, selected: List<String>): List<AgentPhoneApp> {
+    val byPackage = linkedMapOf<String, AgentPhoneApp>()
+    selected.forEach { packageName -> byPackage[packageName] = AgentPhoneApp(packageName, packageName) }
+    apps.forEach { byPackage[it.packageName] = it }
+    return byPackage.values.sortedWith(compareBy(String.CASE_INSENSITIVE_ORDER) { it.label })
+}
+
+internal fun toggleAgentPhoneApp(selected: List<String>, packageName: String): List<String> =
+    if (packageName in selected) selected - packageName else selected + packageName
 
 /** Where the page keeps its last status, per profile (the account is the cache's own scope). */
 internal fun agentPhoneCacheKey(profile: String) = "agent-phone:$profile"
@@ -97,7 +138,7 @@ internal const val PAGE_NEEDS_YOU = "page_needs_you"
 internal fun agentPhonePageCopy(status: JSONObject, kept: JSONObject?, policy: JSONObject? = null, activity: JSONObject? = null,
                                 needsYou: JSONObject? = null): JSONObject {
     // Task state must be read live before offering to cancel that task.
-    val copy = JSONObject(status.toString()).apply { remove("driver_task") }
+    val copy = status.shallowCopy().apply { remove("driver_task") }
     for ((key, value) in listOf(PAGE_POLICY to policy, PAGE_ACTIVITY to activity, PAGE_NEEDS_YOU to needsYou)) {
         (value ?: kept?.optJSONObject(key))?.let { copy.put(key, it) }
     }
@@ -117,7 +158,16 @@ internal suspend fun agentPhonePageRead(api: AgentPhoneApi): JSONObject? = corou
 // -- the page's own model ------------------------------------------------------------------------------------------------------
 
 /** What the hero says, in order of what matters most to the owner. */
-internal enum class AgentPhoneHero { NotSetUp, Installing, OtherProfile, NeedsYou, Starting, Stopping, Off, InUse, On }
+internal enum class AgentPhoneHero { NotSetUp, Installing, OtherProfile, NeedsYou, Starting, Stopping, Off, Sleeping, InUse, On }
+
+internal enum class AgentPhoneHeroVisual { Static, SleepingMark, Core, Glimpse }
+
+internal fun agentPhoneHeroVisual(hero: AgentPhoneHero): AgentPhoneHeroVisual = when (hero) {
+    AgentPhoneHero.Sleeping -> AgentPhoneHeroVisual.SleepingMark
+    AgentPhoneHero.InUse -> AgentPhoneHeroVisual.Glimpse
+    AgentPhoneHero.Starting, AgentPhoneHero.Stopping, AgentPhoneHero.Installing -> AgentPhoneHeroVisual.Core
+    AgentPhoneHero.On, AgentPhoneHero.Off, AgentPhoneHero.NeedsYou, AgentPhoneHero.OtherProfile, AgentPhoneHero.NotSetUp -> AgentPhoneHeroVisual.Static
+}
 
 internal fun agentPhoneHero(status: AgentPhoneStatus, needsYou: Int): AgentPhoneHero = when {
     !status.installed && (status.install.working || status.install.resumable) -> AgentPhoneHero.Installing
@@ -126,6 +176,7 @@ internal fun agentPhoneHero(status: AgentPhoneStatus, needsYou: Int): AgentPhone
     needsYou > 0 -> AgentPhoneHero.NeedsYou
     status.power == AgentPhonePower.Starting -> AgentPhoneHero.Starting
     status.power == AgentPhonePower.Stopping -> AgentPhoneHero.Stopping
+    status.power == AgentPhonePower.Paused -> AgentPhoneHero.Sleeping
     status.power == AgentPhonePower.Off -> AgentPhoneHero.Off
     // Only Hermes can say the agent is using it; without that answer the page never claims it (Root, msg_ed1d395edfa5).
     status.inUse == true -> AgentPhoneHero.InUse
@@ -140,6 +191,7 @@ internal fun agentPhoneHeroTitle(hero: AgentPhoneHero): String = when (hero) {
     AgentPhoneHero.Starting -> "Starting…"
     AgentPhoneHero.Stopping -> "Turning off…"
     AgentPhoneHero.Off -> "Off"
+    AgentPhoneHero.Sleeping -> "Sleeping"
     AgentPhoneHero.InUse -> "{name} is using it"
     AgentPhoneHero.On -> "On"
 }
@@ -147,7 +199,7 @@ internal fun agentPhoneHeroTitle(hero: AgentPhoneHero): String = when (hero) {
 internal fun agentPhoneHeroStatus(hero: AgentPhoneHero): SettingsStatus = when (hero) {
     AgentPhoneHero.NeedsYou, AgentPhoneHero.OtherProfile -> SettingsStatus.Attention
     AgentPhoneHero.Starting, AgentPhoneHero.Stopping, AgentPhoneHero.Installing, AgentPhoneHero.InUse -> SettingsStatus.Working
-    AgentPhoneHero.Off, AgentPhoneHero.NotSetUp -> SettingsStatus.Off
+    AgentPhoneHero.Off, AgentPhoneHero.Sleeping, AgentPhoneHero.NotSetUp -> SettingsStatus.Off
     AgentPhoneHero.On -> SettingsStatus.Ok
 }
 
@@ -172,7 +224,7 @@ internal fun agentPhoneHeroActions(hero: AgentPhoneHero, cardStarts: Boolean, on
     AgentPhoneHero.OtherProfile -> listOf(AgentPhoneHeroAction.ChooseProfile)
     // A failed start's card says Try again; the hero doesn't offer the same start under another name.
     AgentPhoneHero.Off -> if (cardStarts) emptyList() else listOf(AgentPhoneHeroAction.TurnOn)
-    AgentPhoneHero.On, AgentPhoneHero.InUse -> listOf(AgentPhoneHeroAction.Open, AgentPhoneHeroAction.TurnOff)
+    AgentPhoneHero.On, AgentPhoneHero.InUse, AgentPhoneHero.Sleeping -> listOf(AgentPhoneHeroAction.Open, AgentPhoneHeroAction.TurnOff)
     // Each Needs-you notice has its own Open the phone, which also answers it; the phone can still be turned off from here.
     AgentPhoneHero.NeedsYou -> if (on) listOf(AgentPhoneHeroAction.TurnOff) else emptyList()
     // Starting and Stopping wait.
@@ -182,18 +234,20 @@ internal fun agentPhoneHeroActions(hero: AgentPhoneHero, cardStarts: Boolean, on
 /** Fixed page words that reach uiText through a variable, for the translation checks. */
 internal val AgentPhonePageStrings: List<String> by lazy {
     AgentPhoneHero.entries.map(::agentPhoneHeroTitle) + AgentPhoneDriverState.entries.map { it.label } + phoneDriverFailureWords +
-        listOf("Payments and sends", "Every action")
+        listOf("Payments and sends", "Every action", "1 step", "{0} steps", "Task", "Chat", "Expand", "Collapse", "Apps it may use", "Any app", "Only these", "No apps")
 }
 
 // The fixed public failure lines from the plugin. Task or screen text is never used as a status label.
-private val phoneDriverFailureWords = setOf(
+internal val phoneDriverFailureWords = setOf(
     "Configure a working vision model for this Hermes profile.",
     "The owner declined the action.",
     "Approval expired.",
     "The phone screen changed.",
+    "You're using the phone",
     "Control of the phone changed.",
     "The phone screen is protected.",
     "The phone task timed out.",
+    "The phone task was stopped.",
     "The phone task could not be verified.",
     "The phone task was interrupted.",
     "The phone task could not start.",
@@ -213,17 +267,20 @@ internal data class AgentPhoneUi(
     val busy: AgentPhoneBusy? = null,
     /** The last button's refusal, shown once on the page with its one action. */
     val actionLine: AgentPhoneLine? = null,
+    val removalLine: AgentPhoneLine? = null,
     val flowOpen: Boolean = false,
     val setup: AgentPhoneSetupState = AgentPhoneSetupState(),
     /** Bumped when the live view should open; the page launches it. */
     val openRequest: Int = 0,
     val driverTaskBusy: Boolean = false,
     val driverTaskLine: AgentPhoneLine? = null,
+    val apps: List<AgentPhoneApp>? = null,
+    val glimpse: ByteArray? = null,
 ) {
     val driverTaskRunning: Boolean get() = status?.driverTask?.state == AgentPhoneDriverState.Running
     val canGiveTask: Boolean get() = loaded && loadLine == null && busy == null && !driverTaskBusy && policy?.enabled == true &&
         status?.let { it.hasOwnedDriver && !it.install.working && it.lease?.human != true &&
-            it.power in setOf(AgentPhonePower.Off, AgentPhonePower.On) && !driverTaskRunning } == true
+            it.power in setOf(AgentPhonePower.Off, AgentPhonePower.On, AgentPhonePower.Paused) && !driverTaskRunning } == true
 }
 
 private val AgentPhoneStatus.hasOwnedDriver: Boolean get() = supportsPhoneDriver && installed && yours
@@ -316,7 +373,7 @@ internal class AgentPhoneController(
         val chromeBelow = status.facts?.chrome?.let { it < AGENT_PHONE_CHROME_AUTOFILL } == true
         update { ui -> ui.copy(status = status, loaded = true, loadLine = null, setup = ui.setup.copy(status = status, chromeSeenBelow = ui.setup.chromeSeenBelow || chromeBelow)) }
         // A start this page asked for has ended: on (open the view if asked) or off with the reason.
-        if (startWatch && status.power != AgentPhonePower.Starting) {
+        if (startWatch && status.power != AgentPhonePower.Starting && status.power != AgentPhonePower.Stopping) {
             startWatch = false
             if (status.power == AgentPhonePower.On) {
                 setup { if (it.stage == AgentPhoneStage.FirstStart) it.copy(stage = AgentPhoneStage.Ready, startLine = null) else it }
@@ -518,7 +575,7 @@ internal class AgentPhoneController(
     fun open() {
         val status = _state.value.status
         setup { it.copy(opening = true, openLine = null) }
-        if (status?.power == AgentPhonePower.On) update { it.copy(openRequest = it.openRequest + 1) }
+        if (status?.power in setOf(AgentPhonePower.On, AgentPhonePower.Paused)) update { it.copy(openRequest = it.openRequest + 1) }
         else { openWhenOn = true; if (status?.power != AgentPhonePower.Starting) start() else startWatch = true }
     }
 
@@ -555,6 +612,7 @@ internal class AgentPhoneController(
 
     fun stop() {
         if (_state.value.busy == AgentPhoneBusy.Stop) return
+        startWatch = false; openWhenOn = false  // a stop the owner asked for is not a start that failed
         update { it.copy(busy = AgentPhoneBusy.Stop, actionLine = null) }
         scope.launch {
             when (val read = api.stop()) {
@@ -580,6 +638,17 @@ internal class AgentPhoneController(
         }
     }
 
+    /** 248: the same words sent again as a new task, through the same send as the dialog's. */
+    fun runTaskAgain(task: String, sent: (String, String) -> Unit) {
+        scope.launch {
+            if (!_state.value.canGiveTask) return@launch
+            when (val result = giveTask(newAgentPhoneRequest(), task)) {
+                is AgentPhoneResult.Done -> sent(task, result.value.id)
+                is AgentPhoneResult.Refused -> update { it.copy(driverTaskLine = result.line) }
+            }
+        }
+    }
+
     private suspend fun changeDriverTask(call: suspend () -> AgentPhoneResult<AgentPhoneDriverTask>): AgentPhoneResult<AgentPhoneDriverTask> {
         ++driverTaskVersion
         update { it.copy(driverTaskBusy = true, driverTaskLine = null) }
@@ -601,6 +670,31 @@ internal class AgentPhoneController(
 
     fun setEnabled(enabled: Boolean) = savePolicy(_state.value.policy?.copy(enabled = enabled) ?: AgentPhonePolicy(enabled = enabled)) { api.setPolicy(enabled = enabled) }
     fun setAsk(ask: AgentPhoneAsk) = savePolicy(_state.value.policy?.copy(ask = ask) ?: AgentPhonePolicy(ask = ask)) { api.setPolicy(ask = ask) }
+    fun setAppsMode(mode: AgentPhoneAppsMode) = savePolicy(_state.value.policy?.copy(appsMode = mode) ?: AgentPhonePolicy(appsMode = mode)) { api.setPolicy(appsMode = mode) }
+    fun setApps(apps: List<String>) = savePolicy((_state.value.policy ?: AgentPhonePolicy()).copy(apps = apps)) { api.setPolicy(apps = apps) }
+
+    fun loadApps() {
+        if (_state.value.busy == AgentPhoneBusy.Policy) return
+        scope.launch {
+            when (val read = api.apps()) {
+                is AgentPhoneResult.Done -> update { it.copy(apps = read.value) }
+                is AgentPhoneResult.Refused -> update { it.copy(actionLine = read.line) }
+            }
+        }
+    }
+
+    private var glimpseVisible = false
+
+    fun startGlimpse() { glimpseVisible = true }
+    fun stopGlimpse() { glimpseVisible = false; update { it.copy(glimpse = null) } }
+
+    suspend fun refreshGlimpse() {
+        val state = _state.value
+        if (!glimpseVisible || state.status?.let { agentPhoneHero(it, state.needsYou.size) } != AgentPhoneHero.InUse) return
+        val read = api.glimpse()
+        if (!glimpseVisible) return
+        if (read is AgentPhoneResult.Done) update { it.copy(glimpse = read.value) }
+    }
 
     private fun savePolicy(shown: AgentPhonePolicy, call: suspend () -> AgentPhoneResult<AgentPhonePolicy>) {
         if (_state.value.busy == AgentPhoneBusy.Policy) return
@@ -608,9 +702,25 @@ internal class AgentPhoneController(
         update { it.copy(policy = shown, busy = AgentPhoneBusy.Policy, actionLine = null) }
         scope.launch {
             when (val read = call()) {
-                is AgentPhoneResult.Done -> update { it.copy(policy = read.value, busy = null) }
+                is AgentPhoneResult.Done -> {
+                    update { it.copy(policy = read.value, busy = null) }
+                    if (read.value.appsMode == AgentPhoneAppsMode.Only && _state.value.apps == null) loadApps()
+                }
                 // The switch goes back to what Hermes has.
                 is AgentPhoneResult.Refused -> update { it.copy(policy = before, busy = null, actionLine = read.line) }
+            }
+        }
+    }
+
+    fun setMemory(mb: Int) {
+        if (_state.value.busy == AgentPhoneBusy.Policy) return
+        val before = _state.value.status?.memoryMb
+        fun shown(ui: AgentPhoneUi, size: Int?) = ui.copy(status = ui.status?.copy(memoryMb = size), busy = null)
+        update { shown(it, mb).copy(busy = AgentPhoneBusy.Policy, actionLine = null) }
+        scope.launch {
+            when (val read = api.setMemory(mb)) {
+                is AgentPhoneResult.Done -> update { shown(it, read.value) }
+                is AgentPhoneResult.Refused -> update { shown(it, before).copy(actionLine = read.line) }
             }
         }
     }
@@ -637,22 +747,9 @@ internal class AgentPhoneController(
         }
     }
 
-    /** Remove deletes the phone and its folder; the hand ticks go with it. [done] gets the space freed, for the page's notice. */
-    fun remove(deleteLogins: Boolean, done: (Long?) -> Unit = {}) {
-        if (_state.value.busy == AgentPhoneBusy.Remove) return
-        update { it.copy(busy = AgentPhoneBusy.Remove, actionLine = null) }
-        scope.launch {
-            when (val read = api.remove(deleteLogins)) {
-                is AgentPhoneResult.Done -> {
-                    if (!current()) return@launch
-                    ticks?.clear()
-                    update { it.copy(busy = null, policy = null, activity = null, needsYou = emptyList(), setup = AgentPhoneSetupState()) }
-                    done(read.value)
-                    refresh(all = false)
-                }
-                is AgentPhoneResult.Refused -> update { it.copy(busy = null, actionLine = read.line) }
-            }
-        }
+    fun removed() {
+        update { it.copy(policy = null, activity = null, needsYou = emptyList(), setup = AgentPhoneSetupState()) }
+        refreshNow()
     }
 
     fun dismissLine() = update { it.copy(actionLine = null) }
@@ -687,9 +784,20 @@ internal class AgentPhonePageActions(
     val seeAll: () -> Unit = {},
     val giveTask: (suspend (String, String) -> AgentPhoneResult<AgentPhoneDriverTask>)? = null,
     val cancelTask: (String) -> Unit = {},
+    /** The last tasks sent to this phone, newest first, and where a successful send is remembered. */
+    val recentTasks: List<AgentPhoneRecentTask> = emptyList(),
+    /** A send's words and the id Hermes gave it. */
+    val taskSent: (String, String) -> Unit = { _, _ -> },
+    val runTaskAgain: (String) -> Unit = {},
+    val setMemory: (Int) -> Unit = {},
+    val setAppsMode: (AgentPhoneAppsMode) -> Unit = {},
+    val setApps: (List<String>) -> Unit = {},
+    val loadApps: () -> Unit = {},
+    val go: (AgentPhoneTask) -> Unit = {},
 ) {
     fun copyWithLine(line: (AgentPhoneLine) -> Unit) = AgentPhonePageActions(getStarted, notNow, showProgress, open, start, stop, refresh, line, setEnabled, setAsk,
-        openVault, updateHelper, notice, tick, remove, profileLabel, vaultName, seeAll, giveTask, cancelTask)
+        openVault, updateHelper, notice, tick, remove, profileLabel, vaultName, seeAll, giveTask, cancelTask, recentTasks, taskSent, runTaskAgain, setMemory,
+        setAppsMode, setApps, loadApps, go)
 }
 
 /**
@@ -705,20 +813,33 @@ internal fun agentPhoneVaultName(profileId: String, profiles: List<org.json.JSON
     val prefs by vm.preferences.collectAsStateWithLifecycle()
     val data by vm.data.collectAsStateWithLifecycle()
     val context = LocalContext.current
-    val uri = LocalUriHandler.current
+    val uri = androidx.compose.ui.platform.LocalUriHandler.current
     val profile = prefs.assistantProfile
     val source = vm.client
     val account = source?.scope
     val key = agentPhoneCacheKey(profile)
-    val profileRows = data["navigation-profiles"]?.optJSONArray("profiles")?.let { rows -> (0 until rows.length()).mapNotNull { rows.optJSONObject(it) } }.orEmpty()
+    val profiles = data["navigation-profiles"]
+    val profileRows = namedProfiles(vm, remember(profiles) { profiles?.rows("profiles").orEmpty() })
     // One client for the assistant's profile while the page is open; closed when it goes.
     val client = remember(source, profile) { source?.let { runCatching { it.forAuthorizedProfile(profile) }.getOrNull() } }
-    val saved = remember(key, data[key], vm.restoredScope()) { savedAgentPhone(data[key].takeIf { vm.restoredScope() != null }) }
+    val restored = vm.restoredScope()
+    val saved = remember(key, data[key], restored) { savedAgentPhone(data[key].takeIf { restored != null }) }
     DisposableEffect(client) { onDispose { client?.closeNative() } }
     val scope = rememberCoroutineScope()
+    val recentStore = remember(client, profile) {
+        client?.let { scoped ->
+            AgentPhoneRecentTasks(
+                context.applicationContext.getSharedPreferences(AgentPhoneTicks.PREFS, Context.MODE_PRIVATE),
+                AgentPhoneRecentTasks.key(scoped.scope, profile),
+            )
+        }
+    }
+    var recentTasks by remember(recentStore) { mutableStateOf(recentStore?.read().orEmpty()) }
+    val ticks = remember(client, profile) {
+        client?.let { scoped -> AgentPhoneTicks(context.applicationContext.getSharedPreferences(AgentPhoneTicks.PREFS, Context.MODE_PRIVATE), AgentPhoneTicks.key(scoped.scope, profile)) }
+    }
     val controller = remember(client) {
         client?.let { scoped ->
-            val ticks = AgentPhoneTicks(context.applicationContext.getSharedPreferences(AgentPhoneTicks.PREFS, Context.MODE_PRIVATE), AgentPhoneTicks.key(scoped.scope, profile))
             val admitted = scoped.signInPermit()
             fun current() = vm.client === source && admitted {}
             AgentPhoneController(AgentPhoneApi(ClientAgentPhoneEndpoint(scoped)), scope, ticks, data[key],
@@ -726,7 +847,10 @@ internal fun agentPhoneVaultName(profileId: String, profiles: List<org.json.JSON
                 captureLink = { NativePairing.capture(scoped.scope) })
         }
     }
-    val state by (controller?.state ?: remember { MutableStateFlow(AgentPhoneUi()) }).collectAsStateWithLifecycle()
+    val pageState by (controller?.state ?: remember { MutableStateFlow(AgentPhoneUi()) }).collectAsStateWithLifecycle()
+    val removal by vm.agentPhoneRemoval.state.collectAsStateWithLifecycle()
+    val ownRemoval = removal[client?.scope?.copy(session = "")]
+    val state = pageState.copy(status = ownRemoval?.status?.takeIf { ownRemoval.busy } ?: pageState.status, busy = if (ownRemoval?.busy == true) AgentPhoneBusy.Remove else pageState.busy, removalLine = ownRemoval?.line)
     val lifecycle = LocalLifecycleOwner.current.lifecycle
     LaunchedEffect(controller) {
         val owner = controller ?: return@LaunchedEffect
@@ -735,20 +859,39 @@ internal fun agentPhoneVaultName(profileId: String, profiles: List<org.json.JSON
             while (true) { owner.awaitPoll(); owner.poll() }
         }
     }
+    val glanceShown = state.status?.let { agentPhoneHero(it, state.needsYou.size) } == AgentPhoneHero.InUse
+    LaunchedEffect(controller, glanceShown) {
+        val owner = controller ?: return@LaunchedEffect
+        if (!glanceShown) return@LaunchedEffect
+        lifecycle.repeatOnLifecycle(Lifecycle.State.STARTED) {
+            owner.startGlimpse()
+            try {
+                while (true) {
+                    owner.refreshGlimpse()
+                    delay(10_000) // A glimpse holds the phone's screen for seconds, and the agent's own steps wait for it.
+                }
+            } finally {
+                owner.stopGlimpse()
+            }
+        }
+    }
     val live = rememberLauncherForActivityResult(ActivityResultContracts.StartActivityForResult()) { controller?.returnedFromLiveView() }
     LaunchedEffect(state.openRequest) {
         if (state.openRequest == 0) return@LaunchedEffect
-        if (AgentPhoneLiveView.available(context)) runCatching { live.launch(AgentPhoneLiveView.intent(context, vm.authenticatedScope())) }.onFailure { controller?.liveViewMissing() }
+        val viewer = client?.scope?.takeIf { vm.client === source }
+        if (viewer != null && AgentPhoneLiveView.available(context)) {
+            runCatching { live.launch(AgentPhoneLiveView.intent(context, vm.authenticatedScope(), viewer)) }
+                .onFailure { controller?.liveViewMissing() }
+        }
         else controller?.liveViewMissing()
     }
-    val removedLine = uiText("Removed. {0} freed.")
-    val removedPlain = uiText("Removed.")
     fun onLine(line: AgentPhoneLine) {
         val owner = controller ?: return
         when (line.action) {
             AgentPhoneAction.Update -> vm.more("App updates")
             AgentPhoneAction.ChooseProfile -> vm.more("Assistant")
-            AgentPhoneAction.How -> runCatching { uri.openUri(AGENT_PHONE_SIGN_IN_GUIDE) }
+            // Row 83: the guide leaves for GitHub, so it opens in Beacon's own tab, not the external browser.
+            AgentPhoneAction.How -> uri.openUri(AGENT_PHONE_SIGN_IN_GUIDE)
             AgentPhoneAction.CheckAgain -> if (state.flowOpen) owner.check() else owner.refreshNow()
             AgentPhoneAction.Resume -> owner.resume()
             AgentPhoneAction.StartAgain -> owner.startAgain()
@@ -766,6 +909,22 @@ internal fun agentPhoneVaultName(profileId: String, profiles: List<org.json.JSON
         }
     }
     var confirmRemove by rememberSaveable { mutableStateOf(false) }
+    // Only a removal that ends while this controller is up clears its state; an earlier one is not replayed on a new page.
+    val seenRemoval = remember(controller) { ownRemoval?.completed ?: 0 }
+    LaunchedEffect(controller, ownRemoval?.completed, ownRemoval?.line) {
+        if (ownRemoval?.line != null) confirmRemove = false
+        else if (controller != null && ownRemoval != null && ownRemoval.completed > seenRemoval && !ownRemoval.busy) {
+            confirmRemove = false
+            controller.removed()
+        }
+    }
+    fun openSetupApp(task: AgentPhoneTask) {
+        val packageName = task.packageName ?: return
+        val intent = dev.hermes.android.agentphone.AgentPhoneActivity.intent(context, packageName)
+        AgentPhoneLiveView.watchExtras(null, client?.scope).forEach { (name, value) -> if (value != null) intent.putExtra(name, value) }
+        runCatching { context.startActivity(intent) }
+    }
+    val taskSent = { task: String, id: String -> recentTasks = recentStore?.add(task, id) ?: recentTasks }
     BackHandler { vm.backFromSettings() }
     Column(Modifier.fillMaxSize()) {
         Header(uiText("{name}'s phone").named(), back = { vm.backFromSettings() }, menu = LocalOpenNavigationMenu.current)
@@ -789,6 +948,7 @@ internal fun agentPhoneVaultName(profileId: String, profiles: List<org.json.JSON
                 actions = AgentPhonePageActions(
                     getStarted = { controller?.openFlow() }, notNow = { vm.backFromSettings() }, showProgress = { controller?.openFlow() },
                     open = { controller?.open() }, start = { controller?.start() }, stop = { controller?.stop() }, refresh = { controller?.refreshNow() },
+                    go = ::openSetupApp,
                     line = ::onLine, setEnabled = { controller?.setEnabled(it) }, setAsk = { controller?.setAsk(it) }, openVault = { vm.more("Vault") },
                     updateHelper = { controller?.updateHelper() }, notice = { notice, open -> controller?.answerNotice(notice, open) },
                     tick = { task, done -> controller?.tick(task, done) }, remove = { confirmRemove = true },
@@ -796,6 +956,10 @@ internal fun agentPhoneVaultName(profileId: String, profiles: List<org.json.JSON
                     profileLabel = { id -> profileDisplayName(id, profileRows).takeIf { it != id } ?: readableProfileId(id) },
                     vaultName = { id -> agentPhoneVaultName(id, profileRows) },
                     giveTask = controller?.let { it::giveTask }, cancelTask = { controller?.cancelTask(it) },
+                    recentTasks = recentTasks, taskSent = taskSent, runTaskAgain = { controller?.runTaskAgain(it, taskSent) },
+                    setMemory = { controller?.setMemory(it) },
+                    setAppsMode = { mode -> controller?.setAppsMode(mode) },
+                    setApps = { apps -> controller?.setApps(apps) }, loadApps = { controller?.loadApps() },
                 ),
                 modifier = Modifier.weight(1f),
             )
@@ -804,18 +968,21 @@ internal fun agentPhoneVaultName(profileId: String, profiles: List<org.json.JSON
     if (confirmRemove) AgentPhoneRemoveDialog(
         freedBytes = state.status?.storageBytes, removing = state.busy == AgentPhoneBusy.Remove,
         onRemove = { deleteLogins ->
-            controller?.remove(deleteLogins) { freed ->
-                confirmRemove = false
-                vm.notice(if (freed != null) removedLine.replace("{0}", agentPhoneSize(context, freed)) else removedPlain)
-            }
+            val active = client ?: return@AgentPhoneRemoveDialog
+            val owner = active.scope.copy(session = "")
+            val detached = active.detached()
+            val job = vm.agentPhoneRemoval.start(owner, status = state.status, request = {
+                AgentPhoneApi(ClientAgentPhoneEndpoint(detached)).remove(deleteLogins)
+            }, done = { ticks?.clear() })
+            if (job == null) detached.closeNative() else job.invokeOnCompletion { detached.closeNative() }
         },
-        onDismiss = { if (state.busy != AgentPhoneBusy.Remove) confirmRemove = false },
+        onDismiss = { confirmRemove = false },
     )
     if (state.flowOpen && controller != null) AgentPhoneFlowDialog(state.setup, AgentPhoneSetupActions(
         close = controller::closeFlow, confirm = controller::confirm, check = controller::check, continueWarning = controller::continueWarning,
         toTerms = controller::toTerms, loadTerms = controller::loadTerms, accept = controller::accept, pause = controller::pause, resume = controller::resume,
-        cancel = controller::cancel, startAgain = controller::startAgain, start = controller::start, open = controller::open, tick = controller::tick,
-        finish = controller::finish, line = ::onLine, openLink = { runCatching { uri.openUri(it) } }, back = controller::back,
+        cancel = controller::cancel, startAgain = controller::startAgain, start = controller::start, open = controller::open, go = ::openSetupApp, tick = controller::tick,
+        finish = controller::finish, line = ::onLine, openLink = { uri.openUri(it) }, back = controller::back,
     ))
 }
 
@@ -826,7 +993,7 @@ internal fun agentPhoneVaultName(profileId: String, profiles: List<org.json.JSON
     val flowActions = remember(actions) {
         AgentPhoneSetupActions(close = actions.close, confirm = actions.confirm, check = actions.check, continueWarning = actions.continueWarning, toTerms = actions.toTerms,
             loadTerms = actions.loadTerms, accept = actions.accept, pause = actions.pause, resume = actions.resume, cancel = { confirmCancel = true },
-            startAgain = actions.startAgain, start = actions.start, open = actions.open, tick = actions.tick, finish = actions.finish, line = actions.line, openLink = actions.openLink,
+            startAgain = actions.startAgain, start = actions.start, open = actions.open, go = actions.go, tick = actions.tick, finish = actions.finish, line = actions.line, openLink = actions.openLink,
             back = actions.back)
     }
     Dialog(onDismissRequest = { if (!working) actions.close() }, properties = DialogProperties(dismissOnBackPress = false, usePlatformDefaultWidth = false, decorFitsSystemWindows = false)) {
@@ -888,14 +1055,14 @@ internal fun agentPhoneSize(context: Context, bytes: Long): String = isolateBidi
                 Text(uiText(if (removing) "Removing…" else "Remove"))
             }
         },
-        dismissButton = { TextButton(onDismiss, Modifier.heightIn(min = 48.dp), enabled = !removing) { Text(uiText("Cancel")) } },
+        dismissButton = { TextButton(onDismiss, Modifier.heightIn(min = 48.dp)) { Text(uiText(if (removing) "Close" else "Cancel")) } },
     )
 }
 
 /** The page itself, from [state] alone, so the tour can show every state of it. */
 @Composable internal fun AgentPhonePage(state: AgentPhoneUi, profileName: String, actions: AgentPhonePageActions, modifier: Modifier = Modifier) {
     val status = state.status
-    var enteringTask by remember(status?.hasOwnedDriver) { mutableStateOf(false) }
+    var enteringTask by rememberSaveable(status?.hasOwnedDriver) { mutableStateOf(false) }
     // No phone yet: the welcome fills the page (follow-up 1), not a card in the list.
     if (status != null && !status.installed && !status.install.working && !status.install.resumable) {
         AgentPhoneWelcome(actions, modifier)
@@ -910,7 +1077,7 @@ internal fun agentPhoneSize(context: Context, bytes: Long): String = isolateBidi
     }
     val giveTask = actions.giveTask
     if (enteringTask && status?.hasOwnedDriver == true && giveTask != null) {
-        AgentPhoneTaskDialog(state.canGiveTask, giveTask) { enteringTask = false }
+        AgentPhoneTaskDialog(state.canGiveTask, giveTask, actions.recentTasks.map { it.text }, actions.taskSent) { enteringTask = false }
     }
 }
 
@@ -922,6 +1089,7 @@ internal fun agentPhoneSize(context: Context, bytes: Long): String = isolateBidi
 
 @Composable private fun heroLine(hero: AgentPhoneHero, status: AgentPhoneStatus, state: AgentPhoneUi, profileName: String, label: (String) -> String): String = when (hero) {
     AgentPhoneHero.Off -> uiText("{name} turns it on when needed.").named()
+    AgentPhoneHero.Sleeping -> uiText("Wakes when {name} needs it.").named()
     AgentPhoneHero.On -> if (status.lease?.let { it.human && !it.you } == true) uiText("Open on another phone.") else uiText("Ready for {name}.").named()
     AgentPhoneHero.InUse -> uiText("{name} waits while you have it open.").named()
     // The notices themselves are listed right under the hero, each with its own answer.
@@ -932,19 +1100,60 @@ internal fun agentPhoneSize(context: Context, bytes: Long): String = isolateBidi
 }
 
 @Composable private fun PhonePolicySection(state: AgentPhoneUi, actions: AgentPhonePageActions?) {
+    val context = LocalContext.current
     val busy = state.busy
     val policy = state.policy
+    var confirmPayments by remember(context) { mutableStateOf(PaymentConfirmStore.enabled(context)) }
     // Under "Ask before": the two honest lines the owner decided on (design Q3 and Q11).
     val honestLines = uiText("Payment questions cover {name}'s phone tool.").named() + "\n" + uiText("Scheduled orders can't use cards from your vault.")
+    val appsMode = policy?.appsMode ?: AgentPhoneAppsMode.Any
+    LaunchedEffect(appsMode, state.apps) {
+        if (appsMode == AgentPhoneAppsMode.Only && state.apps == null) actions?.loadApps?.invoke()
+    }
     SettingsSection(uiText("Using the phone"), footer = honestLines, testTag = "agent-phone-use") {
         SettingsSwitchRow(uiText("Let {name} use its phone").named(), policy?.enabled ?: true, { actions?.setEnabled?.invoke(it) }, icon = Icons.Rounded.Smartphone,
             enabled = actions != null && policy != null, busy = busy == AgentPhoneBusy.Policy, testTag = "agent-phone-enabled")
         SettingsDivider()
         val asks = AgentPhoneAsk.entries.map { it.wire }
         SettingsChoiceRow(uiText("Ask before"), (policy?.ask ?: AgentPhoneAsk.PaymentsAndSends).wire, asks, { wire -> AgentPhoneAsk.entries.firstOrNull { it.wire == wire }?.let { actions?.setAsk?.invoke(it) } },
-            icon = Icons.Rounded.VerifiedUser, optionLabels = mapOf("payments_and_sends" to "Payments and sends", "every_action" to "Every action"),
+            icon = Icons.Rounded.VerifiedUser, optionLabels = asks.associateWith { wire -> agentPhoneAskLabel(AgentPhoneAsk.entries.first { it.wire == wire }) },
             optionTestTags = asks.associateWith { "agent-phone-ask:$it" }, enabled = actions != null && policy != null && policy.enabled && busy != AgentPhoneBusy.Policy,
-            style = ChoiceStyle.Auto, fitSegments = true)
+            style = ChoiceStyle.Auto, fitSegments = true, hint = uiText("Asks before paying or sending, or before every step."))
+        SettingsDivider()
+        val modes = AgentPhoneAppsMode.entries.map { it.wire }
+        SettingsChoiceRow(uiText("Apps it may use"), appsMode.wire, modes, { wire ->
+            AgentPhoneAppsMode.entries.firstOrNull { it.wire == wire }?.let { actions?.setAppsMode?.invoke(it) }
+        }, icon = Icons.Rounded.Apps, optionLabels = AgentPhoneAppsMode.entries.associate { it.wire to uiText(agentPhoneAppsModeLabel(it)) },
+            optionTestTags = AgentPhoneAppsMode.entries.associate { it.wire to "agent-phone-apps:${it.wire}" },
+            enabled = actions != null && policy != null && policy.enabled && busy != AgentPhoneBusy.Policy, style = ChoiceStyle.Auto, fitSegments = true)
+        if (appsMode == AgentPhoneAppsMode.Only) {
+            val choices = agentPhoneAppChoices(state.apps.orEmpty(), policy?.apps.orEmpty())
+            when {
+                state.apps == null -> SettingsSkeletonRows(2)
+                choices.isEmpty() -> { SettingsDivider(); SettingsEmpty(uiText("No apps"), Icons.Rounded.Apps) }
+                else -> choices.forEach { app ->
+                    SettingsDivider()
+                    AgentPhoneAppChoice(app, app.packageName in policy?.apps.orEmpty(), actions != null && busy != AgentPhoneBusy.Policy) {
+                        actions?.setApps?.invoke(toggleAgentPhoneApp(policy?.apps.orEmpty(), app.packageName))
+                    }
+                }
+            }
+        }
+        SettingsDivider()
+        SettingsSwitchRow(uiText("Confirm payments with fingerprint"), confirmPayments, { on -> PaymentConfirmStore.setEnabled(context, on); confirmPayments = on },
+            icon = Icons.Rounded.Fingerprint, enabled = busy != AgentPhoneBusy.Policy, testTag = "agent-phone-confirm-payments")
+    }
+}
+
+@Composable private fun AgentPhoneAppChoice(app: AgentPhoneApp, checked: Boolean, enabled: Boolean, onCheckedChange: (Boolean) -> Unit) {
+    Row(Modifier.fillMaxWidth().heightIn(min = 52.dp).toggleable(checked, enabled = enabled, role = Role.Checkbox, onValueChange = onCheckedChange)
+        .padding(horizontal = 16.dp, vertical = 6.dp).testTag("agent-phone-app:${app.packageName}"),
+        verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+        Checkbox(checked, onCheckedChange = null, enabled = enabled)
+        Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+            Text(app.label, style = MaterialTheme.typography.bodyLarge)
+            if (app.label != app.packageName) Text(app.packageName, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+        }
     }
 }
 
@@ -969,13 +1178,13 @@ private fun androidx.compose.foundation.lazy.LazyListScope.phonePage(
             }
         }
         val last = state.activity?.maxByOrNull { it.atMillis }?.takeIf { status.installed && status.yours }
-        PhoneHero(hero, status, if (cardStarts && hero == AgentPhoneHero.Off) "" else heroLine(hero, status, state, profileName, actions.profileLabel), last, buttons)
+        PhoneHero(hero, status, if (cardStarts && hero == AgentPhoneHero.Off) "" else heroLine(hero, status, state, profileName, actions.profileLabel), last, buttons, state.glimpse)
     }
     val warning = agentPhoneLine(status.warning, code = status.warningCode)
     if (warning != null) item(key = "warning") { ProblemCard(warning, actions, Modifier.testTag("agent-phone-warning"), attention = true) }
     if (problem != null) item(key = "problem") { ProblemCard(problem, actions) }
     if (state.needsYou.isNotEmpty()) item(key = "needs-you") {
-        SettingsSection(testTag = "agent-phone-needs-you") {
+        SettingsSection(modifier = Modifier.needsYouOutline(waiting = true, corner = 24.dp), testTag = "agent-phone-needs-you") {
             state.needsYou.forEachIndexed { index, notice ->
                 if (index > 0) SettingsDivider()
                 Column(Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 12.dp).testTag("agent-phone-notice:${notice.id}"), verticalArrangement = Arrangement.spacedBy(4.dp)) {
@@ -990,13 +1199,14 @@ private fun androidx.compose.foundation.lazy.LazyListScope.phonePage(
         }
     }
     if (status.hasOwnedDriver && actions.giveTask != null) item(key = "driver-task") {
-        AgentPhoneTaskSection(state, enterTask, actions.cancelTask)
+        AgentPhoneTaskSection(state, enterTask, actions)
     }
     if (!status.installed) return
     val rows = agentPhoneChecklist(status.facts, state.setup.ticks, state.setup.chromeSeenBelow)
     if (status.yours && !agentPhoneChecklistDone(rows)) item(key = "finish") {
         SettingsSection(uiText("Finish setting up"), testTag = "agent-phone-finish-setup") {
-            AgentPhoneChecklist(rows, onTick = actions.tick, modifier = Modifier.padding(horizontal = 16.dp, vertical = 8.dp), contained = false)
+            AgentPhoneChecklist(rows, onTick = actions.tick, modifier = Modifier.padding(horizontal = 16.dp, vertical = 8.dp), contained = false,
+                onGo = actions.go)
         }
     }
     if (!status.yours) return
@@ -1028,6 +1238,16 @@ private fun androidx.compose.foundation.lazy.LazyListScope.phonePage(
             }
         }
     }
+    // One size is no choice: a computer that can only give the default shows nothing.
+    if (status.memoryChoicesMb.size > 1) item(key = "memory") {
+        val sizes = status.memoryChoicesMb.map(Int::toString)
+        SettingsSection(testTag = "agent-phone-memory") {
+            SettingsChoiceRow(uiText("Phone memory"), status.memoryMb?.toString().orEmpty(), sizes, { actions.setMemory(it.toInt()) },
+                icon = Icons.Rounded.Memory, optionLabels = sizes.associateWith { uiText("{0} GB").replace("{0}", "${it.toInt() / 1024}") },
+                optionTestTags = sizes.associateWith { "agent-phone-memory:$it" }, enabled = busy != AgentPhoneBusy.Policy, fitSegments = true,
+                hint = uiText("Applies the next time the phone starts."))
+        }
+    }
     item(key = "storage") {
         val context = LocalContext.current
         // One figure with the whole width: two side by side cut their labels at large text.
@@ -1037,18 +1257,26 @@ private fun androidx.compose.foundation.lazy.LazyListScope.phonePage(
     }
     item(key = "remove") {
         SettingsSection(testTag = "agent-phone-remove-section") {
-            SettingsDestructiveRow(uiText("Remove phone"), actions.remove, enabled = busy != AgentPhoneBusy.Remove, testTag = "agent-phone-remove")
+            val removalLine = if (busy == AgentPhoneBusy.Remove) uiText("Removing…") else state.removalLine?.let { agentPhoneText(it) }.orEmpty()
+            SettingsDestructiveRow(uiText("Remove phone"), actions.remove, value = removalLine, enabled = busy != AgentPhoneBusy.Remove, testTag = "agent-phone-remove")
         }
     }
 }
 
-@Composable private fun AgentPhoneTaskSection(state: AgentPhoneUi, enterTask: () -> Unit, cancelTask: (String) -> Unit) {
+/** The words of a task that has ended, when this phone sent it: Run again needs them, and Hermes doesn't keep them. */
+internal fun agentPhoneTaskToRepeat(task: AgentPhoneDriverTask?, recent: List<AgentPhoneRecentTask>): String? =
+    task?.takeIf { it.state != AgentPhoneDriverState.Running }?.let { ended -> recent.firstOrNull { ended.id in it.ids }?.text }
+
+@Composable private fun AgentPhoneTaskSection(state: AgentPhoneUi, enterTask: () -> Unit, actions: AgentPhonePageActions) {
     val task = state.status?.driverTask
     SettingsSection(title = if (task == null) "" else uiText("Task"), testTag = "agent-phone-driver-task") {
         if (task != null) {
-            Column(Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 8.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+            val again = agentPhoneTaskToRepeat(task, actions.recentTasks)
+            // A text button's words stand 12 dp inside it: moved out by that, they start where the line above does. Run again's own height is the space below it.
+            val underTheLine = Modifier.offset(x = (-12).dp).heightIn(min = 48.dp)
+            Column(Modifier.fillMaxWidth().padding(start = 16.dp, top = 8.dp, end = 16.dp, bottom = if (again == null) 8.dp else 0.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
                 Column(Modifier.semantics(mergeDescendants = true) { liveRegion = LiveRegionMode.Polite }.testTag("agent-phone-driver-state")) {
-                    Text(uiText(task.state.label), style = MaterialTheme.typography.titleMedium)
+                    AgentPhoneTaskProgress(task)
                     task.message?.takeIf { it in phoneDriverFailureWords }?.let {
                         Text(uiText(it), style = MaterialTheme.typography.bodyMedium)
                     }
@@ -1057,8 +1285,12 @@ private fun androidx.compose.foundation.lazy.LazyListScope.phonePage(
                     Text(agentPhoneText(it), Modifier.semantics { liveRegion = LiveRegionMode.Polite }, color = MaterialTheme.colorScheme.error)
                 }
                 if (state.driverTaskRunning) {
-                    TextButton(onClick = { cancelTask(task.id) }, enabled = state.loaded && !state.driverTaskBusy && state.loadLine == null,
-                        modifier = Modifier.heightIn(min = 48.dp).testTag("agent-phone-cancel-task")) { Text(uiText("Cancel task")) }
+                    TextButton(onClick = { actions.cancelTask(task.id) }, enabled = state.loaded && !state.driverTaskBusy && state.loadLine == null,
+                        modifier = underTheLine.testTag("agent-phone-cancel-task")) { Text(uiText("Cancel task")) }
+                }
+                again?.let { words ->
+                    TextButton(onClick = { actions.runTaskAgain(words) }, enabled = state.canGiveTask,
+                        modifier = underTheLine.testTag("agent-phone-run-again")) { Text(uiText("Run again")) }
                 }
             }
         }
@@ -1067,10 +1299,28 @@ private fun androidx.compose.foundation.lazy.LazyListScope.phonePage(
     }
 }
 
+/** State, steps, and while it runs the elapsed time from admission. Terminal tasks keep no end time, so they show no elapsed time. */
+internal fun agentPhoneTaskSummary(task: AgentPhoneDriverTask, nowSeconds: Long, translate: (String) -> String): String {
+    val state = translate(task.state.label)
+    val steps = translate(if (task.steps == 1) "1 step" else "{0} steps").replace("{0}", task.steps.toString())
+    val elapsed = task.startedAt?.takeIf { task.state == AgentPhoneDriverState.Running && it > 0 }?.let { kanbanRunElapsed(it, nowSeconds) }
+    return listOfNotNull(state, steps, elapsed).joinDots()
+}
+
+@Composable private fun AgentPhoneTaskProgress(task: AgentPhoneDriverTask) {
+    val translate = uiTextLookup()
+    val now = if (task.state == AgentPhoneDriverState.Running && task.startedAt != null) rememberNowEvery(BeaconSecondMs).epochSecond else 0L
+    Text(agentPhoneTaskSummary(task, now, translate), Modifier.testTag("agent-phone-driver-summary"),
+        style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
+}
+
+private fun newAgentPhoneRequest(): String = "${System.currentTimeMillis()}-${UUID.randomUUID()}"
+
 @Composable private fun AgentPhoneTaskDialog(
-    enabled: Boolean, giveTask: suspend (String, String) -> AgentPhoneResult<AgentPhoneDriverTask>, close: () -> Unit,
+    enabled: Boolean, giveTask: suspend (String, String) -> AgentPhoneResult<AgentPhoneDriverTask>,
+    recentTasks: List<String>, taskSent: (String, String) -> Unit, close: () -> Unit,
 ) {
-    var text by remember { mutableStateOf("") }
+    var text by rememberSaveable { mutableStateOf("") }
     val task = text.trim()
     var requestId by remember(task) { mutableStateOf<String?>(null) }
     var sending by remember { mutableStateOf(false) }
@@ -1085,6 +1335,18 @@ private fun androidx.compose.foundation.lazy.LazyListScope.phonePage(
                 OutlinedTextField(text, { text = it; error = null }, Modifier.fillMaxWidth().testTag("agent-phone-task-goal"),
                     label = { Text(uiText("Task")) }, enabled = !sending, maxLines = 4, isError = tooLong)
                 if (tooLong) Text(uiText("This message is too long. Shorten it."), color = MaterialTheme.colorScheme.error)
+                if (recentTasks.isNotEmpty()) {
+                    Text(uiText("Recent"), style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                    FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                        recentTasks.forEach { saved ->
+                            AssistChip(
+                                onClick = { text = saved; error = null },
+                                label = { Text(saved, maxLines = 1, overflow = TextOverflow.Ellipsis) },
+                                modifier = Modifier.widthIn(max = 280.dp).testTag("agent-phone-recent-task"),
+                            )
+                        }
+                    }
+                }
                 error?.let {
                     Text(agentPhoneText(it), Modifier.semantics { liveRegion = LiveRegionMode.Polite }.testTag("agent-phone-task-send-problem"),
                         color = MaterialTheme.colorScheme.error)
@@ -1094,13 +1356,13 @@ private fun androidx.compose.foundation.lazy.LazyListScope.phonePage(
         confirmButton = {
             TextButton(
                 onClick = {
-                    val id = requestId ?: "${System.currentTimeMillis()}-${UUID.randomUUID()}".also { requestId = it }
+                    val id = requestId ?: newAgentPhoneRequest().also { requestId = it }
                     sending = true
                     error = null
                     scope.launch {
                         try {
                             when (val result = giveTask(id, task)) {
-                                is AgentPhoneResult.Done -> close()
+                                is AgentPhoneResult.Done -> { taskSent(task, result.value.id); close() }
                                 is AgentPhoneResult.Refused -> error = result.line
                             }
                         } finally { sending = false }
@@ -1118,14 +1380,20 @@ private fun androidx.compose.foundation.lazy.LazyListScope.phonePage(
 
 /**
  * The hero (AGENTUX-121 idea 1): {name}'s phone drawn as a phone. Its screen holds the state as a pill, the app of the last thing {name}
- * did while the phone is on, and that last line as the phone's own notification. It is the record's words, never a picture: nothing is
- * recorded, and nothing looks at the phone (a peek would take {name}'s turn on it). Under it, the state's line and its one action.
+ * did while the phone is on, and that last line as the phone's own notification. While {name} is using it, a tiny blurred live glimpse
+ * sits behind the record's words; nothing is recorded. Under it, the state's line and its one action.
  */
-@Composable private fun PhoneHero(hero: AgentPhoneHero, status: AgentPhoneStatus, line: String, last: AgentPhoneActivity?, buttons: List<Pair<AgentPhoneHeroAction, SettingsAction>>) {
+@Composable private fun PhoneHero(hero: AgentPhoneHero, status: AgentPhoneStatus, line: String, last: AgentPhoneActivity?,
+                                 buttons: List<Pair<AgentPhoneHeroAction, SettingsAction>>, glimpse: ByteArray? = null) {
     val scheme = MaterialTheme.colorScheme
     val state = agentPhoneHeroStatus(hero)
     val ink = rememberSettingsStatusPalette().ink(state)
+    // The phone's screen is a graphic; its state word is text, so it draws at 4.5:1.
+    val words = rememberSettingsStatusWords()
     val on = status.power == AgentPhonePower.On
+    val preview = remember(glimpse, hero) {
+        if (hero == AgentPhoneHero.InUse && glimpse != null) runCatching { BitmapFactory.decodeByteArray(glimpse, 0, glimpse.size)?.asImageBitmap() }.getOrNull() else null
+    }
     val locale = uiLocale()
     val word = uiText(agentPhoneHeroTitle(hero)).named().replaceFirstChar { it.titlecase(locale) }
     // The phone grows with the text, so its words wrap instead of being cut at large sizes.
@@ -1133,7 +1401,7 @@ private fun androidx.compose.foundation.lazy.LazyListScope.phonePage(
     val frame = RoundedCornerShape(34.dp)
     Column(Modifier.fillMaxWidth().padding(top = 4.dp).testTag("agent-phone-hero"), horizontalAlignment = Alignment.CenterHorizontally,
         verticalArrangement = Arrangement.spacedBy(16.dp)) {
-        Column(
+        Box(
             Modifier.width(176.dp * grow).heightIn(min = 272.dp)
                 // A soft light behind the phone in its state's colour, brighter while it is on.
                 .drawBehind {
@@ -1143,38 +1411,40 @@ private fun androidx.compose.foundation.lazy.LazyListScope.phonePage(
                 .clip(frame).background(Brush.verticalGradient(listOf(scheme.surfaceContainerHigh, scheme.surfaceContainerLow)))
                 .border(1.5.dp, ink.copy(alpha = if (on) .65f else .3f), frame)
                 .semantics(mergeDescendants = true) {}.testTag("agent-phone-hero-phone")
-                .padding(12.dp),
-            horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.SpaceBetween,
         ) {
-            // 12 dp under the pill at least, so at large text it never meets the app tile when the phone has no room to spare.
-            Column(Modifier.padding(bottom = 12.dp), horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.spacedBy(12.dp)) {
-                Box(Modifier.size(width = 36.dp, height = 4.dp).clip(RoundedCornerShape(50)).background(scheme.onSurfaceVariant.copy(alpha = .3f)))
-                // The state as the phone's status: the page's heading, its own node (a merging child stays out of the phone's merged node),
-                // and a live region of its own, so a state change speaks only the new state word, never the whole phone again.
-                Row(Modifier.clip(RoundedCornerShape(50)).background(ink.copy(alpha = SettingsStatusTint)).padding(horizontal = 12.dp, vertical = 6.dp)
-                    .semantics(mergeDescendants = true) { heading(); liveRegion = LiveRegionMode.Polite }.testTag("agent-phone-hero-title"),
-                    verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                    HeroGlyph(state, 16.dp, ink)
-                    Text(word, style = MaterialTheme.typography.labelLarge.copy(fontWeight = FontWeight.Medium), color = ink, textAlign = TextAlign.Center)
+            if (preview != null) Image(preview, null, Modifier.matchParentSize().alpha(.55f), contentScale = ContentScale.Crop)
+            Column(Modifier.fillMaxSize().padding(12.dp),
+                horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.SpaceBetween) {
+                // 12 dp under the pill at least, so at large text it never meets the app tile when the phone has no room to spare.
+                Column(Modifier.padding(bottom = 12.dp), horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                    Box(Modifier.size(width = 36.dp, height = 4.dp).clip(RoundedCornerShape(50)).background(scheme.onSurfaceVariant.copy(alpha = .3f)))
+                    // The state as the phone's status: the page's heading, its own node (a merging child stays out of the phone's merged node),
+                    // and a live region of its own, so a state change speaks only the new state word, never the whole phone again.
+                    Row(Modifier.clip(RoundedCornerShape(50)).background(ink.copy(alpha = SettingsStatusTint)).padding(horizontal = 12.dp, vertical = 6.dp)
+                        .semantics(mergeDescendants = true) { heading(); liveRegion = LiveRegionMode.Polite }.testTag("agent-phone-hero-title"),
+                        verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                        HeroGlyph(hero, state, 16.dp, ink)
+                        Text(word, style = MaterialTheme.typography.labelLarge.copy(fontWeight = FontWeight.Medium), color = words.word(state), textAlign = TextAlign.Center)
+                    }
                 }
+                val app = last?.app?.trim()?.takeIf { on && it.isNotEmpty() }
+                if (app != null) Column(horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    // The app's first letter on a tile, where its icon would be: Beacon has the app's name, not its picture.
+                    Box(Modifier.size(52.dp).clip(RoundedCornerShape(BeaconCorners.Card)).background(scheme.primary.copy(alpha = .16f)), contentAlignment = Alignment.Center) {
+                        Text(String(Character.toChars(app.codePointAt(0))).uppercase(locale), style = MaterialTheme.typography.titleLarge.copy(fontWeight = FontWeight.SemiBold),
+                            color = scheme.primary, modifier = Modifier.clearAndSetSemantics {}) // decorative: the app's name follows, a lone "C" node only confuses readers
+                    }
+                    Text(isolateBidi(app), Modifier.testTag("agent-phone-hero-app"), style = MaterialTheme.typography.titleMedium, textAlign = TextAlign.Center)
+                } else HeroGlyph(hero, state, 44.dp, if (on) ink else ink.copy(alpha = .7f))
+                if (last != null) {
+                    val (said, value) = logRowText(last, activityTime(last))
+                    Column(Modifier.fillMaxWidth().clip(RoundedCornerShape(BeaconCorners.Card)).background(scheme.surfaceContainerHighest).padding(10.dp).testTag("agent-phone-hero-last"),
+                        verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                        Text(said, style = MaterialTheme.typography.bodySmall.copy(fontWeight = FontWeight.Medium), color = scheme.onSurface)
+                        Text(value, style = MaterialTheme.typography.labelSmall, color = scheme.onSurfaceVariant)
+                    }
+                } else Spacer(Modifier.height(4.dp))
             }
-            val app = last?.app?.trim()?.takeIf { on && it.isNotEmpty() }
-            if (app != null) Column(horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                // The app's first letter on a tile, where its icon would be: Beacon has the app's name, not its picture.
-                Box(Modifier.size(52.dp).clip(RoundedCornerShape(16.dp)).background(scheme.primary.copy(alpha = .16f)), contentAlignment = Alignment.Center) {
-                    Text(String(Character.toChars(app.codePointAt(0))).uppercase(locale), style = MaterialTheme.typography.titleLarge.copy(fontWeight = FontWeight.SemiBold),
-                        color = scheme.primary, modifier = Modifier.clearAndSetSemantics {}) // decorative: the app's name follows, a lone "C" node only confuses readers
-                }
-                Text(isolateBidi(app), Modifier.testTag("agent-phone-hero-app"), style = MaterialTheme.typography.titleMedium, textAlign = TextAlign.Center)
-            } else HeroGlyph(state, 44.dp, if (on) ink else ink.copy(alpha = .7f))
-            if (last != null) {
-                val (said, value) = logRowText(last, activityTime(last))
-                Column(Modifier.fillMaxWidth().clip(RoundedCornerShape(16.dp)).background(scheme.surfaceContainerHighest).padding(10.dp).testTag("agent-phone-hero-last"),
-                    verticalArrangement = Arrangement.spacedBy(2.dp)) {
-                    Text(said, style = MaterialTheme.typography.bodySmall.copy(fontWeight = FontWeight.Medium), color = scheme.onSurface)
-                    Text(value, style = MaterialTheme.typography.labelSmall, color = scheme.onSurfaceVariant)
-                }
-            } else Spacer(Modifier.height(4.dp))
         }
         if (line.isNotBlank()) Text(line, Modifier.padding(horizontal = 24.dp).semantics { liveRegion = LiveRegionMode.Polite }.testTag("agent-phone-hero-line"),
             style = MaterialTheme.typography.bodyMedium, color = scheme.onSurfaceVariant, textAlign = TextAlign.Center)
@@ -1192,9 +1462,13 @@ private fun androidx.compose.foundation.lazy.LazyListScope.phonePage(
 }
 
 /** A state's mark: Beacon's turning dust while the phone works on something, else the state's still icon. */
-@Composable private fun HeroGlyph(state: SettingsStatus, size: androidx.compose.ui.unit.Dp, ink: Color) {
-    if (state == SettingsStatus.Working && rememberNativeMotionEnabled()) BeaconDustCore(size, color = ink)
-    else Icon(settingsStaticGlyph(state), null, Modifier.size(size), tint = ink)
+@Composable private fun HeroGlyph(hero: AgentPhoneHero, state: SettingsStatus, size: androidx.compose.ui.unit.Dp, ink: Color) {
+    when (agentPhoneHeroVisual(hero)) {
+        AgentPhoneHeroVisual.SleepingMark -> BeaconDustMarkIdle(size, alpha = .65f)
+        AgentPhoneHeroVisual.Core, AgentPhoneHeroVisual.Glimpse ->
+            if (rememberNativeMotionEnabled()) BeaconDustCore(size, color = ink) else Icon(settingsStaticGlyph(SettingsStatus.Working), null, Modifier.size(size), tint = ink)
+        AgentPhoneHeroVisual.Static -> Icon(settingsStaticGlyph(state), null, Modifier.size(size), tint = ink)
+    }
 }
 
 /** L2's final values (msg_5374fd68fb90): Update offers Update, Off (installed, not the autofill service) offers Turn on, Missing (not on the

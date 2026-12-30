@@ -1,37 +1,19 @@
 package dev.hermes.android.ui
 
-import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.automirrored.rounded.CallSplit
-import androidx.compose.material.icons.automirrored.rounded.PlaylistAdd
-import androidx.compose.material.icons.automirrored.rounded.Undo
-import androidx.compose.material.icons.rounded.AccountCircle
-import androidx.compose.material.icons.rounded.Add
-import androidx.compose.material.icons.rounded.AutoAwesome
-import androidx.compose.material.icons.rounded.Build
-import androidx.compose.material.icons.rounded.ClearAll
-import androidx.compose.material.icons.rounded.DataUsage
-import androidx.compose.material.icons.rounded.Edit
-import androidx.compose.material.icons.rounded.FileDownload
-import androidx.compose.material.icons.rounded.History
-import androidx.compose.material.icons.rounded.Info
-import androidx.compose.material.icons.rounded.Layers
-import androidx.compose.material.icons.rounded.Memory
-import androidx.compose.material.icons.rounded.Psychology
-import androidx.compose.material.icons.rounded.RecordVoiceOver
-import androidx.compose.material.icons.rounded.Refresh
-import androidx.compose.material.icons.rounded.Schedule
-import androidx.compose.material.icons.rounded.Stop
-import androidx.compose.material.icons.rounded.Terminal
-import androidx.compose.material.icons.rounded.UnfoldLess
-import androidx.compose.ui.graphics.vector.ImageVector
-import dev.hermes.android.BuildConfig
 import dev.hermes.android.core.rows
 import dev.hermes.android.core.string
 import dev.hermes.android.data.ApiFailure
+import dev.hermes.android.data.HistoryWhitespace
 import org.json.JSONObject
 
+/**
+ * APP-10: Hermes names a profile with no name of its own after the computer it runs on and marks the row (`display_name_from_machine`,
+ * hermes_cli/web_routers/profiles.py:1013-1021). That name is nobody's choice, so it never stands where a profile's own name goes.
+ */
+internal fun profileOwnName(row: JSONObject?): String =
+    if (row == null || row.optBoolean("display_name_from_machine")) "" else row.string("display_name").trim()
 internal fun profileDisplayName(profileId: String, profiles: List<JSONObject>): String =
-    profiles.firstOrNull { it.string("name") == profileId }?.string("display_name")?.trim()?.takeIf(String::isNotBlank) ?: profileId
+    profiles.firstOrNull { it.string("name") == profileId }?.let(::profileOwnName)?.takeIf(String::isNotBlank) ?: profileId
 /** A profile id as words, for a profile Hermes has no name for: "coder" reads "Coder", "my-work_2" reads "My work 2". */
 internal fun readableProfileId(profileId: String): String = profileId.split('-', '_').filter(String::isNotBlank).joinToString(" ").trim().replaceFirstChar(Char::uppercase)
 /**
@@ -40,9 +22,22 @@ internal fun readableProfileId(profileId: String): String = profileId.split('-',
  * empty until someone renames the profile, and "default" or "coder" reads like a placeholder. Another profile's chat never claims the assistant's name.
  */
 internal fun profileTitle(profileId: String, profiles: List<JSONObject>, assistantName: String, assistantProfile: String): String =
-    profiles.firstOrNull { it.string("name") == profileId }?.string("display_name")?.trim()?.takeIf { it.isNotBlank() && it != profileId }
+    profileTitle(profileId, profiles.firstOrNull { it.string("name") == profileId }, assistantName, assistantProfile)
+
+private fun profileTitle(profileId: String, row: JSONObject?, assistantName: String, assistantProfile: String): String =
+    profileOwnName(row).takeIf { it.isNotBlank() && it != profileId }
         ?: assistantName.trim().takeIf { it.isNotBlank() && profileId == assistantProfile }
         ?: readableProfileId(profileId).ifBlank { assistantName }
+/** [profileTitle], with the id in brackets when another listed profile reads the same: two menu rows never look alike. */
+internal fun distinctProfileTitle(profileId: String, profiles: List<JSONObject>, assistantName: String, assistantProfile: String): String {
+    val title = profileTitle(profileId, profiles, assistantName, assistantProfile)
+    val seen = HashSet<String>()
+    val twin = profiles.any { row ->
+        val other = row.string("name")
+        other != profileId && seen.add(other) && profileTitle(other, row, assistantName, assistantProfile).equals(title, ignoreCase = true)
+    }
+    return if (twin) "$title ($profileId)" else title
+}
 /** The notice after a saved change whose screen copy could not be saved: with no notice of its own, only the plain sentence (review R29 Nice 2). */
 internal fun refreshPageNotice(message: String): String = if (message.isBlank()) "Refresh this page." else "$message. Refresh this page."
 internal fun profileDisplayLabel(profileId: String, profiles: List<JSONObject>, loading: Boolean): String =
@@ -80,7 +75,8 @@ private val attachmentUuidPrefix = Regex("""(?i)^(?:[0-9a-f]{8}-[0-9a-f]{4}-[0-9
 private val hermesContextFooter = Regex("""(?:\r?\n){1,2}--- (?:Context Warnings|Attached Context) ---\r?\n.*""", RegexOption.DOT_MATCHES_ALL)
 
 /** [text] without Hermes' footer (above): what is below the owner's words of a stored user row and is never theirs. */
-internal fun withoutHermesContextFooter(text: String): String = text.replace(hermesContextFooter, "")
+internal fun withoutHermesContextFooter(text: String): String =
+    if ("\n--- " !in text) text else text.replace(hermesContextFooter, "")
 
 internal fun historyAttachmentPresentation(source: String): HistoryAttachmentPresentation {
     val normalized = withoutHermesContextFooter(source)
@@ -138,27 +134,26 @@ internal data class BackgroundActivitySummary(
     val items: List<BackgroundActivityItem> = emptyList(),
     // The runtime this chat's rows were listed under; Stop needs it and a fresh sheet already has it.
     val runtimeSessionId: String = "",
+    // The first read, reconnect or a queued follow-up is still pending.
+    val checking: Boolean = false,
 ) {
     val active get() = agents > 0 || processes > 0 || items.any { it.status == "Status unknown" }
-    val working get() = agents > 0 || processes > 0
+    val working get() = available && (agents > 0 || processes > 0)
+    val displayAlpha get() = if (available) 1f else .72f
 }
 
 /** The background line's fixed texts, which reach uiText through [backgroundActivityStatus]. Each count sits inside its own template as {0}. */
 internal val BackgroundActivityStrings = listOf(
-    "1 agent", "{0} agents", "1 process", "{0} processes",
-    "Background status unavailable",
+    "{0} running", "Checking", "Can't check now",
 )
 
 /** [text] translates one of [BackgroundActivityStrings] whole. */
 internal fun backgroundActivityStatus(activity: BackgroundActivitySummary, text: (String) -> String = { it }): String {
-    fun count(n: Int, one: String, many: String) = if (n > 0) text(if (n == 1) one else many).replace("{0}", "$n") else null
-    val counts = listOfNotNull(
-        count(activity.agents, "1 agent", "{0} agents"),
-        count(activity.processes, "1 process", "{0} processes"),
-    )
+    val count = activity.agents + activity.processes
     return when {
-        counts.isNotEmpty() -> counts.joinToString(" · ")
-        !activity.available -> text("Background status unavailable")
+        activity.checking -> text("Checking")
+        !activity.available -> text("Can't check now")
+        count > 0 -> text("{0} running").replace("{0}", "$count")
         else -> ""
     }
 }
@@ -167,8 +162,96 @@ internal fun sessionScopedSubagentCount(sessionRoster: JSONObject): Int =
     sessionRoster.rows("subagents").filter { it.string("status") in setOf("running", "queued") }
         .map { it.string("subagent_id") }.filter(String::isNotBlank).distinct().size
 
-internal data class BackgroundActivityItem(val id: String, val kind: String, val title: String, val status: String, val elapsedSeconds: Long? = null) {
+internal data class BackgroundActivityItem(val id: String, val kind: String, val title: String, val status: String, val elapsedSeconds: Long? = null,
+    val parentId: String = "", val lastTool: String = "", val steps: Int = 0, val startedAtSeconds: Long? = null,
+    val outputTail: String = "", val acceptingSteer: Boolean = false, val eventRevision: Long = 0, val filesWritten: List<String> = emptyList(), val turnAdmissionId: String = "", val terminalClosed: Boolean = false) {
     val running get() = status in setOf("Running", "Queued")
+}
+
+/** The stored user row names the turn admission Hermes gave it; an older row with none claims no later turn. */
+internal fun turnAdmissionForMessage(rows: List<JSONObject>, index: Int): String {
+    if (rows.isEmpty()) return ""
+    for (at in index.coerceAtMost(rows.lastIndex) downTo 0) {
+        val row = rows[at]
+        if (row.string("role") == "user") return row.string("platform_message_id").takeIf(String::isNotBlank).orEmpty()
+    }
+    return ""
+}
+
+/** A message row's background work. With none, the one shared empty list, so the row is skipped. */
+internal fun rowTurnActivity(items: List<BackgroundActivityItem>, rows: List<JSONObject>, index: Int): List<BackgroundActivityItem> =
+    if (items.isEmpty()) emptyList() else turnActivityItems(items, turnAdmissionForMessage(rows, index))
+
+/** Only this turn's helpers and processes, with helpers first so the parent turn reads from delegation to cards. */
+internal fun turnActivityItems(items: List<BackgroundActivityItem>, admissionId: String): List<BackgroundActivityItem> {
+    if (admissionId.isBlank()) return emptyList()
+    val matching = items.filter { it.turnAdmissionId == admissionId }.distinctBy { it.id }
+    return matching.filter { it.id.startsWith("agent:") } + matching.filter { it.id.startsWith("process:") }
+}
+
+/** Only known tools become descriptions; unknown tool ids stay private and readable. The words are the tool cards' and approvals' own. */
+internal fun backgroundHelperAction(tool: String): String = when (val name = tool.lowercase()) {
+    "web_search" -> "Searching the web"
+    "read_file" -> "Reading files..."
+    "search_files" -> "Searching..."
+    "browser_exec", "browser_cdp", "browser_dialog", "browser_vault" -> "Using the browser"
+    else -> toolPlainNames[name] ?: if (name.startsWith("kanban_")) "Kanban" else "Working..."
+}
+
+/** Applies only Hermes' scoped helper events; an unrecognised terminal status stays unknown. */
+internal fun backgroundHelperEvent(previous: BackgroundActivitySummary, event: JSONObject, nowSeconds: Long = System.currentTimeMillis() / 1000): BackgroundActivitySummary {
+    val id = event.string("subagent_id").takeIf(String::isNotBlank) ?: return previous
+    val type = event.string("event")
+    if (type !in setOf("subagent.spawn_requested", "subagent.start", "subagent.tool", "subagent.thinking", "subagent.progress", "subagent.complete")) return previous
+    val key = "agent:$id"
+    val old = previous.items.firstOrNull { it.id == key }
+    val status = when (type) {
+        "subagent.spawn_requested" -> "Queued"
+        "subagent.complete" -> when (event.string("status")) {
+            "completed" -> "Completed"
+            "failed", "error", "timeout" -> "Failed"
+            "interrupted", "cancelled", "killed" -> "Cancelled"
+            else -> "Status unknown"
+        }
+        else -> "Running"
+    }
+    val ended = type == "subagent.complete"
+    val took = if (!ended) null else (event.opt("duration_seconds") as? Number)?.toLong()?.takeIf { it >= 0 } ?: old?.startedAtSeconds?.let { (nowSeconds - it).coerceAtLeast(0) }
+    val row = BackgroundActivityItem(key, "Helper task", event.string("goal").ifBlank { old?.title.orEmpty() }, status,
+        took ?: old?.elapsedSeconds, event.string("parent_id").ifBlank { old?.parentId.orEmpty() },
+        event.string("tool_name").ifBlank { old?.lastTool.orEmpty() },
+        (event.opt("tool_count") as? Number)?.toInt()?.coerceAtLeast(0) ?: old?.steps ?: 0,
+        old?.startedAtSeconds ?: nowSeconds.takeIf { rowStartsClock(type) },
+        outputTail = if (ended) event.string("summary").takeLast(32_768) else old?.outputTail.orEmpty(),
+        acceptingSteer = (event.opt("accepting_steer") as? Boolean) ?: old?.acceptingSteer ?: false,
+        eventRevision = (old?.eventRevision ?: 0) + 1,
+        filesWritten = event.optJSONArray("files_written")?.let { files ->
+            (0 until files.length()).mapNotNull { i -> (files.opt(i) as? String)?.takeIf { it.isNotBlank() && it.length <= 1024 } }.distinct().take(32)
+        } ?: old?.filesWritten.orEmpty(),
+        turnAdmissionId = event.string("turn_admission_id").ifBlank { old?.turnAdmissionId.orEmpty() })
+    return previous.copy(agents = (previous.agents + (if (row.running) 1 else 0) - (if (old?.running == true) 1 else 0)).coerceAtLeast(0),
+        items = previous.items.filterNot { it.id == key } + row)
+}
+
+/** Hermes' process events update only the process they name; unmatched events cannot create one. */
+internal fun backgroundProcessEvent(previous: BackgroundActivitySummary, event: JSONObject): BackgroundActivitySummary {
+    val type = event.string("event")
+    if (type !in setOf("agent.terminal.output", "terminal.close")) return previous
+    val id = event.string("process_id").takeIf(String::isNotBlank) ?: return previous
+    val old = previous.items.firstOrNull { it.id == "process:$id" } ?: return previous
+    val updated = when (type) {
+        "agent.terminal.output" -> old.copy(outputTail = (old.outputTail + event.string("chunk")).takeLast(32_768), terminalClosed = false,
+            turnAdmissionId = event.string("turn_admission_id").ifBlank { old.turnAdmissionId })
+        else -> old.copy(terminalClosed = true, turnAdmissionId = event.string("turn_admission_id").ifBlank { old.turnAdmissionId })
+    }
+    return previous.copy(items = previous.items.map { if (it.id == old.id) updated else it })
+}
+
+private fun rowStartsClock(type: String) = type in setOf("subagent.start", "subagent.tool", "subagent.thinking", "subagent.progress")
+
+internal fun backgroundElapsedLabel(item: BackgroundActivityItem, nowSeconds: Long): String? {
+    val seconds = item.startedAtSeconds?.let { (nowSeconds - it).coerceAtLeast(0) } ?: item.elapsedSeconds ?: return null
+    return formatCallDuration(seconds)
 }
 
 /** One row's Stop as the RPC Hermes answers: a process this chat owns (`process.kill`) or one of its background agents (`subagent.interrupt`). */
@@ -202,8 +285,6 @@ internal fun backgroundStopAccepted(method: String, result: JSONObject): Boolean
 internal fun backgroundStopAlreadyGone(method: String, result: JSONObject): Boolean =
     method == SUBAGENT_INTERRUPT_METHOD && !result.optBoolean("found")
 
-internal fun backgroundStopConfirmTitle(item: BackgroundActivityItem): String =
-    if (item.id.startsWith("agent:")) "Stop this background agent?" else "Stop this background process?"
 
 /** The honest failure: the row keeps its running status, so this says the work was not confirmed gone. */
 internal fun backgroundStopFailureMessage(item: BackgroundActivityItem): String =
@@ -237,12 +318,16 @@ internal fun conversationBackgroundActivity(roster: JSONObject?, processes: JSON
     val agents = roster?.rows("subagents").orEmpty().mapNotNull { row ->
         val id = row.string("subagent_id").takeIf(String::isNotBlank) ?: return@mapNotNull null
         val state = status(row.string("status"))
-        BackgroundActivityItem("agent:$id", "Background agent", row.string("goal"), state, elapsed(row, "started_at", "completed_at", state in setOf("Running", "Queued")))
+        BackgroundActivityItem("agent:$id", "Helper task", row.string("goal"), state, elapsed(row, "started_at", "completed_at", state in setOf("Running", "Queued")),
+            row.string("parent_id"), row.string("last_tool"), row.optInt("tool_count").coerceAtLeast(0),
+            (row.opt("started_at") as? Number)?.toLong()?.takeIf { it > 0 },
+            acceptingSteer = row.optBoolean("accepting_steer"), turnAdmissionId = row.string("turn_admission_id"))
     }.distinctBy { it.id }
     val delegations = roster?.rows("delegations").orEmpty().mapNotNull { row ->
         val id = row.string("delegation_id").takeIf(String::isNotBlank) ?: return@mapNotNull null
-        val state = status(row.string("status"))
-        BackgroundActivityItem("delegation:$id:${row.optInt("task_index")}", "Handed-off task", row.string("goal"), state, elapsed(row, "dispatched_at", "completed_at", state in setOf("Running", "Queued")))
+        val state = status(row.string("status")).let { if (it == "Status unknown") "Failed" else it }
+        BackgroundActivityItem("delegation:$id:${row.optInt("task_index")}", "Helper task", row.string("goal"), state, elapsed(row, "dispatched_at", "completed_at", state in setOf("Running", "Queued")),
+            turnAdmissionId = row.string("turn_admission_id"))
     }.distinctBy { it.id }
     val jobs = processes?.rows("processes").orEmpty().mapNotNull { row ->
         val id = row.string("session_id").takeIf(String::isNotBlank) ?: return@mapNotNull null
@@ -250,11 +335,14 @@ internal fun conversationBackgroundActivity(roster: JSONObject?, processes: JSON
             row.string("completion_reason") == "killed" -> "Stopped"
             row.string("completion_reason") in setOf("cancelled", "interrupted", "stopped") -> "Cancelled"
             row.opt("exit_code") is Number -> if (row.optInt("exit_code") == 0) "Completed" else "Failed"
-            else -> "Status unknown"
+            else -> "Ended"
         } else status(row.string("status"))
         val duration = elapsed(row, "started_epoch", "exited_at", state in setOf("Running", "Queued"))
             ?: (row.opt("uptime_seconds") as? Number)?.toLong()?.takeIf { it >= 0 }
-        BackgroundActivityItem("process:$id", "Background process", row.string("command"), state, duration)
+        val started = (row.opt("started_epoch") as? Number)?.toLong()?.takeIf { it > 0 }
+            ?: duration?.takeIf { it <= nowSeconds }?.let { nowSeconds - it }
+        BackgroundActivityItem("process:$id", "Background process", row.string("command"), state, duration,
+            startedAtSeconds = started, outputTail = row.string("output_tail").takeLast(32_768), turnAdmissionId = row.string("turn_admission_id"))
     }.distinctBy { it.id }
     val items = agents + delegations + jobs
     val valid = roster?.optJSONArray("subagents") != null && processes?.optJSONArray("processes") != null && items.none { it.status == "Status unknown" } &&
@@ -265,11 +353,21 @@ internal fun conversationBackgroundActivity(roster: JSONObject?, processes: JSON
 
 /** A missing row proves only that it is no longer listed; a failed read proves no completion. */
 internal fun reconcileBackgroundActivity(previous: BackgroundActivitySummary, current: BackgroundActivitySummary): BackgroundActivitySummary {
+    if (!current.available && current.items.isEmpty()) return previous.copy(available = false, checking = current.checking)
     val knownIds = current.items.mapTo(mutableSetOf()) { it.id }
     val previousItems = previous.items.filter { it.id !in knownIds }.map { item ->
         if (item.running || item.status == "Status unknown") item.copy(status = if (current.available) "No longer listed" else "Status unknown") else item
     }
-    return current.copy(items = current.items + previousItems.takeLast(20),
+    val merged = current.items.map { item ->
+        val old = previous.items.firstOrNull { it.id == item.id }
+        if (old == null) item else item.copy(
+            filesWritten = item.filesWritten.ifEmpty { old.filesWritten },
+            turnAdmissionId = item.turnAdmissionId.ifBlank { old.turnAdmissionId },
+            outputTail = item.outputTail.ifBlank { old.outputTail },
+            terminalClosed = old.terminalClosed,
+        )
+    }
+    return current.copy(items = merged + previousItems.takeLast(20),
         runtimeSessionId = current.runtimeSessionId.ifBlank { previous.runtimeSessionId })
 }
 
@@ -302,30 +400,28 @@ internal fun conversationActionLabel(action: String, pinned: Boolean, archived: 
 
 internal fun conversationMenuTitle(label: String): String = label.replaceFirstChar(Char::uppercase)
 
-/** The chat actions that open a confirm form from the chat's menu (ChatScreen `chatAction`). */
-internal val ChatActionFormKeys = listOf("Rename", "Branch", "Undo last turn", "Delete conversation")
 /** A chat action's form title: the label the menu shows for it, never its id ("Delete conversation" reads "Delete chat", as in the menu). */
 internal fun chatActionFormTitle(action: String): String = conversationActionLabel(action, pinned = false, archived = false)
 
 internal fun branchSessionId(response: JSONObject): String =
     response.optJSONObject("session")?.string("session_id")?.takeIf(String::isNotBlank) ?: response.string("session_id").takeIf(String::isNotBlank).orEmpty()
 
+/** The phone's own refusal to hold a file this big. Asking again reads the same bytes, so it never gets a Retry. */
+internal fun fileTooLarge(error: Throwable): Boolean =
+    error is IllegalArgumentException && error.message?.contains("This file is too large to download here.") == true
+
 internal fun fileDownloadError(error: Throwable): String = when {
-    error is IllegalArgumentException && error.message?.contains("This file is too large to download here.") == true -> "This file is larger than the 256 MB download limit."
+    fileTooLarge(error) -> "This file is larger than the 256 MB download limit."
     error is ApiFailure && error.status == 404 -> "This file is no longer available."
     else -> "Couldn’t download this file. Check your connection and try again."
 }
 
-private val terminalOnlyCommand = Regex("(?:\\bcli|\\bterminal)[ -]only\\b|terminal drift|terminal ui", RegexOption.IGNORE_CASE)
-// shortcut: Hermes exposes no per-client command capability, so this omits explicit terminal-only cues until it does.
 /**
- * Hermes built-ins a phone cannot use: they act on the computer's terminal, editor, clipboard, window or local browser. Each is `cli_only` in Hermes' command
- * registry (hermes_cli/commands.py), except density and mouse, which are its terminal-UI extras (tui_gateway/command_discovery.py); checked at Hermes 2bd378ed.
- * Only Hermes' own entries are hidden: a quick command, plugin command or skill is marked `own` when the catalog is read and always stays listed,
- * with its own description, even when it shares one of these names.
+ * A fallback for canonical desktop commands when Hermes gives no verdict. This includes TUI extras such as /logs.
+ * A quick command, plugin command or skill with the same name keeps its own catalogue entry.
  */
 internal val computerOnlyCommands = setOf("prompt", "worktree", "backup", "statusbar", "battery", "timestamps", "verbose", "focus", "indicator", "palette", "quit", "wake", "pet", "hatch",
-    "copy", "paste", "image", "browser", "skin", "density", "mouse", "mcp")
+    "copy", "paste", "image", "browser", "skin", "density", "mouse", "mcp", "logs")
 /** A command's report shown whole, in a dialog the person closes: [title] is the command as typed ("/context"), [text] Hermes' Markdown. */
 internal data class CommandReport(val title: String, val text: String)
 /** About two lines of a notice: a longer report, or one of several lines, opens whole in the report dialog instead of a notice that closes by itself. */
@@ -345,7 +441,7 @@ internal fun commandRanClearsDraft(draft: String, command: String): Boolean = dr
  */
 internal sealed interface SlashDispatch {
     /** Send [message] as this chat's next turn; its bubble shows [display], and [notice] is Hermes' own line beside it. */
-    data class Send(val message: String, val display: String, val notice: String = "") : SlashDispatch
+    data class Send(val message: String, val display: String, val notice: String = "", val goalResume: String = "") : SlashDispatch
     /** Put [text] in the composer instead of sending it. */
     data class Fill(val text: String, val notice: String = "") : SlashDispatch
     /** Run [target] once, with the same words. */
@@ -354,13 +450,17 @@ internal sealed interface SlashDispatch {
     data class Report(val output: String) : SlashDispatch
 }
 
-internal fun slashDispatch(result: JSONObject, typed: String): SlashDispatch = when (result.string("type")) {
-    "send", "skill" -> result.string("message").trim().takeIf(String::isNotEmpty)?.let { message ->
-        SlashDispatch.Send(message, result.string("display").trim().ifBlank { typed.trim() }, result.string("notice"))
-    } ?: SlashDispatch.Report(result.string("output", result.string("notice", "Done")))
-    "prefill" -> SlashDispatch.Fill(result.string("message"), result.string("notice"))
-    "alias" -> SlashDispatch.Again(result.string("target"))
-    else -> SlashDispatch.Report(result.string("output", result.string("notice", "Done")))
+internal fun slashDispatch(result: JSONObject, typed: String): SlashDispatch {
+    val dispatch = result.optJSONObject("dispatch")?.takeIf { result.has("control") } ?: result
+    return when (dispatch.string("type")) {
+        "send", "skill" -> dispatch.string("message").trim().takeIf(String::isNotEmpty)?.let { message ->
+            SlashDispatch.Send(message, dispatch.string("display").trim().ifBlank { typed.trim() }, dispatch.string("notice"),
+                result.string("goal_resume").ifBlank { dispatch.string("goal_resume") })
+        } ?: SlashDispatch.Report(dispatch.string("output", dispatch.string("notice")))
+        "prefill" -> SlashDispatch.Fill(dev.hermes.android.core.shownUserText(dispatch.string("message")), dispatch.string("notice"))
+        "alias" -> SlashDispatch.Again(dispatch.string("target"))
+        else -> SlashDispatch.Report(dispatch.string("output", dispatch.string("notice")))
+    }
 }
 
 /**
@@ -370,38 +470,119 @@ internal fun slashDispatch(result: JSONObject, typed: String): SlashDispatch = w
  * /retry rewinds, /compress rewrites the context — so it keeps today's wait.
  */
 internal val messageBuildingCommands = setOf("plan", "learn", "init", "queue", "goal")
-internal fun commandBuildsMessage(name: String, catalog: List<JSONObject>): Boolean {
+
+private val busyRefusedBuilders = setOf("plan", "learn", "init")
+private val busyLoopControls = setOf("", "status", "pause", "resume", "stop", "clear", "cancel", "off", "help", "--help", "-h")
+internal fun commandRefusedWhileBusy(name: String, argument: String): Boolean =
+    name in busyRefusedBuilders || name == "loop" && argument.trim().lowercase() !in busyLoopControls
+
+// hermes_cli/goal_command.py is_goal_control matches clear, stop and done only as whole arguments.
+private val goalResumeVerbs = setOf("resume", "continue", "unpause")
+private val goalControlVerbs = goalResumeVerbs + setOf("pause", "status", "show", "unwait", "subgoals", "wait", "gate", "add", "remove")
+internal fun resumesGoal(name: String?, argument: String): Boolean =
+    name == "goal" && argument.trimStart().takeWhile { !it.isWhitespace() }.lowercase() in goalResumeVerbs
+
+internal fun clearsGoal(argument: String): Boolean {
+    val words = argument.trim()
+    return words.equals("clear", true) || words.equals("stop", true) || words.equals("done", true)
+}
+
+internal fun confirmedGoalClear(result: JSONObject): Boolean = !result.optBoolean("error") &&
+    (result.optJSONObject("control")?.let { it.has("goal") && it.isNull("goal") }
+        ?: (result.string("type") == "exec" && result.string("output").trim() in setOf("✓ Goal cleared.", "No active goal.")))
+
+internal fun isGoalControl(argument: String): Boolean {
+    val words = argument.trim()
+    return words.isEmpty() || clearsGoal(words) ||
+        words.takeWhile { !it.isWhitespace() }.lowercase() in goalControlVerbs
+}
+
+internal fun commandBuildsMessage(name: String, catalog: List<JSONObject>, argument: String = ""): Boolean {
     val key = name.removePrefix("/").trim()
-    if (key.isBlank()) return false
-    val row = catalog.firstOrNull { it.string("name").removePrefix("/").trim().equals(key, ignoreCase = true) } ?: return false
+    if (key.isBlank() || key.equals("goal", true) && isGoalControl(argument)) return false
+    // While the list is missing its built-in names still go (knownSlashCommandNames), so what they are is known without a row too
+    // (an own command under such a name reads as the built-in until the list is back: only its row says `own`).
+    val row = catalog.firstOrNull { it.string("name").removePrefix("/").trim().equals(key, ignoreCase = true) }
+        ?: return catalog.isEmpty() && key.lowercase() in messageBuildingCommands
     return row.optBoolean("skill") || !row.optBoolean("own") && key.lowercase() in messageBuildingCommands
 }
+
+/**
+ * [words] start with a command a private chat neither offers nor starts, because it keeps what was said: Hermes saves a background run (`/bg`, `/background`
+ * on older Hermes) as an ordinary chat of its own, and `/learn` and `/refine` write into a skill or its memory. A `/loop` that starts one counts, and so does
+ * the owner's own shortcut to one, which [catalog] describes as "alias → /learn" unless they gave it words of their own.
+ */
+internal fun keepsWhatWasSaid(words: String, catalog: List<JSONObject> = emptyList()): Boolean {
+    val text = replyQuoteBody(words).trimStart()
+    // Hermes reads "/learn@name" as /learn.
+    val name = text.drop(1).takeWhile { !it.isWhitespace() && it != '@' }.lowercase()
+    if (!text.startsWith('/') || name.isEmpty()) return false
+    if (name in setOf("bg", "background", "learn", "refine")) return true
+    if (name == "loop") return keepsWhatWasSaid("/" + text.drop(1).substringAfter('/', ""), catalog)
+    val row = catalog.firstOrNull { it.string("name").removePrefix("/").equals(name, ignoreCase = true) }
+    val canonical = row?.string("canonical").orEmpty()
+    if (canonical.isNotEmpty() && canonical != name) return keepsWhatWasSaid("/$canonical " + nativeSlashArgument(text), catalog)
+    val described = row?.string("description").orEmpty()
+    return described.startsWith("alias → ") && keepsWhatWasSaid("/" + described.removePrefix("alias → ").trim().removePrefix("/"))
+}
+internal fun offeredCommands(commands: List<JSONObject>, privateChat: Boolean): List<JSONObject> =
+    if (!privateChat) commands else commands.filterNot { keepsWhatWasSaid("/" + it.string("name").removePrefix("/"), listOf(it)) }
 
 /** A typed `/name` that Hermes' catalog lists but the phone leaves out: it is answered on the phone and never sent to the model as a message. */
 internal fun phoneHiddenCommand(draft: String, catalog: List<JSONObject>): Boolean {
     val name = draft.takeIf { it.startsWith('/') }?.drop(1)?.takeWhile { !it.isWhitespace() }?.takeIf(String::isNotBlank) ?: return false
-    fun JSONObject.named() = string("name").removePrefix("/").trim().equals(name, ignoreCase = true)
-    return catalog.any { it.named() } && mobileSlashCommands(catalog).none { it.named() }
+    return catalog.any { it.string("name").removePrefix("/").trim().equals(name, ignoreCase = true) && it.phoneHidden() }
 }
+
+internal fun phoneCommandAction(name: String, catalog: List<JSONObject>): String? {
+    val key = name.removePrefix("/").lowercase()
+    val row = catalog.firstOrNull { it.string("name").removePrefix("/").equals(key, true) }
+    val action = if (key in setOf("history", "new", "branch", "undo", "retry")) key else {
+        if (row?.optBoolean("own") == true || row?.optBoolean("skill") == true) return null
+        row?.string("canonical").orEmpty().ifBlank { key }
+    }
+    return when (action) {
+        "new", "reset", "clear" -> "New conversation"
+        "branch", "fork" -> "Branch"
+        "compress" -> "Shorten history"
+        "retry" -> "Try again"
+        "history", "sessions" -> "History"
+        "stop" -> "Stop reply"
+        "undo" -> "Undo last turn"
+        else -> null
+    }
+}
+
+private fun JSONObject.phoneHidden(): Boolean {
+    val canonical = string("canonical").ifBlank { string("name") }.removePrefix("/").trim().lowercase()
+    return !optBoolean("own") && !optBoolean("skill") && phoneCommandAction(canonical, emptyList()) == null &&
+        !optBoolean("runs", canonical != "redraw" && canonical !in computerOnlyCommands)
+}
+
 /**
  * The commands the phone offers. Each keeps its name; its description is what a person reads: [slashCommandText]. A built-in is left out when it
  * works only on a computer or Hermes marked it `runs` false (a shared gateway does not run it for a phone); the owner's own commands always stay.
  */
-internal fun mobileSlashCommands(commands: List<JSONObject>): List<JSONObject> = commands.filterNot { command ->
-    val name = command.string("name").removePrefix("/").trim()
-    name.equals("redraw", ignoreCase = true) || !command.optBoolean("own") && (name.lowercase() in computerOnlyCommands || !command.optBoolean("runs", true)) ||
-        terminalOnlyCommand.containsMatchIn("$name ${command.string("description")}")
-}.map { command ->
+internal fun mobileSlashCommands(commands: List<JSONObject>): List<JSONObject> = commands.filterNot { it.phoneHidden() }.map { command ->
     val text = slashCommandText(command.string("name"), command.string("description"), own = command.optBoolean("own"))
     if (text == command.string("description")) command else JSONObject(command.toString()).put("description", text)
 }
+
+/**
+ * The built-in names the phone still knows when the catalog's read failed ([slashCommandTexts] holds every one Hermes offers a client): a command typed then
+ * goes to Hermes instead of being held back, with the same computer-only ones left out as a read list leaves out, and in a private chat the same ones a read
+ * list leaves out there ([offeredCommands]) - a failed list must not offer what a present one would take away.
+ */
+internal fun knownSlashCommandNames(privateChat: Boolean = false): List<String> = slashCommandTexts.keys.filterNot { name ->
+    name in computerOnlyCommands || privateChat && keepsWhatWasSaid("/$name")
+}.map { "/$it" }
 
 /**
  * Short user text for every built-in command of Hermes' registry that its command catalog offers to a client (the catalog leaves out the
  * gateway-only ones: start, topic, approve, deny, sethome, commands, restart, platform). Only commands the owner wrote
  * (quick commands, plugin commands, skills) keep Hermes' own words.
  */
-private val slashCommandTexts = mapOf(
+internal val slashCommandTexts = mapOf(
     "new" to "New chat", "reset" to "New chat", "clear" to "Start fresh", "history" to "Show history", "save" to "Export chat",
     "retry" to "Try again", "undo" to "Undo last message", "rewind" to "Return to an earlier prompt", "title" to "Rename chat", "branch" to "Branch chat", "fork" to "Branch chat",
     "compress" to "Shorten history", "stop" to "Stop reply", "status" to "Show status", "model" to "Change model", "usage" to "Show usage",
@@ -432,49 +613,29 @@ private val slashCommandTexts = mapOf(
 /** The fixed texts the command rows show through uiText: each short text above. */
 internal val SlashCommandStrings: List<String> = slashCommandTexts.values.distinct()
 
-private val parenthetical = Regex("""\s*\([^()]*\)""")
 private val openParenthetical = Regex("""\s*\([^)]*$""")
-private val whitespaceRun = Regex("""\s+""")
+private val commandUsage = Regex("""\busage\s*:\s*(?=[/<\[])|(?<![\p{L}\p{N}_-])--(?=\p{L})""", RegexOption.IGNORE_CASE)
+private val commandArgument = """(?:--\p{L}[\p{L}\p{N}_-]*|<[^<>]+>|\[[^\[\]]+\])"""
+private val commandArguments = """$commandArgument(?:[\s,|]+$commandArgument)*[\s,|]*"""
+private val ownUsage = """usage\s*:\s*(?:/[\w-]+(?::[\w-]+)*(?:[\s,|]+$commandArguments)?|$commandArguments)"""
+private val ownCommandSuffix = Regex("""\s*\(\s*$ownUsage\s*\)\s*$|(?<!\S)(?:$ownUsage|$commandArguments)\s*$""", RegexOption.IGNORE_CASE)
+private val bareCommand = Regex("""\s*/[\w-]+(?:\s+(?:\[[^\]]*]|<[^>]*>))*\s*""")
 
-/** What a command's row says: a short text for a common command, else Hermes' description without "(usage: ...)" and other parenthetical mechanics. */
+/** What a command's row says: a short text for a common command, otherwise the description before usage syntax. */
 internal fun slashCommandText(name: String, description: String, own: Boolean = false): String {
     if (!own) slashCommandTexts[name.removePrefix("/").trim().lowercase()]?.let { return it }
-    var text = description
-    // Nested or repeated groups come off from the inside out; a cut-off group at the end goes too.
-    while (parenthetical.containsMatchIn(text)) text = parenthetical.replace(text, "")
-    text = whitespaceRun.replace(openParenthetical.replace(text, ""), " ").trim().trimEnd('-', ':', ';', ',', '…').trim()
-    return text.ifBlank { description.trim() }
-}
-
-/** The glyph in front of a command row; a command with no glyph of its own gets the terminal mark. */
-internal fun slashCommandIcon(name: String): ImageVector = when (name.removePrefix("/").trim().lowercase()) {
-    "new", "reset" -> Icons.Rounded.Add
-    "clear" -> Icons.Rounded.ClearAll
-    "history" -> Icons.Rounded.History
-    "save" -> Icons.Rounded.FileDownload
-    "retry" -> Icons.Rounded.Refresh
-    "undo" -> Icons.AutoMirrored.Rounded.Undo
-    "title" -> Icons.Rounded.Edit
-    "branch", "fork" -> Icons.AutoMirrored.Rounded.CallSplit
-    "compress" -> Icons.Rounded.UnfoldLess
-    "stop" -> Icons.Rounded.Stop
-    "status", "help" -> Icons.Rounded.Info
-    "model" -> Icons.Rounded.Memory
-    "usage" -> Icons.Rounded.DataUsage
-    "queue" -> Icons.AutoMirrored.Rounded.PlaylistAdd
-    "background" -> Icons.Rounded.Layers
-    "reasoning" -> Icons.Rounded.Psychology
-    "skills" -> Icons.Rounded.AutoAwesome
-    "tools", "toolsets" -> Icons.Rounded.Build
-    "voice" -> Icons.Rounded.RecordVoiceOver
-    "profile" -> Icons.Rounded.AccountCircle
-    "cron", "schedule" -> Icons.Rounded.Schedule
-    else -> Icons.Rounded.Terminal
+    val syntax = (if (own) ownCommandSuffix else commandUsage).find(description)
+    val text = if (syntax == null) description else {
+        val prose = description.take(syntax.range.first)
+        val introduction = if (own) prose else openParenthetical.replace(prose, "")
+        introduction.trimEnd().trimEnd('-', ':', ';', ',', '…')
+    }
+    return if (bareCommand.matches(text)) "" else HistoryWhitespace.replace(text, " ").trim()
 }
 
 /** Ignore text field blur/disposal callbacks after its conversation stops accepting edits. */
-internal fun acceptsComposerEdit(client: Any?, currentClient: Any?, scope: Any?, currentScope: Any?, callActiveHere: Boolean): Boolean =
-    client === currentClient && scope == currentScope && !callActiveHere
+internal fun acceptsComposerEdit(client: Any?, currentClient: Any?, scope: Any?, currentScope: Any?): Boolean =
+    client === currentClient && scope == currentScope
 
 /** The title of the group that has no heading: the destructive one, drawn last behind a divider and in red. */
 internal const val ConversationDestructiveGroup = ""
@@ -484,14 +645,9 @@ internal val conversationActionGroups = linkedMapOf(
     "Conversation" to listOf("New conversation", "Rename", "Pin", "Archive", "Branch"),
     ConversationDestructiveGroup to listOf("Delete conversation"),
 )
-/** The actions to draw in red, last in the menu. */
-internal val conversationDestructiveActions: List<String> get() = conversationActionGroups[ConversationDestructiveGroup].orEmpty()
 internal val conversationMoreActions = listOf("Toolsets", "Compress context", "Undo last turn", "Usage")
 /** Rows for developers: shown under More in debug builds only. */
 internal val conversationDebugActions = listOf("Copy conversation ID")
-
-/** What the More submenu lists: the rarer actions, plus the developer rows when [debug]. */
-internal fun conversationMoreMenu(debug: Boolean = BuildConfig.DEBUG): List<String> = conversationMoreActions + if (debug) conversationDebugActions else emptyList()
 
 /** The chat menu's and message marker's fixed texts, which reach uiText through variables. */
 internal val ConversationStrings = conversationActionGroups.keys.filter(String::isNotBlank) + conversationActionGroups.values.flatten() + conversationMoreActions + conversationDebugActions +

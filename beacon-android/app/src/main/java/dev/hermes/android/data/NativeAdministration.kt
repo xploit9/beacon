@@ -1,6 +1,9 @@
 package dev.hermes.android.data
 
+import dev.hermes.android.phone.joinDots
+
 import dev.hermes.android.core.string
+import dev.hermes.android.ui.profileOwnName
 import org.json.JSONObject
 import java.time.Instant
 
@@ -8,8 +11,11 @@ data class NativeBot(val profile: String, val title: String, val description: St
     /** The body of Hermes' PUT /api/profiles/{name}/model: the last writer wins, as in Hermes' own dashboard. */
     fun saveModel(provider: String, model: String) = JSONObject().put("provider", provider).put("model", model)
     companion object {
-        /** [row] is the profile's row in GET /api/profiles (the title rule of the profile list), [soul] the content of GET /api/profiles/{name}/soul. */
-        fun fromNative(row: JSONObject, soul: String) = NativeBot(row.getString("name"), row.string("bot_title").ifBlank { row.string("display_name") }.ifBlank { row.getString("name") },
+        /**
+         * [row] is the profile's row in GET /api/profiles (the title rule of the profile list), [soul] the content of GET /api/profiles/{name}/soul.
+         * APP-10: the title is one someone gave the profile, else its own name, else the id; the computer's name is no bot's title (profileOwnName).
+         */
+        fun fromNative(row: JSONObject, soul: String) = NativeBot(row.getString("name"), row.string("bot_title").ifBlank { profileOwnName(row) }.ifBlank { row.getString("name") },
             row.string("description"), soul, row.string("provider"), row.string("model"))
     }
 }
@@ -18,14 +24,20 @@ data class NativeBotsState(val profiles: List<NativeBotSummary> = emptyList(), v
     /** The (profile, provider, model) a save wrote but could not read back: shown as saved, and the next Save of that same bot trusts the stored pair that comes back instead of calling it a change made elsewhere. Gone when a bot is opened or closed. */
     val unconfirmedModel: Triple<String, String, String>? = null)
 data class NativeComponent(val name: String, val status: String, val detail: String)
+/** One messaging platform from `/api/status` `gateway_platforms`: Hermes' own entry, minus the writer's identity (gateway/status.py:1122-1128). */
+data class NativePlatform(val name: String, val state: String, val changedAt: String = "", val error: String = "")
 data class NativeCheckpoint(val session: String, val files: Int, val bytes: Long)
 data class NativeServerState(
     val loading: Boolean = false, val error: String = "", val notice: String = "",
     val version: String = "", val overall: String = "", val gatewayState: String = "", val activeAgents: Int = 0,
-    val components: List<NativeComponent> = emptyList(), val logFile: String = "errors", val logSearch: String = "", val logs: List<String> = emptyList(),
+    /** `gateway_running`: Hermes' own liveness verdict for the gateway (status.py:432); null when an older Hermes does not send it. */
+    val gatewayRunning: Boolean? = null,
+    val components: List<NativeComponent> = emptyList(), val logFile: String = "errors", val logSearch: String = "", val logLevel: String = "", val logs: List<String> = emptyList(),
     val update: JSONObject? = null, val action: JSONObject? = null, val receipt: JSONObject? = null,
     val applying: Boolean = false, val requestedActionId: String = "", val requestedAt: String = "",
     val updateStatusFresh: Boolean = false, val hostBusy: Boolean = false,
+    /** Idea 241: Update now and Cancel are on their way to Hermes; a second tap would only earn Hermes' 409. */
+    val settling: Boolean = false,
     val checkpoints: List<NativeCheckpoint> = emptyList(), val checkpointBytes: Long = 0,
     /** The first sentence of an ERROR or FATAL line Hermes logged as recently as its latest log activity; blank when there is none (see [recentServerError]). */
     val recentError: String = "",
@@ -34,6 +46,25 @@ data class NativeServerState(
     /** The pages Hermes has answered at least once, even with nothing in the answer (no log lines, no backups): an empty answer is still the answer, so it never draws a skeleton again. */
     val answered: Set<String> = emptySet(),
     val savedLogCount: Int? = null,
+    /** `release_date`: the day this Hermes was built, `2026.9.24` in its own source (hermes_cli/__init__.py:5), so the version chip can say how current it is. */
+    val releaseAt: String = "",
+    /** `gateway_updated_at`: the RFC3339 stamp housekeeping re-writes every 60 s; blank when no gateway ever ran (status.py:679). */
+    val beatAt: String = "",
+    /** `gateway_heartbeat_stale_s`: Hermes' own answer when the PID is alive but the stamp is past its 120 s freshness (status.py:1188). -1 = not said. */
+    val beatStale: Int = -1,
+    /**
+     * True when [beatAt] was read from Hermes on this visit. Only then may the phone age it against its own clock; a cached
+     * stamp is aged by Hermes' own [beatStale] alone, so a reopen cannot flash "stale" at a healthy server.
+     */
+    val beatLive: Boolean = false,
+    /** `gateway_platforms`: one entry per configured platform, with Hermes' own state and error text. */
+    val platforms: List<NativePlatform> = emptyList(),
+    /** Idea 223: Hermes' own admission that this computer is short of memory or disk ("elevated", "critical"), else blank. Advisory. */
+    val memoryPressure: String = "", val diskPressure: String = "",
+    /** `disk.free_mb` and `memory.system_available_mb` as Hermes reports them; -1 = not said. */
+    val diskFreeMb: Long = -1, val memoryFreeMb: Long = -1,
+    /** `fts_rebuild.percent`: how far Hermes is through rebuilding its search index; -1 = none under way. */
+    val searchRebuild: Int = -1,
 ) {
     val canApply get() = updateStatusFresh && !hostBusy && error.isBlank() && update?.optBoolean("can_apply") == true && update.optBoolean("update_available") && !loading && !applying && (requestedAt.isBlank() || outcome in terminalUpdateOutcomes)
     val outcome: String get() {
@@ -97,7 +128,7 @@ private fun updateReceiptWarnings(receipt: JSONObject?): List<String> = buildLis
         val entries = parent?.optJSONArray(key) ?: return
         for (index in 0 until entries.length()) {
             val row = entries.optJSONObject(index)
-            val detail = row?.let { listOf("step", "kind", "profile", "unit", "reason", "message", "command", "restart").map { key -> it.string(key) }.filter(String::isNotBlank).joinToString(" · ") }
+            val detail = row?.let { listOf("step", "kind", "profile", "unit", "reason", "message", "command", "restart").map { key -> it.string(key) }.filter(String::isNotBlank).joinDots() }
                 ?.ifBlank { row.toString() } ?: entries.optString(index)
             text(label, detail)
         }
@@ -124,7 +155,7 @@ private fun updateReceiptWarnings(receipt: JSONObject?): List<String> = buildLis
  * (gateway/readiness.py `_probe_state_db`), so a gateway that refuses writes after state.db was replaced under it (hermes_state_errors.py
  * `_STATE_DB_REPLACED_MSG`) still reads "ok". A [recentError] turns an "ok" into "degraded"; a verdict that failed to load stays as it is.
  */
-fun parseServerStatus(status: JSONObject, previous: NativeServerState = NativeServerState(), recentError: String = ""): NativeServerState {
+fun parseServerStatus(status: JSONObject, previous: NativeServerState = NativeServerState(), recentError: String = "", live: Boolean = true): NativeServerState {
     val components = status.optJSONObject("components")
     val rows = components?.keys()?.asSequence()?.map { key ->
         val row = components?.optJSONObject(key) ?: JSONObject()
@@ -132,10 +163,26 @@ fun parseServerStatus(status: JSONObject, previous: NativeServerState = NativeSe
         NativeComponent(key, row.string("status", "unknown"), detail)
     }?.toList().orEmpty()
     val overall = status.string("overall").let { if (it == "ok" && recentError.isNotBlank()) "degraded" else it }
-    return previous.copy(version = status.string("version"), overall = overall, gatewayState = status.string("gateway_state"), activeAgents = status.optInt("active_agents"), components = rows, recentError = recentError)
+    // The platform map is Hermes' own `platforms` record: a per-platform dict whose public fields are state, error and when it changed.
+    val platforms = status.optJSONObject("gateway_platforms")?.let { map ->
+        map.keys().asSequence().map { key ->
+            val entry = map.optJSONObject(key)
+            NativePlatform(key, entry?.string("state").orEmpty(), entry?.string("updated_at").orEmpty(), entry?.string("error_message").orEmpty())
+        }.sortedBy { it.name }.toList()
+    }.orEmpty()
+    return previous.copy(version = status.string("version"), overall = overall, gatewayState = status.string("gateway_state"),
+        gatewayRunning = if (status.has("gateway_running") && !status.isNull("gateway_running")) status.optBoolean("gateway_running") else null,
+        activeAgents = status.optInt("active_agents"), components = rows, recentError = recentError,
+        releaseAt = status.string("release_date"), beatAt = status.string("gateway_updated_at"), beatLive = live,
+        beatStale = status.optInt("gateway_heartbeat_stale_s", -1), platforms = platforms,
+        memoryPressure = status.optJSONObject("memory")?.string("pressure").orEmpty(),
+        diskPressure = status.optJSONObject("disk")?.string("pressure").orEmpty(),
+        diskFreeMb = status.optJSONObject("disk")?.optLong("free_mb", -1) ?: -1,
+        memoryFreeMb = status.optJSONObject("memory")?.optLong("system_available_mb", -1) ?: -1,
+        searchRebuild = status.optJSONObject("fts_rebuild")?.optInt("percent", -1) ?: -1)
 }
 
-private val serverLogLine = Regex("""^(\d{4}-\d{2}-\d{2}) (\d{2}:\d{2}:\d{2})(?:[,.]\d+)? (DEBUG|INFO|WARNING|ERROR|CRITICAL|FATAL)\s+(.*)$""")
+private val serverLogPattern = Regex("""^(\d{4}-\d{2}-\d{2}) (\d{2}:\d{2}:\d{2})(?:[,.]\d+)? (DEBUG|INFO|WARNING|ERROR|CRITICAL|FATAL)\s+(.*)$""")
 /** What Hermes writes before the message (hermes_logging.py `_LOG_FORMAT`): an optional ` [session]` tag, then `logger: `. */
 private val serverLogger = Regex("""^(?:\[[^\]]*]\s+)?[\w.\-]+: """)
 private val serverAlarmLevels = setOf("CRITICAL", "FATAL")
@@ -144,14 +191,23 @@ private const val RecentErrorSeconds = 10 * 60L
 internal const val GATEWAY_START_LINE = "Gateway housekeeping started"
 private const val ErrorLineMax = 160
 
-private class ServerLogLine(val at: java.time.LocalDateTime, val level: String, val message: String) {
-    val body = message.replaceFirst(serverLogger, "")
+/**
+ * One line of Hermes' log as the phone reads it (idea 383): when Hermes wrote it, the level it chose, the logger that wrote it,
+ * and the message without that logger prefix.
+ */
+data class ServerLogEntry(val at: java.time.LocalDateTime, val level: String, val source: String, val message: String) {
     /** CRITICAL or FATAL, or a refused write: Hermes logs that at ERROR with its own "FATAL:" head (hermes_state.py:1288, hermes_state_errors.py:218-262). */
-    val alarming = level in serverAlarmLevels || body.startsWith("FATAL:")
+    val alarming: Boolean get() = level in serverAlarmLevels || message.startsWith("FATAL:")
 }
 
-private fun serverLogLine(line: String): ServerLogLine? = serverLogLine.matchEntire(line.trim())?.let { m ->
-    runCatching { ServerLogLine(java.time.LocalDateTime.parse("${m.groupValues[1]}T${m.groupValues[2]}"), m.groupValues[3], m.groupValues[4]) }.getOrNull()
+/** A DEBUG/INFO/WARNING/ERROR/CRITICAL/FATAL line, or null for anything else (a traceback's own lines, a blank line). */
+fun parseServerLogLine(line: String): ServerLogEntry? = serverLogPattern.matchEntire(line.trim())?.let { m ->
+    runCatching {
+        val written = m.groupValues[4]
+        val source = serverLogger.find(written)?.value.orEmpty().removeSuffix(": ").trim().trim('[', ']')
+        ServerLogEntry(java.time.LocalDateTime.parse("${m.groupValues[1]}T${m.groupValues[2]}"), m.groupValues[3], source,
+            written.replaceFirst(serverLogger, ""))
+    }.getOrNull()
 }
 
 /**
@@ -161,15 +217,15 @@ private fun serverLogLine(line: String): ServerLogLine? = serverLogLine.matchEnt
  * readable, the answer is blank rather than a guess.
  */
 internal fun recentServerError(errors: List<String>, activity: List<String>, gatewayStarts: List<String> = emptyList()): String {
-    val latest = activity.asReversed().firstNotNullOfOrNull { serverLogLine(it) } ?: return ""
+    val latest = activity.asReversed().firstNotNullOfOrNull { parseServerLogLine(it) } ?: return ""
     // A refused write is logged once and every later write is refused silently (hermes_state.py:1278-1289, :1321-1327), so it stays current until the
     // newest gateway start ([gatewayStarts], [GATEWAY_START_LINE]) comes after it. With no start line in view, the ten-minute window decides, as for the rest.
-    val started = gatewayStarts.asReversed().firstNotNullOfOrNull { serverLogLine(it) }?.at
-    fun ServerLogLine.current() = if (started != null && body.startsWith("FATAL:")) !started.isAfter(at)
+    val started = gatewayStarts.asReversed().firstNotNullOfOrNull { parseServerLogLine(it) }?.at
+    fun ServerLogEntry.current() = if (started != null && message.startsWith("FATAL:")) !started.isAfter(at)
         else java.time.Duration.between(at, latest.at).seconds <= RecentErrorSeconds
     // The newest alarm that is still current wins: a later CRITICAL line that aged out cannot hide a refused write behind it.
-    val error = errors.asReversed().mapNotNull { serverLogLine(it)?.takeIf(ServerLogLine::alarming) }.sortedByDescending { it.at }.firstOrNull { it.current() } ?: return ""
-    val body = error.body
+    val error = errors.asReversed().mapNotNull { parseServerLogLine(it)?.takeIf(ServerLogEntry::alarming) }.sortedByDescending { it.at }.firstOrNull { it.current() } ?: return ""
+    val body = error.message
     val sentence = body.indexOf(". ").let { if (it >= 0) body.substring(0, it + 1) else body }.trim()
     return if (sentence.length > ErrorLineMax) sentence.take(ErrorLineMax - 1).trimEnd() + "…" else sentence
 }

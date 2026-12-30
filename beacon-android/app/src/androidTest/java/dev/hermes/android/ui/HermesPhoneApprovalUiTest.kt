@@ -16,6 +16,8 @@ import androidx.compose.ui.test.assertWidthIsAtLeast
 import androidx.compose.ui.test.assertIsNotEnabled
 import androidx.compose.ui.test.assertTextEquals
 import androidx.compose.ui.test.onAllNodesWithTag
+import androidx.compose.ui.test.onAllNodesWithContentDescription
+import androidx.compose.ui.test.onAllNodesWithText
 import androidx.compose.ui.test.junit4.createAndroidComposeRule
 import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.onNodeWithText
@@ -24,6 +26,7 @@ import androidx.compose.ui.text.TextLayoutResult
 import androidx.compose.ui.unit.LayoutDirection
 import androidx.compose.ui.unit.dp
 import dev.hermes.android.BeaconTheme
+import dev.hermes.android.phone.PhoneRequestPreviewModel
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
@@ -175,5 +178,16 @@ class HermesPhoneApprovalUiTest {
         show(busy = true)
         compose.onNodeWithTag("phone-request-allow").assertIsNotEnabled()
         compose.onNodeWithTag("phone-request-deny").assertIsNotEnabled()
+    }
+
+    @Test fun theContactAvatarIsDecorativeAndTheNameIsReadOnce() {
+        compose.setContent {
+            NativeLocalization("en") { BeaconTheme(dark = true) {
+                PhoneRequestPreviewView(PhoneRequestPreviewModel.Contact("M", "Maya Chen"))
+            } }
+        }
+        compose.onAllNodesWithContentDescription("Maya Chen").assertCountEquals(0)
+        compose.onAllNodesWithText("M", substring = false).assertCountEquals(0)
+        compose.onAllNodesWithText("Maya Chen").assertCountEquals(1)
     }
 }

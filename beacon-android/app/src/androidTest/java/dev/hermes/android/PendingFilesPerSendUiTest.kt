@@ -147,18 +147,6 @@ class PendingFilesPerSendUiTest {
         assertTrue(vm.chat.value.messages.first { it.id == "9101" }.attachments.isEmpty())
     }
 
-    /** "Remove this copy" on a send Hermes admitted (files kept for its row) leaves no kept files behind. */
-    @Test fun removingASendDropsItsKeptFiles() = withFixture { vm, fixture ->
-        openWatchedChat(vm)
-        val sent = sendHeld(vm, fixture, "Synthetic words with a photo", listOf(photo(fixture)))
-        val own = "attachments-pending:sub:${sent.submissionId}"
-        // Fix 5 kept it under the chat stream; either way a record of this send exists while the copy is in the chat.
-        assertTrue("the send's files are kept", cached(fixture, own) != null || cached(fixture, "attachments-pending:chat-a") != null)
-        compose.runOnIdle { vm.removeUnresolvedLocalMessage(sent.id) }
-        compose.waitUntil(15_000) { vm.chat.value.queued.none { it.id == sent.id } }
-        compose.waitUntil(15_000) { cached(fixture, own) == null && cached(fixture, "attachments-pending:chat-a") == null }
-    }
-
     /** A message's own files go on its own row, tied to its submission. */
     @Test fun aSendsFilesGoOnItsOwnRow() = withFixture { vm, fixture ->
         openWatchedChat(vm)

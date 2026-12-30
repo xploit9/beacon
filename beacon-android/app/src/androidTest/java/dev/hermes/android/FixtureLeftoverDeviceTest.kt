@@ -23,10 +23,14 @@ class FixtureLeftoverDeviceTest {
             kinds.map { (kind, id) -> scope.session(id) to kind }
         }
         try {
+            val privates = listOf("default", "coder").map { Scope("https://ui-fixture.invalid", owner, it, nativeProvider = "fixture").session("new-3") }
+            runBlocking { privates.forEach { app.privateChats.mark(it) } }
+            assertEquals("marked by the earlier case", privates, privates.filter(app.privateChats::isPrivate))
             runBlocking { stale.forEach { (scope, kind) -> app.cache.write(scope, kind, """{"cursor":"runtime-${scope.session}:9","text":"stale"}""") } }
             NativeExperienceFixture(owner).client.closeNative()
             val survived = runBlocking { stale.filter { (scope, kind) -> app.cache.read(scope, kind) != null }.map { (scope, kind) -> "${scope.profile}/${scope.session}/$kind" } }
             assertEquals("Entries a new fixture should not inherit", emptyList<String>(), survived)
+            assertEquals("Private chats a new fixture should not inherit", emptyList<Scope>(), privates.filter(app.privateChats::isPrivate))
         } finally {
             runBlocking { stale.forEach { (scope, kind) -> app.cache.delete(scope, kind) } }
         }

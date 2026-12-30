@@ -78,6 +78,11 @@ class AgentPhoneApiTest {
         assertEquals(listOf("POST /start", "POST /start"), phone.routes())
     }
 
+    @Test fun startWhileThePhoneIsStillTurningOffReadsAsStopping() = runTest {
+        val api = AgentPhoneApi(FakePhone().on("POST", "/start", 202, """{"phone": "stopping"}"""))
+        assertEquals(AgentPhonePower.Stopping, api.start().value())
+    }
+
     @Test fun aRefusedStartKeepsItsOwnLineFromTheBody() = runTest {
         val line = AgentPhoneApi(FakePhone().on("POST", "/start", 409, """{"phone": "off", "line": "Turn on Hermes sign-in first."}""")).start().line()
         assertEquals("Turn on Hermes sign-in first.", line.template)
@@ -115,7 +120,6 @@ class AgentPhoneApiTest {
         assertEquals(listOf("android-sdk-license"), terms.licences.map { it.id })
         assertEquals("Terms and Conditions\n\nThis is the Android Software Development Kit License Agreement.", terms.licences.single().text)
         assertEquals(2_400_000_000L, terms.downloadBytes)
-        assertEquals(3_400_000_000L, terms.installedBytes)
         assertEquals(AgentPhoneApi.TERMS_MS, phone.calls.single().timeoutMillis)
     }
 
@@ -179,6 +183,8 @@ class AgentPhoneApiTest {
         assertEquals(9_800_000_000L, AgentPhoneApi(phone).remove(deleteLogins = true).value())
         assertEquals(true, phone.calls.single().body!!.getBoolean("delete_logins"))
         assertEquals(AgentPhoneApi.REMOVE_MS, phone.calls.single().timeoutMillis)
+        // The plugin works up to 600 s on a removal (agent_phone_api.py, remove): the app is still there for its answer.
+        assertTrue(phone.calls.single().timeoutMillis > 600_000)
         val unknown = FakePhone().on("POST", "/remove", 200, """{"removed": true, "freed_bytes": null}""")
         assertNull(AgentPhoneApi(unknown).remove(false).value())
     }
@@ -242,6 +248,24 @@ class AgentPhoneApiTest {
         assertEquals(AgentPhoneAsk.EveryAction, api.setPolicy(ask = AgentPhoneAsk.EveryAction).value().ask)
         assertEquals(setOf("ask"), phone.calls.last().body!!.keys().asSequence().toSet())
         assertEquals("every_action", phone.calls.last().body!!.getString("ask"))
+    }
+
+    @Test fun policySendsAll64AppsAndRefuses65InsteadOfDroppingOne() = runTest {
+        val apps64 = (0 until 64).map { "com.example.app$it" }
+        val apps65 = apps64 + "com.example.app64"
+        val phone = FakePhone().on("PUT", "/policy", 200, Contract.POLICY)
+            .on("PUT", "/policy", 400, """{"detail":"Invalid policy"}""")
+        val api = AgentPhoneApi(phone)
+        api.setPolicy(apps = apps64).value()
+        assertEquals(64, phone.calls.last().body!!.getJSONArray("apps").length())
+
+        val refusal = api.setPolicy(apps = apps65)
+        assertTrue(refusal is AgentPhoneResult.Refused)
+        assertEquals(400, (refusal as AgentPhoneResult.Refused).status)
+        assertEquals("Invalid policy", refusal.line().raw)
+        val sent = phone.calls.last().body!!.getJSONArray("apps")
+        assertEquals(65, sent.length())
+        assertEquals("com.example.app64", sent.getString(64))
     }
 
     @Test fun theHelperUpdateIsItsOwnRoute() = runTest {

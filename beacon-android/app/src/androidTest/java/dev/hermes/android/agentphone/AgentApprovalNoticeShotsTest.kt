@@ -25,6 +25,42 @@ import java.io.File
 class AgentApprovalNoticeShotsTest {
     private val app get() = InstrumentationRegistry.getInstrumentation().targetContext.applicationContext as BeaconApplication
 
+    @Test fun aLegacyPaymentTitlePostsANeutralActionNotice() {
+        dev.hermes.android.BackgroundActivityFixture(app).use { fixture ->
+            val fake = dev.hermes.android.NativeExperienceFixture(origin = fixture.scope.origin)
+            val keep = dev.hermes.android.push.KeepConnectedService
+            val prior = keep.clientFactoryForTest
+            val tag = "agent-phone-done:${fixture.event}"
+            val base = "/api/plugins/beacon/mobile"
+            val route = JSONObject().put("kind", "agent_phone_done").put("source_ref", fixture.source)
+                .put("event_id", fixture.event).put("owner_id", fixture.scope.owner).put("profile", fixture.scope.profile)
+                .put("conversation_ref", fixture.conversationRef).put("preview", JSONObject().put("title", "Payment done").put("body", "Place order"))
+            try {
+                keep.clientFactoryForTest = { auth, store ->
+                    val synthetic = fake.clientFor(auth, store)
+                    val http = synthetic.http.newBuilder().apply {
+                        interceptors().add(0, okhttp3.Interceptor { chain ->
+                            val request = chain.request()
+                            if (request.url.encodedPath != "$base/notifications/events/${fixture.event}") chain.proceed(request)
+                            else okhttp3.Response.Builder().request(request).protocol(okhttp3.Protocol.HTTP_1_1).code(200).message("Synthetic fixture")
+                                .body(okhttp3.ResponseBody.create(null, route.toString())).build()
+                        })
+                    }.build()
+                    dev.hermes.android.data.BeaconClient(auth, store, fake, sharedHttp = http, persistContext = false, configureHttp = {})
+                }
+                dev.hermes.android.push.receivePush(app, fixture.data("agent_phone_done"), null)
+                fixture.await { fixture.manager.activeNotifications.any { it.tag == tag } }
+                val notice = fixture.manager.activeNotifications.single { it.tag == tag }.notification.extras
+                val title = notice.getCharSequence(Notification.EXTRA_TITLE).toString()
+                assertTrue(title, title.startsWith("Done on ") && title.endsWith("'s phone"))
+                assertEquals("Place order", notice.getCharSequence(Notification.EXTRA_TEXT).toString())
+            } finally {
+                keep.clientFactoryForTest = prior
+                fixture.manager.cancel(tag, 7)
+            }
+        }
+    }
+
     @Test fun aNewQuestionPostsItsTitleOnly() {
         val id = "f".repeat(31) + "1"
         val fake = object : AgentPhoneEndpoint {

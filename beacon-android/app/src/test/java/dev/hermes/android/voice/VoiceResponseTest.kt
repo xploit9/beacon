@@ -37,15 +37,6 @@ class VoiceResponseTest {
         assertEquals(0f,call.copy(userSpeaking=true,localAudioLevel=Float.NaN).voiceAmplitude(),0f)
         assertEquals(0f,call.copy(remoteSpeaking=true,remoteAudioLevel=-1f).voiceAmplitude(),0f)
     }
-    @Test fun reducedMotionHiddenIdleAndSilenceStopPhaseButKeepStateFeedback() {
-        val speech=call.copy(remoteSpeaking=true,remoteAudioLevel=.2f).voiceAmplitude()
-        assertTrue(voiceMotionActive(speech,true,true))
-        assertFalse(voiceMotionActive(speech,false,true))
-        assertFalse(voiceMotionActive(speech,true,false))
-        assertFalse(voiceMotionActive(0f,true,true))
-        assertFalse(voiceMotionActive(Float.NaN,true,true))
-        assertTrue(speech>0f)
-    }
     @Test fun eachChannelReceivesItsOwnBoundedUpdateCadence() {
         val cadence=VoiceLevelCadence()
         for(t in 0L..200L) {

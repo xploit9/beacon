@@ -1,11 +1,16 @@
 package dev.hermes.android
 
+import androidx.compose.ui.test.assert
+import androidx.compose.ui.semantics.SemanticsProperties
+import androidx.compose.ui.test.SemanticsMatcher
 import androidx.activity.ComponentActivity
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.ui.unit.LayoutDirection
+import androidx.compose.ui.platform.LocalLayoutDirection
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.test.assertCountEquals
@@ -32,8 +37,12 @@ import androidx.compose.ui.unit.dp
 import dev.hermes.android.core.Release
 import dev.hermes.android.updates.AppUpdateContent
 import dev.hermes.android.updates.AppUpdateUi
+import dev.hermes.android.updates.GoBackStage
+import dev.hermes.android.updates.GoBackUi
+import dev.hermes.android.updates.PublishedCommit
 import dev.hermes.android.updates.PluginRow
 import dev.hermes.android.updates.PluginStatus
+import dev.hermes.android.updates.SkippedReleaseNotes
 import dev.hermes.android.updates.UpdateFailure
 import dev.hermes.android.updates.UpdatePhase
 import dev.hermes.android.updates.UpdatedNotice
@@ -64,12 +73,16 @@ class AppUpdateUiTest {
     private var cancels = 0
     private var allows = 0
     private var alerts = 0
+    private var goBacks = 0
 
-    private fun show(state: AppUpdateUi, callBusy: Boolean = false, fontScale: Float = 1f, alertsBlocked: Boolean = false, dark: Boolean = true) = compose.setContent {
-        CompositionLocalProvider(LocalDensity provides Density(LocalDensity.current.density, fontScale)) {
-            dev.hermes.android.ui.NativeLocalization("en") { BeaconTheme(dark = dark) { Surface { Box(Modifier.widthIn(max = 411.dp)) {
+    private fun show(state: AppUpdateUi, callBusy: Boolean = false, fontScale: Float = 1f, alertsBlocked: Boolean = false, dark: Boolean = true, language: String = "en") = compose.setContent {
+        // A phone in Arabic also lays the screen out right to left; the words' language alone does not.
+        val direction = if (language == "ar") LayoutDirection.Rtl else LocalLayoutDirection.current
+        CompositionLocalProvider(LocalDensity provides Density(LocalDensity.current.density, fontScale), LocalLayoutDirection provides direction) {
+            dev.hermes.android.ui.NativeLocalization(language) { BeaconTheme(dark = dark) { Surface { Box(Modifier.widthIn(max = 411.dp)) {
                 AppUpdateContent(state, "1.1.2", callBusy, now, onCheck = { checks++ }, onUpdate = { updates++ }, onRetry = { retries++ },
-                    onCancel = { cancels++ }, onAllow = { allows++ }, alertsBlocked = alertsBlocked, onAllowAlerts = { alerts++ })
+                    onCancel = { cancels++ }, onAllow = { allows++ }, alertsBlocked = alertsBlocked, onAllowAlerts = { alerts++ },
+                    onGoBack = { goBacks++ })
             } } } }
         }
     }
@@ -113,8 +126,6 @@ class AppUpdateUiTest {
         compose.onNodeWithTag("update-hero-title").assertTextEquals("Beacon 1.1.3")
         // The hero and the two rows now say the same words for the same state (slop list, UX P2-32), so the text is on screen more than once.
         compose.onAllNodesWithText("Update available").onFirst().assertIsDisplayed()
-        // "Update available" says it; the "New" badge beside it is gone.
-        compose.onAllNodesWithTag("update-badge-new").assertCountEquals(0)
         compose.onNodeWithTag("update-meta").assertIsDisplayed()
         reveal("update-row-plugin")
         compose.onNodeWithTag("update-row-app").assertTextContains("1.1.2 → 1.1.3").assertTextContains("Update available")
@@ -126,6 +137,29 @@ class AppUpdateUiTest {
         assertEquals(1, updates)
     }
 
+    /** 392: the card names the version and shows its first three bullets as rows; TalkBack reads each note, the glyph says nothing. */
+    @Test fun theNotesCardNamesTheVersionAndShowsThreeBulletsWithAGlyphEach() {
+        show(available())
+        reveal("update-notes")
+        compose.onNodeWithText("In version 1.1.3").assertIsDisplayed()
+        compose.onAllNodesWithTag("update-note-glyph", useUnmergedTree = true).assertCountEquals(3)
+        compose.onNodeWithText("Calmer update screen").assert(SemanticsMatcher.keyNotDefined(SemanticsProperties.ContentDescription))
+        compose.onNodeWithText("Two", substring = true).assertDoesNotExist()
+        capture("notes-card")
+    }
+
+    /** 392: in an Arabic app the English notes keep their own direction: the glyph leads from the left. */
+    @Test fun englishNotesReadLeftToRightInAnArabicApp() {
+        show(available(), language = "ar")
+        reveal("update-notes")
+        compose.waitForIdle()
+        val glyph = compose.onAllNodesWithTag("update-note-glyph", useUnmergedTree = true)[0].fetchSemanticsNode().boundsInRoot
+        val note = compose.onNodeWithText("Calmer update screen", useUnmergedTree = true).fetchSemanticsNode().boundsInRoot
+        assertTrue(glyph.right <= note.left)
+        android.os.SystemClock.sleep(500) // the screenshot can still hold the frame before
+        capture("notes-card-ar")
+    }
+
     @Test fun whatsNewIsTrimmedWithShowMoreAndKeepsItsLinks() {
         show(available())
         reveal("update-notes")
@@ -133,14 +167,39 @@ class AppUpdateUiTest {
         compose.waitUntil(5_000) { compose.onAllNodesWithTag("update-notes-more").fetchSemanticsNodes().isNotEmpty() }
         compose.onNodeWithTag("update-notes-more").performScrollTo().assertTextEquals("Show more").performClick()
         compose.onNodeWithTag("update-notes-more").assertTextEquals("Show less")
-        compose.onNodeWithText("• Links open in your browser", substring = true).assertExists()
+        compose.onNodeWithText("Links open in your browser", substring = true).assertExists()
+    }
+
+    @Test fun everySkippedVersionHasItsOwnLabelledNotesNewestFirst() {
+        show(available().copy(skippedNotes = listOf(
+            SkippedReleaseNotes("1.2.10", "- Ten\n- Ten again"),
+            SkippedReleaseNotes("1.2.9", "- Nine"),
+        )))
+        reveal("update-skipped-notes-1.2.9")
+        compose.onNodeWithTag("update-skipped-notes").assertIsDisplayed()
+        compose.onNodeWithText("Skipped versions").assertIsDisplayed()
+        compose.onNodeWithTag("update-skipped-notes-1.2.10")
+            .assertTextContains("Beacon 1.2.10", substring = true)
+            .assertTextContains("Ten again", substring = true)
+        compose.onNodeWithTag("update-skipped-notes-1.2.9")
+            .assertTextContains("Beacon 1.2.9", substring = true)
+            .assertTextContains("Nine", substring = true)
+        val newest = compose.onNodeWithTag("update-skipped-notes-1.2.10").fetchSemanticsNode()
+        val next = compose.onNodeWithTag("update-skipped-notes-1.2.9").fetchSemanticsNode()
+        assertTrue(newest.boundsInRoot.top < next.boundsInRoot.top)
+    }
+
+    @Test fun anUpToDateOrLowerVersionShowsNoSkippedSection() {
+        show(AppUpdateUi(checkedAt = now - 60_000, latest = release.copy(version = 112, name = "1.1.2", pluginVersion = "1.1.2")))
+        compose.onAllNodesWithTag("update-skipped-notes").assertCountEquals(0)
     }
 
     @Test fun aPluginOnlyActionNeverBadgesTheCurrentApp() {
         show(pluginOnly(PluginRow(PluginStatus.Failed, "1.1.1", "1.1.3")))
         compose.onNodeWithTag("update-state:Available").assertIsDisplayed()
         compose.onNodeWithTag("update-hero-title").assertTextEquals("Beacon 1.1.2")
-        compose.onAllNodesWithTag("update-badge-new").assertCountEquals(0)
+        reveal("update-row-app")
+        compose.onNodeWithTag("update-row-app").assertTextContains("Up to date")
         reveal("update-row-plugin")
         compose.onNodeWithTag("update-row-plugin").assertIsDisplayed()
     }
@@ -309,5 +368,43 @@ class AppUpdateUiTest {
         show(available(), fontScale = 1.3f)
         compose.onNodeWithTag("update-primary").performScrollTo().assertIsDisplayed().assertHeightIsAtLeast(48.dp)
         compose.onNodeWithTag("update-hero-title").assertIsDisplayed()
+    }
+
+    // 304: Go back is one tap on the plugin row, for a stable release older than the plugin Hermes runs.
+    @Test fun goBackIsOfferedForAnOlderReleaseAndInstallsItOnOneTap() {
+        show(pluginOnly(PluginRow(PluginStatus.UpToDate, "1.1.3", "1.1.3", previous = PublishedCommit("1.1.2", "d".repeat(40)))))
+        reveal("update-plugin-go-back")
+        compose.onNodeWithTag("update-plugin-go-back").assertTextContains("Go back").assertTextContains("1.1.2")
+            .assertIsEnabled().assertTouchHeightIsAtLeast(48.dp).performClick()
+        assertEquals(1, goBacks)
+        capture("plugin-go-back")
+    }
+
+    @Test fun noGoBackWithoutAStableReleaseOlderThanThePluginHermesRuns() {
+        show(pluginOnly(PluginRow(PluginStatus.UpToDate, "1.1.3", "1.1.3")))
+        reveal("update-row-plugin")
+        compose.onNodeWithTag("update-row-plugin").assertIsDisplayed()
+        compose.onAllNodesWithTag("update-plugin-go-back").assertCountEquals(0)
+    }
+
+    @Test fun aRefusedGoBackShowsHermesOwnReasonBesideTheRow() {
+        show(pluginOnly(PluginRow(PluginStatus.UpToDate, "1.1.3", "1.1.3", previous = PublishedCommit("1.1.2", "d".repeat(40)),
+            back = GoBackUi(GoBackStage.Failed, reason = "Security scan blocked plugin install: network reach"))))
+        reveal("update-plugin-go-back")
+        compose.onNodeWithTag("update-plugin-go-back")
+            .assertTextContains("Security scan blocked plugin install: network reach", substring = true)
+    }
+
+    @Test fun aGoBackThatFindsAnotherVersionSaysSo() {
+        show(pluginOnly(PluginRow(PluginStatus.Newer, "1.1.4", "1.1.3", back = GoBackUi(GoBackStage.Failed))))
+        reveal("update-plugin-go-back")
+        compose.onNodeWithTag("update-plugin-go-back").assertTextContains("Hermes runs another version now.").assertIsNotEnabled()
+    }
+
+    @Test fun aRestoredVersionKeepsItsReceiptAfterTheActionIsSpent() {
+        show(pluginOnly(PluginRow(PluginStatus.Available, "1.1.2", "1.1.3", previous = PublishedCommit("1.1.2", "d".repeat(40)),
+            back = GoBackUi(GoBackStage.Done))))
+        reveal("update-plugin-go-back")
+        compose.onNodeWithTag("update-plugin-go-back").assertTextContains("Restored 1.1.2").assertIsNotEnabled()
     }
 }

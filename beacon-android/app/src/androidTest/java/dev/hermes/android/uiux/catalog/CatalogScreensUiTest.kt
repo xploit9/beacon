@@ -91,9 +91,9 @@ class CatalogScreensUiTest {
         compose.onNodeWithText("Ready").assertExists()
     }
 
-    private fun memory(initial: NativeMemoryState, edit: (String) -> Unit = {}): () -> NativeMemoryState {
+    private fun memory(initial: NativeMemoryState, edit: (String) -> Unit = {}, memoryEnabled: Boolean? = null): () -> NativeMemoryState {
         var state by mutableStateOf(initial)
-        compose.setContent { MaterialTheme { NativeMemoryScreen(state, edit, { state = state.copy(draft = it) }, {}, {}) } }
+        compose.setContent { MaterialTheme { NativeMemoryScreen(state, edit, { state = state.copy(draft = it) }, {}, {}, memoryEnabled = memoryEnabled) } }
         return { state }
     }
 
@@ -106,8 +106,7 @@ class CatalogScreensUiTest {
         compose.onNodeWithText("Synthetic owner").assertDoesNotExist()
         compose.onNodeWithText("Edit agent notes").assertExists().performClick()
         compose.runOnIdle { assertEquals("memory", edited) }
-        compose.onNodeWithText("About you").performClick()
-        compose.onNodeWithTag("memory-tab-user").assertIsSelected()
+        compose.onNodeWithTag("memory-tab-user").performClick().assertIsSelected()
         compose.onNodeWithText("Synthetic owner").assertExists()
         compose.onNodeWithText("Edit about you").performClick()
         compose.runOnIdle { assertEquals("user", edited) }
@@ -130,7 +129,7 @@ class CatalogScreensUiTest {
     }
 
     @Test fun memoryStatesAreWordsWithGlyphsNotRedSentences() {
-        memory(NativeMemoryState("s", provider = "mem0", providerReady = false, documents = listOf(doc("memory", "Notes", enabled = false)), message = "Notes saved"))
+        memory(NativeMemoryState("s", provider = "mem0", providerReady = false, documents = listOf(doc("memory", "Notes", enabled = false)), message = "Notes saved"), memoryEnabled = false)
         compose.onNodeWithTag("memory-recall-pill").assertExists()
         compose.onNodeWithText("Memory not ready").assertExists()
         compose.onNodeWithText("Off for new chats").assertExists()
@@ -177,9 +176,8 @@ class CatalogScreensUiTest {
         var picked = 0
         compose.setContent {
             MaterialTheme { Column {
-                ModelRow("Luna", "gpt-6-luna", selected = true, applying = false, enabled = true, tag = "model:p:luna") { picked++ }
-                ModelRow("Plain", "", selected = false, applying = false, enabled = false, tag = "model:p:plain") { picked += 100 }
-                ModelRow("Busy", "", selected = false, applying = true, enabled = true, tag = "model:p:busy") {}
+                ModelRow("Luna", "gpt-6-luna", selected = true, enabled = true, tag = "model:p:luna") { picked++ }
+                ModelRow("Plain", "", selected = false, enabled = false, tag = "model:p:plain") { picked += 100 }
             } }
         }
         compose.onNodeWithTag("model:p:luna", useUnmergedTree = true).assert(isSelected()).assertHeightIsAtLeast(64.dp).assert(hasAnyDescendant(hasContentDescription("Selected")))
@@ -187,7 +185,6 @@ class CatalogScreensUiTest {
         compose.onNodeWithTag("model:p:luna").performClick()
         compose.runOnIdle { assertEquals(1, picked) }
         compose.onNodeWithTag("model:p:plain").assertIsNotEnabled().assert(isNotSelected())
-        compose.onNodeWithTag("model-applying", useUnmergedTree = true).assertExists()
     }
 
     @Test fun aCommandRowShowsTheSlashNameAndPreparesIt() {

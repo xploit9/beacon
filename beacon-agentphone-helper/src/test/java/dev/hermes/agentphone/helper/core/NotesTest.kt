@@ -5,7 +5,7 @@ import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
-/** Codes, temporary passwords and links from notifications against L9's vectors (gate B8's look-alikes included). */
+/** Codes and links from notifications against L9's vectors (gate B8's look-alikes included). */
 class NotesTest {
     private val n = Fixtures.notifications
     private val now = n["now_ms"] as Long
@@ -33,10 +33,41 @@ class NotesTest {
     }
 
     @Test
-    fun passwords() {
-        for (case in cases("passwords")) {
-            assertEquals(case["name"] as String, case["value"], Notes.password(notes(case), senders, now, case["max_age_ms"] as Long))
-        }
+    fun codesPreferTheNearbyRun() {
+        val site = Senders(listOf("p"), emptyList(), emptyList())
+        fun code(text: String) = Notes.code(listOf(Note("p", now, "", text)), site, now, 1000)
+        assertEquals("118822", code("Sign-in on 12/27/2026. Your code is 118822"))
+        assertEquals("118822", code("OTP for AED 1250.00 on card ending 4242 is 118822"))
+        assertEquals("118822", code("118822 is your Amazon OTP"))
+        assertEquals("118822", code("Your code: 118822. Valid until 15:30"))
+        assertEquals("118822", code("رمز التحقق هو 118822"))
+        assertEquals("118822", code("OTP for AED 1,250.00 on card ending 4242 is 118822"))
+        assertEquals("2026", code("Your code is 2026"))
+        assertEquals("118822", code("code is: '118822'"))
+        assertEquals("118822", Notes.firstCode("رمز هو 118822"))
+        assertEquals("4821", Notes.firstCode("on 12/27/2026 at 15:30 for AED 1,250.00, ref 4821"))
+        assertEquals("2026", Notes.firstCode("Your 2026 code"))
+        assertEquals("123456", code("رمز التحقق هو ١٢٣٤٥٦"))
+        assertEquals("123456", code("رمز التحقق هو ۱۲۳۴۵۶"))
+        assertEquals("123456", code("123 456 is your Instagram code"))
+        assertEquals("482913", code("Your WhatsApp code is 482-913"))
+        assertNull(code("971 555 000 123 is your verification code"))
+        assertNull(code("Your WhatsApp code is 123-456-7890"))
+        assertNull(code("Your verification code has expired. Order 123-456."))
+        assertNull(code("Sign-in on 12/27/2026 at 15:30, AED 1,250.00. Your verification code has expired."))
+        assertEquals("123456", code("رمز التحقق هو ١٢٣ ٤٥٦"))
+        assertEquals("123456", code("رمز التحقق الخاص بك هو 123 456"))
+        assertEquals("123456", code("رمز واتساب الخاص بك: 123-456"))
+        assertEquals("123456", code("رمز التحقق هو \u200E١٢٣ ٤٥٦\u200F"))
+        assertEquals("123456", code("رمز واتساب الخاص بك: \u2066123-456\u2069"))
+        assertNull(code("Your verification code has expired. Sign-in on 12\u200E/27/2026"))
+        assertEquals("123456", code("Login code for Telegram: 123-456"))
+        assertEquals("123456", code("Your code for WhatsApp is 123 456"))
+        assertNull(code("Your verification code has expired. Order: 123-456"))
+        assertNull(code("code for order 123 456"))
+        assertNull(code("رمز ... 971 555 000 123"))
+        assertNull(code("123-456-7890"))
+        assertNull(code("Your code is 123-456-7890"))
     }
 
     @Test
@@ -70,17 +101,10 @@ class NotesTest {
     }
 
     @Test
-    fun whitespaceAndCase() {
-        val s = Senders(listOf("p"), emptyList(), emptyList())
-        fun pw(text: String) = Notes.password(listOf(Note("p", now, "", text)), s, now, 1000)
-        assertEquals("Tmp-ABCD", pw("PASSWORD: Tmp-ABCD"))
-        assertEquals("Tmp-ABCD", pw("Password is Tmp-ABCD;"))
-        assertNull(pw("password IS Tmp-ABCD")) // "is" is lower case only, as in the reference
-        assertNull(pw("password: " + "x".repeat(65)))
-        assertEquals("x".repeat(64), pw("password: " + "x".repeat(64) + ","))
+    fun firstCodeCountsUnicodeDigitsAndReturnsAscii() {
         assertEquals("1234", Notes.firstCode("abc 12 1234"))
-        assertNull(Notes.firstCode("١٢٣٤٥٦ 123"))
-        assertEquals("4567", Notes.firstCode("x٤4567"))
+        assertEquals("123456", Notes.firstCode("١٢٣٤٥٦ 123"))
+        assertEquals("44567", Notes.firstCode("x٤4567"))
     }
 
     @Test

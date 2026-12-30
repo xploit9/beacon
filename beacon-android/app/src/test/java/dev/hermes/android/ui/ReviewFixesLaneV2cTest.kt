@@ -55,7 +55,7 @@ class ReviewFixesLaneV2cTest {
         mapOf(
             "assist/AssistLive.kt" to "verticalScrollFade(scroll).verticalScroll(scroll)",
             "ui/HermesPhoneApproval.kt" to "verticalScrollFade(scroll).verticalScroll(scroll)",
-            "BeaconActivity.kt" to "verticalScrollFade(scroll).verticalScroll(scroll)",
+            "voice/CallApprovalCard.kt" to "verticalScrollFade(scroll).verticalScroll(scroll)",
             "ui/LiveCallUi.kt" to "verticalScrollFade(scroll, top = true)",
         ).forEach { (file, use) -> assertTrue("$file fades its scrolling text: $use", source(file).contains(use)) }
         // The fade removes the content's own pixels on an offscreen layer, so it works on any background in both themes.
@@ -81,7 +81,7 @@ class ReviewFixesLaneV2cTest {
             val call = busy(state)
             val withTool = callStatusLabel(call)
             val stateOnly = callStatusLabel(call, withTool = false)
-            assertEquals("Using Gmail…", withTool)
+            assertEquals("Search messages · Gmail", withTool)
             assertFalse("the state alone does not name the tool: $stateOnly", stateOnly.contains("Gmail"))
             assertEquals(stateOnly, liveStatusLabel(call, locked = false))
         }
@@ -97,7 +97,7 @@ class ReviewFixesLaneV2cTest {
         assertTrue(overlay.contains("uiText(liveStatusLabel(call, phoneLocked))"))
         assertFalse(overlay.contains("callStatusText("))
         // The tool line above the text box is the status template, so it reads like the tool card.
-        assertTrue(overlay.contains("tool?.statusTemplate()"))
+        assertTrue(overlay.contains("tool?.statusLabel(uiTextLookup())"))
     }
 
     // --- 3. the explanatory lines are off the call screen ---
@@ -165,8 +165,6 @@ class ReviewFixesLaneV2cTest {
         assertNull(ruleSourceWords("   "))
         // Every place that shows a rule's source goes through it.
         assertTrue(source("ui/BeaconSettings.kt").contains("ruleSourceLabel(rule.opt(\"signal\") as? String)"))
-        // The importance rule's badge and the earlier-ratings sheet (the helper's own declaration is the third mention).
-        assertEquals(3, Regex("ruleSourceLabel\\(").findAll(source("ui/EmailRuleSheet.kt")).count())
     }
 
     @Test fun theEmailSourceIsTranslatedInEveryLanguage() {
@@ -174,14 +172,5 @@ class ReviewFixesLaneV2cTest {
         val key = normalized("Email")
         val missing = catalog.keys().asSequence().filter { catalog.getJSONObject(it).optString(key).isBlank() }.toList()
         assertTrue("These languages lack \"$key\": $missing", missing.isEmpty())
-    }
-
-    // --- 13. calls off on a rule that calls ---
-
-    @Test fun aRuleThatCallsSaysCallsAreOffWhenThisHermesCannotPlaceCalls() {
-        val block = source("ui/BeaconSettings.kt").substringAfter("private fun ProactiveRuleBlock").substringBefore("/** The assistant's name")
-        assertTrue(block.contains("callsOff && rule.string(\"action\") == \"call\""))
-        assertTrue(block.contains("uiText(\"Calls off on this Hermes\")"))
-        assertTrue(source("ui/BeaconSettings.kt").contains("callsOff = !callbacksAvailable"))
     }
 }

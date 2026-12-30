@@ -60,6 +60,41 @@ class LiveSegmentOwnershipTest {
         assertEquals(6, run.chat.liveTools.size)
     }
 
+    /** Finding 75, seen on the phone: another read brought the saved answer between Hermes' "complete" and the end of the turn, and both stood for two seconds. */
+    @Test fun aCompleteAnswerIsNeverShownTwiceWhicheverComesFirst() {
+        // Hermes may save the answer in other words than it streamed.
+        for (savedFirst in listOf(true, false)) for (saved in listOf("Vinho verde, well chilled.", "Vinho verde,\nwell chilled.")) {
+            val run = Run()
+            val answer = "Vinho verde, well chilled."
+            val rows = listOf(ask, row("assistant", saved))
+            run.saved(listOf(ask))
+            run.event("reasoning", json("text" to "Which wine."))
+            run.event("token", json("text" to answer))
+            if (savedFirst) run.saved(rows)
+            run.event("done", json("text" to answer))
+            if (!savedFirst) run.saved(rows)
+            assertEquals("", run.chat.liveText)
+            assertEquals("", run.chat.liveReasoning)
+            assertEquals("the turn's own end still settles it", "runtime-s", run.chat.streamId)
+        }
+        val unsaved = Run().apply { saved(listOf(ask)); event("token", json("text" to "Not saved yet.")); event("done", json("text" to "Not saved yet.")); saved(listOf(ask)) }
+        assertEquals("Not saved yet.", unsaved.chat.liveText)
+    }
+
+    @Test fun aCompleteAnswerStaysWhileOnlyTheStepBeforeItIsSaved() {
+        val run = Run()
+        val answer = "The alarm is set."
+        run.saved(listOf(ask))
+        run.event("token", json("text" to prelude))
+        // The step's end was lost with the line, so the answer's words go on in the same live text.
+        run.saved(listOf(ask, row("assistant", prelude), steering()))
+        run.event("token", json("text" to answer))
+        run.event("done", json("text" to answer))
+        assertEquals(answer, run.chat.liveText)
+        run.saved(listOf(ask, row("assistant", prelude), steering(), row("assistant", answer)))
+        assertEquals("", run.chat.liveText)
+    }
+
     @Test fun aMessageSavedBeforeItsInterimArrivesIsNeverShownLive() {
         val run = Run()
         run.saved(listOf(ask))
@@ -116,6 +151,15 @@ class LiveSegmentOwnershipTest {
         assertEquals(listOf("second question"), runningTurnMessages(next).map { messageContentText("user", historyRowContent(it)) })
         assertTrue(isSteeringText("  [System: The active model changed]"))
         assertFalse(isSteeringText("[system note] hello"))
+        val tasks = "[Your active task list was preserved across context compression]\n- [ ] 1. Synthetic task"
+        for (note in listOf(tasks, "$tasks\n[End of preserved task list]")) assertTrue(note, isSteeringText(note))
+        fun row(role: String, text: String, kind: String = "") = json("role" to role, "content" to text, "display_kind" to kind)
+        val turn = listOf(row("user", "Synthetic question"), row("assistant", "Synthetic reply"))
+        val job = row("user", "[IMPORTANT: Background process 7 finished]", "process_complete")
+        assertEquals("a finished job begins a turn", listOf(job), runningTurnMessages(turn + job))
+        assertEquals("the task list stands inside one", 3, runningTurnMessages(turn + row("user", tasks)).size)
+        assertFalse("his next message, joined to that row", isSteeringText("$tasks\n[End of preserved task list]\n\nHis words"))
+        assertFalse("the same behind a list an older Hermes left open", isSteeringText("$tasks\n\nHis words"))
     }
 
     @Test fun onlyAClosedSegmentOfAHeldPlaceIsHeld() {

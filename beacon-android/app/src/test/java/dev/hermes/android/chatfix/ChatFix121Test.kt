@@ -67,6 +67,8 @@ class ChatFix121Test {
         val released = releaseCutStream(unbound, "")
         assertFalse("the choice leaves no live copy drawn as Working", liveCopyUnbound(released))
         assertEquals("its words are kept", 1, released.raw.rows(UNCONFIRMED_REPLIES).size)
+        val timed = releaseCutStream(unbound.copy(reasoningStartedAt = 10_000, reasoningEndedAt = 12_000), "")
+        assertEquals("the next reply's thinking is timed from its own start", 0L to 0L, timed.reasoningStartedAt to timed.reasoningEndedAt)
         val followed = unbound.copy(streamId = "runtime-2")
         assertEquals("a chat that follows another stream keeps its own", followed, releaseCutStream(followed, "runtime-1"))
     }
@@ -78,7 +80,8 @@ class ChatFix121Test {
     @Test fun oneRuleAsksForTheCardsHermesWaitsOn() {
         val vm = vmSource()
         val look = vm.substring(vm.indexOf("private suspend fun BeaconClient.lookAtTurn("), vm.indexOf("private fun showLostOnOpen("))
-        assertTrue("a look that hears 'waiting' with no card shown asks for the cards", look.contains("it?.second == \"waiting\"") && look.contains("pollPrompts(this, scope, onSource = true)"))
+        assertTrue("a look that hears 'waiting' with no card shown asks for the cards", look.contains("answer?.second == \"waiting\" && _chat.value.approval == null && _chat.value.clarification == null") && look.contains("pollPrompts(this, scope, onSource = true)"))
+        assertTrue("a look that hears 'question' asks for Hermes' restored card even while one shows (r32)", look.contains("if (answer?.second == \"question\" && pollPrompts("))
         assertFalse("rules27c's reset mark is gone", vm.contains("promptsDroppedByReset"))
         assertTrue("a re-subscription after a drop asks only when no card shows (rules27b, kept: the rules27 fixture test needs it)",
             vm.contains("droppedOnce && resumedFrom.isNotBlank() && _chat.value.approval == null && _chat.value.clarification == null"))
@@ -90,7 +93,7 @@ class ChatFix121Test {
         // REVIEW-FIXCHAT-121 P1: and a reconcile (the only time frames were missed), whatever card shows.
         assertTrue("a reconcile reads Hermes' cards", vm.contains("if (event.type == \"state_saved\" && sourceScope == scope) launch { pollPrompts(c, scope) }"))
         // steer-129 part 5: the open's own read is two (a notice's prompt before the look; otherwise after it, on the chat's own socket or a socket of its own).
-        assertEquals("the call sites: a look, a re-subscription after a drop, a reconcile, the open's own read (two), a turn's end, the lost reply's choice", 8,Regex("""\bpollPrompts\(""").findAll(vm).count() - 1)
+        assertEquals("the call sites: a look (and its fresh question look), a re-subscription after a drop, a reconcile, the open's own read (two), a turn's end, the lost reply's choice", 9,Regex("""\bpollPrompts\(""").findAll(vm).count() - 1)
     }
 
     /** Follow-up 1, REVIEW-JOINB-121 P3-4: no code throws "This Hermes can't take this attachment" any more (CHAT replaced it with AttachmentRefused); its checks go. */
@@ -100,13 +103,9 @@ class ChatFix121Test {
         assertEquals("", dev.hermes.android.queuedHoldReason(dev.hermes.android.data.NativeTurnNotSent(retired)))
     }
 
-    /** Follow-up 1, REVIEW-JOINB-121 P3-1: removing a copy forgets its kept files and send record whatever chat is open; only the drain needs the chat open. */
-    @Test fun removingACopyForgetsItsFilesWhicheverChatIsOpen() {
+    /** Follow-up 1, REVIEW-JOINB-121 P3-1: removing a copy lets go of its kept files. */
+    @Test fun removingACopyLetsGoOfItsFiles() {
         val vm = vmSource()
-        val remove = vm.substring(vm.indexOf("fun removeUnresolvedLocalMessage("), vm.indexOf("fun removeConfirmedLocalCopy("))
-        val gate = remove.indexOf("if (removed && sourceScope == scope)")
-        assertTrue("the drain is gated on the open chat", gate > 0 && remove.indexOf("drainQueued", gate) > gate)
-        assertTrue("the kept files and the record go before the gate", remove.indexOf("releaseKeptFiles") in 0 until gate && remove.indexOf("forgetPendingAttachments") in 0 until gate)
         val pending = vm.substring(vm.indexOf("fun removePendingSend()"), vm.indexOf("private suspend fun restoreWithdrawn("))
         assertTrue("Remove this copy lets go of its kept files", pending.contains("releaseKeptFiles(scope, unknown.draft.attachments)"))
     }
@@ -144,8 +143,8 @@ class ChatFix121Test {
 
     /**
      * CHATFIX-121 follow-up 5 (REVIEW-FIXCHAT-121 R2 #9): on a full phone every catch that says a save failed says why ("try again" would fail the same
-     * way): the three in the review (queueOffline, the send-failure save, retainDraftAndLeave) and the same lines in the send's own save, the busy queue
-     * and the steer. A send the full store refused is refused with those words: shown, and never sent again by itself.
+     * way): the three in the review (queueOffline, the send-failure save, retainDraftAndLeave), the same lines in the send's own save, the busy queue,
+     * the steer and the Send at queue row. A send the full store refused is refused with those words: shown, and never sent again by itself.
      */
     @Test fun aSaveThatFailsOnAFullPhoneSaysSo() {
         val full = "Phone storage for drafts is full. Send or clear a draft."
@@ -153,7 +152,7 @@ class ChatFix121Test {
             "Couldn't save the latest change. Your draft stays on this phone.")
         // Every place the view model shows or throws one of these lines; the bare entry in SEND_REFUSALS is a list, not a catch.
         val sites = vmSource().lines().filter { line -> saveLines.any { "\"$it\"" in line } && !line.trimStart().startsWith("\"") }
-        assertEquals("queueOffline, the send's two saves, retainDraftAndLeave, the busy queue and the steer: $sites", 6, sites.size)
+        assertEquals("queueOffline, the send's two saves, retainDraftAndLeave, the message on its way, the busy queue, the steer, Send at and queueSlashAfterLeaving: $sites", 9, sites.size)
         sites.forEach { assertTrue("says the store is full when it is: ${it.trim()}", "if (draftStoreFull(" in it && "DRAFT_STORE_FULL_ERROR else \"" in it) }
         assertTrue("a send the full store refused is refused with its own words",
             dev.hermes.android.refusedWithItsOwnWords(dev.hermes.android.data.NativeTurnNotSent(full, IllegalStateException(full))))

@@ -1,7 +1,6 @@
 package dev.hermes.android.data
 
 import dev.hermes.android.core.copy
-import dev.hermes.android.core.rows
 import dev.hermes.android.core.string
 import org.json.JSONObject
 
@@ -18,7 +17,7 @@ internal const val HISTORY_ALL_LIMIT = "200"
 /** What one single-call History answer means to the drawer. */
 internal sealed interface HistoryAllRead {
     /** Every profile the plugin could read; [missing] is the profiles it refused, as a failed per-profile read would be. */
-    class Rows(val rows: List<JSONObject>, val tag: String, val missing: List<String>, val profiles: List<String>) : HistoryAllRead
+    class Rows(val rows: List<JSONObject>, val tag: String, val missing: List<String>, val profiles: List<String>, val counts: Map<String, Int> = emptyMap()) : HistoryAllRead
     /** 304: this view's rows are still exactly what Hermes would send, so the drawn rows stay and nothing is blanked. */
     data object Unchanged : HistoryAllRead
     /** No such route (older plugin), or an answer this app cannot use: the caller reads one profile at a time instead. */
@@ -41,15 +40,21 @@ internal fun historyAllOutcome(status: Int, body: String, profiles: List<String>
     val answer = runCatching { JSONObject(body) }.getOrNull() ?: return HistoryAllRead.Unsupported
     val listed = answer.optJSONObject("profiles") ?: return HistoryAllRead.Unsupported
     val order = profiles.ifEmpty { listed.keys().asSequence().toList() }
+    val counts = linkedMapOf<String, Int>()
     val rows = buildList {
         for (name in order) {
-            val sessions = listed.optJSONObject(name)?.rows("sessions").orEmpty()
-            addAll(sessions.map { it.copy().put("profile", name) })
+            val sessions = listed.optJSONObject(name)?.optJSONArray("sessions") ?: continue
+            val repeated = counts.put(name, sessions.length()) != null
+            for (index in 0 until sessions.length()) {
+                val row = sessions.optJSONObject(index) ?: continue
+                // Only a repeated profile can hand the same newly parsed row out twice.
+                add((if (repeated) row.copy() else row).put("profile", name))
+            }
         }
     }
     val missing = answer.optJSONArray("missing")?.let { array -> List(array.length()) { array.optString(it) } }.orEmpty()
         .map(String::trim).filter { it.isNotBlank() && (profiles.isEmpty() || it in profiles) }
-    return HistoryAllRead.Rows(rows, tag.ifBlank { answer.string("etag") }, missing, order)
+    return HistoryAllRead.Rows(rows, tag.ifBlank { answer.string("etag") }, missing, order, counts)
 }
 
 /**
@@ -78,5 +83,5 @@ internal fun historyAllForDrawer(read: HistoryAllRead, limit: Int, hiddenSources
         rows.size >= limit && rows.any { !historyDraws(it, hiddenSources) }
     }
     if (cutShort) return HistoryAllRead.Unsupported
-    return HistoryAllRead.Rows(read.rows.filter { historyDraws(it, hiddenSources) }, read.tag, read.missing, read.profiles)
+    return HistoryAllRead.Rows(read.rows.filter { historyDraws(it, hiddenSources) }, read.tag, read.missing, read.profiles, read.counts)
 }

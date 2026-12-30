@@ -35,8 +35,9 @@ class PhoneCalendarEndTest {
     @Test fun anEventWithNoEndShowsItsOneHourEnd() {
         val rig = ready()
         assertEquals("Add 'Dentist' Tue 4 Nov 3:00 PM – 4:00 PM to Personal", prepare(rig, "phone_calendar_create", obj("title" to "Dentist", "start" to start)).card.describe())
-        // Without the calendar lookup (a notification) the span is still whole.
-        assertEquals("Add 'Dentist' Tue 4 Nov 3:00 PM – 4:00 PM", rig.engine.describeQuick("phone_calendar_create", obj("title" to "Dentist", "start" to start)))
+        // Without the calendar lookup (the log line of a request refused for want of a tap) the span is still whole.
+        runBlocking { rig.engine.run("phone_calendar_create", obj("title" to "Dentist", "start" to start), PhoneOrigin.LiveCall, null) }
+        assertEquals("Add 'Dentist' Tue 4 Nov 3:00 PM – 4:00 PM", rig.log.entries.last().line.text())
     }
 
     @Test fun anEndOnAnotherDayNamesTheDay() {

@@ -35,6 +35,10 @@ class UpdateRefreshTest {
     private val older = Build("1.1.11", 1111, 2048, 251)
     private val newer = Build("1.1.12", 1112, 3072, 241)
     private lateinit var dir: File
+    // 279: every release these tests serve is signed by Beacon's release key, and the metadata names the commit the tag names.
+    private val keys = java.security.KeyPairGenerator.getInstance("RSA").apply { initialize(2048) }.generateKeyPair()
+    private fun signed(bytes: ByteArray) = java.security.Signature.getInstance("SHA256withRSA").run { initSign(keys.private); update(bytes); sign() }
+    private val commitSha = "0123456789abcdef0123456789abcdef01234567"
 
     @Before fun start() {
         server.dispatcher = object : Dispatcher() {
@@ -45,9 +49,10 @@ class UpdateRefreshTest {
         }
         server.start()
         dir = Files.createTempDirectory("beacon-refresh-test").toFile()
+        ReleaseSigner.key = keys.public
     }
 
-    @After fun stop() { server.shutdown(); dir.deleteRecursively() }
+    @After fun stop() { ReleaseSigner.key = null; server.shutdown(); dir.deleteRecursively() }
 
     private fun source(base: String = server.url("/").toString().trimEnd('/'), host: String = server.hostName) =
         GitHubReleases(OkHttpClient(), base, "xploit9/beacon", "Beacon-Test", setOf(host), false)
@@ -58,14 +63,15 @@ class UpdateRefreshTest {
     private fun publish(build: Build, etag: String) {
         val metadata = JSONObject().put("package_name", "dev.hermes.android.stable").put("version_name", build.name).put("version_code", build.code)
             .put("artifact_filename", "Beacon-${build.name}.apk").put("size_bytes", build.apk.size).put("sha256", build.sha)
-            .put("certificate_sha256", "a".repeat(64)).put("plugin_version", build.name)
+            .put("certificate_sha256", "a".repeat(64)).put("plugin_version", build.name).put("plugin_commit", commitSha)
         val announcement = JSONObject().put("tag_name", "v${build.name}").put("draft", false).put("prerelease", false).put("body", "").put("published_at", "2026-10-27T09:00:00Z")
-            .put("assets", JSONArray(listOf(asset("Beacon-${build.name}.json"), asset("Beacon-${build.name}.apk", build.apk.size))))
+            .put("assets", JSONArray(listOf(asset("Beacon-${build.name}.json"), asset("Beacon-${build.name}.json.sig"), asset("Beacon-${build.name}.apk", build.apk.size))))
         routes[latestPath] = { MockResponse().setBody(announcement.toString()).setHeader("ETag", etag) }
         routes["/dl/Beacon-${build.name}.json"] = { MockResponse().setBody(metadata.toString()) }
+        routes["/dl/Beacon-${build.name}.json.sig"] = { MockResponse().setBody(Buffer().write(signed(metadata.toString().toByteArray()))) }
         routes["/dl/Beacon-${build.name}.apk"] = { MockResponse().setBody(Buffer().write(build.apk)) }
         // The check also asks which commit the tag names; the plugin install pins it, so a tap never asks again.
-        routes["/repos/xploit9/beacon/commits/v${build.name}"] = { MockResponse().setBody("0123456789abcdef0123456789abcdef01234567") }
+        routes["/repos/xploit9/beacon/commits/v${build.name}"] = { MockResponse().setBody(commitSha) }
     }
 
     /** The check's own mapping: a 304 stands for the stored release, anything else is what GitHub now calls latest. */

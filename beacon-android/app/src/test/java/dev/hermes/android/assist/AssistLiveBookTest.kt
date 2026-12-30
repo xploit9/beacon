@@ -16,7 +16,7 @@ class AssistLiveBookTest {
         val book = AssistLiveBook()
         book.shown(); book.requested()
         // Back, the orb or a swipe down while the ask still waited for the chat: no call exists, so nothing is left to cancel.
-        assertTrue(book.end())
+        book.end()
         assertEquals(LiveActive.Other, book.callActive(startedAt = 9_000))
         assertEquals(LiveActive.Other, book.callActive(startedAt = 9_500))
     }
@@ -24,7 +24,7 @@ class AssistLiveBookTest {
     @Test fun aCloseWhileTheCallIsStartingEndsThatCallAndOnlyThat() {
         val book = AssistLiveBook()
         book.shown(); book.requested(); book.launched(at = 1_000)
-        assertTrue(book.end())
+        book.end()
         assertEquals("the call this start produced", LiveActive.HangUp, book.callActive(startedAt = 1_200))
         assertEquals("a later, unrelated call", LiveActive.Other, book.callActive(startedAt = 9_000))
     }
@@ -70,7 +70,7 @@ class AssistLiveBookTest {
         assertEquals(LiveActive.Adopted, book.callActive(startedAt = 1_100))
         assertTrue(book.here); assertFalse(book.wanted)
         assertTrue(book.closing())
-        assertFalse("nothing was still starting", book.end())
+        book.end()
         assertFalse(book.closing())
         assertEquals(LiveActive.Other, book.callActive(startedAt = 9_000))
     }

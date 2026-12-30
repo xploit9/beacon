@@ -36,15 +36,15 @@ class OwnerVaultLiveTest {
                 check(items().none { it.label.startsWith(labelPrefix) })
                 compose.runOnIdle { vm.tab("Chat") }
                 compose.onNodeWithTag("navigation-toggle").performClick()
-                if (compose.onAllNodesWithTag("navigation-vault").fetchSemanticsNodes().isEmpty()) compose.onNodeWithTag("navigation-more").performClick()
                 compose.onNodeWithTag("navigation-vault").performClick()
                 await { vm.ui.value.tab == "More" && vm.ui.value.morePage == "Vault" }
                 compose.onNodeWithTag("vault-page").assertExists()
                 val language = nativeLanguageFor(compose.activity.resources.configuration.locales[0])
-                val dictionary = if (language == "en") JSONObject() else app.readTranslations().optJSONObject(language) ?: JSONObject()
+                val dictionary = if (language == "en") JSONObject() else app.readTranslations(language)
                 val addLogin = translateUi(dictionary, "Add login")
-                await { compose.onAllNodesWithText(addLogin).fetchSemanticsNodes().isNotEmpty() }
-                compose.onNodeWithText(addLogin).performScrollTo().performClick()
+                await { compose.onAllNodesWithTag("vault-add").fetchSemanticsNodes().isNotEmpty() }
+                compose.onNodeWithTag("vault-add").performClick()
+                compose.onNodeWithText(addLogin).performClick()
                 compose.onNodeWithTag("vault-field:site").assertExists()
                 compose.onNodeWithText(translateUi(dictionary, "Cancel")).performClick()
                 await { compose.onAllNodesWithTag("vault-field:site").fetchSemanticsNodes().isEmpty() }
@@ -52,7 +52,8 @@ class OwnerVaultLiveTest {
                 mark("X-01", "vault_form_cancel", "passed")
 
                 val qaEmail = "qa" + 64.toChar() + "example.invalid"
-                compose.onNodeWithText(addLogin).performScrollTo().performClick()
+                compose.onNodeWithTag("vault-add").performClick()
+                compose.onNodeWithText(addLogin).performClick()
                 compose.onNodeWithTag("vault-field:site").performTextInput(site)
                 compose.onNodeWithTag("vault-field:identifier").performScrollTo().performTextInput(qaEmail)
                 compose.onNodeWithTag("vault-field:password").performScrollTo().performTextInput("qa-synthetic-only")

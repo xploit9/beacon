@@ -5,20 +5,14 @@ import org.junit.Assert.*
 import org.junit.Test
 
 class UxComponentsTest {
-    @Test fun tilesFillTwoColumnsInFourPairs() {
-        assertEquals(
-            listOf(listOf("Skills", "Vault"), listOf("Cron", "Files"), listOf("Projects", "Bots"), listOf("Kanban", "Settings")),
-            navigationRows(2),
-        )
-        assertEquals(2, navigationRows(4).size)
-        assertEquals(navigationTiles, navigationRows(4).flatten())
+    @Test fun theDrawerHasFiveTilesInOneOrder() {
+        assertEquals(listOf("Vault", "Schedules", "Bots", "Kanban", "Settings"), navigationTiles)
+        assertEquals(navigationTiles, navigationTilesFor(false))
     }
 
-    @Test fun theCronTileReadsSchedulesAndKeepsItsName() {
-        assertEquals("Schedules", navigationLabel("Cron"))
-        assertEquals("Files", navigationLabel("Files"))
-        // The test tag and the route come from the name, so they stay "cron".
-        assertEquals(NavigationRoute("Tasks"), navigationRoute("Cron"))
+    @Test fun theSchedulesTileKeepsTheCronCompatibilityRoute() {
+        assertEquals(NavigationRoute("Tasks", tasksTab = "Schedules"), navigationRoute("Cron"))
+        assertEquals(NavigationRoute("Tasks", tasksTab = "Board"), navigationRoute("Kanban"))
     }
 
     @Test fun inlineCodeTakesTheThemedBackground() {

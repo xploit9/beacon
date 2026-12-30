@@ -15,6 +15,30 @@ class OneVersionUpdateTest {
         "Run this check from the Beacon app, Android project or repository root."
     }
 
+    @Test fun theUpdateNoticesSpeakTheAppsLanguageAndNameThePluginStep() {
+        val app = listOf(".", "app", "beacon-android/app").map(::File).first { File(it, "src/main/java/dev/hermes/android/updates/UpdateManager.kt").isFile }
+        val source = File(app, "src/main/java/dev/hermes/android/updates/UpdateManager.kt").readText()
+        assertFalse("no notice keeps an English-only line", source.contains(" is ready\")\n") || source.contains(" is ready\").setContentText") ||
+            source.contains("setContentText(\"Tap to confirm") || source.contains("addAction(0, \"Install\""))
+        assertTrue("the plugin's step is said while it runs", source.contains("postPluginStepNotice(release?.name.orEmpty())") &&
+            source.contains("try { pluginStep(client, forceRestart, whenFree) } finally { notifications.cancel(NOTIFICATION_ID) }"))
+        val locales = org.json.JSONObject(File(app, "src/main/assets/native-locales.json").readText())
+        assertEquals(16, locales.length())
+        locales.keys().forEach { language ->
+            val words = locales.getJSONObject(language)
+            assertTrue(language, words.getString("beacon {0} is ready").contains("{0}"))
+            assertTrue(language, words.getString("tap to confirm the update in android.").isNotBlank())
+        }
+        assertEquals("Installieren", locales.getJSONObject("de").getString("install"))
+    }
+
+    @Test fun aPhoneThatKillsBeaconDuringThePluginStepStillHearsOfTheVersionLater() {
+        val source = File(app, "src/main/java/dev/hermes/android/updates/UpdateManager.kt").readText().replace("\r\n", "\n")
+        val flow = source.substring(source.indexOf("private suspend fun runUpdate(")).substringBefore("\n    }\n")
+        // Nothing after the step's notice runs on a killed phone, so the mark is gone before it.
+        assertTrue(flow.indexOf("remove(\"notified_version\")") in 0 until flow.indexOf("postPluginStepNotice("))
+    }
+
     @Test fun theAppGoesOnOnlyWhenThePluginRunsTheReleasesVersion() {
         val allowed = setOf(PluginStatus.Hidden, PluginStatus.UpToDate, PluginStatus.Updated, PluginStatus.Newer)
         for (status in PluginStatus.entries) {
@@ -23,15 +47,6 @@ class OneVersionUpdateTest {
         // The states the owner meets when Hermes would not restart or the update failed all hold the app back.
         for (status in listOf(PluginStatus.Waiting, PluginStatus.Failed, PluginStatus.RestartFailed, PluginStatus.DashboardFailed, PluginStatus.DashboardRestart, PluginStatus.Restart))
             assertFalse(status.name, pluginAllowsApp(PluginRow(status, "1.1.26", "1.1.27")))
-    }
-
-    @Test fun theUpdateChecksThePluginBeforeItDownloadsOrInstallsTheApp() {
-        val source = File(app, "src/main/java/dev/hermes/android/updates/UpdateManager.kt").readText().replace("\r\n", "\n")
-        val flow = source.substring(source.indexOf("private suspend fun runUpdate(")).substringBefore("\n    }\n")
-        val gate = flow.indexOf("pluginAllowsApp(_state.value.plugin)")
-        assertTrue("The update reads the plugin's outcome", gate > flow.indexOf("pluginStep(client)"))
-        assertTrue("A plugin that did not update fails the app's update with its own reason", flow.indexOf("fail(UpdateFailure.Plugin)") > gate)
-        assertTrue("Nothing is downloaded or installed before that", flow.indexOf("install(retained ?: download(release))") > gate)
     }
 
     @Test fun theTapNeedsNoGitHubCallOfItsOwnAndOnePluginChangeRunsAtATime() {

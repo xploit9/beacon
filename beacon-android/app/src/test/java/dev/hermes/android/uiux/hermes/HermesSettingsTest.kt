@@ -1,15 +1,14 @@
 package dev.hermes.android.uiux.hermes
 
 import dev.hermes.android.ui.ProfileApprovalChoices
-import dev.hermes.android.ui.ProfileModelsCollapsed
 import dev.hermes.android.ui.SettingsStatus
 import dev.hermes.android.ui.ToolPill
 import dev.hermes.android.ui.ToolPillKind
 import dev.hermes.android.ui.approvalChoiceLabel
 import dev.hermes.android.ui.normalized
 import dev.hermes.android.ui.profileApprovalsOff
-import dev.hermes.android.ui.profileModelOptionId
-import dev.hermes.android.ui.profileModelsMatching
+import dev.hermes.android.ui.profileModelCatalogFromOptions
+import dev.hermes.android.ui.profileListedModelProvider
 import dev.hermes.android.ui.toolRowPill
 import org.json.JSONObject
 import org.junit.Assert.assertEquals
@@ -46,18 +45,17 @@ class HermesSettingsTest {
         assertEquals(listOf("Ask for risky ones", "Hermes decides"), ProfileApprovalChoices.map(::approvalChoiceLabel))
     }
 
-    @Test fun modelSearchMatchesProviderOrModelAnywhereAndShowsRepeatsOnce() {
+    @Test fun theProfileModelCatalogueShowsRepeatsOnceAndCanRecogniseAnUnlistedPick() {
         val models = listOf("openai" to "gpt-5", "anthropic" to "claude-sonnet", "openai" to "gpt-5", "local" to "llama")
-        assertEquals(listOf("openai" to "gpt-5", "anthropic" to "claude-sonnet", "local" to "llama"), profileModelsMatching(models, ""))
-        assertEquals(listOf("openai" to "gpt-5"), profileModelsMatching(models, "OPENAI"))
-        assertEquals(listOf("anthropic" to "claude-sonnet"), profileModelsMatching(models, "claude"))
-        assertEquals(listOf("anthropic" to "claude-sonnet"), profileModelsMatching(models, "anthropic claude"))
-        assertEquals(emptyList<Pair<String, String>>(), profileModelsMatching(models, "nothing like this"))
-    }
-
-    @Test fun aModelCardKeepsTheProviderAndModelApartEvenWhenTheModelHasAColon() {
-        assertEquals("openai:gpt-5", profileModelOptionId("openai", "gpt-5"))
-        assertTrue("A long catalog starts collapsed", ProfileModelsCollapsed in 4..12)
+        val groups = profileModelCatalogFromOptions(models)
+        assertEquals(listOf("openai", "anthropic", "local"), groups.map { it.getString("provider_id") })
+        assertEquals(listOf("gpt-5"), groups.first().getJSONArray("models").let { (0 until it.length()).map { i -> it.getJSONObject(i).getString("id") } })
+        groups.first().put("aliases", org.json.JSONArray().put("openai-legacy"))
+        assertEquals("openai", profileListedModelProvider(groups, "openai", "gpt-5"))
+        assertEquals("openai", profileListedModelProvider(groups, "openai-legacy", "gpt-5"))
+        assertEquals("openai", profileListedModelProvider(groups, "", "gpt-5"))
+        assertEquals("", profileListedModelProvider(groups, "openai", "missing-model"))
+        assertEquals("", profileListedModelProvider(groups + profileModelCatalogFromOptions(listOf("other" to "gpt-5")), "missing-provider", "gpt-5"))
     }
 
     @Test fun everyWordTheseFourPagesAddedHasAnEntryInAllFifteenOtherLanguages() {
@@ -67,8 +65,10 @@ class HermesSettingsTest {
         val catalog = JSONObject(File(app, "src/main/assets/native-locales.json").readText(Charsets.UTF_8))
         val added = listOf(
             "Your profiles", "Couldn't load approvals", "Approvals off", "No purpose", "Active", "Default model", "Instructions", "No instructions", "For this profile", "Behavior",
-            "Use a model ID", "Hide model ID", "Test", "Test failed", "Chat commands", "Saved for new chats", "From {0}", "1 tool", "{0} tools", "No MCP servers",
-            "Add servers on your computer", "Set up a provider on your computer", "Couldn't refresh", "More models ({0})", "Default model saved for new chats.",
+            // 433 removed the "Saved for new chats" notices and their words with them.
+            "Use a model ID", "Hide model ID", "Test", "Test failed", "Chat commands", "From {0}", "1 tool", "{n} tools", "No MCP servers",
+            // Row 462 replaced "Set up a provider on your computer" with the "Add a provider" link, which leads there on the phone.
+            "Add servers on your computer", "Add a provider", "Couldn't refresh", "More models ({0})",
         )
         val languages = catalog.keys().asSequence().filter { it != "en" }.toList()
         assertEquals(15, languages.size)
@@ -76,7 +76,8 @@ class HermesSettingsTest {
         assertEquals("Untranslated: $missing", emptyList<String>(), missing)
         // A placeholder survives translation, or the count or plugin name would never appear.
         languages.forEach { language ->
-            listOf("From {0}", "{0} tools", "More models ({0})").forEach { assertTrue("$language $it", catalog.getJSONObject(language).getString(normalized(it)).contains("{0}")) }
+            listOf("From {0}", "More models ({0})").forEach { assertTrue("$language $it", catalog.getJSONObject(language).getString(normalized(it)).contains("{0}")) }
+            assertTrue("$language {n} tools", catalog.getJSONObject(language).getString("{n} tools").contains("{n}"))
         }
     }
 }

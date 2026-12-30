@@ -8,16 +8,22 @@ import android.os.Vibrator
 import android.os.VibrationEffect
 import androidx.core.app.NotificationCompat
 import dev.hermes.android.core.digest
+import dev.hermes.android.storageFailures
 import dev.hermes.android.BeaconApplication
+import dev.hermes.android.push.BEACON_NOTICE_GOLD
+import dev.hermes.android.push.noticeBadgeIcon
+import dev.hermes.android.data.releaseLogCause
 import dev.hermes.android.push.incomingCallCardOptions
 import dev.hermes.android.push.incomingCallChannel
+import dev.hermes.android.push.notificationStorage
+import dev.hermes.android.push.quietly
 import dev.hermes.android.push.incomingCallMayAlert
 import dev.hermes.android.push.incomingCallMayVibrate
 import kotlinx.coroutines.*
 
 /** Keeps the phone-call foreground slot and deadline; Android's call channel owns the ringtone. Never opens the microphone. */
 class IncomingRingtoneService : Service() {
-    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
+    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate + storageFailures)
     private var vibrating = false
     private val vibrator get() = getSystemService(Vibrator::class.java)
     @Volatile private var source = ""
@@ -32,15 +38,18 @@ class IncomingRingtoneService : Service() {
         event = intent?.getStringExtra("push_event").orEmpty()
         val app = application as BeaconApplication
         val manager = getSystemService(NotificationManager::class.java)
-        val invite = app.push.ringingInvitation(source, event) ?: return stopWithoutRinging(manager, startId)
+        val invite = notificationStorage { app.push.ringingInvitation(source, event) } ?: return stopWithoutRinging(manager, startId)
         val audio = getSystemService(AudioManager::class.java)
         if (!callbackMayAlert(app.calls.state.value.active, audio.mode == AudioManager.MODE_NORMAL) || suppressed(source, event)) {
             return stopWithoutRinging(manager, startId)
         }
         val posted = intent?.getParcelableExtra<Notification>("notification") ?: return stopWithoutRinging(manager, startId)
         val duration = invite.ringDurationMillis()
-        if (duration <= 0) { app.push.expireInvitation(source, event); return stopWithoutRinging(manager, startId) }
-        val channel = manager.getNotificationChannel(incomingCallChannel(manager))
+        if (duration <= 0) {
+            notificationStorage { app.push.expireInvitation(source, event) }
+            return stopWithoutRinging(manager, startId)
+        }
+        val channel = manager.getNotificationChannel(incomingCallChannel(manager, app))
         val alert = posted.group != "silent" && incomingCallMayAlert(
             activeCall = app.calls.state.value.active,
             audioModeNormal = audio.mode == AudioManager.MODE_NORMAL,
@@ -57,16 +66,18 @@ class IncomingRingtoneService : Service() {
             .setCategory(options.category)
             .setTimeoutAfter(options.timeoutAfterMillis)
             .setOnlyAlertOnce(options.onlyAlertOnce)
-            .setSilent(options.silent)
+            .quietly(options.silent)
         if (!options.fullScreenIntent) builder.setFullScreenIntent(null, false)
         val notification = builder.build().apply {
             this.flags = if (options.insistent) this.flags or Notification.FLAG_INSISTENT else this.flags and Notification.FLAG_INSISTENT.inv()
         }
         try { startForeground(42, notification, android.content.pm.ServiceInfo.FOREGROUND_SERVICE_TYPE_PHONE_CALL) }
         catch (error: RuntimeException) {
-            android.util.Log.w("BeaconRinging", "Phone-call foreground launch rejected; retaining the call card", error)
-            try { manager.notify("$source\u0000$event".digest(), 2, notification) } catch (_: SecurityException) { }
-            stopSelf(); return START_NOT_STICKY
+            android.util.Log.w("BeaconRinging", "Phone-call foreground launch rejected; retaining the call card: " + releaseLogCause(error))
+            try { manager.notify("$source\u0000$event".digest(), 2, notification) }
+            catch (_: RuntimeException) { }
+            finally { stopSelf(startId) }
+            return START_NOT_STICKY
         }
         active?.takeIf { it !== this }?.stopSelf()
         active = this
@@ -79,7 +90,7 @@ class IncomingRingtoneService : Service() {
                         !suppressed(source, event) && app.push.invitation(source, event) == invite) {
                         val audioNow = getSystemService(AudioManager::class.java)
                         if (!callbackMayAlert(app.calls.state.value.active, audioNow.mode == AudioManager.MODE_NORMAL)) break
-                        val currentChannel = manager.getNotificationChannel(incomingCallChannel(manager))
+                        val currentChannel = manager.getNotificationChannel(incomingCallChannel(manager, app))
                         val mayVibrate = incomingCallMayVibrate(
                             notificationSilent = options.silent,
                             notificationsEnabled = manager.areNotificationsEnabled(),
@@ -95,11 +106,13 @@ class IncomingRingtoneService : Service() {
                     }
                 }
             } catch (error: CancellationException) { throw error }
-            catch (error: RuntimeException) { android.util.Log.w("BeaconRinging", "Incoming call alert unavailable", error) }
+            catch (error: RuntimeException) { android.util.Log.w("BeaconRinging", "Incoming call alert unavailable: " + releaseLogCause(error)) }
             finally {
-                vibrator.cancel(); vibrating = false
-                app.push.expireInvitation(invite.source, invite.event)
-                stopSelf(startId)
+                try {
+                    try { vibrator.cancel() } catch (error: RuntimeException) { dev.hermes.android.reportLocalFailure(error, announce = false) }
+                    vibrating = false
+                    notificationStorage { app.push.expireInvitation(invite.source, invite.event) }
+                } finally { stopSelf(startId) }
             }
         }
         return START_NOT_STICKY
@@ -108,9 +121,9 @@ class IncomingRingtoneService : Service() {
     /** Every startForegroundService() start must reach startForeground() before the service stops, or Android crashes the app. */
     private fun stopWithoutRinging(manager: NotificationManager, startId: Int): Int {
         try {
-            startForeground(42, NotificationCompat.Builder(this, incomingCallChannel(manager)).setSmallIcon(dev.hermes.android.R.drawable.ic_beacon_notification)
-                .setSilent(true).build(), android.content.pm.ServiceInfo.FOREGROUND_SERVICE_TYPE_PHONE_CALL)
-        } catch (error: RuntimeException) { android.util.Log.w("BeaconRinging", "Phone-call foreground launch rejected while stopping", error) }
+            startForeground(42, NotificationCompat.Builder(this, incomingCallChannel(manager, this)).setSmallIcon(noticeBadgeIcon("incoming_call")).setColor(BEACON_NOTICE_GOLD)
+                .quietly().build(), android.content.pm.ServiceInfo.FOREGROUND_SERVICE_TYPE_PHONE_CALL)
+        } catch (error: RuntimeException) { android.util.Log.w("BeaconRinging", "Phone-call foreground launch rejected while stopping: " + releaseLogCause(error)) }
         // A newer queued start keeps the service; it replaces or removes this silent placeholder.
         stopSelf(startId)
         return START_NOT_STICKY

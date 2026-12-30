@@ -1,5 +1,12 @@
 package dev.hermes.android.ui
 
+import dev.hermes.android.Message
+import dev.hermes.android.core.automaticTurnText
+import dev.hermes.android.headline
+import dev.hermes.android.queuedBehindAnotherTurn
+import dev.hermes.android.isNoteCompletion
+import dev.hermes.android.data.failureWords
+
 // Tool-state rules adapted from Hermes Relay (MIT; see licenses/Hermes-Relay-MIT.txt):
 // ToolProgressCard.isDetachedDelegationDispatch.
 // Pure functions only, so they run as plain JVM unit tests.
@@ -14,9 +21,36 @@ internal fun initialConversationPosition(ids: List<String>, anchorId: String, in
     return (anchoredIndex(ids, anchorId, index) ?: 0) to offset.coerceAtLeast(0)
 }
 
+private const val AFTER_ROW = "after:"
+
+/** The id a place in row [index] is saved with. The reply being written has none yet, and Hermes names the run after the chat, not the reply: the saved row before it tells it from the next one. */
+internal fun placeId(ids: List<String>, index: Int): String = ids.getOrNull(index) ?: ids.lastOrNull()?.let { AFTER_ROW + it }.orEmpty()
+
+internal fun isAfterRow(anchorId: String): Boolean = anchorId.startsWith(AFTER_ROW)
+
+internal fun readingAnchorId(id: String, uid: String, keyForUid: (String) -> String?): String {
+    val key = uid.takeIf(String::isNotBlank)?.let(keyForUid) ?: return id
+    return if (isAfterRow(id)) AFTER_ROW + key else key
+}
+
 /** Durable id wins over the saved index, which only covers a removed anchor. Null when there is nothing to anchor to. */
-internal fun anchoredIndex(ids: List<String>, anchorId: String, index: Int): Int? =
-    if (ids.isEmpty()) null else ids.indexOf(anchorId).takeIf { it >= 0 } ?: index.coerceIn(0, ids.lastIndex)
+internal fun anchoredIndex(ids: List<String>, anchorId: String, index: Int): Int? {
+    if (ids.isEmpty()) return null
+    val row = ids.indexOf(anchorId.removePrefix(AFTER_ROW))
+    return when {
+        !isAfterRow(anchorId) -> if (row >= 0) row else index.coerceIn(0, ids.lastIndex)
+        row in 0 until ids.lastIndex -> row + 1
+        else -> index.coerceAtLeast(if (row < 0) 0 else ids.size)
+    }
+}
+
+/** A place in the reply being written is held only while that reply runs ([replyRuns]); saved, it can be several rows. */
+internal fun holdsPlace(ids: List<String>, anchorId: String, replyRuns: Boolean): Boolean =
+    anchorId.isNotBlank() && (!isAfterRow(anchorId) || replyRuns && anchorId == placeId(ids, ids.size))
+
+/** Where Find stands, counted from the newest of [matches]: at the match it [shown], which a reply saved meanwhile moves one further, else at the place it had. */
+internal fun findPosition(matches: List<String>, shown: Pair<String, Int>): Int =
+    matches.indexOf(shown.first).takeIf { it >= 0 }?.let { matches.lastIndex - it } ?: shown.second.coerceIn(0, matches.lastIndex.coerceAtLeast(0))
 
 /** A reader of older messages is never pulled to the tail; only a follower is. */
 internal fun followsTail(userAtTail: Boolean, autoFollowSetting: Boolean, hasSavedAnchor: Boolean): Boolean =
@@ -58,17 +92,33 @@ internal fun isInterruptedToolResult(result: String?): Boolean {
 }
 
 /**
+ * Row 185: the evidence of a stop that survives in a bounded preview, where the marker line was cut off. Hermes keeps
+ * `"status": "interrupted"` in `execute_code`'s result and `exit_code` 130 in a terminal's; `-1` is never used, because
+ * Hermes also gives it for a timeout and a crash (tools/code_kernel.py:1012, 1033). The whole text corrects the card once read.
+ */
+internal fun isCutInterruptedToolResult(name: String, result: String?): Boolean {
+    val envelope = result?.trimStart()?.takeIf { it.startsWith("{") }?.let { runCatching { org.json.JSONObject(it) }.getOrNull() } ?: return false
+    return when (name) {
+        "execute_code" -> envelope.optString("status").trim().lowercase() == "interrupted"
+        "terminal" -> (envelope.opt("exit_code") as? Number)?.toInt() == 130
+        else -> false
+    }
+}
+
+/**
  * [result] is the terminal `result`/`output` only, never a partial preview. [explicitCompletion] is true when the
- * native payload carried a terminal marker (a `result` or `is_error` field, even if the result is empty).
+ * native payload carried a terminal marker (a `result` or `is_error` field, even if the result is empty). [cut] says
+ * [result] is a bounded preview, whose own fields can still say the call was stopped.
  *
  * Terminal evidence and errors win over a stale `running`/`generating` status, because the same-id completion is
  * merged into the start event without clearing it. Without terminal evidence, `running`/`generating` only shows
  * while the turn is [streaming] (a live call, or a stored call of the turn running now: [runningTurnMessageIds]); a call of a turn that is over is NoResult, never running and never success.
  */
-internal fun toolOutcome(name: String, status: String, isError: Boolean, result: String?, explicitCompletion: Boolean, streaming: Boolean): ToolOutcome {
+internal fun toolOutcome(name: String, status: String, isError: Boolean, result: String?, explicitCompletion: Boolean, streaming: Boolean, cut: Boolean = false): ToolOutcome {
     val state = status.trim().lowercase()
     return when {
         isInterruptedToolResult(result) -> ToolOutcome.Stopped
+        cut && isCutInterruptedToolResult(name, result) -> ToolOutcome.Stopped
         isError || state in failedStates -> ToolOutcome.Failed
         state in doneStates || explicitCompletion || !result.isNullOrBlank() -> if (isDetachedDispatch(name, result)) ToolOutcome.Dispatched else ToolOutcome.Completed
         !streaming -> ToolOutcome.NoResult
@@ -81,10 +131,11 @@ internal fun toolOutcome(name: String, status: String, isError: Boolean, result:
  * The saved messages that belong to the turn running now: from the last message that begins a turn to the end (a "[System: ...]" note and a steer the person typed continue a turn, they do not begin
  * another), and only while [turnRunning], the signal Stop shows. A stored tool call of such a message that has no result reads Running, as its live twin does. An earlier turn's call, and every call
  * once the turn has ended, keeps "No result recorded". Like core.runningTurnMessages, with no message that begins a turn the whole chat is the turn.
+ * A message just sent ([sent], still the phone's own copy) begins its turn too, so the answer above it stays a finished one.
  */
-internal fun runningTurnMessageIds(messages: List<dev.hermes.android.Message>, turnRunning: Boolean): Set<String> =
+internal fun runningTurnMessageIds(messages: List<dev.hermes.android.Message>, turnRunning: Boolean, sent: List<dev.hermes.android.core.QueuedMessage> = emptyList()): Set<String> =
     if (!turnRunning) emptySet()
-    else messages.drop(messages.indexOfLast { it.role == "user" && it.displayKind != "steer" && !dev.hermes.android.core.isSteeringText(it.text) }.coerceAtLeast(0)).map { it.id }.toSet()
+    else dev.hermes.android.chatTimelineMessages(messages, sent.filterNot { isSteerMessage(it) || it.queuedBehindAnotherTurn() }).let { rows -> rows.drop(rows.indexOfLast { it.isNoteCompletion || it.role == "user" && it.displayKind != "steer" && !dev.hermes.android.core.isSteeringText(it.text) }.coerceAtLeast(0)) }.map { it.id }.toSet()
 
 internal fun toolOutcomeLabel(outcome: ToolOutcome): String = when (outcome) {
     ToolOutcome.Preparing -> "Preparing"
@@ -127,10 +178,17 @@ internal fun nativeDateTimePattern(
     best(locale, (if (withWeekday) "EEE" else "") + (if (withYear) "y" else "") + "MMMd" + (if (is24Hour) "Hm" else "hm"))?.takeIf { it.isNotBlank() }
         ?: ((if (withWeekday) "EEE, " else "") + "MMM d" + (if (withYear) ", yyyy" else "") + ", " + (if (is24Hour) "HH:mm" else "h:mm a"))
 
+private data class MessageClockKey(val millis: Long, val zone: java.util.TimeZone, val locale: java.util.Locale, val is24Hour: Boolean)
+private val messageClockLabels = ByteBudgetLru<MessageClockKey, String>(512L shl 10)
+
 /** Like Relay's message and tool timestamps, in the phone's clock; null when no time was recorded. */
-internal fun messageTimeLabel(epoch: Long, zone: java.util.TimeZone = java.util.TimeZone.getDefault(), locale: java.util.Locale = java.util.Locale.getDefault(), is24Hour: Boolean = false): String? {
+internal fun messageTimeLabel(epoch: Long, zone: java.util.TimeZone = java.util.TimeZone.getDefault(), locale: java.util.Locale, is24Hour: Boolean = false): String? {
     val millis = epochMillis(epoch).takeIf { it > 0 } ?: return null
-    return java.text.SimpleDateFormat(nativeClockPattern(locale, is24Hour), locale).also { it.timeZone = zone }.format(java.util.Date(millis))
+    val key = MessageClockKey(millis, zone.clone() as java.util.TimeZone, locale, is24Hour)
+    messageClockLabels.get(key)?.let { return it }
+    val label = java.text.SimpleDateFormat(nativeClockPattern(locale, is24Hour), locale).also { it.timeZone = key.zone }.format(java.util.Date(millis))
+    messageClockLabels.put(key, label, 192L + 2L * label.length)
+    return label
 }
 
 /** The native `duration_s` as recorded; null when absent, negative or not finite. */
@@ -140,7 +198,7 @@ internal fun toolDurationLabel(durationSeconds: Double?): String? =
 private val whitespaceRun = Regex("\\s+")
 
 /** First [count] chars, backing off one so a surrogate pair (emoji) is never split. */
-private fun String.takeWholeChars(count: Int): String {
+internal fun String.takeWholeChars(count: Int): String {
     var end = count.coerceIn(0, length)
     if (end in 1 until length && this[end - 1].isHighSurrogate() && this[end].isLowSurrogate()) end--
     return substring(0, end)
@@ -168,19 +226,22 @@ internal fun quoteExcerpt(text: String, max: Int = 240): String {
 /** The composer after quoting: a plain Markdown quote above the draft, readable by every Hermes client. */
 internal fun quotedDraft(excerpt: String, draft: String): String = "> $excerpt\n\n$draft"
 
-private fun dayNumber(millis: Long, zone: java.util.TimeZone): Int =
-    java.util.Calendar.getInstance(zone).apply { timeInMillis = millis }.let { it.get(java.util.Calendar.YEAR) * 1000 + it.get(java.util.Calendar.DAY_OF_YEAR) }
+private fun java.util.Calendar.dayNumber(): Int = get(java.util.Calendar.YEAR) * 1000 + get(java.util.Calendar.DAY_OF_YEAR)
 
 /** Divider labels for the first message of each day (Today, Yesterday or the date); a message without a time starts no day. */
-internal fun messageDayStarts(times: List<Pair<String, Long>>, now: Long = System.currentTimeMillis(), zone: java.util.TimeZone = java.util.TimeZone.getDefault(), locale: java.util.Locale = java.util.Locale.getDefault()): Map<String, String> {
-    val today = dayNumber(now, zone)
-    val yesterday = dayNumber(java.util.Calendar.getInstance(zone).apply { timeInMillis = now; add(java.util.Calendar.DAY_OF_YEAR, -1) }.timeInMillis, zone)
+internal fun messageDayStarts(times: List<Pair<String, Long>>, now: Long = System.currentTimeMillis(), zone: java.util.TimeZone = java.util.TimeZone.getDefault(), locale: java.util.Locale): Map<String, String> {
+    val calendar = java.util.Calendar.getInstance(zone).apply { timeInMillis = now }
+    val today = calendar.dayNumber()
+    calendar.add(java.util.Calendar.DAY_OF_YEAR, -1)
+    val yesterday = calendar.dayNumber()
     val year = today / 1000
+    val formats = mutableMapOf<Boolean, java.text.SimpleDateFormat>()
     var last = -1
     val starts = linkedMapOf<String, String>()
     for ((id, epoch) in times) {
         val millis = epochMillis(epoch).takeIf { it > 0 } ?: continue
-        val day = dayNumber(millis, zone)
+        calendar.timeInMillis = millis
+        val day = calendar.dayNumber()
         if (day == last) continue
         last = day
         starts[id] = when (day) {
@@ -188,14 +249,29 @@ internal fun messageDayStarts(times: List<Pair<String, Long>>, now: Long = Syste
             yesterday -> "Yesterday"
             else -> {
                 val sameYear = day / 1000 == year
-                java.text.SimpleDateFormat(nativeDayPattern(locale, withYear = !sameYear, withWeekday = sameYear), locale).also { it.timeZone = zone }.format(java.util.Date(millis))
+                formats.getOrPut(sameYear) {
+                    java.text.SimpleDateFormat(nativeDayPattern(locale, withYear = !sameYear, withWeekday = sameYear), locale).also { it.timeZone = zone }
+                }.format(java.util.Date(millis))
             }
         }
     }
     return starts
 }
 
-/** The whole conversation as plain text for sharing: who said what, tool and system rows left out. */
-internal fun conversationShareText(messages: List<Pair<String, String>>, assistant: String): String =
-    messages.filter { (role, text) -> role in setOf("user", "assistant") && text.isNotBlank() }
-        .joinToString("\n\n") { (role, text) -> (if (role == "user") "You" else assistant) + ": " + text.trim() }
+/** The whole conversation as plain text for sharing: who said what, tool and system rows left out. [senders] names other people by row. */
+internal fun conversationShareText(messages: List<Pair<String, String>>, assistant: String, you: String = "You", senders: List<String> = emptyList()): String =
+    messages.withIndex().filter { (_, message) -> message.first in setOf("user", "assistant") && message.second.isNotBlank() }
+    .joinToString("\n\n") { (at, message) -> senders.getOrNull(at).orEmpty().ifBlank { if (message.first == "user") you else assistant } + ": " + message.second.trim() }
+
+/** The chat's share rows: a note shows its translated headline, never its report; every other row keeps the safe transcript words. */
+internal fun conversationShareMessages(messages: List<Message>, translate: (String) -> String = { it }): List<Pair<String, String>> =
+    messages.map { message ->
+        if (message.displayKind == "hidden") return@map message.role to ""
+        val completion = message.completion
+        val failure = completion?.failure
+        if (failure != null) return@map "assistant" to (failure.name + ": " + failureWords(failure, translate))
+        val text = if (message.automatic) automaticTurnText(message.text, translate)
+            else if (completion?.kind == "note") completion.headline(translate)
+            else safeHistoryMessageText(message.role, message.text).let { shown -> if (message.role == "user") shown else withSessionNames(shown) }
+        message.role to text
+    }

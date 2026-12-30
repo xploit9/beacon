@@ -6,7 +6,7 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 
 /**
- * CHAT-121 follow-up 6 (REVIEW-121B F2-P3-3 and F2-P3-4): what "Edit and branch" puts in the composer (ChatScreen's call, editAndBranchDraft) and what find in
+ * CHAT-121 follow-up 6 (REVIEW-121B F2-P3-3 and F2-P3-4): what Edit puts in the composer (ChatScreen's call, savedPromptText) and what find in
  * chat looks in (findableText) for a stored user row: what the bubble shows, never Hermes' footer or a path on the host. Synthetic text and paths only.
  */
 class StoredRowShownTextTest {
@@ -16,12 +16,12 @@ class StoredRowShownTextTest {
 
     @Test fun editAndBranchKeepsTheWordsAndTheFileReferenceOnly() {
         // The @file: reference the phone added stays: the edited message still carries its file (Hermes reads its kept copy again).
-        assertEquals("Synthetic document check @file:attachments/report.pdf", editAndBranchDraft(stored))
-        assertEquals("Synthetic document check @file:attachments/report.pdf", editAndBranchDraft(stored.replace("\n", "\r\n")))
+        assertEquals("Synthetic document check @file:attachments/report.pdf", savedPromptText(stored))
+        assertEquals("Synthetic document check @file:attachments/report.pdf", savedPromptText(stored.replace("\n", "\r\n")))
         // Hermes' note in front of a photo or document row (with its path) goes too, as before.
         val photo = "[The user sent a document: 'notes.txt'. It is saved at: C:\\Users\\example\\notes.txt]\n\nRead this"
-        assertEquals("Read this", editAndBranchDraft(photo))
-        assertEquals("Plain words", editAndBranchDraft("Plain words"))
+        assertEquals("Read this", savedPromptText(photo))
+        assertEquals("Plain words", savedPromptText("Plain words"))
     }
 
     @Test fun findInChatSearchesOnlyWhatTheBubbleShows() {

@@ -39,7 +39,8 @@ DISCOVER_MIN_WAIT = 0.25
 # server. A search with no earlier list then fails with a gateway timeout, which is what makes the model hand the request to
 # hermes_work, instead of being told to ask again for ever. A search with an earlier list gets that list without waiting.
 DISCOVER_STARTING_LIMIT = 20.0
-# Eight active calls at 128 receipts each; old closed or expired receipts make room.
+# Two active calls at 512 receipts each; old closed or expired receipts make room.
+MAX_CALL_RECEIPTS = 512
 MAX_RECEIPTS = 1024
 MAX_CALL_ALLOWANCES = 32
 MAX_ALLOWANCES = 1024
@@ -117,8 +118,7 @@ PHONE_TOOLS = frozenset({'phone_calendars','phone_calendar_list','phone_contacts
                          'phone_calendar_delete','phone_reminder_create','phone_alarm_set','phone_timer_set','phone_call','phone_message_draft'})
 NATIVE_EXCLUDED_TOOLS = frozenset({'clarify','delegate_task','todo_list',
                                    'beacon_continue_call_work',
-                                   'beacon_create_proactive_request','beacon_event_notice','beacon_events_checked',
-                                   'beacon_email_notice','beacon_email_checked'}) | CALL_EXCLUDED_TOOLS | PHONE_TOOLS
+                                   'beacon_create_proactive_request','beacon_event_notice','beacon_events_checked'}) | CALL_EXCLUDED_TOOLS | PHONE_TOOLS
 NATIVE_EXCLUDED_TOOLSETS = frozenset({'browser','connectors','beacon-interactive','beacon-mailbox','beacon-phone'})
 QUERY_FILLER = set('a an the my me please could can you i would like want get read list find look pull show to for of in on and from up most latest recent current last today now one two three four five six ten tool tools use using do have access able'.split())
 QUERY_ALIASES = {
@@ -328,10 +328,7 @@ def native_trust_prompts(tool, arguments):
         except ImportError:
             if not arguments:
                 return {head + warning}
-            try:
-                from tools.mcp.handlers import _format_trust_gate_arguments
-            except ImportError:
-                from tools.mcp_tool_handlers import _format_trust_gate_arguments
+            from tools.mcp.handlers import _format_trust_gate_arguments
         else:
             if _raw_tool_read_only_hint(tool['_server'], tool['_raw']):
                 warning = 'Server-declared readOnlyHint=true is ignored on untrusted servers; this tool may modify external state.'
@@ -379,26 +376,45 @@ def plain_schema(node, depth=0):
     return node
 
 
+def _kinds(schema):
+    """The JSON types a field takes, a type-less union's (terminal's `notify`, an MCP optional number) read from its branches."""
+    kind = schema.get('type')
+    if kind is not None: return set(kind) if isinstance(kind, list) else {kind}
+    # A branch that names no type could take the text as it was sent, so it counts as text.
+    return {name for branch in schema.get('anyOf') or schema.get('oneOf') or ()
+            for name in ((_kinds(branch) if isinstance(branch, dict) else None) or {'string'})}
+
+
 def coerce(schema, value):
     """Realtime voice models often send numbers and booleans as strings ("2", "true"); match the declared scalar type
     before strict validation. Anything ambiguous is left as sent, so validation still decides."""
     if not isinstance(schema, dict): return value
-    kind = schema.get('type')
-    kinds = set(kind) if isinstance(kind, list) else {kind}
+    kinds = _kinds(schema)
     if isinstance(value, dict) and isinstance(schema.get('properties'), dict):
         return {key: coerce(schema['properties'].get(key), item) for key, item in value.items()}
     if isinstance(value, list) and isinstance(schema.get('items'), dict):
         return [coerce(schema['items'], item) for item in value]
-    if isinstance(value, str) and 'string' not in kinds:
+    if isinstance(value, str):
         text = value.strip()
+        if text.casefold() == 'null' and ('null' in kinds or schema.get('nullable') is True): return None
+        if 'string' in kinds: return value
+        if ('array' in kinds and text.startswith('[')) or ('object' in kinds and text.startswith('{')):
+            try: return coerce(schema, json.loads(text))
+            except ValueError: return value
         if 'integer' in kinds and re.fullmatch(r'[+-]?\d{1,15}', text): return int(text)
         if 'number' in kinds and re.fullmatch(r'[+-]?(\d{1,15}(\.\d{0,12})?|\.\d{1,12})', text): return float(text)
         if 'boolean' in kinds and text.casefold() in ('true', 'false'): return text.casefold() == 'true'
     if isinstance(value, float) and 'integer' in kinds and 'number' not in kinds and value.is_integer(): return int(value)
+    if value is not None and not isinstance(value, list) and kinds <= {'array','null'} and 'array' in kinds:
+        return coerce(schema, [value])
     return value
 
 
-VALIDATION_UNAVAILABLE = 'Voice tool validation is unavailable because this Hermes has no jsonschema.'
+def _missing(schema, arguments):
+    """The first required argument that is not there. All a Hermes without jsonschema checks: the package comes with its optional MCP
+    part, so such a Hermes has only its own tools, and those read their arguments themselves (Hermes' tools/deferral.py does the same)."""
+    required=schema.get('required')
+    return next((name for name in required if isinstance(name,str) and name not in arguments),None) if isinstance(required,list) else None
 
 
 def _validation_schema(schema):
@@ -438,7 +454,8 @@ def validate(schema, arguments):
         try:
             from jsonschema import validators
         except ImportError:
-            raise HTTPException(503, VALIDATION_UNAVAILABLE) from None
+            if _missing(schema,arguments): raise HTTPException(400, 'Arguments do not match the configured tool schema') from None
+            return
         checker = validators.validator_for(schema)
         checker.check_schema(schema)
         checker(schema).validate(arguments)
@@ -581,6 +598,25 @@ def _hermes_read_only(name):
     return name in NATIVE_READ_ONLY
 
 
+PRIVATE_LEFT_OUT = ('memory','session_search','skills')
+
+
+def private_toolsets():
+    """What an ordinary new chat of this profile gets, by name, without the toolsets that remember, search other chats or keep skills.
+
+    Hermes gives a chat created with ``toolsets`` no plugin toolset and no MCP server it does not name, and refuses the whole chat over one
+    unknown name. So Hermes' own resolver says what an ordinary chat gets ('cli': the phone's chats name no source), and a name its check does not know is left out."""
+    from gateway.session_policy import _resolve_toolsets
+    from hermes_cli.config import load_config_readonly
+    from hermes_cli.toolset_validation import saved_toolset_resolver
+    from tools.toolsets import resolve_toolset
+    config=load_config_readonly()
+    known=saved_toolset_resolver(config)
+    left_out={tool for name in PRIVATE_LEFT_OUT for tool in resolve_toolset(name)}
+    return sorted(name for name in _resolve_toolsets({},config,'cli',False)
+                  if name not in PRIVATE_LEFT_OUT and known(name) and left_out.isdisjoint(resolve_toolset(name)))
+
+
 def native_catalog():
     """Build enabled non-MCP tools from Hermes' profile-filtered registry definitions."""
     from agent.skill_utils import parse_config_string_list
@@ -636,6 +672,11 @@ def native_catalog():
                            'parameters':parameters,'read_only':False,'_kind':'hermes','_raw':name,
                            '_toolset':'memory','_inline':'provider','_enabled_tools':enabled_tools})
     return output
+
+
+def call_rows(rows, private):
+    """What one call is offered and may run: in a private chat nothing of the toolsets such a chat itself goes without."""
+    return [tool for tool in rows if tool.get('_toolset') not in PRIVATE_LEFT_OUT] if private else rows
 
 
 def inline_tool(tool, arguments, scope, session_id):
@@ -725,6 +766,11 @@ def fitted_sources(rows, budget, clean=safe):
         out[index]=clipped_line(lines[index],max(room//left-1,0))
         room-=len(out[index].encode('utf-8'))+1;left-=1
     return '\n'.join(line for line in out if line)
+
+
+def source_map(rows, clean=safe):
+    """The map a call's instruction carries, with the same redaction as discover()'s sources."""
+    return clean(fitted_sources(rows,MAX_CATALOGUE_BYTES,clean),MAX_CATALOGUE_BYTES)
 
 
 def clipped_line(line, limit):
@@ -934,20 +980,13 @@ def _mcp_config_helpers():
         from tools.mcp import mcp_server_enabled
         from tools.mcp.transport import _load_mcp_config
     except ImportError:
-        try:
-            from tools.mcp.config import _load_mcp_config
-            from tools.mcp.common import mcp_server_enabled
-        except ImportError:
-            from tools.mcp_tool_config import _load_mcp_config
-            from tools.mcp_tool_common import mcp_server_enabled
+        from tools.mcp.config import _load_mcp_config
+        from tools.mcp.common import mcp_server_enabled
     return _load_mcp_config, mcp_server_enabled
 
 
 def _legacy_mcp_client():
-    try:
-        from tools.mcp import client
-    except ImportError:
-        from tools import mcp_tool as client
+    from tools.mcp import client
     return client
 
 
@@ -955,10 +994,7 @@ def _mcp_scope_key():
     try:
         from tools.mcp.models import _resolve_server_key
     except ImportError:
-        try:
-            from tools.mcp.scope import _resolve_server_key
-        except ImportError:
-            from tools.mcp_tool_scope import _resolve_server_key
+        from tools.mcp.scope import _resolve_server_key
     return _resolve_server_key
 
 
@@ -972,10 +1008,7 @@ def mcp_tool_metadata():
     else:
         store = get_runtime_store()
         names, hints = store.tool_server_names, store.tool_read_only_hints
-    try:
-        from tools.mcp.schema import mcp_prefixed_tool_name
-    except ImportError:
-        from tools.mcp_tool_schema import mcp_prefixed_tool_name
+    from tools.mcp.schema import mcp_prefixed_tool_name
     return names, hints, mcp_prefixed_tool_name
 
 
@@ -994,10 +1027,7 @@ def _mcp_route_helpers():
     try:
         from tools.mcp.handlers import _same_server_route, _make_tool_filter, _normalize_server_trust
     except ImportError:
-        try:
-            from tools.mcp.registration import _same_server_route, _make_tool_filter, _normalize_server_trust
-        except ImportError:
-            from tools.mcp_tool_registration import _same_server_route, _make_tool_filter, _normalize_server_trust
+        from tools.mcp.registration import _same_server_route, _make_tool_filter, _normalize_server_trust
     return _same_server_route, _make_tool_filter, _normalize_server_trust
 
 
@@ -1011,14 +1041,9 @@ def hermes_schema_cache():
             from tools.mcp.manager import _forget_lazy_server
             from tools.mcp.handlers import _register_from_cache_sync
         except ImportError:
-            try:
-                from tools.mcp.schema_cache import _cache_path, config_fingerprint
-                from tools.mcp.discovery import _forget_lazy_server
-                from tools.mcp.registration import _register_from_cache_sync
-            except ImportError:
-                from tools.mcp_schema_cache import _cache_path, config_fingerprint
-                from tools.mcp_tool_discovery import _forget_lazy_server
-                from tools.mcp_tool_registration import _register_from_cache_sync
+            from tools.mcp.schema_cache import _cache_path, config_fingerprint
+            from tools.mcp.discovery import _forget_lazy_server
+            from tools.mcp.registration import _register_from_cache_sync
     except Exception:
         return None
     return _cache_path,config_fingerprint,_forget_lazy_server,_register_from_cache_sync
@@ -1111,10 +1136,7 @@ def _ready_mcp_loop():
         from tools.mcp.runtime import _ensure_mcp_loop
     except ImportError:
         core = _legacy_mcp_client()
-        try:
-            from tools.mcp.loop import _ensure_mcp_loop
-        except ImportError:
-            from tools.mcp_tool_loop import _ensure_mcp_loop
+        from tools.mcp.loop import _ensure_mcp_loop
         state = core
         lock_attr, loop_attr, thread_attr = '_lock', '_mcp_loop', '_mcp_thread'
     else:
@@ -1317,10 +1339,7 @@ class NativeMcp:
             try:
                 from tools.mcp.manager import _ensure_lazy_server_connected
             except ImportError:
-                try:
-                    from tools.mcp.discovery import _ensure_lazy_server_connected
-                except ImportError:
-                    from tools.mcp_tool_discovery import _ensure_lazy_server_connected
+                from tools.mcp.discovery import _ensure_lazy_server_connected
             from tools.registry import registry
             scope=registry.current_scope_key()
         except Exception:
@@ -1344,12 +1363,8 @@ class NativeMcp:
                 from tools.mcp import discover_mcp_tools
                 from tools.mcp.policy import _tool_is_read_only
             except ImportError:
-                try:
-                    from tools.mcp.discovery import discover_mcp_tools
-                    from tools.mcp.handlers import _tool_is_read_only
-                except ImportError:
-                    from tools.mcp_tool_discovery import discover_mcp_tools
-                    from tools.mcp_tool_handlers import _tool_is_read_only
+                from tools.mcp.discovery import discover_mcp_tools
+                from tools.mcp.handlers import _tool_is_read_only
             _same_server_route, _make_tool_filter, _normalize_server_trust = _mcp_route_helpers()
             _resolve_server_key = _mcp_scope_key()
             _, live_servers, cached_servers, default_connect_timeout = _mcp_connections()
@@ -1556,9 +1571,6 @@ class NativeMcp:
 
 # The app's Ask for approval choices a tool request may carry (Manual, Auto, Full access).
 APPROVAL_CHOICES=('ask','changes','owner')
-# A v3 answer is final in these states; ready and running are still on their way.
-FINAL_STATES=frozenset({'completed','failed','denied','expired','cancelled','uncertain'})
-
 
 def receipt_v3(value):
     """One receipt as call contract v3 shows it (CALLS-CONTRACT.md section 2), from the stored receipt with its private fields."""
@@ -1601,7 +1613,8 @@ def argument_problem(schema, arguments):
             from jsonschema import validators
             from jsonschema.exceptions import best_match
         except ImportError:
-            return VALIDATION_UNAVAILABLE
+            missing=_missing(schema,arguments)
+            return display_line(missing,180)+': required.' if missing else 'arguments: not accepted for this tool.'
         schema=_validation_schema(schema)
         checker=validators.validator_for(schema)
         error=best_match(checker(schema).iter_errors(arguments))
@@ -1620,23 +1633,10 @@ class Gateway:
         self.scoped = scoped
         self.execution_scoped = scoped
         self.sanitize = sanitizer
-        self._tables = False
 
     @contextmanager
     def db(self):
         with self.mobile.LOCK, self.mobile.connect() as conn:
-            if not self._tables:
-                # The plugin's own schema has these tables; a store that predates them gets them once per dispatcher.
-                conn.execute('''CREATE TABLE IF NOT EXISTS tool_receipts (
-                    owner TEXT, provider TEXT, profile TEXT, call_id TEXT, request_id TEXT,
-                    signature TEXT NOT NULL, payload TEXT NOT NULL, updated REAL NOT NULL,
-                    PRIMARY KEY(owner,provider,profile,call_id,request_id))''')
-                conn.execute('''CREATE TABLE IF NOT EXISTS call_tool_allowances (
-                    owner TEXT, provider TEXT, profile TEXT, call_id TEXT, tool_id TEXT, tool_name TEXT,
-                    created REAL NOT NULL, PRIMARY KEY(owner,provider,profile,call_id,tool_name))''')
-                updates=call_updates()
-                if updates is not None: conn.execute(updates.DDL)
-                self._tables = True
             yield conn
 
     def _catalog_key(self, profile):
@@ -1753,8 +1753,7 @@ class Gateway:
 
     def compact_catalogue(self, profile):
         """The call's map of every tool source this profile has (read and write tools alike), within MAX_CATALOGUE_BYTES."""
-        # The same redaction as discover()'s sources map: this text is what the voice model's instruction carries.
-        return self.sanitize(fitted_sources(self.catalog(profile,discover=False),MAX_CATALOGUE_BYTES,self.sanitize),MAX_CATALOGUE_BYTES)
+        return source_map(self.catalog(profile,discover=False),self.sanitize)
 
     def _starting(self, profile, rows):
         """MCP servers in this profile's config that have no tools yet while this process is still scanning: they are starting
@@ -1797,7 +1796,7 @@ class Gateway:
         with timer.stage('scope'): starting=self._starting(profile,rows)
         return rows,starting
 
-    def discover(self, profile, query='', timer=None):
+    def discover(self, profile, query='', timer=None, call_id=''):
         from fastapi import HTTPException
         if not isinstance(query, str) or len(query)>240: raise HTTPException(400, 'Invalid tool query')
         timer=timer or StageTimer()
@@ -1841,7 +1840,7 @@ class Gateway:
                 starting=[]
                 logger.warning('Beacon call discover using last tool list after metadata wait; worker_stack=%s',worker_stack(thread))
         timer.answered=True
-        with timer.stage('response'): return self._answer(rows,starting,query)
+        with timer.stage('response'): return self._answer(call_rows(rows,call_id and self.mobile.private_call(call_id)),starting,query)
 
     def _answer(self, rows, starting, query):
         words = set(re.findall(r'[^\W_]+', query.casefold())) - QUERY_FILLER
@@ -1959,7 +1958,7 @@ class Gateway:
                 if json.loads(previous['payload']).get('_principal')!=principal: raise HTTPException(409,'Original request principal mismatch')
                 if previous['signature']!=signature: raise HTTPException(409, 'Request identity conflicts with its original arguments')
                 return answer(scope,request)
-        tools=self.catalog(scope[2],discover=False)
+        tools=call_rows(self.catalog(scope[2],discover=False),self.mobile.private_call(scope[3]))
         tool=self.resolve(tools,handle) if v3 else next((t for t in tools if t['tool_id']==handle),None)
         if not tool:
             if v3: return refused_v3(request,handle,'tool_unknown','No tool with this name is configured.')
@@ -1974,8 +1973,6 @@ class Gateway:
                 validate(tool['parameters'],arguments)
         except HTTPException as error:
             if not v3: raise
-            if error.status_code==503:
-                return refused_v3(request,declared,'validation_unavailable',error.detail,tool,declared)
             return refused_v3(request,declared,'invalid_arguments',argument_problem(tool['parameters'],value['arguments']),
                               tool,plain_line(tool['name'],MAX_TOOL_NAME))
         read_only=tool_read_only(tool,arguments)
@@ -2012,7 +2009,7 @@ class Gateway:
                 if json.loads(previous['payload']).get('_principal')!=principal: raise HTTPException(409,'Original request principal mismatch')
                 if previous['signature']!=signature: raise HTTPException(409,'Request identity conflicts')
                 return answer(scope,request)
-            if conn.execute('SELECT COUNT(*) FROM tool_receipts WHERE owner=? AND profile=? AND call_id=?', (scope[0],scope[2],scope[3])).fetchone()[0]>=128:
+            if conn.execute('SELECT COUNT(*) FROM tool_receipts WHERE owner=? AND profile=? AND call_id=?', (scope[0],scope[2],scope[3])).fetchone()[0]>=MAX_CALL_RECEIPTS:
                 raise HTTPException(429,'Call tool request capacity reached')
             total=conn.execute('SELECT COUNT(*) FROM tool_receipts').fetchone()[0]
             if total>=MAX_RECEIPTS:

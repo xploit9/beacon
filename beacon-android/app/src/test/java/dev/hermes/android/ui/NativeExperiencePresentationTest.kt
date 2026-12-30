@@ -9,6 +9,38 @@ import org.junit.Assert.*
 import org.junit.Test
 
 class NativeExperiencePresentationTest {
+    @Test fun preparedMessagesKeepReferencesAndTranslatedFailures() {
+        val user = Message("user", "user", "Read @file:notes.md then explain it")
+        val preparedUser = prepareMessage(user, user.text, "")
+        assertEquals("Read  then explain it", preparedUser.displayText)
+        assertEquals(listOf("notes.md"), preparedUser.references.map { it.name })
+
+        val failure = Message("failure", "assistant", "original", displayKind = "failed_turn")
+        val preparedFailure = prepareMessage(failure, "translated", "")
+        assertEquals("translated", preparedFailure.displayText)
+        assertEquals("translated", preparedFailure.outsideText)
+    }
+    @Test fun outcomeChipsExcludeFailedAndUnconfirmedTools() {
+        val success = json("id" to "ok", "name" to "write_file", "result" to "saved")
+        val failed = json("id" to "bad", "name" to "send_message", "is_error" to true)
+        val unknown = json("id" to "unknown", "name" to "cronjob")
+        assertEquals(listOf(success), completedOutcomeTools(listOf(success, failed, unknown), emptyMap()))
+    }
+    @Test fun helperProgressNamesOnlyKnownTools() {
+        assertEquals("Searching the web", backgroundHelperAction("web_search"))
+        assertEquals("Reading files...", backgroundHelperAction("read_file"))
+        assertEquals("Searching...", backgroundHelperAction("search_files"))
+        assertEquals("Run command", backgroundHelperAction("terminal"))
+        assertEquals("Edit file", backgroundHelperAction("patch"))
+        assertEquals("Write a file", backgroundHelperAction("write_file"))
+        assertEquals("Read web page", backgroundHelperAction("web_extract"))
+        assertEquals("Using the browser", backgroundHelperAction("browser_exec"))
+        assertEquals("View task", backgroundHelperAction("kanban_show"))
+        assertEquals("Kanban", backgroundHelperAction("kanban_of_a_newer_hermes"))
+        assertEquals("Manage connections", backgroundHelperAction("manage_connections"))
+        assertEquals("Working...", backgroundHelperAction("private_tool_id"))
+        assertEquals("Working...", backgroundHelperAction(""))
+    }
     @Test fun attachmentExamplesFromTheAssistantAndToolsStayVerbatim() {
         val source = "Type @file:notes.md to attach it"
         for (role in listOf("assistant", "tool", "system")) {
@@ -61,6 +93,29 @@ class NativeExperiencePresentationTest {
         assertFalse(slashMatches("/help", "Commands", "literal /help"))
         assertNull(nativeSlashName("/path/to/file", listOf("help")))
         assertEquals("help", nativeSlashName("/help argument", listOf("help")))
+        assertEquals("help", nativeSlashName("/HELP\targument", listOf("help")))
+        assertEquals("argument", nativeSlashArgument("/help\nargument"))
+    }
+    /** F5: a catalog read that failed still names the phone's commands, so a typed one goes to Hermes instead of being held back as unknown. */
+    @Test fun aFailedCatalogReadStillNamesTheCommandsThePhoneKnows() {
+        val names = knownSlashCommandNames()
+        assertTrue("known: $names", "/goal" in names)
+        assertTrue("known: $names", "/retry" in names)
+        assertFalse("a computer-only command stays out: $names", "/prompt" in names)
+        assertFalse("nor its neighbour: $names", "/copy" in names)
+        assertEquals("goal", nativeSlashName("/goal ship the release", names))
+    }
+    /** H2 (25 Dec): a failed list must not open in a private chat what a read list takes away there - the four that keep what was said stay out of it. */
+    @Test fun aFailedListInAPrivateChatNamesNoCommandThatKeepsWhatWasSaid() {
+        val open = knownSlashCommandNames()
+        val private = knownSlashCommandNames(privateChat = true)
+        for (name in listOf("/bg", "/background", "/learn", "/refine")) {
+            assertTrue("offered outside a private chat: $name", name in open)
+            assertFalse("and out of a private chat's failed list: $name", name in private)
+        }
+        assertTrue("what a private chat offers stays named: $private", "/goal" in private && "/help" in private)
+        assertEquals("a command it offers is named as one", "goal", nativeSlashName("/goal ship the release", private))
+        assertNull("and one it leaves out is no command there", nativeSlashName("/learn the release", private))
     }
     @Test fun chatModelAndEffortLabelsPreferConversationValuesThenProfileDefaultsWithoutPlaceholders() {
         assertEquals("profile-model", chatModelLabel("", "profile-model"))
@@ -100,6 +155,8 @@ class NativeExperiencePresentationTest {
         assertEquals(listOf("Synthetic report 2026.pdf", "ملف تجريبي.docx"), shown.attachments.map { it.name })
         // Only Hermes' own footer: the same words inside a line the owner typed stay.
         assertEquals("Notes --- Attached Context --- here", safeHistoryMessageText("user", "Notes --- Attached Context --- here"))
+        assertEquals("Keep this", withoutHermesContextFooter("Keep this\r\n--- Attached Context ---\r\nprivate path"))
+        assertEquals("Keep this\n--- unrelated ---\nmore", withoutHermesContextFooter("Keep this\n--- unrelated ---\nmore"))
     }
     /**
      * CHAT-121 follow-up 4: Hermes' chat-list preview is the first message on one line, cut at 60 characters (hermes_state_common._shape_preview),
@@ -131,11 +188,11 @@ class NativeExperiencePresentationTest {
     @Test fun backgroundActivitySummaryShowsCategoriesAndStaysEmptyWhenIdle() {
         val activity = BackgroundActivitySummary(agents = 2, processes = 1)
         assertTrue(activity.active)
-        assertEquals("2 agents · 1 process", backgroundActivityStatus(activity))
+        assertEquals("3 running", backgroundActivityStatus(activity))
         assertFalse(BackgroundActivitySummary().active)
         assertEquals("", backgroundActivityStatus(BackgroundActivitySummary()))
-        assertEquals("Background status unavailable", backgroundActivityStatus(BackgroundActivitySummary(available = false)))
-        assertEquals("1 process", backgroundActivityStatus(BackgroundActivitySummary(processes = 1, available = false)))
+        assertEquals("Can't check now", backgroundActivityStatus(BackgroundActivitySummary(available = false)))
+        assertEquals("Can't check now", backgroundActivityStatus(BackgroundActivitySummary(processes = 1, available = false)))
     }
     @Test fun activeSubagentCountUsesTheCanonicalConversationRoster() {
         val session = json("subagents" to JSONArray()
@@ -147,7 +204,7 @@ class NativeExperiencePresentationTest {
         val commands = listOf(
             json("name" to "help", "description" to "Show available commands"),
             json("name" to "redraw", "description" to "Force a full UI repaint (recovers from terminal drift)"),
-            json("name" to "debug", "description" to "CLI-only command"),
+            json("name" to "debug", "description" to "CLI-only command", "runs" to false),
         )
         assertEquals(listOf("help"), mobileSlashCommands(commands).map { it.getString("name") })
     }
@@ -160,16 +217,13 @@ class NativeExperiencePresentationTest {
         val rows = listOf(json("id" to 19, "row_id" to 19, "role" to "user", "content" to "Synthetic"),
             json("id" to 20, "row_id" to 20, "role" to "assistant", "content" to "Synthetic reply"))
         val selected = Message.from(rows[0], 0, "synthetic-session")
-        val through = branchMessageRequest(selected, 0, rows, before = false)
+        val through = branchMessageRequest(selected, 0, rows)
         assertEquals(19L, through.getLong("through_message_id"))
         assertEquals(1, through.getInt("keep_count"))
-        val before = branchMessageRequest(selected, 0, rows, before = true)
-        assertEquals(19L, before.getLong("before_message_id"))
-        assertEquals(0, before.getInt("keep_count"))
-        assertFalse(branchMessageRequest(selected, 1, rows, before = false).has("through_message_id"))
+        assertFalse(branchMessageRequest(selected, 1, rows).has("through_message_id"))
         assertEquals(listOf("19", "20"), branchRowIds(rows).let { ids -> (0 until ids.length()).map { ids.opt(it).toString() } })
     }
-    @Test fun branchProducerResultsCarryTheirRawDurableRoleAlongsideAssistantPresentation() {
+    @Test fun branchProducerResultsCarryTheirResultCardAndRawDurableRole() {
         for (kind in listOf("async_delegation_complete", "process_complete")) {
             val rows = listOf(json("id" to 19, "row_id" to 19, "role" to "user", "content" to "Synthetic prompt"),
                 json("id" to 20, "row_id" to 20, "role" to "user", "content" to "Internal completion envelope", "display_kind" to kind,
@@ -178,21 +232,26 @@ class NativeExperiencePresentationTest {
             val selected = Message.from(rows[1], 1, "synthetic-session")
             assertEquals("assistant", selected.role)
             assertEquals("Synthetic producer result", selected.text)
-            val through = branchMessageRequest(selected, 1, rows, before = false)
+            val through = branchMessageRequest(selected, 1, rows)
             assertEquals(20L, through.getLong("through_message_id"))
             assertEquals("user", through.getString("selected_role"))
             assertEquals(2, through.getInt("keep_count"))
-            val before = branchMessageRequest(selected, 1, rows, before = true)
-            assertEquals(20L, before.getLong("before_message_id"))
-            assertEquals("user", before.getString("selected_role"))
-            assertEquals(1, before.getInt("keep_count"))
-            assertFalse(branchMessageRequest(selected, 0, rows, before = false).has("through_message_id"))
-            assertFalse(branchMessageRequest(selected.copy(id = "foreign"), 1, rows, before = false).has("through_message_id"))
-            assertFalse(branchMessageRequest(selected.copy(role = "user"), 1, rows, before = false).has("through_message_id"))
+            assertFalse(branchMessageRequest(selected, 0, rows).has("through_message_id"))
+            assertFalse(branchMessageRequest(selected.copy(id = "foreign"), 1, rows).has("through_message_id"))
+            assertFalse(branchMessageRequest(selected.copy(role = "user"), 1, rows).has("through_message_id"))
         }
     }
+    @Test fun twoProfilesWithOneTitleAreToldApartByTheirIds() {
+        val rows = listOf(json("name" to "default"), json("name" to "cypher"), json("name" to "coder"))
+        assertEquals("Cypher (default)", distinctProfileTitle("default", rows, "Cypher", "default"))
+        assertEquals("Cypher (cypher)", distinctProfileTitle("cypher", rows, "Cypher", "default"))
+        assertEquals("Coder", distinctProfileTitle("coder", rows, "Cypher", "default"))
+    }
+
     @Test fun profileDisplayNamesFallBackToTheUnchangedProfileId() {
-        assertEquals("Personal", profileDisplayName("default", listOf(json("name" to "default", "display_name" to "Personal"))))
+        val profiles = listOf(json("name" to "default", "display_name" to "Personal"))
+        assertEquals("Personal", profileDisplayName("default", profiles))
+        assertEquals("Personal", profileDisplayLabel("default", profiles, loading = false))
         assertEquals("coder", profileDisplayName("coder", listOf(json("name" to "coder", "display_name" to " "))))
         assertEquals("default", profileDisplayName("default", emptyList()))
         assertEquals("Loading profile…", profileDisplayLabel("default", emptyList(), loading = true))
@@ -218,5 +277,14 @@ class NativeExperiencePresentationTest {
         assertTrue(html.contains("<table>"))
         assertTrue(source.startsWith("<script>"))
         assertFalse(formattedClipboard("literal a | b").second.contains("<table>"))
+    }
+
+    @Test fun anUnpreparedMessageIsReadyOnItsFirstFrame() {
+        val message = Message("m1", "assistant", "Immediate answer")
+        val ready = preparedForDisplay(null, message, message.text, "")
+        assertEquals("Immediate answer", ready.displayText)
+        assertSame(ready, preparedForDisplay(ready, message, message.text, ""))
+        val failure = Message("f1", "assistant", "Original", displayKind = "failed_turn")
+        assertEquals("Translated", preparedForDisplay(null, failure, "Translated", "").displayText)
     }
 }

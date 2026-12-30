@@ -1,6 +1,8 @@
 package dev.hermes.android.voice
 
 import dev.hermes.android.data.VoiceSessionCredentials
+import dev.hermes.android.data.GEMINI_SPEECH_SEED
+import okhttp3.HttpUrl.Companion.toHttpUrl
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.Request
 import okhttp3.RequestBody.Companion.toRequestBody
@@ -10,8 +12,6 @@ import java.io.ByteArrayOutputStream
 
 /** Literal synthesis uses the phone key/voice; the selected Live model continues to handle listening. */
 internal object GeminiSpeech {
-    const val MODEL = "gemini-3.8-flash-lite-tts"
-    const val MAX_JSON_BYTES = 4 * 1024 * 1024
     const val MAX_PCM_BYTES = 60 * 48000
 
     fun request(credentials: VoiceSessionCredentials, text: String): Request {
@@ -24,7 +24,10 @@ internal object GeminiSpeech {
             .put("generationConfig", JSONObject().put("responseModalities", JSONArray().put("AUDIO"))
                 .put("responseFormat", JSONObject().put("audio", JSONObject().put("mimeType", "AUDIO_L16").put("sampleRate", 24000)))
                 .put("speechConfig", JSONObject().put("voiceConfig", JSONObject().put("voice", credentials.voice))))
-        return Request.Builder().url("https://generativelanguage.googleapis.com/v1beta/models/$MODEL:generateContent")
+        val catalog = dev.hermes.android.ui.VoiceCatalogCache.get("gemini", dev.hermes.android.ui.voiceCatalogIdentity(credentials.apiKey))
+        val model = dev.hermes.android.ui.newestSpeechModel(catalog?.speech.orEmpty()) ?: GEMINI_SPEECH_SEED
+        val url = "https://generativelanguage.googleapis.com/v1beta/models/".toHttpUrl().newBuilder().addPathSegment("$model:generateContent").build()
+        return Request.Builder().url(url)
             .header("x-goog-api-key", credentials.apiKey).post(body.toString().toRequestBody("application/json".toMediaType())).build()
     }
 

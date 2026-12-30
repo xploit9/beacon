@@ -1,10 +1,13 @@
 package dev.hermes.android.agentphone
 
 import android.content.Context
+import android.content.Intent
 import android.graphics.Bitmap
 import androidx.datastore.preferences.core.edit
 import androidx.datastore.preferences.core.stringPreferencesKey
+import androidx.lifecycle.ViewModelProvider
 import androidx.test.core.app.ApplicationProvider
+import androidx.test.platform.app.InstrumentationRegistry
 import dev.hermes.android.BeaconApplication
 import dev.hermes.android.core.json
 import dev.hermes.android.data.AuthContext
@@ -12,6 +15,7 @@ import dev.hermes.android.data.BeaconClient
 import dev.hermes.android.data.NativeBearerRecord
 import dev.hermes.android.data.NativePairing
 import dev.hermes.android.preferences
+import dev.hermes.android.ui.AgentPhoneLiveView
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -49,6 +53,42 @@ import java.util.concurrent.atomic.AtomicInteger
 
 class AgentPhoneLocalAuthorityDeviceTest {
     private enum class Change { Replacement, AnotherAccount, SignOut, Unlink }
+
+    @Test fun settingsWatchUsesThePhoneProfileFromTheActivityIntent() = runBlocking {
+        val app = ApplicationProvider.getApplicationContext<BeaconApplication>()
+        val origin = "https://viewer-scope-${System.nanoTime()}.invalid"
+        val owner = "synthetic-phone-profile-owner"
+        val auth = AuthContext(origin, emptyList(), owner, "atlas", backend = "hermes-dashboard",
+            bearer = NativeBearerRecord("synthetic-profile-session", "synthetic-profile-renewal", 4_000_000_000,
+                origin, owner, "atlas", "basic", 1))
+        val phone = auth.scope().copy(profile = "vega")
+        val originKey = stringPreferencesKey("origin")
+        val priorOrigin = app.preferences.data.first()[originKey]
+        check(app.auth.read(origin).owner.isBlank())
+        val instrumentation = InstrumentationRegistry.getInstrumentation()
+        val monitor = instrumentation.addMonitor(AgentPhoneActivity::class.java.name, null, false)
+        var activity: AgentPhoneActivity? = null
+        try {
+            app.auth.persist(auth)
+            app.preferences.edit { it[originKey] = origin }
+            val intent = AgentPhoneLiveView.intent(app, auth.scope().session("atlas-chat"), phone)
+            assertNull(intent.getStringExtra(AgentPhoneActivity.EXTRA_CONVERSATION))
+            app.startActivity(intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
+            val launched = requireNotNull(instrumentation.waitForMonitorWithTimeout(monitor, 15_000) as? AgentPhoneActivity) {
+                "The Agent Phone viewer did not open"
+            }
+            activity = launched
+            val viewer = withContext(Dispatchers.Main) { ViewModelProvider(launched)[AgentPhoneViewModel::class.java] }
+            val client = withTimeout(5_000) { requireNotNull(viewer.client()) }
+            assertEquals(phone, client.scope)
+            assertEquals("atlas", app.auth.read(origin).profile)
+        } finally {
+            instrumentation.removeMonitor(monitor)
+            activity?.let { opened -> withContext(Dispatchers.Main) { opened.finish() } }
+            app.preferences.edit { if (priorOrigin == null) it.remove(originKey) else it[originKey] = priorOrigin }
+            app.auth.remove(origin)
+        }
+    }
 
     @Test fun aSameAccountReplacementKeepsTheSocketAndDiscardsTheHeldPoll() = changeWhileViewing(Change.Replacement)
     @Test fun aDifferentAccountClosesTheHealthyViewer() = changeWhileViewing(Change.AnotherAccount)

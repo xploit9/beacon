@@ -128,6 +128,7 @@ private suspend fun CoroutineScope.fix21bDemoTimings(rule: AndroidComposeTestRul
             }
 
             rule.onNodeWithTag("composer-model-effort").performClick()
+            rule.onNodeWithTag("composer-choose-model").performClick()
             val listed = runCatching { rule.waitUntil(60_000) { vm.data.value["picker:models"]?.rows("groups")?.isNotEmpty() == true } }.isSuccess
             val currentModel = vm.chat.value.raw.string("model")
             val available = vm.data.value["picker:models"]?.rows("groups").orEmpty()
@@ -139,6 +140,7 @@ private suspend fun CoroutineScope.fix21bDemoTimings(rule: AndroidComposeTestRul
                 val id = if (sample % 2 == 0) other else currentModel
                 val showing = elapsedRealtime()
                 rule.onNodeWithTag("composer-model-effort").performClick()
+                rule.onNodeWithTag("composer-choose-model").performClick()
                 val sheet = runCatching { rule.waitUntil(30_000) {
                         vm.data.value["picker:models"]?.rows("groups")?.isNotEmpty() == true &&
                             runCatching { rule.onNodeWithTag("models-search").fetchSemanticsNode() }.isSuccess

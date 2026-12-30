@@ -211,6 +211,7 @@ PRIVATE_HERMES = {
     # shortcut: keep native profile binding and distribution metadata, upgrade when the profile API exposes effective config scope and file ownership.
     'Profiles and runtime scope': (
         'hermes_cli.profile_distribution.read_manifest', 'hermes_cli.profiles',
+        'hermes_cli.profiles._iter_named_profile_dirs', 'hermes_cli.profiles.get_profile_dir', 'hermes_cli.profiles.read_profile_meta',
         'hermes_cli.profiles.profile_matches_home', 'hermes_cli.web_server_profiles._config_profile_scope',
         'hermes_cli.web_server_profiles._profile_scope', 'hermes_cli.web_server_profiles._resolve_profile_dir',
     ),
@@ -222,8 +223,10 @@ PRIVATE_HERMES = {
         'gateway.session_display.admit_display', 'gateway.session_finite.admit_finite',
         'gateway.session_identity.authenticated_subject', 'gateway.session_identity.parse_authenticated_subject',
         'gateway.session_ingress.executing_admission', 'gateway.session_ingress.viewer_turn',
+        'gateway.session_inbox.CONTINUED', 'gateway.session_inbox.CONTINUE_SOURCES',
         'gateway.session_managed_worker.managed_policy', 'gateway.session_operator.check_local_input',
         'gateway.session_operator.is_viewer_input', 'gateway.session_results.admission_result',
+        'gateway.session_prompt_ledger.restorable',
         'gateway.session_surface.admit_surface',
     ),
     # shortcut: keep the installed SessionDB receipt and epoch read context, remove when the public persistence reader is the minimum supported Hermes.
@@ -232,6 +235,11 @@ PRIVATE_HERMES = {
         # A storage-interface handle's own connection, for the direct page/token and the saved-slice question: a second
         # read-only handle beside a live writer waits on it.
         'holder._read_all',
+    ),
+    # shortcut: keep Hermes' own reading of summarized rows for a call's context, remove when get_messages returns them ready to show.
+    'Summarized messages in a call context': (
+        'agent.compaction_display.project_compaction_message_for_display', 'session_rules.turns.is_compaction_summary_message',
+        'session_rules.turns.is_compression_continuation_marker',
     ),
     # shortcut: keep Hermes' own listing order, preview shaping and lineage predicates, since ``last_activity_at`` lags
     # a newer message and an unknown projection must fail open; upgrade when the store listing exposes these publicly.
@@ -244,15 +252,38 @@ PRIVATE_HERMES = {
         'persistence.sqlite._schema_ddl._sql_json_extract',
         'persistence.sqlite._state.common._shape_preview',
     ),
+    # shortcut: the model list carries no per-route level set; upgrade when /api/model/options declares it for every provider.
+    'Reasoning levels of a model route': (
+        'agent.reasoning_effort.OPENAI_COMPAT_WIRE_EFFORTS', 'agent.reasoning_effort.offered_effort_levels',
+        'agent.reasoning_effort.route_supported_efforts',
+    ),
+    # shortcut: Hermes exposes no public profile-scoped emergency-stop state; upgrade when a public status route provides it.
+    'Emergency-stop status': ('agent.estop.get_state',),
+    # shortcut: Hermes has no public stored automation projection; upgrade when the session plan route provides it.
+    'Stored automation state': (
+        'hermes_cli.goals.load_goal', 'hermes_cli.loops.LoopState', 'hermes_cli.loops.response_signals_complete',
+        'hermes_cli.heartbeat.HeartbeatState', 'session_rules.turns.user_originated_turn_view',
+        'tui_gateway.methods_session_control._safe_loop_snapshot', 'tui_gateway.methods_session_control._safe_heartbeat_snapshot',
+    ),
     # shortcut: keep native background snapshots and replay, upgrade when gateway RPC offers an owner-scoped nonattaching read.
     'Gateway live state, RPC bridge and replay': (
         'tui_gateway.event_replay', 'tui_gateway.server', 'tui_gateway.server_requests',
         'tui_gateway.session_history._history_to_messages',
     ),
+    # shortcut: keep the running gateway's own home and pid read for its sessions-only mode, upgrade when a health or status API reports the mode.
+    # A Hermes without it says nothing about the mode: Beacon reads the gateway as it always did and reports the mode as unknown.
+    'Gateway run mode': (
+        'gateway.run_sessions_only.owner_is_sessions_only',
+    ),
+    # shortcut: Hermes has no public read of one background process's state and exit; upgrade when the terminal tool exposes it.
+    'Background job notices': ('terminal_backends.process_registry.process_registry',),
     # shortcut: keep Hermes' own review wording and saved to-do plan in the chat, upgrade when Hermes exposes the review summary and plan publicly.
     'Chat review lines and saved plan': (
         'agent.i18n.t', 'tui_gateway.tool_progress._todo_state_from_history',
+        'hermes_cli.goals.GoalState', 'tui_gateway.methods_session_control._safe_goal_snapshot',
     ),
+    # shortcut: keep Hermes' own rule for what a stored row shows, upgrade when its message search returns the words as shown.
+    'Search in messages': ('session_rules.turns.project_compaction_message_for_display', 'session_rules.turns.steer_marker_text'),
     # shortcut: keep gateway proof, socket policy and transport limits, upgrade when relay discovery exposes bound credentials and peer limits.
     'Relay capabilities and handshake': (
         'hermes_cli.dashboard_auth.ws_tickets.mint_ticket', 'hermes_cli.gateway_client.GatewayClient',
@@ -261,9 +292,12 @@ PRIVATE_HERMES = {
         'hermes_cli.gateway_client.gateway_ws_target', 'hermes_cli.gateway_runtime.discover_gateway_endpoint',
         'hermes_cli.web_server_boundary._DESKTOP_ATTACHMENT_WS_MAX_BYTES',
         'hermes_cli.web_server_boundary.ws_client_reason', 'hermes_cli.web_server_boundary.ws_host_origin_reason',
+        'hermes_cli.web_host_terminal.META_PREFIX',
         'tui_gateway.prompt_attachments._ATTACHMENT_MAX_BYTES',
         'tui_gateway.prompt_attachments._ATTACH_BYTES_MAX_BYTES',
     ),
+    # shortcut: keep Hermes' effective Web access setting for the 401 hint; an unreadable or missing setting keeps today's answer.
+    'Web access refusal': ('gateway.webapp_listener.webapp_settings',),
     # shortcut: keep native consent, origin and local auth, upgrade when dashboard plugins can inspect their listener and admission policy.
     'Dashboard auth and plugin admission': (
         'hermes_cli.dashboard_auth.prefix.resolve_public_url', 'hermes_cli.web_server._get_dashboard_plugins',
@@ -277,21 +311,37 @@ PRIVATE_HERMES = {
         'hermes_cli.web_server_cron._create_cron_job_sync', 'hermes_cli.web_server_cron._cron_profile_home',
         'hermes_cli.web_server_cron._mutate_cron_for_profile',
     ),
+    # shortcut: read and decide Hermes' own suggested schedules in the profile's store, upgrade when cron.plugin_api offers suggestions.
+    'Suggested schedules': (
+        'cron.scheduler.CronSchedulerRegistrationError', 'cron.suggestions', 'hermes_cli.web_server_cron._cron_store_scope',
+    ),
     # shortcut: keep the profile-aware wall clock, upgrade when the public time API exposes routed profile timezone and wall time.
     'Cron wall clock and timezone': (
         'hermes_time',
     ),
     # shortcut: keep restart work checks, update locks and plugin activation, upgrade when native management APIs publish those operations.
     'Gateway restart, update and plugin administration': (
-        'gateway.control_socket.query_gateway_control', 'hermes_cli.plugins_cmd',
+        'gateway.control_socket.query_gateway_control', 'gateway.control_socket.query_gateway_control_checked',
+        'gateway.restart.is_container_restart_context',
+        'gateway.restart.is_gateway_supervisor_process', 'gateway.restart_when_idle.cancel_update_pause', 'hermes_cli.plugins_cmd',
+        'hermes_cli.plugins_activation.load_and_go_live', 'hermes_cli.plugins_activation.reload_running_gateway',
         'hermes_cli.update_lock.update_in_progress', 'hermes_cli.web_server',
-        'hermes_cli.web_server_gateway._restart_gateway_after', 'pm.filesystem.lock_path',
+        'hermes_cli.web_server_gateway._gateway_subcommand', 'hermes_cli.web_server_gateway._profile_action_environment',
+        'hermes_cli.web_server_gateway._restart_gateway_after', 'hermes_cli.web_server_gateway.gateway_restart_failure', 'pm.filesystem.lock_path',
     ),
     # shortcut: keep exact profile and auxiliary task routing, upgrade when the plugin LLM API exposes the same configured task and strict no-failover route.
     'Profile model routing and auxiliary inference': (
         'agent.auxiliary_client', 'agent.auxiliary_client.call_llm',
         'agent.auxiliary_client.extract_content_or_reasoning', 'agent.image_routing.decide_image_input_mode',
         'hermes_cli.runtime_provider.resolve_runtime_provider',
+    ),
+    # shortcut: read the dashboard's own config and auxiliary functions until Hermes publishes a public plugin settings reader.
+    'Settings read surfaces': (
+        'hermes_cli.web_routers.config_env', 'hermes_cli.web_routers.models',
+    ),
+    # shortcut: read the profile's voice key the way Hermes' own tools do, upgrade when Hermes exposes a public provider-secret reader.
+    'Voice provider key for call tokens': (
+        'tools.tool_backend_helpers.resolve_provider_secret',
     ),
     # shortcut: keep managed-path and protected-file checks for revision-safe writes, upgrade when the native file API exposes a nonmutating write preflight.
     'File editor path policy': (
@@ -319,22 +369,16 @@ PRIVATE_HERMES = {
     ),
     # shortcut: keep turn-scoped consent queues and cancellation, upgrade when the approval APIs expose the pending dialogue and its execution scope.
     'Approval, clarification and cancellation': (
+        # The waiting changes list reads Hermes' staged memory and skill writes through this module (plugin_api._waiting_changes): a
+        # Hermes without it answers "Waiting changes unavailable", and the owner approves the same writes in Hermes itself.
+        'approval.write_approval',
         'gateway.session_context', 'tools.approval', 'tools.approval.list_gateway_approvals', 'tools.approval_context',
         'tools.approval_context._approval_turn_id', 'tools.approval_context._get_approval_timeout',
         'tools.approval_context._normalize_approval_mode', 'tools.approval_smart._smart_verdict',
         'tools.clarify_gateway.get_clarify_timeout', 'tools.context.is_interrupted',
-        'tools.interrupt.is_interrupted',
     ),
     # shortcut: keep scoped MCP live cache and trust checks, upgrade when the connector API exposes the same runtime and repair operations.
     'MCP discovery, trust and live registration': (
-        'tools.mcp_schema_cache._cache_path', 'tools.mcp_schema_cache.config_fingerprint', 'tools.mcp_tool',
-        'tools.mcp_tool_common.mcp_server_enabled', 'tools.mcp_tool_config._load_mcp_config',
-        'tools.mcp_tool_discovery._ensure_lazy_server_connected', 'tools.mcp_tool_discovery._forget_lazy_server',
-        'tools.mcp_tool_discovery.discover_mcp_tools', 'tools.mcp_tool_handlers._format_trust_gate_arguments',
-        'tools.mcp_tool_handlers._tool_is_read_only', 'tools.mcp_tool_loop._ensure_mcp_loop',
-        'tools.mcp_tool_registration._make_tool_filter', 'tools.mcp_tool_registration._normalize_server_trust',
-        'tools.mcp_tool_registration._register_from_cache_sync', 'tools.mcp_tool_registration._same_server_route',
-        'tools.mcp_tool_schema.mcp_prefixed_tool_name', 'tools.mcp_tool_scope._resolve_server_key',
         'tools.mcp.client', 'tools.mcp.common.mcp_server_enabled', 'tools.mcp.config._load_mcp_config',
         'tools.mcp.discovery._ensure_lazy_server_connected', 'tools.mcp.discovery._forget_lazy_server',
         'tools.mcp.discovery.discover_mcp_tools', 'tools.mcp.handlers._format_trust_gate_arguments',
@@ -358,22 +402,32 @@ PRIVATE_HERMES = {
         'tools.mcp.runtime', 'tools.mcp.runtime._ensure_mcp_loop',
         'tools.mcp.schema._cache_path', 'tools.mcp.schema.config_fingerprint',
     ),
+    # shortcut: keep closing a profile's log files before its rename, upgrade when Hermes' own rename closes them.
+    'Files a profile in use holds open': ('hermes_logging.release_profile_log_handlers',),
     # shortcut: keep profile toolset selection and native tool dispatch, upgrade when the registry API resolves scope and applies the same gates.
     'Effective toolset catalogue and dispatch': (
         'agent.skill_utils.parse_config_string_list', 'hermes_cli.tools_config._get_platform_tools',
         'model_tools.get_tool_definitions', 'model_tools.handle_function_call', 'tools.web_tools.web_search_tool',
     ),
+    # shortcut: keep reading what a new chat gets, upgrade when a session create takes the toolsets to leave out.
+    'Toolsets of a private chat': (
+        'gateway.session_policy._resolve_toolsets', 'hermes_cli.toolset_validation.saved_toolset_resolver', 'tools.toolsets.resolve_toolset',
+    ),
     # shortcut: keep hidden skill readiness and revision locking, upgrade when the skill API supplies both with its edit route.
+    # _create_skill is allowed directly because Hermes' own POST /api/skills (hermes_cli/web_routers/skills.py) calls it
+    # without a write-approval gate: an authenticated dashboard write IS the user.
     'Skill inventory, readiness and atomic editing': (
-        'agent.skill_utils.ESSENTIAL_SKILLS', 'agent.skill_utils.get_all_skills_dirs',
-        'agent.skill_utils.get_project_skills_dirs', 'agent.skill_utils.iter_project_skill_files',
-        'agent.skill_utils.iter_skill_index_files', 'agent.skill_utils.skill_matches_environment',
+        'agent.skill_utils.ESSENTIAL_SKILLS', 'agent.skill_utils.TIER_LOCAL',
+        'agent.skill_utils.is_disabled_entry', 'agent.skill_utils.parse_frontmatter', 'agent.skill_utils.skill_matches_environment',
         'agent.skill_utils.skill_matches_platform', 'hermes_cli.skills_config.get_disabled_skills',
         'hermes_cli.web_routers.skills._clear_skills_prompt_cache',
-        'hermes_platform.resolver.availability.availability', 'tools.skill_manager_tool._edit_skill',
-        'tools.skill_manager_tool._find_skill', 'tools.skill_manager_tool._skill_mutation_lock',
+        'hermes_platform.resolver.availability.availability', 'tools.skill_manager_tool._create_skill',
+        'tools.skill_manager_tool._edit_skill', 'tools.skill_manager_tool._find_skill',
+        'tools.skill_manager_tool._skill_mutation_lock',
         'tools.skill_manager_tool._validate_name', 'tools.skills_tool',
         'tools.skills_tool_setup._get_required_environment_variables', 'tools.skills_tool_setup._is_env_var_persisted',
+        # Each skill's use, pin and origin as /api/skills reads them (skills_api.usage_records, set_pinned).
+        'tools.skill_usage',
     ),
     # shortcut: keep native memory policy and owned recall, upgrade when public memory APIs support safe revisions and owner-filtered search.
     'Memory settings, guarded text edits and recall': (
@@ -383,6 +437,8 @@ PRIVATE_HERMES = {
         'tools.memory_tool.load_on_disk_store', 'tools.memory_tool.memory_tool', 'tools.memory_tool_store.MemoryStore',
         'tools.memory_tool_store._scan_memory_content', 'tools.session_search_tool.session_search',
         'utils.atomic_write_text',
+        # The /memory and /skills approve|reject command a pending-write card runs (plugin_api._decide_change).
+        'hermes_cli.write_approval_commands.handle_pending_subcommand',
     ),
 }
 
@@ -395,9 +451,6 @@ def _vault_needs_page_binding(source):
                and any(arg.arg == 'nonce' for arg in node.args.posonlyargs + node.args.args + node.args.kwonlyargs)
                for node in ast.parse(path.read_bytes()).body)
 
-
-# Hermes moved the interrupt check from tools.interrupt to tools.context; either one serves.
-INTERRUPT_BINDINGS = ('tools.context.is_interrupted', 'tools.interrupt.is_interrupted')
 
 # Hermes moved these modules (hermes_agent/compat/moves.py); each name is read at the new spelling first and the old one
 # second. The old spelling is what this plugin documents and what the startup check names when neither is here.
@@ -447,13 +500,15 @@ def _binding_at(source, binding):
     return next((name for name in names if _binding_here(source, name)), names[-1])
 
 
-def missing_private(source):
-    """Check the reviewed private bindings, including names guarded by runtime fallbacks."""
+def missing_private(source, requirements=()):
+    """Check the reviewed private bindings, including names guarded by runtime fallbacks.
+
+    A binding the plugin only reads when this Hermes has it — an import under an ``except ImportError``, which the scan marks
+    optional — is no gap: the feature fails open, so naming it would only tell the owner to update Beacon for nothing.
+    """
     missing = []
-    packaged_mcp = source.file('tools.mcp') is not None
+    optional = {'.'.join(part for part in entry[:3] if part) for group in requirements for entry in group if entry[4]}
     manager_mcp = source.file('tools.mcp.manager') is not None
-    interrupt_at = next((name for name in INTERRUPT_BINDINGS if source.has(*name.rsplit('.', 1))),
-                        INTERRUPT_BINDINGS[0])
     for feature, bindings in PRIVATE_HERMES.items():
         if feature == 'MCP manager discovery, trust and live registration' and not manager_mcp:
             continue
@@ -471,14 +526,12 @@ def missing_private(source):
                     missing.append(f'hermes_state.SessionDB._read_ctx ({feature})')
             continue
         for binding in bindings:
-            if (packaged_mcp and binding.startswith('tools.mcp_')) or (not packaged_mcp and binding.startswith('tools.mcp.')):
-                continue
             if manager_mcp and feature == 'MCP discovery, trust and live registration' and binding.startswith('tools.mcp.'):
                 if binding == 'tools.mcp.config._load_mcp_config':
                     binding = moved(binding)[0]
                 elif binding != 'tools.mcp.schema.mcp_prefixed_tool_name':
                     continue
-            if binding in INTERRUPT_BINDINGS and binding != interrupt_at:
+            if binding in optional:
                 continue
             if _binding_at(source, binding) != binding:
                 continue
@@ -670,7 +723,7 @@ def check_hermes():
         try:
             source = Source(hermes_source())
             requirements, registered = requirements_and_hooks()
-            gaps = _missing(requirements, source) + missing_private(source) + missing_hooks(registered, source.root) + missing_routes(source)
+            gaps = _missing(requirements, source) + missing_private(source, requirements) + missing_hooks(registered, source.root) + missing_routes(source)
         except Exception as exc:
             log.warning('Beacon could not compare itself with this Hermes: %s', type(exc).__name__)
             return
@@ -690,12 +743,9 @@ def observed_status():
 
 
 def is_interrupted():
-    """Whether Hermes asked this tool to stop: tools.context, else the older tools.interrupt; False with neither."""
+    """Whether Hermes asked this tool to stop; False when the module is unavailable."""
     try:
         from tools.context import is_interrupted as check
     except ImportError:
-        try:
-            from tools.interrupt import is_interrupted as check
-        except ImportError:
-            return False
+        return False
     return check()

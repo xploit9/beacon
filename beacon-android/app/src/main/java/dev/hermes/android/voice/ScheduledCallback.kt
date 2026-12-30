@@ -14,13 +14,14 @@ import java.util.UUID
 internal object ScheduledCallback {
     /** The longest delay the plugin takes (a year), in minutes. */
     private const val MAX_MINUTES = 366L * 24 * 60
+    const val PLAIN_REASON = "The callback you asked for"
 
     /**
      * The request body for the tool's [args] (`minutes` from now, or `at` as "HH:MM" local, plus a short `reason`). [callId] and
      * [toolCallId] make the request id, so a repeated delivery of the same tool call is the same request.
      */
     fun body(args: JSONObject, callId: String, toolCallId: String, now: ZonedDateTime): JSONObject {
-        val reason = args.optString("reason").trim().take(240).ifBlank { "The callback you asked for" }
+        val reason = args.optString("reason").trim().take(240).ifBlank { PLAIN_REASON }
         val request = UUID.nameUUIDFromBytes("$callId\u0000$toolCallId".toByteArray(Charsets.UTF_8)).toString().replace("-", "")
         val body = JSONObject().put("request_id", request).put("reason", reason)
         val minutes = args.opt("minutes")?.let { (it as? Number)?.toLong() ?: it.toString().trim().toLongOrNull() }

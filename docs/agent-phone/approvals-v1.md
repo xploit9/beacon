@@ -39,7 +39,7 @@ nothing runs. A decline stands 60 s for the agent's task: within it the tool ref
 |---|---|---|---|---|
 | `agent_phone_action` | L3: `tap`, `long_press`, `swipe`, `type` with `submit`, `key enter` that the risk check says ask; a first pin folded in (`pin`) | yes / no | Exactly one input, bound (§5) | 120 s |
 | `vault_new_login` | L3: `new_login` | yes / no | L9 fills a generated password into the new-password fields | 120 s |
-| `vault_save` | L9 `notify('vault_save')`: a save in the agent's turn (the plugin tapped Android's save prompt after the agent's own sign-in or sign-up), a temporary password | yes / no | The process holding the credential calls `vault.decide_save(held, yes)` | 10 min |
+| `vault_save` | L9 `notify('vault_save')`: a save in the agent's turn (the plugin tapped Android's save prompt after the agent's own sign-in or sign-up) | yes / no | The process holding the credential calls `vault.decide_save(held, yes)` | 10 min |
 | `vault_update` | L9 `notify('vault_update')`: a save that would replace a login | yes / no | as `vault_save` | 10 min |
 | `vault_code` | L9 `code(..., ask_owner=)` when no viewer can answer Hermes' own code prompt (see §7, open) | a code, or no | The code fills the focused code field once | 120 s |
 | `needs_you` | L9 `notify('needs_you')`: a login didn't work, a sign-in only the owner can do | none: "Open the phone" or dismiss | none; the app opens the setup view | 24 h |
@@ -69,11 +69,13 @@ agent_phone_approvals(
   answer TEXT NOT NULL DEFAULT ''    -- vault_code only: the owner's code, scrubbed when read or after 120 s
 )
 agent_phone_activity(seq INTEGER PRIMARY KEY AUTOINCREMENT, owner, profile, at REAL, app TEXT, action TEXT, label TEXT,
-  approved INTEGER, outcome TEXT)   -- "What {name} did on its phone": labels only; newest 500 per owner, 30 days
+  approved INTEGER, outcome TEXT, session TEXT NOT NULL DEFAULT '', task TEXT NOT NULL DEFAULT '')
+  -- "What {name} did on its phone": labels only; newest 500 per owner, 30 days
 ```
 
-The policy ("Let {name} use its phone", "Ask before") is kept in `meta` under `agent_phone_policy:<owner>` as
-`{"enabled": true, "ask": "payments_and_sends" | "every_action"}`; default `enabled` true, `ask` `payments_and_sends`.
+The policy ("Let {name} use its phone", "Ask before", "Apps it may use") is kept in `meta` under `agent_phone_policy:<owner>` as
+`{"enabled": true, "ask": "payments_and_sends" | "every_action", "app_mode": "any" | "only", "apps": ["<package>"]}`;
+defaults are `enabled` true, `ask` `payments_and_sends`, `app_mode` `any` and `apps` empty. With `app_mode` `only`, `apps` lists up to 64 packages; `any` stores an empty list.
 
 Every write runs the expiry pass first (`pending` past `expires` → `expired`; `answer` scrubbed; records of a dead holder →
 `withdrawn`; rows older than 1 hour deleted, `needs_you` after 24 h).
@@ -95,8 +97,10 @@ One JSON object per record. Every field but `id`, `kind`, `created_at`, `expires
 | `pay` | `true` / `false` | `agent_phone_action` | `true` only when the tapped control's own words (its text, description or hint, never its id) are one of: place order, pay, pay now, buy, purchase, confirm order / payment / purchase, complete order / purchase / payment, subscribe (and the same in the commonest phone languages), or carry an amount ("Place order", "Pay £12.40", "£12.40"); `false` for Enter, a typed submit, Sign in, Continue, an unlabeled tap and checkout navigation ("Checkout", "Proceed to checkout", "Continue to payment"), which still ask as payments. Always present, never text |
 | `identifier` | ≤ 120 chars | vault kinds | a login's identifier (metadata, never a password) |
 | `pin` | ≤ 160 chars | `agent_phone_action` | a first-pin question folded in: "Use the Kanto Foods login in Kanto Foods?" |
-| `line` | ≤ 200 chars | vault kinds, `needs_you` | the whole sentence: "Save the new Amazon login?", "Enter the code for Amazon.", "The Amazon login didn't work." |
-| `note` | ≤ 200 chars | optional, any kind | none sent since 17 Nov (Root: the card shows no rule text); an app still shows one if sent |
+| `line` | ≤ 200 chars | vault kinds, `needs_you` | the whole sentence: "Save the new Amazon login?", "Enter the code for Amazon.", "The Amazon login didn't work." (when absent the app uses its own default sentence) |
+| `note` | ≤ 200 chars | optional, any kind | none sent since 17 Nov (Root: the card shows no rule text); the card shows one only on a code record |
+| `reason` | ≤ 40 chars | optional, any kind | code for the line's template (channel-v1 revision 5 §11.1); newer plugins send it with `line`/`site` |
+| `site` | ≤ 120 chars | optional, any kind | the site a coded line names, never a URL |
 | `created_at`, `expires_at` | int (unix s) | all | |
 | `expires_in_seconds` | int | all | |
 
@@ -104,8 +108,8 @@ Words L6 shows (§8; `{name}` is the assistant's name, which the app knows):
 
 | Record | Title | Body |
 |---|---|---|
-| `agent_phone_action`, risk `payment` | {name} wants to pay | `<app>: <label> · <amount>` · `For: <purpose>` |
-| risk `unlabeled` | {name} wants to tap on a payment screen | `<app>` · `<amount>` when read · `For: <purpose>`. Also raised (with no `amount`) for a tap by coordinate that lands on no labeled control, for Enter with no readable focused node and for a slide that starts on no labeled control (§5a): none of these needs a payment screen, so the app words it by `amount` and `label` being absent |
+| `agent_phone_action`, risk `payment` | {name} wants to pay when `pay` is true, else {name} wants to tap on a payment screen | `<app>: <label>` · `<amount>` · `For: <purpose>` |
+| risk `unlabeled` | {name} wants to tap an unreadable button | `<app>` · `<amount>` when read · `For: <purpose>`. Also raised (with no `amount`) for a tap by coordinate that lands on no labeled control, for Enter with no readable focused node and for a slide that starts on no labeled control (§5a): none of these needs a payment screen, so the app words it by `amount` and `label` being absent |
 | risk `send` | {name} wants to send | `<app>: <label>` · `For: <purpose>` |
 | risk `delete` | {name} wants to delete | as send |
 | risk `install` | {name} wants to install an app | as send |
@@ -114,11 +118,11 @@ Words L6 shows (§8; `{name}` is the assistant's name, which the app knows):
 | any with `pin` | as its risk; for `fill`: {name} wants to use a saved login | `pin` |
 | `vault_new_login` (new login) | {name} wants to make a login | "Create a login for `<label>` with `<identifier>`? It's saved to your vault." |
 | `vault_new_login` (password change) | {name} wants to change the password | "Change the `<label>` password?" |
-| `vault_save`, `vault_update` | {name} found a login | `line` |
+| `vault_save`, `vault_update` | {name} found a login | `line`, else "Save the new `<label>` login?" / "Replace the saved `<label>` login?" |
 | `vault_code` | {name} needs a code | `line`, a code field |
 | `needs_you` | {name} needs you | `line` · Open the phone |
 
-Buttons: Allow / Deny; `vault_code`: Enter / Deny; `needs_you`: Open the phone / Dismiss. The dialog is FLAG_SECURE (L6). An `agent_phone_action` shows "Pay {amount}" only when `pay` is `true`; a Sign in, Continue, Enter or unlabeled tap on a payment screen is the same question with Allow / Deny.
+Buttons: **Allow** / **Deny** for `agent_phone_action`; `vault_new_login`: **Create** / **Not now** (**Change** / **Not now** for a password change); `vault_save`: **Save** / **Not now**; `vault_update`: **Replace** / **Keep old**; `vault_code`: **Enter code** / **Deny**; `needs_you`: **Open the phone** / **Dismiss**. The dialog is FLAG_SECURE (L6). An `agent_phone_action` shows **Pay {amount}** (or **Pay** with no amount) only when `pay` is `true`; a Sign in, Continue, Enter or unlabeled tap on a payment screen is the same question with **Allow** / **Deny**.
 
 ## 5. Binding (one approval = one input)
 
@@ -317,9 +321,9 @@ device that has another profile open still sees them. No Phone access filter (`_
 |---|---|---|---|
 | `GET /mobile/agent-phone/approvals` | | `agent_phone_approvals.open_records(owner)` | 200 `{"approvals": [payload…]}` |
 | `POST /mobile/agent-phone/approvals/{id}/decision` | `{"approved": bool}`; `vault_code` with yes: `{"approved": true, "code": "<4-10 letters or digits>"}` | `decide(owner, id, approved, device, code=None)` | 200 `{"approved": bool}`; 404 not found; 409 `expired` or `settled`; 400 invalid |
-| `GET /mobile/agent-phone/activity?limit=50` | | `activity(owner, limit)` | 200 `{"activity": [{"seq", "at", "app", "action", "label", "approved", "outcome"}]}` |
-| `GET /mobile/agent-phone/policy` | | `policy(owner)` | 200 `{"enabled": bool, "ask": "payments_and_sends" \| "every_action"}` |
-| `PUT /mobile/agent-phone/policy` (owner only) | `{"enabled"?: bool, "ask"?: …}` | `set_policy(owner, **body)` | 200 the policy; 400 invalid |
+| `GET /mobile/agent-phone/activity?limit=50` | | `activity(owner, limit)` | 200 `{"activity": [{"seq", "at", "app", "action", "label", "approved", "outcome", "session", "task"}]}` |
+| `GET /mobile/agent-phone/policy` | | `policy(owner)` | 200 `{"enabled": bool, "ask": "payments_and_sends" \| "every_action"}`, plus `"app_mode": "only", "apps": [...]` when apps are restricted |
+| `PUT /mobile/agent-phone/policy` (owner only) | `{"enabled"?: bool, "ask"?: …, "app_mode"?: "any" \| "only", "apps"?: [...]}` | `set_policy(owner, **body)` | 200 the policy; 400 invalid |
 
 Errors from the module: `LookupError` → 404, `ValueError('expired' | 'settled')` → 409, `ValueError('invalid')` → 400.
 The record id is checked as 32 lowercase hex before the call (as `phone_request_id`).
@@ -336,14 +340,14 @@ expiring with the record (as `phone_request_create` does).
 
 ## 6b. The done notice (§5.5)
 
-After an approved payment or send ran (a yes on its record, or the vault card's combined yes for the order input), the plugin
+After an approved payment or send input ran (a yes on its record, or the vault card's combined yes for the order input), the plugin
 raises one notice: `kind='agent_phone_done'`, a new 32-hex id, `conversation='agent-phone-done-'+id`, the owning profile, lives
-1 hour, `reason` = `payment` | `send`, `activity_key` = `agent_phone_activity:<seq>` (the activity row it names). No other content.
-Function: `agent_phone_approvals.notify_done(owner, profile, reason, seq)`.
+1 hour, `reason` is empty, and `activity_key` = `agent_phone_activity:<seq>` names the activity row. No other content.
+Function: `agent_phone_approvals.notify_done(owner, profile, seq)`.
 
-**Lines L2 adds in `plugin_api.py`:** `_visible_notice` lets `'agent_phone_done'` through like `'agent_phone_approval'`;
-`notice_preview('agent_phone_done')` returns `('Done on the assistant\'s phone', 'Open Beacon to see what was paid or sent.')`.
-The app (L6) shows the activity row named by `activity_key` as the line ("Paid £12.40 at Kanto Foods", "Sent in Messages").
+The push says “Done on the assistant's phone” and “Open Beacon to see it.” The signed-in detail shows the recorded action label
+(e.g. “Place order”). Neither the activity nor its notice confirms an order or a sent message: the tap is not a receipt from the other app.
+The app uses the neutral title even if an older plugin supplies “Payment done” or “Sent”.
 
 Other activity outcomes the app may show: `done`, `declined`, `blocked`, `said_no` (Android's debugging question answered No:
 app `Android`, label "Allow USB debugging?"), `asked_owner` / `not_saved` (the plugin tapped Android's save prompt).
@@ -366,7 +370,7 @@ its input.
 | L8 | the helper's `clip_set` / `clip_clear` for non-ASCII text (channel contract §5.1); a `save` event only while a channel session is live (the plugin opens one before it taps Save) | in the contract |
 | L2 (uses L3's) | `agent_phone_guard.debug_prompt(adb) -> 'usb' \| 'wifi' \| None` (the focused window is SystemUI's `.usb.UsbDebuggingActivity`, `.usb.UsbDebuggingSecondaryUserActivity` or `.wifi.WifiDebuggingActivity`, from `dumpsys window` `mCurrentFocus`), `deny(adb) -> bool` (Back while the prompt shows, up to 3 times), `answer(adb) -> kind or None` (RuntimeError when it stays); the setup view calls `answer` while the owner holds the phone | follow-up 1 |
 
-`mail_packages` (L9's `code`, `open_link`, `hold_temporary_password`): the agent phone's `mailto:` handlers that are system apps
+`mail_packages` (L9's `code`, `open_link`): the agent phone's `mailto:` handlers that are system apps
 (`FLAG_SYSTEM`, updated ones included) or installed by the Play Store (`com.android.vending`), the same source rule as Chrome;
 sideloaded apps never count (Root, msg_9a8ed075287e).
 

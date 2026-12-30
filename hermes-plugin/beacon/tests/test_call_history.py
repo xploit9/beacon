@@ -55,6 +55,64 @@ def test_call_history_is_scoped_to_authenticated_owner_and_profile(harness):
     assert foreign_owner not in {row['id'] for row in history(client, profile='default')['calls']}
 
 
+def test_call_history_includes_only_the_owners_call_receipts(harness):
+    api, client, _, _, _ = harness
+    own = add_call(api, conversation='own-chat', closed=1, status='saved')
+    foreign = add_call(api, owner='foreign', conversation='foreign-chat', closed=1, status='saved')
+    with api.mobile.connect() as conn:
+        for call_id, request in ((own, 'own-request'), (foreign, 'foreign-request')):
+            event = {'type': 'tool_receipt', 'request_id': request, 'tool_name': 'mcp__notes__search', 'status': 'completed',
+                     'result_present': True, 'at_ms': 50}
+            conn.execute('INSERT INTO timeline(call_id,event_id,digest,payload) VALUES(?,?,?,?)',
+                         (call_id, request, 'fixture', json.dumps(event)))
+        earlier = {'type': 'tool_receipt', 'request_id': 'own-request', 'tool_name': 'mcp__notes__search', 'status': 'running', 'at_ms': 10}
+        conn.execute('INSERT INTO timeline(call_id,event_id,digest,payload) VALUES(?,?,?,?)',
+                     (own, 'earlier', 'fixture', json.dumps(earlier)))
+    rows = history(client)['calls']
+    assert [row['id'] for row in rows] == [own]
+    assert [(r['request_id'], r['tool_name'], r['status'], r.get('result_present')) for r in rows[0]['tool_receipts']] == [
+        ('own-request', 'mcp__notes__search', 'completed', True)]
+
+
+def test_call_history_receipts_say_when_each_tool_began(harness):
+    api, client, _, _, _ = harness
+    created = time.time() - 60
+    call_id = add_call(api, conversation='own-chat', created=created, closed=1, status='saved')
+    events = [('done', 'timed', 'completed', 4200), ('start', 'timed', 'running', 1500), ('none', 'untimed', 'completed', None),
+              ('text', 'worded', 'completed', 'soon')]
+    with api.mobile.connect() as conn:
+        for event_id, request, status, at_ms in events:
+            event = {'type': 'tool_receipt', 'request_id': request, 'tool_name': 'mcp__notes__search', 'status': status}
+            if at_ms is not None:
+                event['at_ms'] = at_ms
+            conn.execute('INSERT INTO timeline(call_id,event_id,digest,payload) VALUES(?,?,?,?)',
+                         (call_id, event_id, 'fixture', json.dumps(event)))
+    receipts = {r['request_id']: r for r in history(client)['calls'][0]['tool_receipts']}
+    assert receipts['timed']['status'] == 'completed' and receipts['timed']['created_at'] == created + 1.5
+    assert 'created_at' not in receipts['untimed'] and 'created_at' not in receipts['worded']
+
+
+def test_pending_callbacks_are_scoped_and_only_include_waiting_jobs(harness):
+    api, client, cfg, _, _ = harness
+    cfg['profiles'] = ['default', 'other']
+    own = add_call(api, conversation='own-chat')
+    other = add_call(api, profile='other', conversation='other-chat')
+    with api.mobile.connect() as conn:
+        for job, call, profile, status, callback in (
+            ('pending', own, 'default', 'watching', 1),
+            ('done', own, 'default', 'completed', 1),
+            ('no-callback', own, 'default', 'watching', 0),
+            ('other-profile', other, 'other', 'watching', 1),
+        ):
+            conn.execute('INSERT INTO jobs(id,call_id,owner,profile,stored,runtime,request,title,callback,epoch,status) VALUES(?,?,?,?,?,?,?,?,?,?,?)',
+                         (job, call, 'owner', profile, 'own-chat' if profile == 'default' else 'other-chat',
+                          'runtime', job, 'Drafting a synthetic email', callback, 'canonical', status))
+        conn.execute("UPDATE jobs SET intent_callback=1,callback_consent='requested' WHERE id='no-callback'")
+        conn.execute("UPDATE jobs SET callback_consent='declined' WHERE id='pending'")
+    pending = history(client, profile='default')['pending_callbacks']
+    assert [(item['job_id'], item['title']) for item in pending] == [('no-callback', 'Drafting a synthetic email')]
+
+
 def test_call_history_applies_retention_cutoff(harness):
     api, client, _, _, _ = harness
     assert client.put('/api/plugins/beacon/mobile/history-retention', json={'history_retention_days': 30}).status_code == 200

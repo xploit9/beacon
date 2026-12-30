@@ -1,0 +1,12 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- 269: the test APK has its own UID and its own process, so the sheet the overlay test draws is genuinely another app's
+     overlay to Beacon and only Beacon's own windows can keep it off the screen. -->
+<manifest xmlns:android="http://schemas.android.com/apk/res/android">
+    <uses-permission android:name="android.permission.SYSTEM_ALERT_WINDOW" />
+    <application>
+        <service
+            android:name="dev.hermes.android.overlaytest.CoveringOverlay"
+            android:exported="true"
+            android:process=":overlay" />
+    </application>
+</manifest>

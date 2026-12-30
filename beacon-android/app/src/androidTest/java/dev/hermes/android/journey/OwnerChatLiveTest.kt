@@ -68,6 +68,7 @@ class OwnerChatLiveTest {
                 compose.onNodeWithTag("attach-menu").assertExists()
                 androidx.test.espresso.Espresso.pressBack()
                 compose.onNodeWithTag("composer-model-effort").performClick()
+                compose.onNodeWithTag("composer-choose-model").performClick()
                 compose.onNodeWithTag("catalog-sheet").assertExists()
                 androidx.test.espresso.Espresso.pressBack()
                 mark("C-06", "attachment_menu_cancel", "passed")
@@ -103,7 +104,7 @@ class OwnerChatLiveTest {
                 if (queued) mark("C-05", "queued_history_readback", "passed")
 
                 val language = nativeLanguageFor(compose.activity.resources.configuration.locales[0])
-                val dictionary = if (language == "en") JSONObject() else app.readTranslations().optJSONObject(language) ?: JSONObject()
+                val dictionary = if (language == "en") JSONObject() else app.readTranslations(language)
                 val instrumentation = InstrumentationRegistry.getInstrumentation()
                 val chooser = instrumentation.addMonitor(IntentFilter(Intent.ACTION_CHOOSER), null, false)
                 var chooserClosed = false

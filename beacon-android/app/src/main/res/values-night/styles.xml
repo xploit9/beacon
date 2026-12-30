@@ -1,1 +1,1 @@
-<resources><style name="Theme.Beacon" parent="Base.Theme.Beacon"><item name="android:windowBackground">#0C1014</item></style></resources>
+<resources xmlns:tools="http://schemas.android.com/tools"><style name="Theme.Beacon" parent="Base.Theme.Beacon"><item name="android:windowBackground">#0C1014</item><item name="android:windowSplashScreenBackground" tools:targetApi="31">#0C1014</item></style></resources>

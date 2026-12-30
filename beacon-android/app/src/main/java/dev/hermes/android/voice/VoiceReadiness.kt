@@ -4,12 +4,24 @@ internal class VoiceReconnects(private val clock: () -> Long = { System.nanoTime
     @Volatile var failures=0
         private set
     @Volatile private var connectedAt: Long? = null
-    val exhausted get()=failures>4
-    fun failed() {
-        if (connectedAt?.let { clock()-it >= 30_000 } == true) failures=0
-        connectedAt=null; failures++
+    private var offlineSince: Long? = null
+    private var offlineTries = 0
+    val offlineLeft get() = offlineSince?.let { (60_000 - (clock() - it)).coerceAtLeast(0) }
+    val exhausted get() = failures > 4 || offlineLeft == 0L
+    val retryDelay get() = if (offlineTries > 0) GeminiWire.delay(offlineTries - 1)
+        else if (failures > 0) GeminiWire.delay(failures - 1) else 0L
+    fun failed(offline: Boolean = false) {
+        val now = clock()
+        if (connectedAt?.let { now - it >= 30_000 } == true) failures = 0
+        connectedAt = null
+        if (offline) {
+            if (offlineSince == null) offlineSince = now
+            offlineTries++
+        } else {
+            offlineTries = 0; failures++
+        }
     }
-    fun admitted() { connectedAt=clock() }
+    fun admitted() { connectedAt = clock(); offlineSince = null; offlineTries = 0 }
 }
 
 internal fun voiceTransportCause(error:Throwable):String = when(error) {
@@ -30,29 +42,64 @@ internal fun voiceNeedsNativeEvents(status:String)=status in setOf("working","ne
 internal fun voiceProviderCurrent(generation:Long,current:Long,stopped:Boolean,ended:Boolean)=
     generation==current&&!stopped&&!ended
 
-internal fun callbackDefinitelyRejected(status:Int,message:String)=status in setOf(401,403,404,413,429) ||
-    status==409&&message in setOf("Choose delay_seconds or at","Invalid callback delay","Expected timezone-aware ISO callback time",
-        "Callback time needs a timezone","Callback must be within the next year","Scheduled callbacks are disabled on the host",
-        "Stable callback request_id required","Brief callback reason required","Unknown callback field","Call ended before callback request was accepted")
 
 internal class VoiceProviderRejected(message:String):IllegalStateException(message)
 
 /**
  * Backlog 81 (CHAT-121 follow-up 11): the provider refuses for money. Its own reason names credits, billing or a prepaid plan, whatever the close
- * code (Gemini Live closes 1011 "Your prepayment credits are depleted…" and "…please check your plan and billing details"), so trying again
- * cannot help until the owner adds credits. A rate limit ("Resource has been exhausted", "quota" alone) passes by itself and is not this.
+ * code (Gemini Live closes 1011 "Your prepayment credits are depleted…"), so trying again
+ * cannot help until the owner adds credits. A used-up quota that also mentions billing is the limit ([providerRefusal]).
  */
-internal fun providerMoneyRefusal(reason:String):Boolean = PROVIDER_MONEY_WORDS.containsMatchIn(reason)
-private val PROVIDER_MONEY_WORDS = Regex("""(?i)\b(credits?|billing|prepay(ment|ed)?|payment required|insufficient (funds|balance))\b""")
+private val PROVIDER_MONEY_WORDS = Regex("""(?i)\b(credits?|billing|prepay(ment|ed)?|payment required|insufficient (funds|balance))\b|\bcredit_balance""")
 /** [providerRejectionMessage]'s reason for a refusal for money. */
 internal const val PROVIDER_MONEY_REFUSAL = "credits"
 
-/** A provider refused the call setup (close 1007/1008 before the greeting), or for money at any time: say which part to fix. */
+/** Row 222: the provider names a used-up quota, or a spend or usage limit. "Check quota", "slow down" (a rate limit) and a session's own time limit are not this: that call tries again. */
+private val PROVIDER_LIMIT_WORDS = Regex("""(?i)\bcurrent quota\b|\bquota[ _]exceeded\b|(spend|usage)[ _-]?limit""")
+/** Google's "RESOURCE_EXHAUSTED" alone does not say what ran out: it is tried again, and names the limit only when every try ended with it. */
+internal fun providerExhausted(reason:String):Boolean = PROVIDER_EXHAUSTED_WORDS.containsMatchIn(reason)
+private val PROVIDER_EXHAUSTED_WORDS = Regex("""(?i)\bresource[ _](has been )?exhausted\b""")
+/** [providerRejectionMessage]'s reason for a used-up limit. */
+internal const val PROVIDER_LIMIT_REFUSAL = "limit"
+/**
+ * What the provider's own words refuse for when another try cannot help; null when it can. A named voice is read first so its name is never
+ * mistaken for a billing word. The limit is read before money: Google's line for a used-up quota ends with "please check your plan and billing details",
+ * and that owner has a limit to wait out, not credits to buy.
+ */
+internal fun providerRefusal(words:String):String? = when {
+    providerVoiceRefused(words) -> null
+    PROVIDER_LIMIT_WORDS.containsMatchIn(words) -> PROVIDER_LIMIT_REFUSAL
+    PROVIDER_MONEY_WORDS.containsMatchIn(words) -> PROVIDER_MONEY_REFUSAL
+    else -> null
+}
+
+internal fun providerModelRefused(reason: String): Boolean {
+    val words = reason.lowercase()
+    if (providerVoiceRefused(words) || "region" in words) return false
+    return ("model" in words && ("not found" in words || "not supported" in words || "unsupported" in words)) ||
+        ("bidigeneratecontent" in words && "not supported" in words)
+}
+
+// Grok's model names hold the word: "grok-voice-latest not found" is about the model.
+private val PROVIDER_VOICE_REFUSED = Regex("""(?i)\bno matching speaker voice found\b|(?<![\w-])voices?(?![\w-])(?! model).*\b(?:not found|not supported)\b""")
+internal fun providerVoiceRefused(reason: String): Boolean =
+    PROVIDER_VOICE_REFUSED.containsMatchIn(reason)
+
+/** A provider refused the call setup (close 1007/1008 before the greeting), or for money or a limit at any time: say which part to fix. */
 internal fun providerRejectionMessage(provider:String,reason:String):String {
     val name=when(provider) { "grok" -> "Grok";"openai" -> "OpenAI";else -> "Gemini" }
-    if(reason==PROVIDER_MONEY_REFUSAL) return "Your $name credits ran out."
-    return if(reason.contains("key",ignoreCase=true)) "$name didn't accept the API key. Check it in Settings › Voice & calls."
-    else "$name couldn't start the call. Choose another model in Settings › Voice & calls."
+    val refusal = if (reason == "voice" || providerVoiceRefused(reason)) "voice" else providerRefusal(reason) ?: reason
+    if(refusal == PROVIDER_MONEY_REFUSAL) return "Your $name credits ran out."
+    if(refusal == PROVIDER_LIMIT_REFUSAL) return "$name's voice limit is used up for now."
+    if (refusal == "voice") return "$name couldn't start the call. Choose another voice in Settings › Voice & calls."
+    if(refusal.contains("key",ignoreCase=true)) return "$name didn't accept the API key. Check it in Settings › Voice & calls."
+    return if (refusal == "model" || providerModelRefused(refusal)) "$name couldn't start the call. Choose another model in Settings › Voice & calls."
+    else "$name couldn't start the call. Try again."
+}
+
+/** Provider lines whose recovery action opens Voice settings. */
+internal val ProviderRejectionLines = listOf("gemini","grok","openai").flatMap { provider ->
+    listOf(PROVIDER_MONEY_REFUSAL,PROVIDER_LIMIT_REFUSAL,"key","model","voice").map { providerRejectionMessage(provider,it) }
 }
 
 internal fun classifyVoiceProviderClose(code:Int,reason:String):VoiceProviderTestResult =

@@ -11,6 +11,7 @@ class PushRegistrationJob : JobService() {
     private val scope=CoroutineScope(SupervisorJob()+Dispatchers.IO)
     private var running:Job?=null
     override fun onStartJob(params:JobParameters):Boolean {
+        dev.hermes.android.data.PhoneMetrics.jobRan()
         running?.cancel()
         running=scope.launch {
             var retry=false
@@ -28,14 +29,20 @@ class PushRegistrationJob : JobService() {
         internal const val ID=7243
         fun schedule(context:Context,replace:Boolean=false) {
             if(!(context.applicationContext as BeaconApplication).firebaseConfigured) return
-            val scheduler=context.getSystemService(JobScheduler::class.java) ?: return
             // A newer token is fetched at execution, so don't reset an existing retry's backoff.
-            if(!replace&&scheduler.getPendingJob(ID)!=null) return
-            val job=JobInfo.Builder(ID,ComponentName(context,PushRegistrationJob::class.java))
-                .setPersisted(true).setRequiredNetworkType(JobInfo.NETWORK_TYPE_ANY)
-                .setBackoffCriteria(30_000,JobInfo.BACKOFF_POLICY_EXPONENTIAL).build()
-            if(runCatching { scheduler.schedule(job)==JobScheduler.RESULT_SUCCESS }.getOrDefault(false).not())
-                android.util.Log.w("BeaconPush","Android could not schedule notification registration repair")
+            scheduleNetworkJob(context,ID,PushRegistrationJob::class.java,replace,"notification registration repair")
         }
     }
+}
+
+/** Schedules one persisted, network-any retry job; [replace] resets an existing retry's backoff too. */
+internal fun scheduleNetworkJob(context: Context, id: Int, service: Class<out JobService>, replace: Boolean, what: String, minimumLatencyMs: Long = 0L) {
+    val scheduler = context.getSystemService(JobScheduler::class.java) ?: return
+    if (!replace && scheduler.getPendingJob(id) != null) return
+    val builder = JobInfo.Builder(id, ComponentName(context, service))
+        .setPersisted(true).setRequiredNetworkType(JobInfo.NETWORK_TYPE_ANY)
+    if (minimumLatencyMs > 0L) builder.setMinimumLatency(minimumLatencyMs)
+    val job = builder.setBackoffCriteria(30_000, JobInfo.BACKOFF_POLICY_EXPONENTIAL).build()
+    if (!runCatching { scheduler.schedule(job) == JobScheduler.RESULT_SUCCESS }.getOrDefault(false))
+        android.util.Log.w("BeaconPush", "Android could not schedule $what")
 }

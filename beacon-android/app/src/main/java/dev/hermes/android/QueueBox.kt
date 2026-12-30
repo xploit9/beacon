@@ -4,6 +4,8 @@ import dev.hermes.android.core.Draft
 import dev.hermes.android.core.PendingSend
 import dev.hermes.android.core.QueuedMessage
 import dev.hermes.android.core.Scope
+import dev.hermes.android.core.string
+import dev.hermes.android.data.historyRowId
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.channels.ReceiveChannel
@@ -13,6 +15,7 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withTimeoutOrNull
+import org.json.JSONObject
 import java.util.UUID
 
 /**
@@ -55,14 +58,43 @@ internal fun QueuedMessage.waitingForConnection(): Boolean = state == "queued" &
 internal const val OFFLINE_OUTBOX_KIND = "offline-outbox"
 internal const val QUEUED_OUTBOX_KIND = "queued-outbox"
 internal fun QueuedMessage.waitsBehindTurn(): Boolean = kind == "queue" && state == "queued" && outcome.isBlank()
+
+internal fun QueuedMessage.supersededGoalKickoff(kickoffTap: Long, mutationTap: Long): Boolean =
+    sentAsGoal && goalResume.isBlank() && kind == "queue" && state == "queued" && admissionId.isBlank() &&
+        rowId.isBlank() && deletedRetryChat.isBlank() && kickoffTap < mutationTap
+/**
+ * Row 512's last point: a look that answered reached Hermes, so a message it once refused is an ordinary one waiting behind the turn it found, not one
+ * the link refused. Nothing else changes: a row on its way and a file that could not get through are no message waiting for the connection.
+ */
+internal fun QueuedMessage.refusalOver(): QueuedMessage = if (waitingForConnection()) copy(outcome = "") else this
 internal fun QueuedMessage.sameAttempt(id: String, submission: String): Boolean = this.id == id && submissionId == submission
 internal fun PendingSend.matches(item: QueuedMessage): Boolean = item.sameAttempt(id, submissionId)
 
-internal fun outboxHead(draft: Draft): QueuedMessage? =
-    queueHead(draft.queued.filter { it.state != "accepted" })
+internal fun outboxHead(draft: Draft, nowMs: Long = System.currentTimeMillis()): QueuedMessage? =
+    queueHead(draft.queued.filter { it.state != "accepted" }, nowMs)
 
-internal fun nextOutboxToSend(draft: Draft): QueuedMessage? =
-    outboxHead(draft)?.takeIf { it.held.isBlank() && (it.waitingForConnection() || it.waitsBehindTurn()) }
+/** Row 213: a held prompt stays on this phone until its epoch-ms reset time. */
+internal fun QueuedMessage.sendAtPending(nowMs: Long = System.currentTimeMillis()): Boolean =
+    sendAtMs > 0L && nowMs < sendAtMs
+
+/** A message in the box behind which his next one waits; one whose Send at time has not come, or that is held for his own Send, lets it pass. The Send button and the send itself read this one rule. */
+internal fun QueuedMessage.goesBeforeANewOne(nowMs: Long = System.currentTimeMillis()): Boolean =
+    takesQueuePlace(nowMs) && !sendAtPending(nowMs) && !heldForHisSend()
+
+private fun QueuedMessage.takesQueuePlace(nowMs: Long) =
+    kind == "queue" && state != "sent" && state != "settled" && !fileNotSent() && !(state == "queued" && sendAtPending(nowMs))
+
+/** The moment the earliest message still waiting for its Send at comes due, else null: the one wake a composer standing open needs to keep its word true. */
+internal fun nextSendAtMoment(queued: List<QueuedMessage>, nowMs: Long = System.currentTimeMillis()): Long? =
+    queued.filter { it.kind == "queue" && it.state !in setOf("sent", "settled") && it.sendAtPending(nowMs) }.minOfOrNull { it.sendAtMs }
+
+/** A chat he is not in: the wait for a cached Beacon chat's live history ended when he left it. */
+internal fun nextOutboxToSend(draft: Draft, nowMs: Long = System.currentTimeMillis()): QueuedMessage? =
+    outboxHead(draft, nowMs)?.takeIf { !it.heldForHisSend() && (it.waitingForConnection() || it.waitsBehindTurn()) }
+
+/** The message whose own reset time comes next. */
+internal fun outboxSendAtHead(draft: Draft, nowMs: Long = System.currentTimeMillis()): QueuedMessage? =
+    draft.queued.filter { it.waitsBehindTurn() && it.held.isBlank() && it.sendAtPending(nowMs) }.minByOrNull { it.sendAtMs }
 
 internal const val OUTBOX_QUIET_STREAM_MS = 60_000L
 
@@ -80,7 +112,7 @@ internal suspend fun awaitOutboxStream(
         if (next?.isClosed == true || next?.getOrNull() == true) {
             when (look()) {
                 "idle" -> return current()
-                "lost" -> return false
+                "lost", "question", "held" -> return false
             }
             delay(1_000)
             return current() && look() == "idle" && current()
@@ -89,7 +121,7 @@ internal suspend fun awaitOutboxStream(
             quietReads++
             when (look()) {
                 "idle" -> return current()
-                "lost" -> return false
+                "lost", "question", "held" -> return false
             }
         } else quietReads = 0
     }
@@ -100,10 +132,20 @@ internal suspend fun awaitOutboxStream(
  * under it). It stays in the box as "Not sent" with its Send, saved so a restart keeps it, and goes again only on that tap: nothing sends it by itself.
  */
 internal const val FILE_NOT_SENT_OUTCOME = "not_sent_file"
+/**
+ * A Send made on a cached Beacon chat waits under this one marker until that chat's live history settles. Each row already belongs to its own chat's box,
+ * so the marker carries no account key: a 1.2.10 downgrade, which prints a held row's marker as the box's hold line, shows nothing of the account.
+ */
+internal const val BEACON_REOPEN_HOLD = "beacon-reopen"
+internal fun QueuedMessage.waitsForBeaconReopen(): Boolean = held == BEACON_REOPEN_HOLD
+internal fun QueuedMessage.heldForHisSend(): Boolean = held.isNotBlank() && !waitsForBeaconReopen()
 internal fun QueuedMessage.fileNotSent(): Boolean = state == "queued" && outcome == FILE_NOT_SENT_OUTCOME
+/** Its row's Send: a waiting message again. The try that failed reached nobody, so its bubble carries the time it goes out now. */
+internal fun QueuedMessage.fileGoesAgain(): QueuedMessage = if (fileNotSent()) copy(outcome = "", sentAt = 0) else this
 
 /** The line the chat shows above the box for a held message (TURN-121's hold): the first waiting one's reason, or "" when none is held. */
-internal fun queuedHoldLine(queued: List<QueuedMessage>): String = queued.firstOrNull { it.state == "queued" && it.held.isNotBlank() }?.held.orEmpty()
+internal fun queuedHoldLine(queued: List<QueuedMessage>): String =
+    queued.firstOrNull { it.state == "queued" && it.heldForHisSend() }?.held.orEmpty()
 
 /**
  * Whether a box row says "Not sent": one Hermes never started, one that never left the phone while Hermes was out of reach (D6, the offline outbox),
@@ -111,23 +153,47 @@ internal fun queuedHoldLine(queued: List<QueuedMessage>): String = queued.firstO
  */
 internal fun queueBoxSaysNotSent(item: QueuedMessage): Boolean = item.state != "queued" || item.waitingForConnection() || item.fileNotSent()
 
-/**
- * P2-14: why a box row was not sent, in the owner's words (shown with "Not sent"): what its stored outcome says; "" when the row says nothing.
- * Hermes not taking it covers a refusal, a cancel and a steer it never folded in. A held row's own sentence is the line above the box ([queuedHoldLine]), not repeated here.
- */
-internal fun notSentReason(item: QueuedMessage): String = when {
-    item.waitingForConnection() -> "Offline"
-    item.fileNotSent() -> "Upload failed"
-    item.notSent() && item.outcome == CHAT_GONE_OUTCOME -> "Its chat was deleted"
-    item.notSent() -> "Didn’t arrive"
-    else -> ""
-}
-
 /** In the box: waiting to be sent, or not sent. */
 internal fun QueuedMessage.inBox(): Boolean = state == "queued" || notSent()
 
+internal fun QueuedMessage.savingLocally(): Boolean = state == "saving_locally"
+
 /** The box's rows, oldest first. */
 internal fun queueBoxItems(queued: List<QueuedMessage>): List<QueuedMessage> = queued.filter { it.inBox() }.sortedBy { it.createdAt }
+
+/** A stamped user row is proof that even a copy saved as waiting already reached Hermes. */
+internal fun waitingRowsTaken(queued: List<QueuedMessage>, rows: List<JSONObject>): List<QueuedMessage> {
+    if (rows.isEmpty() || queued.none(QueuedMessage::inBox)) return queued
+    val pairs = submittedRowPairs(queued, rows, includeWaiting = true)
+    if (queued.none { it.inBox() && it.id in pairs }) return queued
+    return queued.map { item ->
+        val row = pairs[item.id]
+        if (item.inBox() && row != null) item.copy(rowId = row, state = "sent", outcome = "", held = "", admissionStatus = "started") else item
+    }
+}
+
+internal fun queuePairedOnRender(queued: List<QueuedMessage>, rows: List<JSONObject>): List<QueuedMessage> =
+    steersPairedOnRender(waitingRowsTaken(queued, rows), rows)
+
+/** A page starting below the old row, or still holding its send under a new number, does not prove Undo. */
+internal fun undoneCopy(copy: QueuedMessage, rowId: String, newer: List<JSONObject>): Boolean {
+    val id = rowId.toLongOrNull()?.takeIf { it > 0 } ?: return false
+    return (newer.isEmpty() || newer.any { historyRowId(it)?.let { n -> n in 1..id } == true }) && newer.none {
+        historyRowId(it) == id || copy.submissionId.isNotBlank() && copy.submissionId in rowSubmissionIds(it) ||
+            copy.admissionId.isNotBlank() && copy.admissionId == it.string("platform_message_id")
+    }
+}
+
+internal fun QueuedMessage.provedUndone(newer: List<JSONObject>): Boolean =
+    state in setOf("settled", "sent") && held.isBlank() && outcome !in NOT_SENT_OUTCOMES &&
+        outcome !in setOf(UNCONFIRMED_OUTCOME, PAIRED_BY_WORDS) && undoneCopy(this, rowId, newer)
+
+/** A sent message whose saved row stood on [screen] and whose disappearance [newer] proves was undone elsewhere. */
+internal fun withoutUndoneCopies(queued: List<QueuedMessage>, screen: List<Message>, newer: List<JSONObject>): List<QueuedMessage> = queued.filterNot { copy ->
+    val old = screen.firstOrNull { it.id == copy.rowId && it.role == "user" }
+    old != null && copy.provedUndone(newer) &&
+        (old.messageUid.isBlank() || newer.none { dev.hermes.android.data.historyMessageUid(it) == old.messageUid })
+}
 
 /**
  * queue-design-129: the queue after moving the waiting box message [id] to [toIndex] among the box's rows, or null when it is not a waiting box
@@ -157,9 +223,13 @@ internal const val QUEUE_UNDO_HOLD_MS = 6_000L
 /**
  * The message the phone's drain sends next (BeaconViewModel.phoneQueueHead): oldest first, as the box shows it. A tap queued while a send was
  * still on its way sits before that send's own copy in the list (steer-129). An older one Hermes already has (accepted) is the head and blocks.
- * A file awaiting its own Send stays in the box while the drain delivers the next eligible message.
+ * A file awaiting its own Send, a message whose Send at time has not come, or one held by a Stop or a failed turn stays in the box while the drain delivers
+ * the next one: what he writes after a Stop goes at once. [passHeld] is false for the owner's Send on a row, which releases the held ones.
  */
-internal fun queueHead(queued: List<QueuedMessage>): QueuedMessage? = queued.filter { it.kind == "queue" && it.state !in setOf("sent", "settled") && !it.fileNotSent() }.minByOrNull { it.createdAt }
+internal fun queueHead(queued: List<QueuedMessage>, nowMs: Long = System.currentTimeMillis(), passHeld: Boolean = true): QueuedMessage? {
+    val waiting = queued.filter { it.takesQueuePlace(nowMs) }.sortedBy { it.createdAt }
+    return waiting.firstOrNull { !passHeld || !it.heldForHisSend() } ?: waiting.firstOrNull()
+}
 
 /** queue-design-129: a box Remove the composer offers to undo: the message (as the box held it, then as it left the saved queue) and its chat. */
 internal data class QueueUndoOffer(val item: QueuedMessage, val scope: Scope, val removed: Boolean)
@@ -237,12 +307,13 @@ internal class QueueUndoBook(
 
 /** A queued message can be steered into the reply that is running, if it is plain text. */
 internal fun canSteerQueued(item: QueuedMessage, replying: Boolean): Boolean =
-    replying && item.state == "queued" && item.attachments.isEmpty() && item.text.isNotBlank()
+    replying && item.state == "queued" && item.held.isBlank() && item.wire.isEmpty() && item.attachments.isEmpty() && item.text.isNotBlank()
 
 /** The one main button of a box row: Steer into the running reply, Send a waiting message now, or Retry one that was not sent. Retry never appears on a message that is merely waiting. */
-internal enum class QueueBoxAction { Steer, Send, Retry, None }
+internal enum class QueueBoxAction { Steer, Send, Retry, CheckConnection, None }
 internal fun queueBoxAction(item: QueuedMessage, replying: Boolean): QueueBoxAction = when {
     item.notSent() || item.waitingForConnection() -> QueueBoxAction.Retry
+    item.sendAtMs > 0L && item.state == "queued" -> QueueBoxAction.None
     canSteerQueued(item, replying) -> QueueBoxAction.Steer
     item.state == "queued" && !replying -> QueueBoxAction.Send
     else -> QueueBoxAction.None
@@ -298,9 +369,9 @@ internal fun queueSendBlockedNotice(callActive: Boolean, approval: Boolean, ques
     else -> null
 }
 
-/** The same message, held to be sent again as a new submission (the earlier one did not go through). */
+/** The same message, held to be sent again as a new submission (the earlier one did not go through), with the time of that sending. */
 internal fun QueuedMessage.heldAgain(): QueuedMessage =
-    copy(state = "queued", kind = "queue", admissionId = "", admissionStatus = "", outcome = "", submissionId = UUID.randomUUID().toString())
+    copy(state = "queued", kind = "queue", admissionId = "", admissionStatus = "", outcome = "", sentAt = 0, submissionId = UUID.randomUUID().toString())
 
 /** The TalkBack label of a box button: the action and the first 40 characters of the message, so a pasted paragraph is not read twice per row. */
 internal fun queueButtonLabel(action: String, words: String): String {

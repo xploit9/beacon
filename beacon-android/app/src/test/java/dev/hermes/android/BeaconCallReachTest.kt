@@ -159,6 +159,7 @@ class BeaconCallReachTest {
         val plain = "This chat is not linked to your Hermes sign-in, so Beacon cannot start a call from it. Start a new chat in Beacon."
         assertEquals(plain, grantFailureText(ApiFailure(404, plain)))
         assertEquals(CALL_SIGN_IN_EXPIRED, grantFailureText(ApiFailure(401, "Sign in again")))
+        assertEquals(CALL_SIGN_IN_EXPIRED, grantFailureText(dev.hermes.android.data.NativeAuthExpiredException()))
         assertEquals(CALL_SIGN_IN_EXPIRED, grantFailureText(ApiFailure(403, "Owner not authorized")))
         assertEquals(CALL_HERMES_NO_ANSWER, grantFailureText(ApiFailure(429, "Active call limit reached")))
         assertEquals(CALL_HERMES_NO_ANSWER, grantFailureText(ApiFailure(408, "timeout")))
@@ -178,7 +179,7 @@ class BeaconCallReachTest {
         assertNotNull("The call's line for a Hermes it cannot reach has its own short line, not \"Couldn't start the call\"", reason)
         assertEquals(LineAction.CallAgain, lineAction(OverlayLine.CallFailed, reason))
         assertFalse("A second start would only say the same later", retryableCallFailure(reason))
-        assertTrue("Hermes that did not answer is still tried once more, as before", retryableCallFailure(callReason(CALL_HERMES_NO_ANSWER)))
+        assertFalse("A second start would wait as long again for a Hermes that does not answer", retryableCallFailure(callReason(CALL_HERMES_NO_ANSWER)))
         assertTrue(retryableCallFailure(null))
         assertFalse(retryableCallFailure(callReason(CALL_SIGN_IN_EXPIRED)))
     }
@@ -210,11 +211,13 @@ class BeaconCallReachTest {
 
     @Test fun theOverlayShowsAPressThatEndedAtOnceAndItsGiveUpSaysNothingMore() {
         val controller = source("assist/AssistOverlayController.kt")
-        assertTrue(controller.contains("model.beaconCallFailures.collect { line -> endWanted(OverlayLine.CallFailed, callReason(line) { listOf(serviceText(app, it)) }) }"))
+        assertTrue(controller.contains("model.beaconCallFailures.collect { line ->"))
+        assertTrue("a missing key opens Voice & calls in the overlay", controller.contains("endWanted(OverlayLine.VoiceKey)"))
+        assertTrue(controller.contains("endWanted(OverlayLine.CallFailed, line)"))
         val end = controller.substringAfter("private fun endWanted(").substringBefore("\n    }")
         assertTrue("the 25 s give-up is cancelled", end.contains("giveUp?.cancel()"))
-        assertTrue("the failure keeps its reason", end.contains("OverlayEvent.CallFailed(reason)"))
-        assertTrue(controller.contains("private fun retryable(reason: String): Boolean = retryableCallFailure("))
+        assertTrue("the failure keeps its reason", end.contains("callFailed(reason)") && controller.contains("OverlayEvent.CallFailed(worded(reason), refusal(reason))"))
+        assertTrue(controller.contains("private fun retryable(reason: String): Boolean = granted() && retryableCallFailure("))
         assertTrue(source("assist/AssistOverlay.kt").contains("CallReason.HermesUnreachable -> uiText(\"Can't reach Hermes\")"))
     }
 }

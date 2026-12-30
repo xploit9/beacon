@@ -142,6 +142,22 @@ def vault_notices():
     return found
 
 
+def tool_notices():
+    """(reason, template) of every needs_you record the tools module raises, read from its source."""
+    found = []
+    tree = ast.parse((PLUGIN / 'agent_phone_tools.py').read_text(encoding='utf-8'))
+    for call in ast.walk(tree):
+        if isinstance(call, ast.Call) and getattr(call.func, 'attr', '') == 'create' and len(call.args) == 5 \
+                and isinstance(call.args[3], ast.Constant) and call.args[3].value == 'needs_you' and isinstance(call.args[4], ast.Dict):
+            fields = {k.value: v for k, v in zip(call.args[4].keys, call.args[4].values) if isinstance(k, ast.Constant)}
+            if 'line' in fields:
+                line = fields['line']
+                template = line.value if isinstance(line, ast.Constant) else fstring_template(line)
+                reason = fields.get('reason')
+                found.append((reason.value if isinstance(reason, ast.Constant) else None, template))
+    return found
+
+
 def server_codes():
     """{code: template} for every line the host's modules can send to a phone screen."""
     checks, install, host, api = load('agent_phone_checks'), load('agent_phone_install'), load('agent_phone_host'), load('agent_phone_api')
@@ -151,7 +167,7 @@ def server_codes():
     codes.update({f'helper.{k}': v for k, v in install.HELPER_LINES.items()})
     codes.update({code: line for line, code in host.PHONE_REASONS.items()})
     codes.update({code: line for line, code in api.API_REASONS.items()})
-    for reason, template in vault_notices():
+    for reason, template in vault_notices() + tool_notices():
         codes[reason] = template.replace('{site}', '{site}')
     return codes
 
@@ -286,7 +302,7 @@ def test_a_password_field_reaches_the_app_as_keyboard_password_with_the_hosts_ex
         await task
         return raw
     raw = streamtest.run(main())
-    assert '{"t":"state","helper":"ready","keyboard":"password","rotation":0,"prompt":null,"lease":"you","epoch":1}' in raw
+    assert '{"t":"state","helper":"ready","keyboard":"password","rotation":0,"prompt":null,"lease":"you","small":true,"epoch":1}' in raw
 
 
 def test_the_probe_reads_androids_own_field_type_measured_on_a_fresh_phone():
@@ -390,4 +406,4 @@ def test_the_debugging_prompts_state_line_is_the_exact_one_the_app_parses(tmp_pa
         await task
         return raw
     raw = streamtest.run(main())
-    assert '{"t":"state","helper":"ready","keyboard":false,"rotation":0,"prompt":"usb_debugging","lease":"you","epoch":1}' in raw
+    assert '{"t":"state","helper":"ready","keyboard":false,"rotation":0,"prompt":"usb_debugging","lease":"you","small":true,"epoch":1}' in raw

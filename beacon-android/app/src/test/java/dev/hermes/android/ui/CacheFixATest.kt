@@ -4,6 +4,7 @@ import dev.hermes.android.data.EarlyRead
 import dev.hermes.android.data.KeptProfileData
 import dev.hermes.android.data.earlyReadShows
 import dev.hermes.android.data.savedChatIds
+import kotlinx.coroutines.runBlocking
 import org.json.JSONObject
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -17,10 +18,10 @@ class CacheFixATest {
 
     // P1-4: the full "Reconnect to Hermes" page stays only where nothing is saved.
     @Test fun aPageWithASavedAnswerKeepsItOffline() {
-        val saved = mapOf("crons" to answer("jobs" to 1), "files" to answer("path" to "/"), "kanban:boards" to answer("n" to 1), "settings:skills" to answer("n" to 1),
+        val saved = mapOf("crons" to answer("jobs" to 1), "kanban:boards" to answer("n" to 1), "settings:skills" to answer("n" to 1),
             "vault" to answer("n" to 1), "settings:bots" to answer("bots" to 1), "picker:models" to answer("n" to 1), "native-tools" to answer("n" to 1),
             "slash:catalog" to answer("n" to 1), "native-projects" to answer("n" to 1), "history-retention:abc" to answer("days" to 7), "settings:memory" to answer("n" to 1))
-        listOf("Tasks", "Spaces", "Kanban", "Skills", "Vault", "Profiles", "Bots", "Providers & models", "Tools & commands", "Commands", "Projects", "Notifications", "Memory")
+        listOf("Tasks", "Kanban", "Skills", "Vault", "Profiles", "Bots", "Providers & models", "Tools & commands", "Commands", "Projects", "Notifications", "Memory")
             .forEach { assertTrue("$it keeps its saved copy", savedPageHasCopy(it, saved)) }
     }
     @Test fun aPageWithNothingSavedKeepsTheReconnectPage() {
@@ -87,6 +88,16 @@ class CacheFixATest {
         // The coder profile's own screens come back only to the coder profile.
         assertEquals(9, kept.swap("default", "coder", back).getValue("crons").getInt("jobs"))
     }
+    @Test fun aKeptFolderReusesItsRowsButDoesNotMarkTheLiveAnswerStale() {
+        val answer = JSONObject("""{"path":"/synthetic","entries":[{"path":"/synthetic/note.md","name":"note.md"}]}""")
+        val kept = KeptProfileData()
+        kept.swap("default", "work", mapOf("files" to answer))
+        val returned = kept.swap("work", "default", emptyMap()).getValue("files")
+        assertTrue(returned.getBoolean("_stale"))
+        assertFalse(answer.has("_stale"))
+        assertTrue(answer.getJSONArray("entries") === returned.getJSONArray("entries"))
+    }
+
     @Test fun keptScreensNeverCarryAnErrorOrALoadingMarkAndNeverLeakToAnotherProfile() {
         val kept = KeptProfileData()
         kept.swap("default", "coder", mapOf("a" to answer("_error" to "x"), "b" to answer("_loading" to true), "c" to answer("ok" to 1)))
@@ -94,6 +105,14 @@ class CacheFixATest {
         assertTrue("another profile gets nothing of default's", third.isEmpty())
         assertEquals(setOf("c"), kept.swap("other", "default", emptyMap()).keys)
         assertNull(kept.swap("default", "x", emptyMap())["c"])
+    }
+    @Test fun aKeptScreenIsChangedForItsOwnProfileOnly() {
+        val kept = KeptProfileData()
+        kept.swap("default", "coder", mapOf("k" to answer("ok" to 1)))
+        kept.change("default") { it + ("k" to answer("ok" to 2)) }
+        kept.change("coder") { it + ("k" to answer("ok" to 3)) }
+        assertTrue("nothing is kept for a profile that kept nothing", kept.swap("other", "coder", emptyMap()).isEmpty())
+        assertEquals(2, kept.swap("coder", "default", emptyMap()).getValue("k").getInt("ok"))
     }
     @Test fun keptScreensAreBoundedAndClearedAtSignOut() {
         val kept = KeptProfileData(limit = 2)
@@ -106,7 +125,7 @@ class CacheFixATest {
     }
 
     // P2-6: sign-out names every saved chat of a profile: the listed ones and the pointers.
-    @Test fun signOutNamesTheListedChatsAndThePointers() {
+    @Test fun signOutNamesTheListedChatsAndThePointers() = runBlocking {
         val index = """{"sessions":[{"session_id":"chat-a"},{"id":"chat-b"},{"session_id":""}]}"""
         assertEquals(setOf("chat-a", "chat-b", "beacon-1", "open-1", "shell-1"), savedChatIds(index, listOf("beacon-1", null, "open-1", "", "shell-1", "chat-a")))
         assertEquals(setOf("only-pointer"), savedChatIds(null, listOf("only-pointer")))
@@ -116,10 +135,25 @@ class CacheFixATest {
     // P3-5: the call list leaves memory at sign-out.
     @Test fun theCallListLeavesMemoryAtSignOut() {
         val call = CallHistoryEntry("c1", "in", "ended", 1L, 5L, null, "chat", null, null)
-        CallHistoryMemory.remember("account-a", listOf(call), "next")
+        CallHistoryMemory.remember("account-a", listOf(call), "next", emptyList())
         assertEquals(listOf(call), CallHistoryMemory.calls("account-a"))
         CallHistoryMemory.clear()
         assertTrue(CallHistoryMemory.calls("account-a").isEmpty())
         assertNull(CallHistoryMemory.next("account-a"))
+    }
+
+    @Test fun aChatCancelKeepsPendingCallbacksFromOtherChatsInTheAccountCache() {
+        val first = PendingCallback("job-a", "call-a", "chat-a", "Draft the first reply")
+        val other = PendingCallback("job-b", "call-b", "chat-b", "Draft the other reply")
+        CallHistoryMemory.remember("account-a", emptyList(), null, listOf(first, other))
+        try {
+            CallHistoryMemory.markCallbackUnconfirmed("account-a", "job-a")
+            assertEquals("one chat's unconfirmed cancel must not erase another chat's callback",
+                listOf("job-a", "job-b"), CallHistoryMemory.callbacks("account-a").map { it.jobId })
+            assertTrue(CallHistoryMemory.callbacks("account-a").first().cancelUnconfirmed)
+            CallHistoryMemory.removeCallback("account-a", "job-a")
+            assertEquals("one chat's cancel must not erase another chat's callback",
+                listOf("job-b"), CallHistoryMemory.callbacks("account-a").map { it.jobId })
+        } finally { CallHistoryMemory.clear() }
     }
 }

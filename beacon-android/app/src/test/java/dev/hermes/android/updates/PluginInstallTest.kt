@@ -92,8 +92,14 @@ class PluginInstallTest {
     @Test fun aReleaseThatCannotBeFoundInstallsNothingAndIsNotMistakenForALostReply() {
         for (kind in UpdateException.Kind.entries) {
             val endpoint = Fake(failure = UpdateException(kind, "GitHub"))
-            // GitHub's rate limit has its own words; every other way the release cannot be found is "no release".
-            assertEquals(failed(if (kind == UpdateException.Kind.Busy) PluginInstallFailure.GitHubBusy else PluginInstallFailure.NoRelease), install(endpoint))
+            // GitHub's rate limit has its own words, and 279 gives an unsigned release its own; every other way the release
+            // cannot be found is "no release".
+            val expected = when (kind) {
+                UpdateException.Kind.Busy -> PluginInstallFailure.GitHubBusy
+                UpdateException.Kind.Signature -> PluginInstallFailure.NotSigned
+                else -> PluginInstallFailure.NoRelease
+            }
+            assertEquals(failed(expected), install(endpoint))
             assertEquals(1, endpoint.installs)
             assertEquals("Beacon is never looked for when no request left", 0, endpoint.asked)
             assertEquals(0, endpoint.enables)

@@ -8,6 +8,31 @@ import java.io.InputStream
 
 /** UX-REVIEW2-129 P2-6 (Root msg_4a122c35de3a): a picked file the phone can't read says so; it never blames Hermes or the connection. */
 class PickedFileReadTest {
+    @Test fun aSharedDocumentUsesABoundedCopyBeforeAdoption() {
+        val share = java.io.File("src/main/java/dev/hermes/android/share/SharedContent.kt").readText().substringAfter("private suspend fun keepShareFile")
+        assertTrue("an untrusted provider size cannot authorize an unlimited cache write",
+            "copyPickedUri(" in share.substringBefore("ChatAttachmentStore.picked("))
+    }
+
+    @Test fun aLyingOrUnknownProviderSizeStopsOnTheFirstExcessByte() = kotlinx.coroutines.runBlocking {
+        val cap = 32 * 1024L + 2
+        for (length in listOf(cap - 1, cap, cap + 30)) {
+            val input = java.io.ByteArrayInputStream(ByteArray(length.toInt()))
+            val output = java.io.ByteArrayOutputStream()
+            val failure = runCatching {
+                dev.hermes.android.share.copyPickedFile(input, output, cap)
+            }.exceptionOrNull()
+            if (length > cap) {
+                assertEquals(cap, (failure as AttachmentTooLarge).limitBytes)
+                assertEquals(29, input.available())
+                assertTrue(output.size() <= cap)
+            } else {
+                assertNull(failure)
+                assertEquals(length.toInt(), output.size())
+            }
+        }
+    }
+
     private fun line(failure: () -> Unit): String = appErrorText(requireNotNull(runCatching(failure).exceptionOrNull()))
 
     @Test fun eachLocalReadFailureSaysThePhoneCannotOpenTheFile() {

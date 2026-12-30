@@ -28,10 +28,9 @@ class WatchModelSaveTest {
     // The menu's option keys carry a tab ("provider\tmodel"). The key a pick hands to onSelect is the key the save sends, and the key
     // the row re-reads from the plugin's answer, so the check mark lands on the pick (leads 3 and 4 of the F2 brief).
     @Test fun aPickedMenuKeyIsSavedAsTheWatchPairAndComesBackAsTheSameKey() {
-        val options = proactiveModelLabels(groups)
-        val picked = options.keys.first { it.endsWith("claude-haiku-5-5") }
+        val picked = proactiveModelKey(groups.first().getJSONArray("models").getJSONObject(0).getString("id"), groups.first().getString("provider_id"))
         assertEquals("nous\tclaude-haiku-5-5", picked)
-        assertEquals("Nous Portal · Claude Haiku 5.5", options[picked])
+        assertEquals("Nous Portal · Claude Haiku 5.5", proactiveWatchModelLabel("Same", groups, picked))
 
         val assistantKey = proactiveModelKey(assistant.assistantModel, assistant.assistantProvider)
         val choice = proactiveWatchModelChoice(picked, assistantKey)
@@ -47,7 +46,7 @@ class WatchModelSaveTest {
         val answer = status(body)
         val reread = proactiveWatchModelChoice(proactiveModelKey(answer.getString("watch_model"), answer.getString("watch_provider")), assistantKey)
         assertEquals(picked, reread)
-        assertTrue("the row lists the pick", reread in listOf("") + options.keys)
+        assertEquals("Nous Portal · Claude Haiku 5.5", proactiveWatchModelLabel("Same", groups, reread))
     }
 
     @Test fun sameAsAssistantComesBackAsTheBlankKeyTheMenuListsFirst() {
@@ -78,14 +77,4 @@ class WatchModelSaveTest {
         assertTrue(plain(checkinWindowLabel(is24Hour = false, locale = Locale.US)).endsWith(proactiveClockLabel("22:00", pattern, Locale.US)))
     }
 
-    @Test fun theCheckinSentenceNamesTheWindowInThePhonesClockInAnyLanguage() {
-        val english = "Beacon calls you to check in between 10:00 and 22:00. Do Not Disturb applies."
-        assertEquals(english, checkinSentenceInPhoneClock(english, is24Hour = true, locale = Locale.US))
-        assertEquals("Beacon calls you to check in between 10:00 AM and 10:00 PM. Do Not Disturb applies.",
-            plain(checkinSentenceInPhoneClock(english, is24Hour = false, locale = Locale.US)))
-        val italian = "Beacon ti chiama per sapere come stai tra le 10:00 e le 22:00. Vale Non disturbare."
-        assertEquals(italian, checkinSentenceInPhoneClock(italian, is24Hour = true, locale = Locale.US))
-        assertEquals("Beacon ti chiama per sapere come stai tra le 10:00 AM e le 10:00 PM. Vale Non disturbare.",
-            plain(checkinSentenceInPhoneClock(italian, is24Hour = false, locale = Locale.US)))
-    }
 }

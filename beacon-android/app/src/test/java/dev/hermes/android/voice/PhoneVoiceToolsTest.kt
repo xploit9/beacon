@@ -59,6 +59,7 @@ class PhoneVoiceToolsTest {
         // It says the same as the settings page: a saved contact counts down, any other number waits for the tap.
         assertTrue(PhoneVoiceTools.INSTRUCTION.contains("call to a saved contact starts after a 3-second countdown"))
         assertTrue(PhoneVoiceTools.INSTRUCTION.contains("call to any other number waits for the owner's tap"))
+        for (fullAccess in listOf(false, true)) assertTrue(PhoneVoiceTools.instruction(fullAccess).contains("so does every call while the phone is locked"))
         assertTrue(PhoneSpecs.get("phone_call")!!.description.contains("saved contact") && PhoneSpecs.get("phone_call")!!.description.contains("any other number waits"))
         // The existing Hermes functions are still there.
         assertTrue(declared(built).any { it.getString("name") == "hermes_work" })
@@ -67,7 +68,7 @@ class PhoneVoiceToolsTest {
     @Test fun everyContractToolHasAWellFormedDeclaration() {
         val all = PhoneSpecs.names
         val rows = PhoneVoiceTools.declarations(all)
-        assertEquals(all, rows.map { it.getString("name") }.toSet())
+        assertEquals(all + "phone_cancel", rows.map { it.getString("name") }.toSet())
         for (row in rows) {
             assertTrue(row.getString("description").isNotBlank())
             assertEquals("NON_BLOCKING", row.getString("behavior"))
@@ -128,6 +129,8 @@ class PhoneVoiceToolsTest {
         assertTrue(approval.getString("proposal_id").matches(Regex("[A-Za-z0-9_-]{32,80}")))
         assertEquals("Add 'Dentist' Tue 4 Nov 3:00 PM – 4:00 PM to Personal", approval.getJSONObject("phone_card").getString("action"))
         assertEquals("Dentist", approval.getJSONObject("arguments").getString("title"))
+        assertEquals("calendar", approval.getJSONObject("phone_card").getJSONObject("target_preview").getString("kind"))
+        assertEquals("4", approval.getJSONObject("phone_card").getJSONObject("target_preview").getString("day"))
         assertTrue("nothing runs before the tap", rig.calendar.inserted.isEmpty())
         assertTrue(bridge.owns("w1"))
         bridge.decide("w1", approval.getString("proposal_id"), "approve")
@@ -256,9 +259,16 @@ class PhoneVoiceToolsTest {
         for (name in PhoneSpecs.names - "phone_call") for (origin in PhoneOrigin.entries) assertEquals("$name $origin", 0, PhoneTools.countdownSeconds(name, origin, true))
     }
 
-    private suspend fun callCard(origin: PhoneOrigin, rig: Rig, name: String = "phone_call", args: JSONObject = obj("contact_id" to "7")): JSONObject {
+    @Test fun aCallFromAPrivateChatLeavesNoWordsInTheActivityList() = runBlocking {
+        val rig = rig()
+        val private = PhoneVoiceBridge(context, PhoneOrigin.LiveCall, 5_000, privateChat = { true }) { it.text() }
+        for (bridge in listOf(bridge(), private)) bridge.call("s1", "phone_contacts_search", obj("query" to "Sample")) {}
+        assertEquals(listOf("Search contacts for 'Sample'", "Search your contacts"), rig.log.entries.map { it.line.text() })
+    }
+
+    private suspend fun callCard(origin: PhoneOrigin, rig: Rig, name: String = "phone_call", args: JSONObject = obj("contact_id" to "7"), locked: Boolean = false): JSONObject {
         val events = CopyOnWriteArrayList<JSONObject>()
-        val bridge = PhoneVoiceBridge(context, origin, 5_000) { it.text() }
+        val bridge = PhoneVoiceBridge(context, origin, 5_000, locked = { locked }) { it.text() }
         val card = coroutineScope {
             val job = async(Dispatchers.Default) { bridge.call("cd1", name, args, events::add) }
             val shown = awaitEvent(events, "tool_approval")
@@ -275,6 +285,8 @@ class PhoneVoiceToolsTest {
         assertEquals(3, callCard(PhoneOrigin.LiveCall, rig).getJSONObject("phone_card").getInt("countdown"))
         assertEquals(3, callCard(PhoneOrigin.Overlay, rig).getJSONObject("phone_card").getInt("countdown"))
         assertEquals(0, callCard(PhoneOrigin.Hermes, rig).getJSONObject("phone_card").getInt("countdown"))
+        assertEquals("asked for on a locked phone, it waits for the tap after the unlock too", 0,
+            callCard(PhoneOrigin.LiveCall, rig, locked = true).getJSONObject("phone_card").getInt("countdown"))
         // A number that is not one of the owner's saved contacts (it could come from an event note or a web page) waits for the tap.
         assertEquals(0, callCard(PhoneOrigin.LiveCall, rig, args = obj("number" to "+15555550199")).getJSONObject("phone_card").getInt("countdown"))
         assertEquals("other writes keep the tap", 0, callCard(PhoneOrigin.LiveCall, rig, "phone_timer_set", obj("seconds" to 60)).getJSONObject("phone_card").getInt("countdown"))
@@ -288,6 +300,8 @@ class PhoneVoiceToolsTest {
         val approval = awaitEvent(events, "tool_approval")
         assertEquals("Call Mona Test", approval.getJSONObject("phone_card").getString("action"))
         assertEquals("\u2066+966501234567\u2069", approval.getJSONObject("phone_card").getString("target"))
+        assertEquals("contact", approval.getJSONObject("phone_card").getJSONObject("target_preview").getString("kind"))
+        assertEquals("M", approval.getJSONObject("phone_card").getJSONObject("target_preview").getString("initial"))
         assertTrue("nothing is dialled while the countdown runs", rig.actions.dialed.isEmpty())
         // The card answers once its countdown has run out.
         var elapsed = 0L
@@ -358,7 +372,7 @@ class PhoneVoiceToolsTest {
         assertFalse(approval.allowCall)
         val summary = callToolApprovalSummary(approval)
         assertEquals("Add 'Dentist' Tue 4 Nov 3:00 PM to Personal", summary.action)
-        assertEquals("Place: Clinic", summary.fields)
+        assertEquals(listOf("" to "Place: Clinic"), summary.fields)
         assertEquals("bring forms", summary.preview)
         // A Hermes proposal for some other tool never gets a card, whatever its fields say.
         val spoof = CallToolApproval.from(JSONObject(event.toString()).put("tool_name", "mcp__mail__send_email"))
@@ -445,6 +459,23 @@ class PhoneVoiceToolsTest {
     }
 
     // ---- a cancelled call card does not come back counting down ----
+
+    @Test fun spokenCancelDeniesAnActiveCallWithoutDialing() = runBlocking<Unit> {
+        val rig = rig()
+        val bridge = bridge()
+        val events = CopyOnWriteArrayList<JSONObject>()
+        val job = async(Dispatchers.Default) { bridge.call("voice-call", "phone_call", obj("contact_id" to "7"), events::add) }
+        try {
+            assertEquals(3, awaitEvent(events, "tool_approval").getJSONObject("phone_card").getInt("countdown"))
+            assertTrue(bridge.call("voice-approve", "phone_cancel", obj("decision" to "approve"), events::add).has("error"))
+            assertFalse(job.isCompleted)
+            val cancel = bridge.call("voice-cancel", "phone_cancel", JSONObject(), events::add)
+            assertTrue(cancel.getBoolean("cancelled"))
+            assertEquals("denied", job.await().getString("error"))
+            assertTrue(rig.actions.dialed.isEmpty())
+            assertTrue(events.fold(emptyList<CallToolApproval>(), ::pendingCallToolApprovals).isEmpty())
+        } finally { bridge.close(); job.cancel() }
+    }
 
     /** Asks for a call to the saved contact and answers the card it shows with [answer]; returns the countdown that card carried and what came back. */
     private suspend fun callAnswered(bridge: PhoneVoiceBridge, id: String, answer: String): Pair<Int, JSONObject> = coroutineScope {

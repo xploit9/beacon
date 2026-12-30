@@ -108,7 +108,7 @@ class UxTourShotsTest {
         check(args.getString("native_ui_probe") == "1") { "Explicit synthetic UI probe flag required" }
         check(!app.calls.state.value.active && app.calls.service == null) { "Never replace an active real call" }
         // The Arabic catalog is read before the first frame, so a shot never catches the English fallback.
-        runBlocking { app.readTranslations() }
+        runBlocking { app.readTranslations("ar") }
         // Motion follows the phone's "Remove animations" setting; still frames let the test settle (restored afterwards).
         priorAnimatorScale = shell("settings get global animator_duration_scale")
         shell("settings put global animator_duration_scale 0")
@@ -219,6 +219,7 @@ class UxTourShotsTest {
         val current = requireNotNull(vm.data.value["files"])
         val longPath = "D:\\Work\\Clients\\Acme\\Reports\\2026\\Q4\\final"
         val withPath = JSONObject(current.toString()).put("path", longPath)
+            .put("parent", "D:\\Work\\Clients\\Acme\\Reports\\2026\\Q4").put("root", JSONObject.NULL).put("locked_root", JSONObject.NULL)
         withPath.remove("_error")
         vm.storeData("files", withPath)
         compose.waitForIdle()

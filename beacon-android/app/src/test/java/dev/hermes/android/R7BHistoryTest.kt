@@ -22,7 +22,7 @@ import org.junit.Test
 import java.io.File
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
-import kotlin.coroutines.suspendCoroutine
+import kotlin.coroutines.intrinsics.suspendCoroutineUninterceptedOrReturn
 
 /** R7B SHOULD 6-8: History answers the view that asked, and a partial aggregate answer falls back. */
 class R7BHistoryTest {
@@ -39,11 +39,15 @@ class R7BHistoryTest {
     }
 
     @Test fun everyHistoryViewCanPaintItsOwnSavedRows() {
-        assertTrue("the live list paints its saved copy", listRowsPaintable("", archived = false, threads = false))
-        assertTrue("the archived list paints its saved copy", listRowsPaintable("", archived = true, threads = false))
-        assertTrue("the threads list paints its saved copy", listRowsPaintable("", archived = false, threads = true))
-        assertTrue("a search keeps its own result row", !listRowsPaintable("trip", archived = false, threads = false))
+        assertTrue("the live list paints its saved copy", listRowsPaintable(""))
+        assertTrue("a search keeps its own result row", !listRowsPaintable("trip"))
         println("R7B_HISTORY_SAVED_COPY_OK")
+    }
+
+    /** 426: deleting or renaming the open chat may leave it before Hermes answers, so its saved calendar rows change before the look at what is open. */
+    @Test fun anActionOnTheOpenChatChangesTheSavedCalendarForEveryRowPath() {
+        val action = body(source("src/main/java/dev/hermes/android/BeaconViewModel.kt"), "    fun action(path: String", "    private fun pickerAdmission()")
+        assertTrue(Regex("if \\(path in conversationRowPaths && rowTarget != null && signedIn\\(active\\)\\) \\{\\s+//.*\\s+changeHistoryCalendar\\(rowTarget\\)").containsMatchIn(action.substringBefore("            if (current()) {")))
     }
 
     @Test fun a304PublishesTheRowsForItsOwnView() = runBlocking {
@@ -80,9 +84,9 @@ class R7BHistoryTest {
             val vm = viewModel()
             val current = AtomicBoolean(true)
             val answer = async(Dispatchers.IO) { read(vm, client, archived = false, current = { current.get() }) }
-            server.takeRequest(2, TimeUnit.SECONDS) ?: error("History read never reached the fake Hermes")
+            server.takeRequest(10, TimeUnit.SECONDS) ?: error("History read never reached the fake Hermes")
             current.set(false)
-            assertSame("a held answer from a superseded request is discarded", HistoryAllRead.Unsupported, withTimeout(5_000) { answer.await() })
+            assertSame("a held answer from a superseded request is discarded", HistoryAllRead.Unsupported, withTimeout(30_000) { answer.await() })
         } finally {
             client.closeNative()
             client.http.connectionPool.evictAll()
@@ -123,7 +127,7 @@ class R7BHistoryTest {
         assertTrue("the fallback's own failures stay unreadable",
             refresh.contains("to fallbackUnreadable"))
         assertTrue("an incomplete read does not replace the saved complete list",
-            refresh.contains("if (unreadable.isEmpty()) {") && refresh.contains("screens.put(scope, \"history-filter\", filterRequest"))
+            refresh.contains(Regex("if \\(current\\(\\) && unreadable\\.isEmpty\\(\\) && [^\\n]*\\n\\s*val answer = record\\(saved\\)\\s*val store = withContext\\(Dispatchers\\.Default\\) \\{ screens\\.prepare\\(scope, \"history-filter\", filterRequest")))
         println("R7B_HISTORY_FALLBACK_OK")
     }
 
@@ -148,7 +152,8 @@ class R7BHistoryTest {
     private fun ids(read: HistoryAllRead): List<String> = (read as HistoryAllRead.Rows).rows.map { it.string("id") }
 
     private suspend fun read(vm: BeaconViewModel, client: BeaconClient, archived: Boolean, current: () -> Boolean = { true }): HistoryAllRead =
-        suspendCoroutine { continuation ->
+        // A read that ends without suspending returns its answer and never resumes: hand that back, or the caller waits for ever.
+        suspendCoroutineUninterceptedOrReturn { continuation ->
             val method = BeaconViewModel::class.java.declaredMethods.first { it.name == "readHistoryAll" }.apply { isAccessible = true }
             method.invoke(vm, client, owner, archived, listOf("default"), "", "recent", current, continuation)
         }

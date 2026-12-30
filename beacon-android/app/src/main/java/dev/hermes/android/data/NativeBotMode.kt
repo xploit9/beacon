@@ -1,10 +1,14 @@
 package dev.hermes.android.data
 
+import dev.hermes.android.phone.joinDots
+
 import androidx.lifecycle.SavedStateHandle
 import dev.hermes.android.core.*
+import dev.hermes.android.plainApprovalTarget
 import kotlinx.coroutines.*
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import org.json.JSONArray
 import org.json.JSONObject
 import java.util.UUID
 
@@ -30,11 +34,14 @@ data class NativeBotModeState(
     val selectedBots: Set<String> = emptySet(), val openingBot: BotModeBot? = null, val activeBot: BotModeBot? = null, val sessionId: String = "",
     val loading: Boolean = false, val sending: Boolean = false, val error: String = "", val status: String = "",
     val canRename: Boolean = false, val canDelete: Boolean = false,
-    val earlierEventsOmitted: Boolean = false, val moreSpaces: Boolean = false, val actions: List<BotModeAction> = emptyList(),
+    val moreSpaces: Boolean = false, val actions: List<BotModeAction> = emptyList(),
     val roster: List<BotModeMember> = emptyList(), val typing: List<String> = emptyList(), val working: Boolean = false,
     /** True once a list is on screen: Hermes' answer or the last one saved on this phone. Until then "no bots" is not known, so no screen may say it. */
     val loaded: Boolean = false,
-)
+    val vanishedDrafts: Set<String> = emptySet(),
+) {
+    val draftOnly: Boolean get() = selectedSpace in vanishedDrafts
+}
 
 /** A room is read fast while a bot answers, so its "typing" and the reply show up promptly. */
 internal fun botModePollMillis(working: Boolean): Long = if (working) 1_000L else 3_000L
@@ -116,7 +123,7 @@ internal fun botModeActions(data: JSONObject): List<BotModeAction> = data.optJSO
     val approval = action.optJSONObject("approval") ?: return@mapNotNull null
     val choices = approval.optJSONArray("choices")
     BotModeAction("approval", task, member, request, generation,
-        listOf(approval.string("description"), approval.string("command")).filter { it.isNotBlank() }.joinToString("\n"),
+        listOf(approval.string("description"), plainApprovalTarget(approval.string("command"))).filter { it.isNotBlank() }.joinToString("\n"),
         (0 until (choices?.length() ?: 0)).mapNotNull { choices?.optString(it) }.filter { it in setOf("once", "deny") })
 }
 
@@ -176,6 +183,29 @@ class NativeBotModeController(
     private var paint: Triple<String, String, String>? = null
     private val path = "/api/plugins/beacon/mobile/bot-mode"
     private fun key(space: String) = "bot-mode:${requireNotNull(root ?: restoredScope()) { "Load Bot Mode before editing a draft" }.key}:$space"
+    private fun draftIndexPrefix(owner: Scope) = "bot-mode-drafts:${owner.copy(profile = "", session = "").key}:"
+    private fun draftIndex(owner: Scope) = draftIndexPrefix(owner) + owner.key
+    private fun draftIds(owner: Scope): List<String> = saved.get<ArrayList<String>>(draftIndex(owner)).orEmpty()
+    private fun vanishedKey(owner: Scope) = draftIndex(owner) + ":vanished"
+    private fun vanishedIds(owner: Scope): Set<String> = saved.get<ArrayList<String>>(vanishedKey(owner)).orEmpty().toSet()
+
+    internal fun forgetDrafts(owner: Scope) {
+        val prefix = draftIndexPrefix(owner)
+        if (root?.sameAccount(owner) == true || paint?.let { it.first == owner.origin && it.second == owner.owner } == true) clear()
+        for (index in saved.keys().filter { it.startsWith(prefix) }) {
+            val profile = index.removePrefix(prefix)
+            if (profile.length == 64) {
+                saved.get<ArrayList<String>>(index).orEmpty().forEach { id ->
+                    saved.remove<String>("bot-mode:$profile:$id")
+                    for (purpose in listOf("event", "event-text")) saved.remove<String>("bot-mode-action:$profile:$purpose:${id.digest()}")
+                }
+            }
+            saved.remove<ArrayList<String>>(index)
+        }
+        saved.keys().filter { it.startsWith("bot-mode:${owner.key}:") || it.startsWith("bot-mode-action:${owner.key}:") }
+            .forEach { saved.remove<Any>(it) }
+    }
+
     private fun operationKey(purpose: String, identity: String, legacy: String): String {
         val fresh = "bot-mode-action:${requireNotNull(root).key}:$purpose:${identity.digest()}"
         fun eventId(value: String?) = value != null && runCatching { UUID.fromString(value).toString() == value }.getOrDefault(false)
@@ -197,8 +227,32 @@ class NativeBotModeController(
         client()?.let { it.scope.sameAccount(c.scope) } == true
     fun clear() { ++generation; job?.cancel(); job = null; source?.closeNative(); source = null; accountClient = null; root = null; rosterAt = 0L; hasRoster = false; backgroundRead = false; last.clear(); rosterRead = null; rosterSaved = ""; paint = null; mutable.value = NativeBotModeState() }
     fun draft(text: String) {
-        if ((root ?: restoredScope()) == null || mutable.value.selectedSpace.isBlank()) { mutable.value = mutable.value.copy(error = "Open a shared space first."); return }
-        mutable.value = mutable.value.copy(draft = text); saved[key(mutable.value.selectedSpace)] = text
+        if (!mutable.value.draftOnly) saveDraft(text)
+    }
+    private fun saveDraft(text: String) {
+        val owner = root ?: restoredScope() ?: client()?.scope
+        val id = mutable.value.selectedSpace
+        if (owner == null || id.isBlank()) { mutable.value = mutable.value.copy(error = "Open a shared space first."); return }
+        val ids = draftIds(owner)
+        val draftKey = "bot-mode:${owner.key}:$id"
+        if (text.isBlank()) saved.remove<String>(draftKey) else saved[draftKey] = text
+        if ((id in ids) != text.isNotBlank()) saved[draftIndex(owner)] = ArrayList(if (text.isBlank()) ids - id else ids + id)
+        mutable.value = mutable.value.copy(draft = text)
+    }
+    internal fun discardVanishedDraft() {
+        val state = mutable.value
+        if (!state.draftOnly) return
+        val owner = root ?: restoredScope() ?: client()?.scope ?: return
+        if (state.selectedSpace !in vanishedIds(owner)) return
+        saveDraft("")
+        val left = state.vanishedDrafts - state.selectedSpace
+        saved[vanishedKey(owner)] = ArrayList(left)
+        // Dropping the draft also drops its retry identity; it cannot be sent later.
+        for (purpose in listOf("event", "event-text")) {
+            saved.remove<String>("bot-mode-action:${owner.key}:$purpose:${state.selectedSpace.digest()}")
+        }
+        home()
+        mutable.value = mutable.value.copy(vanishedDrafts = left)
     }
     /** The bot you are using is always in a space you create: Hermes lets only a space's own bots open it. */
     fun usingBot(): String = (root ?: client()?.scope)?.profile.orEmpty()
@@ -222,7 +276,10 @@ class NativeBotModeController(
             if (backgroundRead) { ++generation; job?.cancel(); job = null }
             else { mutable.value = mutable.value.copy(error = "A Bot Mode request is still running. Try again when it finishes."); return }
         }
-        if (root == null) root = live.scope
+        if (root == null) {
+            root = live.scope
+            mutable.value = mutable.value.copy(vanishedDrafts = vanishedIds(live.scope))
+        }
         if (accountClient !== live) {
             source?.closeNative()
             source = live.detached()
@@ -241,10 +298,8 @@ class NativeBotModeController(
             }
             catch (e: CancellationException) { throw e }
             catch (e: Exception) {
-                if (current(c, token)) {
-                    mutable.value = if (e is ApiFailure && e.status in setOf(401, 403)) mutable.value.copy(selectedSpace = "", events = emptyList(), actions = emptyList(), roster = emptyList(), typing = emptyList(), working = false, draft = "", status = "", error = botModeFailureText(e))
-                    else mutable.value.copy(error = botModeFailureText(e))
-                }
+                // A refusal says so beside the open space; it never empties it or its draft.
+                if (current(c, token)) mutable.value = mutable.value.copy(error = botModeFailureText(e))
             }
             finally { if (current(c, token)) mutable.value = mutable.value.copy(loading = false, sending = false) }
         }
@@ -277,8 +332,10 @@ class NativeBotModeController(
      * [origin], [owner] and [profile] name the account it was saved for; a client of any other one drops it before reading its own list.
      */
     fun showCached(stored: JSONObject?, origin: String, owner: String, profile: String) {
-        if (stored == null || root != null || mutable.value.loaded) return
+        if (root != null || mutable.value.loaded) return
         paint = Triple(origin, owner, profile)
+        restoredScope()?.let { mutable.value = mutable.value.copy(vanishedDrafts = vanishedIds(it)) }
+        if (stored == null) return
         stored.optJSONObject("previews")?.let { lines -> lines.keys().forEach { id -> lines.optJSONObject(id)?.let { last.putIfAbsent(id, BotModePreview(it.string("speaker"), it.string("text"))) } } }
         try { showRoster(stored) } catch (e: org.json.JSONException) { last.clear() }
     }
@@ -297,21 +354,33 @@ class NativeBotModeController(
                 val result = c.nativeRequest(path)
                 if (!current(c, token)) return@launch
                 showRoster(result)
+                val owner = requireNotNull(root)
+                val state = mutable.value
+                val listed = state.spaces.mapTo(HashSet()) { it.id }
+                val selected = state.selectedSpace
+                val vanished = (state.vanishedDrafts - listed) + if (state.moreSpaces) emptySet() else draftIds(owner).filter { it !in listed }
+                val missing = selected.takeIf { !state.moreSpaces && it.isNotBlank() && it !in listed }
+                retireSpaces(owner, state, vanished, missing)
                 rosterRead = result; saveRoster(c)
                 hasRoster = true; rosterAt = clock()
             }
-            val selected = mutable.value.selectedSpace
-            if (selected.isNotBlank() && mutable.value.activeBot == null) {
-                if (mutable.value.spaces.none { it.id == selected } && !mutable.value.moreSpaces) {
-                    mutable.value = mutable.value.copy(selectedSpace = "", events = emptyList(), actions = emptyList(), roster = emptyList(), typing = emptyList(), working = false, draft = "", status = "", error = "This shared space isn't available any more. Your draft is kept.")
-                } else readSpace(c, token, selected)
-            }
+            val state = mutable.value
+            if (state.selectedSpace.isNotBlank() && state.activeBot == null && !state.draftOnly) readSpace(c, token, state.selectedSpace)
         }
+    }
+    private fun retireSpaces(owner: Scope, state: NativeBotModeState, vanished: Set<String>, missing: String?) {
+        if (vanished != state.vanishedDrafts) saved[vanishedKey(owner)] = ArrayList(vanished)
+        if (missing != null) last.remove(missing)
+        mutable.value = if (missing != null && state.selectedSpace == missing) state.copy(
+            selectedSpace = missing.takeIf { it in vanished }.orEmpty(), draft = state.draft.takeIf { missing in vanished }.orEmpty(),
+            events = emptyList(), actions = emptyList(), members = emptyList(), roster = emptyList(), typing = emptyList(), working = false,
+            canRename = false, canDelete = false, status = "", error = "", vanishedDrafts = vanished,
+        ) else state.copy(vanishedDrafts = vanished)
     }
     private suspend fun readSpace(c: BeaconClient, token: Int, id: String) {
         require(id.matches(Regex("[A-Za-z0-9_.:-]{1,128}"))) { "Unsupported native shared-space identity" }
         val data = try { c.nativeRequest("$path/space/$id") } catch (e: ApiFailure) {
-            if (e.status in setOf(401, 403, 404) && current(c, token)) {
+            if (e.status == 404 && current(c, token)) {
                 mutable.value = mutable.value.copy(events = emptyList(), actions = emptyList())
                 projections?.delete(c.scope, "space-history:$id")
             }
@@ -323,7 +392,7 @@ class NativeBotModeController(
         val room = data.optJSONObject("room")
         val typing = botModeTyping(data)
         val events = botModeEvents(data)
-        val historyChanged = events != mutable.value.events || data.optBoolean("earlier_events_omitted") != mutable.value.earlierEventsOmitted
+        val historyChanged = events != mutable.value.events
         botModePreview(events)?.let { if (last[id] != it) { last[id] = it; saveRoster(c) } }
         mutable.value = mutable.value.copy(
             roster = botModeRoster(room), typing = typing, working = typing.isNotEmpty() || driver?.optBoolean("working") == true,
@@ -331,27 +400,37 @@ class NativeBotModeController(
             canDelete = data.optJSONObject("capabilities")?.optBoolean("delete") == true,
             members = room?.rows("members").orEmpty().map { it.string("profile") },
             spaces = mutable.value.spaces.map { if (it.id == id) it.copy(name = room?.string("name", it.name) ?: it.name, last = last[id] ?: it.last, updatedAt = maxOf(it.updatedAt, events.maxOfOrNull { event -> event.at } ?: 0L)) else it },
-            events = events, earlierEventsOmitted = data.optBoolean("earlier_events_omitted"),
+            events = events,
             actions = botModeActions(data),
-            status = when { driver?.optBoolean("blocked") == true -> "Shared space needs you"; driver?.optBoolean("working") == true -> "Bots are discussing…"; failed > 0 -> "Shared space needs you"; driver?.optBoolean("running") == true -> "Shared space is ready"; else -> "Shared space is offline" } + if (failed > 0) " · $failed bot ${if (failed == 1) "reply" else "replies"} failed" else "")
+            status = when { driver?.optBoolean("blocked") == true -> "Shared space needs you"; driver?.optBoolean("working") == true -> "Bots are discussing…"; failed > 0 -> "Shared space needs you"; driver?.optBoolean("running") == true -> "Shared space is ready"; else -> "Shared space is offline" }.let { base -> if (failed > 0) joinDots(base, "$failed bot ${if (failed == 1) "reply" else "replies"} failed") else base })
         if (projections == null || !historyChanged) return
         val kept = events.takeLast(100).map { json("id" to it.id, "speaker" to it.speaker, "text" to it.text, "failed" to it.failed, "at" to it.at) }
-        val history = json("events" to org.json.JSONArray(kept), "earlier" to (events.size > kept.size || data.optBoolean("earlier_events_omitted")))
+        val history = json("events" to org.json.JSONArray(kept))
         try { projections.write(c.scope, "space-history:$id", history.toString()) }
         catch (e: CancellationException) { throw e } catch (_: Exception) { /* The live copy is already on screen. */ }
     }
     private suspend fun openSavedSpace(owner: Scope, id: String, current: () -> Boolean) {
-        val cached = if (mutable.value.spaces.any { it.id == id }) try {
+        val cached = if (id !in mutable.value.vanishedDrafts && mutable.value.spaces.any { it.id == id }) try {
             projections?.read(owner, "space-history:$id")?.let(::JSONObject)
         } catch (e: CancellationException) { throw e } catch (_: Exception) { null } else null
         if (!current()) return
         val events = cached?.rows("events").orEmpty().map { BotModeEvent(it.string("id"), it.string("speaker"), it.string("text"), it.optBoolean("failed"), it.optLong("at")) }
-        mutable.value = mutable.value.copy(selectedSpace = id, events = events, earlierEventsOmitted = cached?.optBoolean("earlier") == true,
-            roster = emptyList(), members = emptyList(), typing = emptyList(), working = false, draft = saved.get<String>("bot-mode:${owner.key}:$id").orEmpty(),
+        val draft = saved.get<String>("bot-mode:${owner.key}:$id").orEmpty()
+        if (draft.isNotBlank() && id !in draftIds(owner)) saved[draftIndex(owner)] = ArrayList(draftIds(owner) + id)
+        mutable.value = mutable.value.copy(selectedSpace = id, events = events,
+            roster = emptyList(), members = emptyList(), typing = emptyList(), working = false, draft = draft,
             canRename = false, canDelete = false, error = "", status = "", actions = emptyList())
     }
     fun selectSpace(id: String) {
         back()
+        val live = client()?.scope ?: restoredScope()
+        val owner = root?.takeIf { live?.sameAccount(it) == true } ?: live
+        if (owner != null && id in mutable.value.vanishedDrafts && id in vanishedIds(owner)) {
+            mutable.value = mutable.value.copy(selectedSpace = id, events = emptyList(), actions = emptyList(),
+                members = emptyList(), roster = emptyList(), typing = emptyList(), working = false, status = "",
+                draft = saved.get<String>("bot-mode:${owner.key}:$id").orEmpty(), vanishedDrafts = vanishedIds(owner))
+            return
+        }
         if (client() == null) {
             val owner = restoredScope() ?: return
             showCached(screens?.exact(owner, "bot-mode:roster")?.value, owner.origin, owner.owner, owner.profile)
@@ -361,7 +440,7 @@ class NativeBotModeController(
             return
         }
         launch { c, token ->
-            openSavedSpace(c.scope, id) { current(c, token) }
+            openSavedSpace(requireNotNull(root), id) { current(c, token) }
             if (!current(c, token)) return@launch
             readSpace(c, token, id)
         }
@@ -431,17 +510,22 @@ class NativeBotModeController(
                 throw e
             }
             if (current(c, token)) {
-                saved.remove<String>(intentKey); saved.remove<String>(key(id)); last.remove(id)
+                saved.remove<String>(intentKey)
+                val owner = requireNotNull(root)
                 val now = mutable.value
                 val rest = now.copy(spaces = now.spaces.filterNot { it.id == id })
-                mutable.value = if (now.selectedSpace != id) rest else rest.copy(selectedSpace = "", events = emptyList(), actions = emptyList(), members = emptyList(), roster = emptyList(), typing = emptyList(), working = false, draft = "", status = "")
+                retireSpaces(owner, rest, if (id in draftIds(owner)) rest.vanishedDrafts + id else rest.vanishedDrafts - id, id)
+                rosterRead = rosterRead?.let { read -> JSONObject(read.toString()).put("spaces", JSONArray(read.rows("spaces").filterNot { it.string("room_id") == id })) }
+                saveRoster(c)
                 projections?.delete(c.scope, "space-history:$id")
             }
         }
     }
     fun send() = launch { c, token ->
         val old = mutable.value
-        if (old.draft.isBlank() || old.selectedSpace.isBlank()) return@launch
+        if (old.draftOnly || old.draft.isBlank() || old.selectedSpace.isBlank()) return@launch
+        // The plugin's limit (bot_mode_api.py, send_space): the words stay whole in the box.
+        if (old.draft.codePointCount(0, old.draft.length) > 16_000) { mutable.value = old.copy(error = "This message is too long."); return@launch }
         mutable.value = old.copy(sending = true, error = "")
         // Keep the identity with the draft: retry after an uncertain acknowledgement cannot duplicate a turn.
         val eventKey = operationKey("event", old.selectedSpace, key(old.selectedSpace) + ":event")
@@ -459,7 +543,7 @@ class NativeBotModeController(
         val id = mutable.value.selectedSpace
         val actionScope = root
         val payload = try { action.payload(choice) } catch (e: IllegalArgumentException) { mutable.value = mutable.value.copy(error = botModeFailureText(e)); return }
-        if (id.isBlank() || actionScope == null) { mutable.value = mutable.value.copy(error = "Open the shared space first."); return }
+        if (mutable.value.draftOnly || id.isBlank() || actionScope == null) { mutable.value = mutable.value.copy(error = "Open the shared space first."); return }
         launch { c, token ->
             require(root == actionScope) { "The account changed. Refresh before resolving this action." }
             c.nativeRequest("$path/space/$id/action", "POST", payload)
@@ -477,7 +561,13 @@ class NativeBotModeController(
             if (current(c, token)) mutable.value = mutable.value.copy(activeBot = bot, openingBot = null, sessionId = id)
         } catch (e: CancellationException) { throw e }
         // A signed-out or refused account keeps its own handling; anything else is said in plain words, whatever an older plugin wrote.
-        catch (e: ApiFailure) { if (e.status in setOf(401, 403)) throw e; throw IllegalStateException(botChatFailure(e.status)) }
+        catch (e: ApiFailure) {
+            if (e.status == 401) throw e
+            // A bot that is gone may stand in the list under a new name; for a refused account the list is refused too.
+            if (e.status in setOf(403, 404)) c.nativeRequest(path).let { if (current(c, token)) { showRoster(it); rosterRead = it; saveRoster(c) } }
+            if (current(c, token) && mutable.value.bots.none { it.profile == bot.profile }) mutable.value = mutable.value.copy(openingBot = null)
+            throw IllegalStateException(botChatFailure(e.status))
+        }
         catch (e: IllegalArgumentException) { throw IllegalStateException(botChatFailure(0)) }
         catch (e: org.json.JSONException) { throw IllegalStateException(botChatFailure(0)) }
     }

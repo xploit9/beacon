@@ -201,10 +201,10 @@ class ChatTicksTest {
     }
 
     @Test fun everyTickHasAShortTalkBackWordAndATestTag() {
-        // One grey tick also covers a send whose outcome is not known, when Hermes may already have the message: TalkBack must not say "not sent".
+        // A clock also covers a send whose outcome is not known, when Hermes may already have the message: TalkBack must not say "not sent".
         assertEquals(mapOf(SendTick.Pending to "Not confirmed yet", SendTick.Delivered to "Delivered", SendTick.Answered to "Answered"), SendTick.entries.associateWith(::sendTickLabel))
         assertEquals(listOf("pending", "delivered", "answered"), SendTick.entries.map { it.name.lowercase() })
-        assertEquals(listOf(1, 2, 2), SendTick.entries.map(::sendTickCount))
+        assertEquals(listOf(0, 2, 2), SendTick.entries.map(::sendTickCount))
         assertEquals(listOf(false, false, true), SendTick.entries.map(::sendTickBlue))
     }
 
@@ -233,11 +233,11 @@ class ChatTicksTest {
         // not a sampled colour, so the accent adjustment is included.
         val file = requireNotNull(listOf(java.io.File("src/main/assets/native-skins.json"), java.io.File("app/src/main/assets/native-skins.json"), java.io.File("beacon-android/app/src/main/assets/native-skins.json")).firstOrNull { it.isFile })
         val palettes = org.json.JSONObject(file.readText(Charsets.UTF_8))
-        assertEquals(21, NativeSkins.size)
+        assertEquals(21, NativeSkins.count { it != "wallpaper" })
         val worst = mutableListOf<String>()
         var lowest = Double.MAX_VALUE; var lowestAt = ""
         var lowestOldDark = Double.MAX_VALUE; var lowestOldDarkAt = ""
-        for (skin in NativeSkins) for (dark in listOf(false, true)) {
+        for (skin in NativeSkins.filter { it != "wallpaper" }) for (dark in listOf(false, true)) {
             val scheme = nativeSkinColorScheme(palettes.getJSONObject(skin).getJSONObject(if (dark) "dark" else "light"), dark)
             val bubble = scheme.primaryContainer.toArgb().toLong() and 0xFFFFFFFFL
             val blue = answeredTickBlueArgb(bubble)
@@ -263,12 +263,13 @@ class ChatTicksTest {
     }
 
     @Test fun queueAndSteerAreTheOnlyWordsForTheBusyChoice() {
-        assertTrue("Steer" in ChatStrings && "Queue" in ChatStrings && "Run command" in ChatStrings)
+        assertTrue("Steer" in ChatStrings && "Queue" in ChatStrings)
+        assertEquals(1, ChatStrings.count { it == "Run command" })
         assertFalse("Will send after this reply" in ChatStrings || "Change the reply" in ChatStrings || "Send after" in ChatStrings)
-        assertEquals("Steer", busyComposerCaption(slash = false, hasFiles = false, busyAction = "steer", explicitQueue = false))
-        assertEquals("Queue", busyComposerCaption(slash = false, hasFiles = false, busyAction = "queue", explicitQueue = false))
-        assertEquals("Queue", busyComposerCaption(slash = false, hasFiles = true, busyAction = "steer", explicitQueue = false))
-        assertEquals("Queue", busyComposerCaption(slash = false, hasFiles = false, busyAction = "steer", explicitQueue = true))
-        assertEquals("Run command", busyComposerCaption(slash = true, hasFiles = false, busyAction = "queue", explicitQueue = false))
+        assertEquals(BusyIntent.Steer, busyIntent(slash = false, hasFiles = false, busyAction = "steer", explicitQueue = false))
+        assertEquals(BusyIntent.Queue, busyIntent(slash = false, hasFiles = false, busyAction = "queue", explicitQueue = false))
+        assertEquals(BusyIntent.Queue, busyIntent(slash = false, hasFiles = true, busyAction = "steer", explicitQueue = false))
+        assertEquals(BusyIntent.Queue, busyIntent(slash = false, hasFiles = false, busyAction = "steer", explicitQueue = true))
+        assertEquals(BusyIntent.Command, busyIntent(slash = true, hasFiles = false, busyAction = "queue", explicitQueue = false))
     }
 }

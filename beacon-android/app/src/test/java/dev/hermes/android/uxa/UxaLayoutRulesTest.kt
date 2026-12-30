@@ -1,8 +1,6 @@
 package dev.hermes.android.uxa
 
-import androidx.compose.ui.unit.dp
 import dev.hermes.android.ui.ReasoningSkeletonRows
-import dev.hermes.android.ui.historyFilterFits
 import dev.hermes.android.ui.reasoningKeptOnOpen
 import dev.hermes.android.ui.setupDoneCopy
 import dev.hermes.android.uiux.gaps.GapsAssets
@@ -61,21 +59,10 @@ class UxaLayoutRulesTest {
         assertFalse("footer: $footer", footer.contains("maxLines") || footer.contains("Ellipsis"))
     }
 
-    // P1-6: three equal segments only while the widest word fits one; else the filter sizes by its text and wraps.
-    @Test fun theHistoryFilterIsSegmentedOnlyWhileItsWidestWordFitsASegment() {
-        // A 338dp drawer: 12dp each side, the filter button and its gap leave 258dp for three segments.
-        val room = 258.dp
-        assertTrue("normal font: Threads is about 50dp wide", historyFilterFits(50.dp, 3, room))
-        assertFalse("large font: Threads is about 66dp wide", historyFilterFits(66.dp, 3, room))
-        assertFalse("largest font", historyFilterFits(100.dp, 3, room))
-        assertFalse("a language with longer words", historyFilterFits(70.dp, 3, 200.dp))
-    }
-
     @Test fun noHistoryFilterLabelIsEverEllipsized() {
-        val chat = source("ui/ChatScreen.kt")
-        val filters = chat.substringAfter("fun HistoryViewChoices(").substringBefore("\n}\n")
-        assertTrue("the filter block was found", filters.contains("history-view-all"))
-        assertFalse("a segment label is ellipsized", filters.contains("Ellipsis"))
+        val folders = source("ui/HistoryFolders.kt")
+        assertTrue("the folder block was found", folders.contains("fun FolderChips("))
+        assertFalse("a folder label is ellipsized", folders.contains("Ellipsis"))
     }
 
     // P1-8: the Reasoning sheet's loading state has the loaded state's shape, and a reopen keeps the options already read for this chat's model.

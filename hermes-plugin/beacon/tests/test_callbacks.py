@@ -1,4 +1,4 @@
-import importlib.util,json,re,sys
+import hashlib,importlib.util,json,re,sys
 from pathlib import Path
 from datetime import datetime,timedelta,timezone
 import threading
@@ -26,8 +26,12 @@ def env(tmp_path,monkeypatch):
     monkeypatch.setitem(sys.modules,'hermes_cli.web_server_cron',SimpleNamespace(_cron_profile_home=lambda p:(p,tmp_path),_call_cron_for_profile=lambda *a:jobs,_create_cron_job_sync=create))
     monkeypatch.setitem(sys.modules,'hermes_cli.web_models',SimpleNamespace(CronJobCreate=lambda **kw:SimpleNamespace(**kw)))
     # profile_db: native.profile_db's pass-through for a store that is no storage-interface handle (the faked Hermes server's own).
-    native=SimpleNamespace(verify=lambda *a: {},profile_db=lambda params,writer=False:sys.modules['tui_gateway'].server._profile_db(params))
+    def saved_destination(owner,provider,profile,stored,principal=None):
+        native.verify(owner,provider,profile,stored,*((None,True,principal) if principal else ()))
+        return stored,principal
+    native=SimpleNamespace(verify=lambda *a: {},saved_destination=saved_destination,profile_db=lambda params,writer=False:sys.modules['tui_gateway'].server._profile_db(params))
     cb=load('callbacks');proactive=load('proactive')
+    monkeypatch.setattr(cb._sibling('activity'),'private_mark',lambda *a:0)
     monkeypatch.setattr(proactive,'_profile_timezone',lambda profile:'America/Los_Angeles')
     monkeypatch.setattr(proactive,'profile_now',lambda profile:datetime(2026,10,16,12,tzinfo=ZoneInfo('America/Los_Angeles')))
     monkeypatch.setitem(sys.modules,'beacon_proactive',proactive)
@@ -45,6 +49,22 @@ def test_schedule_native_one_shot_replay_after_call_end(env):
     assert len(jobs)==1 and jobs[0]['no_agent'] is True and jobs[0]['schedule']==first['scheduled_at']
     assert (tmp/'scripts'/jobs[0]['script']).exists()
     with pytest.raises(ValueError): cb.schedule(m,n,'owner','basic',ROW,cfg,{**VALUE,'reason':'different'},NOW)
+def test_old_saved_callback_with_circled_number_replays(env):
+    cb,m,n,cfg,jobs,tmp=env
+    value={"request_id":"old-circled","reason":"❶","delay_seconds":60}
+    fingerprint=hashlib.sha256(json.dumps(value,sort_keys=True,separators=(',',':')).encode()).hexdigest()
+    key='scheduled-callback:'+hashlib.sha256(('owner'+chr(0)+'default'+chr(0)+value['request_id']).encode()).hexdigest()
+    record={'fingerprint':fingerprint,'conversation':'owned','owner':'owner','provider':'basic','profile':'default',
+            'reason':"❶",'scheduled_at':'2026-10-16T12:01:00-07:00','request_id':value['request_id'],
+            'status':'scheduled','principal':'','job_id':'existing'}
+    with m.connect() as conn:
+        conn.execute('INSERT INTO meta VALUES(?,?)',(key,json.dumps(record).encode()))
+    assert cb.schedule(m,n,'owner','basic',ROW,cfg,value,NOW)=={
+        'status':'scheduled','request_id':'old-circled','job_id':'existing',
+        'scheduled_at':'2026-10-16T12:01:00-07:00','timezone':'America/Los_Angeles','conversation_id':'owned'}
+    assert jobs==[]
+
+
 @pytest.mark.parametrize('value',[{**VALUE,'at':'2026-10-17T10:00:00+04:00'}, {**VALUE,'delay_seconds':True},{'request_id':'r','reason':'x','at':'2026-10-17T10:00:00'}, {**VALUE,'owner':'foreign'},{**VALUE,'delay_seconds':0}])
 def test_invalid_request_never_creates(env,value):
     cb,m,n,cfg,jobs,tmp=env
@@ -61,7 +81,7 @@ def test_owner_and_native_authority_fail_closed(env):
 def test_callback_script_is_not_published_when_atomic_replace_fails(env,monkeypatch):
     cb,m,n,cfg,jobs,tmp=env
     target=tmp/'scripts'/'beacon-callback-test.py'
-    monkeypatch.setattr(cb._atomic(),'replace',lambda *args:(_ for _ in ()).throw(OSError('fixture replace failure')))
+    monkeypatch.setattr(cb._sibling('atomic_write'),'replace',lambda *args:(_ for _ in ()).throw(OSError('fixture replace failure')))
 
     with pytest.raises(OSError):cb.script_file(tmp,target.name,'callback source')
 
@@ -521,3 +541,24 @@ def test_callback_persists_verified_principal_and_refuses_other_issuer(env):
     with m.connect() as conn:
         assert conn.execute('SELECT COUNT(*) FROM notices').fetchone()[0]==0
     assert calls[0][-1]==principal
+
+ARABIC_REASON_TEXT = "تذكير؛ هل وصلت؟ نعم، من فضلك 😀 اتصل بي"
+ARABIC_REASON_NORMALIZED = "تذكير; هل وصلت? نعم, من فضلك اتصل بي"
+
+
+def test_scheduled_callback_stores_arabic_text_without_changing_the_retry_fingerprint(env):
+    cb, m, n, cfg, jobs, _ = env
+    value = {**VALUE, 'request_id': 'arabic-reason', 'reason': ARABIC_REASON_TEXT}
+    first = cb.schedule(m, n, 'owner', 'basic', ROW, cfg, value, NOW)
+    assert cb.schedule(m, n, 'owner', 'basic', ROW, cfg, value, NOW) == first
+    with m.connect() as conn:
+        record = json.loads(conn.execute("SELECT value FROM meta WHERE key LIKE 'scheduled-callback:%'").fetchone()[0])
+    assert record['reason'] == ARABIC_REASON_NORMALIZED
+    assert len(jobs) == 1
+
+
+def test_scheduled_callback_refuses_reason_that_becomes_blank(env):
+    cb, m, n, cfg, jobs, _ = env
+    with pytest.raises(ValueError, match='Brief callback reason required'):
+        cb.schedule(m, n, 'owner', 'basic', ROW, cfg, {**VALUE, 'request_id': 'blank-reason', 'reason': '😀'}, NOW)
+    assert jobs == []

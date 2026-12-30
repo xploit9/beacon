@@ -29,7 +29,7 @@ class OwnerFilesSchedulesLiveTest {
             try {
                 compose.runOnIdle { vm.tab("Chat") }
                 compose.onNodeWithTag("navigation-toggle").performClick()
-                compose.onNodeWithTag("navigation-files").performClick()
+                compose.runOnIdle { vm.navigate("Files") }
                 await { vm.ui.value.tab == "Spaces" }
                 mark("W-01", "files_navigation", "passed")
                 val directory = client.nativeGet("/api/files")
@@ -89,8 +89,8 @@ class OwnerFilesSchedulesLiveTest {
             try {
                 compose.runOnIdle { vm.tab("Chat") }
                 compose.onNodeWithTag("navigation-toggle").performClick()
-                compose.onNodeWithTag("navigation-cron").performClick()
-                await { vm.ui.value.tab == "Tasks" }
+                compose.onNodeWithTag("navigation-schedules").performClick()
+                await { vm.ui.value.tab == "Tasks" && vm.ui.value.tasksTab == "Schedules" }
                 mark("W-03", "schedule_navigation", "passed")
                 val before = client.nativeGet("/api/cron/jobs", query).rows("items")
                 check(before.none { it.string("name") == name })

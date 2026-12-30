@@ -28,7 +28,7 @@ class DirectGatewayTest {
             assertEquals("tool_receipt",event.getString("type"))
             assertEquals("lookup-$name",parsed.requestId);assertEquals(name,parsed.toolName)
             assertEquals("completed",parsed.status);assertTrue(parsed.hasResult)
-            assertTrue(parsed.chipLabel()!!.endsWith(" complete"))
+            assertTrue(parsed.chipLabel()!!.endsWith(" · Complete"))
             assertEquals(setOf("type","request_id","tool_name","status","result_present"),event.keys().asSequence().toSet())
             assertEquals(original,result.toString())
             // The original production event omitted presence, despite returning valid lookup evidence to speech.
@@ -49,7 +49,7 @@ class DirectGatewayTest {
                 .put("summary","Memory lookup failed.").put("sources",org.json.JSONArray()).put("observed_at",123),false))
             val parsed=CallToolReceipt.from(event)!!
             assertEquals("failed",parsed.status);assertFalse(parsed.hasResult)
-            assertTrue(parsed.chipLabel()!!.endsWith(" failed"))
+            assertTrue(parsed.chipLabel()!!.endsWith(" · Failed"))
             assertEquals("fixture_failure",event.getString("error_code"))
         }
     }
@@ -185,5 +185,19 @@ class DirectGatewayTest {
         assertNull(different.reserve("new-args","new-function",toolId,JSONObject().put("to","other@example.test").put("body","fixture")))
         assertNull(different.reserve("new-tool","third-function","b".repeat(64),JSONObject().put("to","fixture@example.test").put("body","fixture")))
         assertEquals(3,different.pending().size)
+    }
+    @Test fun theLedgerAcceptsEveryTimelineStatusAndKeepsUnconfirmedReceiptsUpdatable() {
+        val statuses = listOf("ready","running","needs_approval","transferred","completed","failed","denied","expired","uncertain","cancelled","unavailable","not_sent","submission_unconfirmed")
+        for(status in statuses) {
+            val ledger=registered();ledger.record("request",receipt(status))
+            assertEquals(status,ledger.receipt("request")!!.getString("status"))
+        }
+        val ledger=registered()
+        ledger.record("request",receipt("submission_unconfirmed"))
+        assertEquals("an unconfirmed submission still accepts a later receipt", false, ledger.settled("request"))
+        ledger.record("request",receipt("completed"))
+        assertEquals("completed",ledger.receipt("request")!!.getString("status"))
+        val notSent=registered();notSent.record("request",receipt("not_sent"))
+        assertEquals("not sent is final", true, notSent.settled("request"))
     }
 }

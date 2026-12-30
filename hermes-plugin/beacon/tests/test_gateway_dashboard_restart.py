@@ -48,6 +48,19 @@ def test_only_the_gateway_hands_over_a_stale_dashboard_with_the_plugin_files_tim
     assert calls == [(plugin.mobile.home(), written, False)]
 
 
+def test_a_gateway_restart_hands_over_a_stale_dashboard_once_it_runs_the_gateway(harness, monkeypatch):
+    api, _, _, tmp_path, _ = harness
+    plugin = load_plugin(tmp_path, monkeypatch)
+    calls = fake_restarter(monkeypatch)
+    monkeypatch.setattr(sys, 'argv', ['hermes', 'gateway', 'restart', '--interrupt'])
+    monkeypatch.delitem(sys.modules, 'gateway.run', raising=False)
+    plugin._restart_stale_dashboard()
+    assert calls == []
+    monkeypatch.setitem(sys.modules, 'gateway.run', ModuleType('gateway.run'))
+    plugin._restart_stale_dashboard()
+    assert len(calls) == 1
+
+
 def test_an_open_call_is_reported_to_the_restart_and_a_failure_never_blocks_loading(harness, monkeypatch):
     api, _, _, tmp_path, _ = harness
     plugin = load_plugin(tmp_path, monkeypatch)

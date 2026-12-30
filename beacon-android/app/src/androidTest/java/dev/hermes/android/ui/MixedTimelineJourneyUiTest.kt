@@ -204,7 +204,7 @@ class MixedTimelineJourneyUiTest {
                 CompositionLocalProvider(LocalAssistantName provides "Beacon", LocalBeaconSettings provides JSONObject()) { ChatScreen(vm) }
             } } }
             compose.onNodeWithTag("queued-message:${input.id}").assertExists()
-            val callTop = compose.onNodeWithTag("call-transcript-card:call-a").fetchSemanticsNode().boundsInRoot.top
+            val callTop = compose.onNodeWithTag("call-transcript-row:call-a").fetchSemanticsNode().boundsInRoot.top
             val inputTop = compose.onNodeWithTag("queued-message:${input.id}").fetchSemanticsNode().boundsInRoot.top
             val replyTop = compose.onNodeWithTag("live-reply").fetchSemanticsNode().boundsInRoot.top
             assertTrue("Call, admitted image and reply retain their chronology", callTop < inputTop && inputTop < replyTop)
@@ -217,7 +217,7 @@ class MixedTimelineJourneyUiTest {
                 val next = requireNotNull(liveAfterEvent(refreshed, "state_saved", json("replay_reset" to true, "session" to reset), false, LiveAssistantBoundary()))
                 flow<ChatState>(vm, "_chat").value = next.copy(callMessages = calls(next.raw))
             }
-            compose.onNodeWithTag("call-transcript-card:call-a").assertExists()
+            compose.onNodeWithTag("call-transcript-row:call-a").assertExists()
             compose.onAllNodesWithText("The image is being fixed.").assertCountEquals(1)
             compose.onNodeWithTag("live-reply").assertDoesNotExist()
             runBlocking {
@@ -252,7 +252,7 @@ class MixedTimelineJourneyUiTest {
             compose.onNodeWithTag("queued-message:${input.id}").assertDoesNotExist()
             compose.onNodeWithTag("message-row:101").assertExists()
             compose.onNodeWithText("The image is fixed.").assertExists()
-            assertTrue(compose.onNodeWithTag("call-transcript-card:call-a").fetchSemanticsNode().boundsInRoot.top <
+            assertTrue(compose.onNodeWithTag("call-transcript-row:call-a").fetchSemanticsNode().boundsInRoot.top <
                 compose.onNodeWithTag("message-row:101").fetchSemanticsNode().boundsInRoot.top)
             compose.runOnIdle {
                 val partial = vm.chat.value.raw.copy().put("messages", JSONArray().put(rows.first())).apply {

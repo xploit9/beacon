@@ -137,6 +137,8 @@ async def test_the_dashboard_warms_the_call_tools_first_and_never_waits_for_them
     monkeypatch.setattr(api, 'watch', watch)
     api._tools_next.clear()
     api.voice_context.TOOLS_WARMING.clear()
+    # 208: the watcher only warms a profile a call entry read in the last three minutes; this case is about the warm-up running first.
+    for profile in ('first', 'second'): api.voice_context.note_call_read(profile)
     begin = time.monotonic()
     await api.start_watcher()
     try:
@@ -146,6 +148,41 @@ async def test_the_dashboard_warms_the_call_tools_first_and_never_waits_for_them
         assert await asyncio.to_thread(wait_for, lambda: sorted(built) == ['first', 'second'], 4), 'and both builds finish in the background'
     finally:
         release.set()
+        await api.stop_watcher()
+
+
+@pytest.mark.asyncio
+async def test_the_watcher_warms_call_tools_only_where_a_call_came_near(harness, monkeypatch):
+    """208: the watcher rebuilt every profile's MCP tool list every three minutes, whether or not a call was open."""
+    api, _, cfg, _, _ = harness
+    cfg['profiles'] = ['warm', 'idle']
+    monkeypatch.setattr(api.mobile, 'settings', lambda profile=None: cfg)
+    for name in ('watch', 'push', 'sweep_unended_calls', 'flush_held_posts', '_warm_profile'):
+        monkeypatch.setattr(api, name, lambda *args: None)
+    monkeypatch.setattr(api.mobile, 'phone_requests_sweep', lambda: None)
+    monkeypatch.setattr(api.mobile, 'check_release', lambda *args: None)
+    monkeypatch.setattr(api, 'check_hermes', lambda: None)
+    monkeypatch.setattr(api, '_profiles_on_next', float('inf'))
+    monkeypatch.setattr(api, '_release_next', float('inf'))
+    monkeypatch.setattr(api, '_jobs_warming', set())
+    monkeypatch.setattr(api, '_jobs_retry_after', {})
+    warmed = []
+    monkeypatch.setattr(api.voice_context, 'prefetch_tools', lambda profile: warmed.append(profile) or True)
+    api._tools_next.clear()
+    api.voice_context.CALL_READ.clear()
+    # Only `warm` had its call entry read; `idle` is a profile nobody is calling.
+    api.voice_context.note_call_read('warm')
+    await api.start_watcher()
+    try:
+        assert await asyncio.to_thread(wait_for, lambda: 'warm' in warmed, 3), f'nothing was warmed at all: {warmed}'
+        assert warmed == ['warm'], f'the idle profile was scanned for tools: {warmed}'
+        # The profile's three minutes pass with no call read in between: the watcher does not scan it again.
+        warmed.clear()
+        api._tools_next[('owner', 'warm')] = 0.0
+        api.voice_context.CALL_READ.clear()
+        assert await asyncio.to_thread(wait_for, lambda: api._tools_next.get(('owner', 'warm'), 0.0) > 0, 8)
+        assert warmed == [], f'a profile with no call near was scanned: {warmed}'
+    finally:
         await api.stop_watcher()
 
 
@@ -228,11 +265,14 @@ def test_a_slow_call_authorisation_logs_which_step_took_the_time(harness, monkey
         def __exit__(self, *args): return False
         def execute(self, *args): return None
 
-    monkeypatch.setattr(api, 'identity', lambda request, profile=None, owner_only=False: ('owner', 'password', 'profile', {}))
+    monkeypatch.setattr(api, 'identity', lambda request, profile=None, owner_only=False: ('owner', 'password', 'profile', {'profiles': ['profile'], 'scheduled_callback_conversation_id': 'chat'}))
     monkeypatch.setattr(api, 'voice_principal', lambda *args: '')
     monkeypatch.setattr(api.mobile, 'connect', lambda: Connection())
     monkeypatch.setattr(api.mobile, 'owned', lambda *args: {'profile': 'profile', 'conversation': 'stored', 'closed': True, 'principal': ''})
-    monkeypatch.setattr(api, 'reject_unowned_conversation', lambda *args: time.sleep(0.2))
+    def slow_ownership(*args):
+        time.sleep(0.2)
+        return args[3]
+    monkeypatch.setattr(api, 'reject_unowned_conversation', slow_ownership)
     monkeypatch.setattr(api.native, 'verify', lambda *args, **kwargs: None)
     caplog.set_level(logging.WARNING)
     asyncio.run(api.call(Request(), 'private-call-marker'))

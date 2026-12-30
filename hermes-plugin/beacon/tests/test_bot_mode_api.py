@@ -297,20 +297,6 @@ def disband_receipt(idempotent=False):
                                     'kind': 'room.disbanded'}}}
 
 
-def test_members_are_honestly_unavailable_without_mutating_or_replacing_room(harness):
-    client, calls, results = harness
-    before = results['groups.state']['room'].copy()
-    payload = {'profiles': ['default', 'writer'], 'expected_profiles': ['default', 'writer'], 'event_id': 'edit1'}
-    path = '/mobile/bot-mode/space/native-room/members'
-    assert client.post(path, json=payload, headers={'x-owner': ''}).status_code == 401
-    response = client.post(path, json=payload)
-    assert response.status_code == 409 and 'Create another space' in response.json()['detail']
-    assert results['groups.state']['room'] == before
-    assert not any(c[2] in ('groups.members.set', 'groups.create', 'groups.disband', 'groups.delete') for c in calls)
-    results['groups.state']['room']['members'].append({'profile': 'private'})
-    assert client.post(path, json=payload).status_code == 403
-
-
 def test_delete_uses_real_disband_receipt_rereads_and_replays_idempotently(harness):
     client, calls, results = harness
     def disband(params):
@@ -451,7 +437,6 @@ def test_a_bot_outside_a_space_cannot_list_read_post_approve_rename_or_delete_it
             client.post(space + '/messages', json={'text': 'hello', 'event_id': 'stable'}),
             client.post(space + '/action', json=dict(pending, choice='once')),
             client.post(space + '/rename', json={'name': 'New', 'expected_name': 'Team', 'event_id': 'rename-1'}),
-            client.post(space + '/members', json={'profiles': ['default', 'writer']}),
             client.post(space + '/delete', json={'event_id': 'd', 'expected_name': 'Team'})):
         assert response.status_code == 403 and response.json()['detail'] == 'This bot is not in that shared space'
     assert not any(c[2] in ('groups.log', 'groups.send', 'groups.approve', 'groups.rename', 'groups.disband') for c in calls)

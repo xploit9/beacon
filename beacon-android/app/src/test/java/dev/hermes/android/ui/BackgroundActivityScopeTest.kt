@@ -1,8 +1,11 @@
 package dev.hermes.android.ui
 
+import dev.hermes.android.core.Scope
 import dev.hermes.android.core.json
 import dev.hermes.android.BackgroundActivityFixture
 import dev.hermes.android.data.BeaconClient
+import dev.hermes.android.data.HermesReach
+import dev.hermes.android.data.NativeAdmissionRefused
 import kotlinx.coroutines.async
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.cancelAndJoin
@@ -17,8 +20,73 @@ import org.junit.Assert.assertNotSame
 import org.junit.Test
 
 class BackgroundActivityScopeTest {
+    @Test fun theBackgroundLineUsesTheWholeReconnectCampaign() {
+        val file = listOf(".", "app", "beacon-android/app").map {
+            java.io.File(it, "src/main/java/dev/hermes/android/ui/ChatScreen.kt")
+        }.first { it.isFile }.readText()
+        val poll = file.substringAfter("val currentSavedActivity by").substringBefore("var composerDetails")
+        assertTrue(poll.contains("HermesReach.origins"))
+        assertTrue(poll.contains("reconnecting = { activityReconnecting }"))
+    }
+
+    @Test fun helperControlsUseOnlyTheListedParentAndRejectUnavailableTargets() = runBlocking {
+        BackgroundActivityFixture().use { fixture ->
+            val activity = BackgroundActivitySummary(agents = 1, runtimeSessionId = "stored-a")
+            val item = BackgroundActivityItem("agent:worker-a", "Helper task", "notes", "Running", acceptingSteer = true)
+            assertEquals("Synthetic helper output", helperActivityRequest(fixture.client, "default", activity, item)?.getString("text"))
+            assertEquals("queued", helperActivityRequest(fixture.client, "default", activity, item, "Check the source")?.getString("status"))
+            assertTrue(helperTranscriptRequest(fixture.client, "default", activity, item)?.getBoolean("available") == true)
+            val calls = fixture.requests.filter { it.first.startsWith("subagent.") }
+            assertEquals(listOf("subagent.tail", "subagent.steer"), calls.map { it.first })
+            assertTrue(calls.all { it.second.getString("session_id") == "stored-a" && it.second.getString("subagent_id") == "worker-a" })
+            assertNull(helperActivityRequest(fixture.client, "default", activity.copy(available = false), item))
+            assertNull(helperActivityRequest(fixture.client, "default", activity, item.copy(acceptingSteer = false), "ignored"))
+            assertNull(helperActivityRequest(fixture.client, "another-profile", activity, item))
+            assertEquals(2, fixture.requests.count { it.first.startsWith("subagent.") })
+            val transcript = fixture.requests.single { it.first == "session.transcript" }.second
+            assertEquals("stored-a", transcript.getString("session_id"))
+            assertEquals("worker-a", transcript.getString("subagent_id"))
+            assertEquals("latest", transcript.getString("order"))
+        }
+    }
+
+    @Test(timeout = 15_000) fun aRefusedUpgradePausesThePollButNotOpenWatchSteerOrStop() = runBlocking {
+        BackgroundActivityFixture().use { fixture ->
+            val client = fixture.client
+            val door = client.scope.key
+            val item = BackgroundActivityItem("agent:worker-a", "Helper task", "notes", "Running", acceptingSteer = true)
+            val activity = BackgroundActivitySummary(agents = 1, runtimeSessionId = "stored-a", items = listOf(item))
+            fun refused() = HermesReach.shutDoor(door, NativeAdmissionRefused(403, java.io.IOException("refused")))
+            try {
+                // The open chat owns a socket; another connection for the same profile was refused.
+                assertTrue(client.nativeSessionAuthority())
+                val before = fixture.requests.size
+                val tickets = fixture.httpPaths.size
+                refused()
+                val updates = mutableListOf<BackgroundActivitySummary>()
+                pollBackgroundActivity("default", "stored-a", { client }, { updates.isEmpty() }, updates::add, pause = {})
+                assertFalse(updates.single().available)
+                assertEquals(before, fixture.requests.size)
+                assertEquals(tickets, fixture.httpPaths.size)
+                refused()
+                assertTrue(helperTranscriptRequest(client, "default", activity, item)?.getBoolean("available") == true)
+                refused()
+                assertEquals("Synthetic helper output", helperActivityRequest(client, "default", activity, item)?.getString("text"))
+                refused()
+                assertEquals("queued", helperActivityRequest(client, "default", activity, item, "Check the source")?.getString("status"))
+                refused()
+                assertEquals("", stopBackgroundActivity(client, "default", "stored-a", item, activity).failure)
+                assertEquals(listOf("session.transcript", "subagent.tail", "subagent.steer", "subagent.interrupt"),
+                    fixture.requests.drop(before).map { it.first })
+            } finally {
+                HermesReach.forgetDoors()
+                forgetBackgroundActivity(client.scope)
+            }
+        }
+    }
+
     @Test(timeout = 15_000) fun replacementClientForTheSameScopeIsReadOnTheNextPollWithoutRestartingTheLoop() = runBlocking {
-        BackgroundActivityFixture().use { first -> BackgroundActivityFixture().use { second ->
+        BackgroundActivityFixture().use { first -> BackgroundActivityFixture(owner = first.owner).use { second ->
             assertNotSame(first.client, second.client)
             assertEquals(first.client.scope, second.client.scope)
             val scope = first.client.scope
@@ -41,26 +109,26 @@ class BackgroundActivityScopeTest {
         } }
     }
 
-    @Test(timeout = 15_000) fun aReplacementBeforeTheOldReadReturnsKeepsPreviousWorkUnknownUntilTheNextPoll() = runBlocking {
-        BackgroundActivityFixture().use { first -> BackgroundActivityFixture().use { second ->
+    @Test(timeout = 15_000) fun aReplacementBeforeTheOldReadReturnsKeepsConfirmedWorkUntilTheNextPoll() = runBlocking {
+        BackgroundActivityFixture().use { first -> BackgroundActivityFixture(owner = first.owner).use { second ->
             val scope = first.client.scope
             var selected = first.client
             second.rosters["runtime-a"] = json("subagents" to JSONArray().put(json("subagent_id" to "reconnected-worker", "status" to "running")))
             first.beforeReply = { method -> if (method == "process.list") selected = second.client }
             var shown = conversationBackgroundActivity(first.rosters["runtime-a"], first.processes["runtime-a"], 150)
+            val confirmed = shown
             val observations = mutableListOf<BackgroundActivitySummary>()
             var polls = 0
             try {
                 pollBackgroundActivity("default", "stored-a", client = { selected.takeIf { it.scope == scope } }, isCurrent = { true },
                     update = { current -> shown = reconcileBackgroundActivity(shown, current); observations += shown },
-                    pause = { if (++polls == 2) throw CancellationException("Synthetic poll limit") })
+                    pause = {
+                        if (++polls == 2) throw CancellationException("Synthetic poll limit")
+                        assertTrue(observations.isEmpty())
+                        assertEquals(confirmed, shown)
+                    })
             } catch (_: CancellationException) { }
-            assertEquals(2, observations.size)
-            val stale = observations.first()
-            assertFalse(stale.available)
-            assertFalse("An old client's running result must not be displayed", stale.working)
-            assertEquals("Status unknown", stale.items.single().status)
-            assertEquals(50L, stale.items.single().elapsedSeconds)
+            assertEquals("The old client's result must not be displayed", 1, observations.size)
             val fresh = observations.last()
             assertTrue(fresh.available)
             assertEquals(listOf("agent:reconnected-worker"), fresh.items.filter { it.running }.map { it.id })
@@ -87,19 +155,32 @@ class BackgroundActivityScopeTest {
         }
     }
 
-    @Test(timeout = 15_000) fun aConversationChangeBeforeTheReadReturnsStillRejectsTheOldResult() = runBlocking {
+    @Test fun reconnectingWithoutAClientIsPendingUntilTheConnectionAttemptEnds() = runBlocking {
+        val scope = Scope("https://example.com", "pending-background-reconnect", "default", "stored-a")
+        val statuses = mutableListOf<String>()
+        var attempts = 0
+        pollBackgroundActivity("default", scope.session, { null }, { attempts < 2 },
+            update = { statuses += backgroundActivityStatus(it) }, pause = { attempts++ },
+            expectedScope = scope, reconnecting = { attempts == 0 })
+
+        assertEquals(listOf("Checking", "Can't check now"), statuses)
+    }
+
+    @Test(timeout = 15_000) fun aConversationChangeDropsTheOldReadAndKeepsTheConfirmedCache() = runBlocking {
         BackgroundActivityFixture().use { fixture ->
             val scope = fixture.client.scope
             var conversation = "stored-a"
+            val confirmed = fetchBackgroundActivity(fixture.client, "default", "stored-a")
+            fixture.rosters["runtime-a"] = json("subagents" to JSONArray())
             fixture.beforeReply = { method -> if (method == "process.list") conversation = "stored-b" }
-            var shown = conversationBackgroundActivity(fixture.rosters["runtime-a"], fixture.processes["runtime-a"], 150)
+            val shown = mutableListOf<BackgroundActivitySummary>()
             try {
                 pollBackgroundActivity("default", "stored-a", client = { fixture.client.takeIf { it.scope == scope } }, isCurrent = { conversation == "stored-a" },
-                    update = { shown = reconcileBackgroundActivity(shown, it) }, pause = { throw CancellationException("Synthetic poll limit") })
+                    update = shown::add, pause = { throw CancellationException("Synthetic poll limit") })
             } catch (_: CancellationException) { }
-            assertFalse(shown.available)
-            assertFalse(shown.working)
-            assertEquals("Status unknown", shown.items.single().status)
+            assertTrue(shown.isEmpty())
+            assertEquals(confirmed, cachedBackgroundActivity(fixture.client, "default", "stored-a"))
+            assertTrue(confirmed.working)
         }
     }
 
@@ -126,7 +207,7 @@ class BackgroundActivityScopeTest {
             assertEquals(listOf("process:process-b"), b.items.map { it.id })
             assertEquals(0, fixture.client.nativeSessionSnapshot().length())
             val scopedReads = fixture.requests.filter { it.first in setOf("subagent.list", "process.list") }
-            assertEquals(setOf("runtime-a", "runtime-b"), scopedReads.map { it.second.getString("session_id") }.toSet())
+            assertEquals(setOf("stored-a", "stored-b"), scopedReads.map { it.second.getString("session_id") }.toSet())
             assertTrue(scopedReads.all { it.second.getString("profile") == "default" })
             assertTrue(fixture.requests.none { it.first in setOf("session.resume", "session.create", "prompt.submit", "delegation.status") })
         }
@@ -142,7 +223,7 @@ class BackgroundActivityScopeTest {
             assertFalse(current.active)
             assertTrue(current.items.isEmpty())
             assertTrue(fixture.httpPaths.all { it in setOf("/api/auth/ws-ticket", "/api/plugins/beacon/mobile/gateway-ticket") })
-            assertEquals(setOf("client.capabilities", "session.active_list", "subagent.list", "process.list"), fixture.requests.map { it.first }.toSet())
+            assertEquals(setOf("client.capabilities", "subagent.list", "process.list"), fixture.requests.map { it.first }.toSet())
         }
     }
 
@@ -168,7 +249,7 @@ class BackgroundActivityScopeTest {
     }
 
     @Test(timeout = 15_000) fun anUnknownOrRetiredRuntimeDoesNotFallBackToAnotherChat() = runBlocking {
-        BackgroundActivityFixture().use { fixture ->
+        BackgroundActivityFixture(canonical = false).use { fixture ->
             val current = fetchBackgroundActivity(fixture.client, "default", "stored-missing")
             assertFalse(current.available)
             assertTrue(current.items.isEmpty())
@@ -182,7 +263,7 @@ class BackgroundActivityScopeTest {
             val current = fetchBackgroundActivity(fixture.client, "default", "stored-b")
             assertFalse(current.available)
             assertEquals(1, current.processes)
-            assertEquals("1 process", backgroundActivityStatus(current))
+            assertEquals("Can't check now", backgroundActivityStatus(current))
         }
     }
 
@@ -221,9 +302,21 @@ class BackgroundActivityScopeTest {
         assertTrue(unknown.active)
         assertEquals("Status unknown", unknown.items.single().status)
         assertNull(unknown.items.single().elapsedSeconds)
-        assertEquals("Background status unavailable", backgroundActivityStatus(unknown))
+        assertEquals("Can't check now", backgroundActivityStatus(unknown))
         assertFalse(conversationBackgroundActivity(JSONObject(), JSONObject()).available)
         assertFalse(conversationBackgroundActivity(json("subagents" to JSONArray().put("unreadable")), json("processes" to JSONArray())).available)
+    }
+
+    @Test fun failedHandoffsAndRecoveredExitedProcessesStayAvailable() {
+        val agents = json("subagents" to JSONArray(), "delegations" to JSONArray()
+            .put(json("delegation_id" to "stalled", "status" to "stalled"))
+            .put(json("delegation_id" to "unknown", "status" to "unknown")))
+        val processes = json("processes" to JSONArray()
+            .put(json("session_id" to "recovered-exit", "status" to "exited", "completion_reason" to "exited")))
+        val summary = conversationBackgroundActivity(agents, processes)
+        assertTrue(summary.available)
+        assertFalse(summary.active)
+        assertEquals(listOf("Failed", "Failed", "Ended"), summary.items.map { it.status })
     }
 
     @Test fun disconnectAndReconnectKeepHonestStatusAndNeverInventCompletionFromDisappearance() {
@@ -231,7 +324,8 @@ class BackgroundActivityScopeTest {
         val offline = reconcileBackgroundActivity(initial, BackgroundActivitySummary(available = false))
         assertTrue(offline.active)
         assertFalse(offline.working)
-        assertEquals("Status unknown", offline.items.single().status)
+        assertFalse(offline.available)
+        assertEquals(initial.items.single().status, offline.items.single().status)
         assertEquals(50L, offline.items.single().elapsedSeconds)
         val empty = conversationBackgroundActivity(json("subagents" to JSONArray()), json("processes" to JSONArray()), 200)
         val online = reconcileBackgroundActivity(offline, empty)

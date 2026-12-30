@@ -148,19 +148,14 @@ class NativeSecureSheetUiTest {
         await { shown("vault-page") }
     }
 
-    private fun scrollTo(tag: String) {
-        val list = compose.onAllNodes(hasScrollToNodeAction()).fetchSemanticsNodes().maxBy { it.boundsInRoot.right }
-        compose.onNode(SemanticsMatcher("Settings detail list") { it.id == list.id }).performScrollToNode(hasTestTag(tag))
-    }
-
     /**
      * Opens [add], fills [required], focuses [last] with a real tap (so the keyboard comes up), then taps the middle of Continue with a real
      * finger. The keyboard must be up, Continue must take the tap, and the focused field must hold exactly what was typed (no stray character).
      */
     private fun continueIsReachableAboveTheKeyboard(vm: BeaconViewModel, fixture: NativeExperienceFixture, add: String, required: List<Pair<String, String>>, last: String, lastText: String, saved: () -> Boolean) {
         openVault(vm)
-        await { shown(add) && runCatching { compose.onNodeWithTag(add).assertIsEnabled() }.isSuccess }
-        scrollTo(add)
+        await { shown("vault-add") && runCatching { compose.onNodeWithTag("vault-add").assertIsEnabled() }.isSuccess }
+        compose.onNodeWithTag("vault-add").performClick()
         compose.onNodeWithTag(add).performClick()
         await { shown("vault-field:${required.first().first}") }
         required.forEach { (tag, value) -> compose.onNodeWithTag("vault-field:$tag").performTextInput(value) }
@@ -178,7 +173,7 @@ class NativeSecureSheetUiTest {
 
     @Test fun addPaymentCardKeepsContinueAboveTheKeyboardWhenTheLastFieldIsFocused() = harness.run { vm, fixture ->
         continueIsReachableAboveTheKeyboard(vm, fixture, "vault-add-card",
-            listOf("label" to "Test card", "card_number" to "4242424242424242", "exp_month" to "12", "exp_year" to "2099", "cvc" to "737", "cardholder_name" to "Pat Example"),
+            listOf("label" to "Test card", "card_number" to "4242424242424242", "expiry" to "1299", "cvc" to "737", "cardholder_name" to "Pat Example"),
             last = "billing_postal_code", lastText = "00000", saved = { fixture.vaultCalls.any { it.first == "vault.add" } })
         fixture.vaultItems.getValue("default").clear()
     }

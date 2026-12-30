@@ -11,6 +11,11 @@ import java.nio.file.Files
 
 /** Lane applog: the phone's own bounded log, its redaction, its batches, and the crash that survives a restart. */
 class AppLogTest {
+    @Test fun settingsRoutesMaskEveryDynamicSegment() {
+        assertEquals("/api/mcp/servers/:server/tools", AppLog.path("/api/mcp/servers/office/tools"))
+        assertEquals("/api/mcp/oauth/flows/:flow", AppLog.path("/api/mcp/oauth/flows/abc"))
+        assertEquals("/api/providers/oauth/:provider/poll/:flow", AppLog.path("/api/providers/oauth/example/poll/abc"))
+    }
     private val dir: File = Files.createTempDirectory("applog-test").toFile()
     private val file = File(dir, "app-log.json")
     private val crashes = File(dir, "app-log-crash.txt")
@@ -138,7 +143,7 @@ class AppLogTest {
         open()
         val sends = java.util.concurrent.atomic.AtomicInteger()
         val first = java.util.concurrent.CountDownLatch(1)
-        AppLog.sendWith { sends.incrementAndGet(); first.countDown(); false }
+        AppLog.sendWithResult { sends.incrementAndGet(); first.countDown(); AppLog.SendResult.Refused }
         AppLog.record("send", "sent")
         AppLog.deliverDue()
         assertTrue("the first send ran", first.await(5, java.util.concurrent.TimeUnit.SECONDS))
@@ -154,10 +159,10 @@ class AppLogTest {
         AppLog.enabled = false
         AppLog.record("send", "sent")
         assertTrue(AppLog.snapshot().isEmpty())
-        assertFalse(AppLog.wantsSend())
+        assertEquals(0, AppLog.waiting())
         AppLog.enabled = true
         AppLog.record("send", "sent")
-        assertTrue(AppLog.wantsSend())
+        assertEquals(1, AppLog.waiting())
     }
 
     @Test fun theLogStartsOffAndRecordsNothingUntilEnabled() {
@@ -166,7 +171,7 @@ class AppLogTest {
         AppLog.clock = { now }
         AppLog.record("chat_open", "opened")
         assertTrue(AppLog.snapshot().isEmpty())
-        assertFalse(AppLog.wantsSend())
+        assertEquals(0, AppLog.waiting())
         AppLog.enabled = true
         AppLog.record("chat_open", "opened")
         assertEquals(1, AppLog.snapshot().size)
@@ -337,6 +342,17 @@ class AppLogTest {
         val failure = ApiFailure(503, "chat text stays on the phone")
         val detail = AppLog.failure("POST", "/api/chat", failure.status, AppLog.errorClass(failure), 12)
         assertFalse(detail.contains("chat text"))
+    }
+
+    @Test fun aReleaseLogKeepsAProvidersOwnCodeAndNothingElse() {
+        // A push turn-on failure keeps the one detail that says why, and only when the message is that code.
+        assertEquals("IOException (SERVICE_NOT_AVAILABLE)", releaseLogCauseAndCode(java.io.IOException("SERVICE_NOT_AVAILABLE")))
+        // A server's own words, an address or a host name never travel with it.
+        assertEquals("IOException", releaseLogCauseAndCode(java.io.IOException("Hermes refused: http://10.0.2.2:8446/api")))
+        assertEquals("UnknownHostException", releaseLogCauseAndCode(java.net.UnknownHostException("hermes.example.test")))
+        // The whole chain is read for the code, and the chain still names every class it passed through.
+        assertEquals("IOException <- RuntimeException (SERVICE_NOT_AVAILABLE)",
+            releaseLogCauseAndCode(java.io.IOException("wrapping", RuntimeException("SERVICE_NOT_AVAILABLE"))))
     }
 
     @Test fun rowsCarryOnlyTheContractFieldsAndAnIdThePluginAccepts() {

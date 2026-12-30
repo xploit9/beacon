@@ -21,8 +21,10 @@ class VectorsTest {
         assertEquals(Messages.PROTOCOL.toLong(), Fixtures.vectors["protocol"])
     }
 
-    @Test fun contractPinIndependentlyOfVectors() {
-        assertEquals(Fixtures.CONTRACT_SHA256, Fixtures.sha256(Fixtures.bytes("channel-v1.md")))
+    /** The copy fell behind the contract once (27 Dec 2026): its own pin cannot show that. */
+    @Test fun theCopyIsTheContract() {
+        val contract = generateSequence(java.io.File("").absoluteFile) { it.parentFile }.map { java.io.File(it, "docs/agent-phone/channel-v1.md") }.first { it.isFile }
+        assertEquals(Fixtures.CONTRACT_SHA256, Fixtures.sha256(contract.readText().replace("\r\n", "\n").toByteArray()))
     }
 
     @Test
@@ -143,8 +145,6 @@ class VectorsTest {
             mapOf("t" to "context_result", "re" to 3, "context" to null),
             mapOf("t" to "context_result", "re" to 3, "context" to ctx),
             mapOf("t" to "code_result", "re" to 3, "found" to false),
-            mapOf("t" to "note_password_result", "re" to 3, "found" to false),
-            mapOf("t" to "note_password_result", "re" to 3, "found" to true, "value" to "Tmp-AAAA-1111"),
             mapOf("t" to "note_link_result", "re" to 3, "found" to false),
             mapOf("t" to "note_link_result", "re" to 3, "found" to true, "url" to "https://kanto.example/magic?t=abc"),
             mapOf("t" to "error", "re" to 3, "code" to "unavailable"),
@@ -161,7 +161,6 @@ class VectorsTest {
         )
         for (m in ok) Messages.encode(m, Wire.C2H)
         val bad = listOf(
-            mapOf("t" to "note_password_result", "re" to 3, "found" to true),
             mapOf("t" to "open_result", "re" to 3, "found" to false), // gone in revision 3
             mapOf("t" to "note_link_result", "re" to 3, "found" to true),
             mapOf("t" to "note_link_result", "re" to 3, "found" to false, "url" to "https://kanto.example/x"),

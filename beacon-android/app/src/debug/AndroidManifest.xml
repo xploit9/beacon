@@ -2,6 +2,8 @@
     <!-- Debug-only preview label; the release manifest keeps "Beacon". -->
     <application android:label="Beacon Preview" android:networkSecurityConfig="@xml/fixture_network_security" tools:replace="android:label">
         <activity android:name="dev.hermes.android.ui.LiveCallShowcaseActivity" android:exported="false" />
+        <!-- The phone tests' bare activity (ui-test-manifest) resizes for the keyboard as BeaconActivity does; unset, Android pans it. -->
+        <activity android:name="androidx.activity.ComponentActivity" android:windowSoftInputMode="adjustResize" />
         <!-- Sends uncaught crashes to a local Bugsink when debug.bugsinkDsn is set; idle otherwise. -->
         <provider android:name="dev.hermes.android.debug.BugsinkCrashReporter" android:authorities="${applicationId}.bugsink" android:exported="false" android:initOrder="100" />
     </application>

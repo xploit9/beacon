@@ -10,17 +10,10 @@ import org.junit.Test
 class AgentPhoneSettingsRowTest {
     private fun row(snapshot: SettingsSnapshot) = settingsRowSummary(settingsSummary(AGENT_PHONE_ROUTE, snapshot)) { it }
 
-    @Test fun theRowSitsRightAfterPhoneAccessInTheAssistantSection() {
-        val assistant = settingsHubSections.getValue("Assistant")
-        assertEquals(assistant.indexOf("Phone access") + 1, assistant.indexOf(AGENT_PHONE_ROUTE))
+    @Test fun theRowSitsInAbilities() {
+        assertTrue(AGENT_PHONE_ROUTE in settingsHubSections.getValue("Abilities"))
         assertEquals(AGENT_PHONE_ROUTE, settingsRoute(AGENT_PHONE_ROUTE))
-        assertEquals("", settingsParent(AGENT_PHONE_ROUTE))
-    }
-
-    @Test fun theLabelCarriesTheAssistantsNameAndTheRouteNever() {
-        assertEquals("{name}'s phone", settingsLabel(AGENT_PHONE_ROUTE))
-        assertFalse(AGENT_PHONE_ROUTE.contains("{name}"))
-        assertEquals("Maya's phone", settingsLabel(AGENT_PHONE_ROUTE).replace("{name}", "Maya"))
+        assertEquals("Agent phone", settingsLabel(AGENT_PHONE_ROUTE))
     }
 
     @Test fun theRowNeedsThePlugin() {
@@ -38,9 +31,9 @@ class AgentPhoneSettingsRowTest {
     }
 
     @Test fun searchFindsItByTheNameShownAndByItsWords() {
-        val shown = settingsLabel(AGENT_PHONE_ROUTE).replace("{name}", "Maya")
+        val shown = settingsLabel(AGENT_PHONE_ROUTE)
         val description = settingsDescriptions.getValue(AGENT_PHONE_ROUTE)
-        assertTrue(settingsRowMatches(AGENT_PHONE_ROUTE, shown, description, settingsKeywordsOf(AGENT_PHONE_ROUTE), "maya phone"))
+        assertTrue(settingsRowMatches(AGENT_PHONE_ROUTE, shown, description, settingsKeywordsOf(AGENT_PHONE_ROUTE), "agent phone"))
         assertTrue(settingsRowMatches(AGENT_PHONE_ROUTE, shown, description, settingsKeywordsOf(AGENT_PHONE_ROUTE), "payments"))
         assertTrue(settingsRowMatches(AGENT_PHONE_ROUTE, shown, description, settingsKeywordsOf(AGENT_PHONE_ROUTE), "Chrome"))
         assertFalse(settingsRowMatches(AGENT_PHONE_ROUTE, shown, description, settingsKeywordsOf(AGENT_PHONE_ROUTE), "steer"))

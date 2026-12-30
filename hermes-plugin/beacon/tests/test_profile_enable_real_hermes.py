@@ -5,10 +5,12 @@ HERMES_HOME (never the owner's): Hermes creates the second profile (`hermes_cli.
 runs Hermes' own enable (`_config_profile_scope` -> `plugins_cmd._activate_key` -> `_set_plugin_enabled` -> `plugins_admission.admit_plugin_set_change`), and
 Beacon's real gate (`canonical_transport.native_policy`, the one that answered 403 "Plugin not authorized") is asked before and after.
 
-Only the PM worker boundary (`pm.client.sync_venv`) is replaced, by PM's own in-process publication: `pm.publication.PluginSelection` validates the selection,
-computes its dependency members and proposes the config bytes the worker writes. Left out are the worker process, the install lock and the dependency build,
-which would build a whole environment for a temporary root. Beacon declares `python_dependencies: []`, and for a profile without `plugins/beacon` PM finds no
-plugin folder for the key (`pm/workspace.py` `selected_plugin_dir`), so enabling it there adds no dependency member and the build has nothing to do.
+Only the PM worker boundary (`pm.client._request`) is replaced, by PM's own in-process publication: `pm.publication.PluginSelection` validates the selection,
+computes its dependency members and proposes the config bytes the worker writes. Hermes' own client side of the call runs as it does in the app: it reads the
+profile's config for its expected bytes, and a profile that has no `config.yaml` yet gets its first stamp there (1.1.0: `created_config`). Left out are the
+worker process, the install lock and the dependency build, which would build a whole environment for a temporary root. Beacon declares `python_dependencies: []`,
+and for a profile without `plugins/beacon` PM finds no plugin folder for the key (`pm/workspace.py` `selected_plugin_dir`), so enabling it there adds no dependency
+member and the build has nothing to do.
 """
 import importlib.util
 import shutil
@@ -34,6 +36,7 @@ def real_hermes(tmp_path, monkeypatch):
         from hermes_cli import plugins_cmd, profiles  # noqa: F401
         from hermes_cli import web_server, web_server_profiles  # noqa: F401
         import pm.client
+        import pm.plugin_inputs
         import pm.publication
     except Exception as exc:  # no Hermes source on the path: the contract tests say so too
         pytest.skip('Set HERMES_AGENT_SOURCE and PYTHONPATH to a Hermes source tree: %s' % type(exc).__name__)
@@ -43,6 +46,7 @@ def real_hermes(tmp_path, monkeypatch):
     # Beacon installed once, in the dashboard's own profile, and enabled there. Hermes' discovery and gate read only its manifests.
     plugin = root / 'plugins' / 'beacon'
     (plugin / 'dashboard').mkdir(parents=True)
+    (plugin / '__init__.py').write_text('def register(ctx):\n    pass\n', encoding='utf-8')
     shutil.copy(ROOT / 'plugin.yaml', plugin / 'plugin.yaml')
     shutil.copy(ROOT / 'dashboard' / 'manifest.json', plugin / 'dashboard' / 'manifest.json')
     (plugin / 'dashboard' / 'plugin_api.py').write_text('', encoding='utf-8')
@@ -54,13 +58,17 @@ def real_hermes(tmp_path, monkeypatch):
     monkeypatch.setattr(web_server, '_dashboard_plugins_cache', None)
     published = []
 
-    def sync_venv(extras=None, *, explicit=False, plugins=None, **kwargs):
-        """PM's worker, in process: its own selection check and member computation, then the config bytes it publishes."""
-        assert explicit and plugins is not None
+    def worker(operation, arguments, **kwargs):
+        """PM's worker, in process. Only the worker is replaced: Hermes' client prepared the selection
+        (its own expected_config, and on 1.1.0 its first stamp for a profile with no config yet), so
+        here PM's own selection check and member computation run, then the config bytes it publishes."""
+        assert operation == 'sync_venv' and arguments['explicit'] and arguments['plugins'] is not None
+        plugins = pm.plugin_inputs.decode(arguments['plugins'])
         selection = pm.publication.PluginSelection(dict(plugins.data))
-        published.append({'home': selection.home, 'members': [Path(m).resolve() for m in selection.members], 'enabled': list(plugins.data['enabled'])})
+        published.append({'home': selection.home, 'members': [Path(m).resolve() for m in selection.members], 'enabled': list(plugins.data['enabled']),
+                          'folder': (Path(selection.home) / 'plugins' / 'beacon').is_dir()})
         selection.path.write_bytes(selection.proposed)
-    monkeypatch.setattr(pm.client, 'sync_venv', sync_venv)
+    monkeypatch.setattr(pm.client, '_request', worker)
     admin, transport = _load('admin_api'), _load('canonical_transport')
     monkeypatch.setattr(admin, 'update_in_progress', lambda: False)
     yield root, work, admin, transport, published
@@ -76,7 +84,7 @@ def _config(home):
     return yaml.safe_load((home / 'config.yaml').read_text(encoding='utf-8')) or {}
 
 
-def test_hermes_admits_beacon_for_a_second_profile_without_its_own_plugin_folder(real_hermes):
+def test_hermes_admits_beacon_for_a_second_profile_with_a_forwarding_folder(real_hermes):
     root, work, admin, transport, published = real_hermes
     # Before: the gate that answered 403 "Plugin not authorized" refuses the second profile and serves the dashboard's own.
     with pytest.raises(HTTPException) as refused:
@@ -86,12 +94,18 @@ def test_hermes_admits_beacon_for_a_second_profile_without_its_own_plugin_folder
     # The watcher's pass runs Hermes' own enable for the second profile only.
     assert admin.turn_on_for_profiles(['default', 'work']) == ['work']
     assert len(published) == 1 and published[0]['home'] == work.resolve() and 'beacon' in published[0]['enabled']
-    # PM found no plugin folder for `beacon` in that profile, so it adds no dependency member there; the dashboard's own copy is the only Beacon tree.
+    assert published[0]['folder'], 'the forwarding folder must exist before Hermes starts the enable transaction'
+    # PM adds no dependency member for Beacon's empty dependency list; the root copy remains the one Beacon tree.
     assert not any(member.is_relative_to(work.resolve()) for member in published[0]['members'])
-    # Hermes wrote the selection into that profile's own config, and nowhere else; no plugin folder was made for it.
+    # Hermes wrote the selection into that profile's own config, and the forwarding folder points at the root copy.
     assert _config(work)['plugins']['enabled'] == ['beacon']
     assert _config(root)['plugins']['enabled'] == ['beacon']
-    assert not (work / 'plugins' / 'beacon').exists()
+    folder = work / 'plugins' / 'beacon'
+    assert folder.is_dir() and not (folder.is_symlink() or getattr(folder, 'is_junction', lambda: False)())
+    assert sorted(item.name for item in folder.iterdir() if item.is_file()) == ['__init__.py', 'plugin.yaml']
+    mobile = sys.modules['beacon_mobile']
+    assert (folder / '__init__.py').read_text(encoding='utf-8') == mobile._PROFILE_FORWARD_INIT
+    assert (folder / 'plugin.yaml').read_text(encoding='utf-8') == mobile._PROFILE_FORWARD_MANIFEST
     # After: the same gate admits Beacon for the second profile and answers with that profile's own home.
     assert Path(transport.native_policy('work')).resolve() == work.resolve()
     # A second pass finds it on and asks Hermes nothing.
@@ -121,11 +135,12 @@ def test_the_race_with_another_turn_on_ends_with_beacon_on_and_nothing_parked(re
     root, work, admin, transport, published = real_hermes
     seen = []
 
-    def racing_sync(extras=None, *, explicit=False, plugins=None, **kwargs):
+    def racing_worker(operation, arguments, **kwargs):
+        plugins = pm.plugin_inputs.decode(arguments['plugins'])
         selection = pm.publication.PluginSelection(dict(plugins.data))
         selection.path.write_bytes(selection.proposed)  # the other turn-on's publication: the same selection, written first
         raise ValueError('plugin configuration changed while preparing publication; retry')
-    monkeypatch.setattr(pm.client, 'sync_venv', racing_sync)
+    monkeypatch.setattr(pm.client, '_request', racing_worker)
     original_warning = admin.log.warning
     monkeypatch.setattr(admin.log, 'warning', lambda *args: seen.append(args) or original_warning(*args))
     assert admin.turn_on_for_profiles(['work']) == []
@@ -143,12 +158,12 @@ def test_the_race_with_another_turn_on_ends_with_beacon_on_and_nothing_parked(re
 def test_a_selection_changed_by_another_writer_is_asked_again_by_the_next_pass(real_hermes, monkeypatch):
     import pm.client
     root, work, admin, transport, published = real_hermes
-    honest = pm.client.sync_venv  # the fixture's in-process PM publication
+    honest = pm.client._request  # the fixture's in-process PM worker
 
-    def changed_once(extras=None, *, explicit=False, plugins=None, **kwargs):
-        monkeypatch.setattr(pm.client, 'sync_venv', honest)
+    def changed_once(operation, arguments, **kwargs):
+        monkeypatch.setattr(pm.client, '_request', honest)
         raise ValueError('Plugin configuration changed since this selection was read; retry.')
-    monkeypatch.setattr(pm.client, 'sync_venv', changed_once)
+    monkeypatch.setattr(pm.client, '_request', changed_once)
     assert admin.turn_on_for_profiles(['work']) == [] and admin.PROFILES_REFUSED == {}
     with pytest.raises(HTTPException):
         transport.native_policy('work')

@@ -2,7 +2,10 @@
 
 The page opened with "Bot Chat is unavailable or belongs to another owner" and Retry never helped: the chat
 the first tap created was stamped with the host subject, the plugin could not prove it was this owner's
-without Beacon's own record, and the empty row stayed behind to fail every retry."""
+without Beacon's own record, and the empty row stayed behind to fail every retry.
+
+What names the login now is Hermes' own `session.list` for the exact title, asked as that login: the row it answers is
+this login's, empty or used, and a row Beacon already recorded for another login is never taken from it."""
 import importlib.util
 import sqlite3
 from pathlib import Path
@@ -108,22 +111,30 @@ def test_empty_chat_left_by_a_failed_open_is_recovered(bound):
     assert client.post('/mobile/bot-mode/chat', json={'bot': 'default'}).json()['stored_session_id'] == 'orphan'
 
 
-def test_chat_with_history_and_no_record_is_not_adopted(bound):
+def test_a_bot_chat_with_history_is_the_login_hermes_named_it_for(bound):
+    """The row `session.list` answers for this login is this login's, empty or used: its history is not evidence against it."""
     b = bound
     left_behind(b, messages=1)
     client, seen = serve(b)
-    assert client.post('/mobile/bot-mode/chat', json={'bot': 'default'}).status_code == 409
-    assert bound_to_login(b, 'orphan') is None and seen['create'] == 0
+    reply = client.post('/mobile/bot-mode/chat', json={'bot': 'default'})
+    assert reply.status_code == 200 and reply.json()['stored_session_id'] == 'orphan'
+    assert bound_to_login(b, 'orphan')['execution'] == b.execution
+    assert seen['create'] == 0
 
 
-def test_chat_with_stored_history_and_a_zero_counter_is_not_adopted(bound):
+def test_a_bot_chat_recorded_under_another_login_is_not_adopted(bound):
+    """Beacon's own record of the row names the login that made it; the title lookup never hands it to a second one."""
+    from gateway.session_identity import authenticated_subject
     b = bound
-    left_behind(b)
-    b.db.append_message('orphan', 'user', 'Synthetic stored message')
-    b.db._execute_write(lambda conn: conn.execute("UPDATE sessions SET message_count=0 WHERE id='orphan'"))
+    left_behind(b, messages=1)
+    other = authenticated_subject({'provider': 'basic', 'issuer': 'https://two.synthetic', 'user_id': 'owner'})
+    assert b.native.bind_conversation(b.api.mobile, 'owner', 'basic', 'default', 'orphan', other, b.execution,
+                                      'legacy', 'adopt:orphan')
     client, seen = serve(b)
     assert client.post('/mobile/bot-mode/chat', json={'bot': 'default'}).status_code == 409
     assert bound_to_login(b, 'orphan') is None and seen['create'] == 0
+    assert b.api.mobile.native_conversation('owner', 'basic', 'default', b.native.home_fingerprint(b.home),
+                                            'orphan', other)['principal'] == other
 
 
 def test_another_owners_chat_is_never_adopted(bound):
@@ -144,7 +155,7 @@ def test_without_a_verified_login_nothing_is_adopted_or_created(bound):
 
 def test_refusal_does_not_show_internal_wording(bound):
     b = bound
-    left_behind(b, messages=1)
+    left_behind(b, user='basic:someone-else')
     client, _ = serve(b)
     detail = client.post('/mobile/bot-mode/chat', json={'bot': 'default'}).json()['detail']
     assert 'owner' not in detail.lower() and 'native' not in detail.lower()

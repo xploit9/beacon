@@ -12,7 +12,7 @@ import android.content.Context
  * Android has frozen the app meanwhile, which stops the app's own timer. No wakelock: a dozing phone runs it at its next window.
  */
 class BackgroundKeepJob : JobService() {
-    override fun onStartJob(params: JobParameters): Boolean { end(params.jobId); return false }
+    override fun onStartJob(params: JobParameters): Boolean { dev.hermes.android.data.PhoneMetrics.jobRan(); end(params.jobId); return false }
     override fun onStopJob(params: JobParameters) = false
     companion object {
         /** The first id this process hands a model: each model keeps its own job, so one model's cancel or end never ends another's grace. */

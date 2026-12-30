@@ -7,7 +7,7 @@ internal data class CalendarInfo(val id: Long, val name: String, val account: St
 /** An event as the calendar stores it: an all-day event's [startMillis] and [endMillis] are UTC midnights and the end is the day after the last day. */
 internal data class EventInfo(
     val id: Long, val calendarId: Long, val title: String, val startMillis: Long, val endMillis: Long, val allDay: Boolean,
-    val location: String, val notes: String, val alertMinutes: List<Int>, val repeating: Boolean = false, val calendarName: String = "",
+    val location: String, val notes: String, val alertMinutes: List<Int>, val repeating: Boolean = false,
 )
 
 internal data class EventPage(val events: List<EventInfo>, val truncated: Boolean)
@@ -46,6 +46,24 @@ internal interface ContactsBackend {
      * matches the same number with another one), so whether a hit really is that number is for the executor to decide.
      */
     fun matches(number: String): List<ContactMatch>
+}
+
+/** The one contact the owner picked in the system picker: its display name and one number, and nothing else from that contact. */
+internal data class PickedContact(val name: String, val number: String) {
+    /** The words written into the box. Android names an unnamed contact by its number, which is then written once. */
+    fun line(): String {
+        val unnamed = name.isBlank() || name.none(Char::isLetter) && name.any(Char::isDigit) && name.filter(Char::isDigit) == number.filter(Char::isDigit)
+        return if (unnamed) name.ifBlank { number } else "$name $number"
+    }
+}
+
+/**
+ * The system contact picker a Contacts-off lookup opens (row 259). [pick] suspends until the owner picks one contact and returns
+ * it, or returns null when the owner cancelled or no picker could open. The picker's own temporary grant covers the picked contact
+ * only: no address-book read and no READ_CONTACTS permission is involved.
+ */
+internal interface ContactPicker {
+    suspend fun pick(): PickedContact?
 }
 
 internal interface ActionsBackend {

@@ -31,8 +31,18 @@ def _object(result):
     return None
 
 
+def notes(tool, args, result):
+    """Each review line with its own facts. A skill batch is read row by row, every applied row as the single call it stands for."""
+    data = _object(result)
+    rows = data.get('results') if tool == 'skill_manage' and data and data.get('success') is not False and not data.get('staged') and data.get('operations_applied') else None
+    calls = [(args, data)] if not isinstance(rows, list) else [
+        (row, row) for row in rows
+        if isinstance(row, dict) and row.get('success') is True and _VERBS.get(row.get('action')) and isinstance(row.get('name'), str) and row['name']]
+    return [(line, details(tool, call, outcome)) for call, outcome in calls for line in lines(tool, call, outcome)]
+
+
 def lines(tool, args, result):
-    """The review lines one successful ``memory``/``skill_manage`` result earns (empty otherwise)."""
+    """The review lines one successful ``memory`` or single ``skill_manage`` call earns (empty otherwise)."""
     data = _object(result)
     if not data or data.get('success') is False:
         return []
@@ -46,18 +56,6 @@ def lines(tool, args, result):
         label = _t('display.review.label.user' if target == 'user' else 'display.review.label.memory')
         return [_t('display.review.label_updated', label=label)]
     if tool == 'skill_manage':
-        results = data.get('results')
-        if data.get('operations_applied') and isinstance(results, list):
-            out = []
-            for row in results:
-                if not isinstance(row, dict) or row.get('success') is not True:
-                    continue
-                verb = _VERBS.get(row.get('action'))
-                name = row.get('name')
-                if verb and isinstance(name, str) and name:
-                    path = f" ({row['file_path']})" if isinstance(row.get('file_path'), str) and row.get('file_path') else ''
-                    out.append(_t('display.review.skill_result', name=name, verb=_t(f'display.review.skill_verb.{verb}'), path=path))
-            return out
         action = str((args or {}).get('action') or '')
         name = str((args or {}).get('name') or data.get('name') or '')
         verb = _VERBS.get(action)
@@ -68,3 +66,60 @@ def lines(tool, args, result):
         if isinstance(message, str) and any(word in message.lower() for word in _SKILL_WORDS):
             return [message]
     return []
+
+
+def details(tool, args, result):
+    """The event's own facts for one successful write, or {} when the result carries none.
+
+    The card needs to know which skill, which action and which staged write the line is about, not
+    only the sentence Hermes printed. Everything here comes from the same result ``lines`` reads
+    (``review.summary``'s payload, Hermes' ``memory``/``skill_manage`` tool results), so a line and
+    its details never disagree: ``action``/``name`` from the args and ``file_path`` from the result
+    (``tools/skill_manager_tool.py``), ``target`` from the memory tool's own target
+    (``tools/memory_tool.py``), and ``pending_id`` from a write the gate staged
+    (``approval/write_approval.py``).
+    """
+    data = _object(result)
+    if not data or data.get('success') is False:
+        return {}
+    kept = {}
+    pending = data.get('pending_id')
+    if isinstance(pending, str) and pending.strip():
+        # A staged write is waiting for the owner: the card offers Apply and Discard on this id.
+        kept['pending_id'] = pending.strip()
+    if data.get('staged'):
+        kept['action'] = 'staged'
+        message = data.get('message')
+        if isinstance(message, str) and message.strip():
+            kept['description'] = ' '.join(message.split())[:200]
+    if tool == 'memory':
+        target = str(data.get('target') or (args or {}).get('target') or 'memory')
+        if target in ('memory', 'user'):
+            kept['target'] = target
+        action = str((args or {}).get('action') or '')
+        if action:
+            kept['action'] = action
+        # The line Hermes kept, so the phone's "Remembered" row shows the fact itself, not only that something changed.
+        content = (args or {}).get('content')
+        if isinstance(content, str) and content.strip():
+            kept['content'] = content.strip()
+        return kept
+    if tool != 'skill_manage':
+        return {}
+    action = str((args or {}).get('action') or '')
+    name = str((args or {}).get('name') or data.get('name') or '')
+    if action: kept['action'] = action
+    if name: kept['name'] = name
+    if isinstance(data.get('file_path'), str) and data.get('file_path'):
+        kept['path'] = data['file_path']
+    # A patch's own before and after, when the call carried them, so the card shows both lines without reading the skill again.
+    old = (args or {}).get('old_text') or (args or {}).get('old_string')
+    new = (args or {}).get('new_text') or (args or {}).get('new_string')
+    if isinstance(old, str) and old.strip(): kept['old'] = old.strip()
+    if isinstance(new, str) and new.strip(): kept['new'] = new.strip()
+    # What the phone opens a changed skill at: compared here, before anything is cut, and only for a patch of the instructions.
+    if isinstance(new, str) and str((args or {}).get('file_path') or 'SKILL.md').replace('\\', '/').split('/')[-1] == 'SKILL.md':
+        quoted = old if isinstance(old, str) else ''
+        added = '\n'.join(line for line in new.splitlines() if line.strip() not in quoted).strip()
+        if added: kept['added'] = added
+    return kept

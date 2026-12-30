@@ -1,6 +1,10 @@
 package dev.hermes.android
 
+import dev.hermes.android.core.answersHistory
 import dev.hermes.android.core.listRowsPaintable
+import dev.hermes.android.core.savedHistoryIndex
+import dev.hermes.android.data.AppPreferences
+import org.json.JSONObject
 import dev.hermes.android.data.historyFilterRequest
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotEquals
@@ -34,6 +38,37 @@ class PerfAppReadsTest {
         return text.substring(start, end)
     }
 
+    @Test fun bothIndexWritersSaveTheRequestFilters() {
+        val keep = source("src/main/java/dev/hermes/android/push/KeepConnectedService.kt")
+        assertTrue("one saved format for both writers", "savedHistoryIndex(" in keep && "savedHistoryIndex(" in vm)
+        val filters = AppPreferences(historyHiddenSources = setOf("web", "cli"), historyOrder = "created")
+        val saved = JSONObject(savedHistoryIndex(emptyList(), "cli,web", "created"))
+        assertTrue(saved.answersHistory(filters))
+        assertFalse(saved.answersHistory(filters.copy(historyOrder = "recent")))
+        assertFalse(saved.answersHistory(filters.copy(historyHiddenSources = emptySet())))
+        assertFalse(JSONObject().answersHistory(AppPreferences()))
+    }
+
+    @Test fun aPartialTickCannotAnswerForUnreadProfiles() {
+        val quiet = body(vm, "private suspend fun refreshSessionsQuietly(", "private fun forgetUnarchivedElsewhere(")
+        assertTrue("certify only a complete read", "if (complete) shownListKey = plainKey" in quiet)
+    }
+
+    @Test fun refusedProfilesKeepTheirOwnLastExactRows() {
+        val refresh = body(vm, "fun refreshSessions(", "private fun watchSessions(")
+        assertTrue("carry unreadable profiles before publishing", refresh.indexOf("withUnreadableProfiles(") in 0 until refresh.indexOf("historyUnreadable = unreadable"))
+    }
+
+    @Test fun unchangedAndFreshAnswersBothRetireRetry() {
+        val quiet = body(vm, "private suspend fun refreshSessionsQuietly(", "private fun forgetUnarchivedElsewhere(")
+        assertTrue("304 counts too", "historyUnreadable =" in quiet && "listed.size == profiles.size" !in quiet)
+    }
+
+    @Test fun confirmedDeletionDropsThePhonesArchiveMark() {
+        val clear = body(vm, "private fun clearConfirmedDeletedProjection(", "private suspend fun recoverMissingInitialShell(")
+        assertTrue("a deleted chat cannot return through Archived", "archivedHere.remove(" in clear)
+    }
+
     @Test fun aListReadOnItsWayServesEveryCallerUntilSomethingChanges() {
         // The common case: a read started at the revision that is still current is everybody's answer.
         assertTrue(listReadServes(active = true, startedAtRevision = 7, revision = 7))
@@ -46,16 +81,24 @@ class PerfAppReadsTest {
         println("PERF_APP_LIST_READ_RULE_OK")
     }
 
+    @Test fun archivedReadLessThanTwoMinutesAgoIsTheAnswerWhileNothingChanged() {
+        val read = ArchivedRead("archived", revision = 7, at = 1_000_000L, rows = emptyList())
+        assertTrue(read.serves("archived", 7, 1_119_999L))
+        assertFalse("two minutes later it is read", read.serves("archived", 7, 1_120_000L))
+        assertFalse("a change on this phone", read.serves("archived", 8, 1_000_001L))
+        assertFalse("another account, profile or filter", read.serves("other", 7, 1_000_001L))
+    }
+
     @Test fun theListRefreshJoinsAReadOfTheSameListAndRecordsItsRevision() {
         val refresh = body(vm, "fun refreshSessions(", "private fun watchSessions(")
         assertTrue("an in-flight read of the same list is returned",
             refresh.contains("indexFetch?.takeIf { listReadServes(it.isActive, indexFetchRevision, sessionIndexRevision) }?.let { return it }"))
         assertTrue("the join is judged inside the same fetch key",
-            refresh.indexOf("if (indexFetchKey == fetchKey)") < refresh.indexOf("listReadServes("))
+            refresh.indexOf("if (fullRead && indexFetchKey == fetchKey)") < refresh.indexOf("listReadServes("))
         assertTrue("the read records the revision it started at", refresh.contains("indexFetchRevision = revision"))
         assertTrue("the join comes before the request counter, so a joined call starts no read",
-            refresh.indexOf("listReadServes(") < refresh.indexOf("val request = ++sessionIndexRequest"))
-        assertTrue("a joined call is answered by the running job", refresh.contains(".also { indexFetch = it }"))
+            refresh.indexOf("listReadServes(") < refresh.indexOf("val request = if (fullRead) ++sessionIndexRequest"))
+        assertTrue("a joined call is answered by the running job", refresh.contains("if (fullRead) indexFetch = job"))
         // The fence: a read from before a change discards its own answer, so returning it would leave the caller with
         // nothing. No second, revision-blind join may exist beside this one.
         assertFalse("only a read at the current revision is an answer",
@@ -73,7 +116,7 @@ class PerfAppReadsTest {
         assertTrue("there is exactly one server catalogue read on this path",
             refresh.split("nativeAuthorizedProfiles()").size - 1 == 1)
         // The profiles it decides go straight into the parallel per-profile read, so no profile waits behind it.
-        val reads = refresh.indexOf("readProfileSessions(profileIds, allProfiles, ::current, read = ::readProfile)")
+        val reads = refresh.indexOf("readProfileSessions(profileIds, allProfilesRead, ::current, read = ::readProfile)")
         assertTrue("the ids feed the parallel read", reads > saved)
         assertTrue("every profile still reads at the same time", refresh.contains("Every profile reads at the same time"))
     }
@@ -81,7 +124,7 @@ class PerfAppReadsTest {
     @Test fun theAllProfilesRefreshTakesTheSingleReadFirstAndFallsBackToTheLoop() {
         val refresh = body(vm, "fun refreshSessions(", "private fun watchSessions(")
         val single = refresh.indexOf("readHistoryAll(c, scope, archived, knownProfiles, hidden, order, ::current)")
-        val loop = refresh.indexOf("readProfileSessions(profileIds, allProfiles, ::current, read = ::readProfile)")
+        val loop = refresh.indexOf("readProfileSessions(profileIds, allProfilesRead, ::current, read = ::readProfile)")
         assertTrue("the single read is asked first", single >= 0)
         assertTrue("the loop is still the fallback", loop > single)
         assertTrue("the single read is only used where it can answer", refresh.contains("if (allProfiles && !archived && !threads && query.isBlank())"))
@@ -106,10 +149,8 @@ class PerfAppReadsTest {
 
     @Test fun historyPaintsItsSavedCopyInTheTapFrame() {
         // A blank query can paint its own saved rows; a search keeps its separate result list.
-        assertTrue("the plain list may be painted", listRowsPaintable("", archived = false, threads = false))
-        assertFalse("a search draws its own rows", listRowsPaintable("x", archived = false, threads = false))
-        assertTrue("the archived view paints its saved rows", listRowsPaintable("", archived = true, threads = false))
-        assertTrue("threads paint their saved rows", listRowsPaintable("", archived = false, threads = true))
+        assertTrue("the plain list may be painted", listRowsPaintable(""))
+        assertFalse("a search draws its own rows", listRowsPaintable("x"))
         // The saved copy belongs to one account and one profile, and to the exact view that is asked for.
         assertNotEquals("an all-profiles copy is not the single-profile copy",
             historyFilterRequest("", false, false, "", "recent", allProfiles = false),
@@ -118,20 +159,20 @@ class PerfAppReadsTest {
         val saved = refresh.indexOf("screens.exact(scope, \"history-filter\", filterRequest)")
         // The guard at the top of the function is also a `return viewModelScope.launch`, so the read's own launch is
         // named by the supervisorScope it opens.
-        val scheduled = refresh.indexOf("return viewModelScope.launch {\n          try { supervisorScope {")
-        val loading = refresh.indexOf("historyLoading = true, sessions = savedCopy ?: it.sessions")
+        val scheduled = refresh.indexOf("val job = viewModelScope.launch {\n          try { supervisorScope {")
+        val loading = refresh.indexOf("historyLoading = true, historyError = \"\", sessions = savedCopy ?: it.sessions")
         assertTrue("the tap reads the saved copy", saved >= 0)
         assertTrue("the read's own launch is still there", scheduled > saved)
         assertTrue("the saved copy and the loading row are one frame", loading > saved)
-        assertTrue("it is gated by which view can paint these rows", refresh.contains("takeIf { listRowsPaintable(query, archived, threads) }"))
+        assertTrue("it is gated by which view can paint these rows", refresh.contains("takeIf { listRowsPaintable(query) }"))
         println("PERF_APP_CACHE_FIRST_OK")
     }
 
     @Test fun freshRowsGoOnScreenBeforeTheBookkeeping() {
         val refresh = body(vm, "fun refreshSessions(", "private fun watchSessions(")
         val publish = refresh.indexOf("sessions = if (query.isBlank()) rows else it.sessions")
-        val save = refresh.indexOf("screens.put(scope, \"history-filter\", filterRequest, indexReadAt, result, filterVersion)")
-        val search = refresh.indexOf("storeData(\"history:search\", result.put(\"query\", query))")
+        val save = refresh.indexOf("screens.prepare(scope, \"history-filter\", filterRequest, indexReadAt, answer, filterVersion)")
+        val search = refresh.indexOf("storeData(\"history:search\", record(rows).put(\"query\", query))")
         val deleted = refresh.indexOf("refreshLocalDeletedHistory()")
         val read = refresh.indexOf("readHistoryAll(c, scope, archived, knownProfiles, hidden, order, ::current)")
         assertTrue("the fresh rows are published", publish >= 0)
@@ -156,13 +197,16 @@ class PerfAppReadsTest {
         val restore = body(vm, "private suspend fun restoreCachedOwner(", "private suspend fun restoreCachedSelection(")
         val switch = body(vm, "private fun switchProfile(", "private fun reloadCommandsAfterSwitch(")
         val returned = body(vm, "private suspend fun paintSavedList(", "private fun registerAssistantChat(")
-        assertTrue("the copy is skipped for the list already shown", refresh.contains("?.takeIf { shownListKey != listKey || _ui.value.sessions.isEmpty() }"))
+        assertTrue("the copy is skipped for the list already shown", refresh.contains("?.takeIf { shownListKey != listKey || !allProfiles && _ui.value.sessions.isEmpty() }"))
         assertTrue("a painted copy names its list", refresh.contains("if (savedCopy != null) shownListKey = listKey"))
-        assertTrue("fresh rows name their list", refresh.indexOf("if (query.isBlank()) shownListKey = listKey") in 0 until refresh.indexOf("sessions = if (query.isBlank()) rows else it.sessions"))
+        assertTrue("fresh rows name their list", refresh.indexOf("if (query.isBlank() && profileOnly == null) shownListKey = listKey") in 0 until refresh.indexOf("sessions = if (query.isBlank()) rows else it.sessions"))
         assertTrue("the read names its list as every painter does", refresh.contains("val listKey = historyListKey(scope, query, archived, threads, allProfiles)"))
-        assertTrue("the tick names the plain list it shows", quiet.indexOf("shownListKey = historyListKey(scope, allProfiles = allProfiles)") in 0 until quiet.indexOf("it.copy(sessions = rows)"))
-        assertTrue("a cold start's saved chat list is the plain list", restore.indexOf("shownListKey = historyListKey(scope)") > restore.indexOf("sessions = index?.rows(\"sessions\").orEmpty()"))
-        assertTrue("a profile switch's saved chat list is the plain list", switch.indexOf("shownListKey = historyListKey(destinationAuth)") > switch.indexOf("sessions = index?.rows(\"sessions\").orEmpty()"))
+        val plain = quiet.indexOf("val plainKey = historyListKey(scope, allProfiles = allProfiles)")
+        val named = quiet.indexOf("shownListKey = plainKey")
+        assertTrue("the tick names the plain list it shows", plain in 0 until named &&
+            named < quiet.indexOf("state.copy(sessions = rows, historyUnreadable = unreadable"))
+        assertTrue("a cold start's saved chat list is the plain list", restore.indexOf("shownListKey = historyListKey(scope)") > restore.indexOf("sessions = savedRows,").also { assertTrue("it paints the saved rows", it > 0) })
+        assertTrue("a profile switch's saved chat list is the plain list", switch.indexOf("shownListKey = historyListKey(destinationAuth)") > switch.indexOf("sessions = savedRows,").also { assertTrue("it paints the saved rows", it > 0) })
         assertTrue("the return's saved chat list is the plain list", returned.indexOf("shownListKey = historyListKey(owner)") > returned.indexOf("it.copy(sessions = withArchivedHere("))
         println("DRAWER_FRESH_SAVED_COPY_OK")
     }

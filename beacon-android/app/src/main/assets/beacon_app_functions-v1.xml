@@ -1,0 +1,18 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- shortcut: legacy v1 inventory only. Add the v2 schema/inventory (android.app.appfunctions.schema and
+     android.app.appfunctions.v2) when the platform's AppSearch enable_app_functions_schema_parser flag is required;
+     replace with androidx.appfunctions when the project moves to AGP 9.1+ and compileSdk 37. -->
+<appfunctions>
+    <appfunction>
+        <function_id>dev.hermes.android.appfunctions.BeaconAppFunctions#askHermes</function_id>
+        <enabled_by_default>true</enabled_by_default>
+    </appfunction>
+    <appfunction>
+        <function_id>dev.hermes.android.appfunctions.BeaconAppFunctions#sendToChat</function_id>
+        <enabled_by_default>true</enabled_by_default>
+    </appfunction>
+    <appfunction>
+        <function_id>dev.hermes.android.appfunctions.BeaconAppFunctions#startCall</function_id>
+        <enabled_by_default>true</enabled_by_default>
+    </appfunction>
+</appfunctions>

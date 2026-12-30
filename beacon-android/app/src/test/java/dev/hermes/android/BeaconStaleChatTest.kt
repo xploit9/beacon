@@ -1,8 +1,12 @@
 package dev.hermes.android
 
+import dev.hermes.android.core.Scope
 import dev.hermes.android.data.ApiFailure
+import dev.hermes.android.data.BEACON_SESSION_CACHE_KIND
+import dev.hermes.android.data.InMemoryProjectionCache
 import kotlinx.coroutines.async
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.test.currentTime
 import kotlinx.coroutines.test.runTest
 import org.junit.Assert.assertEquals
@@ -76,6 +80,23 @@ class BeaconStaleChatTest {
         delay(200); calls.value = dev.hermes.android.voice.CallState(active = true, state = "connecting", startedAt = asked + 50, conversationScope = chatScope)
         delay(500); calls.value = calls.value.copy(active = false, state = "ending", error = "Owned resource unavailable", failureReason = "Owned resource unavailable")
         assertEquals("Owned resource unavailable", watched.await()?.failureReason)
+    }
+
+    /** Without a voice key on the phone the grant is asked for before the call's service runs, and its refusal is only a line. */
+    @Test fun aGrantRefusedBeforeTheServiceRunsIsMet() = runTest {
+        val calls = kotlinx.coroutines.flow.MutableStateFlow(dev.hermes.android.voice.CallState())
+        val watched = async { beaconCallStartFailure(calls, chatScope, asked, 30_000) }
+        delay(200); calls.value = dev.hermes.android.voice.CallState(active = true, state = "connecting", startedAt = asked + 50, conversationScope = chatScope)
+        delay(500); calls.value = dev.hermes.android.voice.CallState(error = "Owned resource unavailable", endedAt = asked + 700)
+        assertEquals("Owned resource unavailable", watched.await()?.error)
+        val service = source("voice/BeaconCallService.kt")
+        // With the chat in it, the end of a call that never was would read that chat again and name it "Call with Beacon".
+        assertTrue("Only its line and its time stay", service.contains("changeState { CallState(error = reason, endedAt = System.currentTimeMillis()) }"))
+    }
+
+    @Test fun aStartCalledOffIsNoRefusal() = runTest {
+        val calls = kotlinx.coroutines.flow.MutableStateFlow(dev.hermes.android.voice.CallState(endedAt = asked + 50))
+        assertNull(beaconCallStartFailure(calls, chatScope, asked, 30_000))
     }
 
     @Test fun aStartThatConnectsIsLeftAlone() = runTest {
@@ -153,7 +174,22 @@ class BeaconStaleChatTest {
         val chatUi = source("ui/ChatScreen.kt")
         assertTrue(chatUi.contains("val callTab = ui.tab") && chatUi.contains("val callSessionId = chat.sessionId"))
         val press = chatUi.substringAfter("val callThisChat: () -> Unit =").substringBefore("LaunchedEffect(")
-        assertTrue(press.contains("if (callTab == \"Beacon\") vm.callBeacon() else vm.client?.let { requestCall(it, callSessionId) }"))
+        assertTrue(press.contains("if (callTab == \"Beacon\") vm.callBeacon() else vm.client?.let { vm.requestCall(it, callSessionId) }"))
+    }
+
+    /** Row 505: the chat with the owner's words in it stays Beacon's while the phone has saved the one Hermes names. */
+    @Test fun theOpenBeaconChatStaysOnlyForThisRunAndTheChatHermesNamedThen() = runBlocking<Unit> {
+        val owner = Scope("https://beacon.example.com", "owner", "default")
+        val phone = InMemoryProjectionCache()
+        phone.cache.saveBeaconChat(owner, "theirs", open = "his")
+        assertEquals("his", phone.cache.beaconChat(owner.session("any")))
+        assertEquals("the next start reads this one", "theirs", phone.read(owner, BEACON_SESSION_CACHE_KIND))
+        assertNull("another profile has none", phone.cache.beaconChat(owner.copy(profile = "coder")))
+        phone.write(owner, BEACON_SESSION_CACHE_KIND, "newer", protected = true)
+        assertEquals("newer", phone.cache.beaconChat(owner))
+        // After a sign-out and a sign-in the phone takes the chat Hermes names, also when it is the same one as before.
+        phone.cache.saveBeaconChat(owner, "theirs")
+        assertEquals("theirs", phone.cache.beaconChat(owner))
     }
 
     @Test fun aCallFromARefusedChatGoesToTheAccountsCurrentBeaconChat() {

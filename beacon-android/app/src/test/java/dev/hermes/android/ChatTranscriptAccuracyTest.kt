@@ -1,7 +1,7 @@
 package dev.hermes.android
 
 import dev.hermes.android.core.*
-import dev.hermes.android.ui.editAndBranchDraft
+import dev.hermes.android.ui.savedPromptText
 import dev.hermes.android.ui.safeHistoryMessagePresentation
 import dev.hermes.android.ui.splitAttachedMedia
 import org.json.JSONArray
@@ -19,7 +19,7 @@ class ChatTranscriptAccuracyTest {
             val stored = Message.from(json("role" to "user", "content" to retry.draft.text, "row_id" to 11), 0, scope.session)
             assertEquals(text, retry.draft.text)
             assertEquals(text, stored.text)
-            assertEquals("Edit/branch", text, editAndBranchDraft(stored.text))
+            assertEquals("Edit", text, savedPromptText(stored.text))
             assertEquals("History bubble", text, safeHistoryMessagePresentation("user", splitAttachedMedia(stored.text).text).text)
         }
     }
@@ -60,13 +60,27 @@ class ChatTranscriptAccuracyTest {
         assertEquals("An unknown message time must remain unknown", 0L, Message.from(kept, 1, "chat-a").recordedAt)
     }
 
+    @Test fun aThinkingTimeIsReadBackWithTheSavedChat() {
+        fun row(id: Int, role: String = "assistant") = json("row_id" to id, "role" to role, "content" to "row $id")
+        fun page(vararg ids: Int) = json("session_id" to "chat-a", "messages" to JSONArray(listOf(row(20, "user")) + ids.map { row(it) }))
+        fun shown(raw: org.json.JSONObject) = ChatState(sessionId = "chat-a", raw = raw, messages = raw.rows("messages").mapIndexed { i, r -> Message.from(r, i, "chat-a") })
+        val timed = shown(page(22)).copy(reasoningStartedAt = 10_000, reasoningEndedAt = 22_000).withMeasuredReasoning()
+        val afterNewStart = org.json.JSONObject(timed.raw.toString())
+        assertEquals(12, shown(afterNewStart).reasoningSeconds("22"))
+        assertNull("an unknown time stays unknown", shown(afterNewStart).reasoningSeconds("20"))
+        val read = mergeChatProjection(afterNewStart, page(22, 24))
+        assertEquals("Hermes' own copy names no time", 12, shown(read).reasoningSeconds("22"))
+        assertEquals("measured while a read was on its way", 12, shown(carryDisplayIdentity(page(22), timed.raw)).reasoningSeconds("22"))
+        assertEquals("above the rows read", 12, shown(mergeChatProjection(read, json("session_id" to "chat-a", "messages" to JSONArray(listOf(row(24), row(26)))))).reasoningSeconds("22"))
+    }
+
     @Test fun repeatedWordsFromSeparateSubmissionsKeepTheirOwnRowsAcrossTheFreshRead() {
         val first = QueuedMessage(words, id = "send-one", state = "accepted", afterRowId = "", submissionId = "turn-one")
         val second = QueuedMessage(words, id = "send-two", state = "accepted", afterRowId = "12", submissionId = "turn-two")
-        val ask = Message("11", "user", words, sessionId = "chat-a", submission = first.submissionId)
+        val ask = Message("11", "user", words, sessionId = "chat-a", submissions = listOf(first.submissionId))
         val reply = Message("12", "assistant", "OK", sessionId = "chat-a")
         assertEquals(listOf("11", "12", "queued:send-two"), chatTimelineMessages(listOf(ask, reply), listOf(first, second)).map { it.id })
-        val later = ask.copy(id = "13", submission = second.submissionId)
+        val later = ask.copy(id = "13", submissions = listOf(second.submissionId))
         assertEquals(listOf("11", "12", "13"), chatTimelineMessages(listOf(ask, reply, later), listOf(first, second)).map { it.id })
         val b = json("session_id" to "chat-b", "profile" to "default", "messages" to JSONArray())
         val a = json("session_id" to "chat-a", "profile" to "default", "_display_submission_id" to first.submissionId)

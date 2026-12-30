@@ -13,6 +13,7 @@ import androidx.compose.material3.Surface
 import androidx.compose.runtime.SideEffect
 import androidx.compose.material3.ProgressIndicatorDefaults
 import androidx.compose.ui.graphics.asAndroidBitmap
+import androidx.compose.ui.test.assert
 import androidx.compose.ui.test.captureToImage
 import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.runtime.CompositionLocalProvider
@@ -71,6 +72,8 @@ class ComposerContextSteadyUiTest {
     }
     private val look = mutableStateOf(Look.Dark)
     private val shown = mutableStateOf(false)
+    /** The unfolded phone's width (about 685 dp on the test phone). */
+    private val unfolded = mutableStateOf(false)
 
     @Suppress("UNCHECKED_CAST")
     private fun <T> flow(vm: BeaconViewModel, name: String) =
@@ -129,7 +132,7 @@ class ComposerContextSteadyUiTest {
      *  part 4, A2). The fixture has no canonical compress, so those cases run on the plain gateway. */
     private fun withFixture(canonical: Boolean = true, block: (BeaconViewModel, NativeExperienceFixture) -> Unit) {
         check(!app.calls.state.value.active && app.calls.service == null) { "Never replace an active real call" }
-        runBlocking { app.readTranslations() }
+        runBlocking { app.readTranslations("ar") }
         val originKey = stringPreferencesKey("origin")
         val prior = runBlocking { app.preferences.data.first() }
         runBlocking { app.preferences.edit { it[originKey] = "" } }
@@ -168,7 +171,7 @@ class ComposerContextSteadyUiTest {
             compose.setContent {
                 val current = look.value
                 val density = LocalDensity.current
-                CompositionLocalProvider(LocalDensity provides Density(density.density, current.fontScale),
+                CompositionLocalProvider(LocalDensity provides Density(density.density * if (unfolded.value) .6f else 1f, current.fontScale),
                     LocalLayoutDirection provides if (current.arabic) LayoutDirection.Rtl else LayoutDirection.Ltr) {
                     NativeLocalization(if (current.arabic) "ar" else "en") { BeaconTheme(dark = current.dark) {
                         CompositionLocalProvider(LocalAssistantName provides "Beacon", LocalBeaconSettings provides JSONObject()) {
@@ -206,7 +209,7 @@ class ComposerContextSteadyUiTest {
     private fun pause(ms: Long) { val start = SystemClock.elapsedRealtime(); compose.waitUntil(ms + 5_000) { SystemClock.elapsedRealtime() - start >= ms } }
 
     /** Each drawn frame that shows the composer: its ring (the spoken sentence, or null when it has none), the approval shield's
-     *  description (with "disabled" when it cannot be tapped) and the model chip's texts (model, then reasoning). */
+     *  description (with "disabled" when it cannot be tapped) and what the model chip says (model, then reasoning: beside a long name the level's word is not drawn). */
     private class Frame(val ms: Long, val ring: String?, val shield: String = "", val chip: List<String> = emptyList(),
         val title: String = "", val skeleton: Boolean = false, val atEnd: Boolean? = null, val firstRow: Int = -1, val tail: String = "")
     private fun sampleWhile(ms: Long, until: () -> Boolean = { true }, onTestThread: () -> Unit = {}, action: () -> Unit): List<Frame> {
@@ -220,12 +223,11 @@ class ComposerContextSteadyUiTest {
             var title = ""
             var skeleton = false
             val chip = mutableListOf<String>()
-            fun texts(n: SemanticsNode) { n.config.getOrNull(SemanticsProperties.Text)?.forEach { chip += it.text }; n.children.forEach(::texts) }
             fun node(n: SemanticsNode) {
                 if (!n.layoutInfo.isPlaced) return
                 when (n.config.getOrNull(SemanticsProperties.TestTag)) {
                     "composer-context" -> ring = n.config.getOrNull(SemanticsProperties.ContentDescription)?.joinToString().orEmpty()
-                    "composer-model-effort" -> { composer = true; texts(n) }
+                    "composer-model-effort" -> { composer = true; n.config.getOrNull(SemanticsProperties.ContentDescription)?.forEach { chip += it.split(", ") } }
                     "chat-header-title" -> title = n.children.firstNotNullOfOrNull { it.config.getOrNull(SemanticsProperties.Text)?.joinToString { t -> t.text } }.orEmpty()
                     "chat-skeleton" -> skeleton = true
                     "composer-approvals" -> shield = n.config.getOrNull(SemanticsProperties.ContentDescription)?.joinToString().orEmpty() +
@@ -530,6 +532,41 @@ class ComposerContextSteadyUiTest {
     }
 
     /**
+     * Row 489: the chat is drawn with its level before the phone has read its model's name, and Hermes' row then names that model while the level read
+     * is held back. The chip kept its model and lost the level until that read answered. The level the phone holds stays until then, also when the model
+     * was changed on the PC meanwhile: the answer replaces it with Hermes' one, with no empty chip between.
+     */
+    @Test fun theChipKeepsItsLevelWhenHermesRowNamesTheModel() = withFixture { vm, fixture ->
+        fun settled() = compose.waitUntil(20_000) { vm.chat.value.projectionReady && "picker:reasoning" !in vm.refreshing.value }
+        fixture.sessionReasoning["chat-a"] = "low"
+        compose.runOnIdle { shown.value = true }
+        settled()
+        compose.runOnIdle {
+            val unnamed = vm.chat.value.raw.copy().apply { remove("model"); remove("model_provider") }
+            flow<ChatState>(vm, "_chat").value = vm.chat.value.copy(raw = unnamed, sessionReasoningEffort = "low")
+        }
+        compose.waitForIdle(); settled(); pause(500)
+        // Nothing saved answers for the named model, so only the chat's own level can fill the chip.
+        runBlocking { vm.screens.remove(fixture.scope, "picker:reasoning",
+            screenRequest("/api/reasoning", mapOf("session_id" to "chat-a", "model" to "synthetic-model", "provider" to "fixture"))) }
+        compose.onNodeWithTag("composer-model-effort").assert(androidx.compose.ui.test.hasContentDescription("Low", substring = true))
+        // Hermes has another level for the chat by now: its model was changed on the PC.
+        fixture.sessionReasoning["chat-a"] = "high"
+        fixture.holdNextReasoningRead.set(true)
+        try {
+            val row = fixture.snapshot("chat-a").apply { remove("runtime_session_id"); put("model_provider", optString("provider")); put("profile", fixture.scope.profile) }
+            runBlocking(kotlinx.coroutines.Dispatchers.Main) { vm.renderSessionForTest(row, fixture.scope.session("chat-a")) }
+            compose.waitUntil(20_000) { fixture.reasoningReadHeld.count == 0L }
+            compose.waitForIdle()
+            assertEquals("synthetic-model", vm.chat.value.raw.optString("model"))
+            compose.onNodeWithTag("composer-model-effort").assert(androidx.compose.ui.test.hasContentDescription("Low", substring = true))
+            val answered = sampleWhile(300, until = { vm.chat.value.sessionReasoningEffort == "high" }) { fixture.releaseHeldOnly() }
+            assertEquals("chips with neither the old level nor Hermes' one", emptyList<List<String>>(), answered.map { it.chip }.filterNot { "Low" in it || "High" in it })
+            compose.onNodeWithTag("composer-model-effort").assert(androidx.compose.ui.test.hasContentDescription("High", substring = true))
+        } finally { fixture.releaseHeldOnly() }
+    }
+
+    /**
      * Part 4 (P2-11): a chat this phone already holds opens from the drawer whole, as in Telegram: its title and its newest rows in the first frame
      * of the selection, already at the end, with no skeleton and no scroll after. The base showed "New conversation" over the skeleton first.
      */
@@ -558,24 +595,46 @@ class ComposerContextSteadyUiTest {
         assertEquals("the list never moved after the first frame", 1, shownB.map { it.firstRow }.distinct().size)
     }
 
-    /** A turn running Hermes' terminal tool in chat A, the line under it "Using Terminal". */
-    private fun toolRunning(vm: BeaconViewModel, fixture: NativeExperienceFixture) {
+    /** A turn begun from the box, on screen, before Hermes says what it does. */
+    private fun turnBegun(vm: BeaconViewModel, fixture: NativeExperienceFixture) {
         compose.runOnIdle { shown.value = true }
         compose.waitUntil(15_000) { vm.preferences.value.busySendLoaded }
         compose.runOnIdle { vm.composer(androidx.compose.ui.text.input.TextFieldValue("Begin a synthetic turn")); vm.send() }
         compose.waitUntil(15_000) { vm.chat.value.streamId.isNotBlank() && fixture.liveCollectorSubscriptions.get() > 0 }
+    }
+
+    /** A turn running Hermes' terminal tool in chat A, the line under it "Run command". */
+    private fun toolRunning(vm: BeaconViewModel, fixture: NativeExperienceFixture) {
+        turnBegun(vm, fixture)
         fixture.emitNativeEvent("tool.start", json("tool_call_id" to "tool-terminal", "name" to "terminal", "context" to ""))
-        compose.waitUntil(10_000) { vm.chat.value.status.startsWith("Using ") }
+        compose.waitUntil(10_000) { vm.chat.value.status == "Run command" }
     }
     private fun texts(tag: String) = compose.onAllNodes(androidx.compose.ui.test.hasTestTag(tag), useUnmergedTree = true).fetchSemanticsNodes()
         .flatMap { it.config.getOrNull(SemanticsProperties.Text).orEmpty().map { text -> text.text } }
 
-    /** Part 4 (P2-4): while a tool runs, the header says what the line under the reply says. The base said "thinking…" over "Using Terminal". */
+    /** Part 4 (P2-4): while a tool runs, the header says what the line under the reply says. The base said "thinking…" over the tool's line. */
     @Test fun theHeaderSaysTheToolTheLineSays() = withFixture(canonical = false) { vm, fixture ->
         toolRunning(vm, fixture)
         val header = texts("chat-header-subtitle"); val line = texts("message-activity-status")
         say("case=header-tool status=${vm.chat.value.status} header=$header line=$line")
         assertEquals("the header says the line's words", line, header)
+    }
+
+    /** Row 228: while Hermes still writes a tool's call the header names that tool already, and the tool's start says the same plain name. */
+    @Test fun theHeaderNamesTheToolHermesIsPreparingUntilItStarts() = withFixture(canonical = false) { vm, fixture ->
+        turnBegun(vm, fixture)
+        fun headerSays(words: String) = AwaitDiagnostics.await(compose, { "header=${texts("chat-header-subtitle")} status=${vm.chat.value.status}" }) { texts("chat-header-subtitle") == listOf(words) }
+        fixture.emitNativeEvent("tool.generating", json("name" to "terminal"))
+        headerSays("Run command")
+        fixture.emitNativeEvent("tool.generating", json("name" to "write_file"))
+        headerSays("Write a file")
+        assertTrue(vm.chat.value.liveTools.none { dev.hermes.android.core.toolIdentity(it) == "tool-write" })
+        fixture.emitNativeEvent("tool.start", json("tool_call_id" to "tool-write", "name" to "write_file", "context" to ""))
+        AwaitDiagnostics.await(compose, { "tools=${vm.chat.value.liveTools}" }) {
+            vm.chat.value.liveTools.any { dev.hermes.android.core.toolIdentity(it) == "tool-write" }
+        }
+        headerSays("Write a file")
+        assertEquals("the header says the line's words", texts("message-activity-status"), texts("chat-header-subtitle"))
     }
 
     /** Part 4 (P2-5): the running tool's line reads in Arabic, here at 1.3, and the header says the same. The base kept "Using Terminal" in English. */
@@ -590,12 +649,16 @@ class ComposerContextSteadyUiTest {
         assertTrue("the turn still runs", vm.chat.value.streamId.isNotBlank())
     }
 
-    /** Part 4 (P2-7): at 1.3 text the ring keeps its share beside it when the composer has room, and its spoken label stays whole. The base dropped the number above 1.2. */
+    /**
+     * Part 4 (P2-7): at 1.3 text the ring keeps its share beside it when the composer has room, and its spoken label stays whole. The base dropped the number above 1.2.
+     * Room is the unfolded phone: since 8915cb22f the model chip's name and level come first, so a folded phone has none left at this text size.
+     */
     @Test fun theRingKeepsItsShareAtLargeText() = withFixture(canonical = false) { vm, fixture ->
         // A2: without session authority the open reads nothing from Hermes, so the ring starts from the reading the phone saved.
         saved(vm, fixture, "chat-a", reading(820_000, 1_000_000))
         compose.runOnIdle { shown.value = true }
         AwaitDiagnostics.await(compose, { "ring=${vm.data.value[key(vm, "chat-a")]}" }) { vm.data.value[key(vm, "chat-a")]?.has("context_used") == true && key(vm, "chat-a") !in vm.refreshing.value }
+        unfolded.value = true
         for (next in listOf(Look.LargeLight, Look.ArabicLarge)) {
             look.value = next; compose.waitForIdle(); pause(400)
             val shares = compose.onAllNodes(androidx.compose.ui.test.hasTestTag("composer-context-percent"), useUnmergedTree = true).fetchSemanticsNodes()
@@ -685,11 +748,11 @@ class ComposerContextSteadyUiTest {
         saved(vm, fixture, "chat-a", reading(820_000, 1_000_000))
         compose.runOnIdle { shown.value = true }
         AwaitDiagnostics.await(compose, { "ring=${vm.data.value[key(vm, "chat-a")]}" }) { vm.data.value[key(vm, "chat-a")]?.has("context_used") == true && key(vm, "chat-a") !in vm.refreshing.value }
-        fixture.commandDispatchResult = json("type" to "exec", "output" to "Compressed.")
+        fixture.compressStatus = "compressed"
         fixture.usageAnswers["chat-a"] = agentlessStats(compressions = 1)
         fixture.breakdownAnswers["chat-a"] = agentlessBreakdown()
         compose.runOnIdle { vm.runSlashCommand("compress") }
-        compose.waitUntil(15_000) { fixture.requests.any { it.string("method") == "command.dispatch" } }
+        compose.waitUntil(15_000) { fixture.requests.any { it.string("method") == "session.compress" } }
         runCatching { compose.waitUntil(5_000) { vm.data.value[key(vm, "chat-a")] == null } }
         compose.waitForIdle()
         say("afterTypedCompress record=${vm.data.value[key(vm, "chat-a")]?.optInt("context_percent", -1)}")

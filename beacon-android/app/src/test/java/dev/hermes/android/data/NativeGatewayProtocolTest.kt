@@ -3,9 +3,19 @@ package dev.hermes.android.data
 import dev.hermes.android.core.json
 import dev.hermes.android.core.string
 import dev.hermes.android.core.NativeReference
+import dev.hermes.android.core.Scope
 import dev.hermes.android.core.resolveAttachmentReference
+import dev.hermes.android.core.rows
 import dev.hermes.android.ChatState
+import androidx.compose.ui.text.input.TextFieldValue
+import dev.hermes.android.AppState
+import dev.hermes.android.BeaconApplication
+import dev.hermes.android.BeaconViewModel
+import dev.hermes.android.withStorageFailures
+import dev.hermes.android.core.PendingSend
+import kotlinx.coroutines.flow.MutableStateFlow
 import dev.hermes.android.chatApprovalReadQuery
+import dev.hermes.android.ui.settingsSearchEntries
 import kotlinx.coroutines.*
 import okhttp3.*
 import okhttp3.MediaType.Companion.toMediaType
@@ -15,6 +25,7 @@ import org.json.JSONArray
 import org.json.JSONObject
 import org.junit.Assert.*
 import org.junit.Test
+import java.io.File
 import java.io.IOException
 
 class NativeGatewayProtocolTest {
@@ -55,6 +66,9 @@ class NativeGatewayProtocolTest {
         var replayEpoch = "epoch-a"
         var replayTruncated = false
         var openRequests = JSONArray()
+        var heldReplay: JSONObject? = null
+        fun releaseReplay() = listener.onMessage(ws, checkNotNull(heldReplay).toString())
+        var holdReplay = false
         var emitReady = true
         var readyPayload: JSONObject? = json()
         /** Hermes' `commands.catalog` answer; null keeps the one-command default. */
@@ -70,6 +84,17 @@ class NativeGatewayProtocolTest {
         val rpcErrors = mutableMapOf("ping" to (4001 to "invalid_params"))
         /** Methods Hermes never answers (a socket gone half-open: frames leave, nothing comes back). */
         val silentMethods = mutableSetOf<String>()
+        var pingDelayMs = 0L
+        @Volatile var holdPing = false
+        private val heldPings = java.util.concurrent.ConcurrentLinkedQueue<String>()
+        fun releasePing() {
+            val reply = heldPings.poll() ?: return
+            listener.onMessage(ws, reply)
+            pingAnswered.complete(Unit)
+        }
+        val pingSent = CompletableDeferred<Unit>()
+        val pingAnswered = CompletableDeferred<Unit>()
+        val promptSubmitted = CompletableDeferred<Unit>()
         val opened = CompletableDeferred<Unit>()
         var legacyPhotoHistory = false
         var historyProfile = "work"
@@ -98,8 +123,18 @@ class NativeGatewayProtocolTest {
                     val call = JSONObject(text); sent.add(call)
                     if (!call.has("method")) return true
                     if (call.getString("method") in silentMethods) return true
+                    if (call.getString("method") == "ping") pingSent.complete(Unit)
+                    if (call.getString("method") == "prompt.submit") promptSubmitted.complete(Unit)
                     rpcErrors[call.getString("method")]?.let { (code, message) ->
-                        listener.onMessage(this, json("jsonrpc" to "2.0", "id" to call.getString("id"), "error" to json("code" to code, "message" to message)).toString()); return true
+                        val reply = json("jsonrpc" to "2.0", "id" to call.getString("id"), "error" to json("code" to code, "message" to message)).toString()
+                        if (call.getString("method") == "ping" && holdPing) {
+                            heldPings.add(reply)
+                            return true
+                        }
+                        if (call.getString("method") == "ping" && pingDelayMs > 0) java.util.concurrent.CompletableFuture.delayedExecutor(pingDelayMs, java.util.concurrent.TimeUnit.MILLISECONDS).execute {
+                            listener.onMessage(this, reply); pingAnswered.complete(Unit)
+                        } else listener.onMessage(this, reply)
+                        return true
                     }
                     if (failPrompt && call.getString("method") == "prompt.submit") {
                         listener.onFailure(this, IOException("Lost response"), null); return true
@@ -134,7 +169,9 @@ class NativeGatewayProtocolTest {
                         else -> JSONObject()
                     }
                     if (canonicalResume && call.getString("method") == "session.resume") result.put("session_id", resumeStoredId).put("stored_session_id", resumeStoredId)
-                    listener.onMessage(this, json("jsonrpc" to "2.0", "id" to call.getString("id"), "result" to result).toString())
+                    val response = json("jsonrpc" to "2.0", "id" to call.getString("id"), "result" to result)
+                    if (holdReplay && call.string("method") == "session.events.since") heldReplay = response
+                    else listener.onMessage(this, response.toString())
                     return true
                 }
             }
@@ -146,6 +183,7 @@ class NativeGatewayProtocolTest {
         fun ready(payload: JSONObject?) = listener.onMessage(ws,
             json("jsonrpc" to "2.0", "method" to "event", "params" to json("type" to "gateway.ready", "payload" to payload)).toString())
         fun event(session: String, seq: Int) = listener.onMessage(ws, json("method" to "event", "params" to json("session_id" to session, "seq" to seq, "type" to "message.delta", "payload" to json("text" to "x"))).toString())
+        fun raw(frame: JSONObject) = listener.onMessage(ws, frame.toString())
         fun secureRequest(id: String, method: String, params: JSONObject) = listener.onMessage(ws,
             json("jsonrpc" to "2.0", "id" to id, "method" to method, "params" to params).toString())
         fun cancelRequest(id: String, method: String) = listener.onMessage(ws,
@@ -489,18 +527,26 @@ class NativeGatewayProtocolTest {
         c.closeNative()
     }
 
+    /** A typed /model, /reasoning or /fast is this chat's own setting, never the profile's. A typed /reasoning is the composer's pick
+     *  (BeaconViewModel.runSlashCommand calls setReasoning), so its level is written through /api/reasoning; a display preference there is local. */
     @Test fun configSlashCommandsUseSessionWritesAndRejectProfileMutation() = runBlocking {
         val wire = Wire(); val c = client(wire)
-        for ((name, arg) in listOf("model" to "chat-model --provider fixture", "reasoning" to "high", "fast" to "normal")) {
+        for ((name, arg) in listOf("model" to "chat-model --provider fixture", "fast" to "normal")) {
             c.call("/api/commands/exec", method = "POST", data = json("session_id" to "stored-a", "name" to name, "argument" to arg))
         }
+        c.post("/api/reasoning", json("session_id" to "stored-a", "effort" to "high"))
         val writes = wire.sent.filter { it.string("method") == "config.set" }.map { it.getJSONObject("params") }
-        assertEquals(3, writes.size)
+        assertEquals(listOf("model", "fast", "reasoning"), writes.map { it.string("key") })
         assertTrue(writes.all { it.string("scope") == "session" && it.string("session_id") == "runtime-a" })
+        // A level is a config write on the chat's own socket, never a command Hermes runs off this chat.
+        assertTrue(wire.sent.none { it.string("method") in setOf("slash.exec", "command.dispatch") })
         val before = wire.sent.size
-        for ((name, arg) in listOf("approvals" to "off", "model" to "other --global", "reasoning" to "hide", "yolo" to "on")) {
-            assertTrue(runCatching { c.call("/api/commands/exec", method = "POST", data = json("session_id" to "stored-a", "name" to name, "argument" to arg)) }.isFailure)
-        }
+        for ((path, body) in listOf(
+            "/api/reasoning" to json("session_id" to "stored-a", "effort" to "high", "display" to "hide"),
+            "/api/commands/exec" to json("session_id" to "stored-a", "name" to "model", "argument" to "other --global"),
+            "/api/commands/exec" to json("session_id" to "stored-a", "name" to "approvals", "argument" to "off"),
+            "/api/commands/exec" to json("session_id" to "stored-a", "name" to "yolo", "argument" to "on"),
+        )) { assertTrue(path, runCatching { c.post(path, body) }.isFailure) }
         assertEquals(before, wire.sent.size)
         c.closeNative()
     }
@@ -571,21 +617,66 @@ class NativeGatewayProtocolTest {
         "skills" to json("/research" to json("usage" to 1, "origin" to "local")),
     )
     @Test fun onASharedGatewayTheCatalogMarksTheBuiltInsItWillNotRunForThePhone() = runBlocking<Unit> {
-        val wire = Wire().apply { readyPayload = json("session_authority" to true); catalog = hermesCatalog() }; val c = client(wire)
+        val wire = Wire().apply {
+            readyPayload = json("session_authority" to true)
+            catalog = hermesCatalog().put("commands", json("/new" to json("slash_exec" to false),
+                "/history" to json("slash_exec" to false), "/queue" to json("slash_exec" to false), "/usage" to json("slash_exec" to true)))
+        }
+        val c = client(wire)
         try {
-            val rows = c.get("/api/commands/catalog").getJSONArray("commands").let { list -> (0 until list.length()).map { list.getJSONObject(it) } }.associateBy { it.string("name") }
-            // gateway/session_commands.py runs help and usage and refuses new, history and the terminal extra logs; the phone runs model and queue itself.
-            assertEquals(setOf("new", "history", "logs"), rows.filterValues { it.has("runs") && !it.optBoolean("runs") }.keys)
+            val catalog = c.get("/api/commands/catalog", mapOf("session_id" to "stored-a"))
+            val rows = catalog.getJSONArray("commands").let { list -> (0 until list.length()).map { list.getJSONObject(it) } }.associateBy { it.string("name") }
+            assertEquals("stored-a", wire.sent.single { it.string("method") == "commands.catalog" }.getJSONObject("params").string("session_id"))
+            assertEquals(setOf("new", "history"), rows.filterValues { it.has("runs") && !it.optBoolean("runs") }.keys)
             for (own in listOf("standup", "deploy", "research")) assertTrue(own, rows.getValue(own).optBoolean("own") && !rows.getValue(own).has("runs"))
         } finally { c.closeNative() }
     }
     @Test fun withoutASharedGatewayHermesRunsEveryBuiltInSoNoneIsMarked() = runBlocking<Unit> {
         val wire = Wire().apply { catalog = hermesCatalog() }; val c = client(wire)
         try {
-            val rows = c.get("/api/commands/catalog").getJSONArray("commands")
+            val catalog = c.get("/api/commands/catalog")
+            val rows = catalog.getJSONArray("commands")
+            assertEquals("Hermes' own groups reach the Commands page, in its order", listOf("User commands", "Plugin commands"),
+                catalog.getJSONArray("categories").let { list -> (0 until list.length()).map { list.getJSONObject(it).getString("name") } })
             assertEquals(10, rows.length())
             assertTrue((0 until rows.length()).none { rows.getJSONObject(it).has("runs") })
         } finally { c.closeNative() }
+    }
+    @Test fun aFailedReadinessReadCannotCertifyTheUnscopedCommandList() = runBlocking {
+        val wire = Wire().apply { emitReady = false; catalog = hermesCatalog() }
+        val c = client(wire)
+        try {
+            val error = runCatching { c.get("/api/commands/catalog", mapOf("session_id" to "stored-a")) }.exceptionOrNull()
+            assertTrue("A missing readiness answer must fail the catalogue read", error is IOException)
+            assertTrue("The failed read must not ask for an unscoped substitute", wire.sent.none { it.string("method") == "commands.catalog" })
+        } finally { c.closeNative() }
+    }
+    @Test fun aLegacyCatalogueNeverClaimsASessionItDidNotAskFor() = runBlocking {
+        val wire = Wire().apply { catalog = hermesCatalog() }
+        val c = client(wire)
+        try {
+            val catalog = c.get("/api/commands/catalog", mapOf("session_id" to "stored-a"))
+            assertFalse(wire.sent.single { it.string("method") == "commands.catalog" }.getJSONObject("params").has("session_id"))
+            assertEquals("The answer did not come from this chat", "", catalog.string("session_id"))
+            assertEquals(false, catalog.opt("shared"))
+        } finally { c.closeNative() }
+    }
+    @Test fun theCommandsWireMarksOnlyTheSkillInvocationWhenSettingsFindsABuiltInCollision() = runBlocking<Unit> {
+        val wire = Wire().apply { catalog = hermesCatalog() }
+        val client = client(wire)
+        try {
+            val commands = client.get("/api/commands/catalog").rows("commands")
+            val research = NativeSkill("research", "Research a topic", "test", true, "synthetic")
+            val collisions = listOf("model" to true, "model" to false, "Model" to true)
+            for ((name, enabled) in collisions) {
+                val skills = listOf(NativeSkill(name, "A different model skill", "test", enabled, "synthetic"), research)
+                val entries = settingsSearchEntries(skills, emptyList(), commands)
+                assertTrue("$name enabled=$enabled", entries.any { it.label == "/model" && it.route == "Commands" && it.detail == "Change model" })
+                assertTrue(entries.none { it.label == "/research" && it.route == "Commands" })
+            }
+            assertTrue(settingsSearchEntries(listOf(NativeSkill("model", "", "test", false, "synthetic")), emptyList(), commands)
+                .any { it.label == "/research" && it.route == "Commands" })
+        } finally { client.closeNative() }
     }
     @Test fun onASharedGatewayACommandRunsThroughSlashExecLikeHermesOwnClients() = runBlocking<Unit> {
         val wire = Wire().apply { readyPayload = json("session_authority" to true); canonicalResume = true }; val c = client(wire)
@@ -620,6 +711,16 @@ class NativeGatewayProtocolTest {
             assertEquals("This command works only on a computer.", appErrorText(error!!))
             assertTrue(wire.sent.none { it.string("method") == "command.dispatch" })
         } finally { c.closeNative() }
+    }
+    /** A shared gateway answers with the code (gateway/session_tui_config.py), an older one with its sentence (tui_gateway/methods_config_set.py). */
+    @Test fun fastOnAModelWithoutItNamesTheReason() = runBlocking<Unit> {
+        for ((code, said) in listOf(4001 to "fast_unavailable", 4002 to "fast mode is not available for this model")) {
+            val wire = Wire().apply { readyPayload = json("session_authority" to true); canonicalResume = true; rpcErrors["config.set"] = code to said }; val c = client(wire)
+            try {
+                val error = runCatching { c.post("/api/commands/exec", json("session_id" to "stored-a", "name" to "fast", "argument" to "fast")) }.exceptionOrNull()
+                assertEquals("This model has no fast mode.", appErrorText(error!!))
+            } finally { c.closeNative() }
+        }
     }
     @Test fun catalogBrowsingDoesNotCreateAndArchivedSearchUsesBoundedIdentities() = runBlocking<Unit> {
         val wire = Wire(); val c = client(wire)
@@ -731,7 +832,7 @@ class NativeGatewayProtocolTest {
         val wire = Wire(); val c = client(wire); val gateway = NativeGateway(c, wire)
         val binding = gateway.session("stored-a")
         val told = java.util.concurrent.CopyOnWriteArrayList<String>()
-        NativeGateway.secureAwaiting = { _, method -> told += method }
+        NativeGateway.secureAwaiting = { _, method, _, _ -> told += method }
         val prompts = kotlinx.coroutines.channels.Channel<JSONObject>(kotlinx.coroutines.channels.Channel.UNLIMITED)
         try {
             wire.secureRequest("away-1", "vault.save_login", json("session_id" to binding.runtimeSessionId, "origin" to "https://example.test", "site" to "example.test"))
@@ -746,16 +847,30 @@ class NativeGatewayProtocolTest {
         } finally { NativeGateway.secureAwaiting = null; gateway.close(); c.closeNative() }
     }
 
+    @Test(timeout = 10000) fun aWithdrawalReachesTheHeldNoticesWithoutAViewer() = runBlocking {
+        val wire = Wire(); val c = client(wire); val gateway = NativeGateway(c, wire)
+        val removed = mutableListOf<Triple<Scope, String, String>>()
+        val prior = NativeGateway.secureWithdrawn
+        NativeGateway.secureWithdrawn = { scope, method, id -> removed.add(Triple(scope, method, id)) }
+        try {
+            val binding = gateway.session("stored-a")
+            wire.secureRequest("srq-away", "vault.code", json("session_id" to binding.runtimeSessionId, "site" to "example.test"))
+            wire.cancelRequest("srq-other", "clarify")
+            wire.cancelRequest("srq-away", "vault.code")
+            assertEquals(listOf(Triple(c.scope.session("stored-a"), "vault.code", "srq-away")), removed)
+        } finally { NativeGateway.secureWithdrawn = prior; gateway.close(); c.closeNative() }
+    }
+
     /**
      * steer-129 part 5: the app's own socket stays open between requests, and nothing reads its events on the chat path. A long reply fills its
-     * queue (at 257 that dropped the socket), and a question Hermes also sends it then has no room. The socket stays, bound; a request on it
+     * queue (that once dropped the socket), and a question Hermes also sends it then has no room. The socket stays, bound; a request on it
      * answers there; and a reader that starts later shows the question once (from Hermes' replay) and answers it once, on the same socket.
      */
     @Test(timeout = 10000) fun theAppsOwnSocketWithNoReaderOutlivesAFullEventQueue() = runBlocking<Unit> {
         val wire = Wire(); val c = client(wire); val gateway = NativeGateway(c, wire)
         try {
             val binding = gateway.session("stored-a")
-            repeat(300) { wire.event(binding.runtimeSessionId, it + 2) }
+            repeat(NATIVE_EVENT_QUEUE + 44) { wire.event(binding.runtimeSessionId, it + 2) }
             val question = json("session_id" to binding.runtimeSessionId, "site" to "example.test")
             wire.secureRequest("flood-1", "vault.code", question)
             assertEquals("medium", gateway.rpc("config.get", json("key" to "reasoning")).string("value"))
@@ -768,9 +883,9 @@ class NativeGatewayProtocolTest {
             try {
                 val shown = withTimeout(3000) { questions.receive() }.getJSONObject("params")
                 assertTrue(gateway.answerServerRequest("vault.code", "flood-1", binding.runtimeSessionId, json("value" to "123456", "secure_connection" to shown.getString("secure_connection"))).optBoolean("ok"))
-                // Past the queue (2..257 kept, the rest dropped): the next live event, or the gap Hermes' replay fills, has been read.
-                wire.event(binding.runtimeSessionId, 258)
-                withTimeout(3000) { while (true) { val f = seen.receive(); if (f.optString("method") == "reconciliation.required" || f.optJSONObject("params")?.optLong("seq") == 258L) break } }
+                // Past the queue (its first events kept, the rest dropped): the next live event, or the gap Hermes' replay fills, has been read.
+                wire.event(binding.runtimeSessionId, NATIVE_EVENT_QUEUE + 2)
+                withTimeout(3000) { while (true) { val f = seen.receive(); if (f.optString("method") == "reconciliation.required" || f.optJSONObject("params")?.let { it.optLong(JOINED_SEQ, it.optLong("seq")) } == NATIVE_EVENT_QUEUE + 2L) break } }
                 assertTrue("shown once", questions.tryReceive().isFailure)
                 assertEquals("answered once", 1, wire.sent.count { !it.has("method") && it.optString("id") == "flood-1" && it.has("result") })
                 assertEquals("still on the same socket", 1, wire.requests.size)
@@ -877,6 +992,205 @@ class NativeGatewayProtocolTest {
             assertEquals("no check first", 0, wire.sent.count { it.optString("method") == "ping" })
             assertEquals("the turn went", 1, wire.sent.count { it.optString("method") == "prompt.submit" })
         } finally { gateway.close(); c.closeNative() }
+    }
+
+    private fun connectionOf(gateway: NativeGateway): Any =
+        NativeGateway::class.java.getDeclaredField("connection").apply { isAccessible = true }.get(gateway)
+            ?: throw AssertionError("No Native connection")
+
+    private fun fieldOf(target: Any, name: String): Any? =
+        target.javaClass.getDeclaredField(name).apply { isAccessible = true }.get(target)
+
+    @Suppress("UNCHECKED_CAST")
+    private fun composerViewModel(client: BeaconClient, streamId: String, saving: (() -> Boolean)? = null): Pair<BeaconViewModel, CoroutineScope> {
+        val unsafe = Class.forName("sun.misc.Unsafe").getDeclaredField("theUnsafe").apply { isAccessible = true }.get(null)
+        val vm = unsafe.javaClass.getMethod("allocateInstance", Class::class.java).invoke(unsafe, BeaconViewModel::class.java) as BeaconViewModel
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+        fun set(name: String, value: Any?) = BeaconViewModel::class.java.getDeclaredField(name).apply { isAccessible = true }.set(vm, value)
+        set("viewModelScope", scope.withStorageFailures())
+        listOf("clientDrawn", "sourceScopeDrawn", "cachedOwnerDrawn", "newChatDrawn").forEach { set(it, androidx.compose.runtime.mutableStateOf(Any())) }
+        set("app", BeaconApplication())
+        set("client", client)
+        set("_chat", MutableStateFlow(ChatState(sessionId = "stored-a", streamId = streamId)))
+        set("_composer", MutableStateFlow(TextFieldValue("")))
+        set("_composerLimit", MutableStateFlow<String?>(null))
+        set("_attachments", MutableStateFlow(emptyList<JSONObject>()))
+        set("_ui", MutableStateFlow(AppState(authenticated = true)))
+        set("composerRevision", 0L)
+        set("composerEdits", 0L)
+        set("pending", mutableMapOf<String, PendingSend>())
+        set("sentComposerEdits", mutableMapOf<String, Pair<String, Long>>())
+        set("foreground", true)
+        if (saving != null) runCatching {
+            BeaconViewModel::class.java.getDeclaredField("typingSavingForTest").apply { isAccessible = true }.set(vm, saving)
+        }
+        return vm to scope
+    }
+
+    @Test(timeout = 15000) fun aTypingCheckLeavesTheLineFreshForTheSend() = runBlocking<Unit> {
+        val wire = Wire().apply { pingDelayMs = 300 }; val c = client(wire); val gateway = NativeGateway(c, wire)
+        val real = idleSocketNowMs
+        try {
+            assertNull("no connection: no check", gateway.typingCheck())
+            assertTrue("no connection: no ping or socket", wire.requests.isEmpty())
+            val binding = gateway.session("stored-a"); val lease = gateway.turnLease("stored-a")
+            assertNull("a fresh line is not due", gateway.typingCheck())
+            idleSocketNowMs = { real() + NATIVE_TYPING_CHECK_MS + 1 }
+            val check = requireNotNull(gateway.typingCheck())
+            val checking = launch(start = CoroutineStart.UNDISPATCHED) { check() }
+            withTimeout(3000) { wire.pingSent.await() }
+            withTimeout(3000) { wire.pingAnswered.await() }
+            checking.join()
+            assertEquals("the turn goes on the checked line", "streaming", gateway.turnRpc(lease, "prompt.submit",
+                json("session_id" to binding.runtimeSessionId, "text" to "hello")).optString("status"))
+            val methods = wire.sent.mapNotNull { it.optString("method").ifBlank { null } }
+            assertEquals("Send asks for no second ping", 1, methods.count { it == "ping" })
+            assertTrue("ping answers before the prompt", methods.indexOf("ping") < methods.indexOf("prompt.submit"))
+        } finally { idleSocketNowMs = real; gateway.close(); c.closeNative() }
+    }
+
+    /** A typing ping is sent and forgotten: while it is unanswered the socket stays quiet and nothing is pending; a late answer only refreshes heardAt. */
+    @Test(timeout = 10000) fun aTypingCheckWithNoAnswerLeavesTheSocketAndTheNextSendGoesOnce() = runBlocking<Unit> {
+        val wire = Wire().apply { holdPing = true }; val c = client(wire); val gateway = NativeGateway(c, wire)
+        val real = idleSocketNowMs
+        var checking: Job? = null
+        try {
+            val binding = gateway.session("stored-a"); val lease = gateway.turnLease("stored-a")
+            val mine = connectionOf(gateway)
+            val before = fieldOf(mine, "heardAt") as Long
+            idleSocketNowMs = { real() + NATIVE_TYPING_CHECK_MS + 1 }
+            val check = requireNotNull(gateway.typingCheck())
+            checking = launch(start = CoroutineStart.UNDISPATCHED) { check() }
+            withTimeout(3_000) { wire.pingSent.await() }
+            assertTrue("the socket stands after no answer", gateway.hasLiveBinding("stored-a"))
+            assertFalse("a typing check does not keep the socket", fieldOf(mine, "kept") as Boolean)
+            assertTrue("quiet while the ping is out", gateway.quiet())
+            assertTrue("nothing is pending while the ping is out", (fieldOf(mine, "pending") as Map<*, *>).isEmpty())
+            assertFalse("the ping is unanswered", wire.pingAnswered.isCompleted)
+            wire.releasePing()
+            withTimeout(3_000) { wire.pingAnswered.await() }
+            checking.join()
+            assertTrue("no reach probe for a typing check", wire.httpRequests.none { it.url.encodedPath == "/api/status" })
+            assertTrue("a late answer refreshes heardAt", (fieldOf(mine, "heardAt") as Long) > before)
+            val answer = gateway.turnRpc(lease, "prompt.submit", json("session_id" to binding.runtimeSessionId, "text" to "hello"))
+            assertEquals("streaming", answer.optString("status"))
+            assertEquals("the next Send goes once", 1, wire.sent.count { it.optString("method") == "prompt.submit" })
+            assertEquals("the late answer leaves Send no second ping", 1, wire.sent.count { it.optString("method") == "ping" })
+        } finally { wire.releasePing(); checking?.cancel(); idleSocketNowMs = real; gateway.close(); c.closeNative() }
+    }
+
+    /** A Send and another request go while a typing ping is still unanswered. */
+    @Test(timeout = 15000) fun aSendAndAnotherRequestDuringATypingCheckGoWithoutWaiting() = runBlocking<Unit> {
+        val wire = Wire().apply { holdPing = true }; val c = client(wire); val gateway = NativeGateway(c, wire)
+        val real = idleSocketNowMs
+        var checking: Job? = null
+        try {
+            val binding = gateway.session("stored-a"); val lease = gateway.turnLease("stored-a")
+            idleSocketNowMs = { real() + NATIVE_TYPING_CHECK_MS + 1 }
+            val check = requireNotNull(gateway.typingCheck())
+            checking = launch(start = CoroutineStart.UNDISPATCHED) { check() }
+            withTimeout(3_000) { wire.pingSent.await() }
+            val send = async {
+                gateway.turnRpc(lease, "prompt.submit", json("session_id" to binding.runtimeSessionId, "text" to "hello"))
+            }
+            val other = async { gateway.rpc("config.get", json("key" to "reasoning")) }
+            val sent = withTimeoutOrNull(1_000) { send.await() }
+            val answer = withTimeoutOrNull(1_000) { other.await() }
+            assertNotNull("Send is not held behind the check", sent)
+            assertNotNull("another request is not held behind the check", answer)
+            assertFalse("the check is still waiting for its answer", wire.pingAnswered.isCompleted)
+            wire.releasePing()
+            withTimeout(3_000) { checking.join() }
+            val methods = wire.sent.mapNotNull { it.optString("method").ifBlank { null } }
+            assertEquals("one ping in all", 1, methods.count { it == "ping" })
+            assertEquals("the other request goes", 1, methods.count { it == "config.get" })
+            assertEquals("the Send goes once", 1, methods.count { it == "prompt.submit" })
+            assertEquals("all on the checked socket", 1, wire.requests.size)
+        } finally { wire.releasePing(); checking?.cancel(); idleSocketNowMs = real; gateway.close(); c.closeNative() }
+    }
+
+    /** A markKept during a typing check is never cleared by the check. */
+    @Test(timeout = 15000) fun markKeptDuringATypingCheckStaysTrue() = runBlocking<Unit> {
+        val wire = Wire().apply { holdPing = true }; val c = client(wire); val gateway = NativeGateway(c, wire)
+        val real = idleSocketNowMs
+        var checking: Job? = null
+        try {
+            gateway.session("stored-a")
+            val mine = connectionOf(gateway)
+            idleSocketNowMs = { real() + NATIVE_TYPING_CHECK_MS + 1 }
+            val check = requireNotNull(gateway.typingCheck())
+            checking = launch(start = CoroutineStart.UNDISPATCHED) { check() }
+            withTimeout(3_000) { wire.pingSent.await() }
+            gateway.markKept()
+            assertTrue(fieldOf(mine, "kept") as Boolean)
+            wire.releasePing()
+            withTimeout(3_000) { checking.join() }
+            assertTrue("markKept during a typing check stands", fieldOf(mine, "kept") as Boolean)
+        } finally { wire.releasePing(); checking?.cancel(); idleSocketNowMs = real; gateway.close(); c.closeNative() }
+    }
+
+    /** Saving power or data is read on IO once per due window and holds the ping back; not saving lets it go. */
+    @Test(timeout = 15000) fun savingIsReadOncePerTypingWindowAndBlocksItsPing() = runBlocking<Unit> {
+        val wire = Wire()
+        val c = client(wire)
+        val reads = java.util.concurrent.atomic.AtomicInteger()
+        var saver = true
+        val (vm, vmScope) = composerViewModel(c, "") { reads.incrementAndGet(); saver }
+        val real = idleSocketNowMs
+        try {
+            c.nativeSession("stored-a")
+            idleSocketNowMs = { real() + NATIVE_TYPING_CHECK_MS + 1 }
+            fun type(count: Int, prefix: Char) { for (i in 1..count) vm.composer(TextFieldValue("$prefix$i")) }
+            type(20, 'a')
+            withTimeoutOrNull(300) { wire.pingSent.await() }
+            assertEquals("saving gets no typing ping", 0, wire.sent.count { it.optString("method") == "ping" })
+            withTimeout(2_000) { while (reads.get() < 1) delay(10) }
+            assertEquals("twenty letters within 2.5 s read it once", 1, reads.get())
+            idleSocketNowMs = { real() + NATIVE_TYPING_CHECK_MS * 2 + 2 }
+            type(20, 'b')
+            withTimeout(2_000) { while (reads.get() < 2) delay(10) }
+            assertEquals("the next 2.5 s window reads it once", 2, reads.get())
+            assertEquals("still no ping while it saves", 0, wire.sent.count { it.optString("method") == "ping" })
+            saver = false
+            idleSocketNowMs = { real() + NATIVE_TYPING_CHECK_MS * 3 + 3 }
+            type(20, 'c')
+            withTimeout(2_000) { wire.pingSent.await() }
+            assertEquals("not saving lets one check ping through", 1, wire.sent.count { it.optString("method") == "ping" })
+            assertEquals("the last window read it once", 3, reads.get())
+        } finally { idleSocketNowMs = real; vmScope.cancel(); c.closeNative() }
+    }
+
+    /** The ViewModel's own client is quiet while a reply streams on a detached client; the chat's streamId suppresses typing pings. */
+    @Test(timeout = 15000) fun aStreamingReplyGetsNoTypingPing() = runBlocking<Unit> {
+        val wire = Wire()
+        val c = client(wire)
+        val (vm, vmScope) = composerViewModel(c, "runtime-live") { false }
+        val real = idleSocketNowMs
+        try {
+            c.nativeSession("stored-a")
+            idleSocketNowMs = { real() + NATIVE_TYPING_CHECK_MS + 1 }
+            vm.composer(TextFieldValue("Hello"))
+            withTimeoutOrNull(600) { wire.pingSent.await() }
+            assertEquals("no ping while the chat streams a reply", 0, wire.sent.count { it.optString("method") == "ping" })
+        } finally { idleSocketNowMs = real; vmScope.cancel(); c.closeNative() }
+    }
+
+    @Test(timeout = 10000) fun anAttachedSocketIsNotACompleteVaultListingUntilReplayArrives() = runBlocking {
+        val wire = Wire().apply { holdReplay = true; replayEvents = JSONArray() }
+        val c = client(wire)
+        val gateway = NativeGateway(c, wire)
+        gateway.session("stored-a")
+        val scope = c.scope.session("stored-a")
+        val authority = c.nativeAuthorityVersion()
+        val collector = launch { gateway.events {} }
+        try {
+            withTimeout(3000) { while (wire.heldReplay == null) yield() }
+            assertFalse("A cold empty inventory cannot withdraw a held notice", NativeGateway.secureLinkLive(scope, authority))
+            wire.releaseReplay()
+            withTimeout(3000) { while (!NativeGateway.secureLinkLive(scope, authority)) yield() }
+            assertTrue(NativeGateway.pendingSecureRequests(scope, authority).isEmpty())
+        } finally { collector.cancelAndJoin(); gateway.close(); c.closeNative() }
+        assertFalse(NativeGateway.secureLinkLive(scope, authority))
     }
 
     @Test(timeout = 10000) fun sameIdOnTwoSocketsCanOnlyBeAnsweredOnTheMarkedOriginalSocket() = runBlocking {
@@ -1156,13 +1470,40 @@ class NativeGatewayProtocolTest {
         assertTrue(wire.requests.isEmpty())
     }
 
+    @Test(timeout = 10000) fun wordsThatWaitedAreHandedOverInOneStepAndNothingElseMoves() = runBlocking<Unit> {
+        val wire = Wire().apply { replayEvents = JSONArray() }; val c = client(wire); val gateway = NativeGateway(c, wire)
+        val seen = mutableListOf<JSONObject>(); val entered = CompletableDeferred<Unit>(); val release = CompletableDeferred<Unit>()
+        try {
+            val session = gateway.session("stored-a").runtimeSessionId
+            fun frame(seq: Int, type: String, text: String?, admission: String = "one") = wire.raw(json("method" to "event", "params" to json("session_id" to session,
+                "seq" to seq, "type" to type, "admission_id" to admission, "payload" to json("text" to (text ?: JSONObject.NULL)))))
+            val ready = CompletableDeferred<Unit>()
+            val collector = launch { gateway.events(onReady = { ready.complete(Unit) }) { val event = it.getJSONObject("params"); if (event.optLong("seq") > 0) { seen += event; entered.complete(Unit); release.await() } } }
+            ready.await()
+            wire.event(session, 2)
+            entered.await()
+            seen.clear()
+            repeat(500) { frame(it + 3, "message.delta", "w$it ") }
+            frame(503, "message.delta", null)
+            frame(504, "message.delta", "next "); frame(505, "message.delta", "part")
+            frame(506, "tool.start", ""); frame(507, "message.delta", "after"); frame(508, "message.delta", "another turn", "two")
+            release.complete(Unit)
+            withTimeout(5000) { while (seen.lastOrNull()?.optLong("seq") != 508L) yield() }
+            assertEquals("each text in one step, everything else in its place", listOf((0 until 500).joinToString("") { "w$it " }, "null", "next part", "", "after", "another turn"),
+                seen.map { it.getJSONObject("payload").string("text", "null") })
+            assertEquals("the next look asks from the last word taken along", listOf(502L, 503L, 505L, 506L, 507L, 508L), seen.map { it.optLong(JOINED_SEQ, it.optLong("seq")) })
+            assertTrue("no gap is seen after joined words", wire.sent.none { it.optString("method") == "session.history" })
+            collector.cancelAndJoin()
+        } finally { gateway.close(); c.closeNative() }
+    }
+
     @Test fun overflowCannotLoseConnectionTermination() = runBlocking<Unit> {
         val wire = Wire(); val gateway = NativeGateway(client(), wire)
         val entered = CompletableDeferred<Unit>(); val release = CompletableDeferred<Unit>()
         val collector = async { runCatching { gateway.events { if (it.optJSONObject("params")?.optString("type") != "gateway.ready") { entered.complete(Unit); release.await() } } }.exceptionOrNull() }
         while (wire.requests.isEmpty()) yield()
         wire.event("unbound", 1); entered.await()
-        repeat(257) { wire.event("unbound", it + 2) }
+        repeat(NATIVE_EVENT_QUEUE + 1) { wire.event("unbound", it + 2) }
         release.complete(Unit)
         val failure = withTimeout(2000) { collector.await() }
         assertTrue(failure is IOException && failure.message.orEmpty().contains("overflow"))
@@ -1357,6 +1698,7 @@ class NativeGatewayProtocolTest {
             withTimeout(2_000) { while (wire.sent.count { it.string("method") == "session.events.since" } < 2) yield() }
             val events = listOf(
                 "status.update" to json("kind" to "fallback", "text" to "Switched to fallback model: synthetic"),
+                "status.update" to json("kind" to "compacted", "text" to "Context compression complete"),
                 "btw.complete" to json("text" to "synthetic answer", "question" to "why", "task_id" to "t1"),
                 "background.complete" to json("text" to "synthetic result", "task_id" to "t2"),
                 "plugin.card" to json("text" to "synthetic card", "card_id" to "card-1"),
@@ -1371,9 +1713,10 @@ class NativeGatewayProtocolTest {
             }
             wire.listener.onMessage(wire.ws, json("method" to "message.complete", "params" to json("text" to "complete")).toString())
             withTimeout(2_000) { collector.await() }
-            assertEquals(listOf("fallback_switch", "btw_complete", "background_complete", "plugin_card", "notification", "notification_clear", "control", "todo"),
+            assertEquals(listOf("fallback_switch", "compaction", "btw_complete", "background_complete", "plugin_card", "notification", "notification_clear", "control", "todo"),
                 seen.map { it.first }.filter { it !in setOf("server_turn_started", "metering", "done") })
             assertEquals("Switched to fallback model: synthetic", seen.first { it.first == "fallback_switch" }.second.string("message"))
+            assertEquals("Context compression complete", seen.first { it.first == "compaction" }.second.string("message"))
             assertEquals("synthetic answer", seen.first { it.first == "btw_complete" }.second.string("message"))
             assertEquals("why", seen.first { it.first == "btw_complete" }.second.string("question"))
         } finally { collector.cancelAndJoin(); c.closeNative() }

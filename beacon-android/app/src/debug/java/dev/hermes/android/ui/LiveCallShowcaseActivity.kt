@@ -80,7 +80,7 @@ class LiveCallShowcaseActivity : ComponentActivity() {
         overlay=CallOverlayWindow(this,{source.value},{hidden&&overlayOwnsCall(source.value,id,actor,ownerAllowed,
             !getSystemService(KeyguardManager::class.java).isDeviceLocked&&getSystemService(PowerManager::class.java).isInteractive)},
             {source.value=source.value.copy(muted=!source.value.muted)},{finishCall()},
-            {startActivity(Intent(this,LiveCallShowcaseActivity::class.java).addFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_REORDER_TO_FRONT))},{reduced},secure=false)
+            {startActivity(Intent(this,LiveCallShowcaseActivity::class.java).addFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_REORDER_TO_FRONT))},{reduced})
     }
     fun changeOwner(allowed: Boolean) { ownerAllowed=allowed;overlay?.refresh() }
     fun motion(reducedMotion: Boolean) { reduced=reducedMotion;source.value=source.value.copy(error=if(reducedMotion) "Reduced motion · mock media" else "") }

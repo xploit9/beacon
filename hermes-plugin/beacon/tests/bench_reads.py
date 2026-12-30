@@ -30,11 +30,8 @@ PLUGIN = HERE.parent
 # `dashboard` is the header the stand-in middleware turns into a signed-in dashboard session (an issuer), which is the
 # caller the plugin's `voice_principal` fires for. The phone sends none, so it takes the owner-slice read.
 ENDPOINTS = [
-    ('sessions', '/api/plugins/beacon/mobile/sessions?profile=default&include_archived=0', {}),
-    ('sessions-principal', '/api/plugins/beacon/mobile/sessions?profile=default&include_archived=0',
-     {'X-Bench-Session': 'dashboard'}),
-    ('session', '/api/plugins/beacon/mobile/sessions/{chat}?profile=default', {}),
     ('history', '/api/plugins/beacon/mobile/history?profiles=all&limit=200', {}),
+    ('history-principal', '/api/plugins/beacon/mobile/history?profiles=all&limit=200', {'X-Bench-Session': 'dashboard'}),
     ('threads', '/api/plugins/beacon/mobile/threads?profile=default', {}),
     ('threads-principal', '/api/plugins/beacon/mobile/threads?profile=default', {'X-Bench-Session': 'dashboard'}),
     ('calls', '/api/plugins/beacon/mobile/calls?profile=default&limit=50', {}),
@@ -183,11 +180,9 @@ def run(size, runs, root, args):
     foreign_write.stores = stores
     server, port = serve(api)
     connection = http.client.HTTPConnection('127.0.0.1', port, timeout=60)
-    chat = 'chat-default-00000'
     rows = []
     try:
         for name, path, extra in ENDPOINTS:
-            path = path.format(chat=chat)
             for label, headers in (('', dict(extra)), ('+gzip', {'Accept-Encoding': 'gzip', **extra})):
                 result = measure(connection, path, runs, headers)
                 result.update(endpoint=name + label, path=path, size=size)
@@ -199,16 +194,16 @@ def run(size, runs, root, args):
                 again = measure(connection, path, runs, {'If-None-Match': tag})
                 again.update(endpoint=name + '+etag', path=path, size=size, tag=tag)
                 rows.append(again)
-                if size in ('crowded', 'crowded-children') and name in ('sessions', 'history', 'sessions-principal'):
+                if size in ('crowded', 'crowded-children') and name in ('history', 'history-principal'):
                     # The store moves before each read: the honest cost of the 304 the phone repeats on a busy store.
                     busy = measure(connection, path, runs, {'If-None-Match': tag}, before=lambda: foreign_write(api, size))
                     busy.update(endpoint=name + '+etag-busy', path=path, size=size, tag=tag)
                     rows.append(busy)
-            if name in ('sessions', 'history'):
+            if name == 'history':
                 cold = measure(connection, path, runs, before=api._read_cache.clear)
                 cold.update(endpoint=name + '+cold', path=path, size=size)
                 rows.append(cold)
-            if name in ('sessions', 'history') and size in ('crowded', 'crowded-children'):
+            if name == 'history' and size in ('crowded', 'crowded-children'):
                 # A store another identity keeps writing: what round 1 paid for the whole store on every read.
                 busy = measure(connection, path, runs, before=lambda: foreign_write(api, size))
                 busy.update(endpoint=name + '+busy', path=path, size=size)

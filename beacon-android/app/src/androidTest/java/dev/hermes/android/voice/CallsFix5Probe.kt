@@ -17,6 +17,7 @@ import dev.hermes.android.data.VoiceSessionCredentials
 import dev.hermes.android.data.defaultVoiceModel
 import dev.hermes.android.data.defaultVoiceName
 import dev.hermes.android.ui.BeaconSettings
+import dev.hermes.android.liveTestProfile
 import kotlinx.coroutines.*
 import org.json.JSONObject
 import org.junit.Assert.*
@@ -77,7 +78,7 @@ class CallsFix5Probe {
         if (runCatching { tag("voice-provider-key").performImeAction() }.isFailure) error("Could not submit the key form")
         val end = SystemClock.elapsedRealtime() + 95_000
         while (SystemClock.elapsedRealtime() < end) {
-            if (store.hasKey("gemini") && store.settings().provider == "gemini" && haveTag("voice-manage-key") && !haveTag("voice-provider-key")) return
+            if (store.hasKey("gemini") && store.settings(liveTestProfile).provider == "gemini" && haveTag("voice-manage-key") && !haveTag("voice-provider-key")) return
             if (haveTag("voice-key-continue-anyway") && store.hasKey("gemini")) {
                 if (runCatching { tap("voice-key-continue-anyway") }.isFailure) error("Could not leave the tested key form")
             }
@@ -99,7 +100,7 @@ class CallsFix5Probe {
             tag("voice-key-remove-confirm").performClick()
         }
         waitTag("voice-add-key")
-        check(!store.hasKey("gemini") && store.settings().provider == "gemini")
+        check(!store.hasKey("gemini") && store.settings(liveTestProfile).provider == "gemini")
         tag("voice-add-key").performScrollTo().assertIsDisplayed()
         ui.waitForIdle()
         val bitmap = InstrumentationRegistry.getInstrumentation().uiAutomation.takeScreenshot()
@@ -109,7 +110,7 @@ class CallsFix5Probe {
 
     @Test(timeout = 180_000) fun aFreshChatGreetsWithTheModelsOwnWords() = runBlocking<Unit> {
         guard()
-        check(store.settings().provider == "gemini" && store.hasKey("gemini"))
+        check(store.settings(liveTestProfile).provider == "gemini" && store.hasKey("gemini"))
         val source = BeaconClient(app.auth.read(signIn.origin), app.auth, persistContext = false)
         val calls = app.calls
         val proof = JSONObject()
@@ -244,11 +245,14 @@ class CallsFix5Probe {
     /** The tap's own start, with credentials the provider refuses: the service fails it the way a refused setup does. */
     private suspend fun privateStart(client: BeaconClient, prepared: dev.hermes.android.data.NativeSessionBinding,
                                      credentials: VoiceSessionCredentials) = suspendCoroutineUninterceptedOrReturn<Unit> { continuation ->
-        val method = CallController::class.java.declaredMethods.single { it.name == "start" && it.parameterTypes.size == 8 }
+        val method = CallController::class.java.declaredMethods.single {
+            it.name == "start" && it.parameterTypes.size >= 2 &&
+                it.parameterTypes[0] == BeaconClient::class.java && it.parameterTypes[1] == IncomingCall::class.java
+        }
         method.isAccessible = true
         try {
             method.invoke(app.calls, client, null, prepared.storedSessionId, credentials, SystemClock.elapsedRealtime(),
-                dev.hermes.android.phone.PhoneOrigin.LiveCall, prepared, continuation)
+                dev.hermes.android.phone.PhoneOrigin.LiveCall, prepared, null, emptyList<CallTranscript>(), null, continuation)
         } catch (error: java.lang.reflect.InvocationTargetException) { throw error.targetException }
     }
 }

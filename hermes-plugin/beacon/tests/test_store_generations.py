@@ -257,6 +257,41 @@ def test_a_call_search_reads_the_owned_transcript_and_never_hydrates_a_foreign_o
     assert 'synthetic-hidden-message' not in json.dumps(matches) and 'synthetic-foreign-chat' not in json.dumps(matches)
 
 
+@pytest.mark.parametrize('kind', ['private', 'ordinary', 'cannot tell'])
+def test_a_call_search_never_returns_a_private_chat(gen, kind):
+    """Neither the chat nor what Hermes continued it under, by words, by id or in the plain list. A read that cannot tell finds nothing."""
+    gen.monkeypatch.delitem(sys.modules, 'agent.redact', raising=False)
+    gen.monkeypatch.setattr(gen.api.activity, 'private_chats', gen.api._beacon_original_private_chats)
+    voice = load('beacon_voice_context_private', PLUGIN / 'voice_context.py')
+    ids = ('synthetic-secret-chat', 'synthetic-secret-next', 'synthetic-open-chat')
+    for sid in ids:
+        more = {'chat_id': ids[0], 'parent_session_id': ids[0]} if sid == ids[1] else {}
+        seed_row(gen.store, sid, 'local', gen.execution, **more)
+        if storage_interface():
+            from persistence.conversation.messages import NewMessage
+            gen.store.messages.append(sid, NewMessage(role='user', content='synthetic words of ' + sid))
+        else:
+            gen.store.append_message(sid, 'user', 'synthetic words of ' + sid)
+        assert gen.native.bind_conversation(gen.api.mobile, 'owner', 'basic', 'default', sid, gen.login, gen.execution, 'canonical', 'req-' + sid)
+    seed_row(gen.store, 'synthetic-helper', 'subagent', parent_session_id=ids[0])  # Hermes gives a helper's session no owner
+    if storage_interface(): gen.store.messages.append('synthetic-helper', NewMessage(role='user', content='synthetic words of a helper'))
+    else: gen.store.append_message('synthetic-helper', 'user', 'synthetic words of a helper')
+    request = {'client': {'name': 'beacon'}, 'ignore_rules': kind == 'private'}
+    seed_receipt(gen.store, ids[0], {'policy': {'request_json': json.dumps(request)}, 'lineage': list(ids[:2])})
+    if kind == 'cannot tell': gen.monkeypatch.setattr(gen.native, '_store_sql', lambda *args: None)
+    reads, real = [], gen.api.activity.private_chats
+    gen.monkeypatch.setattr(gen.api.activity, 'private_chats', lambda *args: reads.append(1) or real(*args))
+    def search(**args): return json.loads(voice.session_search_call('owner', 'basic', 'default', args, gen.login))
+    looks = [search(), search(query='synthetic', detail='full'), search(session_id=ids[0]), search(session_id=ids[1]), search(session_id='synthetic-helper')]
+    said = json.dumps(looks)
+    assert looks[-1]['success'] is False and 'words of a helper' not in said
+    assert (ids[0] in json.dumps(looks[:2])) is (kind == 'ordinary')
+    assert ('words of ' + ids[0] in said) is (kind == 'ordinary') and ('words of ' + ids[1] in said) is (kind == 'ordinary')
+    assert len(reads) == len(looks)  # one read for a whole search
+    if kind == 'cannot tell': assert all(look == {'success': False, 'error': 'Past chats cannot be searched right now. Try again in a moment.'} for look in looks)
+    else: assert ids[2] in json.dumps(looks[0]) and 'words of ' + ids[2] in json.dumps(looks[1])
+
+
 # ---- the derivations Beacon computes itself match this Hermes' own ---------------------------------------------------------
 
 def test_beacon_derives_ids_exactly_as_this_hermes_does(gen):
@@ -312,6 +347,7 @@ def test_every_store_read_beacon_makes_answers_on_the_storage_interface(tmp_path
         assert db.set_session_pinned('chat-a', True) is not None
         assert db.get_conversation_root('chat-a') == 'chat-a'
         assert db.get_compression_chain('chat-a') == ['chat-a']
+        assert db.resume_lineage('chat-a') == ['chat-a']
         assert db.resolve_resume_session_id('chat-a') == 'chat-a'
         assert db.get_messages('chat-a') == [] and db.get_messages('chat-a', limit=32, latest=True) == []
         assert db.get_messages_as_conversation('chat-a', include_ancestors=True, include_row_ids=True) == []

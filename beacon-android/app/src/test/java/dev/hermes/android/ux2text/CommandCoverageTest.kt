@@ -107,7 +107,7 @@ class CommandCoverageTest {
 
     @Test fun computerOnlyBuiltInsAreNotListedOnAPhone() {
         assertEquals(setOf("prompt", "worktree", "backup", "statusbar", "battery", "timestamps", "verbose", "focus", "indicator", "palette", "quit", "wake", "pet", "hatch",
-            "copy", "paste", "image", "browser", "skin", "density", "mouse", "mcp"), computerOnlyCommands)
+            "copy", "paste", "image", "browser", "skin", "density", "mouse", "mcp", "logs"), computerOnlyCommands)
         val listed = mobileSlashCommands(offered.map { json("name" to it, "description" to "Hermes' own description") }).map { it.string("name") }
         assertEquals(offered.filterNot { it in computerOnlyCommands }, listed)
         // The names come as Hermes sends them, with a slash and in any case.
@@ -140,9 +140,9 @@ class CommandCoverageTest {
         assumeTrue("Hermes is not installed here", source.isFile)
         val registry = source.readText(Charsets.UTF_8).substringAfter("COMMAND_REGISTRY: list[CommandDef]").split("CommandDef(").drop(1)
         fun entry(name: String) = registry.firstOrNull { Regex("""^\s*"$name"""").containsMatchIn(it) }
-        // density and mouse are terminal-UI extras (tui_gateway/command_discovery.py), not registry commands.
+        // density, mouse and logs are terminal-UI extras (tui_gateway/command_discovery.py), not registry commands.
         // battery left the registry on 6 Dec 2026; older installs still have it, so a missing entry stays hidden and passes.
-        for (name in computerOnlyCommands - setOf("density", "mouse")) {
+        for (name in computerOnlyCommands - setOf("density", "mouse", "logs")) {
             val found = entry(name) ?: continue
             assertTrue("$name is cli_only in Hermes", found.contains("cli_only=True"))
         }
@@ -151,6 +151,7 @@ class CommandCoverageTest {
         // density is a /verbose mode in the 6 Dec 2026 TUI, not a slash command; mouse is still /mouse.
         assertTrue("density", "(\"/density\"" in extras || "(\"density\"" in extras)
         assertTrue("mouse", "(\"/mouse\"" in extras)
+        assertTrue("logs", "(\"/logs\"" in extras)
     }
 
     @Test fun aNewHermesBuiltInIsCaughtWhereTheHermesSourceIsInstalled() {

@@ -46,6 +46,13 @@ internal fun resolveAttachmentReference(attachment: JSONObject, scope: Scope, sn
     } else NativeReference.Unsupported(path, "This attachment has no valid originating conversation or file path")
 }
 
+internal fun hasDriveRoot(path: String, offset: Int = 0): Boolean =
+    path.length >= offset + 3 && path[offset + 1] == ':' && (path[offset + 2] == '/' || path[offset + 2] == '\\') &&
+        (path[offset] in 'A'..'Z' || path[offset] in 'a'..'z')
+
+private val referenceScheme by lazy { Regex("^[A-Za-z][A-Za-z0-9+.-]*:") }
+private val persistedImageTypes = setOf("avif", "bmp", "gif", "heic", "heif", "jpeg", "jpg", "png", "webp")
+
 /** Adapt Relay PersistedImageReferenceParser's canonical full-line, absolute user image references. */
 internal fun persistedImagePaths(content: String): List<String> = content.lineSequence().mapNotNull { line ->
     if (!line.startsWith("@image:")) return@mapNotNull null
@@ -55,8 +62,8 @@ internal fun persistedImagePaths(content: String): List<String> = content.lineSe
         if (value.length < 3 || value.last() != quote || quote in value.substring(1, value.lastIndex)) return@mapNotNull null
         value.substring(1, value.lastIndex)
     } else value.takeIf { it.none(Char::isWhitespace) } ?: return@mapNotNull null
-    path.takeIf { validReferenceText(it, 8192) && (it.startsWith('/') || Regex("^[A-Za-z]:[/\\\\]").containsMatchIn(it)) &&
-        it.substringAfterLast('.').lowercase(Locale.ROOT) in setOf("avif", "bmp", "gif", "heic", "heif", "jpeg", "jpg", "png", "webp") }
+    path.takeIf { validReferenceText(it, 8192) && (it.startsWith('/') || hasDriveRoot(it)) &&
+        it.substringAfterLast('.').lowercase(Locale.ROOT) in persistedImageTypes }
 }.toList()
 const val DATA_IMAGE_LIMIT = 2 * 1024 * 1024
 private val digestPattern = Regex("[0-9a-fA-F]{64}")
@@ -78,12 +85,12 @@ private fun validReferenceText(value: String, max: Int) = value.length in 1..max
 private fun validSessionReference(value: String) = validReferenceText(value, 200) && value.none { it in "/\\" || it.isWhitespace() }
 private fun fileReferencePath(source: String): String {
     val raw = source.substringAfter("://").substringBefore('?').substringBefore('#')
-    val path = if (Regex("^[A-Za-z]:[\\\\/]").containsMatchIn(raw)) decoded(raw) else {
+    val path = if (hasDriveRoot(raw)) decoded(raw) else {
         val uri = URI(source)
         require(uri.rawAuthority.isNullOrEmpty() || uri.host.equals("localhost", true))
         uri.path
     }
-    return if (Regex("^/[A-Za-z]:[\\\\/]").containsMatchIn(path)) path.drop(1) else path
+    return if (path.startsWith('/') && hasDriveRoot(path, 1)) path.drop(1) else path
 }
 /**
  * What a `MEDIA:` tag names: a file on the Hermes computer, read through the message's own conversation (base.py validate_media_delivery_path
@@ -92,7 +99,7 @@ private fun fileReferencePath(source: String): String {
  */
 fun resolveMediaTag(path: String, scope: Scope, snapshots: Map<String, String> = emptyMap()): NativeReference {
     val value = path.trim()
-    if (Regex("^[A-Za-z][A-Za-z0-9+.-]*:").containsMatchIn(value) && !Regex("^[A-Za-z]:[\\\\/]").containsMatchIn(value)) return resolveNativeReference(value, scope, snapshots)
+    if (!hasDriveRoot(value) && referenceScheme.containsMatchIn(value)) return resolveNativeReference(value, scope, snapshots)
     if (!validReferenceText(value, 8192) || scope.session.isBlank()) return NativeReference.Unsupported(value, "This file has no valid conversation or path")
     return NativeReference.LocalMedia(value, scope.session, snapshots[value]?.takeIf(::validMediaSnapshot)?.lowercase())
 }
@@ -136,7 +143,7 @@ fun resolveNativeReference(raw: String, scope: Scope, snapshots: Map<String, Str
                 } else if (!media && source.startsWith("session/")) {
                     val id = decoded(source.removePrefix("session/").substringBefore('?').substringBefore('#')); require(validSessionReference(id)); NativeReference.Conversation(id)
                 } else if (!media && source.startsWith("mailto:", true) || !media && source.startsWith("tel:", true) || !media && source.startsWith("message:", true)) NativeReference.ExternalLink(source)
-                else if (source.contains(Regex("^[A-Za-z][A-Za-z0-9+.-]*:")) && !Regex("^[A-Za-z]:[\\\\/]").containsMatchIn(source)) denied("This reference scheme is not supported")
+                else if (!hasDriveRoot(source) && referenceScheme.containsMatchIn(source)) denied("This reference scheme is not supported")
                 else local(source)
             }
         }

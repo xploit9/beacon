@@ -3,10 +3,16 @@ package dev.hermes.android.data
 import dev.hermes.android.core.NativeReference
 import kotlinx.coroutines.*
 import okhttp3.*
+import java.io.ByteArrayOutputStream
+import java.io.File
+import java.io.OutputStream
 import java.net.Inet6Address
 import java.net.InetAddress
 import java.net.UnknownHostException
 import java.util.concurrent.TimeUnit
+
+/** The file is a video or a recording, which plays as it is read. */
+internal class ExternalVideoPreviewRequired(val mime: String) : IllegalStateException()
 
 data class NativeMediaBytes(val bytes: ByteArray, val mime: String = "")
 /** This client has no owner cookies, CSRF, profile headers, authentication or HTTP cache; the preview keeps a fetched file in the app's scoped in-memory MediaCache instead. */
@@ -43,30 +49,55 @@ internal fun externalMediaDns(system: Dns = Dns.SYSTEM): Dns = object : Dns {
 }
 
 private val externalMediaHttp = OkHttpClient.Builder().dns(externalMediaDns()).cookieJar(CookieJar.NO_COOKIES).authenticator(Authenticator.NONE).proxyAuthenticator(Authenticator.NONE).followRedirects(false).followSslRedirects(false).connectTimeout(15, TimeUnit.SECONDS).readTimeout(20, TimeUnit.SECONDS).callTimeout(30, TimeUnit.SECONDS).build()
+private val externalVideoHttp = externalMediaHttp.newBuilder().callTimeout(0, TimeUnit.SECONDS).build()
+
 internal fun externalMediaRequest(url: HttpUrl): Request {
     require(url.scheme == "https" && url.username.isBlank() && url.password.isBlank()) { "External previews require credential-free HTTPS" }
     requirePublicExternalMediaHost(url)
     return Request.Builder().url(url).header("Accept", "image/*, audio/*, video/*, application/pdf").build()
 }
-suspend fun externalMediaBytes(reference: NativeReference.ExternalMedia): NativeMediaBytes = withContext(Dispatchers.IO) {
+
+internal fun externalVideoCall(url: HttpUrl, method: String, range: String?): Call =
+    externalVideoHttp.newCall(externalMediaRequest(url).newBuilder().method(method, null)
+        .header("Accept-Encoding", "identity").apply { range?.let { header("Range", it) } }.build())
+suspend fun externalMediaBytes(reference: NativeReference.ExternalMedia): NativeMediaBytes {
+    val output = ByteArrayOutputStream()
+    val mime = copyExternalMedia(reference, output, 32L shl 20)
+    return NativeMediaBytes(output.toByteArray(), mime)
+}
+
+internal suspend fun copyExternalMediaTo(reference: NativeReference.ExternalMedia, file: File, limit: Long) =
+    withContext(Dispatchers.IO) { file.outputStream().use { copyExternalMedia(reference, it, limit, video = true) } }
+
+private suspend fun copyExternalMedia(
+    reference: NativeReference.ExternalMedia, output: OutputStream, limit: Long, video: Boolean = false,
+): String = withContext(Dispatchers.IO) {
     var url = reference.url
     repeat(4) { redirect ->
         val request = externalMediaRequest(url)
-        val call = externalMediaHttp.newCall(request)
+        val call = (if (video) externalVideoHttp else externalMediaHttp).newCall(request)
         val cancellation = launch(start = CoroutineStart.UNDISPATCHED) { try { awaitCancellation() } finally { call.cancel() } }
         try { call.execute().use { response ->
             if (response.code in setOf(301, 302, 303, 307, 308)) { require(redirect < 3) { "External preview redirected too many times" }; url = url.resolve(response.header("Location").orEmpty()) ?: error("External preview redirect is invalid") }
             else {
                 require(response.isSuccessful) { "External preview failed (${response.code})" }
-                val body = response.body ?: error("External preview is empty")
-                val mime = body.contentType()?.toString()?.substringBefore(';').orEmpty()
-                require(mime.startsWith("image/") || mime.startsWith("audio/") || mime.startsWith("video/") || mime == "application/pdf" || mime == "application/octet-stream" || mime.isBlank()) { "External response is not a supported media type" }
-                require(body.contentLength() <= 32L * 1024 * 1024) { "External media exceeds the 32 MiB preview limit" }
-                val output = java.io.ByteArrayOutputStream(); val input = body.byteStream(); val buffer = ByteArray(8192)
-                while (true) { currentCoroutineContext().ensureActive(); val count = input.read(buffer); if (count < 0) break; require(output.size() + count <= 32 * 1024 * 1024) { "External media exceeds the 32 MiB preview limit" }; output.write(buffer, 0, count) }
-                return@withContext NativeMediaBytes(output.toByteArray(), mime)
+                return@withContext copyExternalMediaBody(response.body ?: error("External preview is empty"), output, limit, video)
             }
         } } finally { cancellation.cancel() }
     }
     error("External preview redirect could not resolve")
+}
+
+internal suspend fun copyExternalMediaBody(body: ResponseBody, output: OutputStream, limit: Long, video: Boolean): String {
+    val mime = body.contentType()?.let { "${it.type}/${it.subtype}" }.orEmpty()
+    if (!video && (mime.startsWith("video/") || mime.startsWith("audio/"))) throw ExternalVideoPreviewRequired(mime)
+    val binary = mime == "application/octet-stream" || mime.isBlank()
+    require(binary || mime.startsWith("video/") || mime.startsWith("audio/") || !video &&
+        (mime.startsWith("image/") || mime == "application/pdf")) {
+        "External response is not a supported media type"
+    }
+    val length = body.contentLength()
+    require(length <= limit) { "External media exceeds its preview limit" }
+    copyDownload(body.byteStream(), output, limit)
+    return mime
 }

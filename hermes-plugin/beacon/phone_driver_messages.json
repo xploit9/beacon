@@ -1,0 +1,14 @@
+{
+  "vision_unavailable": "Configure a working vision model for this Hermes profile.",
+  "denied": "The owner declined the action.",
+  "expired": "Approval expired.",
+  "changed": "The phone screen changed.",
+  "busy": "You're using the phone",
+  "busy_changed": "Control of the phone changed.",
+  "masked": "The phone screen is protected.",
+  "timeout": "The phone task timed out.",
+  "cancelled": "The phone task was stopped.",
+  "unverified": "The phone task could not be verified.",
+  "interrupted": "The phone task was interrupted.",
+  "not_started": "The phone task could not start."
+}

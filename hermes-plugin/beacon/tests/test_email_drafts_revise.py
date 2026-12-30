@@ -88,9 +88,8 @@ def test_the_owner_can_step_back_and_forward_and_a_new_change_drops_the_newer_ve
     draft_id = make(module)
     for index in range(2):
         monkeypatch.setattr(module, 'call_model', Model({**DRAFT, 'subject': f'Subject {index + 2}'}))
-        assert revise(client, draft_id, f'change {index + 2}', version=index + 1).status_code == 200
-    history = client.get(f'{BASE}/{draft_id}/history?profile=default').json()
-    assert history['current'] == 3 and [(v['version'], v['change']) for v in history['versions']] == [(1, ''), (2, 'change 2'), (3, 'change 3')]
+        changed = revise(client, draft_id, f'change {index + 2}', version=index + 1)
+        assert changed.status_code == 200 and changed.json()['version'] == index + 2
     step = lambda n: client.post(f'{BASE}/{draft_id}/select?profile=default', json={'version': n})
     back = step(2).json()
     assert (back['version'], back['subject'], back['versions']) == (2, 'Subject 2', 3)
@@ -101,7 +100,7 @@ def test_the_owner_can_step_back_and_forward_and_a_new_change_drops_the_newer_ve
     monkeypatch.setattr(module, 'call_model', Model({**DRAFT, 'subject': 'Subject new'}))
     forked = revise(client, draft_id, 'another way', version=1).json()
     assert (forked['version'], forked['versions']) == (4, 2)
-    assert [v['version'] for v in client.get(f'{BASE}/{draft_id}/history?profile=default').json()['versions']] == [1, 4]
+    assert step(1).status_code == 200 and step(4).status_code == 200 and step(2).status_code == 404
 
 
 def test_only_the_last_twenty_versions_are_kept(drafts, monkeypatch):
@@ -111,7 +110,8 @@ def test_only_the_last_twenty_versions_are_kept(drafts, monkeypatch):
         monkeypatch.setattr(module, 'call_model', Model({**DRAFT, 'subject': f'S{index}'}))
         card = revise(client, draft_id, f'c{index}', version=index + 1).json()
     assert (card['version'], card['versions']) == (25, 20)
-    assert client.get(f'{BASE}/{draft_id}/history?profile=default').json()['versions'][0]['version'] == 6
+    step = lambda n: client.post(f'{BASE}/{draft_id}/select?profile=default', json={'version': n})
+    assert step(5).status_code == 404 and step(6).status_code == 200
 
 
 def test_text_in_the_draft_cannot_change_who_the_email_goes_to(drafts, monkeypatch):

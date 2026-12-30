@@ -19,13 +19,8 @@ import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.draw.drawWithContent
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Rect
-import androidx.compose.ui.graphics.ColorFilter
-import androidx.compose.ui.graphics.ColorMatrix
-import androidx.compose.ui.graphics.Paint
-import androidx.compose.ui.graphics.drawscope.drawIntoCanvas
 import androidx.compose.ui.graphics.luminance
 import androidx.compose.ui.graphics.toArgb
 import androidx.compose.ui.graphics.nativeCanvas
@@ -113,8 +108,10 @@ fun dustGlow(mood: BeaconDustMood): Float = when (mood) {
  */
 @Composable fun rememberBeaconClock(motion: Boolean): FloatState {
     val clock = remember { mutableFloatStateOf(0f) }
-    LaunchedEffect(motion) {
+    val covered = LocalCovered.current
+    LaunchedEffect(motion, covered) {
         if (!motion) { clock.floatValue = 0f; return@LaunchedEffect }
+        if (covered) return@LaunchedEffect
         var last = withInfiniteAnimationFrameNanos { it }
         while (true) {
             val now = withInfiniteAnimationFrameNanos { it }
@@ -132,27 +129,6 @@ fun dustGlow(mood: BeaconDustMood): Float = when (mood) {
 internal fun frameSeconds(gapNanos: Long): Float = if (gapNanos <= 0L || gapNanos > FRAME_PAUSE_NANOS) 0f else gapNanos / 1e9f
 
 private const val FRAME_PAUSE_NANOS = 500_000_000L
-
-/**
- * Recolours whatever it wraps in Beacon gold, keeping its light and shade. The live band uses it on the app's call dust, so the
- * overlay's call is gold in every state while the call screen in the app keeps its own colours.
- */
-fun Modifier.beaconGold(dark: Boolean): Modifier = drawWithContent {
-    drawIntoCanvas { canvas ->
-        canvas.saveLayer(Rect(Offset.Zero, size), if (dark) GoldOnDark else GoldOnLight)
-        drawContent()
-        canvas.restore()
-    }
-}
-
-/** Luminance to gold: bright specks turn pale champagne, mid tones rich gold, the haze deep amber. */
-private fun goldPaint(r: Float, g: Float, b: Float, alpha: Float) = Paint().apply {
-    fun row(k: Float) = floatArrayOf(.2126f * k, .7152f * k, .0722f * k, 0f, 0f)
-    colorFilter = ColorFilter.colorMatrix(ColorMatrix(row(r) + row(g) + row(b) + floatArrayOf(0f, 0f, 0f, alpha, 0f)))
-}
-private val GoldOnDark = goldPaint(1.3f, .98f, .5f, 1f)
-// On a light glass the dust is drawn darker and a little denser, so amber reads on cream.
-private val GoldOnLight = goldPaint(.95f, .6f, .18f, 1.3f)
 
 /** Where the pill sits before it is measured: 16 dp from the sides, 64 dp high, above the gesture bar. */
 private fun defaultPill(w: Float, h: Float, density: Float) = Rect(16f * density, h - 112f * density, w - 16f * density, h - 48f * density)

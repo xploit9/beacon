@@ -2,6 +2,7 @@ package dev.hermes.android
 
 import androidx.activity.ComponentActivity
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.ui.text.input.TextFieldValue
 import androidx.compose.ui.test.*
 import androidx.compose.ui.test.junit4.createAndroidComposeRule
 import androidx.datastore.preferences.core.edit
@@ -129,7 +130,7 @@ class LostReplyChoiceUiTest {
         compose.onNodeWithText("Your waiting message hasn't been sent.").assertIsDisplayed()
         compose.onNodeWithTag("lost-reply-send").assertTextEquals("Send it")
         compose.onAllNodesWithTag("transcript-status").assertCountEquals(0)
-        compose.onNodeWithTag("queue-text:${waiting.id}").assertTextEquals("Send this after the restart")
+        compose.onNodeWithTag("queue-text:${waiting.id}", useUnmergedTree = true).assertTextEquals("Send this after the restart")
         // The owner's Send: the lost reply goes with its own generation, then the waiting message is sent, and the choice goes away.
         compose.onNodeWithTag("lost-reply-send").performClick()
         compose.waitUntil(15_000) { fixture.resolvedLost.toList() == listOf("lost-a") }
@@ -270,11 +271,10 @@ class LostReplyChoiceUiTest {
         fixture.emitNativeEvent("message.start", JSONObject())
         compose.waitUntil(15_000) { vm.chat.value.messages.any { it.role == "user" && it.text == follower } }
         compose.waitForIdle()
-        // The read answered before the claim lands now (as an unguarded saved-chat read does). renderSession's last four parameters keep their defaults
-        // (no recovery check, no admission, mark ready, any selection); the Continuation is the tenth.
-        val render = BeaconViewModel::class.java.declaredMethods.first { it.name == "renderSession" && it.parameterTypes.size == 10 }.apply { isAccessible = true }
+        // The read answered before the claim lands now (as an unguarded saved-chat read does).
+        val render = BeaconViewModel::class.java.declaredMethods.first { it.name == "renderSession" && it.parameterTypes.size == 11 }.apply { isAccessible = true }
         runBlocking(kotlinx.coroutines.Dispatchers.Main) {
-            kotlin.coroutines.intrinsics.suspendCoroutineUninterceptedOrReturn<Any?> { cont -> render.invoke(vm, beforeClaim, chat, null, false, "", null, null, true, null, cont) }
+            kotlin.coroutines.intrinsics.suspendCoroutineUninterceptedOrReturn<Any?> { cont -> render.invoke(vm, beforeClaim, chat, null, false, "", null, null, true, null, false, cont) }
         }
         compose.waitForIdle()
         val followedDuring = vm.chat.value.streamId
@@ -313,9 +313,9 @@ class LostReplyChoiceUiTest {
         val session = response.optJSONObject("session") ?: response
         session.put("messages", JSONArray().put(json("role" to "assistant", "text" to text)))
         val revision = BeaconViewModel::class.java.getDeclaredField("chatHistoryRevision").apply { isAccessible = true }.getLong(vm)
-        val render = BeaconViewModel::class.java.declaredMethods.first { it.name == "renderSession" && it.parameterTypes.size == 10 }.apply { isAccessible = true }
+        val render = BeaconViewModel::class.java.declaredMethods.first { it.name == "renderSession" && it.parameterTypes.size == 11 }.apply { isAccessible = true }
         runBlocking(kotlinx.coroutines.Dispatchers.Main) {
-            kotlin.coroutines.intrinsics.suspendCoroutineUninterceptedOrReturn<Any?> { cont -> render.invoke(vm, response, scope, revision, false, "", null, null, true, null, cont) }
+            kotlin.coroutines.intrinsics.suspendCoroutineUninterceptedOrReturn<Any?> { cont -> render.invoke(vm, response, scope, revision, false, "", null, null, true, null, true, cont) }
         }
         assertEquals("an explicit-revision render shows the decoded messages", 1, vm.chat.value.messages.count { it.text == text })
     }
@@ -332,10 +332,10 @@ class LostReplyChoiceUiTest {
         }
         val older = response("Older projection", "o".repeat(8_000_000))
         val newer = response("Newer projection", "")
-        val render = BeaconViewModel::class.java.declaredMethods.first { it.name == "renderSession" && it.parameterTypes.size == 10 }.apply { isAccessible = true }
+        val render = BeaconViewModel::class.java.declaredMethods.first { it.name == "renderSession" && it.parameterTypes.size == 11 }.apply { isAccessible = true }
         suspend fun renderNow(value: JSONObject) {
             kotlin.coroutines.intrinsics.suspendCoroutineUninterceptedOrReturn<Unit> { cont ->
-                render.invoke(vm, value, scope, null, false, "", null, null, true, null, cont)
+                render.invoke(vm, value, scope, null, false, "", null, null, true, null, true, cont)
             }
         }
         val jobs = kotlinx.coroutines.CoroutineScope(kotlinx.coroutines.Dispatchers.Main)
@@ -386,11 +386,11 @@ class LostReplyChoiceUiTest {
     }
 
     /** rules24 (b): the follower's turn ends as Hermes ends one: its reply saved, the admission terminal, the done event with the proof. */
-    private fun followerEnds(fixture: NativeExperienceFixture, follower: String, answer: String, admission: String) {
+    private fun followerEnds(fixture: NativeExperienceFixture, follower: String, answer: String, admission: String, thought: String = "") {
         val rows = fixture.sessions.getValue("chat-b").getJSONArray("messages")
         val userRow = (0 until rows.length()).map(rows::getJSONObject).last { it.string("role") == "user" && it.string("text") == follower }
         val userRowId = userRow.opt("row_id") ?: userRow.opt("id")
-        rows.put(json("id" to 9102, "role" to "assistant", "text" to answer))
+        rows.put(json("id" to 9102, "role" to "assistant", "text" to answer, "reasoning" to thought))
         fixture.setCanonicalAdmission(admission, "terminal", "completed")
         fixture.emitNativeEvent("message.complete", json("text" to answer, "admission_id" to admission, "status" to "completed",
             "persisted_turn" to json("complete" to true, "user_row_id" to userRowId, "user_row_ids" to JSONArray(listOf(userRowId)),
@@ -429,6 +429,40 @@ class LostReplyChoiceUiTest {
         Thread.sleep(6_000); compose.waitForIdle()
         assertAnsweredOnce(vm, answer, "followedDuring='$followedDuring'")
         assertEquals("the reply stays followed while it streams", "chat-b", followedDuring)
+    }
+
+    /** Row 344: how long a reply was thought about is saved with the chat, so it is still said when only the saved copy is left, as after a new start. */
+    @Test fun aReplysThinkingTimeIsReadBackFromTheSavedChat() = withFixture { vm, fixture, _ ->
+        val follower = "Synthetic follower behind the lost reply"
+        val answer = "Synthetic answer to the follower"
+        val chat = fixture.scope.session("chat-b")
+        val admission = followerStreaming(vm, fixture, follower)
+        // Heard as it comes: a thought sent again after a gap has no time.
+        compose.waitUntil(15_000) { fixture.liveRoutedToCollector() }
+        compose.waitForIdle()
+        fixture.emitNativeEvent("reasoning.delta", json("text" to "Synthetic follower reasoning"))
+        compose.waitUntil(15_000) { vm.chat.value.liveReasoning.isNotBlank() }
+        Thread.sleep(2_200)
+        fixture.emitNativeEvent("message.delta", json("text" to answer))
+        compose.waitUntil(15_000) { vm.chat.value.liveText.contains(answer) }
+        followerEnds(fixture, follower, answer, admission, thought = "Synthetic follower reasoning")
+        compose.waitUntil(20_000) { vm.chat.value.streamId.isBlank() && vm.chat.value.messages.any { it.role == "assistant" && it.text == answer } }
+        assertNotNull("the open chat says it at once", vm.chat.value.reasoningSeconds("9102"))
+        compose.waitUntil(10_000) { runBlocking { app.cache.read(chat, "session") }?.let(::JSONObject)?.has(REASONING_SECONDS) == true }
+        // A question from another device: the chat's watch saves Hermes' newer rows, and the time stays beside them.
+        fixture.sessions.getValue("chat-b").getJSONArray("messages").put(json("id" to 9103, "role" to "user", "text" to "Synthetic question from elsewhere"))
+        compose.waitUntil(40_000) { runBlocking { app.cache.read(chat, "session") }.orEmpty().contains("Synthetic question from elsewhere") }
+        assertTrue("the watch's save keeps the time", JSONObject(requireNotNull(runBlocking { app.cache.read(chat, "session") })).has(REASONING_SECONDS))
+        // Nothing of the chat is left in memory: it opens from the phone's saved copy, then from Hermes, who names no time.
+        compose.runOnIdle { vm.selectSession("chat-a") }
+        compose.waitUntil(15_000) { vm.chat.value.sessionId == "chat-a" && vm.chat.value.projectionReady }
+        (BeaconViewModel::class.java.getDeclaredField("shownChats").apply { isAccessible = true }.get(vm) as MutableMap<*, *>).let { shown -> compose.runOnIdle { shown.clear() } }
+        app.cache.forgetRecentSession(chat)
+        compose.runOnIdle { vm.selectSession("chat-b") }
+        compose.waitUntil(15_000) { vm.chat.value.sessionId == "chat-b" && vm.chat.value.projectionReady }
+        val seconds = requireNotNull(vm.chat.value.reasoningSeconds("9102")) { "the saved chat brought no time" }
+        assertTrue("about two seconds, was $seconds", seconds in 2..15)
+        compose.waitUntil(10_000) { compose.onAllNodesWithText("Thought for $seconds s", useUnmergedTree = true).fetchSemanticsNodes().isNotEmpty() }
     }
 
     /** rules24 (b): a live copy left with no stream bound once the turn ended is dropped at once: the saved chat holds that turn's end. */
@@ -617,6 +651,321 @@ class LostReplyChoiceUiTest {
         assertTrue(fixture.resolvedLost.isEmpty())
         assertTrue("the mark stays while Hermes holds it", "${fixture.scope.profile}:chat-b" in vm.ui.value.lostChats)
         assertTrue(fixture.requests.none { it.string("method") in setOf("session.resume", "session.create", "prompt.submit") })
+    }
+
+    /** Hermes 1.1.0 restores a clarify question from a lost turn: open shows the question and closes nothing; its answer closes the turn once. */
+    @Test fun openingAChatWithARestoredQuestionShowsItAndAnAcceptedAnswerClosesTheLostTurn() = withFixture { vm, fixture, _ ->
+        val id = "restored-question"
+        fixture.lostPending = lost(generation = 7)
+        fixture.lostChats = mapOf("chat-b" to 0)
+        fixture.lostRestored = true
+        fixture.canonicalOpenPrompts += json("kind" to "clarify", "prompt_id" to id, "execution_generation" to 7,
+            "question" to "Deploy where?", "choices" to JSONArray().put("staging").put("prod"), "multi_select" to false, "restored" to true)
+        compose.runOnIdle { vm.selectSession("chat-b") }
+        compose.waitUntil(20_000) { vm.chat.value.sessionId == "chat-b" && vm.chat.value.clarification?.string("clarify_id") == id }
+        assertTrue("opening a restored question closes nothing", fixture.resolvedLost.isEmpty())
+        assertFalse("the question, not the lost-reply choice, is shown", vm.chat.value.lostWaiting)
+        CardMoveProbe.waitToSettle(compose, "staging")
+        compose.onNodeWithText("staging").performScrollTo().performClick()
+        compose.waitUntil(20_000) { fixture.respondedPrompts.singleOrNull() == (id to "staging") }
+        compose.waitUntil(20_000) { fixture.resolvedLost.toList() == listOf("lost-a") }
+        compose.waitUntil(15_000) { vm.chat.value.clarification == null }
+        assertEquals(1, fixture.requests.count { it.string("method") == "clarify.respond" })
+        assertEquals(1, fixture.requests.count { it.string("method") == "prompt.resolve_unknown" })
+        // Hermes' answer to the close takes the mark off, a moment after the request is seen here.
+        compose.waitUntil(5_000) { "default:chat-b" !in vm.ui.value.lostChats }
+    }
+
+    /** r32: a card the restart left on screen is replaced by Hermes' restored question; no lost-reply choice is shown, and its answer closes the turn once. */
+    @Test fun aRestoredQuestionReplacesTheCardTheRestartLeftAndIsAnsweredWithoutTheLostChoice() = withFixture { vm, fixture, _ ->
+        val id = "restored-on-screen"
+        val connection = fixture.scope.session("chat-b")
+        compose.runOnIdle { vm.selectSession("chat-b") }
+        compose.waitUntil(20_000) { vm.chat.value.sessionId == "chat-b" && vm.chat.value.projectionReady }
+        compose.waitForIdle()
+        val old = json("kind" to "clarify", "prompt_id" to id, "clarify_id" to id, "execution_generation" to 7,
+            "question" to "Deploy where?", "choices" to JSONArray().put("staging").put("prod"), "multi_select" to false)
+        compose.runOnIdle { flow<ChatState>(vm, "_chat").value = vm.chat.value.copy(clarification = old) }
+        fixture.lostPending = lost(generation = 7)
+        fixture.lostChats = mapOf("chat-b" to 0)
+        fixture.lostRestored = true
+        fixture.canonicalOpenPrompts += json("kind" to "clarify", "prompt_id" to id, "execution_generation" to 7,
+            "question" to "Deploy where?", "choices" to JSONArray().put("staging").put("prod"), "multi_select" to false, "restored" to true)
+        compose.runOnIdle { look(vm, connection) }
+        compose.waitUntil(20_000) { vm.chat.value.clarification?.opt("restored") == true }
+        assertFalse("Hermes' restored question is not the lost-reply choice", vm.chat.value.lostWaiting)
+        compose.onAllNodesWithTag("lost-reply-choice").assertCountEquals(0)
+        compose.onAllNodesWithText("Deploy where?").assertCountEquals(1)
+        CardMoveProbe.waitToSettle(compose, "staging")
+        compose.onNodeWithText("staging").performScrollTo().performClick()
+        compose.waitUntil(20_000) { fixture.respondedPrompts.singleOrNull() == (id to "staging") }
+        compose.waitUntil(20_000) { fixture.resolvedLost.toList() == listOf("lost-a") }
+        compose.waitUntil(15_000) { vm.chat.value.clarification == null }
+        assertEquals(1, fixture.requests.count { it.string("method") == "clarify.respond" })
+        assertEquals(1, fixture.requests.count { it.string("method") == "prompt.resolve_unknown" })
+    }
+
+    /** r32: two restored questions: the first answer leaves the lost turn for the second, and only the last closes it. */
+    @Test fun twoRestoredQuestionsCloseTheLostTurnOnlyAfterBothAreAnswered() = withFixture { vm, fixture, _ ->
+        val first = "restored-first"
+        val second = "restored-second"
+        fixture.lostPending = lost(generation = 7)
+        fixture.lostChats = mapOf("chat-b" to 0)
+        fixture.lostRestored = true
+        fixture.canonicalOpenPrompts += json("kind" to "clarify", "prompt_id" to first, "execution_generation" to 7,
+            "question" to "First question?", "choices" to JSONArray().put("yes"), "multi_select" to false, "restored" to true)
+        fixture.canonicalOpenPrompts += json("kind" to "clarify", "prompt_id" to second, "execution_generation" to 7,
+            "question" to "Second question?", "choices" to JSONArray().put("no"), "multi_select" to false, "restored" to true)
+        compose.runOnIdle { vm.selectSession("chat-b") }
+        compose.waitUntil(20_000) { vm.chat.value.sessionId == "chat-b" && vm.chat.value.clarification?.string("clarify_id") == first }
+        assertTrue("opening closes nothing", fixture.resolvedLost.isEmpty())
+        CardMoveProbe.waitToSettle(compose, "yes")
+        compose.onNodeWithText("yes").performScrollTo().performClick()
+        compose.waitUntil(20_000) { fixture.respondedPrompts.singleOrNull() == (first to "yes") }
+        compose.waitUntil(20_000) { vm.chat.value.clarification?.string("clarify_id") == second }
+        assertTrue("the lost turn stays for the second restored question", fixture.resolvedLost.isEmpty())
+        assertFalse(vm.chat.value.lostWaiting)
+        CardMoveProbe.waitToSettle(compose, "no")
+        compose.onNodeWithText("no").performScrollTo().performClick()
+        compose.waitUntil(20_000) { fixture.respondedPrompts.size == 2 }
+        compose.waitUntil(20_000) { fixture.resolvedLost.toList() == listOf("lost-a") }
+        compose.waitUntil(15_000) { vm.chat.value.clarification == null }
+        assertEquals(1, fixture.requests.count { it.string("method") == "prompt.resolve_unknown" })
+        assertEquals(2, fixture.requests.count { it.string("method") == "clarify.respond" })
+    }
+
+    /** r32: a restored question whose answer Hermes refuses (stale_generation) closes nothing, looks again for the lost choice, and keeps the owner's typed words. */
+    @Test fun aRefusedRestoredQuestionLooksAgainAndKeepsTheTypedWords() = withFixture { vm, fixture, scope ->
+        val id = "restored-refused"
+        val waiting = QueuedMessage("Send this after the restart")
+        runBlocking { app.cache.write(scope, "draft", Draft(queued = listOf(waiting)).encode(), protected = true) }
+        compose.runOnIdle { flow<ChatState>(vm, "_chat").value = vm.chat.value.copy(queued = listOf(waiting)) }
+        fixture.lostPending = lost(generation = 7)
+        fixture.lostChats = mapOf("chat-a" to 0)
+        fixture.lostRestored = true
+        fixture.canonicalOpenPrompts += json("kind" to "clarify", "prompt_id" to id, "execution_generation" to 7,
+            "question" to "Deploy where?", "choices" to JSONArray(), "multi_select" to false, "restored" to true)
+        compose.runOnIdle { look(vm, scope) }
+        compose.waitUntil(20_000) { vm.chat.value.clarification?.string("clarify_id") == id && vm.chat.value.clarification?.opt("restored") == true }
+        assertFalse(vm.chat.value.lostWaiting)
+        compose.onNodeWithText("Your answer").performScrollTo().performTextInput("Deploy the staging build")
+        fixture.expireCanonicalAnswer = true
+        try {
+            CardMoveProbe.waitToSettle(compose, "Continue")
+            compose.onNodeWithText("Continue").performScrollTo().performClick()
+            compose.waitUntil(20_000) { vm.chat.value.lostWaiting }
+            compose.waitUntil(15_000) { vm.chat.value.clarification == null }
+            assertTrue("a refused restored answer closes nothing", fixture.resolvedLost.isEmpty())
+            compose.onNodeWithTag("lost-reply-choice").assertIsDisplayed()
+            compose.onAllNodesWithText("Deploy where?").assertCountEquals(0)
+            assertEquals("the words typed as the answer are kept", "Deploy the staging build", vm.composer.value.text)
+            assertEquals(1, fixture.requests.count { it.string("method") == "clarify.respond" })
+        } finally { fixture.expireCanonicalAnswer = false }
+    }
+
+    /** r32: a restored question past its deadline is already gone when its answer is tapped: the lost choice comes and the typed words stay. */
+    @Test fun aRestoredQuestionPastItsDeadlineLeavesTheLostChoiceAndKeepsTheTypedWords() = withFixture { vm, fixture, scope ->
+        val id = "restored-expired"
+        val waiting = QueuedMessage("Send this after the restart")
+        runBlocking { app.cache.write(scope, "draft", Draft(queued = listOf(waiting)).encode(), protected = true) }
+        compose.runOnIdle { flow<ChatState>(vm, "_chat").value = vm.chat.value.copy(queued = listOf(waiting)) }
+        fixture.lostPending = lost(generation = 7)
+        fixture.lostChats = mapOf("chat-a" to 0)
+        fixture.lostRestored = true
+        fixture.canonicalOpenPrompts += json("kind" to "clarify", "prompt_id" to id, "execution_generation" to 7,
+            "question" to "Deploy where?", "choices" to JSONArray(), "multi_select" to false, "restored" to true)
+        compose.runOnIdle { look(vm, scope) }
+        compose.waitUntil(20_000) { vm.chat.value.clarification?.string("clarify_id") == id && vm.chat.value.clarification?.opt("restored") == true }
+        compose.onNodeWithText("Your answer").performScrollTo().performTextInput("Deploy the staging build")
+        fixture.canonicalOpenPrompts.clear()
+        CardMoveProbe.waitToSettle(compose, "Continue")
+        compose.onNodeWithText("Continue").performScrollTo().performClick()
+        compose.waitUntil(20_000) { vm.chat.value.lostWaiting }
+        compose.waitUntil(15_000) { vm.chat.value.clarification == null }
+        assertTrue("a question past its deadline closes nothing", fixture.resolvedLost.isEmpty())
+        compose.onNodeWithTag("lost-reply-choice").assertIsDisplayed()
+        compose.onAllNodesWithText("Deploy where?").assertCountEquals(0)
+        assertEquals("the words typed as the answer are kept", "Deploy the staging build", vm.composer.value.text)
+    }
+
+    /** r32b: a restored question carries only the seconds left; when they run out with no tap, its card goes, the lost choice stays and nothing is closed. */
+    @Test fun aRestoredQuestionWhoseSecondsRunOutLeavesTheLostChoice() = withFixture { vm, fixture, scope ->
+        val id = "restored-deadline"
+        val waiting = QueuedMessage("Send this after the restart")
+        runBlocking { app.cache.write(scope, "draft", Draft(queued = listOf(waiting)).encode(), protected = true) }
+        compose.runOnIdle { flow<ChatState>(vm, "_chat").value = vm.chat.value.copy(queued = listOf(waiting)) }
+        fixture.lostPending = lost(generation = 7)
+        fixture.lostChats = mapOf("chat-a" to 0)
+        fixture.lostRestored = true
+        fixture.canonicalOpenPrompts += json("kind" to "clarify", "prompt_id" to id, "execution_generation" to 7,
+            "question" to "Deploy where?", "choices" to JSONArray().put("staging"), "multi_select" to false,
+            "restored" to true, "remaining_s" to 3.0)
+        compose.runOnIdle { look(vm, scope) }
+        compose.waitUntil(20_000) { vm.chat.value.clarification?.string("clarify_id") == id && vm.chat.value.clarification?.opt("restored") == true }
+        assertFalse(vm.chat.value.lostWaiting)
+        assertEquals("the phone counts down from the seconds left", 3.0, vm.chat.value.clarification!!.getDouble("timeout_s"), 0.0)
+        // Hermes lets the question go at its own deadline; the phone's countdown ends the card with no tap.
+        fixture.canonicalOpenPrompts.clear()
+        compose.waitUntil(15_000) { vm.chat.value.clarification == null && vm.chat.value.lostWaiting }
+        compose.onNodeWithTag("lost-reply-choice").assertIsDisplayed()
+        compose.onAllNodesWithText("Deploy where?").assertCountEquals(0)
+        assertTrue("a question past its deadline closes nothing", fixture.resolvedLost.isEmpty())
+    }
+
+    /** r32b: a send or drain that finds a restored question asks for its card when none shows, instead of leaving neither card nor choice. */
+    @Test fun aSendIntoAChatWhoseLostReplyHoldsARestoredQuestionBringsTheQuestion() = withFixture { vm, fixture, _ ->
+        val id = "restored-after-open"
+        fixture.lostPending = lost(generation = 7)
+        fixture.lostChats = mapOf("chat-b" to 1)
+        fixture.lostRestored = true
+        compose.runOnIdle { vm.selectSession("chat-b") }
+        compose.waitUntil(15_000) { vm.chat.value.sessionId == "chat-b" && vm.chat.value.lostWaiting }
+        fixture.canonicalOpenPrompts += json("kind" to "clarify", "prompt_id" to id, "execution_generation" to 7,
+            "question" to "Deploy where?", "choices" to JSONArray().put("staging"), "multi_select" to false,
+            "restored" to true, "remaining_s" to 100.0)
+        compose.onNodeWithTag("message-input").performClick().performTextInput("Another one after the restart")
+        compose.onNodeWithTag("message-send").performClick()
+        compose.waitUntil(20_000) { vm.chat.value.clarification?.string("clarify_id") == id && !vm.chat.value.lostWaiting }
+        compose.onNodeWithText("Deploy where?").assertIsDisplayed()
+        compose.onAllNodesWithTag("lost-reply-choice").assertCountEquals(0)
+        assertTrue("the restored question closes nothing", fixture.resolvedLost.isEmpty())
+    }
+
+    /** r32b: words typed as a restored question's answer go behind the draft already in the box, like the answer's own line. */
+    @Test fun aRefusedRestoredQuestionKeepsTheTypedWordsBehindTheDraft() = withFixture { vm, fixture, scope ->
+        val id = "restored-behind-draft"
+        val waiting = QueuedMessage("Send this after the restart")
+        runBlocking { app.cache.write(scope, "draft", Draft(queued = listOf(waiting)).encode(), protected = true) }
+        compose.runOnIdle { flow<ChatState>(vm, "_chat").value = vm.chat.value.copy(queued = listOf(waiting)) }
+        fixture.lostPending = lost(generation = 7)
+        fixture.lostChats = mapOf("chat-a" to 0)
+        fixture.lostRestored = true
+        fixture.canonicalOpenPrompts += json("kind" to "clarify", "prompt_id" to id, "execution_generation" to 7,
+            "question" to "Deploy where?", "choices" to JSONArray(), "multi_select" to false, "restored" to true, "remaining_s" to 100.0)
+        compose.runOnIdle { look(vm, scope) }
+        compose.waitUntil(20_000) { vm.chat.value.clarification?.string("clarify_id") == id && vm.chat.value.clarification?.opt("restored") == true }
+        compose.runOnIdle { vm.composer(TextFieldValue("Draft in the box")) }
+        compose.onNodeWithText("Your answer").performScrollTo().performTextInput("Deploy the staging build")
+        fixture.expireCanonicalAnswer = true
+        try {
+            CardMoveProbe.waitToSettle(compose, "Continue")
+            compose.onNodeWithText("Continue").performScrollTo().performClick()
+            compose.waitUntil(20_000) { vm.chat.value.lostWaiting }
+            compose.waitUntil(15_000) { vm.chat.value.clarification == null }
+            assertTrue("a refused restored answer closes nothing", fixture.resolvedLost.isEmpty())
+            compose.onNodeWithTag("lost-reply-choice").assertIsDisplayed()
+            assertEquals("the answer's words go behind the draft", "Draft in the box\n\nDeploy the staging build", vm.composer.value.text)
+        } finally { fixture.expireCanonicalAnswer = false }
+    }
+
+    /** Audit 27 S1: another device answered it or its time ran out, and Hermes now says "lost": card and line are never on screen together. */
+    @Test fun aRestoredQuestionHermesNoLongerHoldsLeavesWithTheWordThatBringsTheLostChoice() = withFixture { vm, fixture, scope ->
+        val waiting = QueuedMessage("Send this after the restart")
+        runBlocking { app.cache.write(scope, "draft", Draft(queued = listOf(waiting)).encode(), protected = true) }
+        compose.runOnIdle { flow<ChatState>(vm, "_chat").value = vm.chat.value.copy(queued = listOf(waiting)) }
+        fixture.lostPending = lost(generation = 7)
+        fixture.lostChats = mapOf("chat-a" to 0)
+        fixture.lostRestored = true
+        fixture.canonicalOpenPrompts += json("kind" to "clarify", "prompt_id" to "restored-gone", "execution_generation" to 7,
+            "question" to "Deploy where?", "choices" to JSONArray().put("staging"), "multi_select" to false, "restored" to true, "remaining_s" to 100.0)
+        compose.runOnIdle { look(vm, scope) }
+        compose.waitUntil(20_000) { vm.chat.value.clarification?.opt("restored") == true }
+        val together = java.util.concurrent.atomic.AtomicBoolean()
+        val watch = kotlinx.coroutines.CoroutineScope(kotlinx.coroutines.Dispatchers.Unconfined).launch {
+            vm.chat.collect { if (it.lostWaiting && it.clarification?.opt("restored") == true) together.set(true) }
+        }
+        try {
+            fixture.canonicalOpenPrompts.clear()
+            fixture.lostRestored = false
+            compose.runOnIdle { look(vm, scope) }
+            compose.waitUntil(20_000) { vm.chat.value.lostWaiting }
+            compose.onNodeWithTag("lost-reply-choice").assertExists()
+            compose.onAllNodesWithText("Deploy where?").assertCountEquals(0)
+            assertFalse("the card stood beside the lost choice", together.get())
+        } finally { watch.cancel() }
+    }
+
+    /** Audit 28 S1: Hermes restores the question while its older word "lost" is on its way: the card comes back and stands alone. */
+    @Test fun aQuestionRestoredWhileTheWordLostIsOnItsWayComesBack() = withFixture { vm, fixture, scope ->
+        val waiting = QueuedMessage("Send this after the restart")
+        runBlocking { app.cache.write(scope, "draft", Draft(queued = listOf(waiting)).encode(), protected = true) }
+        compose.runOnIdle { flow<ChatState>(vm, "_chat").value = vm.chat.value.copy(queued = listOf(waiting)) }
+        fixture.lostPending = lost(generation = 7)
+        fixture.lostChats = mapOf("chat-a" to 0)
+        fixture.lostRestored = true
+        val card = json("kind" to "clarify", "prompt_id" to "restored-back", "execution_generation" to 7,
+            "question" to "Deploy where?", "choices" to JSONArray().put("staging"), "multi_select" to false, "restored" to true, "remaining_s" to 100.0)
+        fixture.canonicalOpenPrompts += card
+        compose.runOnIdle { look(vm, scope) }
+        compose.waitUntil(20_000) { vm.chat.value.clarification?.opt("restored") == true }
+        val dropped = java.util.concurrent.atomic.AtomicBoolean()
+        val watch = kotlinx.coroutines.CoroutineScope(kotlinx.coroutines.Dispatchers.Unconfined).launch { vm.chat.collect { if (it.lostWaiting) dropped.set(true) } }
+        try {
+            fixture.canonicalOpenPrompts.clear()
+            fixture.lostRestored = false
+            vm.afterLostTurnAnswerForTest = { fixture.lostRestored = true; fixture.canonicalOpenPrompts += card }
+            compose.runOnIdle { look(vm, scope) }
+            compose.waitUntil(20_000) { dropped.get() }
+            compose.waitUntil(20_000) { vm.chat.value.run { clarification?.opt("restored") == true && !lostWaiting } }
+            compose.onAllNodesWithText("Deploy where?").assertCountEquals(1)
+            compose.onNodeWithTag("lost-reply-choice").assertDoesNotExist()
+        } finally { vm.afterLostTurnAnswerForTest = null; watch.cancel() }
+    }
+
+    /** r32c S1: Stop's lost_waiting answer never puts the lost-choice line beside the restored question card. */
+    @Test fun aStopWhileARestoredQuestionShowsNeverPutsTheLostChoiceBesideIt() = withFixture { vm, fixture, scope ->
+        val id = "restored-stop"
+        val waiting = QueuedMessage("Send this after the restart")
+        runBlocking { app.cache.write(scope, "draft", Draft(queued = listOf(waiting)).encode(), protected = true) }
+        compose.runOnIdle { flow<ChatState>(vm, "_chat").value = vm.chat.value.copy(queued = listOf(waiting)) }
+        fixture.lostPending = lost(generation = 7)
+        fixture.lostChats = mapOf("chat-a" to 0)
+        fixture.lostRestored = true
+        fixture.canonicalOpenPrompts += json("kind" to "clarify", "prompt_id" to id, "execution_generation" to 7,
+            "question" to "Deploy where?", "choices" to JSONArray().put("staging"), "multi_select" to false,
+            "restored" to true, "remaining_s" to 100.0)
+        compose.runOnIdle { look(vm, scope) }
+        compose.waitUntil(20_000) { vm.chat.value.clarification?.string("clarify_id") == id && vm.chat.value.clarification?.opt("restored") == true }
+        assertFalse(vm.chat.value.lostWaiting)
+        compose.runOnIdle { vm.cancel() }
+        // Stop holds the waiting row behind the lost turn before it offers the lost_waiting choice.
+        compose.waitUntil(20_000) { vm.chat.value.queued.single().held.isNotBlank() }
+        compose.waitForIdle()
+        Thread.sleep(250)
+        compose.waitForIdle()
+        assertTrue("the restored card stays", vm.chat.value.clarification?.string("clarify_id") == id)
+        assertFalse("the lost choice never stands beside a restored card", vm.chat.value.lostWaiting)
+        compose.onAllNodesWithTag("lost-reply-choice").assertCountEquals(0)
+        compose.onNodeWithText("Deploy where?").assertIsDisplayed()
+        assertTrue("Stop on a lost_waiting turn closes nothing", fixture.resolvedLost.isEmpty())
+    }
+
+    /** r32c S4: a 503 keeps the restored question card with the words still in it and puts nothing in the box. */
+    @Test fun aTransientRefusalLeavesTheRestoredQuestionCardWithItsWordsAndTheBoxEmpty() = withFixture { vm, fixture, scope ->
+        val id = "restored-503"
+        val waiting = QueuedMessage("Send this after the restart")
+        runBlocking { app.cache.write(scope, "draft", Draft(queued = listOf(waiting)).encode(), protected = true) }
+        compose.runOnIdle { flow<ChatState>(vm, "_chat").value = vm.chat.value.copy(queued = listOf(waiting)) }
+        fixture.lostPending = lost(generation = 7)
+        fixture.lostChats = mapOf("chat-a" to 0)
+        fixture.lostRestored = true
+        fixture.canonicalOpenPrompts += json("kind" to "clarify", "prompt_id" to id, "execution_generation" to 7,
+            "question" to "Deploy where?", "choices" to JSONArray(), "multi_select" to false, "restored" to true, "remaining_s" to 100.0)
+        compose.runOnIdle { look(vm, scope) }
+        compose.waitUntil(20_000) { vm.chat.value.clarification?.string("clarify_id") == id && vm.chat.value.clarification?.opt("restored") == true }
+        compose.onNodeWithText("Your answer").performScrollTo().performTextInput("Deploy the staging build")
+        fixture.failCanonicalAnswer = 503 to "Synthetic unavailable"
+        CardMoveProbe.waitToSettle(compose, "Continue")
+        compose.onNodeWithText("Continue").performScrollTo().performClick()
+        compose.waitUntil(20_000) { fixture.requests.count { it.string("method") == "clarify.respond" } == 1 }
+        compose.waitForIdle()
+        assertEquals("the restored card stays", id, vm.chat.value.clarification?.string("clarify_id"))
+        compose.onNode(hasSetTextAction() and hasText("Deploy the staging build")).assertExists()
+        assertEquals("the box gets nothing on a transient refusal", "", vm.composer.value.text)
+        assertFalse("no lost choice stands beside the card", vm.chat.value.lostWaiting)
+        compose.onAllNodesWithTag("lost-reply-choice").assertCountEquals(0)
+        assertTrue("a transient refusal closes nothing", fixture.resolvedLost.isEmpty())
+        assertTrue("Hermes answered nothing", fixture.respondedPrompts.isEmpty())
     }
 
     /** Follow-up 4: a bot read never clears the chat list's marks of the same profile, and a profile's other lost chat does not mark its bot. */

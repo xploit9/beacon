@@ -22,7 +22,9 @@ internal class NativeVoiceVisual(private val clock: () -> Long = { System.nanoTi
     @Synchronized fun current(): Frame? = latest?.takeIf(::permits)
     @Synchronized fun active(): Boolean = evidence.ticket() != null
     @Synchronized fun permits(frame: Frame): Boolean =
-        clock() - frame.at in 0..5000 && evidence.permits(frame.ticket) && frame.permitted()
+        clock() - frame.at in 0..5000 && stillShared(frame)
+    /** Whether the owner still shares this frame; unlike [permits], its age is not asked. */
+    @Synchronized fun stillShared(frame: Frame): Boolean = evidence.permits(frame.ticket) && frame.permitted()
     @Synchronized fun confirmed(frame: Frame): JSONObject? = evidence.sent(frame.ticket, clock())
     @Synchronized fun snapshot(): JSONObject = evidence.snapshot(clock())
     @Synchronized fun clear() { latest = null }

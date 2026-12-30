@@ -50,6 +50,18 @@ def test_save_empty_unicode_and_other_document_untouched(native_home):
     assert user.read_text(encoding='utf-8') == 'User preferences'
 
 
+def test_a_crlf_draft_saves_like_hermes_own_writer(native_home):
+    from utils import atomic_write_text
+    root = native_home
+    path = root / 'memories' / 'MEMORY.md'
+    atomic_write_text(path, 'One\nTwo')
+    expected = path.read_bytes()
+    before = api.documents(root)['documents'][0]
+    for _ in range(2):
+        before = api.update(root, {'target': 'memory', 'content': before['content'], 'revision': before['revision']})['document']
+    assert path.read_bytes() == expected
+
+
 def test_first_save_creates_missing_memories_directory(native_home):
     root=native_home;directory=root/'memories';directory.rmdir()
     before=api.documents(root)['documents'][0]

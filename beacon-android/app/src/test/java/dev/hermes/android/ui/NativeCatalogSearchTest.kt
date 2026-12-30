@@ -4,12 +4,10 @@ import org.junit.Assert.*
 import org.junit.Test
 
 class NativeCatalogSearchTest {
-    @Test fun duplicateModelIdsHaveNoSubtitleAndLongReasoningLevelsHaveSpecificCopy() {
+    @Test fun duplicateModelIdsHaveNoSubtitleAndReasoningLevelsUseHermesNames() {
         assertEquals("", modelSubtitle("model-1", "model-1"))
         assertEquals("model-1", modelSubtitle("Friendly model", "model-1"))
-        assertEquals("Extra high", reasoningLevelLabel("xhigh"))
-        assertTrue(reasoningLevelDescription("xhigh").contains("difficult"))
-        assertEquals("Thinks as long as it needs", reasoningLevelDescription("max"))
+        assertEquals("XHigh", reasoningLevelLabel("xhigh"))
     }
     @Test fun providerAndVisibleModelFieldsDefineResultsAndEmptyState() {
         val rows = listOf(Triple("Configured provider", "model-1", "Friendly model"))

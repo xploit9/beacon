@@ -2,6 +2,9 @@ package dev.hermes.android.data
 
 import org.json.JSONObject
 
+internal fun editorSaveError(readOnly: Boolean): String =
+    if (readOnly) "This file can't be edited here." else "Couldn't confirm the save. Your edit is kept."
+
 internal data class RestoredEditorDraft(val text: String, val base: String, val start: Int, val end: Int, val reviewRequired: Boolean)
 
 /** A recovered edit keeps the version it was based on; a fresh read cannot silently rebase it. */

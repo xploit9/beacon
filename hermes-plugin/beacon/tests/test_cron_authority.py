@@ -15,7 +15,7 @@ def install_cron_context(api, cfg, tmp_path, monkeypatch, sessions):
         _profile_home=lambda profile: tmp_path,
         _profile_db=lambda scope: nullcontext(rows),
     )
-    monkeypatch.setitem(sys.modules, 'hermes_constants', SimpleNamespace(get_hermes_home=lambda: tmp_path))
+    monkeypatch.setitem(sys.modules, 'hermes_constants', SimpleNamespace(get_hermes_home=lambda: tmp_path, get_process_hermes_home=lambda: tmp_path))
     monkeypatch.setitem(sys.modules, 'hermes_state_keys', SimpleNamespace(CRON_PRINCIPAL_ID='cron-owner'))
     monkeypatch.setitem(sys.modules, 'tui_gateway', SimpleNamespace(server=server))
     monkeypatch.setattr(plugin, 'mobile', api.mobile)

@@ -36,6 +36,16 @@ class PerfAppHistoryAllTest {
         assertEquals("the order used is reported, so a caller with no list of its own can still name the profiles", listOf("default", "work"), read.profiles)
     }
 
+    @Test fun aRepeatedProfileKeepsItsOrderAndIndependentRowsAndCountsEverySlot() {
+        val body = """{"profiles":{"work":{"sessions":[null,{"id":"w-1","profile":"elsewhere","tags":["one"]}]}}}"""
+        val read = historyAllOutcome(200, body, listOf("work", "work"), "") as HistoryAllRead.Rows
+        assertEquals(mapOf("work" to 2), read.counts)
+        assertEquals(listOf("work", "work"), read.rows.map { it.string("profile") })
+        read.rows.first().put("id", "changed").getJSONArray("tags").put("two")
+        assertEquals("w-1", read.rows.last().string("id"))
+        assertEquals(1, read.rows.last().getJSONArray("tags").length())
+    }
+
     @Test fun aProfileThePluginDidNotAnswerAddsNoRowsAndIsNamed() {
         val partial = """{"profiles":{"default":{"sessions":[{"id":"d-1"}]}},"missing":["work"]}"""
         val read = historyAllOutcome(200, partial, listOf("default", "work"), "") as HistoryAllRead.Rows

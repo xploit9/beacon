@@ -7,9 +7,13 @@ import dev.hermes.android.core.Scope
 import dev.hermes.android.core.json
 import dev.hermes.android.core.string
 import dev.hermes.android.data.NativeOperationsTest.Fixture
+import dev.hermes.android.data.ApiFailure
+import dev.hermes.android.data.NativePromptRefused
+import dev.hermes.android.data.NativeRefusal
 import dev.hermes.android.data.NativeTurnNotSent
 import dev.hermes.android.data.NativeSubmitUnknown
 import dev.hermes.android.data.HermesReach
+import dev.hermes.android.data.sessionReadOnly
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withTimeoutOrNull
 import org.junit.Assert.assertEquals
@@ -108,6 +112,26 @@ class SendCertaintyTest {
         try {
             val error = runCatching { fixture.client.post("/api/chat/start", json("session_id" to "stored-a", "message" to item.text, "client_request_id" to item.submissionId)) }.exceptionOrNull()
             assertEquals(true, error is NativeTurnNotSent)
+            assertEquals(1, fixture.methods.count { it == "prompt.submit" })
+        } finally { fixture.client.closeNative() }
+    }
+
+    @Test fun sessionReadOnlyIsRecognizedThroughItsNativeRefusalForms() {
+        assertTrue(sessionReadOnly(NativeRefusal(4001, "session_read_only", "session_id")))
+        assertTrue(sessionReadOnly(NativePromptRefused(ApiFailure(4001, "session_read_only"))))
+        assertTrue(sessionReadOnly(NativeTurnNotSent("Not sent", NativeRefusal(4001, "session_read_only", "session_id"))))
+        assertFalse(sessionReadOnly(ApiFailure(4001, "permission_denied")))
+    }
+
+    @Test fun aSessionReadOnlyPromptRefusalIsNeverAnUnknownOutcome() = runBlocking {
+        val fixture = Fixture(canonical = true)
+        fixture.onRpc = { method, _ -> if (method == "prompt.submit") json("error" to json("code" to 4001,
+            "message" to "session_read_only", "data" to json("reason" to "session_read_only", "field" to "session_id"))) else null }
+        try {
+            val error = runCatching { fixture.client.post("/api/chat/start", json("session_id" to "stored-a", "message" to item.text,
+                "client_request_id" to item.submissionId)) }.exceptionOrNull()
+            assertTrue("$error", error is NativeRefusal && sessionReadOnly(error))
+            assertFalse(sessionReadOnly(java.io.IOException("connect failed")))
             assertEquals(1, fixture.methods.count { it == "prompt.submit" })
         } finally { fixture.client.closeNative() }
     }

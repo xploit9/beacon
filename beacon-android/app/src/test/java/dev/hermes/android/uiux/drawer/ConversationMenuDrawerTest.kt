@@ -5,9 +5,8 @@ import dev.hermes.android.ui.ConversationStrings
 import dev.hermes.android.ui.conversationActionGroups
 import dev.hermes.android.ui.conversationActionLabel
 import dev.hermes.android.ui.conversationDebugActions
-import dev.hermes.android.ui.conversationDestructiveActions
 import dev.hermes.android.ui.conversationMoreActions
-import dev.hermes.android.ui.conversationMoreMenu
+import dev.hermes.android.ui.destructiveConversationActions
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
@@ -17,7 +16,7 @@ class ConversationMenuDrawerTest {
     @Test fun deleteIsItsOwnLastGroupWithNoHeading() {
         assertEquals(listOf("Conversation", ConversationDestructiveGroup), conversationActionGroups.keys.toList())
         assertEquals("", ConversationDestructiveGroup)
-        assertEquals(listOf("Delete conversation"), conversationDestructiveActions)
+        assertEquals(setOf("Delete conversation"), destructiveConversationActions)
         assertEquals(listOf("New conversation", "Rename", "Pin", "Archive", "Branch"), conversationActionGroups.getValue("Conversation"))
         // No one-item "Manage" heading any more.
         assertFalse("Manage" in conversationActionGroups.keys)
@@ -42,8 +41,7 @@ class ConversationMenuDrawerTest {
 
     @Test fun copyConversationIdIsADebugRow() {
         assertEquals(listOf("Copy conversation ID"), conversationDebugActions)
-        assertEquals(conversationMoreActions, conversationMoreMenu(debug = false))
-        assertEquals(conversationMoreActions + "Copy conversation ID", conversationMoreMenu(debug = true))
+        assertEquals(listOf("Toolsets", "Compress context", "Undo last turn", "Usage"), conversationMoreActions)
         assertTrue("Copy conversation ID" in ConversationStrings)
     }
 

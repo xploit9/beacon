@@ -7,7 +7,7 @@ only in Chrome (certificate pinned at first sight) or in an app the site lists t
 origin. Cards keep Hermes' own consent (request_elicitation_consent, surface vault-payment): one combined question naming
 the shop, the amount and the card. Filled values are registered in Beacon's mask set and with Hermes' redaction.
 
-A captured credential (Android's save, a sign-up's generated password, a temporary password) is held in memory only until
+A captured credential (Android's save or a sign-up's generated password) is held in memory only until
 the owner decides: never on disk, in a log or a result, dropped after a no or 10 minutes. The sidecar beside the pointer keeps
 handle -> package, certificates, status and last success: metadata only.
 
@@ -36,6 +36,9 @@ log = logging.getLogger('beacon.agent_phone.vault')
 UPDATE_LINE = 'Beacon needs an update to use saved logins on the phone with this Hermes.'
 CHROME = 'com.android.chrome'
 TRUSTED_SOURCES = ('system', 'play')  # Root 17 Nov: pin Chrome only when it is the system or Play-installed one
+# The helper's context mark for Credential Manager's sheet (contract §6.1, R2-254): it names an app and no field, and a tap on a
+# search box names no field either, so the mark — never the field count — is what makes a request the sheet's (review 1).
+SHEET_VIA = 'credential_manager'
 HOLD_SECONDS = 600  # a captured credential's longest life in memory
 ARM_SECONDS = 20
 RESULT_SECONDS = 12
@@ -49,7 +52,6 @@ DAL_SECONDS = 600
 # strings); handle_all_urls is about links only and shares no sign-in.
 DAL_RELATIONS = ('delegate_permission/common.get_login_creds',)
 NOT_CONNECTED = "The phone's helper is not connected. Try again in a moment."
-LOGIN_ROLES = ('username', 'password')
 SECRET_ROLES = frozenset({'password', 'new_password', 'otp', 'card_number', 'cardholder_name', 'exp_date', 'exp_month',
                           'exp_year', 'cvc', 'billing_postal_code'})
 FAILURE_WORDS = re.compile(r"(?i)wrong password|incorrect|invalid|try again|doesn't match|does not match|didn't match|"
@@ -172,7 +174,7 @@ def identifier_type(identifier):
 
 
 def code_hosts(origin):
-    """The `hosts` of an arm_code/note_password/open_link sender rule (contract §6.4): the item's host and, for www., its parent."""
+    """The `hosts` of an arm_code/open_link sender rule (contract §6.4): the item's host and, for www., its parent."""
     host = (urlsplit(origin or '').hostname or '').lower().rstrip('.') if origin and '://' in origin else ''
     if not host or host.count('.') < 1 or origin.startswith('android://'):
         return []
@@ -419,7 +421,7 @@ class PhoneVault:
         # (package, web domain) -> clock time of the last sign-in step there: an agent fill's arm (login, sign-up, card) or a
         # code that filled (a code is used once). A code from a notification counts only if it came after it (L3 run 5).
         self._steps = {}
-        self._used = {}  # item handle -> clock time its last temporary password or sign-in link was taken (each is used once)
+        self._used = {}  # item handle -> clock time its last sign-in link was taken (each is used once)
         self._offering = threading.Lock()
 
     @classmethod
@@ -558,10 +560,12 @@ class PhoneVault:
             elif t == 'save':
                 self._captured(message, owner)
             elif t == 'fill_context':
-                if message['context'].get('package') == CHROME and message['context'].get('source') in TRUSTED_SOURCES:
-                    self.sidecar.browser(CHROME, message['context'].get('certs'))  # first sight pins Chrome's certificate
-                if owner:
-                    self._offer_later(session, message['context'])
+                context = message['context']
+                if context.get('package') == CHROME and context.get('source') in TRUSTED_SOURCES:
+                    self.sidecar.browser(CHROME, context.get('certs'))  # first sight pins Chrome's certificate
+                if owner or context.get('via') == SHEET_VIA:
+                    # The owner's setup offers in every session; the sheet is offered in an agent's own sign-in too (review 2).
+                    self._offer_later(session, context, owner)
         return on_event
 
     def _settle(self, message):
@@ -677,11 +681,14 @@ class PhoneVault:
 
     def _arm(self, session, context, kind, items, *, focus, wait):
         """Arms one fill with one dropdown entry per item (contract rev 2). Items are dicts of handle, item_kind, label, roles,
-        held, code and pin. Returns (arm_id, waiting, reply), or None when no field on the screen takes any of them."""
+        held, code and pin. Returns (arm_id, waiting, reply), or None when nothing takes any of them. Credential Manager's sheet
+        carries its own mark (R2-254) and no field: there the entries carry the login's own credential roles."""
         present = {f['role'] for f in context['fields']}
+        sheet = context.get('via') == SHEET_VIA
         wire, kept = [], {}
         for item in items[:16]:
-            roles = [r for r in item['roles'] if r in present]
+            roles = ([r for r in item['roles'] if r in present] if present
+                     else [r for r in item['roles'] if r in ITEM_ROLES['login']] if sheet else [])
             if roles:
                 item_id = 'item_' + secrets.token_urlsafe(12)
                 kept[item_id] = dict(item, kind=kind, roles=roles)
@@ -714,8 +721,8 @@ class PhoneVault:
             self._steps[key] = max(at, self._steps.get(key, at))
 
     def _item_step(self, meta, since):
-        """The step a temporary password or a sign-in link must come after (the codes' rule, EMU-JOIN with Root, 17 Nov): the
-        latest of Beacon's own fills and codes in the item's app or site, the last password or link it took for this item (each
+        """The step a sign-in link must come after (the codes' rule, EMU-JOIN with Root, 17 Nov): the
+        latest of Beacon's own fills and codes in the item's app or site, the last link it took for this item (each
         is used once), and since (the caller's submit, on this vault's clock). None: no step, so nothing from a notification
         counts."""
         hosts = {h for o in self.h.saved_origins(meta) for h in code_hosts(o)}
@@ -1105,7 +1112,7 @@ class PhoneVault:
             return {'success': True, 'status': 'ok'}
         return {'success': True, 'status': 'unknown'}
 
-    # -- captured saves (Android's save, a temporary password) --------------------------------------------------------
+    # -- captured saves (Android's save) ------------------------------------------------------------------------------
     def _captured(self, message, owner):
         context, values = message['context'], message['values']
         identifier = (values.get('username') or '').strip()
@@ -1169,32 +1176,6 @@ class PhoneVault:
         with self._lock:
             self._used[meta.id] = max(taken, self._used.get(meta.id, taken))
         return {'success': True, 'opened': 'link'}
-
-    @_link_errors
-    def hold_temporary_password(self, session, *, handle, mail_packages=(), since=None):
-        """A temporary password the site e-mailed: the helper reads it (note_password); Beacon holds it until the owner's yes.
-        As for codes: only one that came after the sign-in step (``_item_step``), the newest, and once."""
-        _, meta, refusal = self._backend_meta(handle)
-        if refusal:
-            return refusal
-        senders = {'packages': [], 'hosts': [h for o in self.h.saved_origins(meta) for h in code_hosts(o)][:16],
-                   'mail_packages': list(mail_packages)[:16]}
-        step = self._item_step(meta, since)
-        if step is None:
-            return _say('Ask the site for a new password on the phone first; only one sent after that is used.', 'no_step')
-        reply = session.request('note_password', senders=senders, max_age_ms=self._age(step))
-        if reply['t'] != 'note_password_result' or not reply['found']:
-            return _say('No new password from that site arrived on the phone.', 'not_found')
-        with self._lock:
-            self._used[meta.id] = self.clock()  # used once: the next one must be newer
-        context = {'package': '', 'certs': [], 'web_domain': None, 'web_scheme': None, 'fields': []}
-        held = Held('save', {'username': meta.identifier or '', 'password': reply['value']}, context, meta.origin, meta.label, self.wall)
-        reply['value'] = None
-        held.old_handle = meta.id
-        self._hold(held)
-        self.notify('vault_save', {'held': held.id, 'label': meta.label, 'identifier': meta.identifier,
-                                   'line': f'Save the new {meta.label} login?', 'reason': 'vault.save_new'})
-        return {'success': True, 'asked_owner': True}
 
     def decide_save(self, held_id, yes):
         """The owner's answer to a vault_save / vault_update record: yes commits (replacing the old item), no forgets it."""
@@ -1278,33 +1259,47 @@ class PhoneVault:
             self._drop(held_id)
 
     # -- setup sessions: the owner's items in the app's dropdown -----------------------------------------------------
-    def _offer_later(self, session, context):
+    def _offer_later(self, session, context, owner):
         if not self._offering.acquire(blocking=False):
             return  # an offer is being armed; the next fill request offers again
-        threading.Thread(target=self._offer, args=(session, context), name='beacon-agent-phone-offer', daemon=True).start()
+        threading.Thread(target=self._offer, args=(session, context, owner), name='beacon-agent-phone-offer', daemon=True).start()
 
-    def _offer(self, session, context):
+    def _offer(self, session, context, owner):
         try:
             roles = {f['role'] for f in context.get('fields') or []}
-            wanted = 'payment' if roles & set(ITEM_ROLES['payment']) else 'login' if roles & {'username', 'password'} else None
+            # Credential Manager's sheet (R2-254) is its own mark, never the absence of fields: it names an app, not one of its
+            # fields, so the login items that fit the app are offered by the credential roles the sheet takes.
+            sheet = context.get('via') == SHEET_VIA
+            wanted = 'payment' if roles & set(ITEM_ROLES['payment']) else 'login' if sheet or roles & {'username', 'password'} else None
             if wanted is None:
                 return
             form = {_view(f['id']) for f in context.get('fields') or []}
             with self._lock:
-                live = any(a['package'] == context['package'] and a.get('web') == context.get('web_domain')
-                           and set(a.get('form', {})) == form and self.clock() <= a['until'] for a in self._armed.values())
-            if live:
-                return  # this form's entries are armed already: the request after a refresh must not re-arm and refresh again
+                if sheet:
+                    # Every sheet request gets its own arm (review, fix 2): the helper answers only an arm it had not seen before
+                    # the request, and nothing here calls _refresh, so the loop the live check stops cannot start. A fill waiting
+                    # for its own tap keeps its arm instead: one arm at a time, and clearing it would time that fill out.
+                    live = bool(self._results)
+                else:
+                    live = any(a['package'] == context['package'] and a.get('web') == context.get('web_domain')
+                               and set(a.get('form', {})) == form and self.clock() <= a['until'] for a in self._armed.values())
+            if live:  # armed already: the request after a refresh must not re-arm and refresh again; nor the sheet mid-fill
+                return
             pairs, _ = self.source.items()
             items = []
             for _, meta in reversed(pairs):  # newest first: every item that fits this screen, so the owner picks the account
-                if meta.kind == wanted and self.bind(meta, context, fetch=False)[0]:
+                if meta.kind != wanted:
+                    continue
+                if not owner and (wanted != 'login' or self._unpinned_app(meta)):
+                    # An agent's own sign-in: a login Beacon holds for the app, never a card and never a first pin (review 2).
+                    continue
+                if self.bind(meta, context, fetch=False)[0]:
                     label = f'{meta.label} · {meta.identifier}' if meta.identifier else meta.label
                     items.append({'handle': meta.id, 'item_kind': meta.kind, 'label': label, 'roles': ITEM_ROLES[meta.kind],
                                   'held': None, 'code': None, 'pin': self._unpinned_app(meta)})
             if items:
                 armed = self._arm(session, context, wanted, items, focus=None, wait=False)
-                if armed and armed[2].get('t') == 'ack':
+                if armed and armed[2].get('t') == 'ack' and not sheet:
                     self._refresh()  # the owner's next tap on the field shows the entries
         except Exception:  # health: allow BLE001 -- an offer that fails just shows no Beacon entry
             log.info('agent phone vault: no offer for this screen')

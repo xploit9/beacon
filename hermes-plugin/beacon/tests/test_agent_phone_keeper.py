@@ -132,7 +132,7 @@ def test_the_keeper_imports_nothing_of_beacon_at_load():
 
 
 def test_f2_without_beacon_the_keeper_leaves_the_kept_masks_with_the_old_snapshot(phone):
-    """A hard kill keeps the previous Quick Boot snapshot, so the next start can restore its screen: the masks stay for it."""
+    """A hard kill keeps the previous Quick Boot snapshot, and the masks with it: only a start of Beacon that boots without it drops them."""
     folder, state, plugin = phone
     (folder / 'run' / 'masks.json').write_text('{"v": 1}')
     assert keeper.stop(folder, {'plugin_dir': str(folder / 'gone')}, state, 'beacon-removed') == 'ended'

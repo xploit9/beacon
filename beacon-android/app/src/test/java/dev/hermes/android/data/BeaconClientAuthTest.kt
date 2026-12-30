@@ -4,9 +4,16 @@ import android.content.ContextWrapper
 import android.content.SharedPreferences
 import dev.hermes.android.core.Scope
 import dev.hermes.android.core.digest
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.async
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withTimeout
+import kotlinx.coroutines.withTimeoutOrNull
+import okhttp3.Call
 import okhttp3.Cookie
 import okhttp3.HttpUrl.Companion.toHttpUrl
+import okhttp3.OkHttpClient
 import okhttp3.Protocol
 import okhttp3.Request
 import okhttp3.Response
@@ -14,8 +21,10 @@ import okhttp3.ResponseBody
 import okhttp3.MediaType
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.ResponseBody.Companion.toResponseBody
+import okhttp3.mockwebserver.Dispatcher
 import okhttp3.mockwebserver.MockResponse
 import okhttp3.mockwebserver.MockWebServer
+import okhttp3.mockwebserver.RecordedRequest
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
@@ -28,10 +37,36 @@ import java.io.ByteArrayOutputStream
 import java.io.File
 import java.io.IOException
 import java.lang.reflect.Proxy
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
 
 class BeaconClientAuthTest {
+    private fun routeTo(server: MockWebServer, builder: OkHttpClient.Builder) {
+        builder.addInterceptor { chain ->
+            val request = chain.request()
+            val call = chain.call()
+            val transport = call.javaClass.getDeclaredField("client").apply { isAccessible = true }.get(call) as OkHttpClient
+            val target = server.url(request.url.encodedPath).newBuilder().encodedQuery(request.url.encodedQuery).build()
+            val forwarded = request.newBuilder().url(target)
+            if (request.header("Cookie") == null) transport.cookieJar.loadForRequest(request.url).takeIf { it.isNotEmpty() }?.let { cookies ->
+                forwarded.header("Cookie", cookies.joinToString("; ") { "${it.name}=${it.value}" })
+            }
+            val response = chain.proceed(forwarded.build())
+            Cookie.parseAll(request.url, response.headers).takeIf { it.isNotEmpty() }?.let { cookies ->
+                transport.cookieJar.saveFromResponse(request.url, cookies)
+            }
+            response
+        }
+    }
+
+    /** The app's cipher with a software key: the JVM has no Android keystore to save a sign-in with. */
+    private fun softwareCipher() = AppCipher().also {
+        AppCipher::class.java.getDeclaredField("key\$delegate").apply { isAccessible = true }
+            .set(it, lazyOf(javax.crypto.spec.SecretKeySpec(ByteArray(32) { index -> (index * 5 + 3).toByte() }, "AES")))
+    }
+
     private fun emptyAuthStore(): AuthStore {
         val prefs = Proxy.newProxyInstance(SharedPreferences::class.java.classLoader, arrayOf(SharedPreferences::class.java)) { _, method, args ->
             if (method.name == "getString") args!![1] else error("Unexpected preference operation")
@@ -180,6 +215,20 @@ class BeaconClientAuthTest {
         } finally {
             field.set(NativePairing, previousStore); NativeDeviceRemoval.onRemoved = previousRemoved; NativeDeviceRemoval.onForgetScreens = previousForget
         }
+    }
+    @Test fun removingAllOtherPhonesReachesHermes() = runBlocking {
+        val asked = mutableListOf<String>()
+        val client = BeaconClient(AuthContext("https://native.example", listOf("__Host-hermes_session_rt=fixture; Path=/; Secure; HttpOnly"), "alice", backend = "hermes-dashboard", nativeProvider = "basic"), null, persistContext = false) { builder ->
+            builder.addInterceptor { chain ->
+                asked += "${chain.request().method} ${chain.request().url.encodedPath}"
+                Response.Builder().request(chain.request()).protocol(Protocol.HTTP_1_1).code(200).message("Fixture")
+                    .body("""{"removed":2}""".toResponseBody("application/json".toMediaType())).build()
+            }
+        }
+        try {
+            assertEquals(2, NativePairing.removeOthers(client))
+            assertEquals(listOf("DELETE /api/plugins/beacon/devices"), asked)
+        } finally { client.closeNative() }
     }
     @Test fun devicesReadKeepsHermesCookieRotation() = runBlocking {
         val origin = "https://native.example"
@@ -404,20 +453,26 @@ class BeaconClientAuthTest {
         } finally { client.closeNative() }
     }
 
-    @Test fun bootstrapRejectsSameSubjectFromAnotherNativeProviderBeforeReadingProfiles() = runBlocking {
+    @Test fun bootstrapRejectsSameSubjectFromAnotherNativeProviderWithoutKeepingItsProfiles() = runBlocking {
         val origin = "https://native.example"
         val bearer = NativeBearerRecord("access", "refresh", 100, origin, "alice", "default", "basic")
-        val requests = mutableListOf<Request>()
+        val requests = java.util.concurrent.CopyOnWriteArrayList<Request>()
+        val profileRequested = CountDownLatch(1)
         val client = BeaconClient(AuthContext(origin, emptyList(), "alice", bearer = bearer), null) { builder ->
             builder.addInterceptor { chain ->
-                requests += chain.request()
+                val request = chain.request(); requests += request
+                val path = request.url.encodedPath
+                if (path == "/api/profiles") profileRequested.countDown()
+                else if (path == "/api/auth/me") check(profileRequested.await(5, TimeUnit.SECONDS))
                 Response.Builder().request(chain.request()).protocol(Protocol.HTTP_1_1).code(200).message("Fixture")
-                    .body("""{"user_id":"alice","provider":"oidc"}""".toResponseBody("application/json".toMediaType())).build()
+                    .body((if (path == "/api/profiles") """{"profiles":[{"name":"default"}]}"""
+                        else """{"user_id":"alice","provider":"oidc"}""").toResponseBody("application/json".toMediaType())).build()
             }
         }
         try {
             assertTrue(runCatching { client.bootstrap() }.exceptionOrNull() is CachedIdentityMismatch)
-            assertEquals(listOf("/api/auth/me"), requests.map { it.url.encodedPath })
+            assertEquals(setOf("/api/auth/me", "/api/profiles"), requests.map { it.url.encodedPath }.toSet())
+            assertTrue(client.listedProfiles.isEmpty())
             assertEquals(bearer, client.auth.bearer)
         } finally { client.closeNative() }
     }
@@ -484,6 +539,29 @@ class BeaconClientAuthTest {
             Response.Builder().request(request).protocol(Protocol.HTTP_1_1).code(401).message("Unauthorized")
                 .body(body.toResponseBody("application/json".toMediaType())).build()
         }
+    }
+
+    /** One read ends the sign-in while another is under way: that one, and the next, say the same and not a bare 401, which the app answers with the setup page. */
+    @Test fun everyRequestOfARefusedSignInSaysItExpired() = runBlocking {
+        val origin = "https://native.example"
+        val underWay = CountDownLatch(1); val answer = CountDownLatch(1)
+        val client = BeaconClient(AuthContext(origin, emptyList(), "alice", "default", backend = "hermes-dashboard",
+            bearer = NativeBearerRecord("old-access", "old-refresh", 4_000_000_000, origin, "alice", "default", "basic")), null) { builder ->
+            builder.addInterceptor { chain ->
+                val request = chain.request()
+                if (request.url.encodedPath == "/api/sessions/slow-chat") { underWay.countDown(); answer.await(20, TimeUnit.SECONDS) }
+                Response.Builder().request(request).protocol(Protocol.HTTP_1_1).code(401).message("Unauthorized")
+                    .body("""{"error":"session_expired","detail":"Refresh token expired or invalid; start a new sign-in."}""".toResponseBody("application/json".toMediaType())).build()
+            }
+        }
+        try {
+            val slow = async(Dispatchers.IO) { runCatching { client.nativeRequest("/api/sessions/slow-chat") }.exceptionOrNull() }
+            assertTrue(underWay.await(20, TimeUnit.SECONDS))
+            val first = runCatching { client.nativeRequest("/api/sessions/fixture-chat") }.exceptionOrNull()
+            answer.countDown()
+            val failures = listOf(first, slow.await(), runCatching { client.nativeRequest("/api/sessions/fixture-chat") }.exceptionOrNull())
+            assertTrue("$failures", failures.all { it is NativeAuthExpiredException })
+        } finally { answer.countDown(); client.closeNative() }
     }
 
     @Test fun aSignInAnotherClientRetiredEndsThisClientsSignInWithoutItsToken() = runBlocking {
@@ -586,5 +664,436 @@ class BeaconClientAuthTest {
         assertTrue(dev.hermes.android.endsSignIn(error))
         assertEquals("/api/auth/me", requests.single().url.encodedPath)
         client.closeNative()
+    }
+
+    @Test fun savedBearerAndLoopbackSignInsAskForProfilesBesideIdentity() = runBlocking {
+        val origin = "https://native.example"
+        val bearer = NativeBearerRecord("access", "refresh", 4_000_000_000, origin, "alice", "default", "basic")
+        val cases = listOf(
+            AuthContext(origin, emptyList(), "alice", backend = "hermes-dashboard", bearer = bearer) to
+                """{"user_id":"alice","provider":"basic"}""",
+            AuthContext(origin, emptyList(), "local", backend = "hermes-dashboard",
+                loopbackSession = LoopbackSessionRecord("loopback-token", origin, "local", verified = true, persisted = true)) to
+                """{"user_id":"local","provider":"loopback"}""",
+        )
+        for ((auth, identity) in cases) {
+            val server = MockWebServer()
+            val profilesAsked = CountDownLatch(1)
+            val paths = java.util.concurrent.CopyOnWriteArrayList<String>()
+            server.dispatcher = object : Dispatcher() {
+                override fun dispatch(request: RecordedRequest): MockResponse {
+                    val path = request.path.orEmpty().substringBefore('?')
+                    paths += path
+                    return when (path) {
+                        "/api/auth/me" -> {
+                            profilesAsked.await(5, TimeUnit.SECONDS)
+                            MockResponse().setBody(identity)
+                        }
+                        "/api/profiles" -> {
+                            profilesAsked.countDown()
+                            MockResponse().setBody("""{"profiles":[{"name":"default"},{"name":"work"}]}""")
+                        }
+                        else -> MockResponse().setResponseCode(404)
+                    }
+                }
+            }
+            server.start()
+            val client = BeaconClient(auth, null, persistContext = false) { routeTo(server, it) }
+            try {
+                val boot = withTimeout(2_000) { client.bootstrap() }
+                assertEquals("default", boot.getString("profile"))
+                assertEquals(listOf("/api/auth/me", "/api/profiles").toSet(), paths.toSet())
+                assertEquals(2, paths.size)
+            } finally {
+                profilesAsked.countDown()
+                client.closeNative()
+                server.shutdown()
+            }
+        }
+    }
+
+    @Test fun savedCookieSignInRetainsBothRotationsWithProfilesLast() = runBlocking {
+        val origin = "https://native.example"
+        val before = "__Host-hermes_session_rt=before; Path=/; Secure; HttpOnly"
+        val afterIdentity = requireNotNull(Cookie.parse(origin.toHttpUrl(), "__Host-hermes_session_rt=after-identity; Path=/; Secure; HttpOnly"))
+        val afterProfiles = requireNotNull(Cookie.parse(origin.toHttpUrl(), "__Host-hermes_session_rt=after-profiles; Path=/; Secure; HttpOnly"))
+        val store = CanonicalStoreFixture().newStore(softwareCipher())
+        store.write(AuthContext(origin, listOf(before), "alice", backend = "hermes-dashboard", nativeProvider = "basic"))
+        val server = MockWebServer()
+        val profileAsked = CountDownLatch(1)
+        val cookies = java.util.concurrent.CopyOnWriteArrayList<String>()
+        server.dispatcher = object : Dispatcher() {
+            override fun dispatch(request: RecordedRequest): MockResponse {
+                cookies += request.getHeader("Cookie").orEmpty()
+                return when (request.path?.substringBefore('?')) {
+                    "/api/profiles" -> {
+                        profileAsked.countDown()
+                        MockResponse().setBody("""{"profiles":[{"name":"default"}]}""").addHeader("Set-Cookie", afterProfiles.toString())
+                    }
+                    "/api/auth/me" -> {
+                        check(profileAsked.await(5, TimeUnit.SECONDS))
+                        Thread.sleep(100)
+                        MockResponse().setBody("""{"user_id":"alice","provider":"basic"}""")
+                            .addHeader("Set-Cookie", afterIdentity.toString())
+                    }
+                    else -> MockResponse().setResponseCode(404)
+                }
+            }
+        }
+        server.start()
+        val client = BeaconClient(store.read(origin), store, persistContext = false) { routeTo(server, it) }
+        try {
+            withTimeout(3_000) { client.bootstrap() }
+            assertEquals(2, cookies.count { it.contains("=before") })
+            assertEquals(listOf(afterProfiles.toString()), client.auth.cookies)
+            assertEquals(listOf(afterProfiles.toString()), client.jar.snapshot())
+            assertEquals(listOf(afterProfiles.toString()), store.read(origin).cookies)
+        } finally {
+            profileAsked.countDown()
+            client.closeNative()
+            server.shutdown()
+        }
+    }
+
+    @Test fun savedStartLoadsTheRealJarToAdoptASiblingsCookieRotation() = runBlocking {
+        val origin = "https://native.example"
+        val before = "__Host-hermes_session_rt=before; Path=/; Secure; HttpOnly"
+        val after = requireNotNull(Cookie.parse(origin.toHttpUrl(), "__Host-hermes_session_rt=after; Path=/; Secure; HttpOnly"))
+        val store = CanonicalStoreFixture().newStore(softwareCipher())
+        store.write(AuthContext(origin, listOf(before), "alice", backend = "hermes-dashboard", nativeProvider = "basic"))
+        val profileSeen = CountDownLatch(1)
+        val profileCookies = java.util.concurrent.CopyOnWriteArrayList<String>()
+        val server = MockWebServer()
+        server.dispatcher = object : Dispatcher() {
+            override fun dispatch(request: RecordedRequest): MockResponse = when (request.path?.substringBefore('?')) {
+                "/api/profiles" -> {
+                    profileCookies += request.getHeader("Cookie").orEmpty()
+                    profileSeen.countDown()
+                    MockResponse().setBody("""{"profiles":[{"name":"default"}]}""")
+                }
+                "/api/auth/me" -> MockResponse().setBody("""{"user_id":"alice","provider":"basic"}""")
+                else -> MockResponse().setResponseCode(404)
+            }
+        }
+        server.start()
+        val client = BeaconClient(store.read(origin), store, persistContext = false) { builder ->
+            builder.addInterceptor { chain ->
+                if (chain.request().url.encodedPath == "/api/auth/me") check(profileSeen.await(5, TimeUnit.SECONDS))
+                chain.proceed(chain.request())
+            }
+            routeTo(server, builder)
+        }
+        try {
+            assertTrue(store.replaceCookies(store.read(origin), listOf(after.toString()), store.authorityEpoch.readVersion()))
+            withTimeout(3_000) { client.bootstrap() }
+            assertEquals(listOf("__Host-hermes_session_rt=after"), profileCookies)
+        } finally {
+            profileSeen.countDown()
+            client.closeNative()
+            server.shutdown()
+        }
+    }
+
+    @Test fun verifiedProfileRotationIsSavedBeforeItsBodyArrives() = runBlocking {
+        val origin = "https://native.example"
+        val before = "__Host-hermes_session_rt=before; Path=/; Secure; HttpOnly"
+        val afterIdentity = requireNotNull(Cookie.parse(origin.toHttpUrl(), "__Host-hermes_session_rt=after-identity; Path=/; Secure; HttpOnly"))
+        val afterProfile = requireNotNull(Cookie.parse(origin.toHttpUrl(), "__Host-hermes_session_rt=after-profile; Path=/; Secure; HttpOnly"))
+        val store = CanonicalStoreFixture().newStore(softwareCipher())
+        store.write(AuthContext(origin, listOf(before), "alice", backend = "hermes-dashboard", nativeProvider = "basic"))
+        val verified = CountDownLatch(1)
+        val profileHeaders = CountDownLatch(1)
+        val releaseProfile = CountDownLatch(1)
+        val server = MockWebServer()
+        server.dispatcher = object : Dispatcher() {
+            override fun dispatch(request: RecordedRequest): MockResponse = when (request.path?.substringBefore('?')) {
+                "/api/auth/me" -> MockResponse().setBody("""{"user_id":"alice","provider":"basic"}""")
+                    .addHeader("Set-Cookie", afterIdentity.toString())
+                "/api/profiles" -> {
+                    check(verified.await(5, TimeUnit.SECONDS))
+                    MockResponse().setBody("""{"profiles":[{"name":"default"}]}""")
+                        .addHeader("Set-Cookie", afterProfile.toString())
+                }
+                else -> MockResponse().setResponseCode(404)
+            }
+        }
+        server.start()
+        val client = BeaconClient(store.read(origin), store, persistContext = false) { builder ->
+            builder.addInterceptor { chain ->
+                val response = chain.proceed(chain.request())
+                if (chain.request().url.encodedPath == "/api/profiles") {
+                    profileHeaders.countDown()
+                    check(releaseProfile.await(5, TimeUnit.SECONDS))
+                }
+                response
+            }
+            routeTo(server, builder)
+        }
+        val boot = async(Dispatchers.IO) { client.bootstrap() }
+        try {
+            withTimeout(5_000) {
+                while (store.read(origin).cookies != listOf(afterIdentity.toString())) delay(10)
+            }
+            verified.countDown()
+            assertTrue(profileHeaders.await(5, TimeUnit.SECONDS))
+            assertEquals(listOf(afterProfile.toString()), store.read(origin).cookies)
+            releaseProfile.countDown()
+            assertEquals("default", withTimeout(3_000) { boot.await() }.getString("profile"))
+        } finally {
+            verified.countDown()
+            releaseProfile.countDown()
+            boot.cancel()
+            client.closeNative()
+            server.shutdown()
+        }
+    }
+
+    @Test fun firstSignInStillReadsIdentityBeforeProfiles() = runBlocking {
+        val origin = "https://native.example"
+        val cases = listOf(
+            AuthContext(origin, emptyList(), owner = "", backend = "hermes-dashboard",
+                bearer = NativeBearerRecord("access", "refresh", 4_000_000_000, origin, "alice", "default", "basic")),
+            AuthContext(origin, emptyList(), "alice", backend = "hermes-dashboard",
+                bearer = NativeBearerRecord("access", "refresh", 4_000_000_000, origin, "alice", "default", "")),
+        )
+        for (auth in cases) {
+            val server = MockWebServer()
+            val profileRequests = AtomicInteger()
+            val paths = java.util.concurrent.CopyOnWriteArrayList<String>()
+            server.dispatcher = object : Dispatcher() {
+                override fun dispatch(request: RecordedRequest): MockResponse {
+                    val path = request.path.orEmpty().substringBefore('?')
+                    paths += path
+                    return when (path) {
+                        "/api/auth/me" -> {
+                            assertEquals("Identity must finish before profiles start", 0, profileRequests.get())
+                            MockResponse().setBody("""{"user_id":"alice","provider":"basic"}""")
+                        }
+                        "/api/profiles" -> {
+                            profileRequests.incrementAndGet()
+                            MockResponse().setBody("""{"profiles":[{"name":"default"}]}""")
+                        }
+                        else -> MockResponse().setResponseCode(404)
+                    }
+                }
+            }
+            server.start()
+            val client = BeaconClient(auth, null, persistContext = false) { routeTo(server, it) }
+            try {
+                val boot = withTimeout(2_000) { client.bootstrap() }
+                assertEquals("default", boot.getString("profile"))
+                assertEquals(listOf("/api/auth/me", "/api/profiles"), paths.toList())
+            } finally {
+                client.closeNative()
+                server.shutdown()
+            }
+        }
+    }
+
+    @Test fun catalogHandedInKeepsBootstrapSequentialWithoutAProfileRead() = runBlocking {
+        val origin = "https://native.example"
+        val bearer = NativeBearerRecord("access", "refresh", 4_000_000_000, origin, "alice", "work", "basic")
+        val server = MockWebServer()
+        val paths = java.util.concurrent.CopyOnWriteArrayList<String>()
+        server.dispatcher = object : Dispatcher() {
+            override fun dispatch(request: RecordedRequest): MockResponse {
+                val path = request.path.orEmpty().substringBefore('?')
+                paths += path
+                return when (path) {
+                    "/api/auth/me" -> MockResponse().setBody("""{"user_id":"alice","provider":"basic"}""")
+                    else -> MockResponse().setResponseCode(404)
+                }
+            }
+        }
+        server.start()
+        val client = BeaconClient(AuthContext(origin, emptyList(), "alice", "work", backend = "hermes-dashboard", bearer = bearer),
+            null, persistContext = false) { routeTo(server, it) }
+        try {
+            val boot = withTimeout(2_000) { client.bootstrap(listOf("default", "work")) }
+            assertEquals("work", boot.getString("profile"))
+            assertEquals(listOf("/api/auth/me"), paths.toList())
+            assertEquals(listOf("default", "work"), client.listedProfiles)
+        } finally {
+            client.closeNative()
+            server.shutdown()
+        }
+    }
+
+    @Test fun bothUnauthorizedRequestsShareOneRefreshForSuccessOrRefusal() = runBlocking {
+        val origin = "https://native.example"
+        val old = NativeBearerRecord("old-access", "old-refresh", 4_000_000_000, origin, "alice", "default", "basic")
+        for (refused in listOf(false, true)) {
+            val server = MockWebServer()
+            val oldArrivals = CountDownLatch(2)
+            val oldCount = AtomicInteger()
+            val newCount = AtomicInteger()
+            val refreshes = AtomicInteger()
+            server.dispatcher = object : Dispatcher() {
+                override fun dispatch(request: RecordedRequest): MockResponse {
+                    return when (request.path?.substringBefore('?')) {
+                        "/auth/native/refresh" -> {
+                            refreshes.incrementAndGet()
+                            if (refused) MockResponse().setResponseCode(401).setBody("""{"error":"session_expired"}""")
+                            else MockResponse().setBody("""{"access_token":"new-access","refresh_token":"new-refresh","expires_at":4000000000,"user_id":"alice","provider":"basic","token_type":"Bearer"}""")
+                        }
+                        "/api/auth/me", "/api/profiles" -> when (request.getHeader("Authorization")) {
+                            "Bearer old-access" -> {
+                                oldCount.incrementAndGet()
+                                oldArrivals.countDown()
+                                check(oldArrivals.await(5, TimeUnit.SECONDS))
+                                MockResponse().setResponseCode(401).setBody("""{"detail":"Unauthorized"}""")
+                            }
+                            "Bearer new-access" -> {
+                                newCount.incrementAndGet()
+                                if (request.path?.startsWith("/api/auth/me") == true) MockResponse().setBody("""{"user_id":"alice","provider":"basic"}""")
+                                else MockResponse().setBody("""{"profiles":[{"name":"default"}]}""")
+                            }
+                            else -> MockResponse().setResponseCode(403)
+                        }
+                        else -> MockResponse().setResponseCode(404)
+                    }
+                }
+            }
+            server.start()
+            val client = BeaconClient(AuthContext(origin, emptyList(), "alice", backend = "hermes-dashboard", bearer = old),
+                null, persistContext = false) { routeTo(server, it) }
+            try {
+                if (refused) {
+                    val error = withTimeout(5_000) { runCatching { client.bootstrap() }.exceptionOrNull() }
+                    assertTrue("Got $error", error is NativeAuthExpiredException)
+                    assertEquals(1, refreshes.get()); assertEquals(0, newCount.get()); assertEquals(null, client.auth.bearer)
+                } else {
+                    withTimeout(5_000) { client.bootstrap() }
+                    assertEquals(1, refreshes.get()); assertEquals(2, oldCount.get()); assertEquals(2, newCount.get())
+                    assertEquals("new-access", client.auth.bearer?.accessToken)
+                }
+            } finally {
+                oldArrivals.countDown(); oldArrivals.countDown()
+                client.closeNative()
+                server.shutdown()
+            }
+        }
+    }
+
+    @Test fun aCutRenewalIsTriedAgainByTheWaitingCall() = runBlocking {
+        val origin = "https://cut-refresh.example"
+        val old = NativeBearerRecord("old-access", "old-refresh", 4_000_000_000, origin, "alice", "default", "basic")
+        val monitor = Any()
+        var current = old
+        val entered = CountDownLatch(1)
+        val release = CountDownLatch(1)
+        val requests = AtomicInteger()
+        val http = OkHttpClient.Builder().addInterceptor { chain ->
+            if (requests.incrementAndGet() == 1) {
+                entered.countDown()
+                check(release.await(5, TimeUnit.SECONDS))
+                throw java.net.SocketException("cut")
+            }
+            Response.Builder().request(chain.request()).protocol(Protocol.HTTP_1_1).code(200).message("Fixture")
+                .body("""{"access_token":"new-access","refresh_token":"new-refresh","expires_at":4000000000,"user_id":"alice","provider":"basic","token_type":"Bearer"}""".toResponseBody("application/json".toMediaType())).build()
+        }.build()
+        val auth = NativeAuth(origin, http)
+        val persist: (NativeBearerRecord, NativeBearerRecord) -> Boolean = { _, updated ->
+            synchronized(monitor) { current = updated; true }
+        }
+        val first = async(Dispatchers.IO) { runCatching { auth.refresh(old, { synchronized(monitor) { current } }, persist) } }
+        try {
+            assertTrue(entered.await(5, TimeUnit.SECONDS))
+            val waiterStarted = CountDownLatch(1)
+            val second = async(Dispatchers.IO) {
+                waiterStarted.countDown()
+                auth.refresh(old.copy(profile = "work"), { synchronized(monitor) { current } }, persist)
+            }
+            assertTrue(waiterStarted.await(5, TimeUnit.SECONDS))
+            delay(200)
+            release.countDown()
+            assertTrue(first.await().exceptionOrNull() is NativeAuthException)
+            assertEquals("new-access", second.await().accessToken)
+            assertEquals(2, requests.get())
+        } finally {
+            release.countDown()
+            first.cancel()
+        }
+    }
+
+    @Test fun identityFailureWinsAndKeepsTheLastProfileListAndCookies() = runBlocking {
+        val origin = "https://native.example"
+        for (mismatch in listOf(false, true)) {
+            val before = "__Host-hermes_session_rt=before; Path=/; Secure; HttpOnly"
+            val normalizedBefore = requireNotNull(Cookie.parse(origin.toHttpUrl(), before)).toString()
+            val leaked = "__Host-hermes_session_rt=leaked; Path=/; Secure; HttpOnly"
+            val store = CanonicalStoreFixture().newStore(softwareCipher())
+            store.write(AuthContext(origin, listOf(before), "alice", backend = "hermes-dashboard", nativeProvider = "basic"))
+            val stage = AtomicInteger()
+            val server = MockWebServer()
+            server.dispatcher = object : Dispatcher() {
+                override fun dispatch(request: RecordedRequest): MockResponse {
+                    val path = request.path?.substringBefore('?')
+                    return when {
+                        path == "/api/auth/me" && stage.get() == 0 -> MockResponse().setBody("""{"user_id":"alice","provider":"basic"}""")
+                        path == "/api/profiles" && stage.get() == 0 -> MockResponse().setBody("""{"profiles":[{"name":"old"}]}""")
+                        path == "/api/auth/me" && !mismatch -> MockResponse().setResponseCode(403).setBody("""{"detail":"Identity refused"}""")
+                        path == "/api/auth/me" -> MockResponse().setBody("""{"user_id":"bob","provider":"basic"}""")
+                        path == "/api/profiles" -> MockResponse().setResponseCode(401).addHeader("Set-Cookie", leaked)
+                            .setBody("""{"detail":"Unauthorized"}""")
+                        else -> MockResponse().setResponseCode(404)
+                    }
+                }
+            }
+            server.start()
+            val client = BeaconClient(store.read(origin), store, persistContext = false) { routeTo(server, it) }
+            try {
+                client.bootstrap()
+                stage.set(1)
+                val error = withTimeout(3_000) { runCatching { client.bootstrap() }.exceptionOrNull() }
+                if (mismatch) assertTrue("Got $error", error is CachedIdentityMismatch)
+                else assertTrue("Got $error", error is ApiFailure && error.status == 403)
+                assertEquals(listOf("old"), client.listedProfiles)
+                assertEquals(listOf(before), store.read(origin).cookies)
+                assertEquals(listOf(normalizedBefore), client.auth.cookies)
+                assertEquals(listOf(normalizedBefore), client.jar.snapshot())
+            } finally {
+                client.closeNative()
+                server.shutdown()
+            }
+        }
+    }
+
+    @Test fun cancelledSavedStartLeavesNoRequestsBehind() = runBlocking {
+        val origin = "https://native.example"
+        val old = NativeBearerRecord("old-access", "old-refresh", 4_000_000_000, origin, "alice", "default", "basic")
+        val server = MockWebServer()
+        val release = CountDownLatch(1)
+        val started = CountDownLatch(2)
+        val total = AtomicInteger()
+        server.dispatcher = object : Dispatcher() {
+            override fun dispatch(request: RecordedRequest): MockResponse {
+                total.incrementAndGet()
+                started.countDown()
+                release.await(5, TimeUnit.SECONDS)
+                return MockResponse().setResponseCode(503)
+            }
+        }
+        server.start()
+        val canceled = CountDownLatch(2)
+        val client = BeaconClient(AuthContext(origin, emptyList(), "alice", backend = "hermes-dashboard", bearer = old),
+            null, persistContext = false) { builder ->
+            routeTo(server, builder)
+            builder.eventListener(object : okhttp3.EventListener() {
+                override fun canceled(call: Call) = canceled.countDown()
+            })
+        }
+        val job = async(Dispatchers.IO) { withTimeoutOrNull(500) { client.bootstrap() } }
+        try {
+            assertTrue(started.await(5, TimeUnit.SECONDS))
+            assertTrue(job.await() == null)
+            assertTrue(canceled.await(5, TimeUnit.SECONDS))
+            assertEquals(2, total.get())
+        } finally {
+            release.countDown()
+            job.cancel()
+            client.closeNative()
+            server.shutdown()
+        }
     }
 }

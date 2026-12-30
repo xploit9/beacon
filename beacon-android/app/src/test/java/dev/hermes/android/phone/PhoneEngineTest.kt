@@ -9,10 +9,22 @@ import org.json.JSONArray
 import org.json.JSONObject
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class PhoneEngineTest {
+    /** A list a little too long lost one event too many: its "truncated":false was counted as if the word came on top. */
+    @Test fun aShortenedListKeepsEveryEventThatFits() {
+        fun list(events: Int, truncated: Boolean?) = JSONObject().put("events", JSONArray((1..events).map { JSONObject().put("title", "Meeting number $it") })).apply { truncated?.let { put("truncated", it) } }
+        val eight = list(8, true).toString()
+        for (before in listOf(false, true, null)) {
+            assertEquals("$before", eight, bounded(list(9, before), eight.length).toString())
+            assertEquals("$before", 7, bounded(list(9, before), eight.length - 1)!!.getJSONArray("events").length())
+        }
+        assertNull("Not even one fits", bounded(list(3, false), 20))
+    }
+
     private fun obj(vararg pairs: Pair<String, Any?>) = JSONObject().apply { pairs.forEach { (k, v) -> put(k, v) } }
     private fun run(rig: Rig, name: String, args: JSONObject, origin: PhoneOrigin = PhoneOrigin.LiveCall, decision: PhoneDecision? = null) =
         runBlocking { rig.engine.run(name, args, origin, decision) }
@@ -253,6 +265,23 @@ class PhoneEngineTest {
         assertEquals("invalid", run(rig, "phone_calendar_update", obj("id" to "5"), decision = Approved).getString("error"))
     }
 
+    @Test fun deleteAndTitleOnlyUpdatePreviewTheExistingEventDate() {
+        val rig = ready()
+        val at = java.time.Instant.parse(start).toEpochMilli()
+        rig.calendar.events[5] = EventInfo(5, 1, "Dentist", at, at + 3_600_000, false, "", "", emptyList())
+        val delete = prepare(rig, "phone_calendar_delete", obj("id" to "5"))
+        val deleted = phoneRequestPreview(delete.name, delete.args, delete.card, java.time.ZoneId.of("UTC"), java.util.Locale.US) as PhoneRequestPreviewModel.Calendar
+        assertEquals("4", deleted.day)
+        assertEquals("Nov", deleted.month)
+        assertTrue(deleted.time.contains("3:00"))
+
+        val update = prepare(rig, "phone_calendar_update", obj("id" to "5", "title" to "Doctor"))
+        val changed = phoneRequestPreview(update.name, update.args, update.card, java.time.ZoneId.of("UTC"), java.util.Locale.US) as PhoneRequestPreviewModel.Calendar
+        assertEquals("4", changed.day)
+        assertEquals("Nov", changed.month)
+        assertTrue(changed.time.contains("3:00"))
+    }
+
     @Test fun aRepeatingEventKeepsItsTimeButMayChangeItsTitle() {
         val rig = ready()
         rig.calendar.events[6] = EventInfo(6, 1, "Standup", 1_000_000, 2_000_000, false, "", "", emptyList(), repeating = true)
@@ -451,7 +480,6 @@ class PhoneEngineTest {
         val rig = ready()
         val line = runBlocking { rig.engine.prepare("phone_calendar_create", obj("title" to "Dentist", "start" to start), PhoneOrigin.LiveCall) }.card.describe()
         assertEquals("Add 'Dentist' Tue 4 Nov 3:00 PM – 4:00 PM to Personal", line)
-        assertEquals("Add 'Dentist' Tue 4 Nov 3:00 PM – 4:00 PM", rig.engine.describeQuick("phone_calendar_create", obj("title" to "Dentist", "start" to start)))
     }
 
     @Test fun describeCoversEveryToolInOneShortLine() {
@@ -673,7 +701,7 @@ class PhoneEngineTest {
         val waiting = runBlocking { rig.engine.prepare("phone_timer_set", obj("seconds" to 30), PhoneOrigin.LiveCall) }
         rig.engine.recordCancelled(waiting, PhoneOrigin.LiveCall)
         assertEquals(listOf("cancelled"), rig.log.entries.map { it.outcome })
-        rig.log.entries.clear()
+        rig.log.clear()
         val ran = runBlocking { rig.engine.prepare("phone_timer_set", obj("seconds" to 40), PhoneOrigin.LiveCall) }
         assertTrue(runBlocking { rig.engine.runPrepared(ran, PhoneOrigin.LiveCall, Approved) }.getBoolean("set"))
         rig.engine.recordCancelled(ran, PhoneOrigin.LiveCall)
@@ -690,7 +718,7 @@ class PhoneEngineTest {
         val pool = java.util.concurrent.Executors.newSingleThreadExecutor()
         try {
             val engine = PhoneEngine(rig.settings, rig.calendar, rig.contacts, rig.actions, rig.log, PhoneRateLimiter({ rig.now }), { rig.now },
-                { java.time.ZoneId.of("UTC") }, { java.util.Locale.US }, pool.asCoroutineDispatcher()) { false }
+                { java.time.ZoneId.of("UTC") }, { java.util.Locale.US }, pool.asCoroutineDispatcher(), locked = { false })
             runBlocking {
                 val job = launch(Dispatchers.Default) { engine.run("phone_timer_set", obj("seconds" to 5), PhoneOrigin.LiveCall, Approved) }
                 withContext(Dispatchers.IO) { started.await(5, java.util.concurrent.TimeUnit.SECONDS) }
@@ -701,5 +729,131 @@ class PhoneEngineTest {
             assertEquals(listOf(5), rig.actions.timers)
             assertEquals(listOf("done"), rig.log.entries.map { it.outcome })
         } finally { release.countDown(); pool.shutdownNow() }
+    }
+
+    // ---- 138: what was touched, and undo for calendar changes within ten minutes ----
+
+    @Test fun anOlderCalendarChangeCannotBeUndoneOverANewerOne() {
+        val rig = ready()
+        rig.calendar.events[5] = EventInfo(5, 1, "Dentist", java.time.Instant.parse(start).toEpochMilli(), java.time.Instant.parse("2025-11-04T16:00:00Z").toEpochMilli(), false, "Clinic", "Bring forms", listOf(10))
+        run(rig, "phone_calendar_update", obj("id" to "5", "title" to "Doctor"), decision = Approved)
+        val older = rig.log.entries.last()
+        rig.calendar.events[5] = rig.calendar.events.getValue(5).copy(title = "Doctor")
+        rig.now += 1_000
+        run(rig, "phone_calendar_update", obj("id" to "5", "location" to "Room 2"), decision = Approved)
+        assertFalse(undoPhoneActivity(older, rig.calendar, rig.log, java.time.ZoneId.of("UTC"), rig.now))
+        assertEquals("only the two changes reached the calendar", 2, rig.calendar.updated.size)
+        assertTrue(undoPhoneActivity(rig.log.entries.last(), rig.calendar, rig.log, java.time.ZoneId.of("UTC"), rig.now))
+        assertEquals("Doctor", rig.calendar.updated.last().second.title)
+    }
+
+    @Test fun anEventHermesMadeAndDeletedOffersOnlyTheDeletesUndo() {
+        val rig = ready()
+        val id = run(rig, "phone_calendar_create", obj("title" to "Dentist", "start" to start), decision = Approved).getString("id")
+        rig.now += 1_000
+        assertTrue(run(rig, "phone_calendar_delete", obj("id" to id), decision = Approved).getBoolean("deleted"))
+        assertEquals(listOf(PhoneUndoKind.CalendarDelete), rig.log.entries.mapNotNull { it.undo?.kind })
+    }
+
+    @Test fun aDoneCalendarChangeRecordsItsTargetAndCanBeUndone() {
+        val rig = ready()
+        val created = run(rig, "phone_calendar_create", obj("title" to "Dentist", "start" to start), decision = Approved)
+        val createdId = created.getString("id")
+        val createEntry = rig.log.entries.last()
+        assertEquals(PhoneActivityTarget(PhoneTargetKind.CalendarEvent, createdId), createEntry.target)
+        assertEquals(PhoneUndo(PhoneUndoKind.CalendarCreate, eventId = createdId.toLong()), createEntry.undo)
+        assertTrue(phoneUndoAvailable(createEntry, rig.now))
+        assertTrue(undoPhoneActivity(createEntry, rig.calendar, rig.log, java.time.ZoneId.of("UTC"), rig.now))
+        assertEquals(listOf(createdId.toLong()), rig.calendar.deleted)
+        assertFalse(rig.calendar.events.containsKey(createdId.toLong()))
+        assertTrue(rig.log.entries.last().undone)
+        assertFalse("undo cannot run twice", undoPhoneActivity(rig.log.entries.last(), rig.calendar, rig.log, java.time.ZoneId.of("UTC"), rig.now))
+
+        val old = EventInfo(5, 1, "Dentist", java.time.Instant.parse(start).toEpochMilli(), java.time.Instant.parse("2025-11-04T16:00:00Z").toEpochMilli(), false, "Clinic", "Bring forms", listOf(10))
+        rig.calendar.events[5] = old
+        run(rig, "phone_calendar_update", obj("id" to "5", "title" to "Doctor"), decision = Approved)
+        val updateEntry = rig.log.entries.last()
+        assertEquals(PhoneActivityTarget(PhoneTargetKind.CalendarEvent, "5"), updateEntry.target)
+        assertEquals(PhoneUndoKind.CalendarUpdate, updateEntry.undo?.kind)
+        assertEquals(old, updateEntry.undo?.event)
+        assertTrue(undoPhoneActivity(updateEntry, rig.calendar, rig.log, java.time.ZoneId.of("UTC"), rig.now))
+        val restored = rig.calendar.updated.last().second
+        assertEquals(old.title, restored.title); assertEquals(old.startMillis, restored.startMillis); assertEquals(old.notes, restored.notes); assertEquals(listOf(10), restored.alertMinutes)
+        assertTrue(rig.log.entries.last().undone)
+
+        run(rig, "phone_calendar_delete", obj("id" to "5"), decision = Approved)
+        val deleteEntry = rig.log.entries.last()
+        assertEquals(PhoneActivityTarget(PhoneTargetKind.CalendarEvent, "5"), deleteEntry.target)
+        assertEquals(PhoneUndoKind.CalendarDelete, deleteEntry.undo?.kind)
+        assertEquals(old, deleteEntry.undo?.event)
+        assertTrue(undoPhoneActivity(deleteEntry, rig.calendar, rig.log, java.time.ZoneId.of("UTC"), rig.now))
+        val inserted = rig.calendar.inserted.last()
+        assertEquals(old.calendarId, inserted.calendarId); assertEquals(old.title, inserted.title); assertEquals(old.startMillis, inserted.startMillis)
+        assertEquals(old.endMillis, inserted.endMillis); assertEquals(old.location, inserted.location); assertEquals(old.notes, inserted.notes); assertEquals(old.alertMinutes, inserted.alertMinutes)
+        assertTrue(rig.log.entries.last().undone)
+    }
+
+    @Test fun undoExpiresAfterTenMinutesAndOnlyCalendarChangesOfferIt() {
+        val rig = ready()
+        run(rig, "phone_calendar_create", obj("title" to "Dentist", "start" to start), decision = Approved)
+        val entry = rig.log.entries.last()
+        assertTrue(phoneUndoAvailable(entry, entry.at + PHONE_UNDO_WINDOW_MS - 1))
+        assertFalse(phoneUndoAvailable(entry, entry.at + PHONE_UNDO_WINDOW_MS))
+        assertFalse("an expired undo does not touch the calendar", undoPhoneActivity(entry, rig.calendar, rig.log, java.time.ZoneId.of("UTC"), entry.at + PHONE_UNDO_WINDOW_MS))
+        assertTrue(rig.calendar.deleted.isEmpty())
+        assertFalse(phoneUndoAvailable(entry.copy(outcome = "denied"), entry.at + 1))
+        assertFalse(phoneUndoAvailable(entry, entry.at - 1))
+
+        val rig2 = ready()
+        rig2.calendar.events[6] = EventInfo(6, 1, "Standup", 1_000_000, 2_000_000, false, "", "", emptyList(), repeating = true)
+        run(rig2, "phone_calendar_delete", obj("id" to "6"), decision = Approved)
+        assertEquals(PhoneTargetKind.CalendarEvent, rig2.log.entries.last().target?.kind)
+        assertNull("a repeating series cannot be recreated faithfully, so no undo is offered", rig2.log.entries.last().undo)
+
+        val rig3 = ready()
+        run(rig3, "phone_call", obj("number" to "+966 50 123 4567"), decision = Approved)
+        assertEquals(PhoneActivityTarget(PhoneTargetKind.Call, "+966501234567"), rig3.log.entries.last().target)
+        assertNull(rig3.log.entries.last().undo)
+        run(rig3, "phone_message_draft", obj("to" to "050 123 4567", "body" to "On my way"), decision = Approved)
+        val message = rig3.log.entries.last()
+        assertEquals(PhoneActivityTarget(PhoneTargetKind.Message, "0501234567"), message.target)
+        assertNull(message.undo)
+        assertFalse("the draft text is not kept in the activity entry", message.toString().contains("On my way"))
+
+        val denied = run(rig3, "phone_calendar_create", obj("title" to "X", "start" to start), decision = Declined)
+        assertEquals("denied", denied.getString("error"))
+        assertNull("a change that was refused has nothing to open or undo", rig3.log.entries.last().target)
+        assertNull(rig3.log.entries.last().undo)
+    }
+
+    @Test fun rapidUndoTapsClaimOnceAndAFailedProviderReleasesTheClaim() {
+        val rig = ready()
+        val entry = PhoneActivityEntry(rig.now, PhoneOrigin.Hermes, "phone_calendar_create", PhoneLine("Add '{0}'", listOf("Dentist")), "done",
+            target = PhoneActivityTarget(PhoneTargetKind.CalendarEvent, "100"), undo = PhoneUndo(PhoneUndoKind.CalendarCreate, eventId = 100))
+        rig.log.add(entry)
+        rig.calendar.events[100] = EventInfo(100, 1, "Dentist", 1_000L, 2_000L, false, "", "", emptyList())
+        val zone = java.time.ZoneId.of("UTC")
+        rig.calendar.deleteError = IllegalStateException("synthetic")
+        assertFalse(undoPhoneActivity(entry, rig.calendar, rig.log, zone, rig.now + 1))
+        assertFalse("a refused provider call releases the claim", rig.log.entries.single().undone)
+        rig.calendar.deleteError = null
+
+        val entered = java.util.concurrent.CountDownLatch(1)
+        val release = java.util.concurrent.CountDownLatch(1)
+        rig.calendar.beforeDelete = { entered.countDown(); assertTrue(release.await(5, java.util.concurrent.TimeUnit.SECONDS)) }
+        val pool = java.util.concurrent.Executors.newFixedThreadPool(2)
+        try {
+            val first = pool.submit(java.util.concurrent.Callable { undoPhoneActivity(entry, rig.calendar, rig.log, zone, rig.now + 1) })
+            assertTrue(entered.await(5, java.util.concurrent.TimeUnit.SECONDS))
+            val second = pool.submit(java.util.concurrent.Callable { undoPhoneActivity(entry, rig.calendar, rig.log, zone, rig.now + 1) })
+            assertFalse("a second tap is refused while the first owns the claim", second.get(5, java.util.concurrent.TimeUnit.SECONDS))
+            release.countDown()
+            assertTrue(first.get(5, java.util.concurrent.TimeUnit.SECONDS))
+        } finally {
+            release.countDown()
+            pool.shutdownNow()
+        }
+        assertEquals("only one provider operation ran", listOf(100L), rig.calendar.deleted)
+        assertTrue(rig.log.entries.single().undone)
     }
 }

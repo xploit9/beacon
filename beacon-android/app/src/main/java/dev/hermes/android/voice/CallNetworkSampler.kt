@@ -106,6 +106,25 @@ internal class CallNetworkSampler(
 internal fun callNetworkSource(context: Context): CallNetworkSource? =
     context.getSystemService(ConnectivityManager::class.java)?.let(::AndroidCallNetworkSource)
 
+/**
+ * 220: a call checks its link as soon as the phone's default network changes (Wi-Fi to 5G), so a socket that died with the old
+ * network is found then instead of at the next retry's backoff. At most one check per [minGapMs], so a network that flaps between
+ * Wi-Fi and cellular adds one check per 2 s rather than one per callback.
+ */
+internal class CallNetworkNudge(private val nowMillis: () -> Long, private val minGapMs: Long = CALL_NETWORK_NUDGE_MS) {
+    private var lastAt: Long? = null
+
+    @Synchronized fun allow(): Boolean {
+        val now = nowMillis()
+        if (lastAt?.let { now - it in 0 until minGapMs } == true) return false
+        lastAt = now
+        return true
+    }
+}
+
+/** The gap between two network-change checks of one call: at most one per 2 s. */
+internal const val CALL_NETWORK_NUDGE_MS = 2_000L
+
 private class AndroidCallNetworkSource(private val manager: ConnectivityManager) : CallNetworkSource {
     override fun now(): CallNetworkState = readNetworkState(manager)
 

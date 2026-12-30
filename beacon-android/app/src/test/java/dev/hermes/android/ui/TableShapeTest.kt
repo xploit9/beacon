@@ -9,6 +9,13 @@ import org.junit.Test
 
 /** D21: a reply's table keeps its rows and columns, written with pipes or only with aligned spaces. */
 class TableShapeTest {
+    @Test fun aWideRightToLeftTableFadesTowardItsUnseenColumns() {
+        assertEquals(true to false, tableFadeEdges(forward = true, backward = false, rtl = true))
+        assertEquals(false to true, tableFadeEdges(forward = false, backward = true, rtl = true))
+        assertEquals(false to true, tableFadeEdges(forward = true, backward = false, rtl = false))
+        assertEquals(false to false, tableFadeEdges(forward = false, backward = false, rtl = true))
+    }
+
     private val gfm = """
         | Document | Pages | Errors | Overfull | Refs | Captions | Figure |
         | --- | --- | --- | --- | --- | --- | --- |
@@ -94,13 +101,13 @@ class TableShapeTest {
 
     @Test fun aReplyHoldingAnAlignedTableTakesTheTableWidth() {
         val table = aligned.lines().drop(2).dropLast(2).joinToString("\n")
-        assertTrue(holdsMarkdownTable(table))
-        assertTrue(holdsMarkdownTable(gfm))
-        assertTrue(holdsMarkdownTable(gfm.lines().filterNot { "---" in it }.joinToString("\n")))
-        assertTrue("a reply whose table follows a heading still takes the table width", holdsMarkdownTable(aligned))
-        assertFalse(holdsMarkdownTable("Two spaces  in a sentence."))
-        assertFalse(holdsMarkdownTable("Title\n---\ntext"))
-        assertFalse(holdsMarkdownTable("The  Quick  Brown  Fox\njumps over  the lazy dog\nsleeps all  day long"))
+        assertTrue(holdsTableText(table))
+        assertTrue(holdsTableText(gfm))
+        assertTrue(holdsTableText(gfm.lines().filterNot { "---" in it }.joinToString("\n")))
+        assertTrue("a reply whose table follows a heading still takes the table width", holdsTableText(aligned))
+        assertFalse(holdsTableText("Two spaces  in a sentence."))
+        assertFalse(holdsTableText("Title\n---\ntext"))
+        assertFalse(holdsTableText("The  Quick  Brown  Fox\njumps over  the lazy dog\nsleeps all  day long"))
     }
 
     @Test fun aBoldHeaderKeepsItsTableShape() {

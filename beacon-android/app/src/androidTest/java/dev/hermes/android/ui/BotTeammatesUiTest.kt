@@ -1,11 +1,15 @@
 package dev.hermes.android.ui
 
+import android.os.SystemClock
+import android.view.InputDevice
+import android.view.MotionEvent
 import androidx.activity.ComponentActivity
 import androidx.compose.foundation.layout.Column
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
+import androidx.compose.ui.geometry.Rect
 import androidx.compose.ui.test.assertCountEquals
 import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.assertIsEnabled
@@ -21,11 +25,14 @@ import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.performScrollTo
 import androidx.compose.ui.test.performTextClearance
 import androidx.compose.ui.test.performTextInput
+import androidx.compose.ui.test.performTextReplacement
 import androidx.compose.ui.test.performTouchInput
+import androidx.test.platform.app.InstrumentationRegistry
 import dev.hermes.android.data.NativeProfileAdminState
 import dev.hermes.android.data.profileDeletable
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertTrue
+import org.junit.Assert.fail
 import org.junit.Rule
 import org.junit.Test
 
@@ -137,8 +144,28 @@ class BotTeammatesUiTest {
         compose.onNodeWithTag("new-chat-start").performScrollTo().performClick()
         compose.runOnIdle { assertEquals(listOf("Default, Coder, Writer"), started) }
         compose.onNodeWithTag("new-chat-name").performTextInput("  Review team ")
+        // The keyboard lifts the sheet while it opens, so Start moves under the next tap: close it and let the button come to rest.
+        androidx.test.espresso.Espresso.closeSoftKeyboard()
+        awaitStill("new-chat-start")
         compose.onNodeWithTag("new-chat-start").performScrollTo().performClick()
         compose.runOnIdle { assertEquals("Review team", started.last()) }
+    }
+
+    /**
+     * Waits until [tag] is on screen and has stopped moving, by reading its own bounds twice: the keyboard lifting the sheet is what
+     * made the second Start tap land nowhere (Root review, 15 Dec). No fixed sleep decides it.
+     */
+    private fun awaitStill(tag: String, timeoutMs: Long = 10_000) {
+        val until = SystemClock.elapsedRealtime() + timeoutMs
+        var last: Rect? = null
+        while (SystemClock.elapsedRealtime() < until) {
+            compose.waitForIdle()
+            val now = compose.onAllNodesWithTag(tag).fetchSemanticsNodes().firstOrNull()?.boundsInRoot
+            if (now != null && now == last) return
+            last = now
+            SystemClock.sleep(100)
+        }
+        fail("$tag never settled on screen")
     }
 
     @Test fun withoutRenameTheNameFieldIsHiddenAndWithOnlyOneBotThereIsAWayToAddAnother() {
@@ -171,6 +198,63 @@ class BotTeammatesUiTest {
         compose.onNodeWithText("Cancel").assertIsNotEnabled()
     }
 
+    /** Row 288: a tap beside New profile, Edit role or Rename profile never drops typed words; an untouched form closes at once. */
+    @Test fun aTapBesideAProfileFormAsksOnlyWhenWordsWereTyped() {
+        var form by mutableStateOf("new")
+        compose.setContent {
+            MaterialTheme {
+                if (form == "new") NewProfileDialog(emptyList(), NativeProfileAdminState(), onCreate = { _, _, _ -> }, onDismiss = { form = "" })
+                if (form == "role") EditRoleDialog("coder", "Reviews code", NativeProfileAdminState(), onSave = {}, onDismiss = { form = "" })
+                if (form == "rename") RenameProfileDialog("coder", emptyList(), NativeProfileAdminState(), calling = false, onRename = {}, onDismiss = { form = "" })
+            }
+        }
+        // A real touch at the screen's left edge, outside the dialog's window.
+        fun tapBeside() {
+            compose.waitForIdle()
+            val metrics = compose.activity.resources.displayMetrics
+            val automation = InstrumentationRegistry.getInstrumentation().uiAutomation
+            val at = SystemClock.uptimeMillis()
+            for ((action, time) in listOf(MotionEvent.ACTION_DOWN to at, MotionEvent.ACTION_UP to at + 60)) {
+                val event = MotionEvent.obtain(at, time, action, 8 * metrics.density, metrics.heightPixels / 3f, 0).apply { source = InputDevice.SOURCE_TOUCHSCREEN }
+                try { assertTrue(automation.injectInputEvent(event, true)) } finally { event.recycle() }
+            }
+            compose.waitForIdle()
+        }
+        fun awaitClosed() = compose.waitUntil(5_000) { form.isEmpty() }
+        compose.onNodeWithText("New profile").assertIsDisplayed()
+        tapBeside()
+        awaitClosed()
+        compose.runOnIdle { form = "new" }
+        compose.onNodeWithTag("new-profile-role").performTextInput("Writes the docs")
+        tapBeside()
+        compose.onNodeWithText("Discard changes?").assertIsDisplayed()
+        compose.onNodeWithText("Keep editing").performClick()
+        compose.onNodeWithTag("new-profile-role").assertTextContains("Writes the docs")
+        compose.onNodeWithText("Cancel").performClick()
+        compose.onNodeWithText("Discard").performClick()
+        awaitClosed()
+        compose.runOnIdle { form = "role" }
+        compose.onNodeWithTag("edit-role-field").assertIsDisplayed()
+        tapBeside()
+        awaitClosed()
+        compose.runOnIdle { form = "role" }
+        compose.onNodeWithTag("edit-role-field").performTextReplacement("Writes code")
+        tapBeside()
+        compose.onNodeWithText("Discard changes?").assertIsDisplayed()
+        compose.onNodeWithText("Discard").performClick()
+        awaitClosed()
+        compose.runOnIdle { form = "rename" }
+        compose.onNodeWithTag("rename-profile-name").assertIsDisplayed()
+        tapBeside()
+        awaitClosed()
+        compose.runOnIdle { form = "rename" }
+        compose.onNodeWithTag("rename-profile-name").performTextReplacement("writer")
+        tapBeside()
+        compose.onNodeWithText("Discard changes?").assertIsDisplayed()
+        compose.onNodeWithText("Discard").performClick()
+        awaitClosed()
+    }
+
     @Test fun theNewProfileFormChecksTheNameAndOffersACopy() {
         val created = mutableListOf<Triple<String, String, String>>()
         compose.setContent {
@@ -179,8 +263,9 @@ class BotTeammatesUiTest {
         compose.onNodeWithText("New profile").assertIsDisplayed()
         compose.onNodeWithTag("new-profile-create").assertIsNotEnabled()
         compose.onNodeWithTag("new-profile-name").performTextInput("Bad name!")
-        compose.onNodeWithText("Use lowercase letters, numbers, - or _, up to 64 characters.").assertIsDisplayed()
-        compose.onNodeWithTag("new-profile-create").assertIsNotEnabled()
+        // Row 289: the field writes the name the way Hermes stores it.
+        compose.onNodeWithTag("new-profile-name").assertTextContains("bad-name-")
+        compose.onNodeWithTag("new-profile-create").assertIsEnabled()
         compose.onNodeWithTag("new-profile-name").performTextClearance()
         compose.onNodeWithTag("new-profile-name").performTextInput("Coder")
         compose.onNodeWithText("A profile with that name already exists.").assertIsDisplayed()

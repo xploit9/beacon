@@ -5,11 +5,14 @@ import android.graphics.Bitmap
 import android.os.LocaleList
 import androidx.activity.ComponentActivity
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.material3.Surface
 import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.setValue
 import androidx.compose.runtime.remember
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalConfiguration
@@ -24,6 +27,7 @@ import androidx.compose.ui.test.onAllNodesWithText
 import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.onRoot
 import androidx.compose.ui.test.performClick
+import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.Density
 import androidx.compose.ui.unit.LayoutDirection
 import androidx.datastore.preferences.core.edit
@@ -86,7 +90,7 @@ class Ux2TextShotsTest {
     private val shots by lazy { File(requireNotNull(app.getExternalFilesDir(null)), "ux2-text-shots").apply { mkdirs() } }
 
     private enum class Look(val key: String, val dark: Boolean, val arabic: Boolean, val fontScale: Float) {
-        Dark("dark", true, false, 1f), Light("light", false, false, 1f), ArabicDark("ar-dark", true, true, 1f), LargeLight("large-light", false, false, 1.3f)
+        Dark("dark", true, false, 1f), Light("light", false, false, 1f), ArabicDark("ar-dark", true, true, 1f), LargeLight("large-light", false, false, 1.3f), HugeDark("huge-dark", true, false, 2f)
     }
     private val look = mutableStateOf(Look.Dark)
     private val problems = mutableListOf<String>()
@@ -98,7 +102,7 @@ class Ux2TextShotsTest {
         check(args.getString("native_ui_probe") == "1") { "Explicit synthetic UI probe flag required" }
         check(!app.calls.state.value.active && app.calls.service == null) { "Never replace an active real call" }
         // The Arabic catalog is read before the first frame, so a shot never catches the English fallback.
-        runBlocking { app.readTranslations() }
+        runBlocking { app.readTranslations("ar") }
         // Motion follows the phone's "Remove animations" setting; still frames let the test settle (restored afterwards).
         priorAnimatorScale = shell("settings get global animator_duration_scale")
         shell("settings put global animator_duration_scale 0")
@@ -132,7 +136,7 @@ class Ux2TextShotsTest {
     }
 
     /** Takes each look's screenshot after [verify] ran for it; what [verify] finds wrong is kept and reported by [finish]. */
-    private fun shoot(screen: String, looks: List<Look> = Look.entries, verify: (Look) -> Unit = {}) {
+    private fun shoot(screen: String, looks: List<Look> = Look.entries - Look.HugeDark, verify: (Look) -> Unit = {}) {
         looks.forEach { next ->
             look.value = next
             compose.waitForIdle()
@@ -153,7 +157,7 @@ class Ux2TextShotsTest {
     private val rootWidth get() = compose.onRoot().fetchSemanticsNode().size.width
     private val density get() = app.resources.displayMetrics.density
     /** The text the Arabic catalog holds for an English text. */
-    private fun arabic(text: String) = app.readTranslations().getJSONObject("ar").optString(normalized(text)).also { check(it.isNotBlank()) { "No Arabic for \"$text\"" } }
+    private fun arabic(text: String) = app.readTranslations("ar").optString(normalized(text)).also { check(it.isNotBlank()) { "No Arabic for \"$text\"" } }
 
     private fun withFixture(block: (BeaconViewModel, NativeExperienceFixture) -> Unit) {
         val originKey = stringPreferencesKey("origin")
@@ -189,6 +193,61 @@ class Ux2TextShotsTest {
 
     private fun iso(at: Instant, zone: ZoneId) = at.atZone(zone).toOffsetDateTime().toString()
 
+    // ---- Files: tiles ----
+
+    @Test fun filesTiles() = withFixture { vm, fixture ->
+        val names = listOf("onboarding", "Quarterly planning notes", "a".repeat(60), "onboarding-checklist-for-new-people.png", "تقرير الربع الأول.png", "photo.png")
+        val folder = 200 to JSONObject().put("path", "C:/synthetic-workspace").put("parent", JSONObject.NULL).put("can_change_path", true)
+            .put("entries", JSONArray(names.map { JSONObject().put("name", it).put("path", "C:/synthetic-workspace/$it").put("is_directory", '.' !in it).put("size", 2048).put("mtime", 1_761_897_600.0) }))
+        // Files opens Home, and the first project's folder once the projects are here: the same folder in this fixture.
+        fixture.fileListings[""] = folder; fixture.fileListings["C:/synthetic-workspace"] = folder
+        setScreen { SpacesScreen(vm) }
+        await { exists("files-grid") }
+        shoot("files-tiles", Look.entries) {
+            // What is under the lower edge is not there to be measured.
+            val mode = if (exists("files-list")) "list" else "grid"
+            val tiles = names.flatMap { compose.onAllNodesWithTag("file-$mode:C:/synthetic-workspace/$it", useUnmergedTree = true).fetchSemanticsNodes() }
+                .map { it.size.height to it.boundsInRoot.top.toInt() }
+            expect(tiles.size >= 4, { "only ${tiles.size} names in the $mode" })
+            // One pixel between rows is the rounding of a tile's width; the tiles that stand side by side are the ones that must agree.
+            if (mode == "grid") tiles.groupBy { it.second }.values.let { rows ->
+                expect(rows.any { it.size >= 2 }) { "no two tiles of the $mode stand in one row: $tiles" }
+                rows.forEach { row ->
+                    val heights = row.map { it.first }
+                    expect(heights.max() - heights.min() <= 1) { "tiles of the row at ${row.first().second} are of different heights: $heights" }
+                }
+            }
+        }
+        look.value = Look.Dark
+        compose.waitForIdle()
+        if (!exists("files-view-toggle")) compose.onNodeWithTag("files-menu", useUnmergedTree = true).performClick()
+        await { exists("files-view-toggle") }
+        compose.onNodeWithTag("files-view-toggle", useUnmergedTree = true).performClick()
+        await { exists("files-list") }
+        shoot("files-rows", Look.entries)
+        finish()
+    }
+
+    /** A long name in a project's folder and on the card of a received file. */
+    @Test fun longNames() = withFixture { vm, fixture ->
+        val name = "onboarding-checklist-for-new-people-in-the-second-quarter-final"
+        fixture.projects["p_long"] = JSONObject().put("id", "p_long").put("name", "Long names").put("archived", false)
+            .put("folders", JSONArray().put(JSONObject().put("path", "C:/synthetic-workspace/$name").put("is_primary", true)).put(JSONObject().put("path", "C:/synthetic-workspace/notes").put("is_primary", false)))
+        var card by mutableStateOf(true)
+        setScreen {
+            if (card) Box(Modifier.padding(16.dp)) { dev.hermes.android.ui.ReceivedFileCard(vm, dev.hermes.android.core.NativeReference.LocalMedia("/synthetic/workspace/$name.xlsx", "chat-a", null), fixture.scope.session("chat-a")) }
+            else dev.hermes.android.ui.NativeProjectsScreen(vm)
+        }
+        await { exists("received-file-name") }
+        shoot("names-card", Look.entries) { expect(shown("$name.xlsx"), { "the card does not say the whole name" }) }
+        compose.runOnIdle { card = false; vm.loadNativeProjects(force = true) }
+        await { shown("Long names") }
+        compose.onAllNodesWithText("Long names", useUnmergedTree = true)[0].performClick()
+        await { exists("project-folder:$name") }
+        shoot("names-project", Look.entries) { expect(shown(name), { "the row does not say the whole name" }) }
+        finish()
+    }
+
     // ---- Files: a deep path ----
 
     @Test fun filesDeepPath() = withFixture { vm, _ ->
@@ -197,14 +256,15 @@ class Ux2TextShotsTest {
         Thread.sleep(1500)
         compose.waitForIdle()
         val withPath = JSONObject(requireNotNull(vm.data.value["files"]).toString()).put("path", "D:\\Shared\\Team\\Documents\\Atelier relaunch")
+            .put("parent", "D:\\Shared\\Team\\Documents").put("root", JSONObject.NULL).put("locked_root", JSONObject.NULL)
         withPath.remove("_error")
         vm.storeData("files", withPath)
         compose.waitForIdle()
-        shoot("files-deep") { current ->
-            // Five levels: D:, Shared, Team, Documents, Atelier relaunch (the last chip is index 4).
-            expect(exists("files-path") && exists("files-crumb:4"), { "the trail or its last level is missing" })
+        shoot("files-deep", Look.entries) { current ->
+            // Four levels over the open folder: D:, Shared, Team, Documents (the last chip is index 3).
+            expect(exists("files-path") && exists("files-crumb:3"), { "the trail or its last level is missing" })
             expect(exists("files-crumb-more"), { "a deep trail has no \"…\" menu" })
-            val chips = listOf("files-crumb-home", "files-crumb-more") + (0..4).map { "files-crumb:$it" }
+            val chips = listOf("files-crumb-home", "files-crumb-more") + (0..3).map { "files-crumb:$it" }
             val sliced = chips.filter { tag -> boundsOf(tag)?.let { it.left < -1f || it.right > rootWidth + 1f } == true }
             expect(sliced.isEmpty(), { "chips cut by the screen edge: $sliced" })
             // Home sits behind the menu only when the whole trail does not fit; once folded the trail starts at the leading edge.
@@ -214,12 +274,12 @@ class Ux2TextShotsTest {
                 expect(gap in 4f..40f, { "the \"…\" chip is $gap dp from the leading edge, not at it" })
             }
         }
-        // The menu holds Home first, then the levels above the ones shown.
+        // Home stands in the row or, folded, first in the menu: once, then the levels above the ones shown.
         look.value = Look.Dark
         compose.waitForIdle()
         compose.onNodeWithTag("files-crumb-more", useUnmergedTree = true).performClick()
         compose.waitForIdle()
-        shoot("files-deep-menu", listOf(Look.Dark)) { expect(exists("files-crumb-home-menu"), { "Home is not in the \"…\" menu" }) }
+        shoot("files-deep-menu", listOf(Look.Dark)) { expect(exists("files-crumb-home-menu") != exists("files-crumb-home"), { "Home stands in the row and the menu, or in neither" }) }
         androidx.test.espresso.Espresso.pressBack()
         finish()
     }
@@ -299,7 +359,7 @@ class Ux2TextShotsTest {
             val named = scheduleZoneNamer(Locale.forLanguageTag(if (current.arabic) "ar" else "en"))(hermes.id)
             if (current.arabic) expect(named != scheduleZoneCity(hermes.id), { "this device has no Arabic name for ${hermes.id}; got \"$named\"" })
             // Hermes' clock on the second line names the zone the way the app language spells it.
-            val line = compose.onNodeWithTag("schedule-hermes-clock:ux-daily", useUnmergedTree = true)
+            val line = compose.onNodeWithTag("schedule-description:ux-daily", useUnmergedTree = true)
             line.assert(hasText(named, substring = true))
         }
         finish()

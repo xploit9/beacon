@@ -102,6 +102,12 @@ def owned_call(lineage):
     return lineage.api.mobile.reserve('owner', 'default', 'root', {'backend': 'hermes'})['call_id']
 
 
+def settled_job(lineage, call_id):
+    """The first read starts the pass that settles the job; the next one shows it."""
+    lineage.client.get(f'/api/plugins/beacon/mobile/calls/{call_id}')
+    return lineage.client.get(f'/api/plugins/beacon/mobile/calls/{call_id}').json()['jobs'][0]
+
+
 def finish_event(lineage):
     lineage.events.append({'type': 'message.complete', 'payload': {'status': 'complete', 'persisted_turn': {
         'user_row_id': 10, 'final_assistant_row_id': 11,
@@ -113,19 +119,19 @@ def test_compression_before_job_registration_keeps_exact_receipt(lineage):
     finish_event(lineage)
     linked = job_request(lineage.client, call_id)
     assert linked.status_code == 200, linked.text
-    result = lineage.client.get(f'/api/plugins/beacon/mobile/calls/{call_id}').json()['jobs'][0]
+    result = settled_job(lineage, call_id)
     assert result['status'] == 'done' and result['result'] == 'native result'
     assert result['user_row_id'] == 10 and result['stored_session_id'] == 'root'
 
 
 def test_compression_after_linkage_keeps_matching_terminal_proof(lineage):
     call_id = owned_call(lineage)
-    lineage.record['session_key'] = 'root'
+    lineage.record.update(session_key='root', running=True)  # as Hermes holds it from the submit until the turn's end
     linked = job_request(lineage.client, call_id)
     assert linked.status_code == 200, linked.text
     lineage.record['session_key'] = 'tip'
     finish_event(lineage)
-    result = lineage.client.get(f'/api/plugins/beacon/mobile/calls/{call_id}').json()['jobs'][0]
+    result = settled_job(lineage, call_id)
     assert result['status'] == 'done' and result['result'] == 'native result'
 
 
@@ -148,7 +154,7 @@ def test_compression_does_not_correlate_a_different_terminal_user_row(lineage):
     lineage.events.append({'type': 'message.complete', 'payload': {'status': 'complete', 'persisted_turn': {
         'user_row_id': 12, 'final_assistant_row_id': 11,
     }}})
-    result = lineage.client.get(f'/api/plugins/beacon/mobile/calls/{call_id}').json()['jobs'][0]
+    result = settled_job(lineage, call_id)
     assert result['status'] == 'uncertain' and result['error_code'] == 'native_turn_unconfirmed'
     assert 'result' not in result
     with lineage.api.mobile.connect() as conn:

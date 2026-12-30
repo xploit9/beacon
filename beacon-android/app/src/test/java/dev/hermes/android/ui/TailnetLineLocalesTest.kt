@@ -6,15 +6,18 @@ import org.junit.Test
 import java.io.File
 
 /**
- * tailnet-129: the Tailscale line and its button are drawn in all 16 shipped locales. Fails when a locale lacks a key, holds a blank, keeps the English
- * line in another language, or holds mojibake (the editor sometimes writes the catalog through a non-UTF-8 pipe).
+ * tailnet-129: the Tailscale line and its button are drawn in all 16 shipped locales. Fails when a locale lacks a key, holds
+ * a blank, keeps the English line in another language, or holds mojibake (the editor sometimes writes the catalog through a
+ * non-UTF-8 pipe).
+ * 219: the line names both causes, because a connect that times out fits a sleeping PC and a stuck tunnel alike (a cached
+ * MagicDNS answer looks the same, data/HermesStall.kt).
  */
 class TailnetLineLocalesTest {
     private val app = requireNotNull(listOf(".", "app", "beacon-android/app").map { File(it) }.firstOrNull { File(it, "src/main/assets/native-locales.json").isFile }) {
         "Run this check from the Beacon app, Android project or repository root."
     }
     private val locales = listOf("en", "it", "ja", "ru", "es", "de", "zh", "zh-Hant", "pt", "ko", "fr", "cs", "tr", "pl", "vi", "ar")
-    private val english = mapOf("can't reach hermes. tailscale may be stuck." to "Can't reach Hermes. Tailscale may be stuck.", "open {0}" to "Open {0}")
+    private val english = mapOf("your computer may be asleep, or tailscale is stuck." to "Your computer may be asleep, or Tailscale is stuck.", "open {0}" to "Open {0}")
     private val mangled = Regex("""\?\?|ï¿½|Ã|Â|â€|\p{L}\?\p{L}""")
 
     @Test fun everyLocaleDrawsTheTailscaleLineAndItsButton() {
@@ -28,8 +31,7 @@ class TailnetLineLocalesTest {
                     language != "en" && value == line -> "$language \"$key\" is still English"
                     mangled.containsMatchIn(value) -> "$language \"$key\" is mojibake: \"$value\""
                     key == "open {0}" && "{0}" !in value -> "$language \"$key\" lost its {0}"
-                    key.startsWith("can't") && "Hermes" !in value -> "$language \"$key\" lost the name Hermes"
-                    key.startsWith("can't") && "Tailscale" !in value -> "$language \"$key\" lost the name Tailscale"
+                    key.startsWith("your computer") && "Tailscale" !in value -> "$language \"$key\" lost the name Tailscale"
                     else -> null
                 }
             }

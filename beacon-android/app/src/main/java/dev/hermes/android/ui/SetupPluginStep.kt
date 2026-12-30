@@ -118,13 +118,20 @@ internal fun setupPluginActions(install: PluginInstallUi): SetupPluginActions = 
         // Hermes' scan said no, and trying again asks the same question: leave it for the computer.
         PluginInstallFailure.Denied, PluginInstallFailure.Blocked -> SetupPluginActions(SetupPluginAction.Skip, listOf(SetupPluginAction.Computer))
         PluginInstallFailure.SignIn -> SetupPluginActions(SetupPluginAction.SignInAgain, listOf(SetupPluginAction.Skip, SetupPluginAction.Computer))
+        // 279: asking again asks for the same unsigned release, so the way on is past the plugin step.
+        PluginInstallFailure.NotSigned -> SetupPluginActions(SetupPluginAction.Skip)
         // The plugin answers and only the restarted gateway is late: the owner can move on, as in the install card.
         PluginInstallFailure.GatewayDown -> SetupPluginActions(SetupPluginAction.TryAgain, listOf(SetupPluginAction.ContinueAnyway))
         else -> SetupPluginActions(SetupPluginAction.TryAgain, listOf(SetupPluginAction.Skip, SetupPluginAction.Computer))
     }
 }
 
-internal fun setupPluginCanRetry(install: PluginInstallUi): Boolean = setupPluginActions(install).primary == SetupPluginAction.TryAgain
+/** Whether the wizard still owes Hermes a restart: Hermes asked for one, or the restart decision stayed pending. */
+internal fun setupRestartNeededAfter(current: Boolean, install: PluginInstallUi): Boolean = when {
+    install.stage == PluginInstallStage.NeedsRestart || install.stage == PluginInstallStage.Restarting || install.restartPending -> true
+    install.stage == PluginInstallStage.Done -> false
+    else -> current
+}
 
 @Composable private fun setupPluginFailureText(failure: PluginInstallFailure?): String = when (failure) {
     PluginInstallFailure.SignIn -> uiText("Hermes needs you to sign in again.")
@@ -136,6 +143,7 @@ internal fun setupPluginCanRetry(install: PluginInstallUi): Boolean = setupPlugi
     PluginInstallFailure.NoRelease -> uiText("Couldn't find the latest Beacon release.")
     PluginInstallFailure.GitHubBusy -> uiText("GitHub is busy. Try again later.")
     PluginInstallFailure.Blocked -> uiText("Hermes' security scan blocked it.")
+    PluginInstallFailure.NotSigned -> uiText("This release isn't signed by Beacon's key.")
     PluginInstallFailure.Error, null -> uiText("Hermes couldn't do that. Try again.")
 }
 

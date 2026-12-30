@@ -15,7 +15,7 @@ import threading
 import time
 from contextlib import contextmanager
 from pathlib import Path
-from types import ModuleType
+from types import ModuleType, SimpleNamespace
 
 import pytest
 from fastapi import HTTPException
@@ -38,6 +38,12 @@ class FakeHermes:
         self.key = key
         self.refuse = None
         self.sticky = False  # Hermes answered True but the selection did not change
+        self.homes = {}  # profile -> home path the fake scope yields; None keeps the folder pass out of the test
+        self.gateway_reloaded = True  # reload_running_gateway's reloaded flag when no explicit answer is queued
+        self.activation = {'name': key, 'key': key, 'activated_now': {}, 'deferred': {}}
+        self.go_live_result = {'name': key, 'key': key, 'activated_now': {}, 'deferred': {}}
+        self.reload_default = None
+        self.reload_answers = []
         fake = self
 
         def resolve(name):
@@ -71,10 +77,26 @@ class FakeHermes:
                 raise HTTPException(404, f"Profile '{profile}' does not exist.")
             fake.scope.append(profile)
             try:
-                yield None
+                yield fake.homes.get(profile)
             finally:
                 fake.scope.pop()
 
+        def go_live(name):
+            fake.calls.append(('go-live', name, fake.scope[-1] if fake.scope else None))
+            return dict(fake.go_live_result) if isinstance(fake.go_live_result, dict) else fake.go_live_result
+
+        def reload_gateway():
+            fake.calls.append(('reload-gateway', fake.scope[-1] if fake.scope else None))
+            if fake.reload_answers:
+                return fake.reload_answers.pop(0)
+            if fake.reload_default is not None:
+                return fake.reload_default
+            return {'reloaded': fake.gateway_reloaded,
+                    'activations': [fake.activation] if fake.gateway_reloaded and fake.activation is not None else []}
+
+        activation = ModuleType('hermes_cli.plugins_activation')
+        activation.load_and_go_live = go_live
+        activation.reload_running_gateway = reload_gateway
         package = ModuleType('hermes_cli')
         package.__path__ = []
         plugins_cmd = ModuleType('hermes_cli.plugins_cmd')
@@ -85,9 +107,11 @@ class FakeHermes:
         profiles_module = ModuleType('hermes_cli.web_server_profiles')
         profiles_module._config_profile_scope = profile_scope
         package.plugins_cmd = plugins_cmd
+        package.plugins_activation = activation
         package.web_server_profiles = profiles_module
         monkeypatch.setitem(sys.modules, 'hermes_cli', package)
         monkeypatch.setitem(sys.modules, 'hermes_cli.plugins_cmd', plugins_cmd)
+        monkeypatch.setitem(sys.modules, 'hermes_cli.plugins_activation', activation)
         monkeypatch.setitem(sys.modules, 'hermes_cli.web_server_profiles', profiles_module)
 
     def activations(self):
@@ -102,6 +126,7 @@ def scene(harness, monkeypatch):
     monkeypatch.setattr(admin, 'update_in_progress', lambda: False)
     monkeypatch.setattr(admin, 'PROFILES_REFUSED', {})  # a dashboard that just started
     monkeypatch.setattr(admin, 'PROFILES_RACED', {})
+    monkeypatch.setattr(admin, 'PROFILES_RELOADS', {})
     monkeypatch.setattr(admin, '_profile_pass_fd', None)  # a process that has not run the pass yet
     yield api, client, cfg, FakeHermes(monkeypatch), admin
     if admin._profile_pass_fd is not None:  # the file lock this test's pass took
@@ -115,7 +140,8 @@ def test_the_owner_turns_beacon_on_for_one_profile_through_hermes_own_activation
     assert response.json() == {'ok': True, 'profile': 'work', 'enabled': True, 'changed': True}
     assert 'beacon' in hermes.enabled['work']
     # The key is resolved where Beacon is installed (no profile scope), the enable runs in the one profile's scope, and the result is read back there.
-    assert hermes.calls == [('resolve', 'beacon', None), ('scope', 'work'), ('activate', 'beacon', True, 'work'), ('read', 'work')]
+    assert hermes.calls == [('resolve', 'beacon', None), ('scope', 'work'), ('activate', 'beacon', True, 'work'), ('read', 'work'),
+                            ('go-live', 'beacon', 'work'), ('reload-gateway', 'work')]
     assert hermes.scope == []
 
 
@@ -127,7 +153,7 @@ def test_only_that_profiles_enabled_list_changes(scene):
     assert hermes.enabled['default'] == before['default'] and hermes.enabled['coder'] == before['coder']
     assert hermes.enabled['work'] == before['work'] | {'beacon'}
     assert hermes.other_keys == others  # no other key of any profile is touched
-    assert [call[0] for call in hermes.calls] == ['resolve', 'scope', 'activate', 'read']  # nothing else of Hermes was used
+    assert [call[0] for call in hermes.calls] == ['resolve', 'scope', 'activate', 'read', 'go-live', 'reload-gateway']  # nothing else of Hermes was used
 
 
 def test_turning_it_on_twice_is_a_no_op_the_second_time(scene):
@@ -523,6 +549,523 @@ def test_a_profile_created_later_is_turned_on_by_the_next_pass(scene):
     hermes.enabled['research'], hermes.disabled['research'] = set(), set()  # `hermes profile create research` since the last pass
     assert admin.turn_on_for_profiles(['default', 'work', 'coder', 'research']) == ['research']
     assert 'beacon' in hermes.enabled['research']
+
+
+# ---- the gateway did not take the reload: later passes ask the gateway again ---------------------------------------------------------
+
+def _gateway_calls(hermes):
+    return [call for call in hermes.calls if call[0] == 'reload-gateway']
+
+
+def _go_live_calls(hermes):
+    return [call for call in hermes.calls if call[0] == 'go-live']
+
+
+CLEAN = {'name': 'beacon', 'key': 'beacon', 'activated_now': {}, 'deferred': {}}
+
+
+def _answer(*activations, reloaded=True):
+    return {'reloaded': reloaded, 'activations': list(activations)}
+
+
+def _forwarding_home(root, name):
+    home = root / 'homes' / name
+    folder = home / 'plugins' / 'beacon'
+    folder.mkdir(parents=True)
+    mobile = sys.modules['beacon_mobile']
+    (folder / 'plugin.yaml').write_bytes(mobile._PROFILE_FORWARD_MANIFEST.encode('utf-8'))
+    (folder / '__init__.py').write_text(mobile._PROFILE_FORWARD_INIT, encoding='utf-8')
+    return home
+
+
+def _gateway_probe(hermes, monkeypatch, reached, root):
+    """Hermes' checked identify probe; records each home asked and reports whether a listener was reached."""
+    import hermes_constants
+    reached = {Path(path) for path in reached}
+    calls = []
+
+    def home():
+        return Path(hermes.homes[hermes.scope[-1]])
+
+    def query(where, verb, *, timeout=None, **kwargs):
+        calls.append((Path(where), verb, timeout))
+        return None, Path(where) in reached
+
+    monkeypatch.setattr(hermes_constants, 'get_hermes_home', home)
+    monkeypatch.setattr(hermes_constants, 'get_default_hermes_root', lambda: Path(root))
+    monkeypatch.setitem(sys.modules, 'gateway.control_socket', SimpleNamespace(query_gateway_control_checked=query))
+    return calls
+
+
+def test_a_gateway_reload_that_was_not_taken_is_retried_each_pass_then_stops(scene):
+    _, _, _, hermes, admin = scene
+    hermes.gateway_reloaded = False
+    hermes.reload_answers = [{'reloaded': False}, {'reloaded': False}, _answer(CLEAN)]
+    assert admin.turn_on_for_profiles(['work']) == ['work']
+    assert admin.PROFILES_RELOADS.get('work') is not None
+    assert ('go-live', 'beacon', 'work') in hermes.calls
+    assert len(_gateway_calls(hermes)) == 1
+    for answer_number in (2, 3):
+        hermes.calls.clear()
+        assert admin.turn_on_for_profiles(['work']) == []
+        assert _gateway_calls(hermes) == [('reload-gateway', 'work')], answer_number
+        assert _go_live_calls(hermes) == []
+        if answer_number == 2:
+            assert admin.PROFILES_RELOADS.get('work') is not None
+        else:
+            assert admin.PROFILES_RELOADS == {}
+    hermes.calls.clear()
+    assert admin.turn_on_for_profiles(['work']) == []
+    assert _gateway_calls(hermes) == [] and _go_live_calls(hermes) == []
+    assert hermes.scope == []
+
+
+def test_the_gateway_retry_stops_after_five_tries_for_the_same_folder(scene):
+    _, _, _, hermes, admin = scene
+    hermes.gateway_reloaded = False
+    hermes.reload_default = {'reloaded': False}
+    admin.turn_on_for_profiles(['work'])
+    for _ in range(7):
+        assert admin.turn_on_for_profiles(['work']) == []
+    assert len(_gateway_calls(hermes)) == 1 + admin.PROFILE_RELOAD_TRIES == 6
+    assert len(_go_live_calls(hermes)) == 1
+    assert admin.PROFILES_RELOADS.get('work') is not None, 'it stays stopped until the folder changes or the dashboard restarts'
+
+
+def test_a_changed_folder_gets_five_fresh_gateway_tries(scene, monkeypatch):
+    _, _, _, hermes, admin = scene
+    hermes.gateway_reloaded = False
+    hermes.reload_default = {'reloaded': False}
+    folder = ['first']
+    monkeypatch.setattr(admin, '_profile_folder_marker', lambda profile_home: folder[0])
+    admin.turn_on_for_profiles(['work'])
+    for _ in range(6):
+        admin.turn_on_for_profiles(['work'])
+    assert len(_gateway_calls(hermes)) == 6
+    folder[0] = 'changed'
+    for _ in range(6):
+        admin.turn_on_for_profiles(['work'])
+    assert len(_gateway_calls(hermes)) == 11
+    assert len(_go_live_calls(hermes)) == 1
+
+
+def test_an_already_enabled_profile_asks_hermes_to_load_its_changed_folder(scene, monkeypatch):
+    _, _, _, hermes, admin = scene
+    hermes.enabled['work'].add('beacon')
+    answers = [True, False]
+    monkeypatch.setattr(admin, '_ensure_profile_folder', lambda profile_home: answers.pop(0) if answers else False)
+    hermes.gateway_reloaded = False
+    assert admin.turn_on_for_profiles(['work']) == []
+    assert ('go-live', 'beacon', 'work') in hermes.calls
+    assert admin.PROFILES_RELOADS.get('work') is not None
+    hermes.calls.clear()
+    hermes.gateway_reloaded = True
+    assert admin.turn_on_for_profiles(['work']) == []
+    assert _gateway_calls(hermes) == [('reload-gateway', 'work')]
+    assert admin.PROFILES_RELOADS == {}
+
+
+def test_the_enable_route_queues_the_gateway_retry_when_the_receipt_was_not_reloaded(scene):
+    _, client, _, hermes, admin = scene
+    hermes.gateway_reloaded = False
+    response = client.post(URL, json={'profile': 'work'})
+    assert response.status_code == 200 and response.json()['changed'] is True
+    assert admin.PROFILES_RELOADS.get('work') is not None
+    hermes.calls.clear()
+    hermes.gateway_reloaded = True
+    assert admin.turn_on_for_profiles(['work']) == []
+    assert _gateway_calls(hermes) == [('reload-gateway', 'work')]
+    assert admin.PROFILES_RELOADS == {}
+
+
+def test_a_failed_folder_never_stops_hermes_writing_the_selection(scene, monkeypatch):
+    _, client, _, hermes, admin = scene
+
+    def broken(profile_home):
+        raise RuntimeError('synthetic folder failure')
+
+    monkeypatch.setattr(sys.modules['beacon_mobile'], 'ensure_profile_plugin', broken)
+    response = client.post(URL, json={'profile': 'work'})
+    assert response.status_code == 200 and response.json()['changed'] is True
+    assert 'beacon' in hermes.enabled['work']
+    assert admin.turn_on_for_profiles(['coder']) == ['coder']
+    assert 'beacon' in hermes.enabled['coder']
+
+
+def test_a_clean_gateway_summary_does_not_queue_a_retry(scene):
+    _, client, _, hermes, admin = scene
+    response = client.post(URL, json={'profile': 'work'})
+    assert response.status_code == 200 and response.json()['changed'] is True
+    assert _go_live_calls(hermes) == [('go-live', 'beacon', 'work')]
+    assert _gateway_calls(hermes) == [('reload-gateway', 'work')]
+    assert admin.PROFILES_RELOADS == {}
+
+
+def test_a_clean_in_process_load_with_a_gateway_answer_without_beacon_keeps_retrying(scene):
+    _, client, _, hermes, admin = scene
+    hermes.reload_answers = [_answer(), _answer(CLEAN)]
+    response = client.post(URL, json={'profile': 'work'})
+    assert response.status_code == 200 and response.json()['changed'] is True
+    assert hermes.go_live_result and not hermes.go_live_result.get('load_error')
+    assert _go_live_calls(hermes) == [('go-live', 'beacon', 'work')]
+    assert admin.PROFILES_RELOADS.get('work') is not None, 'the clean in-process result cannot stand in for the gateway'
+    hermes.calls.clear()
+    assert admin.turn_on_for_profiles(['work']) == []
+    assert _gateway_calls(hermes) == [('reload-gateway', 'work')]
+    assert _go_live_calls(hermes) == []
+    assert admin.PROFILES_RELOADS == {}
+
+
+@pytest.mark.parametrize('summary', [
+    {**CLEAN, 'load_error': 'load timed out after 10s (import + register() never returned)'},
+    {**CLEAN, 'missing_dependencies': ['beacon-demo-dependency']},
+    {**CLEAN, 'missing_dependencies': ['beacon-demo-dependency'], 'missing_in': ['gateway']},
+    {**CLEAN, 'restart_required': True},
+])
+def test_a_gateway_summary_that_needs_a_restart_is_not_loaded(scene, summary):
+    _, client, _, hermes, admin = scene
+    hermes.reload_answers = [_answer(summary), _answer(CLEAN)]
+    response = client.post(URL, json={'profile': 'work'})
+    assert response.status_code == 200 and response.json()['changed'] is True
+    assert admin.PROFILES_RELOADS.get('work') is not None
+    hermes.calls.clear()
+    assert admin.turn_on_for_profiles(['work']) == []
+    assert _gateway_calls(hermes) == [('reload-gateway', 'work')]
+    assert admin.PROFILES_RELOADS == {}
+
+
+def test_a_gateway_answer_that_omits_the_activation_summary_is_not_taken(scene):
+    _, client, _, hermes, admin = scene
+    hermes.activation = None
+    response = client.post(URL, json={'profile': 'work'})
+    assert response.status_code == 200 and response.json()['changed'] is True
+    assert admin.PROFILES_RELOADS.get('work') is not None
+    hermes.calls.clear()
+    hermes.activation = dict(CLEAN)
+    assert admin.turn_on_for_profiles(['work']) == []
+    assert _gateway_calls(hermes) == [('reload-gateway', 'work')]
+    assert admin.PROFILES_RELOADS == {}
+
+
+def test_a_gateway_answer_without_an_activations_list_is_not_taken(scene):
+    _, client, _, hermes, admin = scene
+    hermes.reload_answers = [{'reloaded': True}, _answer(CLEAN)]
+    assert client.post(URL, json={'profile': 'work'}).status_code == 200
+    assert admin.PROFILES_RELOADS.get('work') is not None
+    assert admin.turn_on_for_profiles(['work']) == []
+    assert admin.PROFILES_RELOADS == {}
+
+
+def test_a_clean_gateway_summary_loads_even_when_the_in_process_load_returned_none(scene):
+    _, client, _, hermes, admin = scene
+    hermes.go_live_result = None
+    response = client.post(URL, json={'profile': 'work'})
+    assert response.status_code == 200 and response.json()['changed'] is True
+    assert _go_live_calls(hermes) == [('go-live', 'beacon', 'work')]
+    assert admin.PROFILES_RELOADS == {}
+
+
+def test_a_gateway_answer_with_a_load_error_or_no_beacon_keeps_retrying(scene):
+    _, client, _, hermes, admin = scene
+    hermes.gateway_reloaded = False
+    assert client.post(URL, json={'profile': 'work'}).status_code == 200
+    hermes.calls.clear()
+    hermes.reload_answers = [
+        _answer({**CLEAN, 'load_error': 'load timed out after 10s (import + register() never returned)'}),
+        _answer(),
+        _answer({**CLEAN, 'missing_dependencies': ['beacon-demo-dependency']}),
+        _answer(),
+        _answer(CLEAN),
+    ]
+    for number in range(1, 5):
+        assert admin.turn_on_for_profiles(['work']) == []
+        assert len(_gateway_calls(hermes)) == number
+        assert admin.PROFILES_RELOADS.get('work') is not None
+        assert _go_live_calls(hermes) == []
+    assert admin.turn_on_for_profiles(['work']) == []
+    assert len(_gateway_calls(hermes)) == 5 and admin.PROFILES_RELOADS == {}
+    hermes.calls.clear()
+    assert admin.turn_on_for_profiles(['work']) == [] and _gateway_calls(hermes) == [] and _go_live_calls(hermes) == []
+
+
+def test_a_root_version_change_reloads_unchanged_forwarding_profiles_once(scene, tmp_path, monkeypatch):
+    _, _, _, hermes, admin = scene
+    mobile = sys.modules['beacon_mobile']
+    work_home, plain_home, off_home = tmp_path / 'homes' / 'work', tmp_path / 'homes' / 'plain', tmp_path / 'homes' / 'off'
+    for profile_home, init in ((work_home, mobile._PROFILE_FORWARD_INIT), (off_home, 'edited\n')):
+        folder = profile_home / 'plugins' / 'beacon'
+        folder.mkdir(parents=True)
+        (folder / 'plugin.yaml').write_bytes(mobile._PROFILE_FORWARD_MANIFEST.encode('utf-8'))
+        (folder / '__init__.py').write_text(init, encoding='utf-8')
+    plain_folder = plain_home / 'plugins' / 'beacon'
+    plain_folder.mkdir(parents=True)
+    (plain_folder / 'plugin.yaml').write_text('name: other\n', encoding='utf-8')
+    (plain_folder / 'mine.txt').write_text('owner folder', encoding='utf-8')
+    hermes.homes.update({'work': work_home, 'coder': plain_home, 'default': off_home})
+    for profile in ('work', 'coder', 'default'):
+        hermes.enabled[profile].add('beacon')
+    hermes.disabled['default'].add('beacon')
+    monkeypatch.setattr(mobile, 'read_plugin_version', lambda path: '1.2.11')
+    mobile.record_forwarded_profiles_version('1.2.10')
+    assert admin.turn_on_for_profiles(['work', 'coder', 'default']) == []
+    assert _gateway_calls(hermes) == [('reload-gateway', 'work')]
+    assert _go_live_calls(hermes) == []
+    assert mobile.forwarded_profiles_version() == '1.2.11'
+    assert (off_home / 'plugins' / 'beacon' / '__init__.py').read_text(encoding='utf-8') == 'edited\n'
+    hermes.calls.clear()
+    assert admin.turn_on_for_profiles(['work', 'coder', 'default']) == []
+    assert _gateway_calls(hermes) == []
+    admin.PROFILES_RELOADS = {}  # a dashboard restart keeps only the store and the disk
+    hermes.calls.clear()
+    assert admin.turn_on_for_profiles(['work', 'coder', 'default']) == []
+    assert _gateway_calls(hermes) == []
+
+
+def test_a_root_version_change_is_recorded_only_after_every_forwarding_gateway_loads(scene, tmp_path, monkeypatch):
+    _, _, _, hermes, admin = scene
+    mobile = sys.modules['beacon_mobile']
+    hermes.homes.update({'work': _forwarding_home(tmp_path, 'work'), 'coder': _forwarding_home(tmp_path, 'coder')})
+    hermes.enabled['work'].add('beacon')
+    hermes.enabled['coder'].add('beacon')
+    monkeypatch.setattr(mobile, 'read_plugin_version', lambda path: '1.2.11')
+    mobile.record_forwarded_profiles_version('1.2.10')
+    hermes.reload_answers = [_answer(CLEAN), _answer()]
+    assert admin.turn_on_for_profiles(['work', 'coder']) == []
+    assert _gateway_calls(hermes) == [('reload-gateway', 'work'), ('reload-gateway', 'coder')]
+    assert admin.PROFILES_RELOADS.get('work') is None and admin.PROFILES_RELOADS.get('coder') is not None
+    assert mobile.forwarded_profiles_version() == '1.2.10', 'the marker waited for coder'
+    hermes.calls.clear()
+    hermes.reload_answers = [_answer(CLEAN)]
+    assert admin.turn_on_for_profiles(['work', 'coder']) == []
+    assert _gateway_calls(hermes) == [('reload-gateway', 'coder')], 'work already took the version and was not asked again'
+    assert admin.PROFILES_RELOADS == {}
+    assert mobile.forwarded_profiles_version() == '1.2.11'
+
+
+def test_a_root_version_failure_is_not_recorded_and_survives_a_dashboard_restart(scene, tmp_path, monkeypatch):
+    _, _, _, hermes, admin = scene
+    mobile = sys.modules['beacon_mobile']
+    hermes.homes['work'] = _forwarding_home(tmp_path, 'work')
+    hermes.enabled['work'].add('beacon')
+    monkeypatch.setattr(mobile, 'read_plugin_version', lambda path: '1.2.11')
+    mobile.record_forwarded_profiles_version('1.2.10')
+    hermes.reload_answers = [_answer(), _answer()]  # the running gateway answered without Beacon
+    assert admin.turn_on_for_profiles(['work']) == []
+    assert _gateway_calls(hermes) == [('reload-gateway', 'work')]
+    assert admin.PROFILES_RELOADS.get('work') is not None
+    assert mobile.forwarded_profiles_version() == '1.2.10'
+    assert admin.turn_on_for_profiles([]) == []
+    assert admin.PROFILES_RELOADS.get('work') is not None
+    assert mobile.forwarded_profiles_version() == '1.2.10', 'another pass still sees the owed reload'
+    hermes.calls.clear()
+    assert admin.turn_on_for_profiles(['work']) == []
+    assert _gateway_calls(hermes) == [('reload-gateway', 'work')]
+    assert admin.PROFILES_RELOADS.get('work') is not None
+    assert mobile.forwarded_profiles_version() == '1.2.10'
+    admin.PROFILES_RELOADS = {}  # a dashboard restart keeps only the store and the disk
+    hermes.calls.clear()
+    hermes.reload_answers = [_answer(CLEAN)]
+    assert admin.turn_on_for_profiles(['work']) == []
+    assert _gateway_calls(hermes) == [('reload-gateway', 'work')]
+    assert admin.PROFILES_RELOADS == {}
+    assert mobile.forwarded_profiles_version() == '1.2.11'
+
+
+def test_a_root_version_change_holds_the_marker_for_a_skipped_forwarding_profile(scene, tmp_path, monkeypatch):
+    _, _, _, hermes, admin = scene
+    mobile = sys.modules['beacon_mobile']
+    hermes.homes.update({'work': _forwarding_home(tmp_path, 'work'), 'coder': _forwarding_home(tmp_path, 'coder')})
+    hermes.enabled['work'].add('beacon')
+    hermes.enabled['coder'].add('beacon')
+    monkeypatch.setattr(mobile, 'read_plugin_version', lambda path: '1.2.11')
+    mobile.record_forwarded_profiles_version('1.2.10')
+    admin.PROFILES_REFUSED['work'] = time.monotonic()
+    assert admin.turn_on_for_profiles(['work', 'coder']) == []
+    assert _gateway_calls(hermes) == [('reload-gateway', 'coder')]
+    assert admin.PROFILES_RELOADS == {}
+    assert mobile.forwarded_profiles_version() == '1.2.10', 'the skipped profile held the marker'
+    admin.PROFILES_REFUSED.clear()
+    hermes.calls.clear()
+    assert admin.turn_on_for_profiles(['work', 'coder']) == []
+    assert _gateway_calls(hermes) == [('reload-gateway', 'work')], 'coder already took the version'
+    assert admin.PROFILES_RELOADS == {}
+    assert mobile.forwarded_profiles_version() == '1.2.11'
+
+
+def test_a_root_version_gateway_that_is_not_running_needs_no_reload(scene, tmp_path, monkeypatch):
+    _, _, _, hermes, admin = scene
+    mobile = sys.modules['beacon_mobile']
+    hermes.homes['work'] = _forwarding_home(tmp_path, 'work')
+    hermes.enabled['work'].add('beacon')
+    monkeypatch.setattr(mobile, 'read_plugin_version', lambda path: '1.2.11')
+    mobile.record_forwarded_profiles_version('1.2.10')
+    hermes.reload_answers = [None]  # no running gateway answered the reload
+    assert admin.turn_on_for_profiles(['work']) == []
+    assert _gateway_calls(hermes) == [('reload-gateway', 'work')]
+    assert admin.PROFILES_RELOADS == {}, 'a gateway that is not running owes no retry'
+    assert mobile.forwarded_profiles_version() == '1.2.11'
+    hermes.calls.clear()
+    assert admin.turn_on_for_profiles(['work']) == []
+    assert _gateway_calls(hermes) == []
+    admin.PROFILES_RELOADS = {}
+    assert admin.turn_on_for_profiles(['work']) == []
+    assert _gateway_calls(hermes) == []
+
+
+def test_a_root_version_reload_keeps_its_five_tries_per_start(scene, tmp_path, monkeypatch):
+    _, _, _, hermes, admin = scene
+    mobile = sys.modules['beacon_mobile']
+    hermes.homes['work'] = _forwarding_home(tmp_path, 'work')
+    hermes.enabled['work'].add('beacon')
+    monkeypatch.setattr(mobile, 'read_plugin_version', lambda path: '1.2.11')
+    mobile.record_forwarded_profiles_version('1.2.10')
+    hermes.reload_default = _answer()  # the gateway answers every time without Beacon
+    assert admin.turn_on_for_profiles(['work']) == []
+    for _ in range(6):
+        assert admin.turn_on_for_profiles(['work']) == []
+    assert len(_gateway_calls(hermes)) == admin.PROFILE_RELOAD_TRIES
+    assert admin.PROFILES_RELOADS.get('work') is not None
+    assert mobile.forwarded_profiles_version() == '1.2.10'
+    admin.PROFILES_RELOADS = {}
+    hermes.calls.clear()
+    hermes.reload_default = None
+    hermes.reload_answers = [_answer(CLEAN)]
+    assert admin.turn_on_for_profiles(['work']) == []
+    assert _gateway_calls(hermes) == [('reload-gateway', 'work')]
+    assert admin.PROFILES_RELOADS == {}
+    assert mobile.forwarded_profiles_version() == '1.2.11'
+
+
+def test_a_reached_gateway_listener_keeps_the_version_reload_owed(scene, tmp_path, monkeypatch):
+    _, _, _, hermes, admin = scene
+    mobile = sys.modules['beacon_mobile']
+    work = _forwarding_home(tmp_path, 'work')
+    hermes.homes['work'] = work
+    hermes.enabled['work'].add('beacon')
+    monkeypatch.setattr(mobile, 'read_plugin_version', lambda path: '1.2.11')
+    mobile.record_forwarded_profiles_version('1.2.10')
+    hermes.reload_answers = [None]  # the reload timed out or the gateway dropped the answer
+    calls = _gateway_probe(hermes, monkeypatch, reached=[work], root=tmp_path / 'hermes-root')
+    assert admin.turn_on_for_profiles(['work']) == []
+    assert _gateway_calls(hermes) == [('reload-gateway', 'work')], 'one reload ask, no second reload'
+    assert [call[0] for call in calls] == [work]
+    assert calls[0][1] == 'identify' and 0 < calls[0][2] <= 2
+    assert admin.PROFILES_RELOADS.get('work') is not None, 'a reached listener keeps the reload owed'
+    assert mobile.forwarded_profiles_version() == '1.2.10', 'the marker waits for a confirmed reload'
+    hermes.calls.clear()
+    hermes.reload_answers = [_answer(CLEAN)]
+    assert admin.turn_on_for_profiles(['work']) == []
+    assert _gateway_calls(hermes) == [('reload-gateway', 'work')]
+    assert admin.PROFILES_RELOADS == {}
+    assert mobile.forwarded_profiles_version() == '1.2.11'
+
+
+def test_a_reached_root_multiplexer_keeps_a_served_profiles_reload_owed(scene, tmp_path, monkeypatch):
+    _, _, _, hermes, admin = scene
+    mobile = sys.modules['beacon_mobile']
+    work = _forwarding_home(tmp_path, 'work')
+    root = tmp_path / 'hermes-root'
+    hermes.homes['work'] = work
+    hermes.enabled['work'].add('beacon')
+    monkeypatch.setattr(mobile, 'read_plugin_version', lambda path: '1.2.11')
+    mobile.record_forwarded_profiles_version('1.2.10')
+    hermes.reload_answers = [None]
+    calls = _gateway_probe(hermes, monkeypatch, reached=[root], root=root)
+    assert admin.turn_on_for_profiles(['work']) == []
+    assert [call[0] for call in calls] == [work, root]
+    assert all(call[1] == 'identify' and 0 < call[2] <= 2 for call in calls)
+    assert admin.PROFILES_RELOADS.get('work') is not None
+    assert mobile.forwarded_profiles_version() == '1.2.10'
+
+
+def test_unreached_gateway_listeners_still_mean_no_gateway_runs(scene, tmp_path, monkeypatch):
+    _, _, _, hermes, admin = scene
+    mobile = sys.modules['beacon_mobile']
+    work = _forwarding_home(tmp_path, 'work')
+    root = tmp_path / 'hermes-root'
+    hermes.homes['work'] = work
+    hermes.enabled['work'].add('beacon')
+    monkeypatch.setattr(mobile, 'read_plugin_version', lambda path: '1.2.11')
+    mobile.record_forwarded_profiles_version('1.2.10')
+    hermes.reload_answers = [None]
+    calls = _gateway_probe(hermes, monkeypatch, reached=[], root=root)
+    assert admin.turn_on_for_profiles(['work']) == []
+    assert [call[0] for call in calls] == [work, root]
+    assert admin.PROFILES_RELOADS == {}
+    assert mobile.forwarded_profiles_version() == '1.2.11'
+
+
+def test_a_missing_checked_probe_falls_back_to_no_gateway_running(scene, tmp_path, monkeypatch):
+    _, _, _, hermes, admin = scene
+    mobile = sys.modules['beacon_mobile']
+    hermes.homes['work'] = _forwarding_home(tmp_path, 'work')
+    hermes.enabled['work'].add('beacon')
+    monkeypatch.setattr(mobile, 'read_plugin_version', lambda path: '1.2.11')
+    mobile.record_forwarded_profiles_version('1.2.10')
+    hermes.reload_answers = [None]
+    monkeypatch.setitem(sys.modules, 'gateway.control_socket', SimpleNamespace())
+    assert admin.turn_on_for_profiles(['work']) == []
+    assert admin.PROFILES_RELOADS == {}
+    assert mobile.forwarded_profiles_version() == '1.2.11'
+
+
+def test_a_new_installed_version_gets_a_fresh_reload_budget(scene, tmp_path, monkeypatch):
+    _, _, _, hermes, admin = scene
+    mobile = sys.modules['beacon_mobile']
+    hermes.homes['work'] = _forwarding_home(tmp_path, 'work')
+    hermes.enabled['work'].add('beacon')
+    installed = ['1.2.11']
+    monkeypatch.setattr(mobile, 'read_plugin_version', lambda path: installed[0])
+    mobile.record_forwarded_profiles_version('1.2.10')
+    hermes.reload_default = _answer()  # the V1 gateway keeps refusing
+    assert admin.turn_on_for_profiles(['work']) == []
+    for _ in range(6):
+        assert admin.turn_on_for_profiles(['work']) == []
+    assert len(_gateway_calls(hermes)) == admin.PROFILE_RELOAD_TRIES == 5
+    assert admin.PROFILES_RELOADS.get('work') is not None
+    assert mobile.forwarded_profiles_version() == '1.2.10'
+    installed[0] = '1.2.12'
+    hermes.calls.clear()
+    hermes.reload_default = None
+    hermes.reload_answers = [_answer(CLEAN)]
+    assert admin.turn_on_for_profiles(['work']) == []
+    assert _gateway_calls(hermes) == [('reload-gateway', 'work')], 'the new version gets its own reload ask'
+    assert admin.PROFILES_RELOADS == {}
+    assert mobile.forwarded_profiles_version() == '1.2.12'
+
+
+def test_a_new_installed_version_still_caps_its_five_reload_tries(scene, tmp_path, monkeypatch):
+    _, _, _, hermes, admin = scene
+    mobile = sys.modules['beacon_mobile']
+    hermes.homes['work'] = _forwarding_home(tmp_path, 'work')
+    hermes.enabled['work'].add('beacon')
+    installed = ['1.2.11']
+    monkeypatch.setattr(mobile, 'read_plugin_version', lambda path: installed[0])
+    mobile.record_forwarded_profiles_version('1.2.10')
+    hermes.reload_default = _answer()  # V1 refuses five times
+    assert admin.turn_on_for_profiles(['work']) == []
+    for _ in range(6):
+        assert admin.turn_on_for_profiles(['work']) == []
+    assert len(_gateway_calls(hermes)) == admin.PROFILE_RELOAD_TRIES == 5
+    installed[0] = '1.2.12'
+    hermes.calls.clear()
+    for _ in range(7):
+        assert admin.turn_on_for_profiles(['work']) == []
+    assert len(_gateway_calls(hermes)) == admin.PROFILE_RELOAD_TRIES == 5
+    assert admin.PROFILES_RELOADS.get('work') is not None
+    assert mobile.forwarded_profiles_version() == '1.2.10'
+
+
+def test_changing_a_folder_reloads_the_gateway_through_the_single_reload_helper(scene, monkeypatch):
+    _, _, _, hermes, admin = scene
+    hermes.enabled['work'].add('beacon')
+    monkeypatch.setattr(admin, '_ensure_profile_folder', lambda profile_home: True)
+    calls = []
+    monkeypatch.setattr(admin, '_reload_gateway', lambda: calls.append('reload') or True)
+    assert admin.turn_on_for_profiles(['work']) == []
+    assert calls == ['reload']
+    assert _go_live_calls(hermes) == [('go-live', 'beacon', 'work')]
+    assert _gateway_calls(hermes) == []
 
 
 def test_one_profile_failing_never_stops_the_others_and_never_raises(scene, caplog):

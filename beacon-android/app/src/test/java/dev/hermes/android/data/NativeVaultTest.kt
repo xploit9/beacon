@@ -7,12 +7,17 @@ import dev.hermes.android.ui.NavigationRoute
 import dev.hermes.android.ui.navigationRoute
 import dev.hermes.android.ui.navigationTiles
 import dev.hermes.android.ui.settingsHubRoutes
+import dev.hermes.android.ui.recordVaultApprovalUse
 import dev.hermes.android.ui.vaultFormProblem
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
 import kotlinx.coroutines.runBlocking
 import org.json.JSONArray
 import org.json.JSONObject
 import org.junit.Assert.*
 import org.junit.Test
+import java.time.YearMonth
 
 /** The seven `vault.*` calls, the shapes Hermes' contract takes (profiles_vault_complete_foreign_subagents.py 444-566), and how the phone reads them. */
 class NativeVaultTest {
@@ -22,9 +27,9 @@ class NativeVaultTest {
     }
 
     @Test fun drawerOpensVaultWhileMemoryLivesUnderProfileSettings() {
-        assertEquals(listOf("Skills", "Vault", "Cron", "Files", "Projects", "Bots", "Kanban", "Settings"), navigationTiles)
+        assertEquals(listOf("Vault", "Schedules", "Bots", "Kanban", "Settings"), navigationTiles)
         assertEquals(NavigationRoute("More", "Vault"), navigationRoute("Vault"))
-        assertFalse("Memory is reached from its profile, not the settings hub", settingsHubRoutes.contains("Memory"))
+        assertTrue("Memory is reachable from the settings hub", settingsHubRoutes.contains("Memory"))
     }
 
     // ---- reading ----
@@ -142,8 +147,9 @@ class NativeVaultTest {
     }
 
     @Test fun theCardFormNeedsNoSiteWhileLoginsAndAddressesStillDo() {
-        assertNull(vaultFormProblem(VaultKind.Payment, json("exp_month" to "12")))
-        assertEquals("Enter a valid expiration month.", vaultFormProblem(VaultKind.Payment, json("exp_month" to "13")))
+        val now = YearMonth.of(2026, 12)
+        assertNull(vaultFormProblem(VaultKind.Payment, json("expiry" to "1230"), now))
+        assertEquals("Enter a valid expiration month.", vaultFormProblem(VaultKind.Payment, json("expiry" to "1330"), now))
         assertEquals("Enter the site, like github.com.", vaultFormProblem(VaultKind.Login, json("site" to "")))
         assertEquals("Enter the site, like github.com.", vaultFormProblem(VaultKind.Address, json()))
         assertNull(vaultFormProblem(VaultKind.Login, json("site" to "github.com")))
@@ -188,6 +194,136 @@ class NativeVaultTest {
         assertTrue(runCatching { wire.api.add(vaultDraft(VaultKind.Login, "", "example.test", mapOf("identifier" to "pat", "password" to "synthetic-password"))!!) }.isFailure)
         assertTrue(runCatching { wire.api.setSource("bitwarden", false) }.isFailure)
         assertTrue(runCatching { wire.api.unlock("onepassword", "synthetic-master") }.isFailure)
+    }
+
+    // ---- 143: where and when an item was used, and Replace through vault.update ----
+
+    @Test fun whereUsedShowsOnlySitesRecordedForThisExactItem() {
+        val shop = VaultItem.from(json("id" to "v1", "kind" to "login", "label" to "Shop", "origin" to "https://shop.example", "backend" to "local",
+            "allowed_origins" to JSONArray().put("https://checkout.example")))!!
+        assertTrue("an unused item never gets Where used from its saved site or allowed origins", vaultWhereUsed(shop, emptyList()).isEmpty())
+        val card = VaultItem("c1", VaultKind.Payment, "Visa", "", backend = "local")
+        val uses = listOf(VaultUse("c1", 1_000L, "shop.example"), VaultUse("c1", 2_000L, "shop.example"), VaultUse("c1", 3_000L, "old.example"),
+            VaultUse("v1", 4_000L, "other.example"))
+        assertEquals(listOf("old.example", "shop.example"), vaultWhereUsed(card, uses))
+        assertFalse("allowed_origins is not cached", VaultSnapshot(listOf(shop), emptyList()).toJson().getJSONArray("items").getJSONObject(0).has("allowed_origins"))
+    }
+
+    @Test fun replaceSendsOnlyTheChangedFieldsThroughVaultUpdate() = runBlocking {
+        val wire = Wire(mapOf("vault.update" to json("id" to "vault_1")))
+        wire.api.update("vault_1", label = "New", origin = "https://new.example", secret = mapOf("password" to "new-pass", "otp_secret" to "JBSWY3DP"))
+        val (method, params) = wire.calls.single()
+        assertEquals("vault.update", method)
+        assertEquals(setOf("id", "label", "origin", "secret"), params.keys().asSequence().toSet())
+        assertEquals("vault_1", params.getString("id")); assertEquals("New", params.getString("label")); assertEquals("https://new.example", params.getString("origin"))
+        assertEquals(setOf("password", "otp_secret"), params.getJSONObject("secret").keys().asSequence().toSet())
+        val clear = Wire(mapOf("vault.update" to json("id" to "vault_2")))
+        clear.api.update("vault_2", origin = "")
+        val onlyOrigin = clear.calls.single().second
+        assertEquals(setOf("id", "origin"), onlyOrigin.keys().asSequence().toSet()); assertEquals("", onlyOrigin.getString("origin"))
+        val keep = Wire(mapOf("vault.update" to json("id" to "vault_3")))
+        keep.api.update("vault_3", label = "Same")
+        assertEquals(setOf("id", "label"), keep.calls.single().second.keys().asSequence().toSet())
+        val refused = Wire(mapOf("vault.update" to json()))
+        assertTrue(runCatching { refused.api.update("vault_1", label = "New") }.isFailure)
+        assertEquals(VaultFailure.Unsupported, vaultFailure(ApiFailure(-32601, "unknown method: vault.update")))
+        assertEquals("This Hermes doesn't have a Vault. Update Hermes to use it.", vaultErrorText(VaultOp.Replace, ApiFailure(-32601, "unknown method: vault.update")))
+    }
+
+    @Test fun aReplaceKeepsUnchangedFieldsAndOmitsBlankSecrets() {
+        val ownerIdentifier = "pat" + 64.toChar() + "example.test"
+        val login = VaultItem("v1", VaultKind.Login, "Mail", "https://example.test", ownerIdentifier, "email", backend = "local")
+        assertNull("nothing changed", vaultEdit(login, mapOf("label" to "Mail", "site" to "example.test", "identifier" to ownerIdentifier, "password" to "")))
+        assertNull(vaultReplaceProblem(mapOf("label" to "Mail", "site" to "example.test", "identifier" to ownerIdentifier)))
+        assertEquals("Enter the site, like github.com.", vaultReplaceProblem(mapOf("site" to "not a site")))
+        val renamed = vaultEdit(login, mapOf("label" to "Work", "site" to "example.test", "identifier" to ownerIdentifier))!!
+        assertEquals("Work", renamed.label); assertNull(renamed.origin); assertTrue(renamed.secret.isEmpty())
+        val newIdentifier = "new" + 64.toChar() + "example.test"
+        val changed = vaultEdit(login, mapOf("site" to "new.example", "identifier" to newIdentifier, "password" to "synthetic-pass"))!!
+        assertEquals("https://new.example", changed.origin); assertNull(changed.label)
+        assertEquals(setOf("identifier", "identifier_type", "password"), changed.secret.keys)
+        assertEquals("email", changed.secret["identifier_type"])
+        assertEquals("An explicit clear removes the optional authenticator key", mapOf("otp_secret" to ""), vaultEdit(login, mapOf("otp_secret" to ""))!!.secret)
+        assertNull("A required login secret cannot be cleared", vaultEdit(login, mapOf("password" to "", "identifier" to "")))
+        val fields = dev.hermes.android.ui.vaultReplaceFields(login)
+        assertTrue(fields.none { it.masked && it.initial.isNotEmpty() })
+        assertEquals("Mail", fields.first { it.key == "label" }.initial)
+        assertFalse("a login site cannot be cleared", fields.first { it.key == "site" }.clearable)
+        val card = VaultItem("c1", VaultKind.Payment, "Visa", "", backend = "local")
+        assertNull(vaultReplaceProblem(mapOf("label" to "Visa", "site" to "")))
+        val cardEdit = vaultEdit(card, mapOf("card_number" to "4242424242424242", "exp_month" to "12", "exp_year" to "2099", "cvc" to "737", "cardholder_name" to " "))!!
+        assertEquals(setOf("card_number", "exp_month", "exp_year", "cvc"), cardEdit.secret.keys)
+        val boundCard = VaultItem("c2", VaultKind.Payment, "Visa", "https://shop.example", backend = "local")
+        val cardFields = dev.hermes.android.ui.vaultReplaceFields(boundCard)
+        assertTrue("a prefilled card site can be cleared", cardFields.first { it.key == "site" }.clearable)
+        assertTrue(cardFields.first { it.key == "cardholder_name" }.clearable && cardFields.first { it.key == "billing_postal_code" }.clearable)
+        val clearedCard = vaultEdit(boundCard, mapOf("site" to "", "cardholder_name" to "", "billing_postal_code" to ""))!!
+        assertEquals("", clearedCard.origin)
+        assertEquals(mapOf("cardholder_name" to "", "billing_postal_code" to ""), clearedCard.secret)
+        val wire = Wire(mapOf("vault.update" to json("id" to "c2")))
+        runBlocking { wire.api.update(clearedCard.id, clearedCard.label, clearedCard.origin, clearedCard.secret) }
+        val (method, body) = wire.calls.single()
+        assertEquals("vault.update", method)
+        assertEquals(setOf("id", "origin", "secret"), body.keys().asSequence().toSet())
+        assertEquals("", body.getString("origin"))
+        assertEquals("", body.getJSONObject("secret").getString("cardholder_name"))
+        assertEquals("", body.getJSONObject("secret").getString("billing_postal_code"))
+        assertNull("Required card fields are never cleared", vaultEdit(boundCard, mapOf("card_number" to "", "exp_month" to "", "exp_year" to "", "cvc" to "")))
+        val address = VaultItem("a1", VaultKind.Address, "Home", "https://shop.example", backend = "local")
+        val clearedAddress = vaultEdit(address, mapOf("site" to "", "address_line2" to "", "state" to "", "city" to ""))!!
+        assertEquals("", clearedAddress.origin); assertEquals(mapOf("address_line2" to "", "state" to ""), clearedAddress.secret)
+    }
+
+    @Test fun lastUseIsRecordedOnlyForAUniqueCachedLabel() {
+        val visa = VaultItem("v1", VaultKind.Payment, "Visa", "", backend = "local")
+        val other = VaultItem("v2", VaultKind.Payment, "Amex", "", backend = "local")
+        val snapshot = VaultSnapshot(listOf(visa, other), emptyList())
+        val use = vaultApprovalUse("Visa", "shop.example", snapshot, at = 1_000L)!!
+        assertEquals(VaultUse("v1", 1_000L, "shop.example"), use)
+        assertNull("no fuzzy match", vaultApprovalUse("visa", "shop.example", snapshot, at = 2_000L))
+        assertNull("a masked card name is not the exact label", vaultApprovalUse("Visa \u2022\u202242", "shop.example", snapshot, at = 2_000L))
+        assertNull("a card the vault does not hold", vaultApprovalUse("Mastercard", "shop.example", snapshot, at = 2_000L))
+        assertNull("an unloaded vault has no exact item", vaultApprovalUse("Visa", "shop.example", null, at = 5_000L))
+        val ambiguous = VaultSnapshot(listOf(visa, visa.copy(id = "v1b")), emptyList())
+        assertNull("a shared label names no one item", vaultApprovalUse("Visa", "shop.example", ambiguous, at = 4_000L))
+        val older = VaultUse("v1", 900L, "old.example")
+        val uses = vaultAddUse(listOf(older), use)
+        assertEquals(listOf(use, older), uses)
+        assertEquals(use, vaultUsesFor(visa, uses).first())
+        assertEquals(listOf("shop.example", "old.example"), vaultWhereUsed(visa, uses))
+        assertEquals(uses, vaultUsesFromJson(vaultUsesToJson(uses)))
+        val row = vaultUsesToJson(uses).getJSONArray("uses").getJSONObject(0)
+        assertEquals("v1", row.getString("item_id"))
+        assertFalse(row.has("label"))
+        val many = (1..60).fold(emptyList<VaultUse>()) { list, n -> vaultAddUse(list, VaultUse("v1", n.toLong(), "shop.example")) }
+        assertEquals(VAULT_USAGE_LIMIT, many.size)
+        assertEquals(60L, many.first().at)
+        assertTrue(vaultUsesFromJson(JSONObject().put("uses", JSONArray().put(JSONObject().put("item_id", "").put("at", 1000L).put("where", "shop.example")))).isEmpty())
+    }
+
+    @Test fun vaultUsageIsInTheScopedScreensCacheAndClearedOnSignOut() = runBlocking {
+        val rows = HashMap<String, String>()
+        val jobs = CoroutineScope(SupervisorJob())
+        val cache = ScreenCache(read = { rows[it.key] }, write = { scope, value -> rows[scope.key] = value }, drop = { rows.remove(it.key) }, jobs = jobs, quietMs = 600_000)
+        val work = Scope("https://a.test", "owner", "work", session = "chat")
+        val home = work.copy(profile = "home", session = "")
+        try {
+            cache.open(work)
+            cache.open(home)
+            val card = VaultItem("v1", VaultKind.Payment, "Visa", "", backend = "local")
+            val vault = VaultSnapshot(listOf(card), emptyList()).toJson()
+            val approval = JSONObject().put("surface", "vault-payment").put("command", "Fill payment card 'Visa' on shop.example")
+            recordVaultApprovalUse(cache, work, vault, approval, "allow", now = 1_000L)
+            assertEquals(listOf(VaultUse("v1", 1_000L, "shop.example")), vaultUsesFromJson(cache.exact(work, VAULT_USAGE_KEY)?.value))
+            assertNull("another profile keeps no copy", cache.exact(home, VAULT_USAGE_KEY))
+            recordVaultApprovalUse(cache, work, vault, approval, "deny", now = 2_000L)
+            assertEquals(1, vaultUsesFromJson(cache.exact(work, VAULT_USAGE_KEY)?.value).size)
+            cache.flush(work)
+            assertEquals(1, rows.size)
+            cache.clear(work)
+            assertNull("sign-out drops the cached history", cache.exact(work, VAULT_USAGE_KEY))
+            assertTrue(rows.isEmpty())
+        } finally { jobs.cancel() }
     }
 
     // ---- errors in short user text ----
@@ -319,7 +455,45 @@ class NativeVaultTest {
         assertEquals("Told once, not on every poll", listOf("id"), room.noticed)
         room.keeper.settle(listOf(p), ctx())
         assertEquals("Back in the app it is on screen", p, room.keeper.shown)
-        assertEquals("Showing it withdraws the notice", listOf("id"), room.cleared)
+        assertTrue("Showing it is not an answer", room.cleared.isEmpty())
+        assertTrue(room.answers.isEmpty())
+        room.keeper.finished(p)
+        assertEquals(listOf("id"), room.cleared)
+    }
+
+    @Test fun aHeldQuestionsNoticeStaysWhileNoConnectionListsAnythingAndGoesWithALiveListWithoutIt() {
+        val room = Room()
+        room.keeper.offer(prompt(expires = 100_000), ctx(foreground = false))
+        room.keeper.settle(emptyList(), ctx(foreground = false), linkLive = false)
+        room.keeper.settle(emptyList(), ctx(), linkLive = false)
+        assertTrue("nothing is known, so the notice stays", room.cleared.isEmpty())
+        room.keeper.settle(emptyList(), ctx())
+        assertEquals("Hermes no longer asks", listOf("id"), room.cleared)
+    }
+
+    @Test fun aColdNoticeReadCannotRestoreAWithdrawnOrReplacedNotice() {
+        val fromAndroid = listOf("vault.code" to "srq-synthetic")
+        assertEquals(fromAndroid, dev.hermes.android.push.secureNoticeSnapshot(3, 3, fromAndroid))
+        assertNull(dev.hermes.android.push.secureNoticeSnapshot(3, 4, fromAndroid))
+    }
+
+    @Test fun anotherChatOrProfileDoesNotFinishAHeldQuestion() {
+        val room = Room()
+        room.keeper.offer(prompt(expires = 100_000), ctx(foreground = false))
+        room.keeper.clear(scope.copy(session = "chat-b"))
+        room.keeper.clear(scope.copy(profile = "other", session = "chat-c"))
+        assertTrue(room.cleared.isEmpty())
+        assertTrue(room.answers.isEmpty())
+        room.keeper.withdrawn(scope, "id", "vault.code")
+        assertEquals(listOf("id"), room.cleared)
+    }
+
+    @Test fun clearingTheAccountCancelsAHeldNoticeWithoutAnsweringItsQuestion() {
+        val room = Room()
+        room.keeper.offer(prompt(expires = 100_000), ctx(foreground = false))
+        assertNull(room.keeper.shown)
+        room.keeper.clear()
+        assertEquals(listOf("id"), room.cleared)
         assertTrue(room.answers.isEmpty())
     }
 
@@ -332,6 +506,8 @@ class NativeVaultTest {
         room.keeper.settle(listOf(again), ctx(foreground = false)); room.keeper.settle(listOf(again), ctx())
         assertEquals("Hermes' id, not the connection marker, names the question: told once", listOf("id"), room.noticed)
         assertEquals(again, room.keeper.shown)
+        assertTrue(room.cleared.isEmpty())
+        room.keeper.withdrawn(scope, "id", "vault.code")
         assertEquals(listOf("id"), room.cleared)
     }
 
@@ -434,15 +610,15 @@ class NativeVaultTest {
         assertTrue(room.answers.isEmpty())
     }
 
-    @Test fun theOneNoticeStaysWhileAnyQuestionIsStillHeld() {
+    @Test fun onlyTheNoticeOfTheSettledQuestionGoes() {
         val room = Room()
         val one = prompt("one", expires = 100_000); val two = prompt("two", expires = 100_000)
         room.keeper.offer(one, ctx(foreground = false)); room.keeper.offer(two, ctx(foreground = false))
         assertEquals(listOf("one", "two"), room.noticed)
         room.keeper.settle(listOf(two), ctx(foreground = false))
-        assertTrue("one question is still held, so the notice stays", room.cleared.isEmpty())
+        assertEquals("only the missing question goes", listOf("one"), room.cleared)
         room.keeper.settle(emptyList(), ctx(foreground = false))
-        assertEquals("the last one went", 1, room.cleared.size)
+        assertEquals("the other question goes when its own wait ends", listOf("one", "two"), room.cleared)
     }
 
     @Test fun aQuestionHeldForAnotherChatKeepsItsNoticeWhileThisChatSettles() {

@@ -1,6 +1,8 @@
 package dev.hermes.android.data
 
+import dev.hermes.android.core.copy
 import dev.hermes.android.core.json
+import dev.hermes.android.core.rows
 import dev.hermes.android.core.string
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
@@ -17,7 +19,255 @@ import java.util.concurrent.CopyOnWriteArrayList
 
 /** A chat's project, as Hermes files it by folder. Every response is a SYNTHETIC FIXTURE: HTTP by an interceptor, RPC by a fake socket. */
 class NativeProjectsTest {
-    private class Fake(@Volatile var session: Pair<Int, String>, val rpc: (String, JSONObject) -> JSONObject) : WebSocket.Factory {
+    @Test fun explicitMembershipAssignDetachAndUndoDoNotMoveTheWorkspace() = runBlocking {
+        val projects = JSONArray().put(json("id" to "p_first")).put(json("id" to "p_second"))
+        val fake = Fake(404 to "{}") { method, params -> when (method) {
+            "projects.list" -> json("projects" to projects)
+            "projects.get" -> json("project" to json("id" to params.string("id")))
+            "projects.for_cwd" -> json("project" to json("id" to "p_first"))
+            else -> error("Unexpected request $method")
+        } }
+        var member: String? = "p_second"
+        var revision = 1
+        var staleSnapshot = false
+        var writes = 0
+        val c = BeaconClient(AuthContext("https://native.example", emptyList(), "owner", "work", backend = "hermes-dashboard"), null, fake) { builder ->
+            builder.addInterceptor { chain ->
+                val request = chain.request()
+                val (status, body) = when {
+                    request.url.encodedPath == "/api/auth/ws-ticket" -> 200 to json("ticket" to "fixture-ticket")
+                    request.url.encodedPath.endsWith("/mutation-snapshot") -> 200 to run {
+                        if (staleSnapshot) revision++
+                        json("session_id" to "chat-1", "exists" to true, "runtime_revision" to revision, "runtime_generation" to 1, "project_id" to (member ?: JSONObject.NULL))
+                    }
+                    request.url.encodedPath == "/api/sessions/chat-1" && request.method == "PATCH" -> 200 to run {
+                        writes++
+                        val edit = JSONObject(okio.Buffer().also { request.body!!.writeTo(it) }.readUtf8()).getJSONObject("project_membership")
+                        member = when (edit.string("state")) { "auto" -> null; "detached" -> ""; else -> edit.string("project_id") }
+                        revision++
+                        json("project_id" to (member ?: JSONObject.NULL))
+                    }
+                    request.url.encodedPath == "/api/sessions/chat-1" -> 200 to json("id" to "chat-1", "profile" to "work", "cwd" to "C:/synthetic-shared", "project_id" to (member ?: JSONObject.NULL), "runtime_revision" to revision, "runtime_generation" to 1)
+                    else -> 404 to json("detail" to "Not Found")
+                }
+                Response.Builder().request(request).protocol(Protocol.HTTP_1_1).code(status).message("Fixture")
+                    .body(body.toString().toResponseBody("application/json".toMediaType())).build()
+            }
+        }
+        try {
+            val ops = NativeProjects(c)
+            val scope = c.scope.session("chat-1").key
+            assertEquals("p_second", ops.call("/api/projects/for-session", "GET", json("chat" to "chat-1")).getJSONObject("project").string("id"))
+            val detached = ops.call("/api/projects/detach", "POST", json("id" to "p_second", "session_id" to "chat-1", "scope_key" to scope))
+            assertEquals("", member)
+            assertEquals("C:/synthetic-shared", detached.string("cwd"))
+            val undo = detached.getJSONObject("undo").put("session_id", "chat-1").put("scope_key", scope)
+            ops.call("/api/projects/undo", "POST", undo)
+            assertEquals("p_second", member)
+            val assigned = ops.call("/api/projects/assign", "POST", json("id" to "p_first", "session_id" to "chat-1", "scope_key" to scope))
+            assertEquals("p_first", member)
+            assertEquals("C:/synthetic-shared", assigned.string("cwd"))
+            staleSnapshot = true
+            val writesBefore = writes
+            assertTrue(runCatching { ops.call("/api/projects/detach", "POST", json("id" to "p_first", "session_id" to "chat-1", "scope_key" to scope)) }.isFailure)
+            assertEquals(writesBefore, writes)
+        } finally { c.closeNative() }
+    }
+
+    @Test fun freshComposerProjectPicksMoveTheFolderAndMessagesKeepIt() = runBlocking {
+        val home = "C:/synthetic-home"
+        val travel = "C:/synthetic-work/travel"
+        val research = "C:/synthetic-work/research"
+        val model = HermesPicks(json(
+            "p_travel" to json("id" to "p_travel", "name" to "Travel", "primary_path" to travel,
+                "folders" to JSONArray().put(json("path" to travel, "is_primary" to true))),
+            "p_research" to json("id" to "p_research", "name" to "Research", "primary_path" to research,
+                "folders" to JSONArray().put(json("path" to research, "is_primary" to true))),
+        ), home, null, 0)
+        val c = hermesClient(model)
+        try {
+            val ops = NativeProjects(c)
+            val scope = c.scope.session("chat-1").key
+            suspend fun assign(body: JSONObject) = ops.call("/api/projects/assign", "POST", body.copy().put("session_id", "chat-1").put("scope_key", scope))
+
+            val picked = assign(json("id" to "p_research", "path" to research))
+            assertEquals("fresh pick moves cwd; http=${model.http} rpc=${model.rpc}", research, picked.getString("cwd"))
+            assertEquals("p_research", picked.getJSONObject("project").getString("id"))
+            assertEquals(research, model.cwd)
+            assertNull("folder inference needs no explicit label", model.projectId)
+            val back = assign(json("profile_default" to true, "path" to home))
+            assertEquals(home, back.getString("cwd"))
+            assertTrue(back.isNull("project"))
+            assertEquals(home, model.cwd)
+            assertNull(model.projectId)
+            model.projectId = "p_travel"
+            model.messageCount = 2
+            model.revision++
+            val httpBefore = model.http.size
+            val rpcBefore = model.rpc.size
+            val relabeled = assign(json("id" to "p_research", "path" to research))
+            assertEquals("a chat with messages keeps its folder", home, relabeled.getString("cwd"))
+            assertEquals("p_research", relabeled.getJSONObject("project").getString("id"))
+            assertEquals(home, model.cwd)
+            assertEquals("p_research", model.projectId)
+            assertTrue(model.http.drop(httpBefore).any { it.startsWith("PATCH /api/sessions/chat-1") })
+            assertTrue("a chat with messages is never moved", model.rpc.drop(rpcBefore).none { it == "session.mutate" })
+            val detached = ops.call("/api/projects/detach", "POST", json("id" to "p_research", "session_id" to "chat-1", "scope_key" to scope))
+            assertEquals("a chat with messages keeps its folder when removed", home, detached.getString("cwd"))
+            assertEquals("", model.projectId)
+            assertEquals(home, model.cwd)
+
+            model.messageCount = 0
+            model.projectId = "p_travel"
+            model.revision++
+            val explicit = assign(json("id" to "p_research", "path" to research))
+            assertEquals("an empty labelled chat is moved", research, explicit.getString("cwd"))
+            assertNull(model.projectId)
+            assertEquals("p_research", explicit.getJSONObject("project").getString("id"))
+            val explicitBack = assign(json("profile_default" to true, "path" to home))
+            assertEquals(home, explicitBack.getString("cwd"))
+            assertTrue(explicitBack.isNull("project"))
+            assertNull(model.projectId)
+
+            model.projectId = "p_travel"
+            model.revision++
+            val rpcBeforeClear = model.rpc.size
+            val clearedAtHome = assign(json("profile_default" to true, "path" to home))
+            assertEquals(home, clearedAtHome.getString("cwd"))
+            assertTrue(clearedAtHome.isNull("project"))
+            assertNull(model.projectId)
+            assertTrue("an already-home label needs no folder move", model.rpc.drop(rpcBeforeClear).none { it == "session.mutate" })
+
+            model.cwd = research
+            model.projectId = "p_research"
+            model.revision++
+            val explicitDetached = ops.call("/api/projects/detach", "POST", json("id" to "p_research", "session_id" to "chat-1", "scope_key" to scope))
+            assertEquals(home, explicitDetached.getString("cwd"))
+            assertTrue(explicitDetached.getBoolean("detached"))
+            assertNull(model.projectId)
+            assertEquals(home, model.cwd)
+
+        } finally { c.closeNative() }
+    }
+
+    /** The profile's own folder can lie inside a project: "No project" still ends in no project, from the chooser and from the chat's menu. */
+    @Test fun noProjectHoldsWhereTheHomeFolderBelongsToAProject() = runBlocking {
+        val home = "C:/synthetic-home"
+        val travel = "C:/synthetic-work/travel"
+        fun project(id: String, folder: String) = json("id" to id, "name" to id, "primary_path" to folder, "folders" to JSONArray().put(json("path" to folder, "is_primary" to true)))
+        for (path in listOf("/api/projects/assign", "/api/projects/detach")) for (label in listOf(null, "p_travel")) {
+            val model = HermesPicks(json("p_home" to project("p_home", home), "p_travel" to project("p_travel", travel)), travel, label, 0)
+            val c = hermesClient(model)
+            try {
+                val out = NativeProjects(c).call(path, "POST", json("id" to "p_travel", "profile_default" to true, "path" to home,
+                    "session_id" to "chat-1", "scope_key" to c.scope.session("chat-1").key))
+                assertTrue("$path from label $label: $out", out.isNull("project") && out.isNull("undo"))
+                assertEquals(home, model.cwd)
+                assertEquals("$path from label $label", "", model.projectId)
+            } finally { c.closeNative() }
+        }
+    }
+
+    @Test fun aHarmlessRevisionChangeAfterTheWorkspaceMoveDoesNotBlockDetaching() = runBlocking {
+        val home = "C:/synthetic-home"
+        val travel = "C:/synthetic-work/travel"
+        fun project(id: String, path: String) = json("id" to id, "folders" to JSONArray().put(json("path" to path)))
+        val model = HermesPicks(json("p_home" to project("p_home", home), "p_travel" to project("p_travel", travel)), travel, "p_travel", 0)
+        model.afterWorkspace = { model.revision++; model.generation++ }
+        val c = hermesClient(model)
+        try {
+            val result = NativeProjects(c).call("/api/projects/detach", "POST",
+                json("id" to "p_travel", "session_id" to "chat-1", "scope_key" to c.scope.session("chat-1").key))
+            assertTrue(result.isNull("project"))
+            assertEquals(home, model.cwd)
+            assertEquals("", model.projectId)
+        } finally { c.closeNative() }
+    }
+
+    @Test fun aRefusedDetachOnlyRevertsTheWorkspaceThatThisPhoneMoved() = runBlocking {
+        val home = "C:/synthetic-home"
+        val travel = "C:/synthetic-work/travel"
+        fun project(id: String, path: String) =
+            json("id" to id, "folders" to JSONArray().put(json("path" to path)))
+        for (anotherDevice in listOf(false, true)) {
+            val model = HermesPicks(json("p_home" to project("p_home", home), "p_travel" to project("p_travel", travel)), travel, "p_travel", 0)
+            model.refuseMembership = {
+                assertEquals(home, model.cwd)
+                assertEquals("p_travel", model.projectId)
+                if (anotherDevice) {
+                    model.projectId = "p_home"
+                    model.revision++
+                }
+            }
+            val c = hermesClient(model)
+            try {
+                val refusal = runCatching { NativeProjects(c).call("/api/projects/detach", "POST",
+                    json("id" to "p_travel", "session_id" to "chat-1", "scope_key" to c.scope.session("chat-1").key)) }.exceptionOrNull()
+                assertEquals(409, (refusal as? ApiFailure)?.status)
+                assertEquals(if (anotherDevice) home else travel, model.cwd)
+                assertEquals(if (anotherDevice) "p_home" else "p_travel", model.projectId)
+            } finally { c.closeNative() }
+        }
+    }
+
+    @Test fun repeatingTheSamePickRepairsAnInterruptedEmptyChatMove() = runBlocking {
+        val home = "C:/synthetic-home"
+        val travel = "C:/synthetic-work/travel"
+        fun project(id: String, path: String) = json("id" to id, "folders" to JSONArray().put(json("path" to path)))
+        for (oldLabel in listOf("", "p_home")) {
+            val model = HermesPicks(json("p_home" to project("p_home", home), "p_travel" to project("p_travel", travel)), home, oldLabel, 0)
+            model.afterWorkspace = { model.dropFilingRead = true }
+            val first = hermesClient(model)
+            fun pick(c: BeaconClient) = json("id" to "p_travel", "path" to travel, "session_id" to "chat-1", "scope_key" to c.scope.session("chat-1").key)
+            try {
+                val failed = runCatching { NativeProjects(first).call("/api/projects/assign", "POST", pick(first)) }.exceptionOrNull()
+                assertEquals(503, (failed as? ApiFailure)?.status)
+                assertEquals(travel, model.cwd)
+                assertEquals(oldLabel, model.projectId)
+                assertFalse(model.http.any { it == "PATCH /api/sessions/chat-1" })
+            } finally { first.closeNative() }
+            model.dropFilingRead = false
+            val reopened = hermesClient(model)
+            try {
+                val result = NativeProjects(reopened).call("/api/projects/assign", "POST", pick(reopened))
+                assertEquals("p_travel", result.getJSONObject("project").string("id"))
+                assertEquals(travel, model.cwd)
+                assertNull(model.projectId)
+                assertEquals(1, model.rpc.count { it == "session.mutate" })
+                assertEquals(1, model.http.count { it == "PATCH /api/sessions/chat-1" })
+            } finally { reopened.closeNative() }
+        }
+    }
+
+    @Test fun aFreshPickRefusesAProjectWithoutALinkedFolderAndWritesNothing() = runBlocking {
+        val model = HermesPicks(json("p_empty" to json("id" to "p_empty", "name" to "Empty", "folders" to JSONArray())),
+            "C:/synthetic-home", null, 0)
+        val c = hermesClient(model)
+        try {
+            val error = runCatching { NativeProjects(c).call("/api/projects/assign", "POST",
+                json("id" to "p_empty", "session_id" to "chat-1", "scope_key" to c.scope.session("chat-1").key)) }.exceptionOrNull()
+            assertEquals("Link a computer folder first.", error?.message)
+            assertEquals("C:/synthetic-home", model.cwd)
+            assertNull(model.projectId)
+            assertTrue(model.http.none { it.startsWith("PATCH ") })
+            assertTrue(model.rpc.none { it == "session.mutate" })
+        } finally { c.closeNative() }
+    }
+    @Test fun projectTreeKeepsHermesCountsByProjectId() = runBlocking {
+        val fake = Fake(404 to "{}") { method, _ ->
+            assertEquals("projects.tree", method)
+            json("projects" to JSONArray().put(json("id" to "p_parent", "sessionCount" to 1, "lastActive" to 100, "previewSessions" to JSONArray().put(json("title" to "Synthetic preview"))))
+                .put(json("id" to "p_child", "sessionCount" to 3, "lastActive" to 200)))
+        }
+        val c = client(fake)
+        try {
+            val result = NativeProjects(c).call("/api/projects/tree", "GET", json()).getJSONObject("projects")
+            assertEquals(1, result.getJSONObject("p_parent").getInt("sessionCount"))
+            assertFalse(result.getJSONObject("p_parent").has("previewSessions"))
+            assertEquals(3, result.getJSONObject("p_child").getInt("sessionCount"))
+        } finally { c.closeNative() }
+    }
+    private class Fake(@Volatile var session: Pair<Int, String>, val canonical: Boolean = false, val rpc: (String, JSONObject) -> JSONObject) : WebSocket.Factory {
         val methods = CopyOnWriteArrayList<String>()
         override fun newWebSocket(request: Request, listener: WebSocketListener): WebSocket {
             val socket = object : WebSocket {
@@ -30,13 +280,15 @@ class NativeProjectsTest {
                     val frame = JSONObject(text)
                     val method = frame.getString("method"); methods += method
                     val result = if (method == "client.capabilities") json() else rpc(method, frame.optJSONObject("params") ?: json())
-                    listener.onMessage(this, json("jsonrpc" to "2.0", "id" to frame.getString("id"), "result" to result).toString())
+                    val error = result.opt("error") as? JSONObject
+                    listener.onMessage(this, (if (error != null) json("jsonrpc" to "2.0", "id" to frame.getString("id"), "error" to error)
+                        else json("jsonrpc" to "2.0", "id" to frame.getString("id"), "result" to result)).toString())
                     return true
                 }
             }
             listener.onOpen(socket, Response.Builder().request(request).protocol(Protocol.HTTP_1_1).code(101).message("Fixture").build())
             listener.onMessage(socket, json("jsonrpc" to "2.0", "method" to "event", "params" to
-                json("type" to "gateway.ready", "payload" to json("session_authority" to false))).toString())
+                json("type" to "gateway.ready", "payload" to json("session_authority" to canonical))).toString())
             return socket
         }
     }
@@ -51,6 +303,98 @@ class NativeProjectsTest {
                 else -> 404 to json("detail" to "Not Found").toString()
             }
             Response.Builder().request(chain.request()).protocol(Protocol.HTTP_1_1).code(code).message("Fixture").body(body.toResponseBody("application/json".toMediaType())).build()
+        }
+    }
+
+    /** One Hermes v1.1.0 chat row: label and folder are separate, for_cwd reads the folder, and a label wins over it when present. */
+    private class HermesPicks(val projects: JSONObject, var cwd: String, var projectId: String?, var messageCount: Int) {
+        val existingFolders = CopyOnWriteArrayList(listOf("C:/synthetic-home") + projects.keys().asSequence().flatMap { key ->
+            projects.getJSONObject(key).rows("folders").map { it.string("path") }.asSequence()
+        }.toList())
+        var revision = 3
+        var generation = 5
+        var refuseMembership: (() -> Unit)? = null
+        var afterWorkspace: (() -> Unit)? = null
+        @Volatile var dropFilingRead = false
+        val http = CopyOnWriteArrayList<String>()
+        val rpc = CopyOnWriteArrayList<String>()
+        private fun projectRows() = JSONArray(projects.keys().asSequence().map { JSONObject(projects.getJSONObject(it).toString()) }.toList())
+        @Synchronized fun session(profile: String = "work") = json("id" to "chat-1", "session_id" to "chat-1", "stored_session_id" to "chat-1",
+            "profile" to profile, "profile_name" to profile, "cwd" to cwd, "project_id" to (projectId ?: JSONObject.NULL),
+            "message_count" to messageCount, "runtime_revision" to revision, "runtime_generation" to generation)
+        @Synchronized fun snapshot() = json("session_id" to "chat-1", "exists" to true, "runtime_revision" to revision,
+            "runtime_generation" to generation, "project_id" to (projectId ?: JSONObject.NULL))
+        @Synchronized fun patch(body: JSONObject): JSONObject {
+            check(body.getString("request_id").isNotBlank() && body.getLong("expected_revision") == revision.toLong() &&
+                body.getLong("expected_generation") == generation.toLong())
+            val edit = body.getJSONObject("project_membership")
+            if (edit.getString("state") == "detached" && messageCount == 0 && "p_home" in projects.keys().asSequence())
+                assertEquals("empty chat must reach home before detaching", "C:/synthetic-home", cwd)
+            projectId = when (edit.getString("state")) {
+                "auto" -> null
+                "detached" -> ""
+                "assigned" -> edit.getString("project_id")
+                else -> error("Bad membership state")
+            }
+            revision++
+            return json("ok" to true, "session_id" to "chat-1", "project_id" to (projectId ?: JSONObject.NULL), "project_membership" to edit)
+        }
+        @Synchronized fun file(path: String): JSONObject? = if (path in existingFolders) json("path" to path) else null
+        @Synchronized fun rpc(method: String, params: JSONObject): JSONObject = when (method) {
+            "projects.list" -> json("projects" to projectRows())
+            "projects.get" -> json("project" to JSONObject(projects.getJSONObject(params.getString("id")).toString()))
+            "projects.for_cwd" -> {
+                val path = params.string("cwd").ifBlank { "C:/synthetic-home" }
+                val owner = projects.keys().asSequence().map { projects.getJSONObject(it) }.filter { row ->
+                    row.rows("folders").any { folder -> val pathOf = folder.string("path").trimEnd('/'); path == pathOf || path.startsWith("$pathOf/") }
+                }.maxByOrNull { row -> row.rows("folders").maxOfOrNull { it.string("path").trimEnd('/').length } ?: 0 }
+                json("cwd" to path, "project" to (owner?.let { JSONObject(it.toString()) } ?: JSONObject.NULL))
+            }
+            "session.resume" -> {
+                check(params.string("session_id") == "chat-1")
+                session().put("revision", revision).put("execution_generation", generation)
+                    .put("info", json("cwd" to cwd, "profile_name" to "work", "project_id" to (projectId ?: JSONObject.NULL)))
+            }
+            "session.mutate" -> {
+                if (params.getLong("expected_revision") != revision.toLong()) return json("error" to json("code" to 4001, "message" to "revision_conflict"))
+                if (params.getLong("expected_generation") != generation.toLong()) return json("error" to json("code" to 4001, "message" to "stale_generation"))
+                check(params.string("session_id") == "chat-1" && params.string("operation") == "workspace" && params.string("request_id").isNotBlank())
+                cwd = params.getJSONObject("payload").getString("cwd")
+                revision++
+                json("session_id" to "chat-1", "operation" to "workspace", "revision" to revision, "execution_generation" to generation, "cwd" to cwd)
+                    .also { afterWorkspace?.invoke() }
+            }
+            else -> error("Unexpected request $method")
+        }
+    }
+
+    private fun hermesClient(model: HermesPicks): BeaconClient {
+        val fake = Fake(404 to "{}", canonical = true) { method, params ->
+            model.rpc += method
+            model.rpc(method, params)
+        }
+        return BeaconClient(AuthContext("https://native.example", emptyList(), "owner", "work", backend = "hermes-dashboard"), null, fake) { builder ->
+            builder.addInterceptor { chain ->
+                val request = chain.request()
+                val path = request.url.encodedPath
+                val (status, body) = if (path == "/api/auth/ws-ticket") 200 to json("ticket" to "fixture-ticket") else {
+                    model.http += "${request.method} $path"
+                    when {
+                        path == "/api/sessions/chat-1" && request.method == "GET" ->
+                            if (model.dropFilingRead) 503 to json("detail" to "synthetic read loss") else 200 to model.session()
+                        path == "/api/sessions/chat-1/mutation-snapshot" && request.method == "GET" -> 200 to model.snapshot()
+                        path == "/api/sessions/chat-1" && request.method == "PATCH" -> model.refuseMembership?.let {
+                            it()
+                            409 to json("detail" to "revision_conflict")
+                        } ?: (200 to model.patch(JSONObject(okio.Buffer().also { request.body!!.writeTo(it) }.readUtf8())))
+                        path == "/api/files" -> model.file(request.url.queryParameter("path").orEmpty())?.let { 200 to it }
+                            ?: (404 to json("detail" to "Not Found"))
+                        else -> 404 to json("detail" to "Not Found")
+                    }
+                }
+                Response.Builder().request(request).protocol(Protocol.HTTP_1_1).code(status).message("Fixture")
+                    .body(body.toString().toResponseBody("application/json".toMediaType())).build()
+            }
         }
     }
 
@@ -201,6 +545,35 @@ class NativeProjectsTest {
             assertEquals("The desktop still owns the chat's folder", desktop, JSONObject(fake.session.second).getString("cwd"))
             assertFalse("No unguarded legacy write is sent", "session.workspace.move" in fake.methods)
             assertTrue(outcome.isFailure)
+        } finally { c.closeNative() }
+    }
+
+    /**
+     * 369: an update carries the icon and the colour to Hermes (`projects.update` reads both, `tui_gateway/methods_projects.py:79`), and
+     * "" clears one (`hermes_cli/projects_db.py:301-313` stores NULL). Before this the route sent the name and the description alone, so
+     * the pick snapped back to the old look once Hermes answered (Root review, 15 Dec).
+     */
+    @Test fun anUpdateCarriesTheProjectsIconAndColour() = runBlocking {
+        val sent = CopyOnWriteArrayList<JSONObject>()
+        val fake = Fake(404 to "{}") { method, params ->
+            if (method == "projects.update") sent += JSONObject(params.toString())
+            json("project" to json("id" to "p_1", "name" to "Research", "description" to ""))
+        }
+        val c = client(fake)
+        try {
+            fun update(body: JSONObject) = runBlocking { NativeProjects(c).call("/api/projects/update", "POST", body) }
+            update(json("id" to "p_1", "name" to "Research", "description" to "", "icon" to "rocket", "color" to "hsl(200 68% 58%)"))
+            assertEquals("Research", sent.single().getString("name"))
+            assertEquals("rocket", sent.single().getString("icon"))
+            assertEquals("hsl(200 68% 58%)", sent.single().getString("color"))
+            // Un-picking is an empty string, which is how Hermes clears the field.
+            update(json("id" to "p_1", "name" to "Research", "description" to "", "icon" to "", "color" to ""))
+            assertEquals("", sent.last().getString("icon"))
+            assertEquals("", sent.last().getString("color"))
+            // A body that names neither leaves both untouched, so a caller that never had them keeps Hermes' own.
+            update(json("id" to "p_1", "name" to "Research", "description" to ""))
+            assertFalse(sent.last().has("icon"))
+            assertFalse(sent.last().has("color"))
         } finally { c.closeNative() }
     }
 

@@ -123,7 +123,7 @@ class Ux2GlyphShotsTest {
         Shot("2-missing-plugin") { Column(Modifier.fillMaxWidth().padding(top = 24.dp)) { MissingBeaconPluginState() } },
         Shot("3-old-plugin") { Column(Modifier.fillMaxWidth().padding(top = 24.dp)) { MissingBeaconPluginState(update = true) } },
         Shot("4-stepper-active") { AppUpdateContent(stepper, "1.1.22", false, now, onCheck = {}, onUpdate = {}, onRetry = {}, onCancel = {}, onAllow = {}) },
-        Shot("7-presence-working") { Column(Modifier.fillMaxWidth().padding(top = 16.dp)) { BeaconPresenceCard("Beacon", "Hasn't checked yet", BeaconPresence.Working, false, false, true, {}) } },
+        Shot("7-presence-working") { Column(Modifier.fillMaxWidth().padding(top = 16.dp)) { BeaconPresenceCard("Beacon", "Hasn't checked yet", BeaconPresence.Thinking, false, false, true, {}) } },
         Shot("5-reasoning-skeleton") { Column(Modifier.fillMaxWidth().padding(16.dp)) { ReasoningSkeleton() } },
         Shot("6-settings-working") {
             SettingsList {
@@ -157,7 +157,7 @@ class Ux2GlyphShotsTest {
                 } } }
             }
         }
-        if (look.language != "en") compose.waitUntil(10_000) { (compose.activity.application as BeaconApplication).cachedTranslations != null }
+        if (look.language != "en") compose.waitUntil(10_000) { (compose.activity.application as BeaconApplication).cachedTranslations(look.language) != null }
         shots.forEachIndexed { index, one ->
             shot.value = index
             compose.waitForIdle()

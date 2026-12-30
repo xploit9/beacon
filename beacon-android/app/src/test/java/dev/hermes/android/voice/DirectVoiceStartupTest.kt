@@ -33,6 +33,253 @@ import org.junit.Test
 import java.util.concurrent.atomic.AtomicInteger
 
 class DirectVoiceStartupTest {
+    @Test(timeout=15000) fun phoneKeyWinsOverGrantTokenAndNeverWaitsOrOpensASecondSocket() = runBlocking {
+        val admission = CompletableDeferred<JSONObject>()
+        val requests = java.util.concurrent.CopyOnWriteArrayList<Request>()
+        val events = java.util.concurrent.CopyOnWriteArrayList<JSONObject>()
+        val fail = CompletableDeferred<String>()
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+        val client = client("stored")
+        val voice = DirectVoice(client, "call", "stored", scope, {}, { events += it }, { fail.complete(it) },
+            credentials = credentials(), providerSocketFactory = providerFactory(true, seenRequest = { requests += it }), admission = admission)
+        try {
+            voice.start()
+            assertTrue("The saved phone key sets up the provider without waiting for the grant", withTimeoutOrNull(4000) {
+                while (events.none { it.optString("stage") == "provider_ready" }) delay(5); true
+            } == true)
+            admission.complete(json("call_id" to "call-synthetic", "conversation_id" to "stored",
+                "voice_token" to "fixture-ephemeral-token", "voice_token_expires_at" to System.currentTimeMillis() / 1000 + 3600))
+            assertTrue("The call is listening once Hermes admits it", withTimeoutOrNull(4000) {
+                while (events.none { it.optString("state") == "listening" }) delay(5); true
+            } == true)
+            delay(300)
+            assertEquals("Only the phone-key socket opened", 1, requests.size)
+            assertEquals("fixture-provider-key", requests.single().header("x-goog-api-key"))
+            assertNull("A Hermes token never replaces the phone key", requests.single().header("Authorization"))
+            assertFalse(fail.isCompleted)
+        } finally { voice.close(); scope.cancel(); client.closeNative() }
+    }
+
+    @Test(timeout=15000) fun hermesOnlyExpiredTokenRefreshesAtStartAndOpensWithTheFreshToken() = runBlocking {
+        val events = java.util.concurrent.CopyOnWriteArrayList<JSONObject>()
+        val failed = CompletableDeferred<String>()
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+        val client = client("stored")
+        val admission = CompletableDeferred(json("call_id" to "call-synthetic", "conversation_id" to "stored",
+            "voice_token" to "fixture-expired-token", "voice_token_expires_at" to 1L))
+        val refreshes = AtomicInteger()
+        val (factory, requests, _) = openedProvider()
+        val noKey = VoiceSessionCredentials("gemini", "", defaultVoiceModel("gemini"), defaultVoiceName("gemini"), "balanced")
+        val voice = DirectVoice(client, "call", "stored", scope, {}, { events += it }, { failed.complete(it) },
+            credentials = noKey, providerSocketFactory = factory, admission = admission,
+            refreshGrant = {
+                refreshes.incrementAndGet()
+                json("call_id" to "call-synthetic", "conversation_id" to "stored",
+                    "voice_token" to "fixture-fresh-token", "voice_token_expires_at" to System.currentTimeMillis() / 1000 + 3600)
+            })
+        try {
+            voice.start()
+            assertTrue("the call connects with a refreshed token", withTimeoutOrNull(6000) {
+                while (events.none { it.optString("state") == "listening" }) delay(5); true
+            } == true)
+            assertEquals(1, refreshes.get())
+            assertEquals("Token fixture-fresh-token", requests.single().header("Authorization"))
+            assertNull(requests.single().header("x-goog-api-key"))
+            assertFalse(failed.isCompleted)
+        } finally { voice.close(); scope.cancel(); client.closeNative() }
+    }
+
+    @Test(timeout=15000) fun hermesOnlyCallReconnectAfterExpiryMintsAFreshTokenAndContinues() = runBlocking {
+        val events = java.util.concurrent.CopyOnWriteArrayList<JSONObject>()
+        val failed = CompletableDeferred<String>()
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+        val client = client("stored")
+        val admission = CompletableDeferred(json("call_id" to "call-synthetic", "conversation_id" to "stored",
+            "voice_token" to "fixture-ephemeral-token", "voice_token_expires_at" to System.currentTimeMillis() / 1000 + 3600))
+        val refreshes = AtomicInteger()
+        val (factory, requests, opened) = openedProvider()
+        val noKey = VoiceSessionCredentials("gemini", "", defaultVoiceModel("gemini"), defaultVoiceName("gemini"), "balanced")
+        val voice = DirectVoice(client, "call", "stored", scope, {}, { events += it }, { failed.complete(it) },
+            credentials = noKey, providerSocketFactory = factory, admission = admission,
+            refreshGrant = {
+                refreshes.incrementAndGet()
+                json("call_id" to "call-synthetic", "conversation_id" to "stored",
+                    "voice_token" to "fixture-fresh-token", "voice_token_expires_at" to System.currentTimeMillis() / 1000 + 3600)
+            })
+        try {
+            voice.start()
+            assertTrue("the Hermes-token session connects", withTimeoutOrNull(6000) {
+                while (events.none { it.optString("state") == "listening" }) delay(5); true
+            } == true)
+            val (socket, listener) = opened.first()
+            listener.onFailure(socket, java.io.IOException("Network handover"), null)
+            assertTrue("the call reconnects with a fresh token", withTimeoutOrNull(8000) { while (requests.size < 2) delay(5); true } == true)
+            assertEquals(1, refreshes.get())
+            assertEquals("Token fixture-ephemeral-token", requests[0].header("Authorization"))
+            assertEquals("Token fixture-fresh-token", requests[1].header("Authorization"))
+            assertNull(requests[1].header("x-goog-api-key"))
+            assertTrue("the reconnected session is listening", withTimeoutOrNull(6000) { while (events.count { it.optString("state") == "listening" } < 2) delay(5); true } == true)
+            assertFalse("the expired token never ends the call", failed.isCompleted)
+        } finally { voice.close(); scope.cancel(); client.closeNative() }
+    }
+
+    @Test(timeout=15000) fun hermesOnlyReconnectWithNoFreshTokenEndsWithCallDropped() = runBlocking {
+        val events = java.util.concurrent.CopyOnWriteArrayList<JSONObject>()
+        val failed = CompletableDeferred<String>()
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+        val client = client("stored")
+        val admission = CompletableDeferred(json("call_id" to "call-synthetic", "conversation_id" to "stored",
+            "voice_token" to "fixture-ephemeral-token", "voice_token_expires_at" to System.currentTimeMillis() / 1000 + 3600))
+        val refreshes = AtomicInteger()
+        val (factory, requests, opened) = openedProvider()
+        val noKey = VoiceSessionCredentials("gemini", "", defaultVoiceModel("gemini"), defaultVoiceName("gemini"), "balanced")
+        val voice = DirectVoice(client, "call", "stored", scope, {}, { events += it }, { failed.complete(it) },
+            credentials = noKey, providerSocketFactory = factory, admission = admission,
+            refreshGrant = { refreshes.incrementAndGet(); json("call_id" to "call-synthetic", "conversation_id" to "stored") })
+        try {
+            voice.start()
+            assertTrue("the Hermes-token session connects", withTimeoutOrNull(6000) {
+                while (events.none { it.optString("state") == "listening" }) delay(5); true
+            } == true)
+            val (socket, listener) = opened.first()
+            listener.onFailure(socket, java.io.IOException("Network handover"), null)
+            assertEquals("a replay with no token ends in a plain drop", CALL_DROPPED, withTimeout(8000) { failed.await() })
+            assertEquals(1, refreshes.get())
+            assertEquals("no socket opens without a fresh token", 1, requests.size)
+        } finally { voice.close(); scope.cancel(); client.closeNative() }
+    }
+
+    @Test fun aReconnectGrantRefusalUsesTheFreshStartWording() = runTest {
+        for ((status, detail, expected) in listOf(
+            Triple(401, "Unauthorized", CALL_SIGN_IN_EXPIRED),
+            Triple(403, "Plugin not authorized", CALL_SIGN_IN_EXPIRED),
+            Triple(409, "Call cannot be rejoined", CALL_START_FAILED),
+        )) {
+            val client = client("stored")
+            val brief = json("profile" to "default", "selected_session_id" to "stored")
+            val grant = json("call_id" to "call", "conversation_id" to "stored", "voice_token" to "fixture-token")
+            val (factory, requests, opened) = openedProvider()
+            val states = mutableListOf<String>()
+            val failures = mutableListOf<String>()
+            val voice = DirectVoice(client, "call", "stored", backgroundScope, {}, { states += it.optString("state") }, { failures += it },
+                credentials = credentials().copy(apiKey = ""), admission = CompletableDeferred(grant), clock = { currentTime },
+                prefetched = brief, earlyContext = CompletableDeferred(brief), greetOnConnect = false,
+                providerSocketFactory = factory, refreshGrant = { throw ApiFailure(status, detail, plugin = true) })
+            voice.reconnectContextForTest = { null }
+            try {
+                voice.start(); runCurrent()
+                assertTrue("listening before the drop", "listening" in states)
+                val (socket, listener) = opened.single()
+                listener.onFailure(socket, java.net.SocketException("Synthetic network lost"), null)
+                advanceTimeBy(20_000); runCurrent()
+                assertEquals("HTTP $status", listOf(expected), failures)
+                assertEquals("no provider socket without a grant", 1, requests.size)
+            } finally { voice.close(); client.closeNative() }
+        }
+    }
+
+    @Test fun aSignInThatRanOutBeforeTheFirstGrantIsNamed() = runTest {
+        for (refusal in listOf(dev.hermes.android.data.NativeAuthExpiredException(), ApiFailure(401, "Unauthorized", plugin = true), ApiFailure(403, "Plugin not authorized", plugin = true))) {
+            val client = client("stored")
+            val brief = json("profile" to "default", "selected_session_id" to "stored")
+            val (factory, requests) = openedProvider()
+            val failures = mutableListOf<String>()
+            val voice = DirectVoice(client, "call", "stored", backgroundScope, {}, {}, { failures += it }, credentials = credentials().copy(apiKey = ""),
+                admission = CompletableDeferred(json("call_id" to "call", "conversation_id" to "stored")), clock = { currentTime },
+                prefetched = brief, earlyContext = CompletableDeferred(brief), greetOnConnect = false, providerSocketFactory = factory,
+                refreshGrant = { throw refusal })
+            try {
+                voice.start(); runCurrent()
+                assertEquals("$refusal", listOf(CALL_SIGN_IN_EXPIRED), failures)
+                assertEquals("no provider socket without a grant", 0, requests.size)
+            } finally { voice.close(); client.closeNative() }
+        }
+    }
+
+    @Test fun aSignInThatRanOutBeforeAReconnectsContextIsNamed() = runTest {
+        val client = client("stored")
+        val brief = json("profile" to "default", "selected_session_id" to "stored")
+        val (factory, _, opened) = openedProvider()
+        val failures = mutableListOf<String>()
+        val voice = DirectVoice(client, "call", "stored", backgroundScope, {}, {}, { failures += it }, credentials = credentials(),
+            admission = CompletableDeferred(json("call_id" to "call", "conversation_id" to "stored")), clock = { currentTime },
+            prefetched = brief, earlyContext = CompletableDeferred(brief), greetOnConnect = false, providerSocketFactory = factory)
+        voice.reconnectContextForTest = { dev.hermes.android.data.NativeAuthExpiredException() }
+        try {
+            voice.start(); runCurrent()
+            val (socket, listener) = opened.single()
+            listener.onFailure(socket, java.net.SocketException("Synthetic network lost"), null)
+            advanceTimeBy(20_000); runCurrent()
+            assertEquals(listOf(CALL_SIGN_IN_EXPIRED), failures)
+        } finally { voice.close(); client.closeNative() }
+    }
+
+    @Test(timeout=15000) fun hermesOnlyTokenRejectionAfterTheGreetingEndsWithProviderRejection() = runBlocking {
+        val events = java.util.concurrent.CopyOnWriteArrayList<JSONObject>()
+        val failed = CompletableDeferred<String>()
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+        val client = client("stored")
+        val admission = CompletableDeferred(json("call_id" to "call-synthetic", "conversation_id" to "stored",
+            "voice_token" to "fixture-ephemeral-token"))
+        val (factory, requests, opened) = openedProvider()
+        val noKey = VoiceSessionCredentials("gemini", "", defaultVoiceModel("gemini"), defaultVoiceName("gemini"), "balanced", 0, "fixture-ephemeral-token")
+        val voice = DirectVoice(client, "call", "stored", scope, {}, { events += it }, { failed.complete(it) },
+            credentials = noKey, providerSocketFactory = factory, admission = admission)
+        try {
+            voice.start()
+            assertTrue("the first session connects", withTimeoutOrNull(6000) { while (events.none { it.optString("state") == "listening" }) delay(5); true } == true)
+            val (socket, listener) = opened.first()
+            listener.onFailure(socket, java.io.IOException("Token rejected"),
+                Response.Builder().request(socket.request()).protocol(Protocol.HTTP_1_1).code(401).message("Rejected").build())
+            assertEquals(providerRejectionMessage("gemini", "key"), withTimeout(4000) { failed.await() })
+            assertEquals("no retry with the rejected token", 1, requests.size)
+        } finally { voice.close(); scope.cancel(); client.closeNative() }
+    }
+
+    @Test(timeout=8000) fun hermesOnlyExpiredTokenWithNoRefreshEndsWithProviderLine() = runBlocking {
+        val requests = java.util.concurrent.CopyOnWriteArrayList<Request>()
+        val failed = CompletableDeferred<String>()
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+        val client = client("stored")
+        val admission = CompletableDeferred(json("call_id" to "call-synthetic", "conversation_id" to "stored",
+            "voice_token" to "fixture-ephemeral-token", "voice_token_expires_at" to 1L))
+        val factory = WebSocket.Factory { request, _ -> requests += request; error("unexpected socket") }
+        val noKey = VoiceSessionCredentials("gemini", "", defaultVoiceModel("gemini"), defaultVoiceName("gemini"), "balanced")
+        val voice = DirectVoice(client, "call", "stored", scope, {}, {}, { failed.complete(it) },
+            credentials = noKey, providerSocketFactory = factory, admission = admission)
+        try {
+            voice.start()
+            assertEquals("an expired token without a refresh is a provider failure, not a key error", providerRejectionMessage("gemini", ""), withTimeout(3000) { failed.await() })
+            assertEquals("an expired Hermes-only token opens no socket", 0, requests.size)
+        } finally { voice.close(); scope.cancel(); client.closeNative() }
+    }
+
+
+    private fun openedProvider(): Triple<WebSocket.Factory, java.util.concurrent.CopyOnWriteArrayList<Request>, java.util.concurrent.CopyOnWriteArrayList<Pair<WebSocket, WebSocketListener>>> {
+        val requests = java.util.concurrent.CopyOnWriteArrayList<Request>()
+        val sockets = java.util.concurrent.CopyOnWriteArrayList<Pair<WebSocket, WebSocketListener>>()
+        val factory = WebSocket.Factory { request, listener ->
+            requests += request
+            val socket = object : WebSocket {
+                override fun request() = request
+                override fun queueSize() = 0L
+                override fun send(bytes: ByteString) = false
+                override fun close(code: Int, reason: String?) = true
+                override fun cancel() = Unit
+                override fun send(text: String): Boolean {
+                    val frame = JSONObject(text)
+                    if (frame.has("setup")) listener.onMessage(this, JSONObject().put("setupComplete", JSONObject()).toString())
+                    else if (frame.optString("type") == "session.update") listener.onMessage(this, JSONObject().put("type", "session.updated").toString())
+                    return true
+                }
+            }
+            sockets += socket to listener
+            listener.onOpen(socket, Response.Builder().request(request).protocol(Protocol.HTTP_1_1).code(101).message("Fixture").build())
+            socket
+        }
+        return Triple(factory, requests, sockets)
+    }
+
     /** Owner, 5 Dec 2026 (option B): a busy Hermes (503) is not a refusal; the start holds and re-reads after the grant. */
     @Test(timeout=15000) fun aTransientServerRefusalOfTheFirstContextReadAlsoWaitsForTheGrant() = runBlocking {
         val reads = AtomicInteger()
@@ -421,34 +668,126 @@ class DirectVoiceStartupTest {
         } finally { voice.close(); scope.cancel(); client.closeNative() }
     }
 
-    /** One call whose every provider setup is closed with [code] and [reason]: the line it ends with, and how many provider sockets it opened. */
-    private suspend fun refusedCall(code: Int, reason: String, waitMs: Long): Pair<String?, Int> {
+    /**
+     * One call whose every provider setup is closed with [code] and [reason], or whose handshake is refused with that HTTP code and body: the line
+     * it ends with, and how many provider sockets it opened. [later] is the reason from the second try on.
+     */
+    private suspend fun refusedCall(code: Int, reason: String, waitMs: Long, later: String = reason,
+                                    chosen: VoiceSessionCredentials = credentials(), onModel: (String) -> Unit = {},
+                                    onVoice: (String) -> Unit = {}, onRequest: (Request) -> Unit = {},
+                                    onEvent: (JSONObject) -> Unit = {}): Pair<String?, Int> {
         val connections = AtomicInteger()
         val failed = CompletableDeferred<String>()
         val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
         val client = client("stored")
         val factory = WebSocket.Factory { request, listener ->
-            connections.incrementAndGet()
+            onRequest(request)
+            val words = if (connections.incrementAndGet() == 1) reason else later
             val socket = object : WebSocket {
                 override fun request() = request
                 override fun queueSize() = 0L
                 override fun send(text: String): Boolean {
-                    if (JSONObject(text).has("setup")) listener.onClosing(this, code, reason)
+                    JSONObject(text).optJSONObject("setup")?.let { setup ->
+                        onModel(setup.getString("model"))
+                        onVoice(setup.optJSONObject("generationConfig")?.optJSONObject("speechConfig")?.optJSONObject("voiceConfig")
+                            ?.optJSONObject("prebuiltVoiceConfig")?.optString("voiceName").orEmpty())
+                        listener.onClosing(this, code, words)
+                    }
                     return true
                 }
                 override fun send(bytes: ByteString) = false
                 override fun close(code: Int, reason: String?) = true
                 override fun cancel() = Unit
             }
-            listener.onOpen(socket, Response.Builder().request(request).protocol(Protocol.HTTP_1_1).code(101).message("Fixture").build())
+            val answer = Response.Builder().request(request).protocol(Protocol.HTTP_1_1).message("Fixture")
+            if (code < 1000) listener.onFailure(socket, java.io.IOException("Upgrade refused"), answer.code(code).body(words.toResponseBody()).build())
+            else listener.onOpen(socket, answer.code(101).build())
             socket
         }
-        val voice = DirectVoice(client, "call", "stored", scope, {}, {}, { failed.complete(it) },
-            credentials = credentials(), providerSocketFactory = factory)
+        val grant = json("voice_token" to "fixture-ephemeral-token")
+        val spec = CallSpec(client, CompletableDeferred(grant), credentials = chosen.withGrant(grant))
+        val voice = DirectVoice(client, "call", "stored", scope, {}, onEvent, { failed.complete(it) },
+            credentials = requireNotNull(spec.credentials), providerSocketFactory = factory, admission = spec.admission)
         try {
             voice.start()
             return withTimeoutOrNull(waitMs) { failed.await() } to connections.get()
         } finally { voice.close(); scope.cancel(); client.closeNative() }
+    }
+
+    @Test(timeout = 8_000) fun anAutomaticModelRefusalTriesTheNextChoiceOnce() = runBlocking {
+        val store = dev.hermes.android.data.VoiceKeyStore(linkedMapOf(), { value, _ -> value }, { value, _ -> value })
+        val key = "fixture-key-for-refusal"
+        val identity = dev.hermes.android.ui.voiceCatalogIdentity(key)
+        val available = listOf("models/gemini-5-live", "models/gemini-4-live", "models/gemini-3-live")
+        val cache = dev.hermes.android.ui.VoiceCatalogCache
+        store.saveKey("gemini", key)
+        store.writeCatalog("gemini", identity, dev.hermes.android.ui.VoiceCatalog(available, readAt = 123L))
+        val active = requireNotNull(store.session("default"))
+        val tried = java.util.concurrent.CopyOnWriteArrayList<String>()
+        try {
+            val (message, attempts) = refusedCall(1008, "This model is not supported for bidiGenerateContent", 5_000,
+                chosen = active, onModel = { tried += it })
+            assertNotNull(message)
+            assertEquals(2, attempts)
+            assertEquals(available.take(2), tried)
+            assertEquals(available.last(), store.session("default")?.model)
+        } finally { cache.clear("gemini") }
+    }
+
+    @Test(timeout = 8_000) fun hermesGrantRetainsTheAutomaticChoiceThroughTheCallSpec() = runBlocking {
+        val cache = dev.hermes.android.ui.VoiceCatalogCache
+        val fixture = client("stored")
+        val scope = fixture.scope
+        val identity = scope.session("").key
+        fixture.closeNative()
+        val available = listOf("models/gemini-5-live", "models/gemini-4-live")
+        val store = dev.hermes.android.data.VoiceKeyStore(linkedMapOf(), { value, _ -> value }, { value, _ -> value })
+        store.writeCatalog("gemini", identity, dev.hermes.android.ui.VoiceCatalog(available, listOf("Puck"), readAt = 1L))
+        val chosen = store.callSession("default", scope = scope)
+        val tried = java.util.concurrent.CopyOnWriteArrayList<String>()
+        try {
+            assertEquals(2, refusedCall(1008, "This model is not supported for bidiGenerateContent", 5_000, chosen = chosen,
+                onModel = { tried += it }).second)
+            assertEquals(available, tried)
+        } finally { cache.clear("gemini") }
+    }
+
+    @Test(timeout = 8_000) fun providerVoiceRefusalRetriesTheFirstOfferedVoiceExactlyOnce() = runBlocking {
+        val chosen = credentials().copy(voice = "nobody-voice", fallbackVoice = "Achernar")
+        val tried = java.util.concurrent.CopyOnWriteArrayList<String>()
+        try {
+            assertEquals(2, refusedCall(1007, "No matching speaker voice found for name: nobody-voice and language: ", 5_000,
+                chosen = chosen, onVoice = { tried += it }).second)
+            assertEquals(listOf("nobody-voice", "Achernar"), tried)
+        } finally { dev.hermes.android.ui.VoiceCatalogCache.clear("gemini") }
+    }
+
+    @Test(timeout = 8_000) fun grokSocket404RetriesOneOtherModel() = runBlocking {
+        val key = "fixture-grok-refusal-key"
+        val cache = dev.hermes.android.ui.VoiceCatalogCache
+        val models = listOf("grok-voice-5", "grok-voice-4")
+        cache.refresh("grok", key) { _, _ -> dev.hermes.android.ui.VoiceCatalog(models, listOf("ara")) }
+        val chosen = credentials("grok").copy(apiKey = key, model = models.first(), automaticModel = true)
+        val tried = java.util.concurrent.CopyOnWriteArrayList<String>()
+        try {
+            assertEquals(2, refusedCall(404, "", 5_000, chosen = chosen,
+                onRequest = { tried += it.url.queryParameter("model").orEmpty() }).second)
+            assertEquals(models, tried)
+        } finally { cache.clear("grok") }
+    }
+
+    @Test(timeout = 8_000) fun automaticHandshake404TriesTheNextModelForGeminiAndOpenAi() = runBlocking {
+        val cache = dev.hermes.android.ui.VoiceCatalogCache
+        for ((provider, models) in listOf("gemini" to listOf("models/gemini-5-live", "models/gemini-4-live"),
+            "openai" to listOf("gpt-realtime-5", "gpt-realtime-4"))) {
+            val key = "fixture-refusal-key-$provider"
+            cache.refresh(provider, key) { _, _ -> dev.hermes.android.ui.VoiceCatalog(models, listOf("Puck")) }
+            val chosen = credentials(provider).copy(apiKey = key, model = models.first(), automaticModel = true)
+            try {
+                assertEquals(provider, 2, refusedCall(404, "", 5_000, chosen = chosen).second)
+                assertEquals(provider, 1, refusedCall(404, "", 5_000, chosen = chosen.copy(automaticModel = false)).second)
+            } finally { cache.clear(provider) }
+        }
     }
 
     /**
@@ -462,6 +801,75 @@ class DirectVoiceStartupTest {
         assertEquals("One setup, never sent again", 1, sockets)
     }
 
+    /** Row 222: a used-up limit does not heal within a call's few tries either: one setup, and the line that names it. */
+    @Test(timeout = 8000) fun aCallTheProviderRefusesForItsLimitEndsAtOnceWithItsOwnLine() = runBlocking {
+        val (line, sockets) = refusedCall(1011, "You exceeded your current quota, please check your plan and billing details.", 3000)
+        assertEquals("Gemini's voice limit is used up for now.", line)
+        assertEquals("One setup, never sent again", 1, sockets)
+    }
+
+    /** Row 222: a refused handshake (HTTP 429) ends the call only when its body says the quota or the money is used up, and the body is never logged. */
+    @Test(timeout = 15000) fun aRefusedHandshakeThatNamesAUsedUpQuotaEndsTheCallAtOnce() = runBlocking {
+        val events = java.util.concurrent.CopyOnWriteArrayList<JSONObject>()
+        val quota = """{"error":{"code":429,"message":"Quota exceeded for metric 'Synthetic sessions'.","status":"RESOURCE_EXHAUSTED"}}"""
+        assertEquals("Gemini's voice limit is used up for now." to 1, refusedCall(429, quota, 3000) { events += it })
+        assertTrue("The refusal is recorded", events.any { it.optString("stage") == "provider_error" })
+        assertTrue("Its body is not", events.none { "Synthetic sessions" in it.toString() })
+        assertEquals("A used-up quota that mentions billing is the limit, not the money", "Gemini's voice limit is used up for now." to 1,
+            refusedCall(429, "You exceeded your current quota, please check your plan and billing details.", 3000))
+    }
+
+    /** Row 222: a plain "slow down" passes, so the call tries again as before. */
+    @Test(timeout = 15000) fun aRefusedHandshakeThatOnlySaysSlowDownIsTriedAgain() = runBlocking {
+        val (line, sockets) = refusedCall(429, "Too many requests. Please slow down.", 4000)
+        assertTrue("Tried again: $sockets", sockets >= 2)
+        assertNull("Still trying", line)
+    }
+
+    /** Row 222: a refusal that says nothing at all is no used-up limit either. */
+    @Test(timeout = 15000) fun aRefusedHandshakeWithAnEmptyBodyIsTriedAgain() = runBlocking {
+        val (line, sockets) = refusedCall(429, "", 4000)
+        assertTrue("Tried again: $sockets", sockets >= 2)
+        assertNull("Still trying", line)
+    }
+
+    /** Row 222: "exhausted" alone, with or without Google's "check quota" hint, is tried again; only when every try ended with it does the call name the limit, with its own fix. */
+    @Test(timeout = 60000) fun aBareExhaustedIsTriedAgainAndNamesTheLimitOnlyWhenEveryTryEndedWithIt() = runBlocking {
+        val limit = "Gemini's voice limit is used up for now."
+        val (line, sockets) = refusedCall(1011, "Resource has been exhausted (e.g. check quota).", 20000)
+        assertTrue("Tried again: $sockets", sockets in 2..6)
+        assertEquals(limit, line)
+        assertEquals(CallFailureAction.VoiceSettings, callFailureAction(line.orEmpty()))
+        val (mixed, _) = refusedCall(1011, "Internal error encountered.", 20000, later = "RESOURCE_EXHAUSTED")
+        assertNotNull("The call ended", mixed)
+        assertNotEquals(limit, mixed)
+    }
+
+    /** voice-4: the model answers under the name of the profile that is called; without one it uses the app's own. */
+    @Test(timeout = 8000) fun theCallIsSetUpUnderTheCalledProfilesOwnName() = runBlocking {
+        suspend fun setupFor(assistant: String): String {
+            val setup = CompletableDeferred<String>()
+            val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+            val client = client("stored")
+            val factory = WebSocket.Factory { request, listener ->
+                val socket = object : WebSocket {
+                    override fun request() = request
+                    override fun queueSize() = 0L
+                    override fun send(text: String): Boolean { if (JSONObject(text).has("setup")) setup.complete(text); return true }
+                    override fun send(bytes: ByteString) = false
+                    override fun close(code: Int, reason: String?) = true
+                    override fun cancel() = Unit
+                }
+                listener.onOpen(socket, Response.Builder().request(request).protocol(Protocol.HTTP_1_1).code(101).message("Fixture").build())
+                socket
+            }
+            val voice = DirectVoice(client, "call", "stored", scope, {}, {}, {}, credentials = credentials(), providerSocketFactory = factory, assistantName = assistant)
+            try { voice.start(); return withTimeout(3000) { setup.await() } } finally { voice.close(); scope.cancel(); client.closeNative() }
+        }
+        assertTrue(setupFor("Vega").contains("out loud, as Vega,"))
+        assertTrue(setupFor("").contains("out loud, as ${dev.hermes.android.data.currentAssistantName},"))
+    }
+
     /** A passing fault keeps its short retry, and the retry is bounded: the call ends after a few tries, never with the money line. */
     @Test(timeout = 30000) fun aPassingProviderFaultIsTriedAgainABoundedNumberOfTimes() = runBlocking {
         val (line, sockets) = refusedCall(1011, "Internal error encountered.", 20000)
@@ -469,26 +877,33 @@ class DirectVoiceStartupTest {
         assertNotEquals("Your Gemini credits ran out.", line)
     }
 
-    @Test fun onlyAReasonAboutMoneyReadsAsARefusalForMoney() {
+    /** Row 222: the providers' own texts and codes. Only a used-up limit or money ends the call at once; anything else is tried again. */
+    @Test fun onlyAUsedUpLimitOrMoneyEndsACallAtOnce() {
+        for (limit in listOf("You exceeded your current quota, please check your plan and billing details.", "Quota exceeded for metric 'Synthetic sessions'.", "Usage limit reached",
+            "quota_exceeded", "organization_spend_limit_exceeded", "project_spend_limit_exceeded", "api_key_spend_limit_exceeded", "organization_usage_limit_exceeded"))
+            assertEquals(limit, PROVIDER_LIMIT_REFUSAL, providerRefusal(limit))
         for (money in listOf("Your prepayment credits are depleted. Please go to AI Studio at https://ai.studio/projects to manage your project and billing.",
-            "You exceeded your current quota, please check your plan and billing details.", "Billing account is disabled", "Insufficient credits"))
-            assertTrue(money, providerMoneyRefusal(money))
-        for (passing in listOf("Internal error encountered.", "The service is currently unavailable.", "Deadline expired before operation could complete.",
-            "Resource has been exhausted (e.g. check quota).", "Session closed due to client inactivity", "API key not valid", ""))
-            assertFalse(passing, providerMoneyRefusal(passing))
+            "Billing account is disabled", "Insufficient credits", "credit_balance_exhausted"))
+            assertEquals(money, PROVIDER_MONEY_REFUSAL, providerRefusal(money))
+        for (passing in listOf("Resource has been exhausted (e.g. check quota).", "RESOURCE_EXHAUSTED", "Rate limit reached for requests", "rate_limit_exceeded", "slow_down", "Too many requests",
+            "Internal error encountered.", "The service is currently unavailable.", "Deadline expired before operation could complete.",
+            "The session has exceeded its maximum duration limit", "Session closed due to client inactivity", "API key not valid", ""))
+            assertNull(passing, providerRefusal(passing))
         assertEquals("Your Gemini credits ran out.", providerRejectionMessage("gemini", PROVIDER_MONEY_REFUSAL))
         assertEquals("Your Grok credits ran out.", providerRejectionMessage("grok", PROVIDER_MONEY_REFUSAL))
         assertEquals("Your OpenAI credits ran out.", providerRejectionMessage("openai", PROVIDER_MONEY_REFUSAL))
+        assertEquals("Grok's voice limit is used up for now.", providerRejectionMessage("grok", PROVIDER_LIMIT_REFUSAL))
+        assertEquals("OpenAI's voice limit is used up for now.", providerRejectionMessage("openai", PROVIDER_LIMIT_REFUSAL))
     }
 
-    @Test fun theLineForARefusalForMoneyIsInEveryLanguage() {
+    @Test fun everyLineForARefusalIsInEveryLanguage() {
         val app = requireNotNull(listOf(".", "app", "beacon-android/app").map { java.io.File(it) }.firstOrNull { java.io.File(it, "src/main/assets/native-locales.json").isFile }) { "Run from the Android project" }
         val catalog = JSONObject(java.io.File(app, "src/main/assets/native-locales.json").readText())
-        for (provider in listOf("gemini", "grok", "openai")) {
-            val line = providerRejectionMessage(provider, PROVIDER_MONEY_REFUSAL)
+        for ((provider, name) in mapOf("gemini" to "Gemini", "grok" to "Grok", "openai" to "OpenAI")) for (reason in listOf(PROVIDER_MONEY_REFUSAL, PROVIDER_LIMIT_REFUSAL, "key", "model", "")) {
+            val line = providerRejectionMessage(provider, reason)
             for (language in catalog.keys()) {
                 val translated = catalog.getJSONObject(language).optString(dev.hermes.android.ui.normalized(line))
-                assertTrue("$language: $line", translated.isNotBlank() && translated.contains(line.substringAfter("Your ").substringBefore(" credits")))
+                assertTrue("$language: $line", translated.contains(name) && (language == "en" || translated != line))
             }
         }
     }
@@ -784,6 +1199,148 @@ class DirectVoiceStartupTest {
         } finally { voice.close();scope.cancel();client.closeNative() }
     }
 
+    @Test fun aCancelledHandoverDoesNotKeepTheChatStreamOpen() = runTest {
+        val client = client("stored")
+        val voice = DirectVoice(client, "call", "stored", backgroundScope, {}, {}, {}, credentials = credentials())
+        val link = DirectVoice::class.java.getDeclaredField("link").apply { isAccessible = true }.get(voice) as CallLinkState
+        @Suppress("UNCHECKED_CAST")
+        val receipts = DirectVoice::class.java.getDeclaredField("toolReceipts").apply { isAccessible = true }.get(voice) as MutableMap<String, JSONObject>
+        val open = DirectVoice::class.java.getDeclaredMethod("workOpen").apply { isAccessible = true }
+        try {
+            link.open("work", "hermes_work", "request", hermes = true, retrySafe = true)
+            receipts["work"] = json("function_name" to "hermes_work")
+            assertEquals(true, open.invoke(voice))
+            link.cancelled("work")
+            assertEquals(false, open.invoke(voice))
+            link.state("work", "needs_approval", "needs_input")
+            assertEquals(true, open.invoke(voice))
+        } finally { voice.close(); client.closeNative() }
+    }
+
+    @Test fun twoOutagesWithEofAndResetNeverSpendTheProviderBudget() = runTest {
+        val client = client("stored")
+        val brief = json("profile" to "default", "selected_session_id" to "stored")
+        val failures = mutableListOf<String>()
+        val setups = mutableListOf<Pair<WebSocket, WebSocketListener>>()
+        val healthy = providerFactory(true, onSetup = { ws, listener, _ -> setups += ws to listener })
+        var offline = false
+        var failedDials = 0
+        val dead = rejectedProviderFactory(AtomicInteger()) { ws, listener ->
+            if (failedDials++ % 2 == 0) listener.onFailure(ws, java.io.EOFException(), null)
+            else listener.onFailure(ws, java.net.SocketException("Synthetic reset"), null)
+        }
+        val voice = DirectVoice(client, "call", "stored", backgroundScope, {}, {}, { failures += it }, credentials = credentials(),
+            clock = { currentTime }, prefetched = brief, earlyContext = CompletableDeferred(brief), greetOnConnect = false,
+            providerSocketFactory = WebSocket.Factory { request, listener -> (if (offline) dead else healthy).newWebSocket(request, listener) })
+        voice.reconnectContextForTest = { null }
+        try {
+            voice.start(); runCurrent()
+            repeat(2) { index ->
+                val (ws, listener) = setups.last()
+                offline = true
+                listener.onFailure(ws, java.io.EOFException(), null)
+                advanceTimeBy(40_000); runCurrent()
+                assertEquals(index + 1, setups.size)
+                assertTrue("EOFs during outage ${index + 1} cannot exhaust provider attempts", failures.isEmpty())
+                offline = false
+                voice.networkChanged()
+                runCurrent()
+                assertEquals(index + 2, setups.size)
+            }
+            assertTrue(failedDials > 5)
+        } finally { voice.close(); client.closeNative() }
+    }
+
+    @Test fun aTwentySecondDialOutageResumesTheSameCall() = interruptedNetwork(20_000)
+    @Test fun aSeventySecondDialOutageDropsOnce() = interruptedNetwork(70_000)
+    @Test fun aTwentySecondOutageWithTheContextFailingFirstResumesTheSameCall() = interruptedNetwork(20_000, tokenOutage = true, contextFirst = true)
+    @Test fun aTwentySecondOutageWithTheSocketFailingFirstResumesTheSameCall() = interruptedNetwork(20_000, tokenOutage = true)
+    @Test fun aSeventySecondTokenAndContextOutageDropsOnce() = interruptedNetwork(70_000, tokenOutage = true, contextFirst = true)
+    @Test fun fiveProviderClosesStillDropTheCall() = interruptedNetwork(20_000, providerCloses = true)
+    @Test fun hangingUpDuringTheDialPauseStopsTheCall() = interruptedNetwork(20_000, hangUp = true)
+
+    @OptIn(ExperimentalCoroutinesApi::class)
+    private fun interruptedNetwork(outage: Long, providerCloses: Boolean = false, hangUp: Boolean = false, tokenOutage: Boolean = false, contextFirst: Boolean = false) = runTest {
+        var back = true
+        var grantAttempts = 0
+        var contextFailures = 0
+        val grant = json("call_id" to "call", "conversation_id" to "stored", "voice_token" to "fixture-token")
+        val client = client("stored")
+        val failures = mutableListOf<String>()
+        val setups = mutableListOf<JSONObject>()
+        val states = mutableListOf<String>()
+        val brief = json("profile" to "default", "selected_session_id" to "stored")
+        var first: Pair<WebSocket, WebSocketListener>? = null
+        var attempts = 0
+        val healthy = providerFactory(true, onSetup = { ws, listener, frame ->
+            setups += frame.getJSONObject("setup")
+            if (first == null) first = ws to listener
+        })
+        val offline = rejectedProviderFactory(AtomicInteger()) { ws, listener ->
+            if (providerCloses) listener.onClosing(ws, 1011, "Synthetic provider error")
+            else if (!contextFirst) listener.onFailure(ws, java.net.ConnectException("Synthetic network unavailable"), null)
+        }
+        val voice = DirectVoice(client, "call", "stored", backgroundScope, {}, {
+            if (it.optString("type") == "state") states += it.getString("state")
+        }, { failures += it }, credentials = credentials().let { if (tokenOutage) it.copy(apiKey = "") else it }, clock = { currentTime },
+            admission = if (tokenOutage) CompletableDeferred(grant) else null,
+            refreshGrant = if (tokenOutage) ({ if (!back && ++grantAttempts > 1) throw java.net.ConnectException("Synthetic grant outage"); grant }) else null,
+            earlyContext = CompletableDeferred(brief), prefetched = brief, greetOnConnect = false,
+            providerSocketFactory = WebSocket.Factory { request, listener ->
+                attempts++
+                (if (back) healthy else offline).newWebSocket(request, listener)
+            })
+        voice.reconnectContextForTest = {
+            if (back || !tokenOutage) null else java.net.ConnectException("Synthetic Hermes outage").also { contextFailures++ }
+        }
+        try {
+            voice.start(); runCurrent()
+            assertEquals(listOf("listening"), states)
+            val (ws, listener) = checkNotNull(first)
+            listener.onMessage(ws, json("sessionResumptionUpdate" to json("resumable" to true, "newHandle" to "fixture-handle")).toString())
+            back = false
+            if (providerCloses) listener.onClosing(ws, 1011, "Synthetic provider error")
+            else if (tokenOutage) listener.onFailure(ws, java.io.EOFException("Synthetic session ended"), null)
+            else listener.onFailure(ws, java.net.SocketException("Synthetic network lost"), null)
+            runCurrent()
+            assertTrue("the same call waits visibly", "reconnecting" in states)
+            if (hangUp) {
+                voice.close()
+                voice.networkChanged()
+                val endedAt = attempts
+                advanceTimeBy(outage); runCurrent()
+                assertEquals(endedAt, attempts)
+                assertTrue(failures.isEmpty())
+            } else if (providerCloses || outage > 60_000) {
+                if (!providerCloses) {
+                    advanceTimeBy(59_999); runCurrent()
+                    assertTrue("the outage has not yet reached its deadline", failures.isEmpty())
+                    advanceTimeBy(outage - 59_999)
+                } else advanceTimeBy(outage)
+                runCurrent()
+                assertEquals(listOf(CALL_DROPPED), failures)
+                if (providerCloses) assertEquals(5, attempts)
+            } else {
+                advanceTimeBy(outage); runCurrent()
+                assertTrue("dial failures cannot spend the provider budget", failures.isEmpty())
+                if (tokenOutage) {
+                    assertTrue("the context read failed during the cut", contextFailures > 0)
+                    assertTrue("Hermes cannot mint a token while offline", grantAttempts > 1)
+                }
+                assertEquals(1, setups.size)
+                back = true
+                val beforeWake = attempts
+                voice.networkChanged()
+                advanceTimeBy(500); runCurrent()
+                assertEquals("the next dial does not sleep through the network return", beforeWake + 1, attempts)
+                assertEquals(2, setups.size)
+                assertEquals("fixture-handle", setups.last().getJSONObject("sessionResumption").getString("handle"))
+                assertEquals(2, states.count { it == "listening" })
+                assertTrue(failures.isEmpty())
+            }
+        } finally { if (!hangUp) voice.close(); client.closeNative() }
+    }
+
     private fun credentials(provider:String="gemini")=VoiceSessionCredentials(provider,"fixture-provider-key",defaultVoiceModel(provider),defaultVoiceName(provider),"balanced")
 
     private fun rejectedProviderFactory(connections:AtomicInteger,reject:(WebSocket,WebSocketListener)->Unit)=WebSocket.Factory { request,listener ->
@@ -800,8 +1357,9 @@ class DirectVoiceStartupTest {
         socket
     }
 
-    private fun providerFactory(open:Boolean,onGreeting:(WebSocket,WebSocketListener)->Unit={_,_->},onFrame:(JSONObject)->Unit={},onSetup:(WebSocket,WebSocketListener,JSONObject)->Unit={_,_,_->},onRequest:()->Unit={}):WebSocket.Factory = WebSocket.Factory { request,listener ->
+    private fun providerFactory(open:Boolean,onGreeting:(WebSocket,WebSocketListener)->Unit={_,_->},onFrame:(JSONObject)->Unit={},onSetup:(WebSocket,WebSocketListener,JSONObject)->Unit={_,_,_->},seenRequest:(Request)->Unit={},onRequest:()->Unit={}):WebSocket.Factory = WebSocket.Factory { request,listener ->
         onRequest()
+        seenRequest(request)
         val socket=object:WebSocket {
             override fun request()=request
             override fun queueSize()=0L

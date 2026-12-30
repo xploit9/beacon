@@ -381,14 +381,12 @@ def test_done_notice_names_the_activity_row(ap):
     module, api, client = ap
     seq = module.add_activity('owner', 'default', 'Kanto Foods', 'tap', 'Pay £12.40', True, 'done')
     assert isinstance(seq, int) and module.activity('owner')[0]['seq'] == seq
-    notice_id = module.notify_done('owner', 'default', 'payment', seq)
+    notice_id = module.notify_done('owner', 'default', seq)
     with api.mobile.connect() as conn:
         row = dict(conn.execute('SELECT kind,reason,activity_key,state,conversation,expires-created AS life FROM notices WHERE id=?',
                                 (notice_id,)).fetchone())
-    assert row == {'kind': 'agent_phone_done', 'reason': 'payment', 'activity_key': f'agent_phone_activity:{seq}', 'state': 'pending',
+    assert row == {'kind': 'agent_phone_done', 'reason': '', 'activity_key': f'agent_phone_activity:{seq}', 'state': 'pending',
                    'conversation': 'agent-phone-done-' + notice_id, 'life': 3600}
-    with pytest.raises(ValueError):
-        module.notify_done('owner', 'default', 'tap', seq)
 
 
 def test_p2_3_a_grant_covers_only_the_task_and_session_that_got_the_yes(ap):

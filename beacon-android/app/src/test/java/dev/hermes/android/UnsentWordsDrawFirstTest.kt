@@ -36,15 +36,19 @@ class UnsentWordsDrawFirstTest(private val run: Int) {
     /** An Offline or Not-sent send (returnUnsentWords): the "Not sent" row is drawn before its words leave the composer. */
     @Test fun anOfflineSendDrawsItsRowBeforeTheComposerEmpties() = assertWrittenFirst("returnUnsentWords",
         body("private suspend fun returnUnsentWords(", "private suspend fun queueOffline("),
-        "queued = state.queued + item", "_composer.value = TextFieldValue(next.text")
+        "queued = state.queued + item", "releaseSentComposer(current, remainder(current, open = true))")
 
-    /** An accepted send that came back without its row (saveUnlinkedAcceptance): the row is drawn before the composer empties. */
-    @Test fun anAcceptanceWithoutARowDrawsTheRowBeforeTheComposerEmpties() = assertWrittenFirst("saveUnlinkedAcceptance",
-        body("private suspend fun saveUnlinkedAcceptance(", "private suspend fun accepted("),
-        "current.queued + retained", "_composer.value = TextFieldValue(); _attachments.value = emptyList(); composerRevision++")
+    @Test fun aDirectSendDrawsItsBubbleBeforeItsClaim() = assertWrittenFirst("Delivery",
+        body("private inner class Delivery(", "private fun refusedFileLine("),
+        "uncertain = send.id, status = \"Sending\"", "if (claim(::queuedMayWrite, unlistedPrivate))")
 
     /** Editing a queued row moves the words the other way: the composer has them before the row leaves the box. */
     @Test fun editingAQueuedRowFillsTheComposerBeforeTheRowLeaves() = assertWrittenFirst("editQueued",
         body("fun editQueued(id: String)", "private fun drainQueued("),
-        "_composer.value = TextFieldValue(item.text", "_chat.update { it.copy(queued = it.queued.filterNot")
+        "restoreComposer(draft().restoreUnsent(Draft(item.text", "_chat.update { it.copy(queued = it.queued.filterNot")
+
+    /** Both stand inside the box's write, before what it saves: a chat that opens during the write takes the words along, and the row is not there twice. */
+    @Test fun editingAQueuedRowGivesTheWordsBeforeTheBoxIsWritten() = assertWrittenFirst("editQueued",
+        body("fun editQueued(id: String)", "private fun drainQueued("),
+        "_chat.update { it.copy(queued = it.queued.filterNot", "current.copy(text = item.text")
 }

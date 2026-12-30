@@ -58,6 +58,29 @@ class AttachmentPiecesTest {
         assertEquals(Base64.getEncoder().encodeToString(file.readBytes()), JSONObject(whole).getJSONObject("params").getString("content_base64"))
     }
 
+    @Test fun aResumeWaitsForAcceptanceAndStartsInsideABase64Group() = runBlocking {
+        val file = synthetic(14)
+        val full = Base64.getEncoder().encodeToString(file.readBytes())
+        val frame = envelope(json("session_id" to "s", "name" to "a.pdf"))
+        val offset = 5L
+        for (inline in listOf(InlineFile(file, "data_url", ""), InlineFile(null, "data_url", "", full))) {
+            val pieces = mutableListOf<ByteString>()
+            var acknowledged = 0L
+            assertTrue(streamInlineFrame(frame, inline, send = { piece ->
+                pieces += piece
+                if (piece[0] != PIECE_HEAD) acknowledged += piece.size - 1
+                true
+            }, queued = { 0 }, pause = {
+                assertEquals(listOf(PIECE_HEAD), pieces.map { it[0] })
+                acknowledged = offset
+            }, acked = { acknowledged }, offset = offset))
+            assertEquals(offset, JSONObject(pieces.first().substring(1).utf8()).getLong("offset"))
+            assertEquals(PIECE_LAST, pieces.last()[0])
+            assertEquals(full.drop(offset.toInt()), pieces.drop(1).joinToString("") { it.substring(1).utf8() })
+            assertEquals(full.length.toLong(), acknowledged)
+        }
+    }
+
     @Test fun itWaitsWhileOkHttpsQueueIsFullAndStopsWhenAPieceIsRefused() = runBlocking {
         val file = synthetic(600_000)
         val frame = envelope(json("session_id" to "s", "name" to "a.pdf"))

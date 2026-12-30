@@ -7,6 +7,23 @@ import org.junit.Test
 import java.util.Collections
 
 class NativeCallTranscriptSyncTest {
+    @Test(timeout = 8000) fun twoServiceLifetimesNeverReuseTheFirstDeliveryId() = runBlocking {
+        val worker = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+        val ids = java.util.concurrent.CopyOnWriteArrayList<String>()
+        try {
+            repeat(2) {
+                val sync = NativeCallTranscriptSync({ path, _, body ->
+                    if (path.endsWith("/events")) ids += body!!.getJSONArray("events").getJSONObject(0).getString("event_id")
+                    JSONObject().put("stored", true).put("closed", true)
+                }, "rejoin", worker, {})
+                sync.event(dev.hermes.android.core.json("type" to "transcript", "event_id" to "rejoin:user:0", "turn_id" to "0",
+                    "role" to "user", "text" to "Final words", "final" to true, "at_ms" to 100))
+                assertTrue(sync.finish())
+            }
+            assertEquals(2, ids.distinct().size)
+        } finally { worker.cancel() }
+    }
+
     @Test(timeout=9000) fun anOfflineNetworkSampleRetainsItsIdUntilTheLinkReturns() = runBlocking {
         val worker = CoroutineScope(SupervisorJob()+Dispatchers.IO)
         val attempts = java.util.concurrent.CopyOnWriteArrayList<String>()
@@ -302,19 +319,22 @@ class NativeCallTranscriptSyncTest {
         },"captions",worker,{})
         try {
             val wire=GrokWire()
-            val first=providerItem(wire,"one","first")!!
-            val second=providerItem(wire,"two","unfinished",at=20)!!
+            val first=providerItem(wire,"one","first")!!.put("caption_at_ms",1_800_000_000_002L)
+            val second=providerItem(wire,"two","unfinished",at=20)!!.put("caption_at_ms",1_800_000_000_002L)
             val third=providerItem(wire,"three","another unfinished",at=30)!!
             // Exercise the sync boundary's partial snapshots independently of Grok's completed flag.
             sync.event(JSONObject(first.toString()).put("final",false))
             sync.event(JSONObject(second.toString()).put("final",false))
             sync.event(JSONObject(second.toString()).put("text","unfinished correction").put("at_ms",40).put("final",false))
             sync.event(JSONObject(third.toString()).put("final",false))
-            sync.event(JSONObject(first.toString()).put("at_ms",50))
+            sync.event(JSONObject(first.toString()).put("at_ms",50).put("caption_at_ms",1_800_000_000_022L))
             assertTrue(sync.finish())
             assertEquals(3,events.size)
             val byItem=events.associateBy { it.getString("display_event_id") }
             assertTrue(byItem.getValue(first.getString("event_id")).getBoolean("final"))
+            assertEquals(1_800_000_000_002L, byItem.getValue(first.getString("event_id")).getLong("caption_at_ms"))
+            assertEquals(1L, byItem.getValue(first.getString("event_id")).getLong("caption_sequence"))
+            assertEquals(2L, byItem.getValue(second.getString("event_id")).getLong("caption_sequence"))
             assertEquals("unfinished correction",byItem.getValue(second.getString("event_id")).getString("text"))
             assertFalse(byItem.getValue(second.getString("event_id")).getBoolean("final"))
             assertFalse(byItem.getValue(third.getString("event_id")).getBoolean("final"))
@@ -341,6 +361,43 @@ class NativeCallTranscriptSyncTest {
             assertTrue(events.take(ids.size).all { !it.has("display_event_id") })
             assertEquals("captions:assistant:3",events.last().getString("display_event_id"))
         } finally { worker.cancel() }
+    }
+
+    @Test fun fortyFinishedLinesSurviveAnOutageInOrder() = runBlocking {
+        val firstFailure = CompletableDeferred<Unit>()
+        val online = java.util.concurrent.atomic.AtomicBoolean()
+        val stored = mutableListOf<String>()
+        val statuses = Collections.synchronizedList(mutableListOf<String>())
+        var incomplete = true
+        val worker = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+        val sync = NativeCallTranscriptSync({ path, _, body ->
+            if (path.endsWith("events")) {
+                if (!online.get()) {
+                    firstFailure.complete(Unit)
+                    throw java.io.IOException("Hermes unavailable")
+                }
+                stored.add(body!!.getJSONArray("events").getJSONObject(0).getString("text"))
+            } else {
+                incomplete = requireNotNull(body).getBoolean("incomplete")
+            }
+            JSONObject().put("stored", true).put("closed", true)
+        }, "captions", worker, statuses::add)
+        try {
+            val lines = (0 until 40).map { "Finished line $it" }
+            val wire = GrokWire()
+            sync.event(providerItem(wire, "item-0", lines.first())!!)
+            withTimeout(3000) { firstFailure.await() }
+            lines.drop(1).forEachIndexed { index, line ->
+                sync.event(providerItem(wire, "item-${index + 1}", line)!!)
+            }
+            online.set(true)
+            assertTrue(sync.finish())
+            assertEquals(lines, stored)
+            assertFalse(incomplete)
+            assertFalse("partial" in statuses)
+        } finally {
+            worker.cancel()
+        }
     }
 
     @Test fun retryReusesTheExactDeliveryIdentityAndItemMetadata()=runBlocking {
@@ -495,6 +552,18 @@ class NativeCallTranscriptSyncTest {
         val kept = requireNotNull(timelineToolReceipt(JSONObject(ok.toString()).put("status", "failed").put("error_code", "tool_http_failure").put("result", "private words")))
         assertEquals("tool_http_failure", kept.getString("error_code")); assertFalse(kept.has("result"))
         assertFalse(requireNotNull(timelineToolReceipt(JSONObject(ok.toString()).put("status", "failed").put("error_code", "tool_unknown"))).has("error_code"))
+    }
+
+    @Test fun aCompletedReceiptKeepsWhetherAResultArrivedWithoutKeepingItsContents() {
+        val ok = JSONObject().put("type", "tool_receipt").put("request_id", "req-synthetic").put("tool_name", "notes_search")
+        val withResult = requireNotNull(timelineToolReceipt(JSONObject(ok.toString()).put("status", "completed").put("result", JSONObject().put("text", "private words"))))
+        assertTrue(withResult.getBoolean("result_present")); assertFalse(withResult.has("result"))
+        val fixedRead = requireNotNull(timelineToolReceipt(JSONObject(ok.toString()).put("status", "completed").put("result_present", true)))
+        assertTrue(fixedRead.getBoolean("result_present"))
+        val noResult = requireNotNull(timelineToolReceipt(JSONObject(ok.toString()).put("status", "completed")))
+        assertFalse(noResult.getBoolean("result_present"))
+        val running = requireNotNull(timelineToolReceipt(JSONObject(ok.toString()).put("status", "running")))
+        assertFalse(running.has("result_present"))
     }
 
     /**

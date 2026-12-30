@@ -9,6 +9,7 @@ import androidx.compose.material3.Surface
 import androidx.compose.runtime.Composable
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.semantics.SemanticsProperties
+import androidx.compose.ui.semantics.getOrNull
 import androidx.compose.ui.test.junit4.createAndroidComposeRule
 import androidx.compose.ui.test.onAllNodesWithTag
 import androidx.compose.ui.test.onAllNodesWithContentDescription
@@ -37,6 +38,7 @@ import dev.hermes.android.core.copy
 import dev.hermes.android.preferences
 import dev.hermes.android.ui.MoreScreen
 import dev.hermes.android.ui.NativeLocalization
+import dev.hermes.android.ui.settingsHubSections
 import dev.hermes.android.ui.ChatScreen
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.first
@@ -164,6 +166,27 @@ class ResponsivenessProbeDeviceTest {
         node.performClick()
     }
 
+    private fun expandAdvancedFor(page: Page) {
+        val advanced = settingsHubSections.getValue("Server").map { if (it == "Connection") "settings-connection" else "settings-row:$it" }.toSet()
+        if (page.rows.none { it in advanced }) return
+        val toggle = compose.onNodeWithTag("settings-server-toggle")
+        if (toggle.fetchSemanticsNode().config.getOrNull(SemanticsProperties.StateDescription) == "Expanded") return
+        toggle.performScrollTo().performClick()
+        compose.waitForIdle()
+    }
+
+    /**
+     * A page wait that names the page and the stamp it lost: a bare 60 s Compose timeout says nothing about which of the
+     * nineteen rows broke, and a run that cannot say that costs another full pass to find out.
+     */
+    private fun awaitShown(page: Page, what: String, shown: () -> Boolean) {
+        try {
+            compose.waitUntil(60_000, shown)
+        } catch (timeout: androidx.compose.ui.test.ComposeTimeoutException) {
+            throw AssertionError("${page.name}: $what was not shown in 60 s (rows ${page.rows})", timeout)
+        }
+    }
+
     private fun measure(vm: BeaconViewModel, page: Page, mode: String): JSONObject {
         Log.i("PERF", "measure $mode ${page.name}")
         // A page reached through a profile leaves that profile open; the hub itself is the next page's start.
@@ -171,23 +194,24 @@ class ResponsivenessProbeDeviceTest {
         compose.runOnIdle { vm.tab("More"); vm.more("") }
         compose.waitUntil(20_000) { shownTag("settings-overview") }
         compose.waitForIdle()
+        expandAdvancedFor(page)
         // The click being measured is the one that opens the page: a two- or three-step route is setup, not latency.
         var start = System.nanoTime()
         page.rows.forEachIndexed { index, row ->
             if (index == page.rows.lastIndex) start = System.nanoTime()
             openRow(row)
             if (index < page.rows.size - 1) {
-                // The hub's "Profiles & model" row reuses "settings-row:Profiles" for its category and for its
-                // first child. The category page names its sibling, which is a marker the hub does not have.
-                // Only the hub -> category step needs the text marker: the child row reuses the same tag, so waiting
-                // again after the second tap would look for a page that is already gone.
-                if (index == 0 && row == "settings-row:Profiles") compose.waitUntil(60_000) { shownText("Providers & models") }
-                compose.waitUntil(60_000) { shownTag(page.rows[index + 1]) }
+                // Idea 76: every page opens from the hub itself, so each step is one tap on a row that exists once.
+                awaitShown(page, "row ${page.rows[index + 1]}") { shownTag(page.rows[index + 1]) }
             }
         }
-        compose.waitUntil(60_000) { page.firstTag.isNotBlank() && shownTag(page.firstTag) || page.firstText.isNotBlank() && shownText(page.firstText) }
+        awaitShown(page, "first ${page.firstTag.ifBlank { page.firstText }}") {
+            page.firstTag.isNotBlank() && shownTag(page.firstTag) || page.firstText.isNotBlank() && shownText(page.firstText)
+        }
         val first = ms(start)
-        compose.waitUntil(60_000) { page.contentTag.isNotBlank() && shownTag(page.contentTag) || page.contentText.isNotBlank() && shownText(page.contentText) }
+        awaitShown(page, "content ${page.contentTag.ifBlank { page.contentText }}") {
+            page.contentTag.isNotBlank() && shownTag(page.contentTag) || page.contentText.isNotBlank() && shownText(page.contentText)
+        }
         val content = ms(start)
         val wantsUsable = page.usableTag.isNotBlank() || page.usableDesc.isNotBlank()
         // A control that is still disabled after five seconds records the elapsed time and the flag: the baseline
@@ -209,16 +233,17 @@ class ResponsivenessProbeDeviceTest {
         Page("Notifications", listOf("settings-row:Notifications"), "notification-settings", "notification-settings"),
         Page("Chat", listOf("settings-row:Settings"), "chat-preferences", "settings-section:Sending"),
         Page("Appearance", listOf("settings-row:Appearance"), "appearance-settings", "settings-section:Theme"),
-        Page("Profiles", listOf("settings-row:Profiles", "settings-row:Profiles"), "profiles-list", "profile-open:default", usableTag = "profile-open:default"),
-        Page("Providers & models", listOf("settings-row:Profiles", "settings-row:Providers & models"), "providers-page", "providers-this-chat"),
-        Page("Tools & commands", listOf("settings-row:Tools & MCP", "settings-row:Tools & commands"), "tool-settings", "tool-row:web", usableTag = "tool-row:web"),
-        Page("MCP servers", listOf("settings-row:Tools & MCP", "settings-row:MCP servers"), "mcp-settings", "tool-row:fixture_mcp", usableTag = "tool-row:fixture_mcp"),
+        Page("Profiles", listOf("settings-row:Profiles"), "profiles-list", "profile-open:default", usableTag = "profile-open:default"),
+        Page("Providers & models", listOf("settings-row:Providers & models"), "providers-page", "providers-this-chat"),
+        Page("Tools & commands", listOf("settings-row:Tools & commands"), "tool-settings", "tool-row:web", usableTag = "tool-row:web"),
+        Page("MCP servers", listOf("settings-row:MCP servers"), "mcp-settings", "tool-row:fixture_mcp", usableTag = "tool-row:fixture_mcp"),
         Page("Skills", listOf("settings-row:Skills"), "skills-page", "skill-row-travel-planning", usableDesc = "Enable travel-planning"),
-        Page("Memory", listOf("settings-row:Profiles", "settings-row:Profiles", "profile-open:default", "profile-memory"), "memory-page", "memory-document", usableTag = "memory-edit"),
-        Page("Health", listOf("settings-row:Server", "settings-row:Health"), "server-health-hero", "server-health-metrics"),
-        Page("Logs", listOf("settings-row:Server", "settings-row:Logs"), "server-log-lines", "server-log-search"),
-        Page("Server updates", listOf("settings-row:Server", "settings-row:Server updates"), "server-update-hero", "server-update-line"),
-        Page("Session checkpoints", listOf("settings-row:Server", "settings-row:Session checkpoints"), "server-checkpoint-metrics", "server-checkpoint-metrics"),
+        Page("Memory", listOf("settings-row:Memory"), "memory-page", "memory-document", usableTag = "memory-edit"),
+        Page("System", listOf("settings-row:System"), "server-health-hero", "server-health-metrics"),
+        Page("Logs", listOf("settings-row:Logs"), "server-log-lines", "server-log-search"),
+        // 397: a Hermes with nothing stored draws no metric card ("0 B Stored | 0 Chats" over an empty page), so the page's own
+        // list — the "Nothing saved" row on this fixture — is its first frame and its content.
+        Page("Session checkpoints", listOf("settings-row:Session checkpoints"), "server-checkpoint-list", "server-checkpoint-list"),
         Page("App updates", listOf("settings-row:App updates"), "update-screen", "update-screen"),
         Page("Licenses", listOf("settings-row:About & licenses"), "licenses-page", "license-hero"),
     )
@@ -289,10 +314,10 @@ class ResponsivenessProbeDeviceTest {
             compose.setContent { Screen(vm) }
             compose.waitUntil(20_000) { shownTag("settings-overview") }
             val first = ms(start)
-            compose.waitUntil(20_000) { shownTag("settings-connection") }
+            compose.waitUntil(20_000) { shownTag("settings-row:Profiles") }
             shot("settings-hub")
             results.put(JSONObject().put("path", "Settings hub").put("mode", "first-open").put("first_tag", "settings-overview")
-                .put("content_tag", "settings-connection").put("first_ms", first).put("content_ms", ms(start)))
+                .put("content_tag", "settings-row:Profiles").put("first_ms", first).put("content_ms", ms(start)))
             assertTrue("Settings hub did not open", shownTag("settings-overview"))
         }
     }
@@ -307,6 +332,7 @@ class ResponsivenessProbeDeviceTest {
             compose.waitForIdle()
             var start = System.nanoTime()
             compose.onNodeWithTag("composer-model-effort").performClick()
+            compose.onNodeWithTag("composer-choose-model").performClick()
             compose.waitUntil(20_000) { shownTag("catalog-sheet") }
             val modelFirst = ms(start)
             compose.waitUntil(20_000) { shownTag("model:fixture:synthetic-model") }

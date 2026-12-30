@@ -66,6 +66,27 @@ class BeaconSettingsTest {
         assertFalse(dev.hermes.android.isMissingBeaconPluginRoute(ApiFailure(503, "Service unavailable", plugin = true)))
     }
 
+    @Test fun oldPluginRemoveOthersTreatsMethodNotAllowedAsAnUpgrade() {
+        val module = listOf(java.io.File("."), java.io.File("app"), java.io.File("beacon-android/app"))
+            .first { java.io.File(it, "src/main/assets/native-locales.json").isFile }
+        val source = java.io.File(module, "src/main/java/dev/hermes/android/ui/BeaconSettings.kt").readText()
+        val removeOthers = source.substringAfter("NativePairing.removeOthers(").substringBefore("finally")
+        assertTrue("the remove-others route handles the older plugin's 405", "removeOtherPhonesNeedsPluginUpdate(failure)" in removeOthers)
+        assertTrue(removeOtherPhonesNeedsPluginUpdate(ApiFailure(405, "Method Not Allowed", plugin = true)))
+        assertTrue(removeOtherPhonesNeedsPluginUpdate(ApiFailure(404, "Not Found", plugin = true)))
+        assertFalse(removeOtherPhonesNeedsPluginUpdate(ApiFailure(405, "Method Not Allowed")))
+        assertFalse(removeOtherPhonesNeedsPluginUpdate(ApiFailure(503, "Unavailable", plugin = true)))
+    }
+
+    @Test fun logsWaitsForItsFirstPhoneMeasurement() {
+        val module = listOf(java.io.File("."), java.io.File("app"), java.io.File("beacon-android/app"))
+            .first { java.io.File(it, "src/main/assets/native-locales.json").isFile }
+        val source = java.io.File(module, "src/main/java/dev/hermes/android/ui/NativeServerSettings.kt").readText()
+        val logMeasurement = source.substringAfter("private fun LazyListScope.serverLogs(").substringBefore("LogFilterChips(state, onLogFile)")
+        assertTrue("the pending read cannot draw the empty card",
+            "produceState<PhoneMeasurement?>(null)" in logMeasurement && "measured?.let" in logMeasurement)
+    }
+
     @Test fun unconfiguredPluginOwnerPointsToHermesDashboardWithoutShowingServerText() {
         assertEquals(
             "Finish setup on your Hermes dashboard: open the Beacon tab.",
@@ -107,6 +128,32 @@ class BeaconSettingsTest {
         assertEquals("Send Beacon a message first, then turn this on.",
             proactiveErrorMessage(ApiFailure(409, "Choose an owned assistant conversation before enabling Proactive", plugin = true), "fallback"))
         assertEquals("fallback", proactiveErrorMessage(RuntimeException(""), "fallback"))
+    }
+    @Test fun aRefreshFailureDoesNotSerializeTheRulesToAddAnError() {
+        val rules = JSONArray().put(JSONObject().put("id", "kept"))
+        val saved = object : JSONObject() {
+            override fun toString(): String = error("already parsed")
+        }.put("enabled", true).put("rules", rules)
+        val failed = proactiveAfterFailure(saved, ApiFailure(500, "unavailable", plugin = true), "fallback")
+        assertSame(rules, failed.getJSONArray("rules"))
+        assertFalse(saved.has("_error"))
+        assertTrue(failed.getBoolean("_error"))
+    }
+
+    /** Row 295, F11: a failed refresh keeps the saved settings and says so beside them; an older plugin without the route has none to keep. */
+    @Test fun aFailedReadOfWhatNeedsYouKeepsTheSavedSettings() {
+        val saved = JSONObject().put("enabled", true).put("delivery", "call").put("rules", JSONArray().put(JSONObject().put("id", "r1")))
+        val failed = proactiveAfterFailure(saved, ApiFailure(500, "boom", plugin = true), "fallback")
+        assertTrue(proactiveSettingsKnown(failed) && failed.getBoolean("_error") && !failed.getBoolean("_pluginUpdateRequired"))
+        assertEquals("call", failed.getString("delivery"))
+        assertEquals(1, failed.getJSONArray("rules").length())
+        assertFalse("The saved record itself is not marked", saved.has("_error"))
+        assertFalse(proactiveSettingsKnown(proactiveAfterFailure(JSONObject().put("_loading", true), ApiFailure(500, "boom", plugin = true), "fallback")))
+        assertTrue("A lost connection is named, so its row is quiet under the bar and reads again after it",
+            proactiveAfterFailure(saved, java.net.ConnectException("refused"), "fallback").getString("_message") in LostConnectionErrors)
+        assertTrue("The Vault names it the same way", checkNotNull(vaultStateRow(VaultView.Offline)).text in LostConnectionErrors)
+        val older = proactiveAfterFailure(saved, ApiFailure(404, "Not Found", plugin = true), "fallback")
+        assertTrue(older.getBoolean("_pluginUpdateRequired") && !proactiveSettingsKnown(older))
     }
     /** Review R25 Should 1: the refusal is built from Hermes' answer, which already maps the plugin's sentence, so the special case must match the mapped line too. */
     @Test fun turningOnWhatNeedsYouBeforeAnyChatSaysToSendBeaconAMessageFirst() {

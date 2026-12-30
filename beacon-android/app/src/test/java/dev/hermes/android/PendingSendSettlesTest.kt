@@ -6,14 +6,26 @@ import dev.hermes.android.core.QueuedMessage
 import dev.hermes.android.core.Scope
 import dev.hermes.android.core.copy
 import dev.hermes.android.core.json
+import dev.hermes.android.data.DELETED_HISTORY_KIND
+import dev.hermes.android.data.InMemoryProjectionCache
 import dev.hermes.android.data.NativeOperationsTest.Fixture
 import dev.hermes.android.data.NativeTurnNotSent
+import dev.hermes.android.data.claimQueued
+import dev.hermes.android.data.claimPendingComposer
+import dev.hermes.android.data.decodeDeletedHistory
+import dev.hermes.android.data.editDeleted
+import dev.hermes.android.data.replacePending
 import dev.hermes.android.ui.SendTick
 import dev.hermes.android.ui.localSendTick
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withTimeout
 import org.json.JSONArray
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import java.io.File
@@ -38,6 +50,54 @@ class PendingSendSettlesTest {
         assertFalse(askableAgain(withPhoto))
         assertEquals("preparing", PendingSend.decode(scope, withPhoto.encode()).state)
         assertEquals(listOf(photo.toString()), PendingSend.decode(scope, withPhoto.encode()).draft.attachments.map { it.toString() })
+    }
+
+    /** F4: the time of the tap never changes. It is saved with the claim, so the prompt waits for no save of its own, now or before it is written. */
+    @Test fun theTimeOfTheTapIsSavedOnceWithTheClaim() = runBlocking {
+        val direct = InMemoryProjectionCache()
+        val send = PendingSend.create(scope, Draft("Synthetic words"))
+        assertTrue(direct.cache.replacePending(scope, null, send))
+        assertEquals(send.sentAt.toString(), direct.read(scope, submissionTimeKey(send.submissionId)))
+        direct.cache.edit { delete(scope, submissionTimeKey(send.submissionId)) }
+        assertTrue(direct.cache.replacePending(scope, send.encode(), send.copy(state = "canonical")))
+        assertNull("not a second time", direct.read(scope, submissionTimeKey(send.submissionId)))
+        val row = QueuedMessage("Synthetic waiting words")
+        for ((closed, saved) in listOf(false to true, true to false)) {
+            val store = InMemoryProjectionCache()
+            store.write(scope, "draft", Draft(queued = listOf(row)).encode(), protected = true)
+            val queued = PendingSend.create(scope, Draft(row.text), row)
+            assertTrue(store.cache.claimQueued(queued, closed)?.ready == true)
+            assertEquals("a closed chat's send saves it with its answer", queued.sentAt.toString().takeIf { saved }, store.read(scope, submissionTimeKey(queued.submissionId)))
+        }
+        assertFalse("no save between the claim and the prompt", body("    private fun noteSavedPending(", "\n").contains("cache"))
+    }
+
+    @Test fun theDirectReceiptAndItsDraftRemainderCommitTogether() = runBlocking {
+        val store = InMemoryProjectionCache()
+        val words = Draft("first", attachments = listOf(photo))
+        val row = QueuedMessage("already waiting")
+        val later = json("id" to "file-b", "name" to "next.png")
+        val checkpoint = Draft("first next", 10, 7, listOf(photo, later), listOf(row))
+        store.write(scope, "draft", checkpoint.encode(), protected = true)
+        val send = PendingSend.create(scope, words).copy(composerTaken = true)
+        val writes = store.writeCount
+        store.failAtWrite = writes + 2
+        val rest = checkpoint.afterAccepted(words)
+        val refused = runCatching { store.cache.claimPendingComposer(send, rest) { true } }
+        assertTrue(refused.isFailure)
+        assertEquals("The draft was written before the pending receipt failed", writes + 1, store.writeCount)
+        assertNull(store.read(scope, "pending"))
+        assertEquals(checkpoint.encode(), store.read(scope, "draft"))
+        store.failAtWrite = null
+        assertTrue(store.cache.claimPendingComposer(send, rest) { true } != null)
+        val receipt = PendingSend.decode(scope, checkNotNull(store.read(scope, "pending")))
+        assertTrue(receipt.composerTaken)
+        assertEquals(words.encode(), receipt.draft.encode())
+        val kept = Draft.decode(checkNotNull(store.read(scope, "draft")))
+        assertEquals(" next", kept.text)
+        assertEquals(listOf(5, 2), listOf(kept.selectionStart, kept.selectionEnd))
+        assertEquals(later.toString(), kept.attachments.single().toString())
+        assertEquals(row.id, kept.queued.single().id)
     }
 
     /** The phase ends only when the route and the staged payload are saved, after the staging and before the write; a failed save writes nothing. */
@@ -77,11 +137,15 @@ class PendingSendSettlesTest {
 
     /** A cold open puts a send still in that phase back in the box as Not sent (words and files), unless this app is staging it now; it is never uncertain. */
     @Test fun theColdOpenReturnsASendCutBeforeItsWriteToTheBox() {
-        val send = body("    private fun send(queued: QueuedMessage?, wire: String, slash: SlashInput?) = viewModelScope.launch {")
+        val send = body("private inner class Delivery(", "private fun refusedFileLine(")
+        val start = send.substringBefore("private suspend fun checkHistory(")
+        val post = send.substringAfter("private suspend fun post(").substringBefore("private suspend fun handleAnswer(")
         assertTrue("the first record is the pre-write phase", send.contains("state = SEND_PREPARING"))
         assertTrue("the phase belongs to this app while it runs", send.contains("sendsBeforeWrite.add(send.submissionId)") && send.contains("sendsBeforeWrite -= send.submissionId"))
-        assertTrue("a queued send must win the shared claim", send.indexOf("app.cache.claimQueued(send)") in 0 until send.indexOf("c.post(\"/api/chat/start\""))
-        assertTrue("the route is saved before the write", send.indexOf("savePending(prepared)") in 0 until send.indexOf("sendsOnTheirWay -= send.submissionId"))
+        assertTrue("a queued send must win the shared claim", send.indexOf("app.cache.claimQueued(send,") in 0 until send.indexOf("c.post(\"/api/chat/start\""))
+        assertTrue("the shared claim guards the post", start.contains("if (claim(::queuedMayWrite, unlistedPrivate)) post("))
+        assertTrue("the route is saved before the write", post.indexOf("savePending(prepared)") in 0 until post.indexOf("answer = o"))
+        assertTrue("the wire is released after posting", start.indexOf("post(::queuedMayWrite") in 0 until start.indexOf("sendsOnTheirWay -= send.submissionId"))
         val restore = body("    private suspend fun restoreCachedConversation(")
         val back = restore.indexOf("returnedBeforeWrite(scope, send)")
         assertTrue("the cold open returns it before marking anything uncertain", back in 0 until restore.indexOf("uncertain = send.id"))
@@ -91,10 +155,11 @@ class PendingSendSettlesTest {
         assertTrue("a direct send waits in the box as Not sent", returned.contains("returnUnsentWords(scope, send, offline = offline)") &&
             vm.contains("private suspend fun returnedBeforeWrite(scope: Scope, send: PendingSend, offline: Boolean = true,"))
         // REREVIEW-FIXES-129 MUST 1: a copy of the send held in memory goes with it, and reconcile settles a stale 'preparing' copy from its record first.
-        assertTrue(returned.contains("pending[scope.key]?.takeIf { it.id == send.id && it.submissionId == send.submissionId }?.let { pending.remove(scope.key, it) }"))
+        assertTrue(returned.contains("dropPending(send, matchingAttempt = true)") &&
+            vm.contains("it.id == send.id && it.submissionId == send.submissionId } ?: return false"))
         // REVIEW-DELTA2-129 (4): the restore decides from a fresh read, and a sender still before its write is never boxed under it.
         assertTrue(restore.contains("val latest = app.cache.readMany(scope, listOf(\"draft\", \"pending\"))") &&
-            restore.contains("val receipt = latest[\"pending\"]"))
+            restore.contains("val receipt = if (pairing) app.cache.read(scope, \"pending\") else latest[\"pending\"]"))
         assertTrue(returned.contains("val free = { own || send.submissionId !in sendsBeforeWrite }") &&
             returned.contains("if (!free()) return false") && returned.contains("app.cache.finishQueued(send, expected, deletedRetryAccepted = false)"))
         // The sender is checked before the record is read again, so an unchanged preparing record proves the send was never written.
@@ -145,5 +210,29 @@ class PendingSendSettlesTest {
         assertTrue(keptRow.contains("outcome = UNCONFIRMED_OUTCOME") && keptRow.contains("afterRowId = afterRowId ?: send.afterRowId"))
         val watch = body("    private fun watchPendingReceipt(")
         assertTrue("the open chat keeps looking until the turn is over", watch.contains("sendNobodyCanName(send)"))
+    }
+
+    /** The reads share the slow line with the send itself: none leaves while a send of two and a half seconds is on its way. */
+    @Test fun aSlowSendHasNoHistoryReadBesideIt() {
+        val watch = body("    private fun watchPendingReceipt(")
+        val (least, most) = checkNotNull(Regex("""val pause = waited\.coerceIn\(([\d_]+)L, ([\d_]+)L\)""").find(watch)).destructured
+        assertTrue(watch.contains("delay(pause)") && watch.contains("waited += pause"))
+        fun String.ms() = replace("_", "").toLong()
+        val reads = generateSequence(least.ms()) { waited -> waited + waited.coerceIn(least.ms(), most.ms()) }
+        assertEquals("reads beside a send of 2.5 s", 0, reads.takeWhile { it < 2_500 }.count())
+        assertEquals("a lost answer is looked for soon after", listOf(3_000L, 6_000L, 12_000L, 24_000L, 44_000L), reads.take(5).toList())
+    }
+
+    @Test fun aChatThatIsNotDeletedOpensWhileAnotherSaveHoldsTheStore() = runBlocking {
+        val cache = InMemoryProjectionCache().cache
+        val owner = Scope("https://open.example", "synthetic-owner", "default")
+        val entered = CompletableDeferred<Unit>()
+        val gate = CompletableDeferred<Unit>()
+        val saving = launch(Dispatchers.Default) { cache.edit { entered.complete(Unit); gate.await() } }
+        entered.await()
+        try { assertNull(withTimeout(5_000) { cache.editDeleted<String>(owner, "chat-a") { error("this chat is not deleted") } }) }
+        finally { gate.complete(Unit); saving.join() }
+        cache.write(owner, DELETED_HISTORY_KIND, """{"chats":[{"session_id":"chat-a","title":"Synthetic"}]}""", protected = true)
+        assertEquals("Synthetic", cache.editDeleted(owner, "chat-a") { decodeDeletedHistory(read(owner, DELETED_HISTORY_KIND)).single().title })
     }
 }

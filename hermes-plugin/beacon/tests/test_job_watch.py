@@ -194,6 +194,7 @@ def test_fast_followup_links_after_native_completion_without_poll(harness, monke
     events.append({'type': 'message.complete', 'payload': {
         'status': 'complete', 'persisted_turn': {'user_row_id': 12, 'complete': True, 'final_assistant_row_id': 13},
     }})
+    client.get(url)  # starts the pass whose result the next read shows
     jobs = {item['job_id']: item for item in client.get(url).json()['jobs']}
     assert (jobs[first]['status'], jobs[first]['result']) == ('done', 'first result')
     assert (jobs[second]['status'], jobs[second]['result']) == ('done', 'second result')
@@ -401,6 +402,7 @@ def test_proven_native_failure_remains_failed_not_uncertain(harness, monkeypatch
     }}]
     install_replay(monkeypatch, events)
     monkeypatch.setattr(api.native, 'verify', lambda *args: {'messages': []})
+    client.get(f'/api/plugins/beacon/mobile/calls/{call_id}')  # starts the pass whose result the next read shows
     job = client.get(f'/api/plugins/beacon/mobile/calls/{call_id}').json()['jobs'][0]
     assert job['job_id'] == first and job['status'] == 'failed'
     assert 'error_code' not in job and 'unconfirmed' not in job['error'].lower()
@@ -501,6 +503,7 @@ def test_lazy_unconfirmed_monitoring_recovers_to_matching_native_result(harness,
         'messages': [{'role': 'assistant', 'row_id': 11, 'content': 'verified result'}],
     })
     url = f'/api/plugins/beacon/mobile/calls/{call_id}'
+    client.get(url)  # each read starts the pass whose result the next one shows
     waiting = client.get(url).json()['jobs'][0]
     assert waiting['status'] == 'uncertain'
     assert waiting['error_code'] == 'native_turn_pending_confirmation' and waiting['will_continue'] is True
@@ -510,6 +513,7 @@ def test_lazy_unconfirmed_monitoring_recovers_to_matching_native_result(harness,
     events.append({'type': 'message.complete', 'payload': {
         'status': 'complete', 'persisted_turn': {'user_row_id': 10, 'final_assistant_row_id': 11},
     }})
+    client.get(url)
     complete = client.get(url).json()['jobs'][0]
     assert complete['status'] == 'done' and complete['result'] == 'verified result'
     assert 'error_code' not in complete and 'error' not in complete
@@ -526,10 +530,12 @@ def test_pending_confirmation_recovers_to_real_native_failure(harness, monkeypat
     monkeypatch.setitem(sys.modules, 'tui_gateway', SimpleNamespace(server=server, event_replay=replay))
     monkeypatch.setattr(api.native, 'verify', lambda *args: {'messages': []})
     url = f'/api/plugins/beacon/mobile/calls/{call_id}'
+    client.get(url)  # each read starts the pass whose result the next one shows
     assert client.get(url).json()['jobs'][0]['error_code'] == 'native_turn_pending_confirmation'
     events.append({'type': 'message.complete', 'payload': {
         'status': 'error', 'persisted_turn': {'user_row_id': 10},
     }})
+    client.get(url)
     result = client.get(url).json()['jobs'][0]
     assert result['job_id'] == first and result['status'] == 'failed'
     assert 'error_code' not in result and 'unconfirmed' not in result['error'].lower()

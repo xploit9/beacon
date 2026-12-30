@@ -44,6 +44,10 @@ internal fun decodeDeletedHistory(raw: String?): List<DeletedHistoryChat> = raw?
 internal suspend fun ProjectionCache.deletedHistory(owner: Scope): List<DeletedHistoryChat> =
     decodeDeletedHistory(read(owner, DELETED_HISTORY_KIND))
 
+/** [block] for a chat in the list of deleted ones. The list is read first: an edit waits behind the saves of the chat just left, and few chats are in it. */
+internal suspend fun <T : Any> ProjectionCache.editDeleted(owner: Scope, id: String, block: suspend ProjectionCache.Edit.() -> T?): T? =
+    if (deletedHistory(owner).none { it.id == id }) null else edit(block)
+
 private suspend fun ProjectionCache.Edit.writeDeletedHistory(owner: Scope, chats: List<DeletedHistoryChat>) {
     if (chats.isEmpty()) delete(owner, DELETED_HISTORY_KIND)
     else write(owner, DELETED_HISTORY_KIND, json("chats" to JSONArray(chats.map {
@@ -52,9 +56,12 @@ private suspend fun ProjectionCache.Edit.writeDeletedHistory(owner: Scope, chats
 }
 
 internal suspend fun ProjectionCache.Edit.rememberDeletedHistoryChat(scope: Scope, title: String, link: NativePairing.Link) {
+    if (isPrivate(scope)) return // the entry would save the chat's title on the phone
     val owner = scope.copy(session = "")
     val chats = decodeDeletedHistory(read(owner, DELETED_HISTORY_KIND))
-    val entry = DeletedHistoryChat(scope.session, title, link.deviceId)
+    // A chat found gone before it was ever read has no title here; an earlier entry's name stays.
+    val name = title.ifBlank { chats.firstOrNull { it.id == scope.session }?.title.orEmpty() }.ifBlank { "New conversation" }
+    val entry = DeletedHistoryChat(scope.session, name, link.deviceId)
     if (entry !in chats) writeDeletedHistory(owner, chats.filterNot { it.id == scope.session } + entry)
     val account = owner.copy(profile = "")
     val profiles = decodeGlanceProfiles(read(account, GLANCE_PROFILES_KIND))
@@ -85,6 +92,7 @@ internal suspend fun ProjectionCache.confirmDeletedHistory(scope: Scope, title: 
     if (next.queued.any(QueuedMessage::inBox) && !link.unlinked) rememberDeletedHistoryChat(scope, title, link)
     listOutbox(scope, QUEUED_OUTBOX_KIND, listed = false)
     listOutbox(scope, OFFLINE_OUTBOX_KIND, listed = false)
+    saveUnsentRow(scope, null)
     delete(scope, "session")
     delete(scope, "live-turn")
     delete(scope, "side-question")
@@ -112,7 +120,7 @@ private fun QueuedMessage.firstDeletedHistoryRetry(source: Scope, admission: Sig
         deletedRetryChat = source.session, deletedRetryAdmission = admission.id)
 
 private fun QueuedMessage.requireDeletedHistoryReceiptFits(target: Scope) =
-    PendingSend.create(target, Draft(text, attachments = attachments), this).copy(state = SEND_PREPARING).requireQueueReceiptFits()
+    PendingSend.create(target, Draft(text, attachments = attachments, wire = wire), this).copy(state = SEND_PREPARING).requireQueueReceiptFits()
 
 private fun Draft.retainDeletedHistoryRetry(original: QueuedMessage, targetId: String, attempt: QueuedMessage): Draft =
     copy(queued = queued.map {

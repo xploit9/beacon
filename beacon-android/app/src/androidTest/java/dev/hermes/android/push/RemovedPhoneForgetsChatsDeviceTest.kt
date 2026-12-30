@@ -1200,7 +1200,8 @@ class RemovedPhoneForgetsChatsDeviceTest {
         "received file".takeIf { receivedFile(scope).exists() },
     )
 
-    @Test fun aLateProbeReportsReachButCannotWriteStallsAfterRemoval() = runBlocking {
+    /** A removed phone signs itself out: what its old sign-in still hears of Hermes says nothing on the sign-in screen, nor to the next sign-in. */
+    @Test fun aLateProbeOfARemovedPhoneChangesNothing() = runBlocking {
         checkLateProbe(relinkBeforeReply = false)
     }
 
@@ -1215,7 +1216,7 @@ class RemovedPhoneForgetsChatsDeviceTest {
         val releaseProbe = CountDownLatch(1)
         app.push
         app.auth.persist(removed)
-        val client = BeaconClient(app.auth.read(removed.origin), app.auth, persistContext = false) { builder ->
+        fun signedIn() = BeaconClient(app.auth.read(removed.origin), app.auth, persistContext = false) { builder ->
             builder.addInterceptor { chain ->
                 val request = chain.request()
                 if (request.url.encodedPath == "/api/status") {
@@ -1227,6 +1228,8 @@ class RemovedPhoneForgetsChatsDeviceTest {
                     .body("""{"device_id":"synthetic-phone"}""".toResponseBody("application/json".toMediaType())).build()
             }
         }
+        val client = signedIn()
+        var again: BeaconClient? = null
         try {
             NativePairing.link(app, client)
             client.failReach(ConnectException("Synthetic outage before removal"))
@@ -1237,24 +1240,27 @@ class RemovedPhoneForgetsChatsDeviceTest {
             NativeDeviceRemoval.removed(requireNotNull(app.auth.deviceRemovalAuthority(scope)))
             withTimeout(5_000) { while (app.stalls.completedRows(scope.origin).isNotEmpty()) yield() }
             if (relinkBeforeReply) {
-                // Relink without reporting an unrelated reach answer that would supersede the held probe.
-                val linkOnly = client.detachedForLogout()
+                // He signs in again. The link reports no reach answer of its own, which would supersede the held probe.
+                app.auth.persist(removed)
+                val linkOnly = signedIn().also { again = it }.detachedForLogout()
                 try { NativePairing.link(app, linkOnly) } finally { linkOnly.closeNative() }
             }
             releaseProbe.countDown()
             withTimeout(5_000) { probe.join() }
-            assertTrue("device removal keeps ordinary reach reporting", scope.origin in HermesReach.origins.value)
+            assertTrue("the old sign-in's probe marks nothing", scope.origin !in HermesReach.origins.value)
             assertTrue("the old probe created no stall after the purge", !hasAnyStall(scope.origin))
             client.failReach(ConnectException("Synthetic outage after removal"))
-            if (relinkBeforeReply) {
-                client.answerReach()
+            assertTrue("nor does a later outage", scope.origin !in HermesReach.origins.value)
+            again?.let { next ->
+                next.failReach(ConnectException("Synthetic outage after the new sign-in"))
+                assertTrue("the new sign-in says that Hermes is out of reach", scope.origin in HermesReach.origins.value)
+                next.answerReach()
                 assertEquals("a new outage on the restored link records a stall", 1, app.stalls.completedRows(scope.origin).size)
-            } else {
-                assertTrue("a later outage on the removed link cannot create a stall", !hasAnyStall(scope.origin))
-            }
+            } ?: assertTrue("a later outage on the removed link cannot create a stall", !hasAnyStall(scope.origin))
         } finally {
             releaseProbe.countDown()
             client.closeNative()
+            again?.closeNative()
             HermesReach.answered(scope.origin)
             app.stalls.forget(scope.origin)
             app.auth.remove(scope.origin)

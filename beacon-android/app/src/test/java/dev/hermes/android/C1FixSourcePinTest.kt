@@ -24,6 +24,8 @@ class C1FixSourcePinTest {
         assertTrue("The caller's name is kept on the call's state", "val callerName: String" in service)
         val notification = service.substringAfter("val builder = NotificationCompat.Builder(this, CHANNEL)").substringBefore("return builder.build()")
         assertFalse("The shade must not fall back to the default assistant's name on its own", "callerPerson(this, dev.hermes.android.data.currentAssistantName)" in notification)
-        assertTrue("The title, the CallStyle person and the public version all carry the caller", notification.split("state.callerName").size - 1 >= 4)
+        assertTrue("The title, the text and the public version all carry the caller", notification.split("state.callerName").size - 1 >= 3)
+        assertTrue("So does the CallStyle person", "callerPerson(this, state.assistant)" in notification)
+        assertTrue("Android's own call list names the caller too", "CallAttributesCompat(displayName = app.calls.state.value.assistant," in service)
     }
 }

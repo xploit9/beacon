@@ -35,7 +35,6 @@ import dev.hermes.android.updates.heroBarShown
 import dev.hermes.android.updates.heroProgressLine
 import dev.hermes.android.updates.progressLine
 import dev.hermes.android.updates.runPluginUpdate
-import dev.hermes.android.updates.stepReading
 import dev.hermes.android.updates.stepStateText
 import dev.hermes.android.updates.stepperRetryShown
 import kotlinx.coroutines.runBlocking
@@ -225,18 +224,7 @@ class UpdateStepperUxTest {
         assertFalse(UpdateStepStrings.any { it.contains("gateway", ignoreCase = true) })
     }
 
-    @Test fun talkBackReadsAFinishedStepAsItsLabelAndDone() {
-        assertEquals("Restarting Hermes, Done", stepReading(StepRow(UpdateStep.PluginGateway, StepState.Done)))
-        assertEquals("Restarting the dashboard, Working", stepReading(StepRow(UpdateStep.PluginDashboard, StepState.Active)))
-        assertEquals("Installing, Waiting", stepReading(StepRow(UpdateStep.PluginInstall)))
-        assertEquals("Restarting the dashboard, Didn't restart, Failed", stepReading(StepRow(UpdateStep.PluginDashboard, StepState.Failed, StepNote.DashboardFailed)))
-        assertEquals("Verifying, Done", stepReading(StepRow(UpdateStep.AppVerify, StepState.Done)))
-    }
-
     @Test fun theClosingRowReadsDoneNotYetUntilEverythingFinishedAndThenJustDone() {
-        assertEquals("Done, Not yet", stepReading(StepRow(UpdateStep.PluginDone)))
-        assertEquals("Done, Not yet", stepReading(StepRow(UpdateStep.AppDone)))
-        assertEquals("Done", stepReading(StepRow(UpdateStep.PluginDone, StepState.Done)))
         assertEquals("Not yet", stepStateText(StepRow(UpdateStep.AppDone)))
         assertEquals("", stepStateText(StepRow(UpdateStep.AppDone, StepState.Done)))
         // Every spoken state is listed for translation.
@@ -287,13 +275,13 @@ class UpdateStepperUxTest {
     }
 
     @Test fun theHeroDownloadLineSaysOfInThePhonesLanguage() {
-        assertEquals("13 of 40 MB", progressSizeLine(13 * mb, 40 * mb))
-        assertEquals("13 von 40 MB", progressSizeLine(13 * mb, 40 * mb, "{0} von {1}"))
-        assertEquals("13 من 40 MB", progressSizeLine(13 * mb, 40 * mb, "{0} من {1}"))
+        assertEquals("13 of 40 MB", progressSizeLine(13 * mb, 40 * mb, locale = java.util.Locale.ROOT))
+        assertEquals("13 von 40 MB", progressSizeLine(13 * mb, 40 * mb, "{0} von {1}", java.util.Locale.ROOT))
+        assertEquals("13 من 40 MB", progressSizeLine(13 * mb, 40 * mb, "{0} من {1}", java.util.Locale.ROOT))
         val withSteps = AppUpdateUi(phase = UpdatePhase.Downloading, release = release, latest = release, downloaded = 13 * mb,
             appSteps = listOf(StepRow(UpdateStep.AppDownload, StepState.Active), StepRow(UpdateStep.AppDone)))
-        assertEquals("13 von 40 MB", heroProgressLine(withSteps, release.size, "{0} von {1}"))
-        assertEquals("32% · 13 von 40 MB", progressLine(13 * mb, 40 * mb, "{0} von {1}"))
+        assertEquals("13 von 40 MB", heroProgressLine(withSteps, release.size, "{0} von {1}", java.util.Locale.ROOT))
+        assertEquals("32% · 13 von 40 MB", progressLine(13 * mb, 40 * mb, "{0} von {1}", java.util.Locale.ROOT))
     }
 
     // ---- UX-33: progress is shown once
@@ -302,15 +290,15 @@ class UpdateStepperUxTest {
         val rows = listOf(StepRow(UpdateStep.AppDownload, StepState.Active), StepRow(UpdateStep.AppVerify), StepRow(UpdateStep.AppInstall), StepRow(UpdateStep.AppDone))
         val withSteps = AppUpdateUi(phase = UpdatePhase.Downloading, release = release, latest = release, downloaded = 13 * mb, appSteps = rows)
         assertFalse(heroBarShown(withSteps))
-        assertEquals("13 of 40 MB", heroProgressLine(withSteps, release.size))
-        assertFalse(heroProgressLine(withSteps, release.size).contains("%"))
+        assertEquals("13 of 40 MB", heroProgressLine(withSteps, release.size, locale = java.util.Locale.ROOT))
+        assertFalse(heroProgressLine(withSteps, release.size, locale = java.util.Locale.ROOT).contains("%"))
         // The plugin's checklist carries its own progress too.
         assertFalse(heroBarShown(AppUpdateUi(phase = UpdatePhase.Downloading, pluginSteps = listOf(StepRow(UpdateStep.PluginDownload, StepState.Active)))))
         // With no checklist (a state shown from facts alone) the hero is the only progress, bar and percent included.
         val bare = AppUpdateUi(phase = UpdatePhase.Downloading, release = release, latest = release, downloaded = 13 * mb)
         assertTrue(heroBarShown(bare))
-        assertEquals(progressLine(13 * mb, release.size), heroProgressLine(bare, release.size))
-        assertEquals("32% · 13 of 40 MB", heroProgressLine(bare, release.size))
+        assertEquals(progressLine(13 * mb, release.size, locale = java.util.Locale.ROOT), heroProgressLine(bare, release.size, locale = java.util.Locale.ROOT))
+        assertEquals("32% · 13 of 40 MB", heroProgressLine(bare, release.size, locale = java.util.Locale.ROOT))
     }
 
     // ---- UX-10: one name for the thing on Hermes

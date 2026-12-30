@@ -91,7 +91,10 @@ def large(harness, monkeypatch, tmp_path):
     (root / 'memories').mkdir(exist_ok=True)
     (root / 'memories' / 'USER.md').write_text("Owner's name is Maya", encoding='utf-8')
     (root / 'config.yaml').write_text('memory:\n  user_profile_enabled: true\n', encoding='utf-8')
-    monkeypatch.setitem(sys.modules, 'tools.memory_tool', SimpleNamespace(get_builtin_memory_store_flags=lambda cfg: (True, True)))
+    monkeypatch.setitem(sys.modules, 'tools.memory_tool', SimpleNamespace(
+        get_builtin_memory_store_flags=lambda cfg: (True, True),
+        get_builtin_memory_config=lambda cfg: {},
+    ))
     voice.SESSION_CONTEXTS.clear()
     yield api, client, store, root
     voice.SESSION_CONTEXTS.clear()

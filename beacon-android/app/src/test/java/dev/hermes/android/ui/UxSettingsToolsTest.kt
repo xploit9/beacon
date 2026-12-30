@@ -7,7 +7,7 @@ import org.junit.Test
 /** The wording the Settings pages share: one name per thing, and no assumptions about the user's network. */
 class UxSettingsToolsTest {
     @Test fun toolsAndMcpServersKeepOneNameEverywhere() {
-        assertEquals("Tools", settingsLabel("Tools & commands"))
+        assertEquals("Tools & commands", settingsLabel("Tools & commands"))
         assertEquals("MCP servers", settingsLabel("MCP servers"))
         assertEquals("Tools & MCP", settingsLabel("Tools & MCP"))
         assertFalse(settingsDescriptions.getValue("MCP servers").contains("connection", ignoreCase = true))

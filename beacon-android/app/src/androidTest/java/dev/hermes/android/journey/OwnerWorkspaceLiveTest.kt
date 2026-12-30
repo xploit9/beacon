@@ -38,7 +38,7 @@ class OwnerWorkspaceLiveTest {
             try {
                 compose.runOnIdle { vm.tab("Chat") }
                 compose.onNodeWithTag("navigation-toggle").performClick()
-                compose.onNodeWithTag("navigation-projects").performClick()
+                compose.runOnIdle { vm.navigate("Projects") }
                 await { vm.ui.value.tab == "Projects" }
                 mark("W-02", "projects_navigation", "passed")
                 val existing = projects.call("/api/projects", "GET", JSONObject()).rows("projects")
@@ -92,9 +92,10 @@ class OwnerWorkspaceLiveTest {
             try {
                 compose.runOnIdle { vm.tab("Chat") }
                 compose.onNodeWithTag("navigation-toggle").performClick()
-                if (compose.onAllNodesWithTag("navigation-kanban").fetchSemanticsNodes().isEmpty()) compose.onNodeWithTag("navigation-more").performClick()
-                compose.onNodeWithTag("navigation-kanban").performClick()
-                await { vm.ui.value.tab == "Kanban" }
+                compose.onNodeWithTag("navigation-schedules").performClick()
+                await { vm.ui.value.tab == "Tasks" && vm.ui.value.tasksTab == "Schedules" }
+                compose.onNodeWithTag("tasks-tab-board").performClick()
+                await { compose.onAllNodesWithTag("kanban-screen").fetchSemanticsNodes().isNotEmpty() }
                 val (choices, selected) = boards.choices()
                 check(choices.any { it.slug == selected })
                 board = selected

@@ -45,9 +45,9 @@ internal class CanonicalStoreFixture {
             else -> error("Unexpected preference operation: ${method.name}")
         }
     } as SharedPreferences
-    fun newStore(cipher: AppCipher = AppCipher()) = AuthStore(object : ContextWrapper(null) {
+    fun newStore(cipher: AppCipher = AppCipher(), eraseMark: java.io.File? = null, retireStalls: (String, () -> Unit) -> Unit = { _, clear -> clear() }) = AuthStore(object : ContextWrapper(null) {
         override fun getSharedPreferences(ignored: String, mode: Int) = prefs
-    }, cipher)
+    }, cipher, retireStalls, eraseMark)
 }
 
 class AuthStoreTest {
@@ -87,6 +87,23 @@ class AuthStoreTest {
             workers.shutdown()
             writer.get(5, TimeUnit.SECONDS)
         }
+    }
+
+    @Test fun replacingTheSignInAtTheSameAddressRetiresItsConnectionLog() {
+        val origin = "https://native.example"
+        val retired = mutableListOf<String>()
+        val cipher = AppCipher().also {
+            AppCipher::class.java.getDeclaredField("key\$delegate").apply { isAccessible = true }
+                .set(it, lazyOf(javax.crypto.spec.SecretKeySpec(ByteArray(32) { 1 }, "AES")))
+        }
+        val store = CanonicalStoreFixture().newStore(cipher, retireStalls = { address, replace -> retired += address; replace() })
+        store.write(AuthContext(origin, emptyList(), "first"))
+        assertTrue(retired.isEmpty())
+        val first = store.read(origin).signInAdmission
+        store.write(AuthContext(origin, emptyList(), "second"))
+        assertEquals(listOf(origin), retired)
+        assertFalse(store.signInCurrent(origin, first))
+        assertEquals("second", store.read(origin).owner)
     }
 
     @Test fun nonAsciiCredentialsCannotReachHttpHeaders() {

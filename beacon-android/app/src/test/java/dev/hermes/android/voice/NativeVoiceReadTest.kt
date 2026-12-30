@@ -25,6 +25,13 @@ class NativeVoiceReadTest {
             assertTrue(runCatching { GeminiWire.nativeRead("hermes_skills",JSONObject().put("profile","other")) }.isFailure)
         }
     }
+    @Test fun aQuestionLongerThanThePluginTakesIsRefusedWithItsLimit() {
+        for(name in listOf("hermes_search","hermes_memory")) {
+            assertEquals(1024,GeminiWire.nativeRead(name,JSONObject().put("query","x".repeat(1024))).body.getString("query").length)
+            assertEquals("query must be text of 1 to 1024 characters",runCatching { GeminiWire.nativeRead(name,JSONObject().put("query","x".repeat(1025))) }.exceptionOrNull()?.message)
+            assertEquals("Counted as the plugin counts",600,GeminiWire.nativeRead(name,JSONObject().put("query","\uD83D\uDE00".repeat(600))).body.getString("query").let { it.codePointCount(0,it.length) })
+        }
+    }
     @Test fun skillsAcceptOnlyBoundedCatalogueOrNamedDocumentArguments() {
         assertEquals(0,GeminiWire.nativeRead("hermes_skills",JSONObject()).body.length())
         val read=GeminiWire.nativeRead("hermes_skills",JSONObject().put("query","email").put("name","mail-flow"))

@@ -15,6 +15,7 @@ import dev.hermes.android.data.BeaconClient
 import dev.hermes.android.data.VoiceKeyStore
 import dev.hermes.android.data.VoicePreferences
 import dev.hermes.android.data.VoiceSessionCredentials
+import dev.hermes.android.liveTestProfile
 import kotlinx.coroutines.*
 import kotlinx.coroutines.flow.collect
 import org.json.JSONArray
@@ -57,8 +58,8 @@ class NativeCallLiveUiTest {
         require(app.checkSelfPermission(Manifest.permission.RECORD_AUDIO)==PackageManager.PERMISSION_GRANTED)
         require(!app.calls.state.value.active) { "Do not disturb an existing call" }
         val voiceStore=VoiceKeyStore(app)
-        val previousVoiceSettings=voiceStore.settings()
-        val geminiSettings=voiceStore.settings("gemini")
+        val previousVoiceSettings=voiceStore.settings(liveTestProfile)
+        val geminiSettings=voiceStore.settings(liveTestProfile, "gemini")
         val credentials=JSONObject(File(app.filesDir,"live-auth.json").readText(Charsets.UTF_8).removePrefix("\uFEFF"))
         require(BuildConfig.DEFAULT_ORIGIN.startsWith("https://"))
         if(credentials.has("origin")) require(credentials.getString("origin")==BuildConfig.DEFAULT_ORIGIN)
@@ -84,7 +85,7 @@ class NativeCallLiveUiTest {
         val callAdmissions=ConcurrentLinkedQueue<JSONObject>()
         var primary:Throwable?=null
         try {
-            voiceStore.setSelection(geminiSettings)
+            voiceStore.setSelection(liveTestProfile, geminiSettings)
             loginLiveTest(app, BuildConfig.DEFAULT_ORIGIN, credentials)
             withContext(Dispatchers.Main.immediate) { vm.connect(BuildConfig.DEFAULT_ORIGIN) }.join()
             phase="connected-auth"
@@ -216,7 +217,7 @@ class NativeCallLiveUiTest {
                     assertEquals(android.app.Notification.VISIBILITY_PRIVATE,prompt.visibility)
                     assertEquals(android.app.NotificationManager.IMPORTANCE_HIGH,manager.getNotificationChannel(prompt.channelId).importance)
                     prompt.actions.single { it.title.toString()=="Allow once" }.actionIntent.send()
-                } else rule.onNodeWithTag("beacon-tool-deny").assertIsEnabled().performClick()
+                } else { dev.hermes.android.ui.awaitCallCardStill(); rule.onNodeWithTag("beacon-tool-deny").assertIsEnabled().performClick() }
                 var settled=JSONObject()
                 withTimeout(45_000) {
                     do { settled=dev.hermes.android.data.NativeToolGateway(reader!!,callId).status(proposal.requestId);if(settled.string("status") !in setOf("ready","running","needs_approval")) break;delay(500) } while(true)
@@ -348,7 +349,6 @@ class NativeCallLiveUiTest {
             assertTrue("Late callbacks must not reopen recording",audioManager.activeRecordingConfigurations.isEmpty())
             File(app.filesDir,"hangup-resource-proof.json").writeText(json("call_id" to callId,"button_clicked" to true,"positive_recording_before" to true,"audio_stop_ms" to audioStopMillis,"recording_configurations_after" to 0,"camera_available_after" to true,"service_detached" to true,"notification_removed" to true,"google_calls_after" to 0,"google_connections_after" to 0).toString(),Charsets.UTF_8)
             assertFalse(app.calls.state.value.audioStopPending)
-            assertFalse(app.calls.state.value.hostCleanupPending)
             val receipt=reader!!.nativeRequest("/api/plugins/beacon/mobile/calls/$callId")
             assertTrue(receipt.optBoolean("closed"));assertFalse(receipt.optBoolean("audio_available"))
             assertEquals("disabled",receipt.getString("recording_status"))
@@ -436,7 +436,7 @@ class NativeCallLiveUiTest {
         finally {
             val cleanup=cleanupOwnedCall(stored,callId,runtime,reader)
             var settingsRestore:Throwable?=null
-            try { voiceStore.setSelection(previousVoiceSettings) } catch(error:Throwable) { settingsRestore=error }
+            try { voiceStore.setSelection(liveTestProfile, previousVoiceSettings) } catch(error:Throwable) { settingsRestore=error }
             File(app.filesDir,"live-service-http.json").writeText(JSONArray(transport.toList()).toString(),Charsets.UTF_8)
             cameraManager.unregisterAvailabilityCallback(cameraObserver)
             collector.cancel();reader?.closeNative()

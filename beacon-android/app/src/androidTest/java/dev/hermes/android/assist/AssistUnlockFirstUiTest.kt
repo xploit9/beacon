@@ -16,9 +16,13 @@ import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.SemanticsActions
+import androidx.compose.ui.semantics.SemanticsProperties
+import androidx.compose.ui.test.SemanticsMatcher
+import androidx.compose.ui.test.assert
 import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.assertIsEnabled
-import androidx.compose.ui.test.assertIsNotEnabled
 import androidx.compose.ui.test.junit4.createAndroidComposeRule
 import androidx.compose.ui.test.onNodeWithContentDescription
 import androidx.compose.ui.test.onNodeWithTag
@@ -34,7 +38,7 @@ import org.junit.Test
 /**
  * Lanes LK and LS: on a locked phone the side button talks at once, and what is private asks for the unlock. The overlay's own
  * composables run without a voice session: the line "Unlock your phone first." with its Unlock action (asking again each tap, with no
- * close) over an inert text box, or over the live text box of a conversation that turned something private away, a text box with
+ * close) over a text box that only talks, or over the live text box of a conversation that turned something private away, a text box with
  * nothing to type, send or dictate while no conversation runs, and an unlocked or running conversation's text box exactly as before.
  */
 class AssistUnlockFirstUiTest {
@@ -46,7 +50,7 @@ class AssistUnlockFirstUiTest {
     private var dictations = 0
 
     /** The overlay's stack as a locked phone arranges it: [line] above the text box, [live] the face of a conversation that runs. */
-    private fun show(phoneLocked: Boolean, line: OverlayLine? = null, live: Boolean = false) {
+    private fun show(phoneLocked: Boolean, line: OverlayLine? = null, live: Boolean = false, status: String = if (live) "Listening" else "") {
         compose.mainClock.autoAdvance = false
         compose.setContent {
             MaterialTheme(colorScheme = darkColorScheme()) {
@@ -58,7 +62,7 @@ class AssistUnlockFirstUiTest {
                         Pill(PillInput(
                             state = AssistOverlayState(surface = if (live) OverlaySurface.Live else OverlaySurface.Pill, phase = OverlayPhase.Open, line = line),
                             draft = { draft }, onDraft = { draft = it }, screen = false, screenAttached = false, onAttach = {}, heardLevel = { 0f },
-                            face = if (live) OrbFace.Listening else OrbFace.Talk, status = if (live) "Listening" else "", voice = { 0f },
+                            face = if (live) OrbFace.Listening else OrbFace.Talk, status = status, voice = { 0f },
                             onSend = { sent += draft.text; draft = TextFieldValue() }, onDictate = { dictations++ }, onOrb = { orbTaps++ },
                             // As the overlay passes it: locked with no conversation running.
                             locked = pillInert(phoneLocked, live),
@@ -93,8 +97,8 @@ class AssistUnlockFirstUiTest {
     @Test fun theLockedTextBoxHasNothingToTypeSendOrDictate() {
         show(phoneLocked = true, line = OverlayLine.Unlock)
         compose.onNodeWithTag("assist-pill").assertIsDisplayed()
-        compose.onNodeWithTag("assist-field").assertIsNotEnabled()
-        // No hint of its own (the line above is the one thing said), no mic, no send.
+        compose.onNodeWithTag("assist-field").assert(SemanticsMatcher.keyNotDefined(SemanticsActions.SetText))
+        // It asks for no words, and has no mic and no send.
         compose.onNodeWithText("Ask Beacon").assertDoesNotExist()
         compose.onNodeWithTag("assist-mic").assertDoesNotExist()
         compose.onNodeWithTag("assist-send").assertDoesNotExist()
@@ -103,6 +107,24 @@ class AssistUnlockFirstUiTest {
         // The orb stays: a tap on it is the owner asking to talk, which starts a (locked) conversation.
         compose.onNodeWithTag("assist-live").assertIsDisplayed().performClick()
         assertEquals(1, orbTaps)
+    }
+
+    /** Row 497: the locked text box was blank. It says what a tap does, a tap on it does what the orb does, and TalkBack hears a button. */
+    @Test fun theLockedTextBoxIsAButtonThatTalks() {
+        show(phoneLocked = true, line = OverlayLine.CallFailed)
+        compose.onNodeWithTag("assist-pill").assertIsDisplayed()
+        compose.onNodeWithTag("assist-live").assertIsDisplayed()
+        compose.onNodeWithText("Talk to Beacon").assertIsDisplayed().performClick()
+        assertEquals("a tap on the box is a tap on the orb", 1, orbTaps)
+        compose.onNodeWithTag("assist-field").assert(SemanticsMatcher.expectValue(SemanticsProperties.Role, Role.Button))
+    }
+
+    /** Row 497: from the show until the start is decided there is no conversation yet, and the box already says what is going on. */
+    @Test fun theLockedTextBoxSaysConnectingUntilTheStartIsDecided() {
+        show(phoneLocked = true, status = "Connecting")
+        compose.onNodeWithTag("assist-pill").assertIsDisplayed()
+        compose.onNodeWithText("Connecting").assertIsDisplayed()
+        compose.onNodeWithText("Talk to Beacon").assertDoesNotExist()
     }
 
     /** The locked conversation turned something private away: the line is above its live text box, which carries on. */

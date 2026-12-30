@@ -91,11 +91,10 @@ class HistoryRetentionUiTest {
         compose.onNodeWithTag("settings-skeleton").assertIsDisplayed()
         compose.onNodeWithTag("history-retention-choice").assertDoesNotExist()
         compose.runOnIdle { error = "Couldn't load history settings." }
-        compose.onNodeWithTag("history-retention-error").assertIsDisplayed()
-        compose.onNodeWithTag("history-retention-retry").performClick()
+        compose.onNodeWithTag("history-retention-retry").assertIsDisplayed().performClick()
         assertEquals(1, retried)
         compose.runOnIdle { days = 365; error = "" }
         compose.onNodeWithTag("history-retention-current", useUnmergedTree = true).assertTextEquals("1 year")
-        compose.onNodeWithTag("history-retention-error").assertDoesNotExist()
+        compose.onNodeWithTag("history-retention-retry").assertDoesNotExist()
     }
 }

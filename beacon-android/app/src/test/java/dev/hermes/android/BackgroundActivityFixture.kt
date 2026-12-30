@@ -12,9 +12,16 @@ import okio.ByteString
 import org.json.JSONArray
 import org.json.JSONObject
 import java.util.concurrent.CopyOnWriteArrayList
+import java.util.concurrent.atomic.AtomicInteger
+
+private val fixtureOwners = AtomicInteger()
 
 /** Only synthetic transport responses; unexpected reads fail instead of reaching a real service. */
-internal class BackgroundActivityFixture : WebSocket.Factory, AutoCloseable {
+internal class BackgroundActivityFixture(
+    val owner: String = "synthetic-owner-${fixtureOwners.incrementAndGet()}",
+    profile: String = "default",
+    val canonical: Boolean = true,
+) : WebSocket.Factory, AutoCloseable {
     val requests = CopyOnWriteArrayList<Pair<String, JSONObject>>()
     val httpPaths = CopyOnWriteArrayList<String>()
     var inventory = json("sessions" to JSONArray()
@@ -40,7 +47,8 @@ internal class BackgroundActivityFixture : WebSocket.Factory, AutoCloseable {
     var stopError: JSONObject? = null
     var onStop: ((String, JSONObject) -> Unit)? = null
     val held = CompletableDeferred<Unit>()
-    val client = BeaconClient(AuthContext("https://activity-fixture.invalid", emptyList(), "synthetic-owner", "default", backend = "hermes-dashboard"), null, this) { builder ->
+    fun sessionId(stored: String) = if (canonical) stored else stored.replaceFirst("stored-", "runtime-")
+    val client = BeaconClient(AuthContext("https://activity-fixture.invalid", emptyList(), owner, profile, backend = "hermes-dashboard"), null, this) { builder ->
         builder.addInterceptor { chain ->
             val request = chain.request()
             httpPaths += request.url.encodedPath
@@ -64,19 +72,26 @@ internal class BackgroundActivityFixture : WebSocket.Factory, AutoCloseable {
                 val method = frame.getString("method")
                 val params = frame.getJSONObject("params")
                 requests += method to params.copy()
+                val session = params.optString("session_id")
+                val rowKey = if (canonical) session.replaceFirst("stored-", "runtime-") else session
                 val response = json("jsonrpc" to "2.0", "id" to frame.getString("id"))
                 if (method in setOf("process.kill", "subagent.interrupt")) onStop?.invoke(method, params)
                 if (method == failMethod) response.put("error", json("code" to 5030, "message" to "unsupported_projection"))
-                else if (method in setOf("subagent.list", "process.list") && params.optString("session_id") in refusedRuntimes)
+                else if (method in setOf("subagent.list", "process.list") &&
+                    (session in refusedRuntimes || canonical && !session.startsWith("stored-") || rowKey !in rosters || rowKey !in processes))
                     response.put("error", json("code" to 4001, "message" to "session not found"))
                 else if (method in setOf("process.kill", "subagent.interrupt") && stopError != null) response.put("error", stopError!!)
                 else response.put("result", when (method) {
                     "client.capabilities" -> JSONObject()
                     "session.active_list" -> inventory
-                    "subagent.list" -> checkNotNull(rosters[params.getString("session_id")])
-                    "process.list" -> checkNotNull(processes[params.getString("session_id")])
+                    "subagent.list" -> checkNotNull(rosters[rowKey])
+                    "process.list" -> checkNotNull(processes[rowKey])
                     "process.kill" -> killReply
                     "subagent.interrupt" -> interruptReply
+                    "subagent.tail" -> json("available" to true, "text" to "Synthetic helper output", "truncated" to false)
+                    "subagent.steer" -> json("status" to "queued")
+                    "session.transcript" -> json("available" to true, "rows" to JSONArray().put(json("role" to "assistant", "content" to "Synthetic child reply")))
+                    "session.control" -> json("control" to json("goal" to json("title" to "Synthetic goal", "status" to "paused"), "loop" to JSONObject.NULL, "heartbeat" to JSONObject.NULL, "revision" to "fixture"))
                     else -> error("Unexpected RPC activity read: $method")
                 })
                 val payload = response.toString()
@@ -91,7 +106,7 @@ internal class BackgroundActivityFixture : WebSocket.Factory, AutoCloseable {
             }
         }
         listener.onOpen(socket, Response.Builder().request(request).protocol(Protocol.HTTP_1_1).code(101).message("Synthetic").build())
-        listener.onMessage(socket, json("jsonrpc" to "2.0", "method" to "event", "params" to json("type" to "gateway.ready", "payload" to json("session_authority" to true))).toString())
+        listener.onMessage(socket, json("jsonrpc" to "2.0", "method" to "event", "params" to json("type" to "gateway.ready", "payload" to json("session_authority" to canonical))).toString())
         return socket
     }
 

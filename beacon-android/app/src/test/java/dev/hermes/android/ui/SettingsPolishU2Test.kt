@@ -108,6 +108,7 @@ class SettingsPolishU2Test {
         assertFalse(skillUnavailableHere(needsToken))
         assertTrue(skillNeedsSetup(needsToken))
         assertFalse(skillMatches(macOnly, "setup", ""))
+        assertFalse("Enabled never counts more than Installed", skillMatches(macOnly, "on", ""))
         assertTrue(skillMatches(needsToken, "setup", ""))
     }
 }

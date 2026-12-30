@@ -15,8 +15,11 @@ import androidx.lifecycle.viewmodel.initializer
 import androidx.lifecycle.viewmodel.viewModelFactory
 import androidx.test.core.app.ApplicationProvider
 import androidx.test.platform.app.InstrumentationRegistry
+import dev.hermes.android.core.NativeReference
+import dev.hermes.android.core.Scope
+import dev.hermes.android.core.digest
 import dev.hermes.android.core.json
-import dev.hermes.android.ui.LocalMedia
+import dev.hermes.android.ui.LocalAudio
 import dev.hermes.android.voice.CallController
 import dev.hermes.android.voice.CallState
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -49,6 +52,10 @@ class AttachmentPlaybackTest {
         runBlocking { app.preferences.edit { it[origin] = "" } }
         val store = ViewModelStore()
         val before = app.calls.state.value
+        val scope = Scope("https://example.com", "owner", "playback-${System.nanoTime()}", "synthetic")
+        val reference = NativeReference.LocalMedia("/synthetic-playback.wav", scope.session, null)
+        val account = Scope(scope.origin, scope.owner, "", "", scope.nativeProvider).key
+        val folder = File(app.filesDir, "received/$account/${(scope.key + "\u0000" + reference.path).digest()}").apply { mkdirs() }
         try {
             lateinit var vm: BeaconViewModel
             compose.runOnUiThread { vm = ViewModelProvider(store, viewModelFactory { initializer { BeaconViewModel(app, SavedStateHandle()) } })[BeaconViewModel::class.java] }
@@ -59,7 +66,9 @@ class AttachmentPlaybackTest {
                 put("data".toByteArray()); putInt(samples * 2)
                 repeat(samples) { putShort((kotlin.math.sin(it * 2.0 * Math.PI * 330 / 16_000) * 1200).toInt().toShort()) }
             }.array()
-            compose.setContent { BeaconTheme(dark = true) { LocalMedia(vm, tone, "wav", false, "synthetic-playback") } }
+            File(folder, "synthetic-playback.wav").writeBytes(tone)
+            File(folder, ".record.json").writeText(json("size" to tone.size, "mime" to "audio/wav", "used" to System.currentTimeMillis(), "file" to "synthetic-playback.wav").toString())
+            compose.setContent { BeaconTheme(dark = true) { LocalAudio(vm, scope, reference) } }
             compose.waitUntil(10_000) { compose.onAllNodes(hasContentDescription("Play audio") and isEnabled()).fetchSemanticsNodes().isNotEmpty() }
             compose.onNodeWithContentDescription("Play audio").performClick()
             await { audio.activePlaybackConfigurations.isNotEmpty() }
@@ -80,6 +89,8 @@ class AttachmentPlaybackTest {
                 "stopped_when_hidden" to true, "stopped_for_call" to true, "manual_resume_required" to true, "version_code" to BuildConfig.VERSION_CODE).toString())
         } finally {
             compose.runOnUiThread { app.calls.update { before }; store.clear() }
+            folder.listFiles().orEmpty().forEach { it.delete() }
+            folder.delete()
             runBlocking { app.preferences.edit { if (previous == null) it.remove(origin) else it[origin] = previous } }
         }
     }

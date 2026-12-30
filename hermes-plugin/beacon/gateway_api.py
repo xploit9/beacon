@@ -130,7 +130,7 @@ def build_router(call, body, scoped, mobile, refuse_while_updating=_never_updati
             with stage('authorise'):
                 binding,_=await scope(request,call_id,True)
                 await refuse_while_updating()
-            return await bounded(gateway.discover,binding[2],query,timer,limit=DISCOVER_LIMIT)
+            return await bounded(gateway.discover,binding[2],query,timer,call_id,limit=DISCOVER_LIMIT)
         finally:
             if timer:
                 # Stage names and seconds only. A slow request, or one whose lookup is still running, is a warning.

@@ -41,8 +41,7 @@ import dev.hermes.android.ui.NativeBotModeSidebar
 import dev.hermes.android.ui.NativeLocalization
 import dev.hermes.android.ui.SessionList
 import dev.hermes.android.ui.SidebarNavigation
-import dev.hermes.android.ui.navigationMore
-import dev.hermes.android.ui.navigationShown
+import dev.hermes.android.ui.navigationTilesFor
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.runBlocking
@@ -57,7 +56,7 @@ import java.io.File
  * Switching Bot Mode on and off must not move anything under the drawer's header (owner, 8 Nov 2026: "I dont want thing jerking around").
  * The real drawer is drawn as the app draws it (Bot Mode's roster list, or the chat history list, each with the same navigation above it),
  * the mode is switched several times, and in every state the position and size of the header, New chat/New thread (or New bot/New space),
- * every tile and the More row must be the same as in the first state, at a normal and a large font, and in a right-to-left layout.
+ * and every tile in the one row must be the same as in the first state, at a normal and a large font, and in a right-to-left layout.
  */
 class BotModeDrawerNoMoveUiTest {
     @get:Rule val compose = createAndroidComposeRule<ComponentActivity>()
@@ -79,11 +78,11 @@ class BotModeDrawerNoMoveUiTest {
 
     /** What the drawer holds under the header, slot by slot, for the mode and font scale: tag per slot. */
     private fun slots(botMode: Boolean, fontScale: Float): Map<String, String> = buildMap {
-        put("header", if (botMode) "bot-mode-header" else "navigation-profile")
+        put("header-slot", "drawer-header-slot")
+        put("identity-header", "drawer-mode-header")
         put("action-1", if (botMode) "bot-mode-sidebar-new-bot" else "navigation-new-chat")
         put("action-2", if (botMode) "bot-mode-sidebar-new-chat" else "navigation-new-thread")
-        navigationShown(fontScale, botMode).forEachIndexed { index, name -> put("tile-$index", "navigation-${name.lowercase()}") }
-        if (navigationMore(fontScale, botMode).isNotEmpty()) put("more", "navigation-more")
+        navigationTilesFor(botMode).forEachIndexed { index, name -> put("tile-$index", "navigation-${name.lowercase()}") }
     }
 
     private fun measure(botMode: Boolean, fontScale: Float): Map<String, List<Float>> = slots(botMode, fontScale).mapValues { (_, tag) -> rect(tag) }
@@ -105,7 +104,7 @@ class BotModeDrawerNoMoveUiTest {
         lateinit var vm: BeaconViewModel
         try {
             runBlocking {
-                app.readTranslations()
+                app.readTranslations(language)
                 app.preferences.edit {
                     it[stringPreferencesKey("origin")] = ""
                     it[booleanPreferencesKey("setup_complete")] = true
@@ -169,7 +168,7 @@ class BotModeDrawerNoMoveUiTest {
 
     @Test fun nothingBelowTheHeaderMovesWhenBotModeSwitchesAtNormalText() = assertNothingMoves("en", rtl = false, fontScale = 1f, toggles = 5)
 
-    @Test fun nothingBelowTheHeaderMovesAtALargeFontWithTheMoreRow() = assertNothingMoves("en", rtl = false, fontScale = 1.3f, toggles = 5)
+    @Test fun nothingBelowTheHeaderMovesAtALargeFont() = assertNothingMoves("en", rtl = false, fontScale = 1.3f, toggles = 5)
 
     @Test fun nothingBelowTheHeaderMovesAtTheLargestFont() = assertNothingMoves("en", rtl = false, fontScale = 2f, toggles = 3)
 

@@ -107,7 +107,7 @@ class BlankPluginVersionShotsTest {
                 } } }
             }
         }
-        if (language != "en") compose.waitUntil(10_000) { (compose.activity.application as BeaconApplication).cachedTranslations != null }
+        if (language != "en") compose.waitUntil(10_000) { (compose.activity.application as BeaconApplication).cachedTranslations(language) != null }
         page.value = "connection"; compose.waitForIdle()
         compose.onNodeWithTag("plugin-health-status").assertIsDisplayed()
         compose.onNodeWithTag("plugin-health-version").assertIsDisplayed()

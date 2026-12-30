@@ -37,7 +37,9 @@ class ChatOpenPart4Test {
 
     @Test fun theHeaderSaysTheLiveLineWhenItNamesSomething() {
         fun header(line: String, text: Boolean = false) = chatHeaderSubtitle(streaming = true, hasReplyText = text, inCall = false, model = "", assistantChat = false, liveLine = line)
+        // A line saved before the plain names keeps reading, and a tool's plain name is a live line as written.
         assertEquals("Using Terminal", header("Using Terminal"))
+        assertEquals("Run command", header("Run command"))
         assertEquals("Waiting for your answer", header("Waiting for your answer", text = true))
         // The plain working lines keep the header's Telegram words.
         assertEquals("thinking…", header("Thinking"))
@@ -45,6 +47,9 @@ class ChatOpenPart4Test {
         assertEquals("thinking…", header(""))
         assertEquals("typing…", header("Responding", text = true))
         assertEquals("typing…", header("Finishing", text = true))
+        // A line about the link is said by the bar or under the reply, not here as well.
+        assertEquals("", header("Couldn't check the reply · your messages are kept"))
+        assertEquals("", header("Reconnecting…", text = true))
         assertEquals("a finished turn shows no live line", "Chat and calls",
             chatHeaderSubtitle(streaming = false, hasReplyText = false, inCall = false, model = "", assistantChat = true, liveLine = "Using Terminal"))
     }
@@ -53,6 +58,7 @@ class ChatOpenPart4Test {
         val arabic = mapOf("Using {0}" to "جارٍ استخدام {0}")
         fun line(text: String, table: Map<String, String>, english: Boolean = false) = localizedTurnLine(text, { table[it] ?: it }, clock = { "T" }, english = english)
         assertEquals("جارٍ استخدام Terminal", line("Using Terminal", arabic))
+        assertEquals("a plain name is translated whole too", "تنفيذ الأمر", line("Run command", arabic + ("Run command" to "تنفيذ الأمر")))
         assertEquals("Using Terminal", line("Using Terminal", emptyMap(), english = true))
         assertEquals("other lines are translated whole as before", "قيد العمل", line("Working", mapOf("Working" to "قيد العمل")))
     }
@@ -80,6 +86,24 @@ class ChatOpenPart4Test {
         assertEquals("Ideas", unknown.title)
         assertFalse("a chat not shown in this run waits for its saved copy", unknown.projectionReady)
         assertFalse("with the skeleton", chatTranscriptShown(unknown))
+        assertTrue("the New chat page's own empty chat has nothing to wait for", chatTranscriptShown(unknown.copy(fresh = true)))
+    }
+
+    @Test fun aReadyChatNobodyHasReadYetIsNotCalledEmpty() {
+        val opening = ChatState(sessionId = "chat-c", projectionReady = true, reading = true)
+        assertFalse("its skeleton stays", chatTranscriptShown(opening))
+        assertTrue("and nothing offers a switch for a new chat", composerChat(opening).hasMessages)
+        assertTrue("what was just sent is drawn", chatTranscriptShown(opening.copy(uncertain = "send-1", status = "Sending")))
+        assertTrue("a running reply is drawn", chatTranscriptShown(opening.copy(streamId = "run-1")))
+        assertTrue("a chat that was read is shown, empty or not", chatTranscriptShown(opening.copy(reading = false)))
+    }
+
+    @Test fun aChatThatCouldNotBeReadIsNoNewChat() {
+        val failed = ChatState(sessionId = "chat-c", status = "Couldn't load this chat · retry")
+        assertTrue("its page says so", chatLoadFailed(failed) && chatTranscriptShown(failed))
+        assertTrue("and offers no switch for a new chat", composerChat(failed).hasMessages)
+        assertFalse("rows on screen keep the small line", chatLoadFailed(failed.copy(messages = listOf(Message("m1", "user", "Synthetic line", sessionId = "chat-c")))))
+        assertFalse("an empty chat is empty", chatLoadFailed(failed.copy(status = "")))
     }
 
     @Test fun onlyASettledChatKeepsItsLook() {

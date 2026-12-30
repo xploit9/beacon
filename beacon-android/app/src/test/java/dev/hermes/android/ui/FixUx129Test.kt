@@ -51,7 +51,7 @@ class FixUx129Test {
 
     // The restored glass uses the original light wash and dark translucency.
     @Test fun glassUsesItsOriginalTranslucentFills() {
-        for (skin in NativeSkins) for (dark in listOf(false, true)) {
+        for (skin in NativeSkins.filter { it != "wallpaper" }) for (dark in listOf(false, true)) {
             val s = scheme(skin, dark)
             val expected = if (s.background.luminance() > .5f) .44f else .72f
             assertEquals("$skin dark=$dark", expected, nativeGlassFill(s).alpha, .002f)
@@ -77,10 +77,12 @@ class FixUx129Test {
         assertEquals(listOf("Question" to fruit, "Your answer" to "Mango"), toolDetails("clarify", args, responses(answered(fruit, "Mango"))).result)
     }
 
-    @Test fun severalQuestionsListEachAnswerAndAQuestionLeftOpenShowsNoAnswer() {
+    @Test fun severalQuestionsListEachAnswerAndAQuestionLeftOpenSaysSo() {
         val args = json("questions" to JSONArray().put(json("question" to fruit)).put(json("question" to "Which days?", "multi_select" to true)).put(json("question" to "Anything else?")))
         val details = toolDetails("clarify", args, responses(answered(fruit, "Mango"), answered("Which days?", JSONArray(listOf("Monday", "Friday"))), answered("Anything else?", null)))
-        assertEquals(listOf("Question" to fruit, "Your answer" to "Mango", "Question" to "Which days?", "Your answer" to "Monday, Friday", "Question" to "Anything else?"), details.result)
+        assertEquals(listOf("Question" to fruit, "Your answer" to "Mango", "Question" to "Which days?", "Your answer" to "Monday, Friday", "Question" to "Anything else?", "Not answered" to ""), details.result)
+        assertEquals("at the question it is about", listOf("Question" to "Anything else?", "Not answered" to "", "Question" to fruit, "Your answer" to "Mango"),
+            toolDetails("clarify", args, responses(answered("Anything else?", null), answered(fruit, "Mango"))).result)
     }
 
     @Test fun aClarifyRecordOfAnotherShapeKeepsTheGenericRows() {
@@ -124,7 +126,16 @@ class FixUx129Test {
         advanceUntilIdle()
         assertNull("the card is back to unassigned", handOff.pending)
         assertTrue("no receipt for a send that never left", handOff.receipts.isEmpty())
-        assertEquals("Couldn't update this task. Refresh the board and try again.", handOff.failure)
+        // S4: what Retry needs, the same card and assignee, is kept while another task is given, until this one is given again.
+        val other = card.copy(id = "t_b")
+        assertTrue(handOff.give(this, other, "default") { other.copy(assignee = "default") })
+        advanceUntilIdle()
+        val lost = handOff.lost.values.single()
+        assertEquals(card to "default", lost.card to lost.assignee)
+        assertTrue(handOff.give(this, lost.card, lost.assignee) { card.copy(assignee = "default") })
+        advanceUntilIdle()
+        assertTrue(handOff.lost.isEmpty())
+        assertEquals(setOf("t_a", "t_b"), handOff.receipts.keys)
     }
 
     private fun vm() = source("src/main/java/dev/hermes/android/BeaconViewModel.kt")
@@ -156,6 +167,6 @@ class FixUx129Test {
         val edit = source("src/main/java/dev/hermes/android/data/ProjectionDb.kt")
             .substringAfter("internal inner class Edit(", "").substringBefore("\n    }\n")
         assertTrue("the transaction's ordinary writes default to unprotected",
-            edit.contains("suspend fun write(scope: Scope, kind: String, value: String, protected: Boolean = false)"))
+            edit.contains("suspend fun write(scope: Scope, kind: String, value: String, protected: Boolean = false, updated: Long = 0L)"))
     }
 }
